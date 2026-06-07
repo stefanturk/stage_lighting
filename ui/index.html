@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <title>Stage Lighting</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #0a0a0a;
+      color: #e0e0e0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 24px;
+      padding: 24px;
+      touch-action: manipulation;
+    }
+
+    h1 {
+      font-size: 13px;
+      letter-spacing: 4px;
+      text-transform: uppercase;
+      color: #555;
+    }
+
+    /* BPM + Tap */
+    .tap-section {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      max-width: 340px;
+    }
+
+    .bpm-display {
+      font-size: 52px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: #e0e0e0;
+      line-height: 1;
+    }
+
+    .bpm-label {
+      font-size: 11px;
+      letter-spacing: 3px;
+      text-transform: uppercase;
+      color: #444;
+    }
+
+    #tap-btn {
+      width: 100%;
+      padding: 28px;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 3px;
+      text-transform: uppercase;
+      background: #1a1a1a;
+      border: 2px solid #333;
+      border-radius: 12px;
+      color: #e0e0e0;
+      cursor: pointer;
+      transition: background 0.05s, border-color 0.05s, transform 0.05s;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #tap-btn:active {
+      background: #2a2a2a;
+      border-color: #666;
+      transform: scale(0.97);
+    }
+
+    #tap-btn.flash {
+      background: #222;
+      border-color: #888;
+    }
+
+    /* Scene buttons */
+    .scenes {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      width: 100%;
+      max-width: 340px;
+    }
+
+    .scene-btn {
+      padding: 32px 16px;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 3px;
+      text-transform: uppercase;
+      border: 2px solid #222;
+      border-radius: 12px;
+      cursor: pointer;
+      transition: opacity 0.1s, transform 0.05s, border-color 0.1s;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    .scene-btn:active { transform: scale(0.95); }
+
+    .scene-btn.active { border-color: #fff; opacity: 1; }
+    .scene-btn:not(.active) { opacity: 0.45; }
+
+    #btn-rainbow {
+      background: linear-gradient(135deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+      color: #000;
+      text-shadow: 0 1px 3px rgba(255,255,255,0.5);
+    }
+
+    #btn-alternate {
+      background: linear-gradient(135deg, #0033ff 50%, #f0f0f0 50%);
+      color: #fff;
+      text-shadow: 0 1px 3px rgba(0,0,0,0.5);
+    }
+
+    #btn-off {
+      background: #111;
+      color: #555;
+      border-color: #222;
+    }
+
+    #btn-off.active { border-color: #555; }
+
+    /* Status */
+    .status {
+      font-size: 11px;
+      color: #333;
+      letter-spacing: 1px;
+    }
+  </style>
+</head>
+<body>
+
+  <h1>Stage Lighting</h1>
+
+  <div class="tap-section">
+    <div class="bpm-display" id="bpm-display">100</div>
+    <div class="bpm-label">BPM</div>
+    <button id="tap-btn" onclick="tap()">TAP</button>
+  </div>
+
+  <div class="scenes">
+    <button id="btn-rainbow"   class="scene-btn" onclick="setScene('rainbow')">Rainbow</button>
+    <button id="btn-alternate" class="scene-btn" onclick="setScene('alternate')">Alternate</button>
+    <button id="btn-off"       class="scene-btn" onclick="setScene('off')">Off</button>
+  </div>
+
+  <div class="status" id="status">connecting...</div>
+
+<script>
+  let currentScene = "off";
+
+  async function tap() {
+    const btn = document.getElementById("tap-btn");
+    btn.classList.add("flash");
+    setTimeout(() => btn.classList.remove("flash"), 80);
+
+    try {
+      const res = await fetch("/tap", { method: "POST" });
+      const data = await res.json();
+      document.getElementById("bpm-display").textContent = data.bpm.toFixed(1);
+    } catch (e) {
+      setStatus("error: " + e.message);
+    }
+  }
+
+  async function setScene(name) {
+    try {
+      const res = await fetch(`/scene/${name}`, { method: "POST" });
+      const data = await res.json();
+      applyState(data);
+    } catch (e) {
+      setStatus("error: " + e.message);
+    }
+  }
+
+  function applyState(data) {
+    currentScene = data.scene;
+    if (data.bpm !== undefined) {
+      document.getElementById("bpm-display").textContent = data.bpm.toFixed(1);
+    }
+    const ids = ["rainbow", "alternate", "off"];
+    ids.forEach(id => {
+      const btn = document.getElementById(`btn-${id}`);
+      btn.classList.toggle("active", id === currentScene);
+    });
+    setStatus(`scene: ${currentScene} · ${data.bpm ? data.bpm.toFixed(1) + " bpm" : ""}`);
+  }
+
+  function setStatus(msg) {
+    document.getElementById("status").textContent = msg;
+  }
+
+  // Poll state every 2s to stay in sync
+  async function poll() {
+    try {
+      const res = await fetch("/state");
+      const data = await res.json();
+      applyState(data);
+    } catch (e) {
+      setStatus("offline");
+    }
+  }
+
+  poll();
+  setInterval(poll, 2000);
+</script>
+</body>
+</html>
