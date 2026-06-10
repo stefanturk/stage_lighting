@@ -1,0 +1,1587 @@
+#!/usr/bin/env python3
+"""
+Stage Lighting Controller
+
+Sim mode (default):  python3 stage_lighting.py
+Real bulbs:          python3 stage_lighting.py --bulbs 192.168.68.62,192.168.68.x
+"""
+
+import argparse
+import colorsys
+import json
+import math
+import os
+import random
+import re
+import signal
+import socket
+import subprocess
+import threading
+import time
+try:
+    import webbrowser
+except ImportError:
+    webbrowser = None
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+
+# ── Tap Tempo ─────────────────────────────────────────────────────────────────
+
+class TapTempo:
+    DEFAULT_BPM = 100.0
+    MAX_TAPS = 10
+    RESET_AFTER = 4.0
+
+    def __init__(self):
+        self._taps = []
+
+    def tap(self):
+        now = time.time()
+        if self._taps and now - self._taps[-1] > self.RESET_AFTER:
+            self._taps = []
+        self._taps.append(now)
+        if len(self._taps) > self.MAX_TAPS:
+            self._taps = self._taps[-self.MAX_TAPS:]
+        # Reset window if last 3 taps imply a BPM >20% faster than rolling avg (new tempo)
+        if len(self._taps) >= 4:
+            recent_interval = (self._taps[-1] - self._taps[-3]) / 2
+            if recent_interval > 0:
+                recent_bpm = 60.0 / recent_interval
+                if recent_bpm > self.bpm * 1.2:
+                    self._taps = self._taps[-3:]
+        return round(self.bpm, 1)
+
+    @property
+    def first_tap(self):
+        return self._taps[0] if self._taps else time.time()
+
+    @property
+    def bpm(self):
+        if len(self._taps) < 2:
+            return self.DEFAULT_BPM
+        deltas = [self._taps[i] - self._taps[i - 1] for i in range(1, len(self._taps))]
+        return 60.0 / (sum(deltas) / len(deltas))
+
+    @property
+    def beat_seconds(self):
+        return 60.0 / self.bpm
+
+
+# ── Drivers ───────────────────────────────────────────────────────────────────
+
+class VirtualDriver:
+    """Tracks the state of N virtual lights for the browser simulation."""
+
+    def __init__(self, n=4):
+        self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
+        self._lock = threading.Lock()
+
+    def set_all(self, r, g, b, on=True):
+        with self._lock:
+            self._lights = [{"r": r, "g": g, "b": b, "on": on}] * len(self._lights)
+
+    def set_light(self, index, r, g, b, on=True):
+        with self._lock:
+            if 0 <= index < len(self._lights):
+                self._lights[index] = {"r": r, "g": g, "b": b, "on": on}
+
+    def resize(self, n):
+        with self._lock:
+            self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
+
+    def state(self):
+        with self._lock:
+            return list(self._lights)
+
+
+class GoveeDriver:
+    PORT = 4003
+
+    def __init__(self, ips):
+        self._ips = list(ips)
+
+    @property
+    def bulb_ips(self):
+        return list(self._ips)
+
+    def set_all(self, r, g, b, on=True):
+        """Unicast to each known IP — broadcast goes via WAN on multi-interface router."""
+        if not self._ips:
+            return
+        if not on:
+            r, g, b = 1, 1, 1
+        pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
+            "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0,
+        }}}).encode()
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            for ip in self._ips:
+                s.sendto(pkt, (ip, self.PORT))
+        finally:
+            s.close()
+
+    def set_light(self, index, r, g, b, on=True):
+        """Set one light. on=False dims to near-black to keep bulb powered."""
+        if index < 0 or index >= len(self._ips):
+            return
+        if not on:
+            r, g, b = 1, 1, 1
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(json.dumps({"msg": {"cmd": "colorwc", "data": {
+            "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0,
+        }}}).encode(), (self._ips[index], self.PORT))
+        s.close()
+
+
+_discovery_lock = threading.Lock()
+
+def _iface_broadcasts():
+    """Return list of (src_ip, broadcast_ip) for all active non-loopback IPv4 interfaces."""
+    results = []
+    try:
+        out = subprocess.check_output(['ip', 'addr', 'show'], universal_newlines=True,
+                                      stderr=subprocess.DEVNULL)
+        for m in re.finditer(r'inet (\d+\.\d+\.\d+\.\d+)/\d+ brd (\d+\.\d+\.\d+\.\d+)', out):
+            src, brd = m.group(1), m.group(2)
+            if not src.startswith('127.'):
+                results.append((src, brd))
+    except Exception:
+        pass
+    if not results:
+        # macOS fallback
+        try:
+            out = subprocess.check_output(['ifconfig'], universal_newlines=True,
+                                          stderr=subprocess.DEVNULL)
+            for m in re.finditer(r'inet (\d+\.\d+\.\d+\.\d+).*broadcast (\d+\.\d+\.\d+\.\d+)', out):
+                src, brd = m.group(1), m.group(2)
+                if not src.startswith('127.'):
+                    results.append((src, brd))
+        except Exception:
+            pass
+    if not results:
+        results.append(('', '255.255.255.255'))
+    return results
+
+def _arp_ips():
+    """Return IPs of complete ARP entries (flags=0x2) — recently-seen LAN devices."""
+    ips = []
+    try:
+        with open('/proc/net/arp') as f:
+            for line in f:
+                parts = line.split()
+                # Format: IP HW_type Flags HW_addr Mask Device
+                if len(parts) >= 6 and parts[2] == '0x2' and not parts[0].startswith('127.'):
+                    ips.append(parts[0])
+    except Exception:
+        pass
+    return ips
+
+def discover_govee(timeout=3.0, hint_ips=None, on_found=None):
+    """Discover Govee bulbs on LAN via UDP broadcast scan. Returns list of IPs.
+    hint_ips: previously known IPs to unicast in addition to broadcast/ARP scan.
+    on_found: optional callback(count) called each time a new bulb is found.
+    Serialized via _discovery_lock to prevent port 4002 conflicts."""
+    SCAN_MSG = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}).encode()
+    found = []
+    if not _discovery_lock.acquire(timeout=5.0):
+        print("  Discovery skipped — another scan in progress.")
+        return found
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except AttributeError:
+            pass
+        sock.settimeout(0.3)
+        sock.bind(('', 4002))
+
+        # Broadcast on every interface (catches bulbs that respond to broadcast)
+        for src_ip, brd_ip in _iface_broadcasts():
+            try:
+                tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                if src_ip:
+                    tx.bind((src_ip, 0))
+                tx.sendto(SCAN_MSG, (brd_ip, 4001))
+                tx.close()
+            except OSError:
+                pass
+
+        # Unicast to ARP-cached LAN devices + previously known IPs
+        unicast_targets = set(_arp_ips())
+        if hint_ips:
+            unicast_targets.update(hint_ips)
+        for ip in unicast_targets:
+            try:
+                tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                tx.sendto(SCAN_MSG, (ip, 4001))
+                tx.close()
+            except OSError:
+                pass
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                data, addr = sock.recvfrom(4096)
+                try:
+                    ip = json.loads(data).get('msg', {}).get('data', {}).get('ip', addr[0])
+                except (json.JSONDecodeError, KeyError):
+                    ip = addr[0]
+                if ip not in found:
+                    found.append(ip)
+                    if on_found:
+                        on_found(len(found))
+            except socket.timeout:
+                pass  # keep polling until deadline
+        sock.close()
+    except OSError as e:
+        print("  Discovery error: {}".format(e))
+    finally:
+        _discovery_lock.release()
+    return found
+
+
+# ── Settings Persistence ───────────────────────────────────────────────────────
+
+SETTINGS_PATH = Path(__file__).parent / "settings.json"
+
+def load_settings():
+    """Load persisted light_map from disk."""
+    try:
+        return json.loads(SETTINGS_PATH.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+def save_settings(light_map):
+    """Persist light_map to disk in a background thread."""
+    def _write():
+        try:
+            SETTINGS_PATH.write_text(json.dumps({"light_map": light_map}, indent=2))
+        except OSError as e:
+            print(f"[settings] Save failed: {e}")
+    threading.Thread(target=_write, daemon=True).start()
+
+
+# ── Scene Engine ──────────────────────────────────────────────────────────────
+
+class SceneEngine:
+    RAINBOW_SECONDS = 20.0
+    RAINBOW_STEP = 0.12
+    BRIGHT_SCENES = frozenset({'strobe', 'white'})
+    # Location cascade: beat fractions per light (front/back/ocean).  Default idx=2 → 0.25 beats/light
+    SPEED_LOCATION = [1.0, 0.5, 0.25, 0.08]
+    SPEED_BEATS   = [16.0, 8.0, 4.0, 2.0]
+    SPEED_SPLIT   = [4.0, 2.0, 1.0, 0.5]
+    SPEED_CHASE   = [2.0, 1.0, 0.5, 0.25]
+    SPEED_SPARKLE = [12.0, 6.0, 3.0, 1.5]
+    SPEED_STROBE  = [4.0, 2.0, 1.0, 0.5]
+    SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
+    SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]
+    SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
+    DRIFT_STEPS   = [0.015, 0.035, 0.075, 0.15]   # hue per beat, slow→ultra
+
+    def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
+        self.virtual = virtual
+        self.real = real
+        self.tap = tap
+        self._stop = threading.Event()
+        self._scene_lock = threading.Lock()
+        self._thread = None
+        self.current = "off"
+        self.prev_scene = None
+        self.staged_color = (255, 255, 255)
+        self.live_color = (255, 255, 255)
+        self.scene_speeds = {}
+        self.scene_drifts = {}
+        self.beat_sync = False
+        self.phase_origin = time.time()
+        self.pending_scene = None
+        self._switch_timer = None
+        self.drift_amount = 0.5
+        self._drift_anchor_h = 0.0
+        self._drift_stop = threading.Event()
+        self._drift_thread = None
+        self._prev_staged = None
+        self._color_changed_at = None
+
+        # Light mapping
+        self.light_map = []            # ordered list of IPs by stage position
+        self.offline_indices = set()   # stage indices whose IP is not responding
+        self.requires_remap = False
+
+        # Calibration state (only valid while _mapping_active is True)
+        self._mapping_active = False
+        self._mapping_scanning = False
+        self._mapping_error = None     # "no_lights" or None
+        self._mapping_found_count = 0  # live count during scan
+        self._mapping_ips = []         # IPs discovered at mapping start
+        self._mapping_current = 0      # discovery index currently being assigned
+        self._mapping_assignments = [] # list of (disc_idx, stage_idx) tuples
+        self._mapping_assigned_positions = set()
+        self._mapping_old_map = []     # backup for cancel
+        self._mapping_stop = threading.Event()
+        self._mapping_thread = None
+
+    def _update_staged_color(self, r, g, b):
+        self._prev_staged = self.staged_color
+        self._color_changed_at = time.time()
+        self.staged_color = (int(r), int(g), int(b))
+        self._drift_anchor_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        self.live_color = self.staged_color
+
+    def set_drift(self, amount):
+        self.drift_amount = max(0.0, min(1.0, float(amount)))
+        if self.drift_amount == 0.0:
+            self._stop_drift()
+            self.live_color = self.staged_color
+        else:
+            self._restart_drift()
+
+    def _stop_drift(self):
+        if self._drift_thread and self._drift_thread.is_alive():
+            self._drift_stop.set()
+            self._drift_thread.join(timeout=1)
+        self._drift_stop.clear()
+        self._drift_thread = None
+
+    def _restart_drift(self):
+        self._stop_drift()
+        r, g, b = self.live_color
+        h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        self._drift_anchor_h = h
+        self._drift_thread = threading.Thread(target=self._drift_loop, daemon=True)
+        self._drift_thread.start()
+
+    def _drift_loop(self):
+        offset = 0.0
+        direction = random.choice([-1.0, 1.0])
+        while not self._drift_stop.is_set():
+            self._drift_stop.wait(self.tap.beat_seconds)
+            if self._drift_stop.is_set():
+                break
+            max_dev = self.drift_amount * 1.0
+            if max_dev < 0.001:
+                continue
+            speed = self.scene_speeds.get(self.current, 1)
+            step = self.DRIFT_STEPS[speed] * self.drift_amount * random.uniform(0.8, 1.2)
+            offset += step * direction
+            if abs(offset) >= max_dev:
+                offset = max_dev * (1.0 if offset > 0 else -1.0)
+                direction *= -1
+            elif random.random() < 0.15:
+                direction *= -1
+            new_h = (self._drift_anchor_h + offset) % 1.0
+            # Preserve staged_color's saturation and value — only drift the hue
+            _, s0, v0 = colorsys.rgb_to_hsv(
+                self.staged_color[0] / 255,
+                self.staged_color[1] / 255,
+                self.staged_color[2] / 255,
+            )
+            nr, ng, nb = colorsys.hsv_to_rgb(new_h, s0, v0)
+            self.live_color = (int(nr * 255), int(ng * 255), int(nb * 255))
+            self._apply_drift_to_scene(from_color_change=False)
+
+    def _apply_drift_to_scene(self, from_color_change=False):
+        if self.current == 'front':
+            self._paint_gradient(self._front(), *self.staged_color, *self.live_color)
+            for i in self._back():
+                self._set_light(i, 0, 0, 0, False)
+        elif self.current == 'back':
+            back = self._back() or self._front()
+            self._paint_gradient(back, *self.staged_color, *self.live_color)
+            off = set(back)
+            for i in range(self._n()):
+                if i not in off:
+                    self._set_light(i, 0, 0, 0, False)
+        elif self.current == 'center':
+            self._set_indices(self._center(), *self.live_color)
+        elif self.current in ('all', 'white'):
+            self._set_all(*self.live_color)
+        elif self.current == 'backfront' and from_color_change:
+            self._set_scene_locked('backfront')  # re-cascade with new color
+        # blackout is an animated loop — no push needed
+        # other animated scenes read live_color dynamically — no push needed
+
+    def _rollout_step(self):
+        """Half-beat step time for breathing/sequence entry cascades, min 50ms."""
+        return max(0.05, 0.5 * self.tap.beat_seconds)
+
+    def _scene_intro(self, indices, r, g, b, delay=0.035):
+        """Cascade lights on one-at-a-time, random L→R or R→L. Returns False if interrupted."""
+        ordered = indices[::random.choice([1, -1])]
+        for i in ordered:
+            if self._stop.is_set():
+                return False
+            self._set_light(i, r, g, b)
+            time.sleep(delay)
+        return True
+
+    def _paint_gradient(self, indices, cr, cg, cb, er, eg, eb):
+        """Gradient from center color (cr,cg,cb) to edge color (er,eg,eb)."""
+        n = len(indices)
+        for idx, light_idx in enumerate(indices):
+            center_f = (n - 1) / 2.0 if n > 1 else 0
+            t = abs(idx - center_f) / center_f if center_f > 0 else 0
+            self._set_light(light_idx,
+                int(cr + (er - cr) * t),
+                int(cg + (eg - cg) * t),
+                int(cb + (eb - cb) * t))
+
+    def _n(self):
+        return len(self.virtual._lights)
+
+    def _front(self):
+        n = self._n()
+        return list(range(n)) if n <= 5 else list(range(n // 2, n))
+
+    def _back(self):
+        n = self._n()
+        return [] if n <= 5 else list(range(0, n // 2))
+
+    def _center(self):
+        def center_slice(row, count):
+            if count <= 0 or not row:
+                return []
+            n = len(row)
+            # n and count share parity here (both even or both odd),
+            # so (n - count) is always even → exactly centered, zero bias.
+            start = (n - count) // 2
+            return row[start : start + count]
+
+        front_row = self._front()
+        back_row  = self._back()
+
+        # Per-row rule: even-length row → 2 center lights, odd-length → 1.
+        # n and count always share parity, guaranteeing a perfectly centered slice.
+        fc = 2 if len(front_row) % 2 == 0 else 1
+        if not back_row:
+            return center_slice(front_row, fc)
+        bc = 2 if len(back_row) % 2 == 0 else 1
+        return center_slice(front_row, fc) + center_slice(back_row, bc) or front_row[:1]
+
+    def _left(self):
+        n = self._n()
+        q = max(1, n // 4)
+        return list(range(0, q)) + list(range(n // 2, n // 2 + q))
+
+    def _right(self):
+        n = self._n()
+        q = max(1, n // 4)
+        return list(range(q, n // 2)) + list(range(n // 2 + q, n))
+
+    def _circle(self):
+        n = self._n()
+        front = list(range(n // 2, n))
+        back = list(range(n // 2 - 1, -1, -1))
+        return front + back
+
+    def _set_indices(self, indices, r, g, b, on=True):
+        """Set specific lights to color; turn off all others."""
+        on_set = set(indices)
+        for i in range(self._n()):
+            if i in on_set:
+                self._set_light(i, r, g, b, on)
+            else:
+                self._set_light(i, 0, 0, 0, False)
+
+    def _set_two_groups(self, group_a, ra, ga, ba, group_b, rb, gb, bb):
+        """Set two groups of lights to different colors; turn off any light in neither group."""
+        covered = set(group_a) | set(group_b)
+        for i in group_a:
+            self._set_light(i, ra, ga, ba)
+        for i in group_b:
+            self._set_light(i, rb, gb, bb)
+        for i in range(self._n()):
+            if i not in covered:
+                self._set_light(i, 0, 0, 0, False)
+
+    def _next_beat_wait(self, beat_s):
+        """Wait until the next multiple of beat_s from phase_origin.
+        Exits early if the scene stops or the speed for the current scene changes."""
+        elapsed = time.time() - self.phase_origin
+        wait = beat_s - (elapsed % beat_s)
+        if wait < 0.02:
+            wait += beat_s
+        deadline = time.time() + wait
+        initial_speed = self.scene_speeds.get(self.current, 1)
+        while time.time() < deadline:
+            if self._stop.is_set():
+                break
+            if self.scene_speeds.get(self.current, 1) != initial_speed:
+                break  # speed changed — apply on next iteration
+            self._stop.wait(min(0.05, deadline - time.time()))
+
+    def set_scene(self, name):
+        with self._scene_lock:
+            self._set_scene_locked(name)
+
+    def _set_scene_locked(self, name):
+        self.prev_scene = self.current
+        self._kill()
+        self.current = name
+        self.phase_origin = time.time()
+        r, g, b = self.staged_color
+
+        # Restore per-scene drift
+        saved_drift = self.scene_drifts.get(name, 0.5)
+        self.drift_amount = saved_drift
+        self.live_color = self.staged_color
+        if saved_drift > 0:
+            self._restart_drift()
+        else:
+            self._stop_drift()
+
+        # ── Static scenes ──────────────────────────────────────────────────
+        if name == "off":
+            self._set_all_reliable(0, 0, 0, on=False)
+        elif name in ("all", "white"):
+            self._set_all_reliable(r, g, b)
+            def _all_thread():
+                while not self._stop.is_set():
+                    rv, gv, bv = self.live_color
+                    self._set_all(rv, gv, bv)
+                    self._next_beat_wait(self.tap.beat_seconds)
+            self._start(_all_thread)
+        elif name == "blackout":
+            self._start(self._blackout_loop)
+        elif name == "front":
+            def _front_thread():
+                r2, g2, b2 = self.staged_color
+                # Snap back row off immediately, then cascade front on cleanly
+                for i in self._back():
+                    self._set_light(i, 0, 0, 0, False)
+                spd = self.scene_speeds.get('front', 2)
+                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
+                for i in self._front()[::random.choice([1, -1])]:
+                    if self._stop.is_set():
+                        return
+                    self._set_light(i, r2, g2, b2)
+                    time.sleep(step_t)
+                while not self._stop.is_set():
+                    self._stop.wait(0.5)
+            self._start(_front_thread)
+        elif name == "back":
+            def _back_thread():
+                back = self._back() or self._front()
+                r2, g2, b2 = self.staged_color
+                # Snap front row off immediately, then cascade back on cleanly
+                back_set = set(back)
+                for i in range(self._n()):
+                    if i not in back_set:
+                        self._set_light(i, 0, 0, 0, False)
+                spd = self.scene_speeds.get('back', 2)
+                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
+                for i in back[::random.choice([1, -1])]:
+                    if self._stop.is_set():
+                        return
+                    self._set_light(i, r2, g2, b2)
+                    time.sleep(step_t)
+                while not self._stop.is_set():
+                    self._stop.wait(0.5)
+            self._start(_back_thread)
+        elif name == "center":
+            def _center_thread():
+                r2, g2, b2 = self.staged_color
+                center = self._center()
+                center_set = set(center)
+                # Snap non-center lights off immediately, then cascade center on from both sides in
+                for i in range(self._n()):
+                    if i not in center_set:
+                        self._set_light(i, 0, 0, 0, False)
+                spd = self.scene_speeds.get('center', 2)
+                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd] * 2
+                # Build outside-in traversal: interleave left and right edges toward center
+                lo, hi = 0, len(center) - 1
+                outside_in = []
+                while lo <= hi:
+                    outside_in.append(center[lo])
+                    if lo != hi:
+                        outside_in.append(center[hi])
+                    lo += 1; hi -= 1
+                for i in outside_in:
+                    if self._stop.is_set():
+                        return
+                    self._set_light(i, r2, g2, b2)
+                    time.sleep(step_t)
+                center_set = set(center)
+                while not self._stop.is_set():
+                    rv, gv, bv = self.live_color
+                    self._set_indices(center, rv, gv, bv)
+                    self._next_beat_wait(self.tap.beat_seconds)
+            self._start(_center_thread)
+
+        # ── Animated scenes ────────────────────────────────────────────────
+        elif name == "split":
+            self._start(lambda: self._split_loop(r, g, b))
+        elif name == "rainbow":
+            self._start(lambda: self._rainbow_loop(r, g, b))
+        elif name == "alternate":
+            self._start(lambda: self._alternate_loop(r, g, b))
+        elif name == "backfront":
+            def _ocean_thread():
+                front = self._front()
+                back  = self._back() or self._front()
+                HUE_SPREAD = 0.15   # ±0.075 hue across each row
+                DIM_BASE   = 0.30   # minimum brightness fraction
+
+                def _spread_colors(row, h, s, v, v_scale):
+                    n_r = max(len(row) - 1, 1)
+                    out = []
+                    for idx, light in enumerate(row):
+                        hue = (h + (idx / n_r - 0.5) * HUE_SPREAD) % 1.0
+                        r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * v_scale)
+                        out.append((light, int(r2 * 255), int(g2 * 255), int(b2 * 255)))
+                    return out
+
+                def _cascade(r, g, b):
+                    spd = self.scene_speeds.get('backfront', 2)
+                    step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
+                    h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+                    direction = random.choice([1, -1])
+                    # Cascade back row at dim brightness, then front at full
+                    for light, r2, g2, b2 in _spread_colors(back, h, s, v, DIM_BASE)[::direction]:
+                        if self._stop.is_set():
+                            return
+                        self._set_light(light, r2, g2, b2)
+                        time.sleep(step_t)
+                    for light, r2, g2, b2 in _spread_colors(front, h, s, v, 1.0)[::direction]:
+                        if self._stop.is_set():
+                            return
+                        self._set_light(light, r2, g2, b2)
+                        time.sleep(step_t)
+
+                # Pause drift so every light in the cascade gets the same color.
+                self._stop_drift()
+                r0, g0, b0 = self.live_color
+                _cascade(r0, g0, b0)
+                if self.drift_amount > 0:
+                    self._restart_drift()
+
+                # Smooth sine-wave oscillation: front and back trade brightness
+                # continuously. phase=0 → front full, back dim; phase=0.5 → swap.
+                phase = 0.0
+                prev_t = time.time()
+                while not self._stop.is_set():
+                    now = time.time()
+                    speed = self.scene_speeds.get('backfront', 1)
+                    beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
+                    phase = (phase + (now - prev_t) / beat_s) % 1.0
+                    prev_t = now
+
+                    rv, gv, bv = self.live_color
+                    h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+                    swing = 1.0 - DIM_BASE
+                    front_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase + math.pi / 2))
+                    back_v  = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase - math.pi / 2))
+
+                    spread = 0.15 + self.drift_amount * 0.45
+                    for row, row_v in ((front, front_v), (back, back_v)):
+                        n_r = max(len(row) - 1, 1)
+                        for idx, light in enumerate(row):
+                            hue = (h + (idx / n_r - 0.5) * spread) % 1.0
+                            r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
+                            self._set_light(light, int(r2 * 255), int(g2 * 255), int(b2 * 255))
+                    time.sleep(0.04)   # ~25 fps
+            self._start(_ocean_thread)
+        elif name == "pulse":
+            self._start(lambda: self._pulse_loop(r, g, b))
+        elif name == "chase":
+            self._start(lambda: self._chase_loop(r, g, b))
+        elif name == "sparkle":
+            self._start(lambda: self._sparkle_loop(r, g, b))
+        elif name == "shift":
+            self._start(lambda: self._shift_loop(r, g, b))
+        elif name == "disco":
+            self._start(lambda: self._disco_loop(r, g, b))
+        elif name == "strobe":
+            self._start(self._strobe_loop)
+
+    def request_scene(self, name):
+        if not self.beat_sync:
+            self.set_scene(name)
+            return
+        if self._switch_timer:
+            self._switch_timer.cancel()
+        self.pending_scene = name
+        measure_s = self.tap.beat_seconds * 4
+        elapsed = time.time() - self.phase_origin
+        wait = measure_s - (elapsed % measure_s)
+        self._switch_timer = threading.Timer(wait, self._apply_pending)
+        self._switch_timer.daemon = True
+        self._switch_timer.start()
+
+    def _apply_pending(self):
+        if self.pending_scene:
+            self.set_scene(self.pending_scene)
+            self.pending_scene = None
+
+    def _set_light(self, index, r, g, b, on=True):
+        self.virtual.set_light(index, r, g, b, on)
+        if self.real:
+            self.real.set_light(index, r, g, b, on)
+
+    def _set_all(self, r, g, b, on=True):
+        self.virtual.set_all(r, g, b, on)
+        if self.real:
+            self.real.set_all(r, g, b, on)
+
+    def _set_all_reliable(self, r, g, b, on=True):
+        """Send twice with a short gap — for commands where a missed packet is visible."""
+        self._set_all(r, g, b, on)
+        time.sleep(0.015)
+        self._set_all(r, g, b, on)
+
+    def _kill(self):
+        if self._thread and self._thread.is_alive():
+            self._stop.set()
+            self._thread.join(timeout=2)
+        self._stop.clear()
+
+    def _start(self, fn):
+        self._thread = threading.Thread(target=fn, daemon=True)
+        self._thread.start()
+
+    def _rainbow_loop(self, r, g, b):
+        n = self._n()
+        start_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        WAVE_SWEEP_S = 12.0
+        wave_pos = 0.0   # initialized before rollout so entry matches main loop
+        wave_dir = 1.0
+
+        # Cascade entry — each light lit at its actual wave brightness so
+        # the rollout color matches what the main loop will immediately show.
+        step_t = self._rollout_step()
+        order = list(range(n))
+        if random.choice([True, False]):
+            order.reverse()
+        for light_i in order:
+            if self._stop.is_set():
+                return
+            hue = (start_h + light_i / max(n, 1) * 0.3) % 1.0
+            rv2, gv2, bv2 = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+            x = light_i / max(n - 1, 1)
+            dist = abs(x - wave_pos)
+            wb = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
+            min_v = 0.30 + self.drift_amount * 0.50   # drift=0→30% floor, drift=1→80% floor
+            value = min_v + (1.0 - min_v) * wb
+            self._set_light(light_i, int(rv2 * 255 * value), int(gv2 * 255 * value), int(bv2 * 255 * value))
+            time.sleep(step_t)
+
+        phase = 0.0
+        prev_t = time.time()
+        while not self._stop.is_set():
+            speed = self.scene_speeds.get('rainbow', 1)
+            cycle_s = self.SPEED_RAINBOW[speed]
+            now = time.time()
+            dt = now - prev_t
+            phase = (phase + dt / cycle_s) % 1.0
+            prev_t = now
+
+            # Always advance wave — drift_amount just scales its depth.
+            # This makes changing drift smooth (no abrupt brightness jump).
+            wave_pos += wave_dir * dt / WAVE_SWEEP_S
+            if wave_pos >= 1.0:
+                wave_pos = 1.0; wave_dir = -1.0
+            elif wave_pos <= 0.0:
+                wave_pos = 0.0; wave_dir = 1.0
+
+            for i in range(n):
+                light_phase = (phase + i / max(n, 1) * 0.3) % 1.0
+                hue = (start_h + light_phase) % 1.0
+                rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+                x = i / max(n - 1, 1)
+                dist = abs(x - wave_pos)
+                wave_brightness = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
+                min_v = 0.30 + self.drift_amount * 0.50   # drift=0→30% floor, drift=1→80% floor
+                value = min_v + (1.0 - min_v) * wave_brightness
+                self._set_light(i,
+                    int(rv * 255 * value),
+                    int(gv * 255 * value),
+                    int(bv * 255 * value))
+
+            self._stop.wait(self.RAINBOW_STEP)
+
+    def _alternate_loop(self, r, g, b):
+        n = self._n()
+        even = list(range(0, n, 2))
+        odd  = list(range(1, n, 2))
+        # Cascade entry: each light gets its initial phase-0 value
+        step_t = self._rollout_step()
+        r, g, b = self.staged_color
+        for i in range(n):
+            if self._stop.is_set():
+                return
+            if i % 2 == 0:
+                self._set_light(i, r, g, b)
+            else:
+                self._set_light(i, 179, 179, 179)
+            time.sleep(step_t)
+        phase = 0
+        while not self._stop.is_set():
+            speed = self.scene_speeds.get('alternate', 1)
+            beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
+            if phase % 2 == 0:
+                r, g, b = self.live_color   # new color at start of each 2-beat cycle
+            if phase % 2 == 0:
+                self._set_two_groups(even, r, g, b, odd, 179, 179, 179)
+            else:
+                self._set_two_groups(odd, r, g, b, even, 179, 179, 179)
+            phase += 1
+            self._next_beat_wait(beat_s)
+
+    def _split_loop(self, r, g, b):
+        front = self._front()
+        back  = self._back() or self._front()
+        all_lights = front + back   # L→R across front, then L→R across back
+        n = len(all_lights)
+        if n == 0:
+            return
+        period = 2 * n
+        rv, gv, bv = self.live_color
+
+        # Entry rollout: sweep primary color across all lights before starting ping-pong
+        step_t = self._rollout_step()
+        for light_idx in all_lights:
+            if self._stop.is_set():
+                return
+            self._set_light(light_idx, rv, gv, bv)
+            time.sleep(step_t)
+
+        step = n  # ping-pong starts at full-color position (boundary=n)
+
+        while not self._stop.is_set():
+            speed = self.scene_speeds.get('split', 1)
+            beat_s = self.tap.beat_seconds * self.SPEED_SPLIT[speed]
+
+            # Pick up new color only at cycle boundary
+            pos = step % period
+            if pos == 0:
+                rv, gv, bv = self.live_color
+
+            boundary = pos if pos <= n else period - pos
+
+            for j, light_idx in enumerate(all_lights):
+                if j < boundary:
+                    self._set_light(light_idx, rv, gv, bv)
+                else:
+                    self._set_light(light_idx, 128, 128, 128)
+
+            step += 1
+            self._next_beat_wait(beat_s)
+
+    def _pulse_loop(self, r, g, b):
+        STEPS = 20
+        MIN_V = 0.5
+        front_row = self._front()
+        back_row  = self._back()
+        max_pairs = max(
+            (len(front_row) + 1) // 2,
+            (len(back_row)  + 1) // 2 if back_row else 0,
+        )
+
+        def _run_intro(color):
+            r0, g0, b0 = color
+            dim_r = max(1, int(r0 * MIN_V))
+            dim_g = max(1, int(g0 * MIN_V))
+            dim_b = max(1, int(b0 * MIN_V))
+            step_t = self._rollout_step()
+            for pair_i in range(max_pairs):
+                if self._stop.is_set():
+                    return False
+                for row in ([front_row] + ([back_row] if back_row else [])):
+                    lo, hi = pair_i, len(row) - 1 - pair_i
+                    if lo > hi:
+                        continue
+                    self._set_light(row[lo], dim_r, dim_g, dim_b)
+                    if lo != hi:
+                        self._set_light(row[hi], dim_r, dim_g, dim_b)
+                time.sleep(step_t)
+            return True
+
+        last_color = self.staged_color
+        if not _run_intro(last_color):
+            return
+
+        while not self._stop.is_set():
+            cur = self.staged_color
+            if cur != last_color:
+                last_color = cur
+                if not _run_intro(cur):
+                    return
+
+            speed = self.scene_speeds.get('pulse', 1)
+            half = self.tap.beat_seconds * self.SPEED_PULSE[speed] / 2
+            step_time = max(0.01, half / STEPS)
+            for s in range(STEPS + 1):
+                if self._stop.is_set():
+                    return
+                rv, gv, bv = self.live_color
+                v = MIN_V + (1.0 - MIN_V) * s / STEPS
+                self._set_all(int(rv * v), int(gv * v), int(bv * v))
+                self._stop.wait(step_time)
+            for s in range(STEPS - 1, -1, -1):
+                if self._stop.is_set():
+                    return
+                rv, gv, bv = self.live_color
+                v = MIN_V + (1.0 - MIN_V) * s / STEPS
+                self._set_all(int(rv * v), int(gv * v), int(bv * v))
+                self._stop.wait(step_time)
+
+    def _chase_loop(self, r, g, b):
+        n = self._n()
+        forward  = list(range(n))
+        backward = list(range(n - 1, -1, -1))
+        circle   = self._circle()
+        bounce   = list(range(n)) + list(range(n - 2, 0, -1))
+        patterns = [forward, backward, circle, bounce]
+        pat_idx = random.choice([0, 1])   # 50% chance to start L→R vs R→L
+        step = 0
+        history = []   # list of {pos1, pos2} sets, oldest first, max 3 entries
+
+        r, g, b = self.live_color   # snapshot per pattern traversal, not per beat
+
+        while not self._stop.is_set():
+            speed = self.scene_speeds.get('chase', 1)
+            pat = patterns[pat_idx % len(patterns)]
+            L = len(pat)
+            pos1 = pat[step % L]
+            pos2 = pat[(step + L // 2) % L]
+            head_set = {pos1, pos2}
+
+            # trail_depth: always ≥1; second ghost appears above ~60% drift.
+            # first_ghost_factor: 0.2 at drift=0 (40% of max), 0.5 at drift=1.
+            trail_depth = min(2, 1 + int(self.drift_amount * 1.5))
+            first_ghost_factor = 0.2 + self.drift_amount * 0.3
+            lit = head_set.copy()
+            for age, hist in enumerate(reversed(history)):   # 0 = most recent
+                factor = first_ghost_factor * (0.5 ** age)
+                for p in hist:
+                    if p in lit:
+                        continue
+                    if age < trail_depth:
+                        self._set_light(p, max(1, int(r * factor)), max(1, int(g * factor)), max(1, int(b * factor)))
+                        lit.add(p)
+                    else:
+                        self._set_light(p, 25, 25, 25)
+
+            self._set_light(pos1, r, g, b)
+            self._set_light(pos2, r, g, b)
+
+            history.append(head_set)
+            if len(history) > 3:
+                history.pop(0)
+
+            step += 1
+            if step >= L:
+                step = 0
+                pat_idx += 1
+                r, g, b = self.live_color   # pick up new color at pattern boundary
+            self._next_beat_wait(self.tap.beat_seconds * self.SPEED_CHASE[speed])
+
+    def _sparkle_loop(self, r, g, b):
+        n = self._n()
+        # Build center-outward traversal order once (n doesn't change mid-scene)
+        lo, hi = (n - 1) // 2, n // 2
+        order, seen = [], set()
+        while len(order) < n:
+            for idx in (lo, hi):
+                if 0 <= idx < n and idx not in seen:
+                    order.append(idx)
+                    seen.add(idx)
+            lo -= 1
+            hi += 1
+        while not self._stop.is_set():
+            r, g, b = self.live_color
+            br, bg, bb = max(1, r // 4), max(1, g // 4), max(1, b // 4)
+            speed = self.scene_speeds.get('sparkle', 1)
+            step_time = self.SPEED_SPARKLE[speed] / (n * 2)
+            for i in order:
+                if self._stop.is_set():
+                    return
+                self._set_light(i, r, g, b)
+                self._stop.wait(step_time)
+            for i in order:
+                if self._stop.is_set():
+                    return
+                self._set_light(i, br, bg, bb)
+                self._stop.wait(step_time)
+
+    def _shift_loop(self, r, g, b):
+        front = self._front()
+        back  = self._back()
+        r, g, b = self.staged_color
+        step_t = self._rollout_step()
+        step = 0
+
+        if back:
+            # Vertical column stripes across the stage.
+            # Use max so asymmetric rows (9 lights: 5 front, 4 back) are all covered.
+            n_cols = max(len(front), len(back))
+            dr, dg, db = max(1, r // 2), max(1, g // 2), max(1, b // 2)
+            # Cascade entry: set columns one by one at step=0 state
+            for ci in range(n_cols):
+                if self._stop.is_set():
+                    return
+                bright = ci % 2 == 0
+                if ci < len(front):
+                    self._set_light(front[ci], r if bright else dr, g if bright else dg, b if bright else db)
+                if ci < len(back):
+                    self._set_light(back[ci],  r if bright else dr, g if bright else dg, b if bright else db)
+                time.sleep(step_t)
+            while not self._stop.is_set():
+                r, g, b = self.live_color
+                dr, dg, db = max(1, r // 2), max(1, g // 2), max(1, b // 2)
+                speed = self.scene_speeds.get('shift', 1)
+                step += 1
+                # (ci + step) % 2 always gives clean alternation regardless of column count
+                for ci in range(n_cols):
+                    bright = (ci + step) % 2 == 0
+                    if ci < len(front):
+                        self._set_light(front[ci], r if bright else dr, g if bright else dg, b if bright else db)
+                    if ci < len(back):
+                        self._set_light(back[ci],  r if bright else dr, g if bright else dg, b if bright else db)
+                self._next_beat_wait(self.tap.beat_seconds * self.SPEED_BEATS[speed])
+        else:
+            # Single row: same modular approach
+            n = self._n()
+            dr, dg, db = max(1, r // 2), max(1, g // 2), max(1, b // 2)
+            for i in range(n):
+                if self._stop.is_set():
+                    return
+                bright = i % 2 == 0
+                self._set_light(i, r if bright else dr, g if bright else dg, b if bright else db)
+                time.sleep(step_t)
+            while not self._stop.is_set():
+                r, g, b = self.live_color
+                dr, dg, db = max(1, r // 2), max(1, g // 2), max(1, b // 2)
+                speed = self.scene_speeds.get('shift', 1)
+                step += 1
+                for i in range(n):
+                    bright = (i + step) % 2 == 0
+                    self._set_light(i, r if bright else dr, g if bright else dg, b if bright else db)
+                self._next_beat_wait(self.tap.beat_seconds * self.SPEED_BEATS[speed])
+
+    def _disco_loop(self, r, g, b):
+        n = self._n()
+        idx = 0
+        light_hues = [None] * n
+
+        # Cascade on entry: lights come on one-by-one in random order with disco hues
+        h0, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        variation = 0.1 + self.drift_amount * 0.4
+        entry_order = list(range(n))
+        random.shuffle(entry_order)
+        for i in entry_order:
+            if self._stop.is_set():
+                return
+            hue = (h0 + random.uniform(-variation, variation)) % 1.0
+            v = 0.50 + self.drift_amount * 0.50   # drift=0→50%, drift=1→100%
+            dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, v)
+            self._set_light(i, int(dr * 255), int(dg * 255), int(db * 255))
+            light_hues[i] = hue
+            time.sleep(self._rollout_step())
+
+        while not self._stop.is_set():
+            r, g, b = self.live_color
+            h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            speed = self.scene_speeds.get('disco', 1)
+            changes_per_beat = self.SPEED_DISCO[speed]
+            interval = self.tap.beat_seconds / changes_per_beat
+            variation = 0.1 + self.drift_amount * 0.4
+            target = idx % n
+            cur_hue = light_hues[target]
+            for _ in range(20):
+                hue = (h + random.uniform(-variation, variation)) % 1.0
+                if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.08:
+                    break
+            light_hues[target] = hue
+            v = 0.50 + self.drift_amount * 0.50   # drift=0→50%, drift=1→100%
+            dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, v)
+            self._set_light(target, int(dr * 255), int(dg * 255), int(db * 255))
+            idx += 1
+            self._stop.wait(interval)
+
+    def _blackout_loop(self):
+        """~10% of staged color — dim glow. Resent every 2s for UDP reliability."""
+        while not self._stop.is_set():
+            r, g, b = self.staged_color
+            self._set_all_reliable(max(6, r * 10 // 100), max(6, g * 10 // 100), max(6, b * 10 // 100))
+            self._stop.wait(2.0)
+
+    def _strobe_loop(self):
+        on = True
+        while not self._stop.is_set():
+            r, g, b = self.live_color
+            speed = self.scene_speeds.get('strobe', 1)
+            half = self.tap.beat_seconds * self.SPEED_STROBE[speed] / 2
+            if on:
+                self._set_all_reliable(r, g, b)
+            else:
+                self._set_all_reliable(0, 0, 0, on=False)
+            on = not on
+            self._stop.wait(max(0, half - 0.015))
+
+    # ── Calibration Mapping ───────────────────────────────────────────────────
+
+    def start_mapping(self):
+        if self._mapping_active or self._mapping_scanning:
+            return  # already in progress — ignore double-tap
+        self._mapping_old_map = list(self.light_map)
+        self._mapping_error = None
+        self._mapping_scanning = True
+        # Reset immediately so stale values from last session don't show during scan
+        self._mapping_ips = []
+        self._mapping_current = 0
+        self._mapping_assignments = []
+        self._mapping_assigned_positions = set()
+        self._mapping_found_count = 0
+        print("[Map] Starting calibration — scanning...")
+
+        def _do_start():
+            self._mapping_found_count = 0
+            def _on_found(count):
+                self._mapping_found_count = count
+            discovered = discover_govee(timeout=3.0,
+                                        hint_ips=list(self.light_map),
+                                        on_found=_on_found)
+            self._mapping_scanning = False
+            if not discovered:
+                print("[Map] No lights found for calibration.")
+                self._mapping_error = "no_lights"
+                return
+            self._mapping_error = None
+            self._mapping_ips = discovered
+            self._mapping_current = 0
+            self._mapping_assignments = []
+            self._mapping_assigned_positions = set()
+            self._mapping_active = True
+            print(f"[Map] Found {len(discovered)} light(s)")
+            self.set_scene("off")
+            time.sleep(0.1)
+            self._light_mapping_bulb(0)
+
+        threading.Thread(target=_do_start, daemon=True).start()
+
+    def _stop_mapping_loop(self):
+        self._mapping_stop.set()
+        if self._mapping_thread and self._mapping_thread.is_alive():
+            self._mapping_thread.join(timeout=2)
+        self._mapping_stop.clear()
+        self._mapping_thread = None
+
+    def _light_mapping_bulb(self, disc_idx):
+        """Continuous loop: active light = bright white, all others = near-black."""
+        self._stop_mapping_loop()
+        ips = list(self._mapping_ips)
+        if disc_idx >= len(ips):
+            return
+
+        n = len(ips)
+        self.virtual.resize(n)
+        for i in range(n):
+            if i == disc_idx:
+                self.virtual.set_light(i, 200, 200, 200)
+            else:
+                self.virtual.set_light(i, 0, 0, 0, on=False)
+
+        DIM = json.dumps({"msg": {"cmd": "colorwc", "data": {
+            "color": {"r": 1, "g": 1, "b": 1}, "colorTemInKelvin": 0,
+        }}}).encode()
+        BRIGHT = json.dumps({"msg": {"cmd": "colorwc", "data": {
+            "color": {"r": 200, "g": 200, "b": 200}, "colorTemInKelvin": 0,
+        }}}).encode()
+
+        def _loop():
+            while not self._mapping_stop.is_set():
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    for i, ip in enumerate(ips):
+                        s.sendto(BRIGHT if i == disc_idx else DIM, (ip, GoveeDriver.PORT))
+                finally:
+                    s.close()
+                self._mapping_stop.wait(0.6)
+
+        self._mapping_thread = threading.Thread(target=_loop, daemon=True)
+        self._mapping_thread.start()
+
+    def assign_mapping_position(self, stage_idx):
+        if not self._mapping_active:
+            return
+        if stage_idx in self._mapping_assigned_positions:
+            return
+        disc_idx = self._mapping_current
+        self._mapping_assignments.append((disc_idx, stage_idx))
+        self._mapping_assigned_positions.add(stage_idx)
+        self._mapping_current += 1
+        if self._mapping_current >= len(self._mapping_ips):
+            self._finish_mapping()
+        else:
+            self._light_mapping_bulb(self._mapping_current)
+
+    def skip_mapping_bulb(self):
+        if not self._mapping_active:
+            return
+        self._mapping_current += 1
+        if self._mapping_current >= len(self._mapping_ips):
+            self._finish_mapping()
+        else:
+            self._light_mapping_bulb(self._mapping_current)
+
+    def retry_mapping_bulb(self):
+        if not self._mapping_active:
+            return
+        self._light_mapping_bulb(self._mapping_current)
+
+    def undo_mapping(self):
+        if not self._mapping_active:
+            return
+        if not self._mapping_assignments:
+            self.cancel_mapping()
+            return
+        disc_idx, stage_idx = self._mapping_assignments.pop()
+        self._mapping_assigned_positions.discard(stage_idx)
+        self._mapping_current = disc_idx
+        self._light_mapping_bulb(disc_idx)
+
+    def cancel_mapping(self):
+        self._stop_mapping_loop()
+        self._mapping_active = False
+        self._mapping_scanning = False
+        self._mapping_error = None
+        self.light_map = list(self._mapping_old_map)
+        if self.light_map:
+            self.real = GoveeDriver(self.light_map)
+            self.virtual.resize(len(self.light_map))
+        self.requires_remap = False
+        self.set_scene("blackout")
+
+    def _finish_mapping(self):
+        N = len(self._mapping_ips)
+        new_map = [None] * N
+        for disc_idx, stage_idx in self._mapping_assignments:
+            if 0 <= stage_idx < N:
+                new_map[stage_idx] = self._mapping_ips[disc_idx]
+        # Fill unassigned slots (skipped lights) with remaining entries
+        assigned_disc = {d for d, _ in self._mapping_assignments}
+        unassigned = [e for i, e in enumerate(self._mapping_ips) if i not in assigned_disc]
+        j = 0
+        for i in range(N):
+            if new_map[i] is None and j < len(unassigned):
+                new_map[i] = unassigned[j]; j += 1
+        new_map = [e for e in new_map if e is not None]
+
+        self._stop_mapping_loop()
+        self.light_map = new_map
+        self.real = GoveeDriver(new_map)
+        self.virtual.resize(len(new_map))
+        self.offline_indices = set()
+        self.requires_remap = False
+        self._mapping_active = False
+        save_settings(new_map)
+        print(f"[Map] Mapping complete: {new_map}")
+
+        self.set_scene("disco")
+        beat_s = self.tap.beat_seconds
+
+        def _end_disco():
+            time.sleep(64 * beat_s)
+            if self.current == "disco":
+                self.set_scene("blackout")
+        threading.Thread(target=_end_disco, daemon=True).start()
+
+
+# ── HTTP Server ───────────────────────────────────────────────────────────────
+
+def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
+    ui_file = Path(__file__).parent / "ui" / "index.html"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/":
+                self._file(ui_file, "text/html")
+            elif self.path == "/discover":
+                ips = discover_govee(timeout=3.0)
+                if ips:
+                    engine.real = GoveeDriver(ips)
+                    engine.real.set_all(255, 255, 255)
+                    print(f"Discovered Govee bulbs: {ips}")
+                self._json({"discovered": ips, "connected": bool(ips)})
+            elif self.path == "/state":
+                sc = engine.staged_color
+                self._json({
+                    "scene": engine.current,
+                    "bpm": round(tap.bpm, 1),
+                    "lights": engine.virtual.state(),
+                    "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
+                    "speeds": engine.scene_speeds,
+                    "scene_drifts": engine.scene_drifts,
+                    "beat_sync": engine.beat_sync,
+                    "drift": engine.drift_amount,
+                    "phase_origin": engine.phase_origin,
+                    "live_color": {"r": engine.live_color[0], "g": engine.live_color[1], "b": engine.live_color[2]},
+                    "bulb_count": len(engine.real.bulb_ips) if engine.real else 0,
+                    "offline": list(engine.offline_indices),
+                    "mapping": {
+                        "active": engine._mapping_active,
+                        "scanning": engine._mapping_scanning,
+                        "found_count": engine._mapping_found_count,
+                        "error": engine._mapping_error,
+                        "current": engine._mapping_current,
+                        "total": len(engine._mapping_ips),
+                        "assigned_positions": list(engine._mapping_assigned_positions),
+                        "requires_remap": engine.requires_remap,
+                    },
+                })
+            else:
+                self.send_response(404); self.end_headers()
+
+        def do_POST(self):
+            if self.path.startswith("/scene/"):
+                name = self.path[len("/scene/"):]
+                engine.request_scene(name)
+                self._json({
+                    "scene": name if engine.beat_sync else engine.current,
+                    "bpm": round(tap.bpm, 1),
+                    "lights": engine.virtual.state(),
+                    "drift": engine.drift_amount,
+                })
+            elif self.path == "/tap":
+                bpm = tap.tap()
+                engine.phase_origin = tap.first_tap
+                self._json({"bpm": bpm})
+            elif self.path == "/color":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                engine._update_staged_color(body["r"], body["g"], body["b"])
+                engine._apply_drift_to_scene(from_color_change=True)
+                sc = engine.staged_color
+                self._json({"staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]}})
+            elif self.path == "/speed":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                engine.scene_speeds[body["scene"]] = int(body["speed"])
+                self._json({"speeds": engine.scene_speeds})
+            elif self.path == "/settings":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                if "beat_sync" in body:
+                    engine.beat_sync = bool(body["beat_sync"])
+                self._json({"beat_sync": engine.beat_sync})
+            elif self.path == "/drift":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                amount = float(body["amount"])
+                engine.scene_drifts[engine.current] = amount
+                engine.set_drift(amount)
+                self._json({"drift": engine.drift_amount})
+            elif self.path == "/mapping/start":
+                engine.start_mapping()
+                self._json({"mapping": "starting"})
+            elif self.path == "/mapping/assign":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                engine.assign_mapping_position(int(body["index"]))
+                self._json({"ok": True})
+            elif self.path == "/mapping/skip":
+                engine.skip_mapping_bulb()
+                self._json({"ok": True})
+            elif self.path == "/mapping/retry":
+                engine.retry_mapping_bulb()
+                self._json({"ok": True})
+            elif self.path == "/mapping/undo":
+                engine.undo_mapping()
+                self._json({"ok": True})
+            elif self.path == "/mapping/cancel":
+                engine.cancel_mapping()
+                self._json({"ok": True})
+            else:
+                self.send_response(404); self.end_headers()
+
+        def _json(self, data):
+            body = json.dumps(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", len(body))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _file(self, path, mime):
+            body = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", len(body))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            pass  # silence request logs
+
+    return Handler
+
+
+def _kill_port(port):
+    """Kill any process already listening on `port`. Uses netstat (busybox-compatible)."""
+    try:
+        out = subprocess.check_output(
+            ["netstat", "-tlnp"],
+            universal_newlines=True,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            if f":{port} " not in line and f":{port}\t" not in line:
+                continue
+            parts = line.split()
+            if not parts:
+                continue
+            pid_field = parts[-1]
+            if '/' not in pid_field:
+                continue
+            pid = int(pid_field.split('/')[0])
+            if pid == os.getpid():
+                continue
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(0.5)
+    except (subprocess.CalledProcessError, FileNotFoundError, ValueError, OSError):
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bulbs", default="",
+                    help="Comma-separated real bulb IPs (omit for auto-discovery)")
+    ap.add_argument("--lights", type=int, default=8,
+                    help="Number of virtual lights (default: 8)")
+    ap.add_argument("--port", type=int, default=9000)
+    ap.add_argument("--discover", action="store_true",
+                    help="Scan for Govee bulbs, print their IPs, and exit")
+    args = ap.parse_args()
+
+    if args.discover:
+        print("Scanning for Govee bulbs (3s)...")
+        ips = discover_govee(timeout=3.0)
+        if ips:
+            print(f"Found {len(ips)} bulb(s):")
+            for ip in ips:
+                print(f"  {ip}")
+        else:
+            print("No Govee bulbs found.")
+        return
+
+    virtual = VirtualDriver(n=args.lights)
+    tap = TapTempo()
+
+    if args.bulbs:
+        ips = [ip.strip() for ip in args.bulbs.split(",") if ip.strip()]
+        real = GoveeDriver(ips)
+        real.set_all(255, 255, 255)
+        mode = f"sim + {args.bulbs}"
+    else:
+        real = None
+        mode = "sim only"
+
+    engine = SceneEngine(virtual, real, tap)
+    settings = load_settings()
+    saved_map = settings.get("light_map", [])
+
+    def _play_startup_disco():
+        engine.set_scene("disco")
+        beat_s = engine.tap.beat_seconds
+
+        def _finish_disco():
+            time.sleep(64 * beat_s)
+            if engine.current == "disco":
+                engine.set_scene("blackout")
+        threading.Thread(target=_finish_disco, daemon=True).start()
+
+    def _start_health_monitor():
+        def _monitor():
+            while True:
+                time.sleep(30)
+                if not engine.light_map:
+                    continue
+                found_set = set(discover_govee(timeout=3.0))
+                new_offline = {i for i, ip in enumerate(engine.light_map) if ip not in found_set}
+                if new_offline != engine.offline_indices:
+                    for i in new_offline - engine.offline_indices:
+                        print(f"[Health] Light {i} ({engine.light_map[i]}) went offline.")
+                    for i in engine.offline_indices - new_offline:
+                        print(f"[Health] Light {i} ({engine.light_map[i]}) back online.")
+                    engine.offline_indices = new_offline
+        threading.Thread(target=_monitor, daemon=True).start()
+
+    if not args.bulbs:
+        def _startup_sequence():
+            print("\n[Govee] Scanning for bulbs on LAN (3s)...")
+            discovered = discover_govee(timeout=3.0)
+            print(f"[Govee] Found {len(discovered)} bulb(s): {discovered or 'none'}")
+
+            if not discovered:
+                if saved_map:
+                    engine.light_map = list(saved_map)
+                    engine.virtual.resize(len(saved_map))
+                    print("[Govee] No bulbs found — simulation mode with saved map.")
+                    _play_startup_disco()
+                else:
+                    engine.virtual.resize(args.lights)
+                    print("[Govee] No bulbs found — simulation mode.")
+                return
+
+            if saved_map and len(discovered) > len(saved_map):
+                engine.requires_remap = True
+                engine.light_map = list(saved_map)
+                engine.real = GoveeDriver(saved_map)
+                engine.virtual.resize(len(saved_map))
+                print(f"[Govee] {len(discovered)} lights found but map has {len(saved_map)} — remap required.")
+                return
+
+            if saved_map:
+                engine.light_map = list(saved_map)
+                engine.offline_indices = {i for i, ip in enumerate(saved_map) if ip not in set(discovered)}
+            else:
+                engine.light_map = list(discovered)
+
+            engine.real = GoveeDriver(engine.light_map)
+            engine.virtual.resize(len(engine.light_map))
+            print(f"[Govee] Connected — {len(engine.light_map)} light(s) mapped.")
+            _play_startup_disco()
+            _start_health_monitor()
+
+        threading.Thread(target=_startup_sequence, daemon=True).start()
+
+    _kill_port(args.port)
+
+    try:
+        _s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        _s.connect(("8.8.8.8", 80))
+        lan_ip = _s.getsockname()[0]
+        _s.close()
+    except OSError:
+        lan_ip = "127.0.0.1"
+    hostname = socket.gethostname()
+    lan_url  = f"http://{lan_ip}:{args.port}"
+    mdns_url = f"http://{hostname}.local:{args.port}"
+    print(f"\nStage Lighting  [{mode}]")
+    print(f"  LAN:   {lan_url}")
+    print(f"  mDNS:  {mdns_url}  ← use this on iPad\n")
+    if webbrowser:
+        threading.Timer(0.5, lambda: webbrowser.open(lan_url)).start()
+
+    handler = make_handler(engine, virtual, tap)
+    for _attempt in range(10):
+        try:
+            server = HTTPServer(("", args.port), handler)
+            break
+        except OSError:
+            if _attempt == 9:
+                raise
+            time.sleep(0.5)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

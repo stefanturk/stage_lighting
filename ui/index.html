@@ -2,214 +2,1557 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=838, user-scalable=no, viewport-fit=cover">
   <title>Stage Lighting</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { height: 100%; overflow: hidden; }
 
     body {
-      background: #0a0a0a;
+      background: #080808;
       color: #e0e0e0;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      min-height: 100vh;
+      position: fixed;
+      top: 0; left: 0; right: 0; bottom: 0;
+      overflow: hidden;
+      padding-bottom: max(12px, env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: row;
+      align-items: stretch;
+      justify-content: flex-start;
+      gap: 16px;
+      padding: 12px;
+      touch-action: manipulation;
+      user-select: none;
+    }
+
+    /* ── Two-column layout ── */
+    .left-col {
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      width: 420px;
+      flex-shrink: 0;
+      align-self: flex-start;
+    }
+
+    /* ── Top bar: tap tempo (right-aligned) ── */
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 12px;
+      width: 100%;
+    }
+
+    .stage-map {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1;
+    }
+    .lights-status {
+      font-size: 9px;
+      letter-spacing: 0.8px;
+      text-transform: lowercase;
+      color: #555;
+      text-align: center;
+      margin-top: 2px;
+    }
+    .lights-status.found { color: #4a8; }
+    .lights-status.offline { color: #c44; letter-spacing: 1.5px; }
+    #offline-banner {
+      display: none;
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      z-index: 200;
+      background: #600;
+      color: #faa;
+      text-align: center;
+      padding: 10px;
+      font-size: 13px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+    }
+    .stage-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .stage-label {
+      font-size: 7px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      color: #aaa;
+      width: 24px;
+      flex-shrink: 0;
+    }
+    .lights-row {
+      display: flex;
+      flex: 1;
+      gap: 10px;
+      justify-content: center;
+      align-items: center;
+    }
+    .light {
+      flex: 1;
+      aspect-ratio: 1;
+      border-radius: 50%;
+      background: #141414;
+      border: 1.5px solid #222;
+      transition: background 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .light.front-dot { border-style: solid; }
+    .light.on { border-color: transparent; }
+    .light-num {
+      font-size: 32px;
+      font-weight: 800;
+      color: rgba(0, 0, 0, 0.45);
+      pointer-events: none;
+      line-height: 1;
+      user-select: none;
+    }
+
+    /* Tap block */
+    .tap-block {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    #tap-btn {
+      background: #111;
+      border: 1px solid #222;
+      border-radius: 8px;
+      padding: 10px 20px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 3px;
+      color: #bbb;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .bpm-display {
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: #ddd;
+    }
+    .bpm-unit {
+      font-size: 7px;
+      letter-spacing: 2px;
+      color: #999;
+      margin-left: 2px;
+    }
+
+
+    /* ── Divider ── */
+    .divider {
+      height: 1px;
+      background: #131313;
+      width: 100%;
+    }
+
+    /* ── Colour row ── */
+    .colour-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+    }
+    /* Apply + live row (sits just below swatches) */
+    .apply-row {
+      display: flex;
+      align-items: center;
+    }
+    /* Stretches to match swatch area; live is absolutely centered, arrow at far right */
+    .swatches-align {
+      flex: 1;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+    }
+    .live-mid {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+    }
+    .colour-label {
+      font-size: 7px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      color: #999;
+      flex-shrink: 0;
+    }
+    .swatches {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 4px;
+      flex: 1;
+    }
+    .swatch {
+      aspect-ratio: 1;
+      border-radius: 8px;
+      cursor: pointer;
+      border: 2px solid transparent;
+      transition: border-color 0.1s, opacity 0.1s;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .swatch.selected {
+      border-color: rgba(255,255,255,0.55);
+    }
+    .swatch.no-drift {
+      border-color: rgba(255,255,255,0.18);
+    }
+    .swatch.no-drift.selected {
+      border-color: #2266cc;
+    }
+    /* Apply button */
+    .apply-btn {
+      width: 30px;
+      height: 26px;
+      border-radius: 6px;
+      background: #111;
+      border: 1.5px solid #1e1e1e;
+      color: #aaa;
+      font-size: 14px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      -webkit-tap-highlight-color: transparent;
+      transition: background 0.1s, color 0.1s, border-color 0.1s;
+    }
+    .apply-btn:active { background: #222; color: #ccc; border-color: #444; }
+    /* Live toggle */
+    .live-block {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .live-toggle {
+      position: relative;
+      display: inline-block;
+      width: 44px;
+      height: 25px;
+      cursor: pointer;
+    }
+    .live-toggle input { display: none; }
+    .live-slider {
+      position: absolute;
+      inset: 0;
+      background: #1a1a1a;
+      border-radius: 25px;
+      border: 1px solid #2a2a2a;
+      transition: background 0.2s;
+    }
+    .live-slider::before {
+      content: '';
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      left: 3px;
+      top: 3px;
+      background: #444;
+      border-radius: 50%;
+      transition: transform 0.2s, background 0.2s;
+    }
+    .live-toggle input:checked + .live-slider { background: #1a2a3a; border-color: #2a4a6a; }
+    .live-toggle input:checked + .live-slider::before { transform: translateX(19px); background: #44aaff; }
+    .live-label {
+      font-size: 6px;
+      letter-spacing: 1px;
+      color: #999;
+    }
+
+    /* ── Drift row ── */
+    .drift-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+    }
+    .drift-label {
+      font-size: 7px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      color: #999;
+      flex-shrink: 0;
+      width: 24px;
+    }
+    .drift-slider {
+      -webkit-appearance: none;
+      appearance: none;
+      flex: 1;
+      height: 6px;
+      border-radius: 3px;
+      background: #1a1a1a;
+      outline: none;
+      cursor: pointer;
+      --drift-color: #888;
+    }
+    .drift-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: var(--drift-color, #888);
+      cursor: pointer;
+      box-shadow: 0 0 8px var(--drift-color, #888);
+    }
+
+    /* ── Speed row ── */
+    .speed-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+    }
+    .speed-label {
+      font-size: 7px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      color: #999;
+      flex-shrink: 0;
+    }
+    .speed-btns {
+      display: flex;
+      gap: 6px;
+    }
+    .spd {
+      padding: 7px 12px;
+      border-radius: 20px;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      background: #111;
+      border: 1px solid #1e1e1e;
+      color: #888;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+      transition: background 0.1s, color 0.1s;
+    }
+    .spd.active {
+      background: #222;
+      border-color: rgba(255,255,255,0.3);
+      color: #ccc;
+    }
+
+    /* ── Auto block ── */
+    .auto-block {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+      margin-left: auto;
+    }
+    .auto-toggle {
+      position: relative;
+      display: inline-block;
+      width: 44px;
+      height: 25px;
+      cursor: pointer;
+    }
+    .auto-toggle input { display: none; }
+    .auto-slider {
+      position: absolute;
+      inset: 0;
+      background: #222;
+      border-radius: 25px;
+      border: 1px solid #333;
+      transition: background 0.2s;
+    }
+    .auto-slider::before {
+      content: '';
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      left: 3px;
+      top: 3px;
+      background: #555;
+      border-radius: 50%;
+      transition: transform 0.2s, background 0.2s;
+    }
+    .auto-toggle input:checked + .auto-slider { background: #2a1a3a; border-color: #5a2a8a; }
+    .auto-toggle input:checked + .auto-slider::before { transform: translateX(19px); background: #cc44ff; }
+    .auto-label {
+      font-size: 7px;
+      letter-spacing: 1px;
+      color: #aaa;
+    }
+
+    /* ── Scene grid ── */
+    .scenes {
+      flex: 1;
+      display: grid;
+      grid-template-columns: repeat(4, 90px);
+      /* rows: header, 4 btns, header, 4 btns, header, 4 btns, tiny-header, 4 btns */
+      grid-template-rows: 18px 90px 18px 90px 18px 90px 18px 90px;
+      gap: 6px;
+    }
+
+    .section-label {
+      grid-column: 1 / -1;
+      font-size: 7px;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      color: #777;
+      align-self: end;
+      padding-bottom: 1px;
+    }
+
+    .sb {
+      border-radius: 10px;
+      text-align: center;
+      padding: 6px 4px;
+      font-size: 8.5px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      border: 1.5px solid transparent;
+      cursor: pointer;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 24px;
-      padding: 24px;
-      touch-action: manipulation;
+      gap: 5px;
+      -webkit-tap-highlight-color: transparent;
+      transition: opacity 0.12s, border-color 0.12s;
     }
+    .sb .icon {
+      display: block;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .sb:not(.active) { opacity: 0.45; }
+    .sb.active { opacity: 1; border-color: rgba(255,255,255,0.4); }
+    .sb.holding { border-color: rgba(255,255,255,0.15); border-style: dashed; }
 
-    h1 {
-      font-size: 13px;
-      letter-spacing: 4px;
+    /* Mini light diagrams (location scenes) */
+    .mini-stage { display: flex; flex-direction: column; gap: 2px; align-items: center; margin-bottom: 5px; }
+    .mini-row   { display: flex; gap: 3px; }
+    .md { width: 7px; height: 7px; border-radius: 50%; }
+    .md.on   { background: rgba(255,255,255,0.9); box-shadow: 0 0 4px rgba(255,255,255,0.5); }
+    .md.off  { background: #181818; border: 1px solid #222; }
+
+    /* Scene appearances */
+    .s-front, .s-back, .s-center { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
+    .s-split    { background: linear-gradient(90deg, #0d0d18 50%, #180d0d 50%); border-color: #1a1a1a; color: #aaa; }
+    .s-rainbow  { background: linear-gradient(135deg, #ff0000 0%, #ffaa00 25%, #00ff00 50%, #00ccff 75%, #cc00ff 100%); color: #ddd; text-shadow: 0 0 4px #000; }
+    .s-alternate{ background: linear-gradient(135deg, #1a1a2e 50%, #2a2a2a 50%); color: #bbb; }
+    .s-backfront{ background: linear-gradient(180deg, #120012 50%, #1e1e1e 50%); color: #bbb; }
+    .s-backfront .icon { color: #9933ff; }
+    .s-pulse    { background: radial-gradient(ellipse at center, #3a0055 0%, #0d0018 100%); color: #bb55ff; border-color: #1a0033; }
+    .s-chase    { background: linear-gradient(90deg, #001133, #0055cc 40%, #001133); color: #55aaff; }
+    .s-sparkle  { background: radial-gradient(circle at 25% 30%, #fff 1.5px, transparent 2.5px), radial-gradient(circle at 70% 65%, #fff 1.5px, transparent 2.5px), radial-gradient(circle at 50% 80%, #fff 1px, transparent 2px), #060612; color: #aaaaee; }
+    .s-shift    { background: linear-gradient(90deg, #001a00, #003300, #004400, #002200); color: #44cc44; }
+    .s-blackout { background: #000; color: #ccc; border-color: #111; }
+    .s-disco    { background: conic-gradient(from 30deg, #ff0000, #ff6600, #ffcc00, #ff0066, #cc0033, #ff0000); color: #fff; }
+    .s-strobe   { background: #f0f0f0; color: #bbb; text-shadow: 0 0 3px #000; }
+    .s-white    { background: #ffffff; color: #999; text-shadow: 0 0 4px #000; box-shadow: 0 0 18px 4px rgba(255,255,255,0.55); }
+    .s-off      { background: #0c0c0c; border-color: #181818; color: #666; }
+
+    /* ── Map button ── */
+    .map-btn {
+      position: relative;
+      overflow: hidden;
+      padding: 8px 14px;
+      background: #111;
+      border: 1px solid #222;
+      border-radius: 8px;
+      color: #888;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 2px;
       text-transform: uppercase;
-      color: #555;
+      cursor: pointer;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      flex-shrink: 0;
+    }
+    .map-btn.mapping-active {
+      background: #3a0000;
+      border-color: #a00;
+      color: #f66;
+    }
+    .map-btn-fill {
+      position: absolute;
+      inset: 0;
+      background: rgba(180, 0, 0, 0.45);
+      transform: scaleX(0);
+      transform-origin: left;
+      pointer-events: none;
     }
 
-    /* BPM + Tap */
-    .tap-section {
+    /* ── Offline X on stage map dots ── */
+    .light { position: relative; }
+    .light.offline::after {
+      content: '✕';
+      position: absolute;
+      color: #c00;
+      font-size: 40px;
+      font-weight: 900;
+      line-height: 1;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      pointer-events: none;
+      text-shadow: 0 0 8px rgba(200,0,0,0.6);
+    }
+
+    /* ── Remap banner ── */
+    .remap-banner {
+      position: fixed;
+      top: 0; left: 0; right: 0;
+      background: #3a2000;
+      border-bottom: 1px solid #a80;
+      color: #fa0;
+      text-align: center;
+      padding: 7px;
+      font-size: 12px;
+      z-index: 50;
+    }
+    .remap-banner.hidden { display: none; }
+
+    /* ── Mapping overlay ── */
+    .mapping-overlay {
+      position: fixed;
+      inset: 0;
+      background: #0e0e0e;
+      z-index: 100;
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 10px;
+      justify-content: center;
+      gap: 28px;
+      padding: 32px 20px;
+      touch-action: manipulation;
+    }
+    .mapping-overlay.hidden { display: none; }
+    .mapping-header {
+      display: flex;
       width: 100%;
-      max-width: 340px;
+      max-width: 640px;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
     }
-
-    .bpm-display {
-      font-size: 52px;
-      font-weight: 700;
-      font-variant-numeric: tabular-nums;
-      color: #e0e0e0;
-      line-height: 1;
+    .mapping-instruction {
+      color: #ddd;
+      font-size: 15px;
+      text-align: center;
+      flex: 1;
     }
-
-    .bpm-label {
-      font-size: 11px;
-      letter-spacing: 3px;
-      text-transform: uppercase;
-      color: #444;
-    }
-
-    #tap-btn {
-      width: 100%;
-      padding: 28px;
-      font-size: 18px;
-      font-weight: 700;
-      letter-spacing: 3px;
-      text-transform: uppercase;
+    .map-undo-btn, .map-cancel-btn {
+      padding: 9px 18px;
+      border-radius: 8px;
+      border: 1px solid #444;
       background: #1a1a1a;
-      border: 2px solid #333;
-      border-radius: 12px;
-      color: #e0e0e0;
+      color: #aaa;
+      font-size: 12px;
+      font-weight: 600;
       cursor: pointer;
-      transition: background 0.05s, border-color 0.05s, transform 0.05s;
       -webkit-tap-highlight-color: transparent;
+      flex-shrink: 0;
     }
-
-    #tap-btn:active {
-      background: #2a2a2a;
-      border-color: #666;
-      transform: scale(0.97);
+    .map-undo-btn:active, .map-cancel-btn:active { background: #2a2a2a; }
+    .mapping-stage-area {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 28px;
     }
-
-    #tap-btn.flash {
-      background: #222;
-      border-color: #888;
+    .mapping-row {
+      display: flex;
+      gap: 18px;
+      align-items: center;
     }
-
-    /* Scene buttons */
-    .scenes {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 14px;
-      width: 100%;
-      max-width: 340px;
-    }
-
-    .scene-btn {
-      padding: 32px 16px;
-      font-size: 13px;
-      font-weight: 700;
-      letter-spacing: 3px;
-      text-transform: uppercase;
-      border: 2px solid #222;
-      border-radius: 12px;
-      cursor: pointer;
-      transition: opacity 0.1s, transform 0.05s, border-color 0.1s;
-      -webkit-tap-highlight-color: transparent;
-    }
-
-    .scene-btn:active { transform: scale(0.95); }
-
-    .scene-btn.active { border-color: #fff; opacity: 1; }
-    .scene-btn:not(.active) { opacity: 0.45; }
-
-    #btn-rainbow {
-      background: linear-gradient(135deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
-      color: #000;
-      text-shadow: 0 1px 3px rgba(255,255,255,0.5);
-    }
-
-    #btn-alternate {
-      background: linear-gradient(135deg, #0033ff 50%, #f0f0f0 50%);
-      color: #fff;
-      text-shadow: 0 1px 3px rgba(0,0,0,0.5);
-    }
-
-    #btn-off {
-      background: #111;
+    .mapping-row-label {
       color: #555;
-      border-color: #222;
+      font-size: 10px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      width: 36px;
+      text-align: right;
+      flex-shrink: 0;
+    }
+    .mapping-dot {
+      width: 60px;
+      height: 60px;
+      border-radius: 50%;
+      border: 2px solid #333;
+      background: #181818;
+      cursor: default;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 14px;
+      font-weight: 700;
+      color: #555;
+      transition: background 0.15s, border-color 0.15s;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .mapping-dot.available {
+      border-color: #2a6aaa;
+      cursor: pointer;
+    }
+    .mapping-dot.available:active {
+      background: #1a3a5a;
+    }
+    .mapping-dot.assigned {
+      background: #2a2a2a;
+      border-color: #888;
+      color: #ccc;
+    }
+    .mapping-dot.current-target {
+      border-color: #aaa;
+      background: #252525;
+      box-shadow: 0 0 16px 4px rgba(200,200,200,0.15);
+    }
+    .mapping-progress {
+      color: #666;
+      font-size: 13px;
+      letter-spacing: 1px;
+    }
+    .mapping-not-responding {
+      background: #2a1a00;
+      border: 1px solid #a80;
+      border-radius: 10px;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      color: #fa0;
+      font-size: 13px;
+    }
+    .mapping-not-responding.hidden { display: none; }
+    .mapping-not-responding button {
+      padding: 7px 16px;
+      border-radius: 7px;
+      border: 1px solid #a80;
+      background: #3a2a00;
+      color: #fa0;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
     }
 
-    #btn-off.active { border-color: #555; }
+    /* ── Phone landscape: compact layout for short screens ─────────────────
+       With viewport=838, an iPhone in landscape renders at ~386px CSS height.
+       iPad landscape renders at ~1200px CSS height — not matched by this query. */
+    @media (max-height: 450px) {
+      /* Stage-map lights: ovals with a bit more body than before */
+      .light {
+        aspect-ratio: unset;
+        height: 20px;
+        max-height: 20px;
+      }
+      .light-num { font-size: 14px; }
 
-    /* Status */
-    .status {
-      font-size: 11px;
-      color: #333;
-      letter-spacing: 1px;
+      /* Color swatches: compact landscape rectangles */
+      .swatch {
+        aspect-ratio: unset;
+        height: 26px;
+      }
+
+      /* Right-col: tighten gap between sections */
+      .right-col { gap: 4px; }
+
+      /* Scene grid: shorter rows, ~9% narrower columns (82px vs 90px) */
+      .scenes {
+        grid-template-columns: repeat(4, 82px);
+        grid-template-rows: 9px 46px 9px 46px 9px 46px 9px 46px;
+      }
+      .sb { padding: 3px 2px; font-size: 7px; gap: 2px; }
+      .sb .icon { font-size: 10px; }
+      .section-label { font-size: 5.5px; }
     }
   </style>
 </head>
 <body>
 
-  <h1>Stage Lighting</h1>
+  <!-- Server offline banner -->
+  <div id="offline-banner">server offline — buttons won't work</div>
 
-  <div class="tap-section">
-    <div class="bpm-display" id="bpm-display">100</div>
-    <div class="bpm-label">BPM</div>
-    <button id="tap-btn" onclick="tap()">TAP</button>
+  <!-- Remap required banner -->
+  <div id="remap-banner" class="remap-banner hidden">
+    New lights detected — <strong>hold Map to calibrate</strong>
   </div>
 
-  <div class="scenes">
-    <button id="btn-rainbow"   class="scene-btn" onclick="setScene('rainbow')">Rainbow</button>
-    <button id="btn-alternate" class="scene-btn" onclick="setScene('alternate')">Alternate</button>
-    <button id="btn-off"       class="scene-btn" onclick="setScene('off')">Off</button>
+  <!-- Mapping calibration overlay (full-screen) -->
+  <div id="mapping-overlay" class="mapping-overlay hidden">
+    <div class="mapping-header">
+      <button class="map-undo-btn" onclick="mappingUndo()">Undo</button>
+      <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
+      <button class="map-cancel-btn" onclick="mappingCancel()">Cancel</button>
+    </div>
+    <div class="mapping-stage-area" id="mapping-stage-area"></div>
+    <div id="mapping-not-responding" class="mapping-not-responding hidden">
+      <span>This light isn't responding.</span>
+      <button onclick="mappingRetry()">Retry</button>
+      <button onclick="mappingSkip()">Skip</button>
+    </div>
+    <div class="mapping-progress" id="mapping-progress"></div>
   </div>
 
-  <div class="status" id="status">connecting...</div>
+  <!-- Left column: scene grid -->
+  <div class="left-col">
+    <div class="scenes" id="scenes"></div>
+  </div>
+
+  <!-- Right column: controls -->
+  <div class="right-col">
+
+    <!-- Stage map: full width at top -->
+    <div class="stage-map" id="stage-map"></div>
+    <div class="lights-status" id="lights-status">sim</div>
+
+    <div class="divider"></div>
+
+    <!-- Next color swatches -->
+    <div class="colour-row">
+      <span class="colour-label">next</span>
+      <div class="swatches" id="swatches"></div>
+    </div>
+
+    <!-- Apply (far right under beige) + live (center under swatches) -->
+    <div class="apply-row">
+      <span class="colour-label">&nbsp;</span>
+      <div class="swatches-align">
+        <div class="live-mid">
+          <label class="live-toggle">
+            <input type="checkbox" id="live-toggle">
+            <span class="live-slider"></span>
+          </label>
+          <div class="live-label">live</div>
+        </div>
+        <div style="display:flex;flex-direction:column;align-items:center;gap:2px">
+          <div class="apply-btn" id="apply-btn" onclick="applyColor()" title="Apply now">→</div>
+          <div style="font-size:6px;letter-spacing:0.5px;color:#888;text-transform:lowercase;white-space:nowrap">update color</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Drift slider -->
+    <div class="drift-row">
+      <span class="drift-label">drift</span>
+      <input type="range" id="drift-slider" class="drift-slider" min="0" max="100" value="50" step="1">
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Speed + beat sync + auto -->
+    <div class="speed-row">
+      <span class="speed-label">speed</span>
+      <div class="speed-btns" id="speed-btns"></div>
+      <div class="auto-block">
+        <label class="auto-toggle">
+          <input type="checkbox" id="auto-toggle" onchange="setAutoMode(this.checked)">
+          <span class="auto-slider"></span>
+        </label>
+        <div class="auto-label">auto</div>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Tap tempo + Map button -->
+    <div class="top-bar">
+      <button id="map-btn" class="map-btn"
+              onmousedown="mapHoldStart(event)" onmouseup="mapHoldEnd(event)"
+              ontouchstart="mapHoldStart(event)" ontouchend="mapHoldEnd(event)"
+              ontouchcancel="mapHoldEnd(event)">
+        Map
+        <div class="map-btn-fill" id="map-btn-fill"></div>
+      </button>
+      <div class="tap-block">
+        <button id="tap-btn" onclick="tap()">TAP</button>
+        <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
+      </div>
+    </div>
+
+  </div>
 
 <script>
-  let currentScene = "off";
+  const PRESETS = [
+    { r: 204, g:   0, b:   0 },              // red
+    { r: 255, g:  60, b:   0 },              // orange-red
+    { r: 255, g: 140, b:   0 },              // orange
+    { r: 255, g: 220, b:   0 },              // yellow
+    { r:   0, g: 200, b:  60 },              // green
+    { r:   0, g: 110, b:  30 },              // dark green
+    { r:   0, g: 200, b: 200 },              // cyan
+    { r:   0, g:  68, b: 255 },              // blue
+    { r: 180, g:   0, b: 255 },              // purple
+    { r: 255, g:   0, b: 160 },              // magenta
+    { r: 255, g: 255, b: 255, noDrift: true }, // white
+    { r: 255, g: 200, b: 120, noDrift: true }, // warm bright (beige)
+  ];
 
-  async function tap() {
-    const btn = document.getElementById("tap-btn");
-    btn.classList.add("flash");
-    setTimeout(() => btn.classList.remove("flash"), 80);
+  const SCENES = [
+    { section: 'Location' },
+    { id: 'front',     cls: 's-front',    label: 'Front',      diagram: [[0,0,0,0],[1,1,1,1]] },
+    { id: 'back',      cls: 's-back',     label: 'Back',       diagram: [[1,1,1,1],[0,0,0,0]] },
+    { id: 'center',    cls: 's-center',   label: 'Center',     diagram: [[0,0,0,0],[0,1,1,0]] },
+    { id: 'pulse',     cls: 's-pulse',    label: 'Pulse',      icon: '◉' },
+    { section: 'Solid & Slow' },
+    { id: 'split',     cls: 's-split',    label: 'Split',      icon: '◑' },
+    { id: 'alternate', cls: 's-alternate',label: 'Alternate',  icon: '⇄' },
+    { id: 'backfront', cls: 's-backfront',label: 'Ocean',      icon: '🌊' },
+    { id: 'rainbow',   cls: 's-rainbow',  label: 'Rainbow',    icon: '◑' },
+    { section: 'Getting Crazier' },
+    { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
+    { id: 'sparkle',   cls: 's-sparkle',  label: 'Sparkle',    icon: '✦' },
+    { id: 'shift',     cls: 's-shift',    label: 'Shift',      icon: '⇥' },
+    { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
+    { section: 'Dynamic' },
+    { id: 'white',     cls: 's-white',    label: 'All',        icon: '☀' },
+    { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
+    { id: 'blackout',  cls: 's-blackout', label: 'Blackout',   icon: '▌' },
+    { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
+  ];
 
-    try {
-      const res = await fetch("/tap", { method: "POST" });
-      const data = await res.json();
-      document.getElementById("bpm-display").textContent = data.bpm.toFixed(1);
-    } catch (e) {
-      setStatus("error: " + e.message);
+  const SPEED_LABELS = ['slow', 'med', 'fast', 'ultra'];
+  let sceneSpeedCache = {};  // scene → speed index (0-3)
+  let sceneDriftCache = {};  // scene → drift value (0.0-1.0)
+
+  let numLights    = 8;
+  let currentScene = 'off';
+  let selectedSwatch = 6; // cyan / light blue
+
+  // Hold-to-return: scene plays while held (>400ms), reverts on release
+  let _holdPrevScene = null;
+  let _holdBtnId = null;
+  let _holdStart = 0;
+  const HOLD_THRESHOLD_MS = 800;
+
+  // ── Stage map ────────────────────────────────────────────────────────
+  function buildStageMap(n) {
+    const map = document.getElementById('stage-map');
+    map.innerHTML = '';
+    if (n <= 5) {
+      // Single front row only
+      const row = document.createElement('div');
+      row.className = 'stage-row';
+      const lbl = document.createElement('div');
+      lbl.className = 'stage-label';
+      lbl.textContent = 'front';
+      row.appendChild(lbl);
+      const lr = document.createElement('div');
+      lr.className = 'lights-row';
+      for (let i = 0; i < n; i++) {
+        const dot = document.createElement('div');
+        dot.className = 'light front-dot';
+        dot.id = `light-${i}`;
+        const num = document.createElement('span');
+        num.className = 'light-num';
+        num.textContent = i + 1;
+        dot.appendChild(num);
+        lr.appendChild(dot);
+      }
+      row.appendChild(lr);
+      map.appendChild(row);
+    } else {
+      // Two rows: back = floor(n/2), front = ceil(n/2)
+      const nBack  = Math.floor(n / 2);
+      const nFront = n - nBack;
+      [
+        { label: 'back',  cls: 'back-dot',  start: 0,     count: nBack  },
+        { label: 'front', cls: 'front-dot', start: nBack, count: nFront },
+      ].forEach(({ label, cls, start, count }) => {
+        const row = document.createElement('div');
+        row.className = 'stage-row';
+        const lbl = document.createElement('div');
+        lbl.className = 'stage-label';
+        lbl.textContent = label;
+        row.appendChild(lbl);
+        const lr = document.createElement('div');
+        lr.className = 'lights-row';
+        for (let i = 0; i < count; i++) {
+          const dot = document.createElement('div');
+          dot.className = `light ${cls}`;
+          dot.id = `light-${start + i}`;
+          const num = document.createElement('span');
+          num.className = 'light-num';
+          num.textContent = start + i + 1;
+          dot.appendChild(num);
+          lr.appendChild(dot);
+        }
+        row.appendChild(lr);
+        map.appendChild(row);
+      });
     }
   }
 
-  async function setScene(name) {
-    try {
-      const res = await fetch(`/scene/${name}`, { method: "POST" });
-      const data = await res.json();
-      applyState(data);
-    } catch (e) {
-      setStatus("error: " + e.message);
+  // ── Colour swatches ──────────────────────────────────────────────────
+  function buildSwatches() {
+    const sw = document.getElementById('swatches');
+    sw.innerHTML = '';
+    PRESETS.forEach((p, i) => {
+      const el = document.createElement('div');
+      el.className = 'swatch' +
+        (i === selectedSwatch ? ' selected' : '') +
+        (p.noDrift ? ' no-drift' : '');
+      el.style.background = `rgb(${p.r},${p.g},${p.b})`;
+      el.onclick = () => selectColor(i, p.r, p.g, p.b);
+      sw.appendChild(el);
+    });
+  }
+
+  function applyNoDriftState(preset) {
+    _driftCommandedAt = Date.now();
+    if (preset?.noDrift) {
+      driftSlider.disabled = true;
+      driftSlider.style.opacity = '0.25';
+      fetch('/drift', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount: 0 }),
+      }).catch(() => {});
+    } else {
+      driftSlider.disabled = false;
+      driftSlider.style.opacity = '1';
+      fetch('/drift', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount: driftSlider.value / 100 }),
+      }).catch(() => {});
     }
+  }
+
+  function selectColor(idx, r, g, b) {
+    selectedSwatch = idx;
+    const preset = PRESETS[idx];
+    document.querySelectorAll('.swatch').forEach((el, i) => {
+      el.classList.toggle('selected', i === idx);
+    });
+    applyNoDriftState(preset);
+    if (document.getElementById('live-toggle').checked) {
+      // Live ON: stage on server now; loops pick up at their next cycle boundary
+      fetch('/color', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ r, g, b }),
+      }).catch(() => {});
+    }
+    // Live OFF: color is local only until the next scene tap
+  }
+
+  async function applyColor() {
+    // → button: commit current swatch color + re-fire current scene
+    await setScene(currentScene);
+  }
+
+  // ── Speed buttons ────────────────────────────────────────────────────
+  function buildSpeedBtns() {
+    const container = document.getElementById('speed-btns');
+    container.innerHTML = '';
+    SPEED_LABELS.forEach((lbl, i) => {
+      const el = document.createElement('div');
+      el.className = 'spd';
+      el.dataset.s = i;
+      el.textContent = lbl;
+      el.onclick = () => setSpeed(i);
+      container.appendChild(el);
+    });
+  }
+
+  function setSpeed(idx) {
+    sceneSpeedCache[currentScene] = idx;
+    updateSpeedBtns(idx);
+    fetch('/speed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scene: currentScene, speed: idx }),
+    }).catch(() => {});
+  }
+
+  function updateSpeedBtns(idx) {
+    document.querySelectorAll('.spd').forEach((el, i) => {
+      el.classList.toggle('active', i === idx);
+    });
+  }
+
+  // ── Scene grid ───────────────────────────────────────────────────────
+  function buildScenes() {
+    const grid = document.getElementById('scenes');
+    grid.innerHTML = '';
+    SCENES.forEach(s => {
+      if (s.section !== undefined) {
+        const lbl = document.createElement('div');
+        lbl.className = 'section-label';
+        lbl.textContent = s.section;
+        grid.appendChild(lbl);
+        return;
+      }
+      const btn = document.createElement('div');
+      btn.className = `sb ${s.cls}`;
+      btn.id = `btn-${s.id}`;
+      attachHoldBehavior(btn, s.id);
+      if (s.diagram) {
+        const ms = document.createElement('div');
+        ms.className = 'mini-stage';
+        s.diagram.forEach(row => {
+          const mr = document.createElement('div');
+          mr.className = 'mini-row';
+          row.forEach(on => {
+            const d = document.createElement('div');
+            d.className = 'md ' + (on ? 'on' : 'off');
+            mr.appendChild(d);
+          });
+          ms.appendChild(mr);
+        });
+        btn.appendChild(ms);
+      } else if (s.icon) {
+        const ic = document.createElement('span');
+        ic.className = 'icon';
+        ic.textContent = s.icon;
+        btn.appendChild(ic);
+      }
+      const lbl = document.createElement('span');
+      lbl.textContent = s.label;
+      btn.appendChild(lbl);
+      grid.appendChild(btn);
+    });
+  }
+
+  // ── State polling ────────────────────────────────────────────────────
+  // Track when we last commanded drift so old server state doesn't flash the slider
+  let _driftCommandedAt = 0;
+  // After a scene tap, block poll from reverting the button for this long
+  let _sceneLockedUntil = 0;
+
+  function applyLights(lights) {
+    if (lights.length !== numLights) {
+      numLights = lights.length;
+      buildStageMap(numLights);
+    }
+    lights.forEach((l, i) => {
+      const el = document.getElementById(`light-${i}`);
+      if (!el) return;
+      if (!l.on || (l.r === 0 && l.g === 0 && l.b === 0)) {
+        el.style.background = '';
+        el.style.boxShadow = 'none';
+        el.style.borderColor = '';
+        el.classList.remove('on');
+      } else {
+        const { r, g, b } = l;
+        el.classList.add('on');
+        el.style.background = `rgb(${r},${g},${b})`;
+        el.style.boxShadow = `0 0 20px 6px rgba(${r},${g},${b},0.4), 0 0 50px 20px rgba(${r},${g},${b},0.15)`;
+        el.style.borderColor = 'transparent';
+      }
+    });
   }
 
   function applyState(data) {
-    currentScene = data.scene;
     if (data.bpm !== undefined) {
-      document.getElementById("bpm-display").textContent = data.bpm.toFixed(1);
+      document.getElementById('bpm-display').innerHTML =
+        data.bpm.toFixed(1) + '<span class="bpm-unit">BPM</span>';
     }
-    const ids = ["rainbow", "alternate", "off"];
-    ids.forEach(id => {
-      const btn = document.getElementById(`btn-${id}`);
-      btn.classList.toggle("active", id === currentScene);
+    if (data.lights) {
+      applyLights(data.lights);
+    }
+    if (data.speeds !== undefined) {
+      Object.assign(sceneSpeedCache, data.speeds);
+    }
+    if (data.scene_drifts !== undefined) {
+      Object.assign(sceneDriftCache, data.scene_drifts);
+    }
+    if (data.scene !== undefined) {
+      if (data.scene !== currentScene) {
+        currentScene = data.scene;
+        document.querySelectorAll('.sb').forEach(el => {
+          el.classList.toggle('active', el.id === `btn-${currentScene}`);
+        });
+      }
+      const spd = sceneSpeedCache[currentScene] ?? 1;
+      updateSpeedBtns(spd);
+    }
+    if (data.drift !== undefined && !isDraggingDrift && !PRESETS[selectedSwatch]?.noDrift
+        && Date.now() - _driftCommandedAt > 500) {
+      document.getElementById('drift-slider').value = Math.round(data.drift * 100);
+    }
+    if (data.live_color !== undefined) {
+      const { r, g, b } = data.live_color;
+      document.getElementById('drift-slider').style.setProperty('--drift-color', `rgb(${r},${g},${b})`);
+    }
+    if (data.phase_origin !== undefined) phaseOrigin = data.phase_origin;
+    if (data.bpm !== undefined && data.bpm > 0) beatSeconds = 60 / data.bpm;
+    if (data.bulb_count !== undefined) {
+      const st = document.getElementById('lights-status');
+      if (st) {
+        if (data.bulb_count === 0) {
+          st.textContent = 'sim · no lights found';
+          st.className = 'lights-status';
+        } else {
+          st.textContent = `${data.bulb_count} light${data.bulb_count === 1 ? '' : 's'} found`;
+          st.className = 'lights-status found';
+        }
+      }
+    }
+    if (data.offline !== undefined) applyOffline(data.offline);
+    if (data.mapping !== undefined) {
+      applyMappingState(data.mapping);
+      const banner = document.getElementById('remap-banner');
+      banner.classList.toggle('hidden', !data.mapping.requires_remap);
+    }
+  }
+
+  // ── Actions ──────────────────────────────────────────────────────────
+  function attachHoldBehavior(btn, sceneName) {
+    let _holdTimer = null;
+    btn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      _holdPrevScene = currentScene;
+      _holdBtnId = sceneName;
+      _holdStart = Date.now();
+      setScene(sceneName);
+      _holdTimer = setTimeout(() => {
+        btn.classList.add('holding');
+      }, HOLD_THRESHOLD_MS);
     });
-    setStatus(`scene: ${currentScene} · ${data.bpm ? data.bpm.toFixed(1) + " bpm" : ""}`);
+    function onRelease() {
+      clearTimeout(_holdTimer);
+      btn.classList.remove('holding');
+      if (_holdBtnId === sceneName && Date.now() - _holdStart >= HOLD_THRESHOLD_MS) {
+        setScene(_holdPrevScene);
+      }
+      _holdBtnId = null;
+    }
+    btn.addEventListener('pointerup', onRelease);
+    btn.addEventListener('pointercancel', onRelease);
   }
 
-  function setStatus(msg) {
-    document.getElementById("status").textContent = msg;
+  async function tap() {
+    phaseOrigin = Date.now() / 1000; // snap beat phase to this tap immediately
+    try {
+      const data = await fetch('/tap', { method: 'POST' }).then(r => r.json());
+      beatSeconds = 60 / data.bpm;
+      phaseOrigin = Date.now() / 1000; // re-sync after server round-trip
+      document.getElementById('bpm-display').innerHTML =
+        data.bpm.toFixed(1) + '<span class="bpm-unit">BPM</span>';
+    } catch (e) {}
   }
 
-  // Poll state every 2s to stay in sync
+  async function setScene(name) {
+    // Immediately update scene button; lock polls out until both POSTs complete
+    _sceneLockedUntil = Date.now() + 5000; // long failsafe; cleared below when done
+    currentScene = name;
+    document.querySelectorAll('.sb').forEach(el => {
+      el.classList.toggle('active', el.id === `btn-${name}`);
+    });
+    // Always commit current swatch color before firing the scene
+    const p = PRESETS[selectedSwatch];
+    if (p) {
+      await fetch('/color', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ r: p.r, g: p.g, b: p.b }),
+      }).catch(() => {});
+    }
+    try {
+      applyState(await fetch(`/scene/${name}`, { method: 'POST' }).then(r => r.json()));
+      if (p?.noDrift) {
+        _driftCommandedAt = Date.now();
+        fetch('/drift', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amount: 0 }),
+        }).catch(() => {});
+      }
+    } catch (e) {}
+    _sceneLockedUntil = 0; // server is now up to date; polls can resume
+    snapAutoTimers();
+  }
+
+  const LIGHT_DISPLAY_DELAY = true; // set false to disable 175ms light dot delay
+  const DISPLAY_DELAY_MS = 175;
+  const _lightQueue = [];
+
+  let _pollFailures = 0;
   async function poll() {
     try {
-      const res = await fetch("/state");
-      const data = await res.json();
-      applyState(data);
+      const data = await fetch('/state').then(r => r.json());
+      _pollFailures = 0;
+      document.getElementById('offline-banner').style.display = 'none';
+      // Don't let polls override a scene we just tapped — server may not have processed it yet
+      if (Date.now() < _sceneLockedUntil) delete data.scene;
+      if (LIGHT_DISPLAY_DELAY && data.lights) {
+        const { lights, ...rest } = data;
+        applyState(rest);
+        _lightQueue.push({ showAt: Date.now() + DISPLAY_DELAY_MS, lights });
+      } else {
+        applyState(data);
+      }
     } catch (e) {
-      setStatus("offline");
+      _pollFailures++;
+      if (_pollFailures >= 5) {
+        document.getElementById('offline-banner').style.display = 'block';
+        const st = document.getElementById('lights-status');
+        if (st) { st.textContent = 'server offline'; st.className = 'lights-status offline'; }
+      }
     }
   }
 
+  function drainLightQueue() {
+    const now = Date.now();
+    while (_lightQueue.length && _lightQueue[0].showAt <= now) {
+      applyLights(_lightQueue.shift().lights);
+    }
+  }
+  setInterval(drainLightQueue, 16);
+
+  // ── Drift slider ─────────────────────────────────────────────────────
+  let isDraggingDrift = false;
+  const driftSlider = document.getElementById('drift-slider');
+
+  driftSlider.addEventListener('mousedown',  () => { isDraggingDrift = true; });
+  driftSlider.addEventListener('touchstart', () => { isDraggingDrift = true; }, { passive: true });
+  driftSlider.addEventListener('mouseup',    () => { isDraggingDrift = false; });
+  driftSlider.addEventListener('touchend',   () => { isDraggingDrift = false; });
+
+  driftSlider.addEventListener('input', function() {
+    _driftCommandedAt = Date.now();
+    fetch('/drift', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amount: this.value / 100 }),
+    }).catch(() => {});
+  });
+
+  // ── Beat pulse ───────────────────────────────────────────────────────
+  let phaseOrigin = Date.now() / 1000;
+  let beatSeconds = 60 / 100; // default 100 BPM
+
+  function animateBeat() {
+    const now = Date.now() / 1000;
+    const elapsed = now - phaseOrigin;
+    const beatFrac = (elapsed % beatSeconds) / beatSeconds;
+    const beatNum  = Math.floor(elapsed / beatSeconds) % 4;
+    const isDown   = beatNum === 0;
+    const decay    = Math.max(0, 1 - beatFrac * 3.5); // fast decay over first ~30% of beat
+
+    const btn = document.getElementById('tap-btn');
+    if (decay > 0) {
+      if (isDown) {
+        const bv = Math.floor(decay * 220);
+        btn.style.background  = `rgb(${bv},${bv},${bv})`;
+        btn.style.color       = decay > 0.55 ? '#000' : '#999';
+        btn.style.boxShadow   = `0 0 ${Math.floor(decay*28)}px rgba(255,255,255,${(decay*0.85).toFixed(2)})`;
+        btn.style.borderColor = `rgba(255,255,255,${(decay*0.7).toFixed(2)})`;
+      } else {
+        const bv = Math.floor(decay * 45);
+        btn.style.background  = `rgb(${bv},${bv},${bv})`;
+        btn.style.color       = '';
+        btn.style.boxShadow   = '';
+        btn.style.borderColor = '';
+      }
+    } else {
+      btn.style.background  = '';
+      btn.style.color       = '';
+      btn.style.boxShadow   = '';
+      btn.style.borderColor = '';
+    }
+  }
+
+  setInterval(animateBeat, 25);
+
+  // ── Auto mode ────────────────────────────────────────────────────────
+  const AUTO_SCENES = [
+    'rainbow', 'split', 'alternate', 'backfront',
+    'chase', 'sparkle', 'shift', 'disco',
+  ];
+  const AUTO_COLORS = PRESETS.filter(p => !p.noDrift);
+
+  let autoMode = false;
+  let autoLastColorTime = null;
+  let autoLastSceneTime = null;
+  let autoSceneHistory = [];   // last 3 scenes, to avoid repeats
+  let autoColorHistory = [];   // last 3 colors (by swatch index), to avoid repeats
+
+  function setAutoMode(on) {
+    autoMode = on;
+    if (on) {
+      const now = Date.now() / 1000;
+      autoLastColorTime = now;
+      autoLastSceneTime = now;
+      autoSceneHistory = [];
+      autoColorHistory = [];
+    }
+  }
+
+  function snapAutoTimers() {
+    if (!autoMode) return;
+    // Snap both timers back to the most recent 4-beat boundary so the next
+    // auto change stays in phase with the beat grid.
+    const now = Date.now() / 1000;
+    const beatsSinceOrigin = (now - phaseOrigin) / beatSeconds;
+    const snappedBeats = Math.floor(beatsSinceOrigin / 4) * 4;
+    const snappedTime = phaseOrigin + snappedBeats * beatSeconds;
+    autoLastColorTime = snappedTime;
+    autoLastSceneTime = snappedTime;
+  }
+
+  function autoTick() {
+    if (!autoMode) return;
+    const now = Date.now() / 1000;
+    const colorInterval = 16 * beatSeconds;
+    const sceneInterval = 64 * beatSeconds;
+
+    if (autoLastColorTime === null || now - autoLastColorTime >= colorInterval) {
+      autoLastColorTime = now;
+      let p, colorIdx;
+      // Avoid the last 3 colors used (white/beige already excluded via noDrift filter)
+      let tries = 0;
+      do {
+        p = AUTO_COLORS[Math.floor(Math.random() * AUTO_COLORS.length)];
+        colorIdx = PRESETS.findIndex(q => q.r === p.r && q.g === p.g && q.b === p.b);
+        tries++;
+      } while (AUTO_COLORS.length > 3 && autoColorHistory.includes(colorIdx) && tries < 20);
+      if (colorIdx >= 0) {
+        autoColorHistory.push(colorIdx);
+        if (autoColorHistory.length > 3) autoColorHistory.shift();
+        selectedSwatch = colorIdx;
+        document.querySelectorAll('.swatch').forEach((el, i) => {
+          el.classList.toggle('selected', i === colorIdx);
+        });
+      }
+      fetch('/color', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ r: p.r, g: p.g, b: p.b }),
+      }).catch(() => {});
+    }
+
+    if (autoLastSceneTime === null || now - autoLastSceneTime >= sceneInterval) {
+      autoLastSceneTime = now;
+      let scene, tries = 0;
+      // Avoid the last 3 scenes used
+      do {
+        scene = AUTO_SCENES[Math.floor(Math.random() * AUTO_SCENES.length)];
+        tries++;
+      } while (AUTO_SCENES.length > 3 && autoSceneHistory.includes(scene) && tries < 20);
+      autoSceneHistory.push(scene);
+      if (autoSceneHistory.length > 3) autoSceneHistory.shift();
+      fetch(`/scene/${scene}`, { method: 'POST' })
+        .then(r => r.json()).then(applyState).catch(() => {});
+    }
+  }
+
+  setInterval(autoTick, 100);
+
+  // ── Map button hold-to-calibrate ─────────────────────────────────────
+  let _mapHoldTimer = null;
+
+  function mapHoldStart(e) {
+    e.preventDefault();
+    const fill = document.getElementById('map-btn-fill');
+    fill.style.transition = 'transform 3s linear';
+    fill.style.transform = 'scaleX(1)';
+    _mapHoldTimer = setTimeout(() => {
+      fill.style.transition = '';
+      fill.style.transform = 'scaleX(0)';
+      fetch('/mapping/start', { method: 'POST' }).catch(() => {});
+    }, 3000);
+  }
+
+  function mapHoldEnd(e) {
+    e.preventDefault();
+    clearTimeout(_mapHoldTimer);
+    _mapHoldTimer = null;
+    const fill = document.getElementById('map-btn-fill');
+    fill.style.transition = 'transform 0.2s ease';
+    fill.style.transform = 'scaleX(0)';
+  }
+
+  // ── Mapping overlay ───────────────────────────────────────────────────
+  let _mappingNoResponseTimer = null;
+  let _lastMappingCurrent = -1;
+  let _lastMappingRenderKey = null;
+
+  function applyMappingState(mapping) {
+    const overlay = document.getElementById('mapping-overlay');
+    const mapBtn = document.getElementById('map-btn');
+
+    if (!mapping || (!mapping.active && !mapping.scanning && !mapping.error)) {
+      overlay.classList.add('hidden');
+      mapBtn.classList.remove('mapping-active');
+      clearTimeout(_mappingNoResponseTimer);
+      _mappingNoResponseTimer = null;
+      _lastMappingCurrent = -1;
+      _lastMappingRenderKey = null;
+      return;
+    }
+
+    overlay.classList.remove('hidden');
+    mapBtn.classList.add('mapping-active');
+
+    if (mapping.scanning) {
+      const fc = mapping.found_count || 0;
+      document.getElementById('mapping-instruction').textContent = 'Scanning for lights…';
+      document.getElementById('mapping-stage-area').innerHTML = '';
+      document.getElementById('mapping-progress').textContent =
+        fc === 0 ? 'looking…' : `${fc} light${fc === 1 ? '' : 's'} found so far`;
+      document.getElementById('mapping-not-responding').classList.add('hidden');
+      return;
+    }
+
+    if (mapping.error === 'no_lights') {
+      document.getElementById('mapping-instruction').textContent = 'No lights found — connect bulbs to this WiFi first';
+      document.getElementById('mapping-stage-area').innerHTML = '';
+      document.getElementById('mapping-progress').textContent = '';
+      document.getElementById('mapping-not-responding').classList.add('hidden');
+      return;
+    }
+
+    const { current, total, assigned_positions } = mapping;
+
+    // Reset "not responding" timer whenever current light advances
+    if (current !== _lastMappingCurrent) {
+      _lastMappingCurrent = current;
+      clearTimeout(_mappingNoResponseTimer);
+      _mappingNoResponseTimer = null;
+      document.getElementById('mapping-not-responding').classList.add('hidden');
+      if (current < total) {
+        _mappingNoResponseTimer = setTimeout(() => {
+          document.getElementById('mapping-not-responding').classList.remove('hidden');
+        }, 12000);
+      }
+    }
+
+    document.getElementById('mapping-progress').textContent =
+      current < total ? `Light ${current + 1} of ${total}` : 'Done!';
+
+    // Only rebuild dot grid when state actually changes — avoids destroying
+    // elements mid-touch (80ms poll would eat the tap on iPad with innerHTML='')
+    const renderKey = current + '/' + total + '/' + assigned_positions.join(',');
+    if (renderKey !== _lastMappingRenderKey) {
+      _lastMappingRenderKey = renderKey;
+      const area = document.getElementById('mapping-stage-area');
+      area.innerHTML = '';
+      const n = total;
+
+      function makeRow(startIdx, count, label) {
+        const row = document.createElement('div');
+        row.className = 'mapping-row';
+        const lbl = document.createElement('div');
+        lbl.className = 'mapping-row-label';
+        lbl.textContent = label;
+        row.appendChild(lbl);
+        for (let i = 0; i < count; i++) {
+          const stageIdx = startIdx + i;
+          const dot = document.createElement('div');
+          dot.className = 'mapping-dot';
+          if (assigned_positions.includes(stageIdx)) {
+            dot.classList.add('assigned');
+            dot.textContent = stageIdx + 1;
+          } else {
+            dot.classList.add('available');
+            dot.textContent = stageIdx + 1;
+            dot.addEventListener('pointerdown', (e) => {
+              e.preventDefault();
+              mappingAssign(stageIdx);
+            });
+          }
+          row.appendChild(dot);
+        }
+        area.appendChild(row);
+      }
+
+      if (n <= 5) {
+        makeRow(0, n, 'front');
+      } else {
+        const nBack = Math.floor(n / 2);
+        const nFront = n - nBack;
+        makeRow(0, nBack, 'back');
+        makeRow(nBack, nFront, 'front');
+      }
+    }
+  }
+
+  function mappingAssign(stageIdx) {
+    clearTimeout(_mappingNoResponseTimer);
+    _mappingNoResponseTimer = null;
+    document.getElementById('mapping-not-responding').classList.add('hidden');
+    fetch('/mapping/assign', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index: stageIdx }),
+    }).catch(() => {});
+  }
+
+  function mappingUndo() {
+    clearTimeout(_mappingNoResponseTimer);
+    _mappingNoResponseTimer = null;
+    _lastMappingCurrent = -1;
+    document.getElementById('mapping-not-responding').classList.add('hidden');
+    fetch('/mapping/undo', { method: 'POST' }).catch(() => {});
+  }
+
+  function mappingCancel() {
+    clearTimeout(_mappingNoResponseTimer);
+    _mappingNoResponseTimer = null;
+    _lastMappingCurrent = -1;
+    fetch('/mapping/cancel', { method: 'POST' }).catch(() => {});
+  }
+
+  function mappingRetry() {
+    clearTimeout(_mappingNoResponseTimer);
+    _mappingNoResponseTimer = null;
+    document.getElementById('mapping-not-responding').classList.add('hidden');
+    fetch('/mapping/retry', { method: 'POST' }).catch(() => {});
+    _mappingNoResponseTimer = setTimeout(() => {
+      document.getElementById('mapping-not-responding').classList.remove('hidden');
+    }, 12000);
+  }
+
+  function mappingSkip() {
+    clearTimeout(_mappingNoResponseTimer);
+    _mappingNoResponseTimer = null;
+    _lastMappingCurrent = -1;
+    document.getElementById('mapping-not-responding').classList.add('hidden');
+    fetch('/mapping/skip', { method: 'POST' }).catch(() => {});
+  }
+
+  // ── Offline X marks ───────────────────────────────────────────────────
+  function applyOffline(offlineIndices) {
+    document.querySelectorAll('.light').forEach((el, i) => {
+      el.classList.toggle('offline', offlineIndices.includes(i));
+    });
+  }
+
+  // ── Init ─────────────────────────────────────────────────────────────
+  buildStageMap(8);
+  buildSwatches();
+  buildSpeedBtns();
+  buildScenes();
+  document.getElementById('btn-off')?.classList.add('active');
+  applyNoDriftState(PRESETS[selectedSwatch]);
   poll();
-  setInterval(poll, 2000);
+  setInterval(poll, 80);
 </script>
 </body>
 </html>
