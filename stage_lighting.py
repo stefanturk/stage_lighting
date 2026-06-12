@@ -400,10 +400,7 @@ class SceneEngine:
             self._set_indices(self._center(), *self.live_color)
         elif self.current in ('all', 'white'):
             self._set_all(*self.live_color)
-        elif self.current == 'backfront' and from_color_change:
-            self._set_scene_locked('backfront')  # re-cascade with new color
-        # blackout is an animated loop — no push needed
-        # other animated scenes read live_color dynamically — no push needed
+        # blackout / backfront / other animated scenes read live_color dynamically — no push needed
 
     def _rollout_step(self):
         """Half-beat step time for breathing/sequence entry cascades, min 50ms."""
@@ -625,7 +622,8 @@ class SceneEngine:
                 front = self._front()
                 back  = self._back() or self._front()
                 HUE_SPREAD = 0.15   # ±0.075 hue across each row
-                DIM_BASE   = 0.30   # minimum brightness fraction
+                DIM_BASE   = 0.55   # minimum brightness fraction
+                MAX_V      = 0.85   # ceiling — prevents full-brightness spikes
 
                 def _spread_colors(row, h, s, v, v_scale):
                     n_r = max(len(row) - 1, 1)
@@ -673,15 +671,16 @@ class SceneEngine:
 
                     rv, gv, bv = self.live_color
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
-                    swing = 1.0 - DIM_BASE
-                    front_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase + math.pi / 2))
-                    back_v  = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase - math.pi / 2))
+                    swing = MAX_V - DIM_BASE
 
                     spread = 0.15 + self.drift_amount * 0.45
-                    for row, row_v in ((front, front_v), (back, back_v)):
+                    for row, row_offset in ((front, math.pi / 2), (back, -math.pi / 2)):
                         n_r = max(len(row) - 1, 1)
                         for idx, light in enumerate(row):
                             hue = (h + (idx / n_r - 0.5) * spread) % 1.0
+                            # Small per-light phase stagger breaks up synchronized pulsing
+                            stagger = (idx / n_r - 0.5) * 0.10
+                            row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * (phase + stagger) + row_offset))
                             r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                             self._set_light(light, int(r2 * 255), int(g2 * 255), int(b2 * 255))
                     time.sleep(0.04)   # ~25 fps
@@ -817,7 +816,7 @@ class SceneEngine:
             if i % 2 == 0:
                 self._set_light(i, r, g, b)
             else:
-                self._set_light(i, 179, 179, 179)
+                self._set_light(i, 64, 64, 64)
             time.sleep(step_t)
         phase = 0
         while not self._stop.is_set():
@@ -826,9 +825,9 @@ class SceneEngine:
             if phase % 2 == 0:
                 r, g, b = self.live_color   # new color at start of each 2-beat cycle
             if phase % 2 == 0:
-                self._set_two_groups(even, r, g, b, odd, 179, 179, 179)
+                self._set_two_groups(even, r, g, b, odd, 64, 64, 64)
             else:
-                self._set_two_groups(odd, r, g, b, even, 179, 179, 179)
+                self._set_two_groups(odd, r, g, b, even, 64, 64, 64)
             phase += 1
             self._next_beat_wait(beat_s)
 
@@ -1258,6 +1257,42 @@ class SceneEngine:
         self.requires_remap = False
         self.set_scene("blackout")
 
+    def rescan_mapping(self):
+        """Re-run light discovery while staying in mapping mode."""
+        if self._mapping_scanning:
+            return
+        self._stop_mapping_loop()
+        self._mapping_scanning = True
+        self._mapping_active = False
+        self._mapping_error = None
+        self._mapping_ips = []
+        self._mapping_current = 0
+        self._mapping_assignments = []
+        self._mapping_assigned_positions = set()
+        self._mapping_found_count = 0
+
+        def _do_rescan():
+            def _on_found(count):
+                self._mapping_found_count = count
+            discovered = discover_govee(timeout=3.0,
+                                        hint_ips=list(self._mapping_old_map),
+                                        on_found=_on_found)
+            self._mapping_scanning = False
+            if not discovered:
+                self._mapping_error = "no_lights"
+                return
+            self._mapping_ips = discovered
+            self._mapping_current = 0
+            self._mapping_assignments = []
+            self._mapping_assigned_positions = set()
+            self._mapping_active = True
+            print(f"[Map] Rescan found {len(discovered)} light(s)")
+            self.set_scene("off")
+            time.sleep(0.1)
+            self._light_mapping_bulb(0)
+
+        threading.Thread(target=_do_rescan, daemon=True).start()
+
     def _finish_mapping(self):
         N = len(self._mapping_ips)
         new_map = [None] * N
@@ -1396,6 +1431,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({"ok": True})
             elif self.path == "/mapping/cancel":
                 engine.cancel_mapping()
+                self._json({"ok": True})
+            elif self.path == "/mapping/rescan":
+                engine.rescan_mapping()
                 self._json({"ok": True})
             else:
                 self.send_response(404); self.end_headers()

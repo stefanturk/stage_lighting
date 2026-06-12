@@ -562,7 +562,7 @@
       text-align: center;
       flex: 1;
     }
-    .map-undo-btn, .map-cancel-btn {
+    .map-undo-btn, .map-cancel-btn, .map-rescan-btn {
       padding: 9px 18px;
       border-radius: 8px;
       border: 1px solid #444;
@@ -574,7 +574,8 @@
       -webkit-tap-highlight-color: transparent;
       flex-shrink: 0;
     }
-    .map-undo-btn:active, .map-cancel-btn:active { background: #2a2a2a; }
+    .map-undo-btn:active, .map-cancel-btn:active, .map-rescan-btn:active { background: #2a2a2a; }
+    .map-rescan-btn { border-color: #2a5a2a; color: #6a6; }
     .mapping-stage-area {
       display: flex;
       flex-direction: column;
@@ -713,6 +714,7 @@
       <button onclick="mappingSkip()">Skip</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
+    <button id="mapping-rescan-btn" class="map-rescan-btn hidden" onclick="mappingRescan()">Search Again</button>
   </div>
 
   <!-- Left column: scene grid -->
@@ -1417,6 +1419,7 @@
       document.getElementById('mapping-progress').textContent =
         fc === 0 ? 'looking…' : `${fc} light${fc === 1 ? '' : 's'} found so far`;
       document.getElementById('mapping-not-responding').classList.add('hidden');
+      document.getElementById('mapping-rescan-btn').classList.add('hidden');
       return;
     }
 
@@ -1425,6 +1428,7 @@
       document.getElementById('mapping-stage-area').innerHTML = '';
       document.getElementById('mapping-progress').textContent = '';
       document.getElementById('mapping-not-responding').classList.add('hidden');
+      document.getElementById('mapping-rescan-btn').classList.remove('hidden');
       return;
     }
 
@@ -1443,8 +1447,10 @@
       }
     }
 
+    const foundNote = mapping.found_count > 0 ? `  ·  ${mapping.found_count} found` : '';
     document.getElementById('mapping-progress').textContent =
-      current < total ? `Light ${current + 1} of ${total}` : 'Done!';
+      current < total ? `Light ${current + 1} of ${total}${foundNote}` : 'Done!';
+    document.getElementById('mapping-rescan-btn').classList.remove('hidden');
 
     // Only rebuild dot grid when state actually changes — avoids destroying
     // elements mid-touch (80ms poll would eat the tap on iPad with innerHTML='')
@@ -1535,6 +1541,16 @@
     _lastMappingCurrent = -1;
     document.getElementById('mapping-not-responding').classList.add('hidden');
     fetch('/mapping/skip', { method: 'POST' }).catch(() => {});
+  }
+
+  function mappingRescan() {
+    clearTimeout(_mappingNoResponseTimer);
+    _mappingNoResponseTimer = null;
+    _lastMappingCurrent = -1;
+    _lastMappingRenderKey = null;
+    document.getElementById('mapping-not-responding').classList.add('hidden');
+    document.getElementById('mapping-rescan-btn').classList.add('hidden');
+    fetch('/mapping/rescan', { method: 'POST' }).catch(() => {});
   }
 
   // ── Offline X marks ───────────────────────────────────────────────────
