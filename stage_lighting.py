@@ -136,6 +136,7 @@ class GoveeDriver:
 
 
 _discovery_lock = threading.Lock()
+_last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
 
 def _iface_broadcasts():
     """Return list of (src_ip, broadcast_ip) for all active non-loopback IPv4 interfaces."""
@@ -182,8 +183,11 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None):
     """Discover Govee bulbs on LAN via UDP broadcast scan. Returns list of IPs.
     hint_ips: previously known IPs to unicast in addition to broadcast/ARP scan.
     on_found: optional callback(count) called each time a new bulb is found.
-    Serialized via _discovery_lock to prevent port 4002 conflicts."""
+    Serialized via _discovery_lock to prevent port 4002 conflicts.
+    Filters by sku_whitelist from settings.json when non-empty."""
+    global _last_scan_devices
     SCAN_MSG = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}).encode()
+    whitelist = load_settings().get('sku_whitelist', [])
     found = []
     if not _discovery_lock.acquire(timeout=5.0):
         print("  Discovery skipped — another scan in progress.")
@@ -228,13 +232,20 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None):
             try:
                 data, addr = sock.recvfrom(4096)
                 try:
-                    ip = json.loads(data).get('msg', {}).get('data', {}).get('ip', addr[0])
+                    msg_data = json.loads(data).get('msg', {}).get('data', {})
+                    ip = msg_data.get('ip', addr[0])
+                    sku = msg_data.get('sku', '')
                 except (json.JSONDecodeError, KeyError):
                     ip = addr[0]
+                    sku = ''
                 if ip not in found:
-                    found.append(ip)
-                    if on_found:
-                        on_found(len(found))
+                    _last_scan_devices[ip] = sku
+                    if whitelist and sku and sku not in whitelist:
+                        pass  # filtered out by whitelist
+                    else:
+                        found.append(ip)
+                        if on_found:
+                            on_found(len(found))
             except socket.timeout:
                 pass  # keep polling until deadline
         sock.close()
@@ -257,10 +268,15 @@ def load_settings():
         return {}
 
 def save_settings(light_map):
-    """Persist light_map to disk in a background thread."""
+    """Persist light_map to disk, preserving other settings keys."""
     def _write():
         try:
-            SETTINGS_PATH.write_text(json.dumps({"light_map": light_map}, indent=2))
+            try:
+                data = json.loads(SETTINGS_PATH.read_text())
+            except (FileNotFoundError, json.JSONDecodeError):
+                data = {}
+            data['light_map'] = light_map
+            SETTINGS_PATH.write_text(json.dumps(data, indent=2))
         except OSError as e:
             print(f"[settings] Save failed: {e}")
     threading.Thread(target=_write, daemon=True).start()
@@ -1338,6 +1354,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
         def do_GET(self):
             if self.path == "/":
                 self._file(ui_file, "text/html")
+            elif self.path == "/devices":
+                self._json({ip: {"sku": sku} for ip, sku in _last_scan_devices.items()})
+            elif self.path == "/settings":
+                s = load_settings()
+                self._json({"sku_whitelist": s.get("sku_whitelist", [])})
             elif self.path == "/discover":
                 ips = discover_govee(timeout=3.0)
                 if ips:
@@ -1405,6 +1426,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
+                if "sku_whitelist" in body:
+                    try:
+                        data = json.loads(SETTINGS_PATH.read_text())
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        data = {}
+                    data['sku_whitelist'] = body['sku_whitelist']
+                    SETTINGS_PATH.write_text(json.dumps(data, indent=2))
                 self._json({"beat_sync": engine.beat_sync})
             elif self.path == "/drift":
                 length = int(self.headers.get("Content-Length", 0))

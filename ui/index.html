@@ -505,6 +505,100 @@
       pointer-events: none;
     }
 
+    /* ── Device filter button + modal ── */
+    .devices-btn {
+      background: none;
+      border: none;
+      color: #444;
+      font-size: 9px;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      cursor: pointer;
+      padding: 2px 0;
+      -webkit-tap-highlight-color: transparent;
+      display: block;
+      text-align: center;
+      width: 100%;
+    }
+    .devices-btn:active { color: #888; }
+    .device-filter-modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.75);
+      z-index: 200;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .device-filter-modal.hidden { display: none; }
+    .device-filter-inner {
+      background: #161616;
+      border: 1px solid #333;
+      border-radius: 12px;
+      padding: 20px;
+      width: min(340px, 90vw);
+      max-height: 80vh;
+      overflow-y: auto;
+    }
+    .device-filter-inner h3 {
+      margin: 0 0 4px;
+      font-size: 11px;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      color: #888;
+      font-weight: 700;
+    }
+    .device-filter-hint {
+      font-size: 10px;
+      color: #555;
+      margin: 0 0 14px;
+    }
+    .device-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 0;
+      border-bottom: 1px solid #222;
+      cursor: pointer;
+    }
+    .device-item:last-child { border-bottom: none; }
+    .device-item input[type=checkbox] { flex-shrink: 0; accent-color: #4a9; }
+    .device-sku {
+      font-size: 12px;
+      font-weight: 700;
+      color: #ccc;
+      flex-shrink: 0;
+    }
+    .device-ips {
+      font-size: 10px;
+      color: #555;
+      flex: 1;
+      text-align: right;
+    }
+    .device-filter-empty {
+      font-size: 11px;
+      color: #555;
+      padding: 16px 0;
+      text-align: center;
+    }
+    .device-filter-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 16px;
+    }
+    .device-filter-actions button {
+      flex: 1;
+      padding: 9px;
+      border-radius: 8px;
+      border: 1px solid #333;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 1px;
+      cursor: pointer;
+    }
+    .device-filter-save { background: #1a3a1a; color: #6c6; border-color: #2a4a2a !important; }
+    .device-filter-cancel { background: #111; color: #666; }
+
     /* ── Offline X on stage map dots ── */
     .light { position: relative; }
     .light.offline::after {
@@ -705,7 +799,10 @@
   <!-- Mapping calibration overlay (full-screen) -->
   <div id="mapping-overlay" class="mapping-overlay hidden">
     <div class="mapping-header">
-      <button class="map-undo-btn" onclick="mappingUndo()">Undo</button>
+      <div style="display:flex;flex-direction:column;align-items:center;gap:4px">
+        <button class="map-undo-btn" onclick="mappingUndo()">Undo</button>
+        <button class="map-undo-btn" onclick="openDeviceFilter()">Devices</button>
+      </div>
       <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
       <button class="map-cancel-btn" onclick="mappingCancel()">Cancel</button>
     </div>
@@ -797,6 +894,19 @@
       </div>
     </div>
 
+  </div>
+
+  <!-- Device filter modal -->
+  <div id="device-filter-modal" class="device-filter-modal hidden">
+    <div class="device-filter-inner">
+      <h3>Device Filter</h3>
+      <p class="device-filter-hint">Uncheck SKUs to exclude them from future scans. Run a scan first to see devices.</p>
+      <div id="device-filter-list"></div>
+      <div class="device-filter-actions">
+        <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
+        <button class="device-filter-cancel" onclick="closeDeviceFilter()">Cancel</button>
+      </div>
+    </div>
   </div>
 
 <script>
@@ -1555,6 +1665,63 @@
     document.getElementById('mapping-not-responding').classList.add('hidden');
     document.getElementById('mapping-rescan-btn').classList.add('hidden');
     fetch('/mapping/rescan', { method: 'POST' }).catch(() => {});
+  }
+
+  // ── Device filter ─────────────────────────────────────────────────────
+  const SKU_NAMES = { H14A1: 'Single Flood', H618F: 'Light Strip', H7057: 'Quad Flood' };
+
+  async function openDeviceFilter() {
+    document.getElementById('device-filter-modal').classList.remove('hidden');
+    const list = document.getElementById('device-filter-list');
+    list.innerHTML = '<div class="device-filter-empty">Loading…</div>';
+    try {
+      const [devResp, setResp] = await Promise.all([
+        fetch('/devices').then(r => r.json()),
+        fetch('/settings').then(r => r.json()),
+      ]);
+      const whitelist = setResp.sku_whitelist || [];
+      const entries = Object.entries(devResp);
+      if (!entries.length) {
+        list.innerHTML = '<div class="device-filter-empty">No devices found yet — run a scan (hold Map) first.</div>';
+        return;
+      }
+      // Group by SKU
+      const bySku = {};
+      for (const [ip, info] of entries) {
+        const sku = info.sku || 'Unknown';
+        if (!bySku[sku]) bySku[sku] = [];
+        bySku[sku].push(ip);
+      }
+      const allSkus = Object.keys(bySku);
+      list.innerHTML = allSkus.map(sku => {
+        const checked = whitelist.length === 0 || whitelist.includes(sku);
+        return `<label class="device-item">
+          <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
+          <span class="device-sku">${sku}${SKU_NAMES[sku] ? ' (' + SKU_NAMES[sku] + ')' : ''}</span>
+          <span class="device-ips">${bySku[sku].join(', ')}</span>
+        </label>`;
+      }).join('');
+    } catch (e) {
+      list.innerHTML = '<div class="device-filter-empty">Failed to load devices.</div>';
+    }
+  }
+
+  async function saveDeviceFilter() {
+    const checkboxes = [...document.querySelectorAll('#device-filter-list input[type=checkbox]')];
+    const all = checkboxes.map(c => c.value);
+    const selected = checkboxes.filter(c => c.checked).map(c => c.value);
+    // Empty whitelist = all allowed
+    const whitelist = selected.length === all.length ? [] : selected;
+    await fetch('/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sku_whitelist: whitelist }),
+    }).catch(() => {});
+    closeDeviceFilter();
+  }
+
+  function closeDeviceFilter() {
+    document.getElementById('device-filter-modal').classList.add('hidden');
   }
 
   // ── Offline X marks ───────────────────────────────────────────────────
