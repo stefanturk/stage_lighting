@@ -22,7 +22,7 @@
       justify-content: flex-start;
       gap: 16px;
       padding: 12px;
-      touch-action: manipulation;
+      touch-action: pan-x pan-y;
       user-select: none;
     }
 
@@ -31,6 +31,7 @@
       flex-shrink: 0;
       display: flex;
       flex-direction: column;
+      touch-action: pan-x pan-y;
     }
     .right-col {
       display: flex;
@@ -39,6 +40,7 @@
       width: 420px;
       flex-shrink: 0;
       align-self: flex-start;
+      touch-action: pan-x pan-y;
     }
 
     /* ── Top bar: Map left, Tap right ── */
@@ -48,6 +50,7 @@
       justify-content: space-between;
       gap: 12px;
       width: 100%;
+      touch-action: pan-x pan-y;
     }
 
     .stage-map {
@@ -55,6 +58,7 @@
       flex-direction: column;
       gap: 6px;
       flex: 1;
+      touch-action: pan-x pan-y;
     }
     .lights-status {
       font-size: 9px;
@@ -649,7 +653,7 @@
       justify-content: center;
       gap: 20px;
       padding: 28px 20px 90px;
-      touch-action: manipulation;
+      touch-action: pan-x pan-y;
     }
     .mapping-overlay.hidden { display: none; }
     .mapping-instruction {
@@ -695,15 +699,7 @@
       cursor: default;
     }
     .mapping-dot.disabled-pos::after {
-      content: '✕';
-      position: absolute;
-      color: #c44;
-      font-size: 20px;
-      font-weight: 700;
-      line-height: 1;
-      top: 50%;
-      left: 50%;
-      transform: translate(-50%, -50%);
+      content: '';
     }
     /* ── Grid config panel ── */
     .grid-config-panel {
@@ -791,10 +787,7 @@
       background: transparent;
     }
     .grid-preview-dot.disabled::after {
-      content: '✕';
-      color: #c44;
-      font-size: 14px;
-      font-weight: 700;
+      content: '';
     }
     .grid-preview-dot:not(.disabled):active { background: #282828; }
     .grid-config-confirm {
@@ -941,9 +934,9 @@
     <div id="grid-config-panel" class="grid-config-panel hidden">
       <div class="grid-config-label">Stage positions</div>
       <div class="grid-config-stepper">
-        <button onclick="gridSizeAdjust(-1)">−</button>
+        <button type="button" onclick="gridSizeAdjust(-1)">−</button>
         <span id="grid-size-val">4</span>
-        <button onclick="gridSizeAdjust(+1)">+</button>
+        <button type="button" onclick="gridSizeAdjust(+1)">+</button>
       </div>
       <div class="grid-config-hint" id="grid-config-hint"></div>
       <div id="grid-config-preview"></div>
@@ -1734,7 +1727,7 @@
         `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`;
       document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.remove('hidden');
-      openGridConfig(mapping.found_count);
+      openGridConfig(mapping.found_count, mapping.grid_size, mapping.disabled_positions);
       return;
     }
 
@@ -1933,12 +1926,19 @@
   let _gridFoundCount = 0;
   let _disabledPositions = new Set();
   let _gridConfigOpen = false;
+  let _gridConfigConfirming = false; // true after Set Grid clicked, until server confirms
 
-  function openGridConfig(foundCount) {
-    if (_gridConfigOpen && _gridFoundCount === foundCount) return; // already open for same count
+  function openGridConfig(foundCount, prevGridSize, prevDisabled) {
+    if (_gridConfigConfirming) return;
+    if (_gridConfigOpen && _gridFoundCount === foundCount) return;
     _gridConfigOpen = true;
     _gridFoundCount = foundCount;
-    if (!_gridConfigOpen || _gridSize < foundCount) {
+    // Restore previous selection if provided (undo path), else start fresh
+    if (prevGridSize && prevGridSize >= foundCount) {
+      _gridSize = prevGridSize;
+      _disabledPositions = new Set(prevDisabled || []);
+      _syncDisabledToSize(); // clamp to valid state in case counts changed
+    } else {
       _gridSize = foundCount;
       _disabledPositions = new Set();
     }
@@ -1948,30 +1948,47 @@
 
   function closeGridConfig() {
     _gridConfigOpen = false;
+    _gridConfigConfirming = false;
     document.getElementById('grid-config-panel').classList.add('hidden');
+  }
+
+  function _syncDisabledToSize() {
+    // Keep disabled set exactly toDisable large, auto-filling from the end
+    const toDisable = _gridSize - _gridFoundCount;
+    for (const p of [..._disabledPositions]) {
+      if (p >= _gridSize) _disabledPositions.delete(p);
+    }
+    while (_disabledPositions.size > toDisable) {
+      _disabledPositions.delete(Math.max(..._disabledPositions));
+    }
+    while (_disabledPositions.size < toDisable) {
+      for (let p = _gridSize - 1; p >= 0; p--) {
+        if (!_disabledPositions.has(p)) { _disabledPositions.add(p); break; }
+      }
+    }
   }
 
   function gridSizeAdjust(delta) {
     const newSize = Math.max(_gridFoundCount, Math.min(20, _gridSize + delta));
     if (newSize === _gridSize) return;
     _gridSize = newSize;
-    // Remove disabled positions that are out of range
-    for (const p of [..._disabledPositions]) {
-      if (p >= _gridSize) _disabledPositions.delete(p);
-    }
-    // Trim excess disabled positions if grid shrank
-    const toDisable = _gridSize - _gridFoundCount;
-    while (_disabledPositions.size > toDisable) {
-      _disabledPositions.delete(Math.max(..._disabledPositions));
-    }
+    _syncDisabledToSize();
     renderGridPreview();
   }
 
   function toggleGridDisabled(pos) {
     const toDisable = _gridSize - _gridFoundCount;
+    if (toDisable === 0) return; // nothing to toggle when all positions are used
     if (_disabledPositions.has(pos)) {
+      // Re-enable this position — auto-disable the next best alternative from the end
       _disabledPositions.delete(pos);
-    } else if (_disabledPositions.size < toDisable) {
+      for (let p = _gridSize - 1; p >= 0; p--) {
+        if (!_disabledPositions.has(p) && p !== pos) { _disabledPositions.add(p); break; }
+      }
+    } else {
+      // Disable this position — auto-enable the one that was filling the slot
+      const old = Math.max(..._disabledPositions);
+      _disabledPositions.delete(old);
       _disabledPositions.add(pos);
     }
     renderGridPreview();
@@ -1987,14 +2004,11 @@
       n <= 5 ? `1 row × ${n} columns` : `2 rows × ${cols} columns`;
 
     const toDisable = _gridSize - _gridFoundCount;
-    const remaining = toDisable - _disabledPositions.size;
     const tapHint = document.getElementById('grid-config-tap-hint');
     if (toDisable === 0) {
       tapHint.textContent = '';
-    } else if (remaining > 0) {
-      tapHint.textContent = `Tap ${remaining} position${remaining === 1 ? '' : 's'} to mark as empty`;
     } else {
-      tapHint.textContent = 'Ready ✓';
+      tapHint.textContent = 'Tap to move empty positions';
     }
 
     const preview = document.getElementById('grid-config-preview');
@@ -2009,19 +2023,18 @@
         const pos = start + i;
         const dot = document.createElement('div');
         dot.className = 'grid-preview-dot' + (_disabledPositions.has(pos) ? ' disabled' : '');
-        dot.addEventListener('pointerdown', (e) => { e.preventDefault(); toggleGridDisabled(pos); });
+        dot.addEventListener('click', () => toggleGridDisabled(pos));
         rowEl.appendChild(dot);
       }
       preview.appendChild(rowEl);
     }
 
-    const confirmBtn = document.getElementById('grid-config-confirm');
-    confirmBtn.disabled = _disabledPositions.size !== toDisable;
+    // Button is always enabled — disabled positions are auto-managed
+    document.getElementById('grid-config-confirm').disabled = false;
   }
 
   async function confirmGridConfig() {
-    const toDisable = _gridSize - _gridFoundCount;
-    if (_disabledPositions.size !== toDisable) return;
+    _gridConfigConfirming = true;
     closeGridConfig();
     document.getElementById('mapping-instruction').textContent = 'Tap where each light is on the stage';
     await fetch('/mapping/grid', {

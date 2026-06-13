@@ -1174,7 +1174,7 @@ class SceneEngine:
             def _on_found(count):
                 self._mapping_found_count = count
             discovered = discover_govee(timeout=3.0,
-                                        hint_ips=list(self.light_map),
+                                        hint_ips=[ip for ip in self.light_map if ip is not None],
                                         on_found=_on_found)
             self._mapping_scanning = False
             if not discovered:
@@ -1265,7 +1265,19 @@ class SceneEngine:
         if not self._mapping_active:
             return
         if not self._mapping_assignments:
-            self.cancel_mapping()
+            # No assignments left — go back to grid config instead of full cancel
+            # Keep _mapping_grid_size and _mapping_disabled_positions so UI restores them
+            self._stop_mapping_loop()
+            self._mapping_active = False
+            self._mapping_grid_configured = False
+            self._mapping_current = 0
+            self._mapping_assigned_positions = set()
+            # Restore real driver; keep _mapping_ips/_mapping_found_count for inGridConfig
+            self.light_map = list(self._mapping_old_map)
+            if self.light_map:
+                self.real = GoveeDriver(self.light_map)
+                self.virtual.resize(len(self.light_map))
+            self.set_scene("off")
             return
         disc_idx, stage_idx = self._mapping_assignments.pop()
         self._mapping_assigned_positions.discard(stage_idx)
@@ -1280,6 +1292,8 @@ class SceneEngine:
         self._mapping_grid_configured = False
         self._mapping_grid_size = 0
         self._mapping_disabled_positions = set()
+        self._mapping_found_count = 0
+        self._mapping_ips = []
         self.light_map = list(self._mapping_old_map)
         if self.light_map:
             self.real = GoveeDriver(self.light_map)
@@ -1308,7 +1322,7 @@ class SceneEngine:
             def _on_found(count):
                 self._mapping_found_count = count
             discovered = discover_govee(timeout=3.0,
-                                        hint_ips=list(self._mapping_old_map),
+                                        hint_ips=[ip for ip in self._mapping_old_map if ip is not None],
                                         on_found=_on_found)
             self._mapping_scanning = False
             if not discovered:
@@ -1347,6 +1361,8 @@ class SceneEngine:
         self.requires_remap = False
         self._mapping_active = False
         self._mapping_grid_configured = False
+        self._mapping_found_count = 0
+        self._mapping_ips = []
         save_settings(new_map)
         print(f"[Map] Mapping complete: {new_map}")
 
