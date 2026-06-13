@@ -16,6 +16,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 try:
@@ -1435,6 +1436,23 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/mapping/rescan":
                 engine.rescan_mapping()
                 self._json({"ok": True})
+            elif self.path.startswith("/deploy"):
+                fname = ''
+                if '?f=' in self.path:
+                    fname = self.path.split('?f=', 1)[1].split('&')[0]
+                ALLOWED = {'stage_lighting.py', 'ui/index.html'}
+                if fname not in ALLOWED:
+                    self.send_response(400); self.end_headers(); return
+                body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                dest = Path(__file__).parent / fname
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(body)
+                self._json({'ok': True, 'file': fname, 'bytes': len(body)})
+                if fname == 'stage_lighting.py':
+                    def _restart():
+                        time.sleep(1.5)
+                        os.execv(sys.executable, [sys.executable] + sys.argv)
+                    threading.Thread(target=_restart, daemon=True).start()
             else:
                 self.send_response(404); self.end_headers()
 

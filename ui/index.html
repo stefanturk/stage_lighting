@@ -110,6 +110,8 @@
       align-items: center;
       justify-content: center;
     }
+    /* Two-row mode: squish lights to ovals so bottom controls stay visible */
+    .map-two-row .light { aspect-ratio: unset; height: 78px; }
     .light.front-dot { border-style: solid; }
     .light.on { border-color: transparent; }
     .light-num {
@@ -855,6 +857,7 @@
     const map = document.getElementById('stage-map');
     map.innerHTML = '';
     if (n <= 5) {
+      map.classList.remove('map-two-row');
       // Single front row only
       const row = document.createElement('div');
       row.className = 'stage-row';
@@ -877,6 +880,7 @@
       row.appendChild(lr);
       map.appendChild(row);
     } else {
+      map.classList.add('map-two-row');
       // Two rows: back = floor(n/2), front = ceil(n/2)
       const nBack  = Math.floor(n / 2);
       const nFront = n - nBack;
