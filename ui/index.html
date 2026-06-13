@@ -41,11 +41,11 @@
       align-self: flex-start;
     }
 
-    /* ── Top bar: tap tempo (right-aligned) ── */
+    /* ── Top bar: Map left, Tap right ── */
     .top-bar {
       display: flex;
       align-items: center;
-      justify-content: flex-end;
+      justify-content: space-between;
       gap: 12px;
       width: 100%;
     }
@@ -476,7 +476,7 @@
     .map-btn {
       position: relative;
       overflow: hidden;
-      padding: 8px 14px;
+      padding: 10px 20px;
       background: #111;
       border: 1px solid #222;
       border-radius: 8px;
@@ -614,6 +614,14 @@
       pointer-events: none;
       text-shadow: 0 0 8px rgba(200,0,0,0.6);
     }
+    /* Empty (null) position in stage map — invisible placeholder, preserves grid alignment */
+    .light.light-placeholder {
+      background: transparent !important;
+      border-color: transparent !important;
+      box-shadow: none !important;
+      pointer-events: none;
+    }
+    .light.light-placeholder > * { display: none; }
 
     /* ── Remap banner ── */
     .remap-banner {
@@ -639,26 +647,31 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 28px;
-      padding: 32px 20px;
+      gap: 20px;
+      padding: 28px 20px 90px;
       touch-action: manipulation;
     }
     .mapping-overlay.hidden { display: none; }
-    .mapping-header {
-      display: flex;
-      width: 100%;
-      max-width: 640px;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
     .mapping-instruction {
       color: #ddd;
       font-size: 15px;
       text-align: center;
-      flex: 1;
+      max-width: 600px;
+      width: 100%;
     }
-    .map-undo-btn, .map-cancel-btn, .map-rescan-btn {
+    /* ── Mapping footer toolbar ── */
+    .mapping-footer {
+      position: absolute;
+      bottom: 0; left: 0; right: 0;
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+      padding: 14px 20px;
+      padding-bottom: max(14px, env(safe-area-inset-bottom));
+      background: rgba(14, 14, 14, 0.92);
+      border-top: 1px solid #1a1a1a;
+    }
+    .map-footer-btn {
       padding: 9px 18px;
       border-radius: 8px;
       border: 1px solid #444;
@@ -670,8 +683,133 @@
       -webkit-tap-highlight-color: transparent;
       flex-shrink: 0;
     }
-    .map-undo-btn:active, .map-cancel-btn:active, .map-rescan-btn:active { background: #2a2a2a; }
-    .map-rescan-btn { border-color: #2a5a2a; color: #6a6; }
+    .map-footer-btn:active { background: #2a2a2a; }
+    .map-footer-cancel { border-color: #633; color: #c66; }
+    .map-footer-cancel:active { background: #2a1a1a; }
+    .map-footer-rescan { border-color: #2a5a2a; color: #6a6; }
+    /* Disabled position dot in mapping assign step (cross out with ✕) */
+    .mapping-dot.disabled-pos {
+      border-style: dashed;
+      border-color: #444;
+      background: transparent;
+      cursor: default;
+    }
+    .mapping-dot.disabled-pos::after {
+      content: '✕';
+      position: absolute;
+      color: #c44;
+      font-size: 20px;
+      font-weight: 700;
+      line-height: 1;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+    }
+    /* ── Grid config panel ── */
+    .grid-config-panel {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+      padding: 22px 28px;
+      background: #141414;
+      border: 1px solid #2a2a2a;
+      border-radius: 16px;
+      max-width: 480px;
+      width: 100%;
+    }
+    .grid-config-panel.hidden { display: none; }
+    .grid-config-label {
+      font-size: 10px;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      color: #888;
+    }
+    .grid-config-stepper {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+    }
+    .grid-config-stepper button {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      border: 1px solid #444;
+      background: #1a1a1a;
+      color: #bbb;
+      font-size: 22px;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .grid-config-stepper button:active { background: #2a2a2a; }
+    #grid-size-val {
+      font-size: 32px;
+      font-weight: 700;
+      color: #ddd;
+      min-width: 50px;
+      text-align: center;
+    }
+    .grid-config-hint {
+      font-size: 11px;
+      color: #666;
+      text-align: center;
+    }
+    .grid-config-tap-hint {
+      font-size: 12px;
+      color: #888;
+      text-align: center;
+      min-height: 16px;
+    }
+    #grid-config-preview {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      align-items: center;
+    }
+    .grid-preview-row {
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+    }
+    .grid-preview-dot {
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      border: 2px solid #333;
+      background: #181818;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: border-color 0.1s, background 0.1s;
+    }
+    .grid-preview-dot.disabled {
+      border-style: dashed;
+      border-color: #444;
+      background: transparent;
+    }
+    .grid-preview-dot.disabled::after {
+      content: '✕';
+      color: #c44;
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .grid-preview-dot:not(.disabled):active { background: #282828; }
+    .grid-config-confirm {
+      padding: 10px 28px;
+      border-radius: 8px;
+      border: 1px solid #2a5a2a;
+      background: #1a2a1a;
+      color: #6c6;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .grid-config-confirm:active { background: #253525; }
+    .grid-config-confirm:disabled { opacity: 0.4; cursor: default; }
     .mapping-stage-area {
       display: flex;
       flex-direction: column;
@@ -798,22 +936,34 @@
 
   <!-- Mapping calibration overlay (full-screen) -->
   <div id="mapping-overlay" class="mapping-overlay hidden">
-    <div class="mapping-header">
-      <div style="display:flex;flex-direction:column;align-items:center;gap:4px">
-        <button class="map-undo-btn" onclick="mappingUndo()">Undo</button>
-        <button class="map-undo-btn" onclick="openDeviceFilter()">Devices</button>
+    <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
+    <!-- Grid config step: shown between scan and assign -->
+    <div id="grid-config-panel" class="grid-config-panel hidden">
+      <div class="grid-config-label">Stage positions</div>
+      <div class="grid-config-stepper">
+        <button onclick="gridSizeAdjust(-1)">−</button>
+        <span id="grid-size-val">4</span>
+        <button onclick="gridSizeAdjust(+1)">+</button>
       </div>
-      <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
-      <button class="map-cancel-btn" onclick="mappingCancel()">Cancel</button>
+      <div class="grid-config-hint" id="grid-config-hint"></div>
+      <div id="grid-config-preview"></div>
+      <div class="grid-config-tap-hint" id="grid-config-tap-hint"></div>
+      <button class="grid-config-confirm" id="grid-config-confirm" onclick="confirmGridConfig()">Set Grid</button>
     </div>
     <div class="mapping-stage-area" id="mapping-stage-area"></div>
     <div id="mapping-not-responding" class="mapping-not-responding hidden">
-      <span>This light isn't responding.</span>
+      <span>Is this light not working?</span>
       <button onclick="mappingRetry()">Retry</button>
       <button onclick="mappingSkip()">Skip</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
-    <button id="mapping-rescan-btn" class="map-rescan-btn hidden" onclick="mappingRescan()">Search Again</button>
+    <!-- All 4 controls in one bottom toolbar -->
+    <div class="mapping-footer">
+      <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
+      <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
+      <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
+      <button class="map-footer-btn map-footer-cancel" onclick="mappingCancel()">Cancel</button>
+    </div>
   </div>
 
   <!-- Left column: scene grid -->
@@ -953,6 +1103,7 @@
   let sceneDriftCache = {};  // scene → drift value (0.0-1.0)
 
   let numLights    = 8;
+  let emptyPositions = new Set();  // position indices that are null in light_map
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
 
@@ -968,7 +1119,6 @@
     map.innerHTML = '';
     if (n <= 5) {
       map.classList.remove('map-two-row');
-      // Single front row only
       const row = document.createElement('div');
       row.className = 'stage-row';
       const lbl = document.createElement('div');
@@ -979,19 +1129,22 @@
       lr.className = 'lights-row';
       for (let i = 0; i < n; i++) {
         const dot = document.createElement('div');
-        dot.className = 'light front-dot';
+        if (emptyPositions.has(i)) {
+          dot.className = 'light light-placeholder';
+        } else {
+          dot.className = 'light front-dot';
+          const num = document.createElement('span');
+          num.className = 'light-num';
+          num.textContent = i + 1;
+          dot.appendChild(num);
+        }
         dot.id = `light-${i}`;
-        const num = document.createElement('span');
-        num.className = 'light-num';
-        num.textContent = i + 1;
-        dot.appendChild(num);
         lr.appendChild(dot);
       }
       row.appendChild(lr);
       map.appendChild(row);
     } else {
       map.classList.add('map-two-row');
-      // Two rows: back = floor(n/2), front = ceil(n/2)
       const nBack  = Math.floor(n / 2);
       const nFront = n - nBack;
       [
@@ -1007,13 +1160,18 @@
         const lr = document.createElement('div');
         lr.className = 'lights-row';
         for (let i = 0; i < count; i++) {
+          const pos = start + i;
           const dot = document.createElement('div');
-          dot.className = `light ${cls}`;
-          dot.id = `light-${start + i}`;
-          const num = document.createElement('span');
-          num.className = 'light-num';
-          num.textContent = start + i + 1;
-          dot.appendChild(num);
+          if (emptyPositions.has(pos)) {
+            dot.className = 'light light-placeholder';
+          } else {
+            dot.className = `light ${cls}`;
+            const num = document.createElement('span');
+            num.className = 'light-num';
+            num.textContent = pos + 1;
+            dot.appendChild(num);
+          }
+          dot.id = `light-${pos}`;
           lr.appendChild(dot);
         }
         row.appendChild(lr);
@@ -1188,6 +1346,15 @@
       document.getElementById('bpm-display').innerHTML =
         data.bpm.toFixed(1) + '<span class="bpm-unit">BPM</span>';
     }
+    if (data.empty_positions !== undefined) {
+      const newSet = new Set(data.empty_positions);
+      const changed = newSet.size !== emptyPositions.size ||
+        data.empty_positions.some(i => !emptyPositions.has(i));
+      if (changed) {
+        emptyPositions = newSet;
+        buildStageMap(numLights);
+      }
+    }
     if (data.lights) {
       applyLights(data.lights);
     }
@@ -1224,7 +1391,9 @@
           st.textContent = 'sim · no lights found';
           st.className = 'lights-status';
         } else {
-          st.textContent = `${data.bulb_count} light${data.bulb_count === 1 ? '' : 's'} found`;
+          const offlineCount = data.offline ? data.offline.length : 0;
+          const onlineCount = data.bulb_count - offlineCount;
+          st.textContent = `${onlineCount} light${onlineCount === 1 ? '' : 's'} found`;
           st.className = 'lights-status found';
         }
       }
@@ -1274,6 +1443,11 @@
   }
 
   async function setScene(name) {
+    // Pressing OFF while auto is on disables auto mode
+    if (name === 'off' && autoMode) {
+      setAutoMode(false);
+      document.getElementById('auto-toggle').checked = false;
+    }
     // Immediately update scene button; lock polls out until both POSTs complete
     _sceneLockedUntil = Date.now() + 5000; // long failsafe; cleared below when done
     currentScene = name;
@@ -1513,13 +1687,17 @@
     const overlay = document.getElementById('mapping-overlay');
     const mapBtn = document.getElementById('map-btn');
 
-    if (!mapping || (!mapping.active && !mapping.scanning && !mapping.error)) {
+    // Show overlay for: active, scanning, error, or waiting for grid config
+    const inGridConfig = !mapping.active && !mapping.scanning && !mapping.error &&
+                         mapping.found_count > 0 && !mapping.grid_configured;
+    if (!mapping || (!mapping.active && !mapping.scanning && !mapping.error && !inGridConfig)) {
       overlay.classList.add('hidden');
       mapBtn.classList.remove('mapping-active');
       clearTimeout(_mappingNoResponseTimer);
       _mappingNoResponseTimer = null;
       _lastMappingCurrent = -1;
       _lastMappingRenderKey = null;
+      closeGridConfig();
       return;
     }
 
@@ -1530,6 +1708,7 @@
       const fc = mapping.found_count || 0;
       document.getElementById('mapping-instruction').textContent = 'Scanning for lights…';
       document.getElementById('mapping-stage-area').innerHTML = '';
+      document.getElementById('grid-config-panel').classList.add('hidden');
       document.getElementById('mapping-progress').textContent =
         fc === 0 ? 'looking…' : `${fc} light${fc === 1 ? '' : 's'} found so far`;
       document.getElementById('mapping-not-responding').classList.add('hidden');
@@ -1540,13 +1719,31 @@
     if (mapping.error === 'no_lights') {
       document.getElementById('mapping-instruction').textContent = 'No lights found — connect bulbs to this WiFi first';
       document.getElementById('mapping-stage-area').innerHTML = '';
+      document.getElementById('grid-config-panel').classList.add('hidden');
       document.getElementById('mapping-progress').textContent = '';
       document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.remove('hidden');
       return;
     }
 
+    // Grid config step: scan done, not yet configured
+    if (inGridConfig) {
+      document.getElementById('mapping-instruction').textContent = 'Set up your stage grid';
+      document.getElementById('mapping-stage-area').innerHTML = '';
+      document.getElementById('mapping-progress').textContent =
+        `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`;
+      document.getElementById('mapping-not-responding').classList.add('hidden');
+      document.getElementById('mapping-rescan-btn').classList.remove('hidden');
+      openGridConfig(mapping.found_count);
+      return;
+    }
+
+    // Assign step: grid configured, mapping active
+    closeGridConfig();
+
     const { current, total, assigned_positions } = mapping;
+    const n = mapping.grid_size > 0 ? mapping.grid_size : total;
+    const disabledSet = new Set(mapping.disabled_positions || []);
 
     // Reset "not responding" timer whenever current light advances
     if (current !== _lastMappingCurrent) {
@@ -1566,14 +1763,12 @@
       current < total ? `Light ${current + 1} of ${total}${foundNote}` : 'Done!';
     document.getElementById('mapping-rescan-btn').classList.remove('hidden');
 
-    // Only rebuild dot grid when state actually changes — avoids destroying
-    // elements mid-touch (80ms poll would eat the tap on iPad with innerHTML='')
-    const renderKey = current + '/' + total + '/' + assigned_positions.join(',');
+    // Only rebuild dot grid when state actually changes
+    const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}`;
     if (renderKey !== _lastMappingRenderKey) {
       _lastMappingRenderKey = renderKey;
       const area = document.getElementById('mapping-stage-area');
       area.innerHTML = '';
-      const n = total;
 
       function makeRow(startIdx, count, label) {
         const row = document.createElement('div');
@@ -1586,7 +1781,9 @@
           const stageIdx = startIdx + i;
           const dot = document.createElement('div');
           dot.className = 'mapping-dot';
-          if (assigned_positions.includes(stageIdx)) {
+          if (disabledSet.has(stageIdx)) {
+            dot.classList.add('disabled-pos');
+          } else if (assigned_positions.includes(stageIdx)) {
             dot.classList.add('assigned');
             dot.textContent = stageIdx + 1;
           } else {
@@ -1625,6 +1822,11 @@
   }
 
   function mappingUndo() {
+    if (_gridConfigOpen) {
+      closeGridConfig();
+      fetch('/mapping/cancel', { method: 'POST' }).catch(() => {});
+      return;
+    }
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;
     _lastMappingCurrent = -1;
@@ -1633,6 +1835,7 @@
   }
 
   function mappingCancel() {
+    closeGridConfig();
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;
     _lastMappingCurrent = -1;
@@ -1658,6 +1861,7 @@
   }
 
   function mappingRescan() {
+    closeGridConfig();
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;
     _lastMappingCurrent = -1;
@@ -1722,6 +1926,112 @@
 
   function closeDeviceFilter() {
     document.getElementById('device-filter-modal').classList.add('hidden');
+  }
+
+  // ── Grid config ───────────────────────────────────────────────────────
+  let _gridSize = 4;
+  let _gridFoundCount = 0;
+  let _disabledPositions = new Set();
+  let _gridConfigOpen = false;
+
+  function openGridConfig(foundCount) {
+    if (_gridConfigOpen && _gridFoundCount === foundCount) return; // already open for same count
+    _gridConfigOpen = true;
+    _gridFoundCount = foundCount;
+    if (!_gridConfigOpen || _gridSize < foundCount) {
+      _gridSize = foundCount;
+      _disabledPositions = new Set();
+    }
+    document.getElementById('grid-config-panel').classList.remove('hidden');
+    renderGridPreview();
+  }
+
+  function closeGridConfig() {
+    _gridConfigOpen = false;
+    document.getElementById('grid-config-panel').classList.add('hidden');
+  }
+
+  function gridSizeAdjust(delta) {
+    const newSize = Math.max(_gridFoundCount, Math.min(20, _gridSize + delta));
+    if (newSize === _gridSize) return;
+    _gridSize = newSize;
+    // Remove disabled positions that are out of range
+    for (const p of [..._disabledPositions]) {
+      if (p >= _gridSize) _disabledPositions.delete(p);
+    }
+    // Trim excess disabled positions if grid shrank
+    const toDisable = _gridSize - _gridFoundCount;
+    while (_disabledPositions.size > toDisable) {
+      _disabledPositions.delete(Math.max(..._disabledPositions));
+    }
+    renderGridPreview();
+  }
+
+  function toggleGridDisabled(pos) {
+    const toDisable = _gridSize - _gridFoundCount;
+    if (_disabledPositions.has(pos)) {
+      _disabledPositions.delete(pos);
+    } else if (_disabledPositions.size < toDisable) {
+      _disabledPositions.add(pos);
+    }
+    renderGridPreview();
+  }
+
+  function renderGridPreview() {
+    const n = _gridSize;
+    document.getElementById('grid-size-val').textContent = n;
+    const nBack = n <= 5 ? 0 : Math.floor(n / 2);
+    const nFront = n - nBack;
+    const cols = n <= 5 ? n : Math.ceil(n / 2);
+    document.getElementById('grid-config-hint').textContent =
+      n <= 5 ? `1 row × ${n} columns` : `2 rows × ${cols} columns`;
+
+    const toDisable = _gridSize - _gridFoundCount;
+    const remaining = toDisable - _disabledPositions.size;
+    const tapHint = document.getElementById('grid-config-tap-hint');
+    if (toDisable === 0) {
+      tapHint.textContent = '';
+    } else if (remaining > 0) {
+      tapHint.textContent = `Tap ${remaining} position${remaining === 1 ? '' : 's'} to mark as empty`;
+    } else {
+      tapHint.textContent = 'Ready ✓';
+    }
+
+    const preview = document.getElementById('grid-config-preview');
+    preview.innerHTML = '';
+    const rows = n <= 5
+      ? [{ start: 0, count: n }]
+      : [{ start: 0, count: nBack }, { start: nBack, count: nFront }];
+    for (const { start, count } of rows) {
+      const rowEl = document.createElement('div');
+      rowEl.className = 'grid-preview-row';
+      for (let i = 0; i < count; i++) {
+        const pos = start + i;
+        const dot = document.createElement('div');
+        dot.className = 'grid-preview-dot' + (_disabledPositions.has(pos) ? ' disabled' : '');
+        dot.addEventListener('pointerdown', (e) => { e.preventDefault(); toggleGridDisabled(pos); });
+        rowEl.appendChild(dot);
+      }
+      preview.appendChild(rowEl);
+    }
+
+    const confirmBtn = document.getElementById('grid-config-confirm');
+    confirmBtn.disabled = _disabledPositions.size !== toDisable;
+  }
+
+  async function confirmGridConfig() {
+    const toDisable = _gridSize - _gridFoundCount;
+    if (_disabledPositions.size !== toDisable) return;
+    closeGridConfig();
+    document.getElementById('mapping-instruction').textContent = 'Tap where each light is on the stage';
+    await fetch('/mapping/grid', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        grid_size: _gridSize,
+        disabled_positions: [..._disabledPositions],
+      }),
+    }).catch(() => {});
   }
 
   // ── Offline X marks ───────────────────────────────────────────────────

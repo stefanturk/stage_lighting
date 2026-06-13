@@ -104,7 +104,7 @@ class GoveeDriver:
 
     @property
     def bulb_ips(self):
-        return list(self._ips)
+        return [ip for ip in self._ips if ip is not None]
 
     def set_all(self, r, g, b, on=True):
         """Unicast to each known IP — broadcast goes via WAN on multi-interface router."""
@@ -118,13 +118,14 @@ class GoveeDriver:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             for ip in self._ips:
-                s.sendto(pkt, (ip, self.PORT))
+                if ip is not None:
+                    s.sendto(pkt, (ip, self.PORT))
         finally:
             s.close()
 
     def set_light(self, index, r, g, b, on=True):
         """Set one light. on=False dims to near-black to keep bulb powered."""
-        if index < 0 or index >= len(self._ips):
+        if index < 0 or index >= len(self._ips) or self._ips[index] is None:
             return
         if not on:
             r, g, b = 1, 1, 1
@@ -341,6 +342,9 @@ class SceneEngine:
         self._mapping_old_map = []     # backup for cancel
         self._mapping_stop = threading.Event()
         self._mapping_thread = None
+        self._mapping_grid_configured = False
+        self._mapping_grid_size = 0
+        self._mapping_disabled_positions = set()
 
     def _update_staged_color(self, r, g, b):
         self._prev_staged = self.staged_color
@@ -735,12 +739,18 @@ class SceneEngine:
             self.pending_scene = None
 
     def _set_light(self, index, r, g, b, on=True):
+        if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
+            self.virtual.set_light(index, 0, 0, 0, False)
+            return
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self.real.set_light(index, r, g, b, on)
 
     def _set_all(self, r, g, b, on=True):
         self.virtual.set_all(r, g, b, on)
+        for i, ip in enumerate(self.light_map):
+            if ip is None:
+                self.virtual.set_light(i, 0, 0, 0, False)
         if self.real:
             self.real.set_all(r, g, b, on)
 
@@ -1148,6 +1158,9 @@ class SceneEngine:
         self._mapping_old_map = list(self.light_map)
         self._mapping_error = None
         self._mapping_scanning = True
+        self._mapping_grid_configured = False
+        self._mapping_grid_size = 0
+        self._mapping_disabled_positions = set()
         # Reset immediately so stale values from last session don't show during scan
         self._mapping_ips = []
         self._mapping_current = 0
@@ -1173,11 +1186,8 @@ class SceneEngine:
             self._mapping_current = 0
             self._mapping_assignments = []
             self._mapping_assigned_positions = set()
-            self._mapping_active = True
-            print(f"[Map] Found {len(discovered)} light(s)")
-            self.set_scene("off")
-            time.sleep(0.1)
-            self._light_mapping_bulb(0)
+            # _mapping_active stays False until /mapping/grid is called
+            print(f"[Map] Found {len(discovered)} light(s) — waiting for grid config")
 
         threading.Thread(target=_do_start, daemon=True).start()
 
@@ -1267,6 +1277,9 @@ class SceneEngine:
         self._mapping_active = False
         self._mapping_scanning = False
         self._mapping_error = None
+        self._mapping_grid_configured = False
+        self._mapping_grid_size = 0
+        self._mapping_disabled_positions = set()
         self.light_map = list(self._mapping_old_map)
         if self.light_map:
             self.real = GoveeDriver(self.light_map)
@@ -1282,6 +1295,9 @@ class SceneEngine:
         self._mapping_scanning = True
         self._mapping_active = False
         self._mapping_error = None
+        self._mapping_grid_configured = False
+        self._mapping_grid_size = 0
+        self._mapping_disabled_positions = set()
         self._mapping_ips = []
         self._mapping_current = 0
         self._mapping_assignments = []
@@ -1302,36 +1318,35 @@ class SceneEngine:
             self._mapping_current = 0
             self._mapping_assignments = []
             self._mapping_assigned_positions = set()
-            self._mapping_active = True
-            print(f"[Map] Rescan found {len(discovered)} light(s)")
-            self.set_scene("off")
-            time.sleep(0.1)
-            self._light_mapping_bulb(0)
+            # _mapping_active stays False until /mapping/grid is called
+            print(f"[Map] Rescan found {len(discovered)} light(s) — waiting for grid config")
 
         threading.Thread(target=_do_rescan, daemon=True).start()
 
     def _finish_mapping(self):
-        N = len(self._mapping_ips)
-        new_map = [None] * N
+        grid_size = self._mapping_grid_size if self._mapping_grid_size > 0 else len(self._mapping_ips)
+        disabled = self._mapping_disabled_positions
+        new_map = [None] * grid_size
         for disc_idx, stage_idx in self._mapping_assignments:
-            if 0 <= stage_idx < N:
+            if 0 <= stage_idx < grid_size and stage_idx not in disabled:
                 new_map[stage_idx] = self._mapping_ips[disc_idx]
-        # Fill unassigned slots (skipped lights) with remaining entries
+        # Fill unassigned (skipped) lights into non-disabled empty slots
         assigned_disc = {d for d, _ in self._mapping_assignments}
         unassigned = [e for i, e in enumerate(self._mapping_ips) if i not in assigned_disc]
         j = 0
-        for i in range(N):
-            if new_map[i] is None and j < len(unassigned):
+        for i in range(grid_size):
+            if new_map[i] is None and i not in disabled and j < len(unassigned):
                 new_map[i] = unassigned[j]; j += 1
-        new_map = [e for e in new_map if e is not None]
+        # new_map has None for disabled/empty positions, IPs for active ones
 
         self._stop_mapping_loop()
         self.light_map = new_map
         self.real = GoveeDriver(new_map)
-        self.virtual.resize(len(new_map))
+        self.virtual.resize(grid_size)
         self.offline_indices = set()
         self.requires_remap = False
         self._mapping_active = False
+        self._mapping_grid_configured = False
         save_settings(new_map)
         print(f"[Map] Mapping complete: {new_map}")
 
@@ -1381,6 +1396,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "live_color": {"r": engine.live_color[0], "g": engine.live_color[1], "b": engine.live_color[2]},
                     "bulb_count": len(engine.real.bulb_ips) if engine.real else 0,
                     "offline": list(engine.offline_indices),
+                    "empty_positions": [i for i, ip in enumerate(engine.light_map) if ip is None],
                     "mapping": {
                         "active": engine._mapping_active,
                         "scanning": engine._mapping_scanning,
@@ -1390,6 +1406,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "total": len(engine._mapping_ips),
                         "assigned_positions": list(engine._mapping_assigned_positions),
                         "requires_remap": engine.requires_remap,
+                        "grid_configured": engine._mapping_grid_configured,
+                        "grid_size": engine._mapping_grid_size,
+                        "disabled_positions": list(engine._mapping_disabled_positions),
                     },
                 })
             else:
@@ -1463,6 +1482,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({"ok": True})
             elif self.path == "/mapping/rescan":
                 engine.rescan_mapping()
+                self._json({"ok": True})
+            elif self.path == "/mapping/grid":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                engine._mapping_grid_size = int(body.get('grid_size', engine._mapping_found_count))
+                engine._mapping_disabled_positions = set(body.get('disabled_positions', []))
+                engine._mapping_grid_configured = True
+                engine._mapping_active = True
+                def _start_assign():
+                    engine.set_scene("off")
+                    time.sleep(0.1)
+                    engine._light_mapping_bulb(0)
+                threading.Thread(target=_start_assign, daemon=True).start()
                 self._json({"ok": True})
             elif self.path.startswith("/deploy"):
                 fname = ''
@@ -1589,7 +1621,7 @@ def main():
                 if not engine.light_map:
                     continue
                 found_set = set(discover_govee(timeout=3.0))
-                new_offline = {i for i, ip in enumerate(engine.light_map) if ip not in found_set}
+                new_offline = {i for i, ip in enumerate(engine.light_map) if ip is not None and ip not in found_set}
                 if new_offline != engine.offline_indices:
                     for i in new_offline - engine.offline_indices:
                         print(f"[Health] Light {i} ({engine.light_map[i]}) went offline.")
@@ -1615,23 +1647,25 @@ def main():
                     print("[Govee] No bulbs found — simulation mode.")
                 return
 
-            if saved_map and len(discovered) > len(saved_map):
+            mapped_ips = [ip for ip in saved_map if ip is not None]
+            if saved_map and len(discovered) > len(mapped_ips):
                 engine.requires_remap = True
                 engine.light_map = list(saved_map)
                 engine.real = GoveeDriver(saved_map)
                 engine.virtual.resize(len(saved_map))
-                print(f"[Govee] {len(discovered)} lights found but map has {len(saved_map)} — remap required.")
+                print(f"[Govee] {len(discovered)} lights found but map has {len(mapped_ips)} — remap required.")
                 return
 
             if saved_map:
                 engine.light_map = list(saved_map)
-                engine.offline_indices = {i for i, ip in enumerate(saved_map) if ip not in set(discovered)}
+                found_set = set(discovered)
+                engine.offline_indices = {i for i, ip in enumerate(saved_map) if ip is not None and ip not in found_set}
             else:
                 engine.light_map = list(discovered)
 
             engine.real = GoveeDriver(engine.light_map)
             engine.virtual.resize(len(engine.light_map))
-            print(f"[Govee] Connected — {len(engine.light_map)} light(s) mapped.")
+            print(f"[Govee] Connected — {len(engine.light_map)} position(s) mapped.")
             _play_startup_disco()
             _start_health_monitor()
 
