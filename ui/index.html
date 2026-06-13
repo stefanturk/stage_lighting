@@ -46,7 +46,7 @@
     /* ── Top bar: Map left, Tap right ── */
     .top-bar {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
       gap: 12px;
       width: 100%;
@@ -460,7 +460,7 @@
     .md.off  { background: #181818; border: 1px solid #222; }
 
     /* Scene appearances */
-    .s-front, .s-back, .s-center { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
+    .s-front, .s-back, .s-center, .s-left { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
     .s-split    { background: linear-gradient(90deg, #0d0d18 50%, #180d0d 50%); border-color: #1a1a1a; color: #aaa; }
     .s-rainbow  { background: linear-gradient(135deg, #ff0000 0%, #ffaa00 25%, #00ff00 50%, #00ccff 75%, #cc00ff 100%); color: #ddd; text-shadow: 0 0 4px #000; }
     .s-alternate{ background: linear-gradient(135deg, #1a1a2e 50%, #2a2a2a 50%); color: #bbb; }
@@ -1073,7 +1073,7 @@
     { id: 'front',     cls: 's-front',    label: 'Front',      diagram: [[0,0,0,0],[1,1,1,1]] },
     { id: 'back',      cls: 's-back',     label: 'Back',       diagram: [[1,1,1,1],[0,0,0,0]] },
     { id: 'center',    cls: 's-center',   label: 'Center',     diagram: [[0,0,0,0],[0,1,1,0]] },
-    { id: 'pulse',     cls: 's-pulse',    label: 'Pulse',      icon: '◉' },
+    { id: 'left',      cls: 's-left',     label: 'Left',       diagram: [[1,1,0,0],[1,1,0,0]] },
     { section: 'Solid & Slow' },
     { id: 'split',     cls: 's-split',    label: 'Split',      icon: '◑' },
     { id: 'alternate', cls: 's-alternate',label: 'Alternate',  icon: '⇄' },
@@ -1087,7 +1087,7 @@
     { section: 'Dynamic' },
     { id: 'white',     cls: 's-white',    label: 'All',        icon: '☀' },
     { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
-    { id: 'blackout',  cls: 's-blackout', label: 'Blackout',   icon: '▌' },
+    { id: 'pulse',     cls: 's-pulse',    label: 'Pulse',      icon: '◉' },
     { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
   ];
 

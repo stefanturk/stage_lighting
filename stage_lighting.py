@@ -481,14 +481,18 @@ class SceneEngine:
         return center_slice(front_row, fc) + center_slice(back_row, bc) or front_row[:1]
 
     def _left(self):
-        n = self._n()
-        q = max(1, n // 4)
-        return list(range(0, q)) + list(range(n // 2, n // 2 + q))
+        front = self._front()
+        back  = self._back()
+        half_f = max(1, len(front) // 2)
+        lb = back[:max(1, len(back) // 2)] if back else []
+        return front[:half_f] + lb
 
     def _right(self):
-        n = self._n()
-        q = max(1, n // 4)
-        return list(range(q, n // 2)) + list(range(n // 2 + q, n))
+        front = self._front()
+        back  = self._back()
+        half_f = max(1, len(front) // 2)
+        rb = back[max(1, len(back) // 2):] if back else []
+        return front[half_f:] + rb
 
     def _circle(self):
         n = self._n()
@@ -563,8 +567,6 @@ class SceneEngine:
                     self._set_all(rv, gv, bv)
                     self._next_beat_wait(self.tap.beat_seconds)
             self._start(_all_thread)
-        elif name == "blackout":
-            self._start(self._blackout_loop)
         elif name == "front":
             def _front_thread():
                 r2, g2, b2 = self.staged_color
@@ -600,6 +602,26 @@ class SceneEngine:
                 while not self._stop.is_set():
                     self._stop.wait(0.5)
             self._start(_back_thread)
+        elif name == "left":
+            def _left_thread():
+                left = self._left()
+                left_set = set(left)
+                r2, g2, b2 = self.staged_color
+                for i in range(self._n()):
+                    if i not in left_set:
+                        self._set_light(i, 0, 0, 0, False)
+                spd = self.scene_speeds.get('left', 2)
+                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
+                for i in left[::random.choice([1, -1])]:
+                    if self._stop.is_set():
+                        return
+                    self._set_light(i, r2, g2, b2)
+                    time.sleep(step_t)
+                while not self._stop.is_set():
+                    rv, gv, bv = self.live_color
+                    self._set_indices(left, rv, gv, bv)
+                    self._next_beat_wait(self.tap.beat_seconds)
+            self._start(_left_thread)
         elif name == "center":
             def _center_thread():
                 r2, g2, b2 = self.staged_color
@@ -843,7 +865,7 @@ class SceneEngine:
             if i % 2 == 0:
                 self._set_light(i, r, g, b)
             else:
-                self._set_light(i, 64, 64, 64)
+                self._set_light(i, 178, 178, 178)
             time.sleep(step_t)
         phase = 0
         while not self._stop.is_set():
@@ -852,9 +874,9 @@ class SceneEngine:
             if phase % 2 == 0:
                 r, g, b = self.live_color   # new color at start of each 2-beat cycle
             if phase % 2 == 0:
-                self._set_two_groups(even, r, g, b, odd, 64, 64, 64)
+                self._set_two_groups(even, r, g, b, odd, 178, 178, 178)
             else:
-                self._set_two_groups(odd, r, g, b, even, 64, 64, 64)
+                self._set_two_groups(odd, r, g, b, even, 178, 178, 178)
             phase += 1
             self._next_beat_wait(beat_s)
 
@@ -899,62 +921,20 @@ class SceneEngine:
             self._next_beat_wait(beat_s)
 
     def _pulse_loop(self, r, g, b):
-        STEPS = 20
-        MIN_V = 0.5
-        front_row = self._front()
-        back_row  = self._back()
-        max_pairs = max(
-            (len(front_row) + 1) // 2,
-            (len(back_row)  + 1) // 2 if back_row else 0,
-        )
-
-        def _run_intro(color):
-            r0, g0, b0 = color
-            dim_r = max(1, int(r0 * MIN_V))
-            dim_g = max(1, int(g0 * MIN_V))
-            dim_b = max(1, int(b0 * MIN_V))
-            step_t = self._rollout_step()
-            for pair_i in range(max_pairs):
-                if self._stop.is_set():
-                    return False
-                for row in ([front_row] + ([back_row] if back_row else [])):
-                    lo, hi = pair_i, len(row) - 1 - pair_i
-                    if lo > hi:
-                        continue
-                    self._set_light(row[lo], dim_r, dim_g, dim_b)
-                    if lo != hi:
-                        self._set_light(row[hi], dim_r, dim_g, dim_b)
-                time.sleep(step_t)
-            return True
-
-        last_color = self.staged_color
-        if not _run_intro(last_color):
-            return
-
+        MIN_V = 0.01   # 1% — stays visible but very dim
+        MAX_V = 0.20   # 20% ceiling
+        phase = 0.0
+        prev_t = time.time()
         while not self._stop.is_set():
-            cur = self.staged_color
-            if cur != last_color:
-                last_color = cur
-                if not _run_intro(cur):
-                    return
-
+            now = time.time()
             speed = self.scene_speeds.get('pulse', 1)
-            half = self.tap.beat_seconds * self.SPEED_PULSE[speed] / 2
-            step_time = max(0.01, half / STEPS)
-            for s in range(STEPS + 1):
-                if self._stop.is_set():
-                    return
-                rv, gv, bv = self.live_color
-                v = MIN_V + (1.0 - MIN_V) * s / STEPS
-                self._set_all(int(rv * v), int(gv * v), int(bv * v))
-                self._stop.wait(step_time)
-            for s in range(STEPS - 1, -1, -1):
-                if self._stop.is_set():
-                    return
-                rv, gv, bv = self.live_color
-                v = MIN_V + (1.0 - MIN_V) * s / STEPS
-                self._set_all(int(rv * v), int(gv * v), int(bv * v))
-                self._stop.wait(step_time)
+            beat_s = self.tap.beat_seconds * self.SPEED_PULSE[speed]
+            phase = (phase + (now - prev_t) / beat_s) % 1.0
+            prev_t = now
+            rv, gv, bv = self.live_color
+            v = MIN_V + (MAX_V - MIN_V) * (0.5 - 0.5 * math.cos(2 * math.pi * phase))
+            self._set_all(max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
+            self._stop.wait(0.04)
 
     def _chase_loop(self, r, g, b):
         n = self._n()
@@ -1129,13 +1109,6 @@ class SceneEngine:
             self._set_light(target, int(dr * 255), int(dg * 255), int(db * 255))
             idx += 1
             self._stop.wait(interval)
-
-    def _blackout_loop(self):
-        """~10% of staged color — dim glow. Resent every 2s for UDP reliability."""
-        while not self._stop.is_set():
-            r, g, b = self.staged_color
-            self._set_all_reliable(max(6, r * 10 // 100), max(6, g * 10 // 100), max(6, b * 10 // 100))
-            self._stop.wait(2.0)
 
     def _strobe_loop(self):
         on = True
@@ -1372,7 +1345,7 @@ class SceneEngine:
         def _end_disco():
             time.sleep(64 * beat_s)
             if self.current == "disco":
-                self.set_scene("blackout")
+                self.set_scene("pulse")
         threading.Thread(target=_end_disco, daemon=True).start()
 
 
