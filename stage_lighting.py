@@ -103,42 +103,58 @@ class VirtualDriver:
 
 class GoveeDriver:
     PORT = 4003
+    KEEPALIVE_S = 1.0   # re-send an unchanged color at most this often (heals dropped UDP)
 
     def __init__(self, ips):
         self._ips = list(ips)
+        self._lock = threading.Lock()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # Dirty-tracking: skip a send when the bulb is already at that color.
+        self._last = {}     # ip -> (r, g, b) last actually sent
+        self._last_t = {}   # ip -> monotonic time of last send
 
     @property
     def bulb_ips(self):
         return [ip for ip in self._ips if ip is not None]
 
-    def set_all(self, r, g, b, on=True):
+    @staticmethod
+    def _pkt(r, g, b):
+        return json.dumps({"msg": {"cmd": "colorwc", "data": {
+            "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0,
+        }}}).encode()
+
+    def _send_ip(self, ip, r, g, b, on, force=False):
+        """Unicast one bulb, skipping redundant sends. Caller must hold self._lock."""
+        if ip is None:
+            return
+        if not on:
+            r, g, b = 1, 1, 1
+        r, g, b = int(r), int(g), int(b)
+        now = time.monotonic()
+        if not force and self._last.get(ip) == (r, g, b) \
+                and now - self._last_t.get(ip, 0.0) < self.KEEPALIVE_S:
+            return  # already at this color and keepalive not yet due
+        try:
+            self._sock.sendto(self._pkt(r, g, b), (ip, self.PORT))
+        except OSError:
+            return
+        self._last[ip] = (r, g, b)
+        self._last_t[ip] = now
+
+    def set_all(self, r, g, b, on=True, force=False):
         """Unicast to each known IP — broadcast goes via WAN on multi-interface router."""
         if not self._ips:
             return
-        if not on:
-            r, g, b = 1, 1, 1
-        pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
-            "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0,
-        }}}).encode()
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
+        with self._lock:
             for ip in self._ips:
-                if ip is not None:
-                    s.sendto(pkt, (ip, self.PORT))
-        finally:
-            s.close()
+                self._send_ip(ip, r, g, b, on, force)
 
-    def set_light(self, index, r, g, b, on=True):
+    def set_light(self, index, r, g, b, on=True, force=False):
         """Set one light. on=False dims to near-black to keep bulb powered."""
         if index < 0 or index >= len(self._ips) or self._ips[index] is None:
             return
-        if not on:
-            r, g, b = 1, 1, 1
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.sendto(json.dumps({"msg": {"cmd": "colorwc", "data": {
-            "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0,
-        }}}).encode(), (self._ips[index], self.PORT))
-        s.close()
+        with self._lock:
+            self._send_ip(self._ips[index], r, g, b, on, force)
 
 
 _discovery_lock = threading.Lock()
@@ -330,6 +346,10 @@ class SceneEngine:
         self._drift_thread = None
         self._prev_staged = None
         self._color_changed_at = None
+        # Indices the active location scene owns. The scene's maintenance loop and the
+        # drift/color-change push both write THIS set (flat) so they never paint
+        # conflicting frames over each other. Empty = no location scene running.
+        self._active_indices = []
 
         # Light mapping
         self.light_map = []            # ordered list of IPs by stage position
@@ -412,20 +432,15 @@ class SceneEngine:
             self.live_color = (int(nr * 255), int(ng * 255), int(nb * 255))
             self._apply_drift_to_scene(from_color_change=False)
 
+    LOCATION_SCENES = frozenset({'front', 'back', 'left', 'right', 'center', 'mid'})
+
     def _apply_drift_to_scene(self, from_color_change=False):
-        if self.current == 'front':
-            self._paint_gradient(self._front(), *self.staged_color, *self.live_color)
-            for i in self._back():
-                self._set_light(i, 0, 0, 0, False)
-        elif self.current == 'back':
-            back = self._back() or self._front()
-            self._paint_gradient(back, *self.staged_color, *self.live_color)
-            off = set(back)
-            for i in range(self._n()):
-                if i not in off:
-                    self._set_light(i, 0, 0, 0, False)
-        elif self.current == 'center':
-            self._set_indices(self._center(), *self.live_color)
+        # Location scenes: push the SAME flat frame the maintenance loop paints, over the
+        # exact index set the running thread owns. Single pattern from both writers = no
+        # flicker. Skip while _active_indices is empty (mid-switch) so we never blank all.
+        if self.current in self.LOCATION_SCENES:
+            if self._active_indices:
+                self._set_indices(self._active_indices, *self.live_color)
         elif self.current in ('all', 'white'):
             self._set_all(*self.live_color)
         # blackout / backfront / other animated scenes read live_color dynamically — no push needed
@@ -443,17 +458,6 @@ class SceneEngine:
             self._set_light(i, r, g, b)
             time.sleep(delay)
         return True
-
-    def _paint_gradient(self, indices, cr, cg, cb, er, eg, eb):
-        """Gradient from center color (cr,cg,cb) to edge color (er,eg,eb)."""
-        n = len(indices)
-        for idx, light_idx in enumerate(indices):
-            center_f = (n - 1) / 2.0 if n > 1 else 0
-            t = abs(idx - center_f) / center_f if center_f > 0 else 0
-            self._set_light(light_idx,
-                int(cr + (er - cr) * t),
-                int(cg + (eg - cg) * t),
-                int(cb + (eb - cb) * t))
 
     def _n(self):
         return len(self.virtual._lights)
@@ -579,6 +583,7 @@ class SceneEngine:
         self._kill()
         self.current = name
         self.phase_origin = time.time()
+        self._active_indices = []   # cleared until a location thread publishes its zone
         r, g, b = self.staged_color
 
         # Restore per-scene drift
@@ -604,6 +609,7 @@ class SceneEngine:
         elif name == "front":
             def _front_thread():
                 front = self._live(self._front()) or self._live(self._back()) or self._front()
+                self._active_indices = front
                 r2, g2, b2 = self.staged_color
                 for i in self._back():
                     self._set_light(i, 0, 0, 0, False)
@@ -624,6 +630,7 @@ class SceneEngine:
         elif name == "back":
             def _back_thread():
                 back = self._live(self._back()) or self._live(self._front()) or self._back() or self._front()
+                self._active_indices = back
                 back_set = set(back)
                 r2, g2, b2 = self.staged_color
                 for i in range(self._n()):
@@ -646,6 +653,7 @@ class SceneEngine:
         elif name == "left":
             def _left_thread():
                 left = self._left()
+                self._active_indices = left
                 left_set = set(left)
                 r2, g2, b2 = self.staged_color
                 for i in range(self._n()):
@@ -668,6 +676,7 @@ class SceneEngine:
         elif name == "right":
             def _right_thread():
                 right = self._right()
+                self._active_indices = right
                 right_set = set(right)
                 r2, g2, b2 = self.staged_color
                 for i in range(self._n()):
@@ -691,6 +700,7 @@ class SceneEngine:
             def _center_thread():
                 r2, g2, b2 = self.staged_color
                 center = self._center()
+                self._active_indices = center
                 center_set = set(center)
                 # Snap non-center lights off immediately, then cascade center on from both sides in
                 for i in range(self._n()):
@@ -721,6 +731,7 @@ class SceneEngine:
         elif name == "mid":
             def _mid_thread():
                 mid = self._mid()
+                self._active_indices = mid
                 mid_set = set(mid)
                 r2, g2, b2 = self.staged_color
                 for i in range(self._n()):
@@ -918,19 +929,20 @@ class SceneEngine:
         if self.real:
             self.real.set_light(index, r, g, b, on)
 
-    def _set_all(self, r, g, b, on=True):
+    def _set_all(self, r, g, b, on=True, force=False):
         self.virtual.set_all(r, g, b, on)
         for i, ip in enumerate(self.light_map):
             if ip is None:
                 self.virtual.set_light(i, 0, 0, 0, False)
         if self.real:
-            self.real.set_all(r, g, b, on)
+            self.real.set_all(r, g, b, on, force=force)
 
     def _set_all_reliable(self, r, g, b, on=True):
-        """Send twice with a short gap — for commands where a missed packet is visible."""
-        self._set_all(r, g, b, on)
+        """Send twice with a short gap — for commands where a missed packet is visible.
+        force=True bypasses dirty-tracking so the redundant resend actually goes out."""
+        self._set_all(r, g, b, on, force=True)
         time.sleep(0.015)
-        self._set_all(r, g, b, on)
+        self._set_all(r, g, b, on, force=True)
 
     def _kill(self):
         if self._thread and self._thread.is_alive():
