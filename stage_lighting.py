@@ -330,6 +330,7 @@ class SceneEngine:
         self.light_map = []            # ordered list of IPs by stage position
         self.offline_indices = set()   # stage indices whose IP is not responding
         self.requires_remap = False
+        self._simulated = False        # True when running a virtual grid with no real lights
 
         # Calibration state (only valid while _mapping_active is True)
         self._mapping_active = False
@@ -1387,7 +1388,8 @@ class SceneEngine:
             self.real = GoveeDriver(self.light_map)
             self.virtual.resize(len(self.light_map))
         self.requires_remap = False
-        self.set_scene("blackout")
+        self._simulated = False
+        self.set_scene("off")
 
     def rescan_mapping(self):
         """Re-run light discovery while staying in mapping mode."""
@@ -1451,8 +1453,44 @@ class SceneEngine:
         self._mapping_grid_configured = False
         self._mapping_found_count = 0
         self._mapping_ips = []
+        self._simulated = False
         save_settings(new_map)
         print(f"[Map] Mapping complete: {new_map}")
+
+        self.set_scene("disco")
+        beat_s = self.tap.beat_seconds
+
+        def _end_disco():
+            time.sleep(64 * beat_s)
+            if self.current == "disco":
+                self.set_scene("pulse")
+        threading.Thread(target=_end_disco, daemon=True).start()
+
+    def simulate_mapping(self, grid_size, disabled_positions):
+        """Set up a virtual stage grid with no real lights — session only, not saved."""
+        self._stop_mapping_loop()
+        self._mapping_scanning = False
+        self._mapping_active = False
+        self._mapping_error = None
+        self._mapping_grid_configured = False
+        self._mapping_grid_size = 0
+        self._mapping_disabled_positions = set()
+        self._mapping_found_count = 0
+        self._mapping_ips = []
+
+        disabled = set(disabled_positions)
+        new_map = ["0.0.0.0"] * grid_size
+        for i in disabled:
+            if 0 <= i < grid_size:
+                new_map[i] = None
+
+        self.light_map = new_map
+        self.real = None  # no UDP sends — _set_light skips real driver when None
+        self.virtual.resize(grid_size)
+        self.offline_indices = set()
+        self.requires_remap = False
+        self._simulated = True
+        print(f"[Simulate] Virtual grid: {grid_size} positions, {len(disabled)} disabled")
 
         self.set_scene("disco")
         beat_s = self.tap.beat_seconds
@@ -1513,6 +1551,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "grid_configured": engine._mapping_grid_configured,
                         "grid_size": engine._mapping_grid_size,
                         "disabled_positions": list(engine._mapping_disabled_positions),
+                        "simulated": engine._simulated,
                     },
                 })
             else:
@@ -1599,6 +1638,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     time.sleep(0.1)
                     engine._light_mapping_bulb(0)
                 threading.Thread(target=_start_assign, daemon=True).start()
+                self._json({"ok": True})
+            elif self.path == "/mapping/simulate":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                grid_size = max(4, min(20, int(body.get('grid_size', 8))))
+                disabled = body.get('disabled_positions', [])
+                engine.simulate_mapping(grid_size, disabled)
                 self._json({"ok": True})
             elif self.path.startswith("/deploy"):
                 fname = ''

@@ -529,6 +529,18 @@
       transform-origin: left;
       pointer-events: none;
     }
+    .sim-badge {
+      font-size: 9px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: #888;
+      background: #1e1e1e;
+      border: 1px solid #333;
+      border-radius: 4px;
+      padding: 1px 4px;
+      vertical-align: middle;
+      margin-left: 4px;
+    }
 
     /* ── Device filter button + modal ── */
     .devices-btn {
@@ -977,6 +989,7 @@
       <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
       <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
       <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
+      <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
       <button class="map-footer-btn map-footer-cancel" onclick="mappingCancel()">Cancel</button>
     </div>
   </div>
@@ -1053,6 +1066,7 @@
         Map
         <div class="map-btn-fill" id="map-btn-fill"></div>
       </button>
+      <span id="sim-badge" class="sim-badge" style="display:none">SIM</span>
       <div class="tap-block">
         <button id="tap-btn" onclick="tap()">TAP</button>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
@@ -1720,10 +1734,22 @@
   let _mappingNoResponseTimer = null;
   let _lastMappingCurrent = -1;
   let _lastMappingRenderKey = null;
+  let simulateMode = false;
 
   function applyMappingState(mapping) {
     const overlay = document.getElementById('mapping-overlay');
     const mapBtn = document.getElementById('map-btn');
+
+    // Update SIM badge regardless of mapping state
+    const simBadge = document.getElementById('sim-badge');
+    if (simBadge) simBadge.style.display = mapping.simulated ? 'inline' : 'none';
+
+    // While simulate grid config is open, keep overlay visible and skip normal state logic
+    if (simulateMode) {
+      overlay.classList.remove('hidden');
+      mapBtn.classList.add('mapping-active');
+      return;
+    }
 
     // Show overlay for: active, scanning, error, or waiting for grid config
     const inGridConfig = !mapping.active && !mapping.scanning && !mapping.error &&
@@ -1751,6 +1777,7 @@
         fc === 0 ? 'looking…' : `${fc} light${fc === 1 ? '' : 's'} found so far`;
       document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.add('hidden');
+      document.getElementById('mapping-simulate-btn').classList.remove('hidden');
       return;
     }
 
@@ -1761,6 +1788,7 @@
       document.getElementById('mapping-progress').textContent = '';
       document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.remove('hidden');
+      document.getElementById('mapping-simulate-btn').classList.remove('hidden');
       return;
     }
 
@@ -1772,11 +1800,13 @@
         `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`;
       document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.remove('hidden');
+      document.getElementById('mapping-simulate-btn').classList.remove('hidden');
       openGridConfig(mapping.found_count, mapping.grid_size, mapping.disabled_positions);
       return;
     }
 
-    // Assign step: grid configured, mapping active
+    // Assign step: grid configured, mapping active — hide Simulate
+    document.getElementById('mapping-simulate-btn').classList.add('hidden');
     closeGridConfig();
 
     const { current, total, assigned_positions } = mapping;
@@ -1861,6 +1891,7 @@
 
   function mappingUndo() {
     if (_gridConfigOpen) {
+      simulateMode = false;
       closeGridConfig();
       fetch('/mapping/cancel', { method: 'POST' }).catch(() => {});
       return;
@@ -1873,6 +1904,7 @@
   }
 
   function mappingCancel() {
+    simulateMode = false;
     closeGridConfig();
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;
@@ -1907,6 +1939,21 @@
     document.getElementById('mapping-not-responding').classList.add('hidden');
     document.getElementById('mapping-rescan-btn').classList.add('hidden');
     fetch('/mapping/rescan', { method: 'POST' }).catch(() => {});
+  }
+
+  function mappingSimulate() {
+    simulateMode = true;
+    _gridFoundCount = 0;
+    _gridSize = 8;
+    _disabledPositions = new Set();
+    document.getElementById('mapping-instruction').textContent = 'Set up your virtual stage';
+    document.getElementById('mapping-progress').textContent = '';
+    document.getElementById('mapping-stage-area').innerHTML = '';
+    document.getElementById('mapping-not-responding').classList.add('hidden');
+    document.getElementById('mapping-rescan-btn').classList.add('hidden');
+    document.getElementById('mapping-simulate-btn').classList.add('hidden');
+    document.getElementById('grid-config-panel').classList.remove('hidden');
+    renderGridPreview();
   }
 
   // ── Device filter ─────────────────────────────────────────────────────
@@ -2014,14 +2061,25 @@
   }
 
   function gridSizeAdjust(delta) {
-    const newSize = Math.max(_gridFoundCount, Math.min(20, _gridSize + delta));
+    const minSize = simulateMode ? 4 : _gridFoundCount;
+    const newSize = Math.max(minSize, Math.min(20, _gridSize + delta));
     if (newSize === _gridSize) return;
     _gridSize = newSize;
-    _syncDisabledToSize();
+    if (!simulateMode) _syncDisabledToSize();
     renderGridPreview();
   }
 
   function toggleGridDisabled(pos) {
+    if (simulateMode) {
+      // Free toggle — any position can be independently enabled or disabled
+      if (_disabledPositions.has(pos)) {
+        _disabledPositions.delete(pos);
+      } else {
+        _disabledPositions.add(pos);
+      }
+      renderGridPreview();
+      return;
+    }
     const toDisable = _gridSize - _gridFoundCount;
     if (toDisable === 0) return; // nothing to toggle when all positions are used
     if (_disabledPositions.has(pos)) {
@@ -2050,7 +2108,9 @@
 
     const toDisable = _gridSize - _gridFoundCount;
     const tapHint = document.getElementById('grid-config-tap-hint');
-    if (toDisable === 0) {
+    if (simulateMode) {
+      tapHint.textContent = 'Tap to mark positions as empty';
+    } else if (toDisable === 0) {
       tapHint.textContent = '';
     } else {
       tapHint.textContent = 'Tap to move empty positions';
@@ -2079,6 +2139,19 @@
   }
 
   async function confirmGridConfig() {
+    if (simulateMode) {
+      simulateMode = false;
+      closeGridConfig();
+      await fetch('/mapping/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grid_size: _gridSize,
+          disabled_positions: [..._disabledPositions],
+        }),
+      }).catch(() => {});
+      return;
+    }
     _gridConfigConfirming = true;
     closeGridConfig();
     document.getElementById('mapping-instruction').textContent = 'Tap where each light is on the stage';
