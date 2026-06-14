@@ -105,6 +105,7 @@
     }
     .light {
       flex: 1;
+      min-width: 0;
       aspect-ratio: 1;
       border-radius: 50%;
       background: #141414;
@@ -116,6 +117,7 @@
     }
     /* Two-row mode: squish lights to ovals so bottom controls stay visible */
     .map-two-row .light { aspect-ratio: unset; height: 78px; }
+    .map-two-row .light-num { font-size: 10px; }
     .light.front-dot { border-style: solid; }
     .light.on { border-color: transparent; }
     .light-num {
@@ -1200,9 +1202,6 @@
         row.appendChild(lbl);
         const lr = document.createElement('div');
         lr.className = 'lights-row';
-        // Use grid so both rows share the same column widths regardless of dot count
-        lr.style.display = 'grid';
-        lr.style.gridTemplateColumns = `repeat(${maxCols}, 1fr)`;
         for (let i = 0; i < count; i++) {
           const pos = start + i;
           const dot = document.createElement('div');
