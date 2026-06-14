@@ -2128,14 +2128,21 @@
     const rows = n <= 5
       ? [{ start: 0, count: n }]
       : [{ start: 0, count: nBack }, { start: nBack, count: nFront }];
+    const maxRowCount = Math.max(...rows.map(r => r.count));
     for (const { start, count } of rows) {
       const rowEl = document.createElement('div');
       rowEl.className = 'grid-preview-row';
-      for (let i = 0; i < count; i++) {
-        const pos = start + i;
+      for (let i = 0; i < maxRowCount; i++) {
         const dot = document.createElement('div');
-        dot.className = 'grid-preview-dot' + (_disabledPositions.has(pos) ? ' disabled' : '');
-        dot.addEventListener('click', () => toggleGridDisabled(pos));
+        if (i < count) {
+          const pos = start + i;
+          dot.className = 'grid-preview-dot' + (_disabledPositions.has(pos) ? ' disabled' : '');
+          dot.addEventListener('click', () => toggleGridDisabled(pos));
+        } else {
+          dot.className = 'grid-preview-dot';
+          dot.style.visibility = 'hidden';
+          dot.style.pointerEvents = 'none';
+        }
         rowEl.appendChild(dot);
       }
       preview.appendChild(rowEl);
