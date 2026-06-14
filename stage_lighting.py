@@ -590,7 +590,7 @@ class SceneEngine:
                 for i in self._back():
                     self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('front', 2)
-                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
+                step_t = max(0.2, self.tap.beat_seconds * self.SPEED_LOCATION[spd])
                 for i in front[::random.choice([1, -1])]:
                     if self._stop.is_set():
                         return
@@ -610,7 +610,7 @@ class SceneEngine:
                     if i not in back_set:
                         self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('back', 2)
-                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
+                step_t = max(0.2, self.tap.beat_seconds * self.SPEED_LOCATION[spd])
                 for i in back[::random.choice([1, -1])]:
                     if self._stop.is_set():
                         return
@@ -671,7 +671,7 @@ class SceneEngine:
                     if i not in center_set:
                         self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('center', 2)
-                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd] * 2
+                step_t = max(0.2, self.tap.beat_seconds * self.SPEED_LOCATION[spd] * 2)
                 # Build outside-in traversal: interleave left and right edges toward center
                 lo, hi = 0, len(center) - 1
                 outside_in = []
@@ -720,7 +720,8 @@ class SceneEngine:
             self._start(_mid_thread)
         elif name == "everywhere":
             def _everywhere_thread():
-                locs = ['front', 'back', 'left', 'right', 'mid']
+                CYCLE = ['left', 'right', 'front', 'back', 'center',
+                         'right', 'left', 'back', 'front', 'center']
 
                 def get_indices(loc):
                     if loc == 'front':
@@ -731,9 +732,13 @@ class SceneEngine:
                         return self._live(self._left()) or self._live(self._right()) or self._left()
                     if loc == 'right':
                         return self._live(self._right()) or self._live(self._left()) or self._right()
-                    return self._mid()  # _mid already has its own live fallback
+                    if loc == 'center':
+                        return self._live(self._center()) or self._center()
+                    return self._mid()
 
-                cur_loc = random.choice(locs)
+                seq_idx = 0
+                cur_loc = CYCLE[seq_idx % len(CYCLE)]
+                seq_idx += 1
                 cur_set = set(get_indices(cur_loc))
                 rv, gv, bv = self.live_color
                 for i in cur_set:
@@ -756,16 +761,16 @@ class SceneEngine:
                     if self._stop.is_set():
                         return
 
-                    # Switch immediately: turn on next, cut old
-                    next_loc = random.choice([l for l in locs if l != cur_loc])
-                    next_set = set(get_indices(next_loc))
+                    # Switch immediately: advance to next step in cycle
+                    cur_loc = CYCLE[seq_idx % len(CYCLE)]
+                    seq_idx += 1
+                    next_set = set(get_indices(cur_loc))
                     rv, gv, bv = self.live_color
                     for i in next_set:
                         self._set_light(i, rv, gv, bv)
                     for i in cur_set - next_set:
                         self._set_light(i, 0, 0, 0, False)
 
-                    cur_loc = next_loc
                     cur_set = next_set
             self._start(_everywhere_thread)
 
@@ -1059,24 +1064,33 @@ class SceneEngine:
         circle   = self._circle()
         bounce   = list(range(n)) + list(range(n - 2, 0, -1))
         patterns = [forward, backward, circle, bounce]
+
+        disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
+        def _enabled_pat(base):
+            filtered = [p for p in base if p not in disabled]
+            return filtered if filtered else base
+
         pat_idx = random.choice([0, 1])   # 50% chance to start L→R vs R→L
         step = 0
-        history = []   # list of {pos1, pos2} sets, oldest first, max 3 entries
+        history = []   # list of head sets, oldest first, max 5 entries
 
         r, g, b = self.live_color   # snapshot per pattern traversal, not per beat
 
+        # Dim all lights to 10% of current color as background
+        dr, dg, db = max(1, int(r * 0.1)), max(1, int(g * 0.1)), max(1, int(b * 0.1))
+        for i in range(n):
+            self._set_light(i, dr, dg, db)
+
         while not self._stop.is_set():
             speed = self.scene_speeds.get('chase', 1)
-            pat = patterns[pat_idx % len(patterns)]
+            pat = _enabled_pat(patterns[pat_idx % len(patterns)])
             L = len(pat)
             pos1 = pat[step % L]
-            pos2 = pat[(step + L // 2) % L]
-            head_set = {pos1, pos2}
+            head_set = {pos1}
 
-            # trail_depth: always ≥1; second ghost appears above ~60% drift.
-            # first_ghost_factor: 0.2 at drift=0 (40% of max), 0.5 at drift=1.
-            trail_depth = min(2, 1 + int(self.drift_amount * 1.5))
-            first_ghost_factor = 0.2 + self.drift_amount * 0.3
+            trail_depth = min(5, 2 + int(self.drift_amount * 3))
+            first_ghost_factor = 0.35 + self.drift_amount * 0.3
+            dr, dg, db = max(1, int(r * 0.1)), max(1, int(g * 0.1)), max(1, int(b * 0.1))
             lit = head_set.copy()
             for age, hist in enumerate(reversed(history)):   # 0 = most recent
                 factor = first_ghost_factor * (0.5 ** age)
@@ -1087,13 +1101,17 @@ class SceneEngine:
                         self._set_light(p, max(1, int(r * factor)), max(1, int(g * factor)), max(1, int(b * factor)))
                         lit.add(p)
                     else:
-                        self._set_light(p, 25, 25, 25)
+                        self._set_light(p, dr, dg, db)
+
+            # Dim all lights not in head or tail to 10%
+            for i in range(n):
+                if i not in lit:
+                    self._set_light(i, dr, dg, db)
 
             self._set_light(pos1, r, g, b)
-            self._set_light(pos2, r, g, b)
 
             history.append(head_set)
-            if len(history) > 3:
+            if len(history) > 5:
                 history.pop(0)
 
             step += 1
