@@ -448,7 +448,11 @@
       font-size: 14px;
       line-height: 1;
     }
-    .sb:not(.active) { opacity: 0.45; }
+    .sb:not(.active) { opacity: 1; }
+    .sb:not(.active) .icon,
+    .sb:not(.active) .mini-stage { opacity: 0.35; }
+    .sb > span:not(.icon) { color: #999; transition: color 0.12s; }
+    .sb.active > span:not(.icon) { color: #eee; }
     .sb.active { opacity: 1; border-color: rgba(255,255,255,0.4); }
     .sb.holding { border-color: rgba(255,255,255,0.15); border-style: dashed; }
 
@@ -460,7 +464,24 @@
     .md.off  { background: #181818; border: 1px solid #222; }
 
     /* Scene appearances */
-    .s-front, .s-back, .s-center, .s-left { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
+    .s-front, .s-back, .s-center, .s-mid, .s-left, .s-right, .s-everywhere { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
+
+    /* Split pair button — two halves share one grid cell */
+    .sb-pair {
+      display: flex;
+      flex-direction: row;
+      gap: 2px;
+      background: #1a1a1a;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1.5px solid transparent;
+      transition: border-color 0.12s;
+    }
+    .sb-pair.col { flex-direction: column; }
+    .sb-pair:has(.sb.active) { border-color: rgba(255,255,255,0.4); }
+    .sb-pair .sb { border-radius: 0; border: none; flex: 1; min-width: 0; }
+    .sb-pair.col .sb { padding: 4px 4px; gap: 2px; }
+    .sb-pair.col .mini-stage { margin-bottom: 1px; transform: scale(0.85); transform-origin: center top; }
     .s-split    { background: linear-gradient(90deg, #0d0d18 50%, #180d0d 50%); border-color: #1a1a1a; color: #aaa; }
     .s-rainbow  { background: linear-gradient(135deg, #ff0000 0%, #ffaa00 25%, #00ff00 50%, #00ccff 75%, #cc00ff 100%); color: #ddd; text-shadow: 0 0 4px #000; }
     .s-alternate{ background: linear-gradient(135deg, #1a1a2e 50%, #2a2a2a 50%); color: #bbb; }
@@ -914,6 +935,7 @@
       .sb { padding: 3px 2px; font-size: 7px; gap: 2px; }
       .sb .icon { font-size: 10px; }
       .section-label { font-size: 5.5px; }
+      .sb-pair.col .mini-stage { display: none; }
     }
   </style>
 </head>
@@ -1070,10 +1092,22 @@
 
   const SCENES = [
     { section: 'Location' },
-    { id: 'front',     cls: 's-front',    label: 'Front',      diagram: [[0,0,0,0],[1,1,1,1]] },
-    { id: 'back',      cls: 's-back',     label: 'Back',       diagram: [[1,1,1,1],[0,0,0,0]] },
-    { id: 'center',    cls: 's-center',   label: 'Center',     diagram: [[0,0,0,0],[0,1,1,0]] },
-    { id: 'left',      cls: 's-left',     label: 'Left',       diagram: [[1,1,0,0],[1,1,0,0]] },
+    { pair: [
+        { id: 'back',  cls: 's-back',  label: 'Back',  diagram: [[1,1,1,1],[0,0,0,0]] },
+        { id: 'front', cls: 's-front', label: 'Front', diagram: [[0,0,0,0],[1,1,1,1]] },
+      ], col: true
+    },
+    { pair: [
+        { id: 'left',  cls: 's-left',  label: 'Left',  diagram: [[1,1,0,0],[1,1,0,0]] },
+        { id: 'right', cls: 's-right', label: 'Right', diagram: [[0,0,1,1],[0,0,1,1]] },
+      ]
+    },
+    { pair: [
+        { id: 'center', cls: 's-center', label: 'Center',    diagram: [[0,1,1,0],[0,1,1,0]] },
+        { id: 'mid',    cls: 's-mid',    label: 'Front Mid', diagram: [[0,0,0,0],[0,1,1,0]] },
+      ], col: true
+    },
+    { id: 'everywhere', cls: 's-everywhere', label: 'Everywhere all at once', icon: '✦' },
     { section: 'Solid & Slow' },
     { id: 'split',     cls: 's-split',    label: 'Split',      icon: '◑' },
     { id: 'alternate', cls: 's-alternate',label: 'Alternate',  icon: '⇄' },
@@ -1266,14 +1300,7 @@
   function buildScenes() {
     const grid = document.getElementById('scenes');
     grid.innerHTML = '';
-    SCENES.forEach(s => {
-      if (s.section !== undefined) {
-        const lbl = document.createElement('div');
-        lbl.className = 'section-label';
-        lbl.textContent = s.section;
-        grid.appendChild(lbl);
-        return;
-      }
+    function buildSceneBtn(s) {
       const btn = document.createElement('div');
       btn.className = `sb ${s.cls}`;
       btn.id = `btn-${s.id}`;
@@ -1301,7 +1328,25 @@
       const lbl = document.createElement('span');
       lbl.textContent = s.label;
       btn.appendChild(lbl);
-      grid.appendChild(btn);
+      return btn;
+    }
+
+    SCENES.forEach(s => {
+      if (s.section !== undefined) {
+        const lbl = document.createElement('div');
+        lbl.className = 'section-label';
+        lbl.textContent = s.section;
+        grid.appendChild(lbl);
+        return;
+      }
+      if (s.pair) {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'sb-pair' + (s.col ? ' col' : '');
+        s.pair.forEach(half => wrapper.appendChild(buildSceneBtn(half)));
+        grid.appendChild(wrapper);
+        return;
+      }
+      grid.appendChild(buildSceneBtn(s));
     });
   }
 

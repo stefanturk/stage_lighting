@@ -295,7 +295,8 @@ class SceneEngine:
     SPEED_SPLIT   = [4.0, 2.0, 1.0, 0.5]
     SPEED_CHASE   = [2.0, 1.0, 0.5, 0.25]
     SPEED_SPARKLE = [12.0, 6.0, 3.0, 1.5]
-    SPEED_STROBE  = [4.0, 2.0, 1.0, 0.5]
+    SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
+    SPEED_EVERYWHERE = [8, 4, 2, 1]   # beats per location switch (slow→ultra)
     SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
     SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
@@ -459,26 +460,40 @@ class SceneEngine:
         n = self._n()
         return [] if n <= 5 else list(range(0, n // 2))
 
-    def _center(self):
-        def center_slice(row, count):
-            if count <= 0 or not row:
-                return []
-            n = len(row)
-            # n and count share parity here (both even or both odd),
-            # so (n - count) is always even → exactly centered, zero bias.
-            start = (n - count) // 2
-            return row[start : start + count]
+    def _live(self, indices):
+        """Filter indices to those with a real (non-None) physical light."""
+        if not self.light_map:
+            return indices
+        return [i for i in indices if i < len(self.light_map) and self.light_map[i] is not None]
 
+    @staticmethod
+    def _center_slice(row, count):
+        if count <= 0 or not row:
+            return []
+        n = len(row)
+        start = (n - count) // 2
+        return row[start : start + count]
+
+    def _center(self):
         front_row = self._front()
         back_row  = self._back()
-
-        # Per-row rule: even-length row → 2 center lights, odd-length → 1.
-        # n and count always share parity, guaranteeing a perfectly centered slice.
         fc = 2 if len(front_row) % 2 == 0 else 1
         if not back_row:
-            return center_slice(front_row, fc)
+            return self._center_slice(front_row, fc)
         bc = 2 if len(back_row) % 2 == 0 else 1
-        return center_slice(front_row, fc) + center_slice(back_row, bc) or front_row[:1]
+        return self._center_slice(front_row, fc) + self._center_slice(back_row, bc) or front_row[:1]
+
+    def _mid(self):
+        """Center of the front row; falls back to back center if front center is all disabled."""
+        front_row = self._front()
+        fc = 2 if len(front_row) % 2 == 0 else 1
+        front_center = self._center_slice(front_row, fc) or front_row[:1]
+        if not self._live(front_center):
+            back_row = self._back()
+            if back_row:
+                bc = 2 if len(back_row) % 2 == 0 else 1
+                return self._center_slice(back_row, bc) or back_row[:1]
+        return front_center
 
     def _left(self):
         front = self._front()
@@ -569,26 +584,27 @@ class SceneEngine:
             self._start(_all_thread)
         elif name == "front":
             def _front_thread():
+                front = self._live(self._front()) or self._live(self._back()) or self._front()
                 r2, g2, b2 = self.staged_color
-                # Snap back row off immediately, then cascade front on cleanly
                 for i in self._back():
                     self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('front', 2)
                 step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
-                for i in self._front()[::random.choice([1, -1])]:
+                for i in front[::random.choice([1, -1])]:
                     if self._stop.is_set():
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
                 while not self._stop.is_set():
-                    self._stop.wait(0.5)
+                    rv, gv, bv = self.live_color
+                    self._set_indices(front, rv, gv, bv)
+                    self._next_beat_wait(self.tap.beat_seconds)
             self._start(_front_thread)
         elif name == "back":
             def _back_thread():
-                back = self._back() or self._front()
-                r2, g2, b2 = self.staged_color
-                # Snap front row off immediately, then cascade back on cleanly
+                back = self._live(self._back()) or self._live(self._front()) or self._back() or self._front()
                 back_set = set(back)
+                r2, g2, b2 = self.staged_color
                 for i in range(self._n()):
                     if i not in back_set:
                         self._set_light(i, 0, 0, 0, False)
@@ -600,7 +616,9 @@ class SceneEngine:
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
                 while not self._stop.is_set():
-                    self._stop.wait(0.5)
+                    rv, gv, bv = self.live_color
+                    self._set_indices(back, rv, gv, bv)
+                    self._next_beat_wait(self.tap.beat_seconds)
             self._start(_back_thread)
         elif name == "left":
             def _left_thread():
@@ -622,6 +640,26 @@ class SceneEngine:
                     self._set_indices(left, rv, gv, bv)
                     self._next_beat_wait(self.tap.beat_seconds)
             self._start(_left_thread)
+        elif name == "right":
+            def _right_thread():
+                right = self._right()
+                right_set = set(right)
+                r2, g2, b2 = self.staged_color
+                for i in range(self._n()):
+                    if i not in right_set:
+                        self._set_light(i, 0, 0, 0, False)
+                spd = self.scene_speeds.get('right', 2)
+                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
+                for i in right[::random.choice([1, -1])]:
+                    if self._stop.is_set():
+                        return
+                    self._set_light(i, r2, g2, b2)
+                    time.sleep(step_t)
+                while not self._stop.is_set():
+                    rv, gv, bv = self.live_color
+                    self._set_indices(right, rv, gv, bv)
+                    self._next_beat_wait(self.tap.beat_seconds)
+            self._start(_right_thread)
         elif name == "center":
             def _center_thread():
                 r2, g2, b2 = self.staged_color
@@ -652,6 +690,83 @@ class SceneEngine:
                     self._set_indices(center, rv, gv, bv)
                     self._next_beat_wait(self.tap.beat_seconds)
             self._start(_center_thread)
+        elif name == "mid":
+            def _mid_thread():
+                mid = self._mid()
+                mid_set = set(mid)
+                r2, g2, b2 = self.staged_color
+                for i in range(self._n()):
+                    if i not in mid_set:
+                        self._set_light(i, 0, 0, 0, False)
+                spd = self.scene_speeds.get('mid', 2)
+                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd] * 2
+                lo, hi = 0, len(mid) - 1
+                outside_in = []
+                while lo <= hi:
+                    outside_in.append(mid[lo])
+                    if lo != hi:
+                        outside_in.append(mid[hi])
+                    lo += 1; hi -= 1
+                for i in outside_in:
+                    if self._stop.is_set():
+                        return
+                    self._set_light(i, r2, g2, b2)
+                    time.sleep(step_t)
+                while not self._stop.is_set():
+                    rv, gv, bv = self.live_color
+                    self._set_indices(mid, rv, gv, bv)
+                    self._next_beat_wait(self.tap.beat_seconds)
+            self._start(_mid_thread)
+        elif name == "everywhere":
+            def _everywhere_thread():
+                locs = ['front', 'back', 'left', 'right', 'mid']
+
+                def get_indices(loc):
+                    if loc == 'front':
+                        return self._live(self._front()) or self._live(self._back()) or self._front()
+                    if loc == 'back':
+                        return self._live(self._back()) or self._live(self._front()) or self._front()
+                    if loc == 'left':
+                        return self._live(self._left()) or self._live(self._right()) or self._left()
+                    if loc == 'right':
+                        return self._live(self._right()) or self._live(self._left()) or self._right()
+                    return self._mid()  # _mid already has its own live fallback
+
+                cur_loc = random.choice(locs)
+                cur_set = set(get_indices(cur_loc))
+                rv, gv, bv = self.live_color
+                for i in cur_set:
+                    self._set_light(i, rv, gv, bv)
+                for i in range(self._n()):
+                    if i not in cur_set:
+                        self._set_light(i, 0, 0, 0, False)
+
+                while not self._stop.is_set():
+                    spd = self.scene_speeds.get('everywhere', 2)
+                    deadline = time.time() + self.tap.beat_seconds * self.SPEED_EVERYWHERE[spd]
+
+                    # Hold current location, tracking color at 25fps
+                    while time.time() < deadline and not self._stop.is_set():
+                        rv, gv, bv = self.live_color
+                        for i in cur_set:
+                            self._set_light(i, rv, gv, bv)
+                        self._stop.wait(min(0.04, deadline - time.time()))
+
+                    if self._stop.is_set():
+                        return
+
+                    # Switch immediately: turn on next, cut old
+                    next_loc = random.choice([l for l in locs if l != cur_loc])
+                    next_set = set(get_indices(next_loc))
+                    rv, gv, bv = self.live_color
+                    for i in next_set:
+                        self._set_light(i, rv, gv, bv)
+                    for i in cur_set - next_set:
+                        self._set_light(i, 0, 0, 0, False)
+
+                    cur_loc = next_loc
+                    cur_set = next_set
+            self._start(_everywhere_thread)
 
         # ── Animated scenes ────────────────────────────────────────────────
         elif name == "split":
