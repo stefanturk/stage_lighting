@@ -530,16 +530,16 @@
       pointer-events: none;
     }
     .sim-badge {
-      font-size: 9px;
+      font-size: 8px;
       font-weight: 700;
-      letter-spacing: 0.04em;
-      color: #888;
-      background: #1e1e1e;
-      border: 1px solid #333;
-      border-radius: 4px;
+      letter-spacing: 0.1em;
+      color: #666;
+      background: #181818;
+      border: 1px solid #2a2a2a;
+      border-radius: 3px;
       padding: 1px 4px;
       vertical-align: middle;
-      margin-left: 4px;
+      margin-left: 5px;
     }
 
     /* ── Device filter button + modal ── */
@@ -1066,7 +1066,6 @@
         Map
         <div class="map-btn-fill" id="map-btn-fill"></div>
       </button>
-      <span id="sim-badge" class="sim-badge" style="display:none">SIM</span>
       <div class="tap-block">
         <button id="tap-btn" onclick="tap()">TAP</button>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
@@ -1188,6 +1187,7 @@
       map.classList.add('map-two-row');
       const nBack  = Math.floor(n / 2);
       const nFront = n - nBack;
+      const maxCols = Math.max(nBack, nFront);
       [
         { label: 'back',  cls: 'back-dot',  start: 0,     count: nBack  },
         { label: 'front', cls: 'front-dot', start: nBack, count: nFront },
@@ -1200,6 +1200,9 @@
         row.appendChild(lbl);
         const lr = document.createElement('div');
         lr.className = 'lights-row';
+        // Use grid so both rows share the same column widths regardless of dot count
+        lr.style.display = 'grid';
+        lr.style.gridTemplateColumns = `repeat(${maxCols}, 1fr)`;
         for (let i = 0; i < count; i++) {
           const pos = start + i;
           const dot = document.createElement('div');
@@ -1439,13 +1442,17 @@
     if (data.bulb_count !== undefined) {
       const st = document.getElementById('lights-status');
       if (st) {
-        if (data.bulb_count === 0) {
-          st.textContent = 'sim · no lights found';
+        const simBadgeHtml = '<span id="sim-badge" class="sim-badge" style="display:none">SIM</span>';
+        if (data.mapping && data.mapping.simulated) {
+          st.innerHTML = simBadgeHtml;
+          st.className = 'lights-status';
+        } else if (data.bulb_count === 0) {
+          st.innerHTML = 'sim · no lights found' + simBadgeHtml;
           st.className = 'lights-status';
         } else {
           const offlineCount = data.offline ? data.offline.length : 0;
           const onlineCount = data.bulb_count - offlineCount;
-          st.textContent = `${onlineCount} light${onlineCount === 1 ? '' : 's'} found`;
+          st.innerHTML = `${onlineCount} light${onlineCount === 1 ? '' : 's'} found` + simBadgeHtml;
           st.className = 'lights-status found';
         }
       }
@@ -1740,7 +1747,7 @@
     const overlay = document.getElementById('mapping-overlay');
     const mapBtn = document.getElementById('map-btn');
 
-    // Update SIM badge regardless of mapping state
+    // Update SIM badge (lives in lights-status under the stage map)
     const simBadge = document.getElementById('sim-badge');
     if (simBadge) simBadge.style.display = mapping.simulated ? 'inline' : 'none';
 

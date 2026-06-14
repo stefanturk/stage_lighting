@@ -1768,7 +1768,7 @@ def main():
         def _monitor():
             while True:
                 time.sleep(30)
-                if not engine.light_map:
+                if not engine.light_map or engine._simulated:
                     continue
                 found_set = set(discover_govee(timeout=3.0))
                 new_offline = {i for i, ip in enumerate(engine.light_map) if ip is not None and ip not in found_set}
