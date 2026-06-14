@@ -323,7 +323,7 @@ class SceneEngine:
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
     DRIFT_STEPS   = [0.015, 0.035, 0.075, 0.15]   # hue per beat, slow→ultra
     WARM_WHITE = (255, 175, 110)   # warm ~2700K white — replaces cold (255,255,255) as a secondary
-    DIM_WARM   = (102, 70, 44)     # warm white at ~40% — dim secondary for split & alternate
+    DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
 
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
         self.virtual = virtual
@@ -762,8 +762,13 @@ class SceneEngine:
             self._start(_mid_thread)
         elif name == "everywhere":
             def _everywhere_thread():
-                CYCLE = ['left', 'right', 'front', 'back', 'center',
-                         'right', 'left', 'back', 'front', 'center']
+                if self._back():
+                    CYCLE = ['left', 'right', 'front', 'back', 'center',
+                             'right', 'left', 'back', 'front', 'center']
+                else:
+                    # Single row: front and back are the same lights — skip back.
+                    CYCLE = ['left', 'right', 'front', 'center',
+                             'right', 'left', 'front', 'center']
 
                 def get_indices(loc):
                     if loc == 'front':

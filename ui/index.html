@@ -5,7 +5,11 @@
   <meta name="viewport" content="width=838, user-scalable=no, viewport-fit=cover">
   <title>Stage Lighting</title>
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    * {
+      box-sizing: border-box; margin: 0; padding: 0;
+      -webkit-user-select: none; user-select: none;   /* no text selection on long-press */
+      -webkit-touch-callout: none;                    /* no callout menu on long-press */
+    }
     html { height: 100%; overflow: hidden; }
 
     body {
