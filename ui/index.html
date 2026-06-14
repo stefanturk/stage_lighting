@@ -1547,7 +1547,7 @@
       _pollFailures = 0;
       document.getElementById('offline-banner').style.display = 'none';
       // Don't let polls override a scene we just tapped — server may not have processed it yet
-      if (Date.now() < _sceneLockedUntil) delete data.scene;
+      if (Date.now() < _sceneLockedUntil) { delete data.scene; delete data.lights; }
       if (LIGHT_DISPLAY_DELAY && data.lights) {
         const { lights, ...rest } = data;
         applyState(rest);

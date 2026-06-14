@@ -87,6 +87,11 @@ class VirtualDriver:
             if 0 <= index < len(self._lights):
                 self._lights[index] = {"r": r, "g": g, "b": b, "on": on}
 
+    def apply_frame(self, states):
+        """Replace entire light state atomically. states: list of {r,g,b,on} dicts."""
+        with self._lock:
+            self._lights = list(states)
+
     def resize(self, n):
         with self._lock:
             self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
@@ -296,7 +301,7 @@ class SceneEngine:
     SPEED_CHASE   = [2.0, 1.0, 0.5, 0.25]
     SPEED_SPARKLE = [12.0, 6.0, 3.0, 1.5]
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
-    SPEED_EVERYWHERE = [8, 4, 2, 1]   # beats per location switch (slow→ultra)
+    SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
     SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
     SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
@@ -476,13 +481,15 @@ class SceneEngine:
         return row[start : start + count]
 
     def _center(self):
-        front_row = self._front()
-        back_row  = self._back()
-        fc = 2 if len(front_row) % 2 == 0 else 1
-        if not back_row:
-            return self._center_slice(front_row, fc)
-        bc = 2 if len(back_row) % 2 == 0 else 1
-        return self._center_slice(front_row, fc) + self._center_slice(back_row, bc) or front_row[:1]
+        front = self._front()
+        back  = self._back()
+        bf = len(front) // 3
+        cf = front[bf : len(front) - bf]
+        if not back:
+            return cf or front[:1]
+        bb = len(back) // 3
+        cb = back[bb : len(back) - bb]
+        return (cf + cb) or front[:1]
 
     def _mid(self):
         """Center of the front row; falls back to back center if front center is all disabled."""
@@ -499,16 +506,18 @@ class SceneEngine:
     def _left(self):
         front = self._front()
         back  = self._back()
-        half_f = max(1, len(front) // 2)
-        lb = back[:max(1, len(back) // 2)] if back else []
-        return front[:half_f] + lb
+        bf = len(front) // 3
+        lf = front[:bf + 1]
+        lb = back[:len(back) // 3 + 1] if back else []
+        return lf + lb
 
     def _right(self):
         front = self._front()
         back  = self._back()
-        half_f = max(1, len(front) // 2)
-        rb = back[max(1, len(back) // 2):] if back else []
-        return front[half_f:] + rb
+        bf = len(front) // 3
+        rf = front[len(front) - 1 - bf:]
+        rb = back[len(back) - 1 - len(back) // 3:] if back else []
+        return rf + rb
 
     def _circle(self):
         n = self._n()
@@ -517,13 +526,22 @@ class SceneEngine:
         return front + back
 
     def _set_indices(self, indices, r, g, b, on=True):
-        """Set specific lights to color; turn off all others."""
+        """Set specific lights to color; turn off all others. Virtual update is atomic."""
         on_set = set(indices)
-        for i in range(self._n()):
-            if i in on_set:
-                self._set_light(i, r, g, b, on)
+        n = self._n()
+        new_frame = []
+        for i in range(n):
+            if i in on_set and (not self.light_map or i >= len(self.light_map) or self.light_map[i] is not None):
+                new_frame.append({"r": r, "g": g, "b": b, "on": on})
             else:
-                self._set_light(i, 0, 0, 0, False)
+                new_frame.append({"r": 0, "g": 0, "b": 0, "on": False})
+        self.virtual.apply_frame(new_frame)
+        if self.real:
+            for i in range(n):
+                if i in on_set:
+                    self.real.set_light(i, r, g, b, on)
+                else:
+                    self.real.set_light(i, 0, 0, 0, False)
 
     def _set_two_groups(self, group_a, ra, ga, ba, group_b, rb, gb, bb):
         """Set two groups of lights to different colors; turn off any light in neither group."""
@@ -597,9 +615,11 @@ class SceneEngine:
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
                 while not self._stop.is_set():
+                    self._next_beat_wait(self.tap.beat_seconds)
+                    if self._stop.is_set():
+                        return
                     rv, gv, bv = self.live_color
                     self._set_indices(front, rv, gv, bv)
-                    self._next_beat_wait(self.tap.beat_seconds)
             self._start(_front_thread)
         elif name == "back":
             def _back_thread():
@@ -617,9 +637,11 @@ class SceneEngine:
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
                 while not self._stop.is_set():
+                    self._next_beat_wait(self.tap.beat_seconds)
+                    if self._stop.is_set():
+                        return
                     rv, gv, bv = self.live_color
                     self._set_indices(back, rv, gv, bv)
-                    self._next_beat_wait(self.tap.beat_seconds)
             self._start(_back_thread)
         elif name == "left":
             def _left_thread():
@@ -631,15 +653,17 @@ class SceneEngine:
                         self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('left', 2)
                 step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
-                for i in left[::random.choice([1, -1])]:
+                for i in left:
                     if self._stop.is_set():
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
                 while not self._stop.is_set():
+                    self._next_beat_wait(self.tap.beat_seconds)
+                    if self._stop.is_set():
+                        return
                     rv, gv, bv = self.live_color
                     self._set_indices(left, rv, gv, bv)
-                    self._next_beat_wait(self.tap.beat_seconds)
             self._start(_left_thread)
         elif name == "right":
             def _right_thread():
@@ -651,15 +675,17 @@ class SceneEngine:
                         self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('right', 2)
                 step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
-                for i in right[::random.choice([1, -1])]:
+                for i in right[::-1]:
                     if self._stop.is_set():
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
                 while not self._stop.is_set():
+                    self._next_beat_wait(self.tap.beat_seconds)
+                    if self._stop.is_set():
+                        return
                     rv, gv, bv = self.live_color
                     self._set_indices(right, rv, gv, bv)
-                    self._next_beat_wait(self.tap.beat_seconds)
             self._start(_right_thread)
         elif name == "center":
             def _center_thread():
@@ -685,11 +711,12 @@ class SceneEngine:
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
-                center_set = set(center)
                 while not self._stop.is_set():
+                    self._next_beat_wait(self.tap.beat_seconds)
+                    if self._stop.is_set():
+                        return
                     rv, gv, bv = self.live_color
                     self._set_indices(center, rv, gv, bv)
-                    self._next_beat_wait(self.tap.beat_seconds)
             self._start(_center_thread)
         elif name == "mid":
             def _mid_thread():
@@ -714,9 +741,11 @@ class SceneEngine:
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
                 while not self._stop.is_set():
+                    self._next_beat_wait(self.tap.beat_seconds)
+                    if self._stop.is_set():
+                        return
                     rv, gv, bv = self.live_color
                     self._set_indices(mid, rv, gv, bv)
-                    self._next_beat_wait(self.tap.beat_seconds)
             self._start(_mid_thread)
         elif name == "everywhere":
             def _everywhere_thread():
