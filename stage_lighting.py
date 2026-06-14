@@ -322,6 +322,8 @@ class SceneEngine:
     SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
     DRIFT_STEPS   = [0.015, 0.035, 0.075, 0.15]   # hue per beat, slow→ultra
+    WARM_WHITE = (255, 175, 110)   # warm ~2700K white — replaces cold (255,255,255) as a secondary
+    DIM_WARM   = (102, 70, 44)     # warm white at ~40% — dim secondary for split & alternate
 
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
         self.virtual = virtual
@@ -781,11 +783,14 @@ class SceneEngine:
                 seq_idx += 1
                 cur_set = set(get_indices(cur_loc))
                 rv, gv, bv = self.live_color
-                for i in cur_set:
-                    self._set_light(i, rv, gv, bv)
-                for i in range(self._n()):
-                    if i not in cur_set:
-                        self._set_light(i, 0, 0, 0, False)
+                # Double-write on/off so a dropped UDP packet can't leave a bulb
+                # stuck in the wrong zone (cf. all/strobe via _set_all_reliable).
+                for _ in range(2):
+                    for i in cur_set:
+                        self._set_light(i, rv, gv, bv, force=True)
+                    for i in range(self._n()):
+                        if i not in cur_set:
+                            self._set_light(i, 0, 0, 0, False, force=True)
 
                 while not self._stop.is_set():
                     spd = self.scene_speeds.get('everywhere', 2)
@@ -805,11 +810,15 @@ class SceneEngine:
                     cur_loc = CYCLE[seq_idx % len(CYCLE)]
                     seq_idx += 1
                     next_set = set(get_indices(cur_loc))
+                    off_set = cur_set - next_set
                     rv, gv, bv = self.live_color
-                    for i in next_set:
-                        self._set_light(i, rv, gv, bv)
-                    for i in cur_set - next_set:
-                        self._set_light(i, 0, 0, 0, False)
+                    # Double-write the on/off frame so a dropped packet can't strand a
+                    # bulb in the old zone (cf. all/strobe via _set_all_reliable).
+                    for _ in range(2):
+                        for i in next_set:
+                            self._set_light(i, rv, gv, bv, force=True)
+                        for i in off_set:
+                            self._set_light(i, 0, 0, 0, False, force=True)
 
                     cur_set = next_set
             self._start(_everywhere_thread)
@@ -921,13 +930,19 @@ class SceneEngine:
             self.set_scene(self.pending_scene)
             self.pending_scene = None
 
-    def _set_light(self, index, r, g, b, on=True):
+    def _set_light(self, index, r, g, b, on=True, force=False):
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
             self.virtual.set_light(index, 0, 0, 0, False)
             return
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
-            self.real.set_light(index, r, g, b, on)
+            self.real.set_light(index, r, g, b, on, force=force)
+
+    def _set_light_reliable(self, index, r, g, b, on=True):
+        """Double-write one light, bypassing dirty-tracking — for on/off transitions
+        where a single dropped UDP packet leaves a bulb out of sync (cf. _set_all_reliable)."""
+        self._set_light(index, r, g, b, on, force=True)
+        self._set_light(index, r, g, b, on, force=True)
 
     def _set_all(self, r, g, b, on=True, force=False):
         self.virtual.set_all(r, g, b, on)
@@ -1027,7 +1042,7 @@ class SceneEngine:
             if i % 2 == 0:
                 self._set_light(i, r, g, b)
             else:
-                self._set_light(i, 178, 178, 178)
+                self._set_light(i, *self.DIM_WARM)
             time.sleep(step_t)
         phase = 0
         while not self._stop.is_set():
@@ -1036,16 +1051,19 @@ class SceneEngine:
             if phase % 2 == 0:
                 r, g, b = self.live_color   # new color at start of each 2-beat cycle
             if phase % 2 == 0:
-                self._set_two_groups(even, r, g, b, odd, 178, 178, 178)
+                self._set_two_groups(even, r, g, b, odd, *self.DIM_WARM)
             else:
-                self._set_two_groups(odd, r, g, b, even, 178, 178, 178)
+                self._set_two_groups(odd, r, g, b, even, *self.DIM_WARM)
             phase += 1
             self._next_beat_wait(beat_s)
 
     def _split_loop(self, r, g, b):
         front = self._front()
-        back  = self._back() or self._front()
-        all_lights = front + back   # L→R across front, then L→R across back
+        back  = self._back()
+        # One row only: use it directly. Don't fall back to front+front — duplicate
+        # indices overwrite each other each frame, which left a single-row rig stuck
+        # showing the secondary colour and killed the step-through motion.
+        all_lights = front + back if back else front   # L→R front, then L→R back
         n = len(all_lights)
         if n == 0:
             return
@@ -1077,14 +1095,14 @@ class SceneEngine:
                 if j < boundary:
                     self._set_light(light_idx, rv, gv, bv)
                 else:
-                    self._set_light(light_idx, 128, 128, 128)
+                    self._set_light(light_idx, *self.DIM_WARM)
 
             step += 1
             self._next_beat_wait(beat_s)
 
     def _pulse_loop(self, r, g, b):
-        MIN_V = 0.01   # 1% — stays visible but very dim
-        MAX_V = 0.20   # 20% ceiling
+        MIN_V = 0.20   # 20% floor
+        MAX_V = 0.60   # 60% ceiling
         phase = 0.0
         prev_t = time.time()
         while not self._stop.is_set():
@@ -1094,7 +1112,8 @@ class SceneEngine:
             phase = (phase + (now - prev_t) / beat_s) % 1.0
             prev_t = now
             rv, gv, bv = self.live_color
-            v = MIN_V + (MAX_V - MIN_V) * (0.5 - 0.5 * math.cos(2 * math.pi * phase))
+            # +cos so phase 0 starts at MAX (60%) and pulses down, not up from the floor
+            v = MIN_V + (MAX_V - MIN_V) * (0.5 + 0.5 * math.cos(2 * math.pi * phase))
             self._set_all(max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
             self._stop.wait(0.04)
 
