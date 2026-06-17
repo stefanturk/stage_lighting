@@ -187,6 +187,24 @@ def _iface_broadcasts():
         results.append(('', '255.255.255.255'))
     return results
 
+def _lan_iface():
+    """Return (src_ip, broadcast_ip, prefix) for the travel router LAN interface
+    (br-lan on the GL.iNet router), or None when it can't be found (e.g. running
+    off-router in dev). Used to scope discovery to the LAN so we never broadcast
+    to, grab, or spray bulbs on the WAN/house side. `prefix` is e.g. "192.168.8.".
+    Honors settings.lan_iface (default "br-lan")."""
+    name = load_settings().get('lan_iface', 'br-lan')
+    try:
+        out = subprocess.check_output(['ip', 'addr', 'show', name],
+                                      universal_newlines=True, stderr=subprocess.DEVNULL)
+        m = re.search(r'inet (\d+\.\d+\.\d+\.\d+)/\d+ brd (\d+\.\d+\.\d+\.\d+)', out)
+        if m:
+            src, brd = m.group(1), m.group(2)
+            return src, brd, src.rsplit('.', 1)[0] + '.'
+    except Exception:
+        pass
+    return None
+
 def _arp_ips():
     """Return IPs of complete ARP entries (flags=0x2) — recently-seen LAN devices."""
     ips = []
@@ -235,12 +253,15 @@ def govee_lan_off(discovered_ips):
             result.append({"ip": ip, "mac": mac})
     return result
 
-def discover_govee(timeout=3.0, hint_ips=None, on_found=None):
-    """Discover Govee bulbs on LAN via UDP broadcast scan. Returns list of IPs.
-    hint_ips: previously known IPs to unicast in addition to broadcast/ARP scan.
+def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
+    """Discover Govee bulbs on the travel router LAN via UDP scan. Returns list of IPs.
+    hint_ips: previously known IPs to unicast in addition to the broadcast/ARP scan.
     on_found: optional callback(count) called each time a new bulb is found.
-    Serialized via _discovery_lock to prevent port 4002 conflicts.
-    Filters by sku_whitelist from settings.json when non-empty."""
+    broadcast: when False, skip the broadcast sweep + ARP probe and only unicast the
+        hint_ips (a light, targeted health check — far less 2.4 GHz traffic).
+    Scoped to the LAN subnet (br-lan) when it can be identified, so it never finds,
+    probes, or accepts WAN/house bulbs. Serialized via _discovery_lock to prevent
+    port 4002 conflicts. Filters by sku_whitelist from settings.json when non-empty."""
     global _last_scan_devices
     SCAN_MSG = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}).encode()
     whitelist = load_settings().get('sku_whitelist', [])
@@ -259,22 +280,33 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None):
         sock.settimeout(0.3)
         sock.bind(('', 4002))
 
-        # Broadcast on every interface (catches bulbs that respond to broadcast)
-        for src_ip, brd_ip in _iface_broadcasts():
-            try:
-                tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                if src_ip:
-                    tx.bind((src_ip, 0))
-                tx.sendto(SCAN_MSG, (brd_ip, 4001))
-                tx.close()
-            except OSError:
-                pass
+        # LAN scoping: when we can identify br-lan, broadcast ONLY there and accept
+        # only responders on its subnet — never the WAN/house side. Off-router (dev)
+        # `lan` is None and we fall back to all-interface behavior.
+        lan = _lan_iface()
+        lan_prefix = lan[2] if lan else None
 
-        # Unicast to ARP-cached LAN devices + previously known IPs
-        unicast_targets = set(_arp_ips())
+        # Broadcast sweep (skipped for a targeted health check)
+        if broadcast:
+            bcasts = [(lan[0], lan[1])] if lan else _iface_broadcasts()
+            for src_ip, brd_ip in bcasts:
+                try:
+                    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    if src_ip:
+                        tx.bind((src_ip, 0))
+                    tx.sendto(SCAN_MSG, (brd_ip, 4001))
+                    tx.close()
+                except OSError:
+                    pass
+
+        # Unicast targets: known IPs always; ARP-cached LAN devices only on a full
+        # scan. Filter to the LAN subnet so we never probe WAN/house bulbs.
+        unicast_targets = set(_arp_ips()) if broadcast else set()
         if hint_ips:
             unicast_targets.update(hint_ips)
+        if lan_prefix:
+            unicast_targets = {ip for ip in unicast_targets if ip.startswith(lan_prefix)}
         for ip in unicast_targets:
             try:
                 tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -294,6 +326,8 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None):
                 except (json.JSONDecodeError, KeyError):
                     ip = addr[0]
                     sku = ''
+                if lan_prefix and not ip.startswith(lan_prefix):
+                    continue  # ignore WAN/house responders
                 if ip not in found:
                     _last_scan_devices[ip] = sku
                     if whitelist and sku and sku not in whitelist:
@@ -390,8 +424,10 @@ class SceneEngine:
         # Light mapping
         self.light_map = []            # ordered list of IPs by stage position
         self.offline_indices = set()   # stage indices whose IP is not responding
+        self.lan_off = []              # Govee bulbs on Wi-Fi w/ LAN Control off (live)
         self.requires_remap = False
         self._simulated = False        # True when running a virtual grid with no real lights
+        self._health_started = False   # guards start_health_monitor() (idempotent)
 
         # Calibration state (only valid while _mapping_active is True)
         self._mapping_active = False
@@ -1549,6 +1585,35 @@ class SceneEngine:
 
         threading.Thread(target=_do_rescan, daemon=True).start()
 
+    def start_health_monitor(self):
+        """Background loop that keeps offline_indices and lan_off fresh during normal
+        use. Idempotent — safe to call from startup AND after every calibration (so
+        the offline X / LAN-Control-off notice keeps updating, not just at boot).
+        Uses a light targeted unicast probe of mapped IPs only (minimal RF traffic)."""
+        if self._health_started:
+            return
+        self._health_started = True
+
+        def _monitor():
+            while True:
+                time.sleep(30)
+                if not self.light_map or self._simulated or self._mapping_active:
+                    continue
+                mapped = [ip for ip in self.light_map if ip is not None]
+                found_set = set(discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False))
+                new_offline = {i for i, ip in enumerate(self.light_map)
+                               if ip is not None and ip not in found_set}
+                if new_offline != self.offline_indices:
+                    for i in new_offline - self.offline_indices:
+                        print(f"[Health] Light {i} ({self.light_map[i]}) went offline.")
+                    for i in self.offline_indices - new_offline:
+                        print(f"[Health] Light {i} ({self.light_map[i]}) back online.")
+                    self.offline_indices = new_offline
+                # Govee bulbs holding a lease but not answering = LAN Control off
+                self.lan_off = govee_lan_off(list(found_set))
+
+        threading.Thread(target=_monitor, daemon=True).start()
+
     def _finish_mapping(self):
         grid_size = self._mapping_grid_size if self._mapping_grid_size > 0 else len(self._mapping_ips)
         disabled = self._mapping_disabled_positions
@@ -1578,6 +1643,7 @@ class SceneEngine:
         self._simulated = False
         save_settings(new_map)
         print(f"[Map] Mapping complete: {new_map}")
+        self.start_health_monitor()  # keep offline/LAN-off state fresh post-calibration
 
         self.set_scene("disco")
         beat_s = self.tap.beat_seconds
@@ -1639,10 +1705,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 s = load_settings()
                 self._json({"sku_whitelist": s.get("sku_whitelist", [])})
             elif self.path == "/discover":
+                # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
+                # live driver and never pushes a color — doing so used to flash
+                # every responder bright white and could grab non-mapped/house
+                # bulbs. Calibration (start/rescan_mapping) is the only path that
+                # is allowed to change engine.real.
                 ips = discover_govee(timeout=3.0)
                 if ips:
-                    engine.real = GoveeDriver(ips)
-                    engine.real.set_all(255, 255, 255)
                     print(f"Discovered Govee bulbs: {ips}")
                 self._json({"discovered": ips, "connected": bool(ips),
                             "lan_off": govee_lan_off(ips)})
@@ -1661,6 +1730,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "live_color": {"r": engine.live_color[0], "g": engine.live_color[1], "b": engine.live_color[2]},
                     "bulb_count": len(engine.real.bulb_ips) if engine.real else 0,
                     "offline": list(engine.offline_indices),
+                    "lan_off": engine.lan_off,
                     "empty_positions": [i for i, ip in enumerate(engine.light_map) if ip is None],
                     "mapping": {
                         "active": engine._mapping_active,
@@ -1868,7 +1938,8 @@ def main():
     if args.bulbs:
         ips = [ip.strip() for ip in args.bulbs.split(",") if ip.strip()]
         real = GoveeDriver(ips)
-        real.set_all(255, 255, 255)
+        # Never blast white on connect — the scene loop ("off" at startup) paints
+        # the bulbs the correct color within ~1s via KEEPALIVE re-sends.
         mode = f"sim + {args.bulbs}"
     else:
         real = None
@@ -1887,22 +1958,6 @@ def main():
             if engine.current == "disco":
                 engine.set_scene("blackout")
         threading.Thread(target=_finish_disco, daemon=True).start()
-
-    def _start_health_monitor():
-        def _monitor():
-            while True:
-                time.sleep(30)
-                if not engine.light_map or engine._simulated:
-                    continue
-                found_set = set(discover_govee(timeout=3.0))
-                new_offline = {i for i, ip in enumerate(engine.light_map) if ip is not None and ip not in found_set}
-                if new_offline != engine.offline_indices:
-                    for i in new_offline - engine.offline_indices:
-                        print(f"[Health] Light {i} ({engine.light_map[i]}) went offline.")
-                    for i in engine.offline_indices - new_offline:
-                        print(f"[Health] Light {i} ({engine.light_map[i]}) back online.")
-                    engine.offline_indices = new_offline
-        threading.Thread(target=_monitor, daemon=True).start()
 
     if not args.bulbs:
         def _startup_sequence():
@@ -1928,6 +1983,7 @@ def main():
                 engine.real = GoveeDriver(saved_map)
                 engine.virtual.resize(len(saved_map))
                 print(f"[Govee] {len(discovered)} lights found but map has {len(mapped_ips)} — remap required.")
+                engine.start_health_monitor()
                 return
 
             if saved_map:
@@ -1941,7 +1997,7 @@ def main():
             engine.virtual.resize(len(engine.light_map))
             print(f"[Govee] Connected — {len(engine.light_map)} position(s) mapped.")
             _play_startup_disco()
-            _start_health_monitor()
+            engine.start_health_monitor()
 
         threading.Thread(target=_startup_sequence, daemon=True).start()
 
