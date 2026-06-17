@@ -1795,7 +1795,10 @@
       document.getElementById('mapping-instruction').textContent = 'No lights found — connect bulbs to this WiFi first';
       document.getElementById('mapping-stage-area').innerHTML = '';
       document.getElementById('grid-config-panel').classList.add('hidden');
-      document.getElementById('mapping-progress').textContent = '';
+      document.getElementById('mapping-progress').textContent =
+        (mapping.lan_off || 0) > 0
+          ? `⚠️ ${mapping.lan_off} on Wi-Fi but LAN Control is off, see Govee app settings`
+          : '';
       document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
@@ -1807,7 +1810,10 @@
       document.getElementById('mapping-instruction').textContent = 'Set up your stage grid';
       document.getElementById('mapping-stage-area').innerHTML = '';
       document.getElementById('mapping-progress').textContent =
-        `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`;
+        `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`
+        + ((mapping.lan_off || 0) > 0
+            ? `  ·  ⚠️ ${mapping.lan_off} more are on Wi-Fi but LAN Control is off, see Govee app settings`
+            : '');
       document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');

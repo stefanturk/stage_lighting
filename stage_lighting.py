@@ -201,6 +201,40 @@ def _arp_ips():
         pass
     return ips
 
+DHCP_LEASES = "/tmp/dhcp.leases"
+
+def _dhcp_leases():
+    """Return list of (mac_lower, ip) from the router's DHCP lease file.
+    Empty off-router (file absent)."""
+    out = []
+    try:
+        with open(DHCP_LEASES) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 3:
+                    out.append((p[1].lower(), p[2]))
+    except OSError:
+        pass
+    return out
+
+def govee_lan_off(discovered_ips):
+    """Govee bulbs that hold a DHCP lease (on Wi-Fi) but did NOT answer the LAN
+    scan — i.e. LAN Control is turned off in the Govee app. Bulbs are identified
+    by MAC OUI prefix from settings.govee_ouis (default 5c:e7:53). Returns a list
+    of {"ip", "mac"}. Empty when off-router or when no OUIs configured."""
+    ouis = [o.lower() for o in load_settings().get('govee_ouis', ['5c:e7:53'])]
+    if not ouis:
+        return []
+    on_lan = set(discovered_ips or [])
+    seen, result = set(), []
+    for mac, ip in _dhcp_leases():
+        if ip in on_lan or ip in seen:
+            continue
+        if any(mac.startswith(o) for o in ouis):
+            seen.add(ip)
+            result.append({"ip": ip, "mac": mac})
+    return result
+
 def discover_govee(timeout=3.0, hint_ips=None, on_found=None):
     """Discover Govee bulbs on LAN via UDP broadcast scan. Returns list of IPs.
     hint_ips: previously known IPs to unicast in addition to broadcast/ARP scan.
@@ -364,6 +398,7 @@ class SceneEngine:
         self._mapping_scanning = False
         self._mapping_error = None     # "no_lights" or None
         self._mapping_found_count = 0  # live count during scan
+        self._mapping_lan_off = 0      # bulbs on Wi-Fi w/ LAN Control off (last scan)
         self._mapping_ips = []         # IPs discovered at mapping start
         self._mapping_current = 0      # discovery index currently being assigned
         self._mapping_assignments = [] # list of (disc_idx, stage_idx) tuples
@@ -1339,6 +1374,7 @@ class SceneEngine:
         self._mapping_assignments = []
         self._mapping_assigned_positions = set()
         self._mapping_found_count = 0
+        self._mapping_lan_off = 0
         print("[Map] Starting calibration — scanning...")
 
         def _do_start():
@@ -1349,6 +1385,7 @@ class SceneEngine:
                                         hint_ips=[ip for ip in self.light_map if ip is not None],
                                         on_found=_on_found)
             self._mapping_scanning = False
+            self._mapping_lan_off = len(govee_lan_off(discovered))
             if not discovered:
                 print("[Map] No lights found for calibration.")
                 self._mapping_error = "no_lights"
@@ -1490,6 +1527,7 @@ class SceneEngine:
         self._mapping_assignments = []
         self._mapping_assigned_positions = set()
         self._mapping_found_count = 0
+        self._mapping_lan_off = 0
 
         def _do_rescan():
             def _on_found(count):
@@ -1498,6 +1536,7 @@ class SceneEngine:
                                         hint_ips=[ip for ip in self._mapping_old_map if ip is not None],
                                         on_found=_on_found)
             self._mapping_scanning = False
+            self._mapping_lan_off = len(govee_lan_off(discovered))
             if not discovered:
                 self._mapping_error = "no_lights"
                 return
@@ -1605,7 +1644,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     engine.real = GoveeDriver(ips)
                     engine.real.set_all(255, 255, 255)
                     print(f"Discovered Govee bulbs: {ips}")
-                self._json({"discovered": ips, "connected": bool(ips)})
+                self._json({"discovered": ips, "connected": bool(ips),
+                            "lan_off": govee_lan_off(ips)})
             elif self.path == "/state":
                 sc = engine.staged_color
                 self._json({
@@ -1626,6 +1666,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "active": engine._mapping_active,
                         "scanning": engine._mapping_scanning,
                         "found_count": engine._mapping_found_count,
+                        "lan_off": engine._mapping_lan_off,
                         "error": engine._mapping_error,
                         "current": engine._mapping_current,
                         "total": len(engine._mapping_ips),
