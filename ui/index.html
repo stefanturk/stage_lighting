@@ -1210,6 +1210,7 @@
   let _lastSignal = [];            // latest per-position signal levels from /state
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
+  let _appliedSwatch = 6; // last color actually pushed to the lights (vs. merely staged)
 
   // Hold-to-return: scene plays while held (>HOLD_THRESHOLD_MS), reverts BOTH the
   // scene and the color on release. A quick tap is a permanent change instead.
@@ -1341,6 +1342,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ r, g, b }),
       }).catch(() => {});
+      _appliedSwatch = idx;
     }
     // Live OFF: color is local only until the next scene tap
   }
@@ -1550,7 +1552,9 @@
       try { btn.setPointerCapture(e.pointerId); } catch (_) {}
       _released = false;
       _holdPrevScene = currentScene;
-      _holdPrevSwatch = selectedSwatch;
+      // Restore the color that was actually LIVE before the hold — not a swatch the
+      // user merely tapped to stage (e.g. blue live → tap red → hold → release = blue).
+      _holdPrevSwatch = _appliedSwatch;
       _holdBtnId = sceneName;
       _holdActive = true;
       _holdStart = Date.now();
@@ -1612,6 +1616,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ r: p.r, g: p.g, b: p.b }),
       }).catch(() => {});
+      _appliedSwatch = selectedSwatch;
     }
     try {
       applyState(await fetch(`/scene/${name}`, { method: 'POST' }).then(r => r.json()));
@@ -1776,6 +1781,7 @@
         autoColorHistory.push(colorIdx);
         if (autoColorHistory.length > 3) autoColorHistory.shift();
         selectedSwatch = colorIdx;
+        _appliedSwatch = colorIdx;
         document.querySelectorAll('.swatch').forEach((el, i) => {
           el.classList.toggle('selected', i === colorIdx);
         });
