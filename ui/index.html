@@ -1211,11 +1211,14 @@
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
 
-  // Hold-to-return: scene plays while held (>400ms), reverts on release
+  // Hold-to-return: scene plays while held (>HOLD_THRESHOLD_MS), reverts BOTH the
+  // scene and the color on release. A quick tap is a permanent change instead.
   let _holdPrevScene = null;
+  let _holdPrevSwatch = null;   // swatch selected before the hold — restored on release
+  let _holdActive = false;      // true while a scene button is held (live color edits apply)
   let _holdBtnId = null;
   let _holdStart = 0;
-  const HOLD_THRESHOLD_MS = 800;
+  const HOLD_THRESHOLD_MS = 200;
 
   // ── Stage map ────────────────────────────────────────────────────────
   function buildStageMap(n) {
@@ -1328,7 +1331,10 @@
       el.classList.toggle('selected', i === idx);
     });
     applyNoDriftState(preset);
-    if (document.getElementById('live-toggle').checked) {
+    if (_holdActive) {
+      // Mid-hold: apply immediately to the held scene, as if the → button was hit.
+      applyColor();
+    } else if (document.getElementById('live-toggle').checked) {
       // Live ON: stage on server now; loops pick up at their next cycle boundary
       fetch('/color', {
         method: 'POST',
@@ -1535,10 +1541,18 @@
   // ── Actions ──────────────────────────────────────────────────────────
   function attachHoldBehavior(btn, sceneName) {
     let _holdTimer = null;
+    let _released = false;
     btn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      // Capture the pointer so the release always fires on THIS button, even if
+      // the finger drifts off before lifting — otherwise the hold state sticks
+      // and the next tap elsewhere gets swallowed.
+      try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+      _released = false;
       _holdPrevScene = currentScene;
+      _holdPrevSwatch = selectedSwatch;
       _holdBtnId = sceneName;
+      _holdActive = true;
       _holdStart = Date.now();
       setScene(sceneName);
       _holdTimer = setTimeout(() => {
@@ -1546,15 +1560,25 @@
       }, HOLD_THRESHOLD_MS);
     });
     function onRelease() {
+      if (_released) return;   // pointerup + lostpointercapture can both fire
+      _released = true;
       clearTimeout(_holdTimer);
       btn.classList.remove('holding');
-      if (_holdBtnId === sceneName && Date.now() - _holdStart >= HOLD_THRESHOLD_MS) {
+      _holdActive = false;
+      const wasHold = (_holdBtnId === sceneName &&
+                       Date.now() - _holdStart >= HOLD_THRESHOLD_MS);
+      _holdBtnId = null;
+      if (wasHold) {
+        // Revert the color to whatever was selected before the hold (ignoring any
+        // cycling during it), then re-fire the previous scene with that color.
+        const prev = PRESETS[_holdPrevSwatch];
+        if (prev) selectColor(_holdPrevSwatch, prev.r, prev.g, prev.b);
         setScene(_holdPrevScene);
       }
-      _holdBtnId = null;
     }
     btn.addEventListener('pointerup', onRelease);
     btn.addEventListener('pointercancel', onRelease);
+    btn.addEventListener('lostpointercapture', onRelease);
   }
 
   async function tap() {
