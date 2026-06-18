@@ -665,6 +665,46 @@
       pointer-events: none;
       text-shadow: 0 0 8px rgba(200,0,0,0.6);
     }
+    /* Weak-signal (bulb too far) badge — coexists with offline ✕ (corner vs centre) */
+    .light.sig-weak::before {
+      content: '⚠';
+      position: absolute;
+      top: -2px; right: 0;
+      font-size: 16px;
+      line-height: 1;
+      color: #e8a33d;
+      text-shadow: 0 0 4px rgba(0,0,0,0.85);
+      pointer-events: none;
+      z-index: 2;
+    }
+    /* ── Signal-level overlay (long-press the stage) ── */
+    .signal-modal {
+      position: fixed; inset: 0;
+      background: rgba(0,0,0,0.75);
+      z-index: 200;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .signal-modal.hidden { display: none; }
+    .signal-inner {
+      background: #161616; border: 1px solid #333; border-radius: 12px;
+      padding: 18px 20px; min-width: 280px; max-width: 92vw;
+    }
+    .signal-inner h3 {
+      margin: 0 0 12px; font-size: 13px; color: #aaa;
+      text-transform: uppercase; letter-spacing: 1.5px; font-weight: 600;
+    }
+    .signal-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; padding: 7px 0; border-top: 1px solid #222; font-size: 15px;
+    }
+    .signal-row:first-of-type { border-top: none; }
+    .signal-pos { color: #ccc; }
+    .signal-val { font-variant-numeric: tabular-nums; }
+    .signal-val.good { color: #6c6; }
+    .signal-val.fair { color: #e8a33d; }
+    .signal-val.weak { color: #e35; }
+    .signal-val.none { color: #555; }
+    .signal-hint { margin-top: 14px; font-size: 11px; color: #555; text-align: center; }
     /* Empty (null) position in stage map — invisible placeholder, preserves grid alignment */
     .light.light-placeholder {
       background: transparent !important;
@@ -1101,6 +1141,15 @@
     </div>
   </div>
 
+  <!-- Signal-level overlay (long-press the stage map) -->
+  <div id="signal-modal" class="signal-modal hidden" onclick="closeSignalModal()">
+    <div class="signal-inner">
+      <h3>Signal level</h3>
+      <div id="signal-rows"></div>
+      <div class="signal-hint">dB above noise floor · higher is better · tap to close</div>
+    </div>
+  </div>
+
 <script>
   const PRESETS = [
     { r: 204, g:   0, b:   0 },              // red
@@ -1158,6 +1207,7 @@
 
   let numLights    = 8;
   let emptyPositions = new Set();  // position indices that are null in light_map
+  let _lastSignal = [];            // latest per-position signal levels from /state
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
 
@@ -1474,6 +1524,7 @@
       }
     }
     if (data.offline !== undefined) applyOffline(data.offline);
+    if (data.signal !== undefined) applySignal(data.signal, data.offline);
     if (data.mapping !== undefined) {
       applyMappingState(data.mapping);
       const banner = document.getElementById('remap-banner');
@@ -2208,8 +2259,78 @@
     });
   }
 
+  // ── Signal level (long-press the stage to reveal; weak bulbs auto-flag) ──
+  function applySignal(signal, offlineIndices) {
+    _lastSignal = signal || [];
+    const offline = new Set(offlineIndices || []);
+    document.querySelectorAll('.light').forEach((el, i) => {
+      const s = _lastSignal[i];
+      // Offline takes visual precedence (centre ✕); don't double-flag.
+      el.classList.toggle('sig-weak', !!s && s.status === 'weak' && !offline.has(i));
+    });
+  }
+
+  function signalPosLabel(i) {
+    // Mirror buildStageMap's row split so labels match the on-stage numbering.
+    const n = _lastSignal.length;
+    if (n > 5 && i < Math.floor(n / 2)) return 'Back ' + (i + 1);
+    return 'Front ' + (i + 1);
+  }
+
+  function openSignalModal() {
+    const rows = document.getElementById('signal-rows');
+    rows.innerHTML = '';
+    let any = false;
+    for (let i = 0; i < _lastSignal.length; i++) {
+      if (emptyPositions.has(i)) continue;   // no bulb at this position
+      any = true;
+      const s = _lastSignal[i];
+      const row = document.createElement('div');
+      row.className = 'signal-row';
+      const pos = document.createElement('span');
+      pos.className = 'signal-pos';
+      pos.textContent = signalPosLabel(i);
+      const val = document.createElement('span');
+      if (s) {
+        val.className = 'signal-val ' + s.status;
+        val.textContent = `${s.snr} dB · ${s.status}`;
+      } else {
+        val.className = 'signal-val none';
+        val.textContent = '…';
+      }
+      row.appendChild(pos);
+      row.appendChild(val);
+      rows.appendChild(row);
+    }
+    if (!any) {
+      rows.innerHTML = '<div class="signal-row"><span class="signal-pos">No mapped lights</span></div>';
+    }
+    document.getElementById('signal-modal').classList.remove('hidden');
+  }
+
+  function closeSignalModal() {
+    document.getElementById('signal-modal').classList.add('hidden');
+  }
+
+  let _sigHoldTimer = null;
+  function sigHoldStart() {
+    _sigHoldTimer = setTimeout(() => { _sigHoldTimer = null; openSignalModal(); }, 500);
+  }
+  function sigHoldEnd() {
+    if (_sigHoldTimer) { clearTimeout(_sigHoldTimer); _sigHoldTimer = null; }
+  }
+
   // ── Init ─────────────────────────────────────────────────────────────
   buildStageMap(8);
+  (() => {
+    const sm = document.getElementById('stage-map');
+    sm.addEventListener('mousedown', sigHoldStart);
+    sm.addEventListener('mouseup', sigHoldEnd);
+    sm.addEventListener('mouseleave', sigHoldEnd);
+    sm.addEventListener('touchstart', sigHoldStart, { passive: true });
+    sm.addEventListener('touchend', sigHoldEnd);
+    sm.addEventListener('touchmove', sigHoldEnd, { passive: true });
+  })();
   buildSwatches();
   buildSpeedBtns();
   buildScenes();

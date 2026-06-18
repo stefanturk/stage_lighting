@@ -253,6 +253,37 @@ def govee_lan_off(discovered_ips):
             result.append({"ip": ip, "mac": mac})
     return result
 
+def _wifi_iface():
+    """The AP's 2.4 GHz interface for signal readings (override settings.wifi_iface)."""
+    return load_settings().get('wifi_iface', 'wlan0')
+
+# First line of each station block in `iwinfo <iface> assoclist`, e.g.
+#   5C:E7:53:FA:5D:14  -58 dBm / -82 dBm (SNR 24)  4000 ms ago
+_ASSOC_RE = re.compile(
+    r'^([0-9A-Fa-f:]{17})\s+(-?\d+)\s*dBm\s*/\s*(-?\d+)\s*dBm(?:\s*\(SNR\s*(\d+)\))?',
+    re.MULTILINE)
+
+def read_wifi_signal(iface=None):
+    """Return {mac_lower: snr_db} from the AP's station table. SNR is the margin
+    above the noise floor (signal - noise) — our "signal level". Reads the AP's
+    existing association list, so it adds NO 2.4 GHz traffic. Empty off-router
+    (iwinfo absent) or on error."""
+    iface = iface or _wifi_iface()
+    try:
+        out = subprocess.check_output(['iwinfo', iface, 'assoclist'],
+                                      universal_newlines=True,
+                                      stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    sig = {}
+    for mac, signal_dbm, noise_dbm, snr in _ASSOC_RE.findall(out):
+        try:
+            snr_db = int(snr) if snr else int(signal_dbm) - int(noise_dbm)
+        except ValueError:
+            continue
+        sig[mac.lower()] = snr_db
+    return sig
+
 def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
     """Discover Govee bulbs on the travel router LAN via UDP scan. Returns list of IPs.
     hint_ips: previously known IPs to unicast in addition to the broadcast/ARP scan.
@@ -350,6 +381,12 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
 
 SETTINGS_PATH = Path(__file__).parent / "settings.json"
 
+# Serializes every read-modify-write of settings.json so concurrent savers
+# (light_map vs. presets) can't clobber each other's keys.
+_settings_write_lock = threading.Lock()
+_presets_timer = None
+_presets_timer_lock = threading.Lock()
+
 def load_settings():
     """Load persisted light_map from disk."""
     try:
@@ -361,15 +398,44 @@ def save_settings(light_map):
     """Persist light_map to disk, preserving other settings keys."""
     def _write():
         try:
-            try:
-                data = json.loads(SETTINGS_PATH.read_text())
-            except (FileNotFoundError, json.JSONDecodeError):
-                data = {}
-            data['light_map'] = light_map
-            SETTINGS_PATH.write_text(json.dumps(data, indent=2))
+            with _settings_write_lock:
+                try:
+                    data = json.loads(SETTINGS_PATH.read_text())
+                except (FileNotFoundError, json.JSONDecodeError):
+                    data = {}
+                data['light_map'] = light_map
+                SETTINGS_PATH.write_text(json.dumps(data, indent=2))
         except OSError as e:
             print(f"[settings] Save failed: {e}")
     threading.Thread(target=_write, daemon=True).start()
+
+def save_presets(scene_speeds, scene_drifts, delay=10.0):
+    """Debounced persist of per-scene speed/drift presets. Rapid slider moves
+    coalesce into a single write ~delay seconds after the last change, so the
+    last value always wins and the mixer comes back with your tuned presets."""
+    global _presets_timer
+    speeds = dict(scene_speeds)
+    drifts = dict(scene_drifts)
+
+    def _write():
+        try:
+            with _settings_write_lock:
+                try:
+                    data = json.loads(SETTINGS_PATH.read_text())
+                except (FileNotFoundError, json.JSONDecodeError):
+                    data = {}
+                data['scene_speeds'] = speeds
+                data['scene_drifts'] = drifts
+                SETTINGS_PATH.write_text(json.dumps(data, indent=2))
+        except OSError as e:
+            print(f"[settings] Preset save failed: {e}")
+
+    with _presets_timer_lock:
+        if _presets_timer is not None:
+            _presets_timer.cancel()
+        _presets_timer = threading.Timer(delay, _write)
+        _presets_timer.daemon = True
+        _presets_timer.start()
 
 
 # ── Scene Engine ──────────────────────────────────────────────────────────────
@@ -392,6 +458,11 @@ class SceneEngine:
     DRIFT_STEPS   = [0.015, 0.035, 0.075, 0.15]   # hue per beat, slow→ultra
     WARM_WHITE = (255, 175, 110)   # warm ~2700K white — replaces cold (255,255,255) as a secondary
     DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
+    # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
+    SIGNAL_SAMPLE_S = 3.0          # iwinfo is local/free, so sample often for responsiveness
+    SIGNAL_EMA_ALPHA = 0.15        # heavy smoothing — ~15+ samples to settle (stable readout)
+    SIGNAL_WEAK_DB = 12            # below this margin = "too far / weak" warning
+    SIGNAL_FAIR_DB = 20            # 12–20 = fair, ≥20 = good
 
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
         self.virtual = virtual
@@ -428,6 +499,7 @@ class SceneEngine:
         self.requires_remap = False
         self._simulated = False        # True when running a virtual grid with no real lights
         self._health_started = False   # guards start_health_monitor() (idempotent)
+        self.signal_ema = {}           # mac_lower -> smoothed SNR (dB margin); see signal monitor
 
         # Calibration state (only valid while _mapping_active is True)
         self._mapping_active = False
@@ -1614,6 +1686,44 @@ class SceneEngine:
 
         threading.Thread(target=_monitor, daemon=True).start()
 
+        def _signal_monitor():
+            # Samples the AP station table every SIGNAL_SAMPLE_S and keeps a
+            # heavily-smoothed SNR per MAC (EMA) so a single noisy reading doesn't
+            # swing the displayed level. iwinfo reads the existing association
+            # list — no extra 2.4 GHz traffic.
+            while True:
+                time.sleep(self.SIGNAL_SAMPLE_S)
+                if self._simulated:
+                    continue
+                raw = read_wifi_signal()
+                if not raw:
+                    continue
+                a = self.SIGNAL_EMA_ALPHA
+                for mac, snr in raw.items():
+                    prev = self.signal_ema.get(mac)
+                    self.signal_ema[mac] = snr if prev is None else a * snr + (1 - a) * prev
+
+        threading.Thread(target=_signal_monitor, daemon=True).start()
+
+    def signal_levels(self):
+        """Per stage-position smoothed signal level for the UI. Returns a list
+        parallel to light_map: None where unmapped or no reading yet, else
+        {"snr": dB margin, "status": good|fair|weak}."""
+        if not self.signal_ema:
+            return [None] * len(self.light_map)
+        ip_to_mac = {ip: mac for mac, ip in _dhcp_leases()}
+        out = []
+        for ip in self.light_map:
+            ema = self.signal_ema.get(ip_to_mac.get(ip)) if ip is not None else None
+            if ema is None:
+                out.append(None)
+                continue
+            snr = int(round(ema))
+            status = ("weak" if snr < self.SIGNAL_WEAK_DB
+                      else "fair" if snr < self.SIGNAL_FAIR_DB else "good")
+            out.append({"snr": snr, "status": status})
+        return out
+
     def _finish_mapping(self):
         grid_size = self._mapping_grid_size if self._mapping_grid_size > 0 else len(self._mapping_ips)
         disabled = self._mapping_disabled_positions
@@ -1731,6 +1841,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bulb_count": len(engine.real.bulb_ips) if engine.real else 0,
                     "offline": list(engine.offline_indices),
                     "lan_off": engine.lan_off,
+                    "signal": engine.signal_levels(),
                     "empty_positions": [i for i, ip in enumerate(engine.light_map) if ip is None],
                     "mapping": {
                         "active": engine._mapping_active,
@@ -1776,6 +1887,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
                 engine.scene_speeds[body["scene"]] = int(body["speed"])
+                save_presets(engine.scene_speeds, engine.scene_drifts)
                 self._json({"speeds": engine.scene_speeds})
             elif self.path == "/settings":
                 length = int(self.headers.get("Content-Length", 0))
@@ -1796,6 +1908,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 amount = float(body["amount"])
                 engine.scene_drifts[engine.current] = amount
                 engine.set_drift(amount)
+                save_presets(engine.scene_speeds, engine.scene_drifts)
                 self._json({"drift": engine.drift_amount})
             elif self.path == "/mapping/start":
                 engine.start_mapping()
@@ -1948,6 +2061,19 @@ def main():
     engine = SceneEngine(virtual, real, tap)
     settings = load_settings()
     saved_map = settings.get("light_map", [])
+
+    # Restore tuned per-scene presets so the mixer starts where you left it.
+    try:
+        engine.scene_speeds.update(
+            {k: int(v) for k, v in settings.get("scene_speeds", {}).items()})
+        engine.scene_drifts.update(
+            {k: float(v) for k, v in settings.get("scene_drifts", {}).items()})
+        if engine.scene_speeds or engine.scene_drifts:
+            print(f"[settings] Restored presets: "
+                  f"{len(engine.scene_speeds)} speed(s), "
+                  f"{len(engine.scene_drifts)} drift(s)")
+    except (TypeError, ValueError) as e:
+        print(f"[settings] Ignoring malformed presets: {e}")
 
     def _play_startup_disco():
         engine.set_scene("disco")
