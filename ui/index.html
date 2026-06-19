@@ -703,6 +703,7 @@
     .signal-val.good { color: #6c6; }
     .signal-val.fair { color: #e8a33d; }
     .signal-val.weak { color: #e35; }
+    .signal-val.lost { color: #e35; font-weight: 600; }
     .signal-val.none { color: #555; }
     .signal-hint { margin-top: 14px; font-size: 11px; color: #555; text-align: center; }
     /* Empty (null) position in stage map — invisible placeholder, preserves grid alignment */
@@ -825,6 +826,23 @@
       -webkit-tap-highlight-color: transparent;
     }
     .grid-config-stepper button:active { background: #2a2a2a; }
+    .grid-config-rowsel {
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+      margin-top: 12px;
+    }
+    .grid-config-rowsel button {
+      border: 1px solid #444;
+      background: #1a1a1a;
+      color: #bbb;
+      border-radius: 8px;
+      padding: 8px 18px;
+      font-size: 15px;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .grid-config-rowsel button.active { background: #253525; border-color: #3a5a3a; }
     #grid-size-val {
       font-size: 32px;
       font-weight: 700;
@@ -1003,6 +1021,17 @@
       .section-label { font-size: 5.5px; }
       .sb-pair.col .mini-stage { display: none; }
     }
+
+    /* Maximum legibility: force ALL text bright white with a black outline so it
+       reads on any surface (bright stage, light wall, sunlight). Overrides the
+       per-element colours on purpose. */
+    body, body * {
+      color: #fff !important;
+      text-shadow:
+        -1px -1px 0 #000, 1px -1px 0 #000,
+        -1px  1px 0 #000, 1px  1px 0 #000,
+         0    0   2px #000 !important;
+    }
   </style>
 </head>
 <body>
@@ -1025,6 +1054,10 @@
         <button type="button" onclick="gridSizeAdjust(-1)">−</button>
         <span id="grid-size-val">4</span>
         <button type="button" onclick="gridSizeAdjust(+1)">+</button>
+      </div>
+      <div class="grid-config-rowsel">
+        <button type="button" id="rowsel-1" onclick="setRowLayout(1)">1 row</button>
+        <button type="button" id="rowsel-2" onclick="setRowLayout(2)">2 rows</button>
       </div>
       <div class="grid-config-hint" id="grid-config-hint"></div>
       <div id="grid-config-preview"></div>
@@ -1208,6 +1241,8 @@
   let numLights    = 8;
   let emptyPositions = new Set();  // position indices that are null in light_map
   let _lastSignal = [];            // latest per-position signal levels from /state
+  // Stage map layout: explicit 1-row vs 2-row choice (no auto-split). Persisted; default 2.
+  let _rowLayout = (localStorage.getItem('rowLayout') === '1') ? 1 : 2;
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
   let _appliedSwatch = 6; // last color actually pushed to the lights (vs. merely staged)
@@ -1226,7 +1261,7 @@
   function buildStageMap(n) {
     const map = document.getElementById('stage-map');
     map.innerHTML = '';
-    if (n <= 5) {
+    if (_rowLayout === 1) {
       map.classList.remove('map-two-row');
       const row = document.createElement('div');
       row.className = 'stage-row';
@@ -1988,7 +2023,7 @@
         area.appendChild(row);
       }
 
-      if (n <= 5) {
+      if (_rowLayout === 1) {
         makeRow(0, n, 'front');
       } else {
         const nBack = Math.floor(n / 2);
@@ -2156,7 +2191,25 @@
       _disabledPositions = new Set();
     }
     document.getElementById('grid-config-panel').classList.remove('hidden');
+    _updateRowSelButtons();
     renderGridPreview();
+  }
+
+  function _updateRowSelButtons() {
+    const b1 = document.getElementById('rowsel-1');
+    const b2 = document.getElementById('rowsel-2');
+    if (b1) b1.classList.toggle('active', _rowLayout === 1);
+    if (b2) b2.classList.toggle('active', _rowLayout === 2);
+  }
+
+  // Explicit 1-row / 2-row choice (no auto-split). Persists and re-renders both the
+  // calibration preview and the live stage map.
+  function setRowLayout(rows) {
+    _rowLayout = rows;
+    localStorage.setItem('rowLayout', String(rows));
+    _updateRowSelButtons();
+    renderGridPreview();
+    buildStageMap(numLights);
   }
 
   function closeGridConfig() {
@@ -2221,11 +2274,12 @@
   function renderGridPreview() {
     const n = _gridSize;
     document.getElementById('grid-size-val').textContent = n;
-    const nBack = n <= 5 ? 0 : Math.floor(n / 2);
+    const twoRow = _rowLayout === 2;
+    const nBack = twoRow ? Math.floor(n / 2) : 0;
     const nFront = n - nBack;
-    const cols = n <= 5 ? n : Math.ceil(n / 2);
+    const cols = twoRow ? Math.ceil(n / 2) : n;
     document.getElementById('grid-config-hint').textContent =
-      n <= 5 ? `1 row × ${n} columns` : `2 rows × ${cols} columns`;
+      twoRow ? `2 rows × ${cols} columns` : `1 row × ${n} columns`;
 
     const toDisable = _gridSize - _gridFoundCount;
     const tapHint = document.getElementById('grid-config-tap-hint');
@@ -2239,9 +2293,9 @@
 
     const preview = document.getElementById('grid-config-preview');
     preview.innerHTML = '';
-    const rows = n <= 5
-      ? [{ start: 0, count: n }]
-      : [{ start: 0, count: nBack }, { start: nBack, count: nFront }];
+    const rows = twoRow
+      ? [{ start: 0, count: nBack }, { start: nBack, count: nFront }]
+      : [{ start: 0, count: n }];
     const maxRowCount = Math.max(...rows.map(r => r.count));
     for (const { start, count } of rows) {
       const rowEl = document.createElement('div');
@@ -2314,11 +2368,13 @@
   function signalPosLabel(i) {
     // Mirror buildStageMap's row split so labels match the on-stage numbering.
     const n = _lastSignal.length;
-    if (n > 5 && i < Math.floor(n / 2)) return 'Back ' + (i + 1);
+    if (_rowLayout === 2 && i < Math.floor(n / 2)) return 'Back ' + (i + 1);
     return 'Front ' + (i + 1);
   }
 
-  function openSignalModal() {
+  // Render rows from the latest _lastSignal. Called on open AND on a timer while
+  // open, so you can walk the bulbs around and watch the level update live.
+  function renderSignalRows() {
     const rows = document.getElementById('signal-rows');
     rows.innerHTML = '';
     let any = false;
@@ -2332,7 +2388,10 @@
       pos.className = 'signal-pos';
       pos.textContent = signalPosLabel(i);
       const val = document.createElement('span');
-      if (s) {
+      if (s && s.status === 'lost') {
+        val.className = 'signal-val lost';
+        val.textContent = 'lost';
+      } else if (s) {
         val.className = 'signal-val ' + s.status;
         val.textContent = `${s.snr} dB · ${s.status}`;
       } else {
@@ -2346,11 +2405,19 @@
     if (!any) {
       rows.innerHTML = '<div class="signal-row"><span class="signal-pos">No mapped lights</span></div>';
     }
+  }
+
+  let _sigRefresh = null;
+  function openSignalModal() {
+    renderSignalRows();
     document.getElementById('signal-modal').classList.remove('hidden');
+    if (_sigRefresh) clearInterval(_sigRefresh);
+    _sigRefresh = setInterval(renderSignalRows, 1000);   // live refresh while open
   }
 
   function closeSignalModal() {
     document.getElementById('signal-modal').classList.add('hidden');
+    if (_sigRefresh) { clearInterval(_sigRefresh); _sigRefresh = null; }
   }
 
   let _sigHoldTimer = null;
@@ -2377,6 +2444,15 @@
   buildScenes();
   document.getElementById('btn-off')?.classList.add('active');
   applyNoDriftState(PRESETS[selectedSwatch]);
+  // Restore the Live toggle from last session and persist any change.
+  (function initLiveToggle() {
+    const lt = document.getElementById('live-toggle');
+    if (!lt) return;
+    lt.checked = localStorage.getItem('liveMode') === '1';
+    lt.addEventListener('change', () => {
+      localStorage.setItem('liveMode', lt.checked ? '1' : '0');
+    });
+  })();
   poll();
   setInterval(poll, 80);
 </script>

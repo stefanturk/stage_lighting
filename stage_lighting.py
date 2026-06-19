@@ -588,6 +588,7 @@ class SceneEngine:
     SPEED_BEATS   = [16.0, 8.0, 4.0, 2.0]
     SPEED_SPLIT   = [4.0, 2.0, 1.0, 0.5]
     SPEED_CHASE   = [2.0, 1.0, 0.5, 0.25]
+    SPEED_CHASE_MIN = [0.30, 0.20, 0.10, 0.0]   # background floor, inversely ∝ speed (slow→ultra)
     SPEED_SPARKLE = [12.0, 6.0, 3.0, 1.5]
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
@@ -598,8 +599,8 @@ class SceneEngine:
     WARM_WHITE = (255, 175, 110)   # warm ~2700K white — replaces cold (255,255,255) as a secondary
     DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
-    SIGNAL_SAMPLE_S = 3.0          # iwinfo is local/free, so sample often for responsiveness
-    SIGNAL_EMA_ALPHA = 0.15        # heavy smoothing — ~15+ samples to settle (stable readout)
+    SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
+    SIGNAL_EMA_ALPHA = 0.25        # smoothing — ~10 samples (~20s) to settle
     SIGNAL_WEAK_DB = 12            # below this margin = "too far / weak" warning
     SIGNAL_FAIR_DB = 20            # 12–20 = fair, ≥20 = good
 
@@ -1121,7 +1122,7 @@ class SceneEngine:
             def _ocean_thread():
                 front = self._front()
                 back  = self._back() or self._front()
-                HUE_SPREAD = 0.15   # ±0.075 hue across each row
+                HUE_SPREAD = 0.06   # ±0.03 hue across each row — keep Ocean close to one color
                 DIM_BASE   = 0.55   # minimum brightness fraction
                 MAX_V      = 0.85   # ceiling — prevents full-brightness spikes
 
@@ -1173,7 +1174,7 @@ class SceneEngine:
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                     swing = MAX_V - DIM_BASE
 
-                    spread = 0.15 + self.drift_amount * 0.45
+                    spread = 0.05 + self.drift_amount * 0.15
                     for row, row_offset in ((front, math.pi / 2), (back, -math.pi / 2)):
                         n_r = max(len(row) - 1, 1)
                         for idx, light in enumerate(row):
@@ -1272,7 +1273,7 @@ class SceneEngine:
         for light_i in order:
             if self._stop.is_set():
                 return
-            hue = (start_h + light_i / max(n, 1) * 0.3) % 1.0
+            hue = (start_h + light_i / max(n, 1) * 0.22) % 1.0
             rv2, gv2, bv2 = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
             x = light_i / max(n - 1, 1)
             dist = abs(x - wave_pos)
@@ -1301,7 +1302,7 @@ class SceneEngine:
                 wave_pos = 0.0; wave_dir = 1.0
 
             for i in range(n):
-                light_phase = (phase + i / max(n, 1) * 0.3) % 1.0
+                light_phase = (phase + i / max(n, 1) * 0.22) % 1.0
                 hue = (start_h + light_phase) % 1.0
                 rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
                 x = i / max(n - 1, 1)
@@ -1423,8 +1424,9 @@ class SceneEngine:
 
         r, g, b = self.live_color   # snapshot per pattern traversal, not per beat
 
-        # Dim all lights to 10% of current color as background
-        dr, dg, db = max(1, int(r * 0.1)), max(1, int(g * 0.1)), max(1, int(b * 0.1))
+        # Dim all lights to the speed-dependent background floor as background
+        minf = self.SPEED_CHASE_MIN[self.scene_speeds.get('chase', 1)]
+        dr, dg, db = max(1, int(r * minf)), max(1, int(g * minf)), max(1, int(b * minf))
         for i in range(n):
             self._set_light(i, dr, dg, db)
 
@@ -1437,7 +1439,9 @@ class SceneEngine:
 
             trail_depth = min(5, 2 + int(self.drift_amount * 3))
             first_ghost_factor = 0.35 + self.drift_amount * 0.3
-            dr, dg, db = max(1, int(r * 0.1)), max(1, int(g * 0.1)), max(1, int(b * 0.1))
+            # Background floor scales inversely with speed (slow=30% … ultra=0%)
+            minf = self.SPEED_CHASE_MIN[speed]
+            dr, dg, db = max(1, int(r * minf)), max(1, int(g * minf)), max(1, int(b * minf))
             lit = head_set.copy()
             for age, hist in enumerate(reversed(history)):   # 0 = most recent
                 factor = first_ghost_factor * (0.5 ** age)
@@ -1846,14 +1850,22 @@ class SceneEngine:
 
     def signal_levels(self):
         """Per stage-position smoothed signal level for the UI. Returns a list
-        parallel to light_map: None where unmapped or no reading yet, else
+        parallel to light_map: None where unmapped or no reading yet,
+        {"snr": None, "status": "lost"} where the bulb is offline (so we report
+        the loss instead of a stale last-known level), else
         {"snr": dB margin, "status": good|fair|weak}."""
-        if not self.signal_ema:
-            return [None] * len(self.light_map)
-        ip_to_mac = {ip: mac for mac, ip in _dhcp_leases()}
+        offline = self.offline_indices
+        ip_to_mac = {ip: mac for mac, ip in _dhcp_leases()} if self.signal_ema else {}
         out = []
-        for ip in self.light_map:
-            ema = self.signal_ema.get(ip_to_mac.get(ip)) if ip is not None else None
+        for idx, ip in enumerate(self.light_map):
+            if ip is None:
+                out.append(None)
+                continue
+            if idx in offline:
+                # Completely lost — don't keep showing the last good reading.
+                out.append({"snr": None, "status": "lost"})
+                continue
+            ema = self.signal_ema.get(ip_to_mac.get(ip))
             if ema is None:
                 out.append(None)
                 continue
