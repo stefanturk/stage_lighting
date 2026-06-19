@@ -1246,7 +1246,6 @@
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
   let _appliedSwatch = 6; // last color actually pushed to the lights (vs. merely staged)
-  let _prevAppliedSwatch = 6; // the applied color from ONE step back — what a hold reverts to
 
   // Hold-to-return: scene plays while held (>HOLD_THRESHOLD_MS), reverts BOTH the
   // scene and the color on release. A quick tap is a permanent change instead.
@@ -1361,13 +1360,11 @@
     }
   }
 
-  // Record the applied color, keeping _prevAppliedSwatch trailing one step behind so a
-  // hold-release can revert to the color that was live BEFORE the most recent change
-  // (e.g. blue → tap red → hold → release = blue). Skipped while a hold is active so the
-  // hold's own temporary scene/color changes don't pollute the history.
+  // Record the last color actually pushed to the lights (vs. merely staged). A hold snapshots
+  // this at grab-time and reverts to it on release, so releasing returns to exactly what was
+  // live when you grabbed the hold.
   function setAppliedSwatch(idx) {
     if (idx === _appliedSwatch) return;
-    if (!_holdActive) _prevAppliedSwatch = _appliedSwatch;
     _appliedSwatch = idx;
   }
 
@@ -1604,9 +1601,9 @@
       try { btn.setPointerCapture(e.pointerId); } catch (_) {}
       _released = false;
       _holdPrevScene = currentScene;
-      // Restore the color from ONE step back — the look that was live before the most
-      // recent change — so blue → tap red → hold → release returns to blue, not red.
-      _holdPrevSwatch = _prevAppliedSwatch;
+      // Snapshot the color that's live right now, so releasing the hold returns to exactly
+      // what was showing when you grabbed it (the held scene preview is temporary).
+      _holdPrevSwatch = _appliedSwatch;
       _holdBtnId = sceneName;
       _holdActive = true;
       _holdStart = Date.now();
