@@ -1568,9 +1568,15 @@
           const offlineCount = data.offline ? data.offline.length : 0;
           const onlineCount = data.bulb_count - offlineCount;
           const lanOff = (data.lan_off || []).length;
+          const dropped = (data.dropped || []).length;
           let html = `${onlineCount} light${onlineCount === 1 ? '' : 's'} found` + simBadgeHtml;
+          // Distinct, debounced faults: a bulb still on Wi-Fi but not answering LAN
+          // vs one that dropped Wi-Fi entirely — they need different fixes.
           if (lanOff > 0) {
             html += `<span class="lan-off-warn">⚠️ ${lanOff} on Wi-Fi but LAN Control is off — see Govee app settings</span>`;
+          }
+          if (dropped > 0) {
+            html += `<span class="lan-off-warn">⚠️ ${dropped} light${dropped === 1 ? '' : 's'} lost connection — reconnect to travel router wifi</span>`;
           }
           st.innerHTML = html;
           st.className = 'lights-status found';

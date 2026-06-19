@@ -603,6 +603,10 @@ class SceneEngine:
     SIGNAL_EMA_ALPHA = 0.25        # smoothing — ~10 samples (~20s) to settle
     SIGNAL_WEAK_DB = 12            # below this margin = "too far / weak" warning
     SIGNAL_FAIR_DB = 20            # 12–20 = fair, ≥20 = good
+    # Scene-stall watchdog: if a running (non-off) scene sends no frame to the bulbs
+    # for this long, the loop is dead/wedged — auto-restart it. Must exceed the
+    # slowest scene's inter-frame gap (disco-slow can be several seconds at low BPM).
+    STALL_S = 10.0
 
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
         self.virtual = virtual
@@ -611,6 +615,18 @@ class SceneEngine:
         self._stop = threading.Event()
         self._scene_lock = threading.Lock()
         self._thread = None
+        # Scene-loop generation guard. Each _start() bumps _gen and swaps in a fresh
+        # _stop event; a loop captures its generation in thread-local _tls.gen and runs
+        # only while it matches _gen. This makes an abandoned loop (one whose join timed
+        # out) exit on its next check instead of resurrecting when _stop is reused —
+        # the root cause of two loops "stepping on each other" over the bulbs.
+        self._gen = 0
+        self._tls = threading.local()
+        self._drift_gen = 0
+        self._last_frame_t = time.monotonic()   # monotonic time of last send to bulbs
+        self._stall_count = 0                    # scene-stall auto-restarts (diagnostics)
+        self._last_stall = None                  # wall-clock ts of last stall
+        self._last_stall_mono = 0.0              # monotonic ts of last stall (cooldown)
         self.current = "off"
         self.prev_scene = None
         self.staged_color = (255, 255, 255)
@@ -634,8 +650,10 @@ class SceneEngine:
 
         # Light mapping
         self.light_map = []            # ordered list of IPs by stage position
-        self.offline_indices = set()   # stage indices whose IP is not responding
-        self.lan_off = []              # Govee bulbs on Wi-Fi w/ LAN Control off (live)
+        self.offline_indices = set()   # stage indices confirmed not responding (debounced)
+        self.lan_off = []              # confirmed-fault bulbs still holding a Wi-Fi lease
+        self.dropped = []              # confirmed-fault bulbs that lost their Wi-Fi lease
+        self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
         self.requires_remap = False
         self._simulated = False        # True when running a virtual grid with no real lights
         self._health_started = False   # guards start_health_monitor() (idempotent)
@@ -677,21 +695,25 @@ class SceneEngine:
         if self._drift_thread and self._drift_thread.is_alive():
             self._drift_stop.set()
             self._drift_thread.join(timeout=1)
-        self._drift_stop.clear()
+        # Do not clear/reuse the event — _restart_drift swaps in a fresh one, so any
+        # straggler keeps seeing its old event set and its generation superseded.
         self._drift_thread = None
 
     def _restart_drift(self):
         self._stop_drift()
+        self._drift_stop = threading.Event()
+        self._drift_gen += 1
+        gen = self._drift_gen
         r, g, b = self.live_color
         h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         self._drift_anchor_h = h
-        self._drift_thread = threading.Thread(target=self._drift_loop, daemon=True)
+        self._drift_thread = threading.Thread(target=lambda: self._drift_loop(gen), daemon=True)
         self._drift_thread.start()
 
-    def _drift_loop(self):
+    def _drift_loop(self, gen):
         offset = 0.0
         direction = random.choice([-1.0, 1.0])
-        while not self._drift_stop.is_set():
+        while not self._drift_stop.is_set() and self._drift_gen == gen:
             self._drift_stop.wait(self.tap.beat_seconds)
             if self._drift_stop.is_set():
                 break
@@ -826,6 +848,7 @@ class SceneEngine:
                 new_frame.append({"r": 0, "g": 0, "b": 0, "on": False})
         self.virtual.apply_frame(new_frame)
         if self.real:
+            self._last_frame_t = time.monotonic()
             for i in range(n):
                 if i in on_set:
                     self.real.set_light(i, r, g, b, on)
@@ -886,7 +909,7 @@ class SceneEngine:
         elif name in ("all", "white"):
             self._set_all_reliable(r, g, b)
             def _all_thread():
-                while not self._stop.is_set():
+                while not self._stop.is_set() and self._is_current():
                     rv, gv, bv = self.live_color
                     self._set_all(rv, gv, bv)
                     self._next_beat_wait(self.tap.beat_seconds)
@@ -905,7 +928,7 @@ class SceneEngine:
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
-                while not self._stop.is_set():
+                while not self._stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
@@ -928,7 +951,7 @@ class SceneEngine:
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
-                while not self._stop.is_set():
+                while not self._stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
@@ -951,7 +974,7 @@ class SceneEngine:
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
-                while not self._stop.is_set():
+                while not self._stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
@@ -974,7 +997,7 @@ class SceneEngine:
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
-                while not self._stop.is_set():
+                while not self._stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
@@ -1006,7 +1029,7 @@ class SceneEngine:
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
-                while not self._stop.is_set():
+                while not self._stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
@@ -1036,7 +1059,7 @@ class SceneEngine:
                         return
                     self._set_light(i, r2, g2, b2)
                     time.sleep(step_t)
-                while not self._stop.is_set():
+                while not self._stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
@@ -1080,12 +1103,12 @@ class SceneEngine:
                         if i not in cur_set:
                             self._set_light(i, 0, 0, 0, False, force=True)
 
-                while not self._stop.is_set():
+                while not self._stop.is_set() and self._is_current():
                     spd = self.scene_speeds.get('everywhere', 2)
                     deadline = time.time() + self.tap.beat_seconds * self.SPEED_EVERYWHERE[spd]
 
                     # Hold current location, tracking color at 25fps
-                    while time.time() < deadline and not self._stop.is_set():
+                    while time.time() < deadline and not self._stop.is_set() and self._is_current():
                         rv, gv, bv = self.live_color
                         for i in cur_set:
                             self._set_light(i, rv, gv, bv)
@@ -1163,7 +1186,7 @@ class SceneEngine:
                 # continuously. phase=0 → front full, back dim; phase=0.5 → swap.
                 phase = 0.0
                 prev_t = time.time()
-                while not self._stop.is_set():
+                while not self._stop.is_set() and self._is_current():
                     now = time.time()
                     speed = self.scene_speeds.get('backfront', 1)
                     beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
@@ -1224,6 +1247,7 @@ class SceneEngine:
             return
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
+            self._last_frame_t = time.monotonic()
             self.real.set_light(index, r, g, b, on, force=force)
 
     def _set_light_reliable(self, index, r, g, b, on=True):
@@ -1238,6 +1262,7 @@ class SceneEngine:
             if ip is None:
                 self.virtual.set_light(i, 0, 0, 0, False)
         if self.real:
+            self._last_frame_t = time.monotonic()
             self.real.set_all(r, g, b, on, force=force)
 
     def _set_all_reliable(self, r, g, b, on=True):
@@ -1248,13 +1273,32 @@ class SceneEngine:
         self._set_all(r, g, b, on, force=True)
 
     def _kill(self):
-        if self._thread and self._thread.is_alive():
+        t = self._thread
+        if t and t.is_alive():
             self._stop.set()
-            self._thread.join(timeout=2)
-        self._stop.clear()
+            t.join(timeout=2)
+        # Do not clear/reuse self._stop — _start swaps in a fresh event and bumps the
+        # generation, so even a loop that didn't exit in time is now superseded and
+        # cannot resurrect when a new loop starts.
+        self._thread = None
+
+    def _is_current(self):
+        """A scene loop is current only while its captured generation matches _gen.
+        Lets an abandoned loop exit even if its join timed out, so two loops never
+        drive the bulbs at once."""
+        return getattr(self._tls, 'gen', -1) == self._gen
 
     def _start(self, fn):
-        self._thread = threading.Thread(target=fn, daemon=True)
+        self._kill()
+        self._stop = threading.Event()
+        self._gen += 1
+        gen = self._gen
+        def _runner():
+            self._tls.gen = gen
+            self._last_frame_t = time.monotonic()
+            fn()   # a crash here is logged by threading.excepthook; the stall
+                   # watchdog then auto-restarts the scene within STALL_S.
+        self._thread = threading.Thread(target=_runner, daemon=True)
         self._thread.start()
 
     def _rainbow_loop(self, r, g, b):
@@ -1285,7 +1329,7 @@ class SceneEngine:
 
         phase = 0.0
         prev_t = time.time()
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('rainbow', 1)
             cycle_s = self.SPEED_RAINBOW[speed]
             now = time.time()
@@ -1333,7 +1377,7 @@ class SceneEngine:
                 self._set_light(i, *self.DIM_WARM)
             time.sleep(step_t)
         phase = 0
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('alternate', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
             if phase % 2 == 0:
@@ -1368,7 +1412,7 @@ class SceneEngine:
 
         step = n  # ping-pong starts at full-color position (boundary=n)
 
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('split', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_SPLIT[speed]
 
@@ -1393,7 +1437,7 @@ class SceneEngine:
         MAX_V = 0.60   # 60% ceiling
         phase = 0.0
         prev_t = time.time()
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._is_current():
             now = time.time()
             speed = self.scene_speeds.get('pulse', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_PULSE[speed]
@@ -1430,7 +1474,7 @@ class SceneEngine:
         for i in range(n):
             self._set_light(i, dr, dg, db)
 
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('chase', 1)
             pat = _enabled_pat(patterns[pat_idx % len(patterns)])
             L = len(pat)
@@ -1484,7 +1528,7 @@ class SceneEngine:
                     seen.add(idx)
             lo -= 1
             hi += 1
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             br, bg, bb = max(1, r // 4), max(1, g // 4), max(1, b // 4)
             speed = self.scene_speeds.get('sparkle', 1)
@@ -1522,7 +1566,7 @@ class SceneEngine:
                 if ci < len(back):
                     self._set_light(back[ci],  r if bright else dr, g if bright else dg, b if bright else db)
                 time.sleep(step_t)
-            while not self._stop.is_set():
+            while not self._stop.is_set() and self._is_current():
                 r, g, b = self.live_color
                 dr, dg, db = max(1, r // 2), max(1, g // 2), max(1, b // 2)
                 speed = self.scene_speeds.get('shift', 1)
@@ -1545,7 +1589,7 @@ class SceneEngine:
                 bright = i % 2 == 0
                 self._set_light(i, r if bright else dr, g if bright else dg, b if bright else db)
                 time.sleep(step_t)
-            while not self._stop.is_set():
+            while not self._stop.is_set() and self._is_current():
                 r, g, b = self.live_color
                 dr, dg, db = max(1, r // 2), max(1, g // 2), max(1, b // 2)
                 speed = self.scene_speeds.get('shift', 1)
@@ -1575,7 +1619,7 @@ class SceneEngine:
             light_hues[i] = hue
             time.sleep(self._rollout_step())
 
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
             speed = self.scene_speeds.get('disco', 1)
@@ -1597,7 +1641,7 @@ class SceneEngine:
 
     def _strobe_loop(self):
         on = True
-        while not self._stop.is_set():
+        while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             speed = self.scene_speeds.get('strobe', 1)
             half = self.tap.beat_seconds * self.SPEED_STROBE[speed] / 2
@@ -1800,6 +1844,26 @@ class SceneEngine:
 
         threading.Thread(target=_do_rescan, daemon=True).start()
 
+    def _stall_check(self):
+        """Auto-recover a frozen rig: if a running (non-off) scene has sent no frame
+        to the bulbs for STALL_S, its loop is dead or wedged — the bulbs sit on an old
+        color while the UI keeps animating client-side. Respawn the current scene so
+        the operator never has to manually re-command it. Cooldown prevents thrash."""
+        if (self.current == 'off' or self._simulated or self._mapping_active
+                or not self.light_map or not self.real):
+            return
+        age = time.monotonic() - self._last_frame_t
+        if age < self.STALL_S:
+            return
+        now = time.monotonic()
+        if now - self._last_stall_mono < 10:
+            return
+        self._last_stall_mono = now
+        self._stall_count += 1
+        self._last_stall = time.strftime("%Y-%m-%d %H:%M:%S")
+        _crash_log(f"SCENE-STALL scene={self.current} no frame for {age:.1f}s — auto-restarting")
+        threading.Thread(target=lambda: self.set_scene(self.current), daemon=True).start()
+
     def start_health_monitor(self):
         """Background loop that keeps offline_indices and lan_off fresh during normal
         use. Idempotent — safe to call from startup AND after every calibration (so
@@ -1816,16 +1880,38 @@ class SceneEngine:
                     continue
                 mapped = [ip for ip in self.light_map if ip is not None]
                 found_set = set(discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False))
-                new_offline = {i for i, ip in enumerate(self.light_map)
-                               if ip is not None and ip not in found_set}
-                if new_offline != self.offline_indices:
-                    for i in new_offline - self.offline_indices:
+                lease_by_ip = {ip: mac for mac, ip in _dhcp_leases()}
+
+                # Hysteresis: a mapped bulb must miss TWO consecutive probe cycles
+                # (~60s) before we alarm — a single dropped UDP packet no longer trips
+                # the warning. A successful probe clears it immediately.
+                confirmed = set()
+                for i, ip in enumerate(self.light_map):
+                    if ip is None:
+                        continue
+                    if ip in found_set:
+                        self._miss_counts[ip] = 0
+                    else:
+                        self._miss_counts[ip] = self._miss_counts.get(ip, 0) + 1
+                    if self._miss_counts[ip] >= 2:
+                        confirmed.add(i)
+
+                # Split confirmed faults: still holding a Wi-Fi lease → on Wi-Fi but not
+                # answering LAN (LAN Control off / flaky); no lease → lost Wi-Fi entirely.
+                lan_off, dropped = [], []
+                for i in sorted(confirmed):
+                    ip = self.light_map[i]
+                    entry = {"ip": ip, "mac": lease_by_ip.get(ip), "index": i}
+                    (lan_off if ip in lease_by_ip else dropped).append(entry)
+
+                if confirmed != self.offline_indices:
+                    for i in confirmed - self.offline_indices:
                         print(f"[Health] Light {i} ({self.light_map[i]}) went offline.")
-                    for i in self.offline_indices - new_offline:
+                    for i in self.offline_indices - confirmed:
                         print(f"[Health] Light {i} ({self.light_map[i]}) back online.")
-                    self.offline_indices = new_offline
-                # Govee bulbs holding a lease but not answering = LAN Control off
-                self.lan_off = govee_lan_off(list(found_set))
+                    self.offline_indices = confirmed
+                self.lan_off = lan_off
+                self.dropped = dropped
 
         threading.Thread(target=_monitor, daemon=True).start()
 
@@ -1836,6 +1922,7 @@ class SceneEngine:
             # list — no extra 2.4 GHz traffic.
             while True:
                 time.sleep(self.SIGNAL_SAMPLE_S)
+                self._stall_check()   # catch a dead/wedged scene loop and auto-restart
                 if self._simulated:
                     continue
                 raw = read_wifi_signal()
@@ -1992,8 +2079,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bulb_count": len(engine.real.bulb_ips) if engine.real else 0,
                     "offline": list(engine.offline_indices),
                     "lan_off": engine.lan_off,
+                    "dropped": engine.dropped,
                     "signal": engine.signal_levels(),
                     "last_exit": _LAST_EXIT,
+                    "last_frame_age": round(time.monotonic() - engine._last_frame_t, 1),
+                    "stalls": engine._stall_count,
+                    "last_stall": engine._last_stall,
                     "empty_positions": [i for i, ip in enumerate(engine.light_map) if ip is None],
                     "mapping": {
                         "active": engine._mapping_active,
@@ -2120,7 +2211,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if fname == 'stage_lighting.py':
                     def _restart():
                         time.sleep(1.5)
-                        os.execv(sys.executable, [sys.executable] + sys.argv)
+                        try:
+                            os.execv(sys.executable, [sys.executable] + sys.argv)
+                        except OSError as e:
+                            # execv failed — never leave this half-updated process alive
+                            # (its scene threads would keep driving the bulbs). Exit hard so
+                            # procd respawns one clean instance.
+                            _crash_log(f"EXIT execv restart failed: {e}")
+                            os._exit(1)
                     threading.Thread(target=_restart, daemon=True).start()
             else:
                 self.send_response(404); self.end_headers()
@@ -2171,6 +2269,13 @@ def _kill_port(port):
                 continue
             os.kill(pid, signal.SIGTERM)
             time.sleep(0.5)
+            # SIGKILL fallback: a stale instance that ignores SIGTERM would otherwise
+            # keep its scene threads blasting UDP at the bulbs alongside us.
+            try:
+                os.kill(pid, 0)          # still alive?
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
     except (subprocess.CalledProcessError, FileNotFoundError, ValueError, OSError):
         pass
 
