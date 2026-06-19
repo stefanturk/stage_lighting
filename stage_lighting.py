@@ -595,11 +595,15 @@ class SceneEngine:
     SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
     SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
-    # Drift color-change speed is WALL-CLOCK, not beat- or speed-slider-driven, so a sweep
-    # takes the same real time regardless of BPM or the slow→ultra setting. At max drift the
-    # hue ranges ±1.0 (full spectrum); a full sweep takes ~1/DRIFT_HUE_PER_SEC seconds (~50s).
-    DRIFT_HUE_PER_SEC = 0.02    # hue units per second (0.02 → full wheel ~50s, far color ~25-50s)
-    DRIFT_TICK_S      = 0.25    # drift update / push interval in seconds
+    # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
+    # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
+    # DRIFT_SPEED_MULT[speed] (ultra = 8x slow). Drift AMOUNT sets only how FAR the hue wanders
+    # (max_dev), so at max drift the hue reaches the whole spectrum — at slow a full sweep takes
+    # ~50s, at ultra ~6s. (Mainly visible on the location scenes + All, whose only color motion
+    # is the drift; other scenes have their own animation speed too.)
+    DRIFT_HUE_PER_SEC = 0.02                  # slow-end hue units/sec (full wheel ~50s at "slow")
+    DRIFT_SPEED_MULT  = [1.0, 2.0, 4.0, 8.0]  # slow→ultra multiplier on the drift rate
+    DRIFT_TICK_S      = 0.25                  # drift update / push interval in seconds
     WARM_WHITE = (255, 175, 110)   # warm ~2700K white — replaces cold (255,255,255) as a secondary
     DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
@@ -724,11 +728,13 @@ class SceneEngine:
             max_dev = self.drift_amount * 1.0
             if max_dev < 0.001:
                 continue
-            # Wall-clock hue velocity: speed is independent of BPM, the slow→ultra slider, AND
-            # the drift amount — the slider sets only how FAR the hue wanders (max_dev), so at
-            # max drift the hue can reach the whole spectrum, taking ~30-60s to do so. Clamp the
+            # Wall-clock hue velocity (independent of BPM) scaled by the slow→ultra speed slider
+            # (ultra = 8x slow), NOT by the drift amount — the amount sets only how FAR the hue
+            # wanders (max_dev), so at max drift the hue reaches the whole spectrum. Clamp the
             # per-tick step to half the range so a small drift can't overshoot and buzz.
-            step = self.DRIFT_HUE_PER_SEC * self.DRIFT_TICK_S * random.uniform(0.8, 1.2)
+            speed = max(0, min(3, self.scene_speeds.get(self.current, 1)))
+            rate = self.DRIFT_HUE_PER_SEC * self.DRIFT_SPEED_MULT[speed]
+            step = rate * self.DRIFT_TICK_S * random.uniform(0.8, 1.2)
             step = min(step, max_dev * 0.5)
             offset += step * direction
             # Reverse only at the bounds — a steady sweep that reliably reaches the full range
