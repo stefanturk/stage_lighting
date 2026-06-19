@@ -597,12 +597,12 @@ class SceneEngine:
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
     # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
-    # DRIFT_SPEED_MULT[speed] (ultra = 8x slow). Drift AMOUNT sets only how FAR the hue wanders
+    # DRIFT_SPEED_MULT[speed] (ultra = 4x slow). Drift AMOUNT sets only how FAR the hue wanders
     # (max_dev), so at max drift the hue reaches the whole spectrum — at slow a full sweep takes
-    # ~50s, at ultra ~6s. (Mainly visible on the location scenes + All, whose only color motion
+    # ~100s, at ultra ~25s. (Mainly visible on the location scenes + All, whose only color motion
     # is the drift; other scenes have their own animation speed too.)
-    DRIFT_HUE_PER_SEC = 0.02                  # slow-end hue units/sec (full wheel ~50s at "slow")
-    DRIFT_SPEED_MULT  = [1.0, 2.0, 4.0, 8.0]  # slow→ultra multiplier on the drift rate
+    DRIFT_HUE_PER_SEC = 0.01                  # slow-end hue units/sec (full wheel ~100s at "slow")
+    DRIFT_SPEED_MULT  = [1.0, 2.0, 3.0, 4.0]  # slow→ultra multiplier on the drift rate
     DRIFT_TICK_S      = 0.25                  # drift update / push interval in seconds
     WARM_WHITE = (255, 175, 110)   # warm ~2700K white — replaces cold (255,255,255) as a secondary
     DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
