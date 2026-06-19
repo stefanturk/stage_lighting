@@ -377,6 +377,142 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
     return found
 
 
+# ── Self-supervision & crash instrumentation ───────────────────────────────────
+# A dead lighting server means host.local returns 502 mid-show. Two safeguards:
+#   1) procd must never permanently give up respawning us (init.d retry=0). We
+#      patch the live init script so this lands without re-running setup.sh / SSH.
+#   2) when the process *does* die, record WHY (traceback, or kernel OOM-kill) so
+#      the next start can surface it on /state — diagnosable remotely, no SSH.
+
+CRASH_LOG   = Path(__file__).parent / "crash.log"
+INIT_SCRIPT = "/etc/init.d/stage_lighting"
+_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ")
+_LAST_EXIT = {"ts": None, "reason": None, "detail": None, "oom": False, "restarts": 0}
+
+def _on_router():
+    """True only on the OpenWrt router (root + procd init present). Everything
+    that touches /etc or the kernel log no-ops on the dev Mac."""
+    try:
+        return sys.platform != "darwin" and os.geteuid() == 0 and os.path.isdir("/etc/init.d")
+    except (AttributeError, OSError):
+        return False
+
+def _crash_log(line):
+    """Append a timestamped record to the crash log; never raises. A record's
+    first line carries the timestamp; embedded newlines (tracebacks) do not."""
+    try:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(CRASH_LOG, "a") as f:
+            f.write(f"{ts} {line}\n")
+    except OSError:
+        pass
+    _refresh_last_exit()
+
+def _refresh_last_exit():
+    """Parse the crash log into the cached /state.last_exit summary. Called only
+    when something is logged (not on every poll), so it's cheap."""
+    try:
+        text = CRASH_LOG.read_text()
+    except OSError:
+        return
+    records, cur = [], None
+    for ln in text.splitlines():
+        if _TS_RE.match(ln):
+            if cur is not None:
+                records.append(cur)
+            cur = ln
+        elif cur is not None:
+            cur += "\n" + ln
+    if cur is not None:
+        records.append(cur)
+    _LAST_EXIT["restarts"] = sum(1 for r in records if r[20:].startswith("STARTED"))
+    _LAST_EXIT.update({"ts": None, "reason": None, "detail": None, "oom": False})
+    for r in reversed(records):           # most recent abnormal event wins
+        body = r[20:]
+        if body.startswith("STARTED"):
+            continue
+        _LAST_EXIT["ts"]     = r[:19]
+        _LAST_EXIT["oom"]    = body.startswith("OOM")
+        _LAST_EXIT["reason"] = body.split("\n", 1)[0][:200]
+        _LAST_EXIT["detail"] = "\n".join(r.splitlines()[-12:])[-1200:]
+        break
+
+def _read_recent_oom():
+    """Look for a recent kernel OOM-kill of our python process. An OOM SIGKILL
+    leaves no Python traceback, so this is the only way to confirm it. Router-only.
+    Decodes with errors='replace' — kernel logs carry non-UTF-8 bytes — and never
+    raises, so a diagnostic can never take down the server it's diagnosing."""
+    if not _on_router():
+        return None
+    for cmd in (["logread"], ["dmesg"]):
+        try:
+            out = subprocess.check_output(cmd, text=True, errors="replace",
+                                          stderr=subprocess.DEVNULL, timeout=5)
+            hits = [ln for ln in out.splitlines()
+                    if "Out of memory" in ln
+                    or ("Killed process" in ln and "python" in ln.lower())]
+            if hits:
+                return hits[-1].strip()[:300]
+        except Exception:
+            continue
+    return None
+
+def _install_crash_hooks():
+    """Capture fatal exceptions to the crash log. Daemon-thread deaths are
+    otherwise completely silent, which hides slow failures that precede a crash."""
+    import traceback as _tb
+    _prev = sys.excepthook
+    def _sys_hook(et, ev, tb):
+        if et is not KeyboardInterrupt:
+            _crash_log("EXIT main-thread exception\n"
+                       + "".join(_tb.format_exception(et, ev, tb)).rstrip())
+        _prev(et, ev, tb)
+    sys.excepthook = _sys_hook
+    def _thread_hook(args):
+        if args.exc_type not in (SystemExit, KeyboardInterrupt):
+            _crash_log(f"THREAD-DEATH {args.thread.name}\n"
+                       + "".join(_tb.format_exception(
+                           args.exc_type, args.exc_value, args.exc_traceback)).rstrip())
+    try:
+        threading.excepthook = _thread_hook   # Python 3.8+
+    except (AttributeError, TypeError):
+        pass
+
+def _ensure_supervision():
+    """Make procd respawn us forever (retry=0) instead of giving up after 5
+    crashes. Patches the live init script in place; no-op off-router or if already
+    patched. Takes effect on the next service restart/reboot."""
+    if not _on_router():
+        return
+    try:
+        with open(INIT_SCRIPT) as f:
+            content = f.read()
+    except OSError:
+        return
+    if "respawn_retry:-5" not in content:
+        return
+    try:
+        with open(INIT_SCRIPT, "w") as f:
+            f.write(content.replace("respawn_retry:-5", "respawn_retry:-0"))
+        _crash_log("init.d patched: procd respawn retry 5 -> 0 (never give up)")
+    except OSError:
+        pass
+
+def record_startup():
+    """Note this start, then scan for prior-death OOM evidence OFF the critical
+    path. The OOM scan shells out to logread/dmesg (slow, and historically the
+    one place that could raise) — never let it delay or break the HTTP bind."""
+    _crash_log(f"STARTED pid={os.getpid()}")
+    def _scan():
+        try:
+            oom = _read_recent_oom()
+            if oom:
+                _crash_log(f"OOM prior-death? {oom}")
+        except Exception:
+            pass
+    threading.Thread(target=_scan, daemon=True).start()
+
+
 # ── Settings Persistence ───────────────────────────────────────────────────────
 
 SETTINGS_PATH = Path(__file__).parent / "settings.json"
@@ -1842,6 +1978,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "offline": list(engine.offline_indices),
                     "lan_off": engine.lan_off,
                     "signal": engine.signal_levels(),
+                    "last_exit": _LAST_EXIT,
                     "empty_positions": [i for i, ip in enumerate(engine.light_map) if ip is None],
                     "mapping": {
                         "active": engine._mapping_active,
@@ -2044,6 +2181,16 @@ def main():
         else:
             print("No Govee bulbs found.")
         return
+
+    # Self-supervision: record this start, surface any prior OOM, capture future
+    # crashes, and make procd respawn us forever. All router-guarded. Wrapped so a
+    # diagnostic can NEVER prevent the lighting server from coming up.
+    try:
+        _install_crash_hooks()
+        record_startup()
+        _ensure_supervision()
+    except Exception as _e:
+        print(f"[selfheal] non-fatal init error, continuing: {_e}")
 
     virtual = VirtualDriver(n=args.lights)
     tap = TapTempo()
