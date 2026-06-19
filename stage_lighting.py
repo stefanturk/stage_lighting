@@ -595,7 +595,7 @@ class SceneEngine:
     SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
     SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
-    DRIFT_STEPS   = [0.015, 0.035, 0.075, 0.15]   # hue per beat, slow→ultra
+    DRIFT_STEPS   = [0.003, 0.007, 0.015, 0.03]   # hue per beat, slow→ultra — speed only, NOT scaled by drift amount
     WARM_WHITE = (255, 175, 110)   # warm ~2700K white — replaces cold (255,255,255) as a secondary
     DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
@@ -721,7 +721,11 @@ class SceneEngine:
             if max_dev < 0.001:
                 continue
             speed = self.scene_speeds.get(self.current, 1)
-            step = self.DRIFT_STEPS[speed] * self.drift_amount * random.uniform(0.8, 1.2)
+            # Speed is decoupled from drift_amount — the slider sets only how FAR the hue
+            # wanders (max_dev), not how fast. Clamp to half the range so a small drift can't
+            # overshoot its tiny band and buzz back and forth every beat.
+            step = self.DRIFT_STEPS[speed] * random.uniform(0.8, 1.2)
+            step = min(step, max_dev * 0.5)
             offset += step * direction
             if abs(offset) >= max_dev:
                 offset = max_dev * (1.0 if offset > 0 else -1.0)
