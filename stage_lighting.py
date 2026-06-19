@@ -604,6 +604,7 @@ class SceneEngine:
     DRIFT_HUE_PER_SEC = 0.01                  # slow-end hue units/sec (full wheel ~100s at "slow")
     DRIFT_SPEED_MULT  = [1.0, 2.0, 3.0, 4.0]  # slow→ultra multiplier on the drift rate
     DRIFT_TICK_S      = 0.25                  # drift update / push interval in seconds
+    DRIFT_RETURN_S    = 3.0                   # ease back to the chosen color over this long when drift→0
     WARM_WHITE = (255, 175, 110)   # warm ~2700K white — replaces cold (255,255,255) as a secondary
     DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
@@ -649,6 +650,7 @@ class SceneEngine:
         self._drift_anchor_h = 0.0
         self._drift_stop = threading.Event()
         self._drift_thread = None
+        self._gliding = False          # True while a drift→0 return-glide thread is running
         self._prev_staged = None
         self._color_changed_at = None
         # Indices the active location scene owns. The scene's maintenance loop and the
@@ -685,6 +687,10 @@ class SceneEngine:
         self._mapping_disabled_positions = set()
 
     def _update_staged_color(self, r, g, b):
+        # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
+        # change — normal drift (>0) re-centers on the new color below without restarting.
+        if self._gliding:
+            self._stop_drift()
         self._prev_staged = self.staged_color
         self._color_changed_at = time.time()
         self.staged_color = (int(r), int(g), int(b))
@@ -694,8 +700,12 @@ class SceneEngine:
     def set_drift(self, amount):
         self.drift_amount = max(0.0, min(1.0, float(amount)))
         if self.drift_amount == 0.0:
-            self._stop_drift()
-            self.live_color = self.staged_color
+            # Ease back to the chosen color instead of snapping — unless we're already there.
+            if self.live_color != self.staged_color:
+                self._start_return_glide()
+            else:
+                self._stop_drift()
+                self.live_color = self.staged_color
         else:
             self._restart_drift()
 
@@ -706,6 +716,7 @@ class SceneEngine:
         # Do not clear/reuse the event — _restart_drift swaps in a fresh one, so any
         # straggler keeps seeing its old event set and its generation superseded.
         self._drift_thread = None
+        self._gliding = False
 
     def _restart_drift(self):
         self._stop_drift()
@@ -754,6 +765,43 @@ class SceneEngine:
             nr, ng, nb = colorsys.hsv_to_rgb(new_h, s0, v0)
             self.live_color = (int(nr * 255), int(ng * 255), int(nb * 255))
             self._apply_drift_to_scene(from_color_change=False)
+
+    def _start_return_glide(self):
+        # Drift→0: ease live_color from its current (drifted) color back to the chosen color
+        # over DRIFT_RETURN_S instead of snapping. Reuses the single drift thread slot + the
+        # _drift_gen guard, so a scene change, a re-raise of drift, or a color change cancels it.
+        self._stop_drift()
+        self._drift_stop = threading.Event()
+        self._drift_gen += 1
+        gen = self._drift_gen
+        start = self.live_color
+        self._gliding = True
+        self._drift_thread = threading.Thread(
+            target=lambda: self._glide_loop(gen, start), daemon=True)
+        self._drift_thread.start()
+
+    def _glide_loop(self, gen, start_rgb):
+        sh, ss, sv = colorsys.rgb_to_hsv(start_rgb[0] / 255, start_rgb[1] / 255, start_rgb[2] / 255)
+        th, ts, tv = colorsys.rgb_to_hsv(
+            self.staged_color[0] / 255, self.staged_color[1] / 255, self.staged_color[2] / 255)
+        dh = ((th - sh + 0.5) % 1.0) - 0.5   # shortest way around the hue wheel
+        t0 = time.monotonic()
+        while not self._drift_stop.is_set() and self._drift_gen == gen:
+            frac = (time.monotonic() - t0) / self.DRIFT_RETURN_S
+            if frac >= 1.0:
+                break
+            h = (sh + dh * frac) % 1.0
+            s = ss + (ts - ss) * frac
+            v = sv + (tv - sv) * frac
+            nr, ng, nb = colorsys.hsv_to_rgb(h, s, v)
+            self.live_color = (int(nr * 255), int(ng * 255), int(nb * 255))
+            self._apply_drift_to_scene(from_color_change=False)
+            self._drift_stop.wait(self.DRIFT_TICK_S)
+        # Settle exactly on the chosen color only if we finished (weren't cancelled).
+        if self._drift_gen == gen and not self._drift_stop.is_set():
+            self.live_color = self.staged_color
+            self._apply_drift_to_scene(from_color_change=False)
+            self._gliding = False
 
     LOCATION_SCENES = frozenset({'front', 'back', 'left', 'right', 'center', 'mid'})
 
