@@ -1211,6 +1211,7 @@
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
   let _appliedSwatch = 6; // last color actually pushed to the lights (vs. merely staged)
+  let _prevAppliedSwatch = 6; // the applied color from ONE step back — what a hold reverts to
 
   // Hold-to-return: scene plays while held (>HOLD_THRESHOLD_MS), reverts BOTH the
   // scene and the color on release. A quick tap is a permanent change instead.
@@ -1325,6 +1326,16 @@
     }
   }
 
+  // Record the applied color, keeping _prevAppliedSwatch trailing one step behind so a
+  // hold-release can revert to the color that was live BEFORE the most recent change
+  // (e.g. blue → tap red → hold → release = blue). Skipped while a hold is active so the
+  // hold's own temporary scene/color changes don't pollute the history.
+  function setAppliedSwatch(idx) {
+    if (idx === _appliedSwatch) return;
+    if (!_holdActive) _prevAppliedSwatch = _appliedSwatch;
+    _appliedSwatch = idx;
+  }
+
   function selectColor(idx, r, g, b) {
     selectedSwatch = idx;
     const preset = PRESETS[idx];
@@ -1342,7 +1353,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ r, g, b }),
       }).catch(() => {});
-      _appliedSwatch = idx;
+      setAppliedSwatch(idx);
     }
     // Live OFF: color is local only until the next scene tap
   }
@@ -1552,9 +1563,9 @@
       try { btn.setPointerCapture(e.pointerId); } catch (_) {}
       _released = false;
       _holdPrevScene = currentScene;
-      // Restore the color that was actually LIVE before the hold — not a swatch the
-      // user merely tapped to stage (e.g. blue live → tap red → hold → release = blue).
-      _holdPrevSwatch = _appliedSwatch;
+      // Restore the color from ONE step back — the look that was live before the most
+      // recent change — so blue → tap red → hold → release returns to blue, not red.
+      _holdPrevSwatch = _prevAppliedSwatch;
       _holdBtnId = sceneName;
       _holdActive = true;
       _holdStart = Date.now();
@@ -1616,7 +1627,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ r: p.r, g: p.g, b: p.b }),
       }).catch(() => {});
-      _appliedSwatch = selectedSwatch;
+      setAppliedSwatch(selectedSwatch);
     }
     try {
       applyState(await fetch(`/scene/${name}`, { method: 'POST' }).then(r => r.json()));
@@ -1781,7 +1792,7 @@
         autoColorHistory.push(colorIdx);
         if (autoColorHistory.length > 3) autoColorHistory.shift();
         selectedSwatch = colorIdx;
-        _appliedSwatch = colorIdx;
+        setAppliedSwatch(colorIdx);
         document.querySelectorAll('.swatch').forEach((el, i) => {
           el.classList.toggle('selected', i === colorIdx);
         });
