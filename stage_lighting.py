@@ -427,9 +427,12 @@ def _refresh_last_exit():
         records.append(cur)
     _LAST_EXIT["restarts"] = sum(1 for r in records if r[20:].startswith("STARTED"))
     _LAST_EXIT.update({"ts": None, "reason": None, "detail": None, "oom": False})
-    for r in reversed(records):           # most recent abnormal event wins
+    # Only genuine failures count — STARTED and informational records (e.g. the
+    # init.d patch note) must never mask the real last crash.
+    FAIL = ("EXIT", "THREAD-DEATH", "OOM")
+    for r in reversed(records):           # most recent failure wins
         body = r[20:]
-        if body.startswith("STARTED"):
+        if not body.startswith(FAIL):
             continue
         _LAST_EXIT["ts"]     = r[:19]
         _LAST_EXIT["oom"]    = body.startswith("OOM")
