@@ -62,7 +62,7 @@
       flex-direction: column;
       gap: 6px;
       flex: 1;
-      touch-action: pan-x pan-y;
+      touch-action: none;   /* hold/sweep-to-highlight: never scroll while a finger is on the map */
     }
     .lights-status {
       font-size: 9px;
@@ -128,10 +128,12 @@
       justify-content: center;
       touch-action: none;   /* hold-to-highlight: don't scroll/zoom on a press */
     }
-    /* Held for the full-brightness spotlight — bright ring so you can see what you grabbed */
+    /* Held for the full-brightness spotlight — bright ring so you can see what you grabbed.
+       !important so the ring survives applyLights(), which writes inline box-shadow/border
+       on every poll and would otherwise clobber it (ring would flash once then vanish). */
     .light.held-highlight {
-      border-color: #fff;
-      box-shadow: 0 0 0 2px #fff, 0 0 14px 3px rgba(255,255,255,0.6);
+      border-color: #fff !important;
+      box-shadow: 0 0 0 3px #fff, 0 0 18px 5px rgba(255,255,255,0.75) !important;
     }
     /* Two-row mode: squish lights to ovals so bottom controls stay visible */
     .map-two-row .light { aspect-ratio: unset; height: 78px; }
@@ -2392,16 +2394,44 @@
 
   // (Signal levels now open from the dedicated "Signals" button — openSignalModal().)
 
-  // ── Hold-to-highlight: press a light to pin it full-bright while the scene plays ──
-  // Multi-touch: every finger down adds its light; hitting several at once is fine.
-  const _highlightPointers = new Map();   // pointerId -> stage index being held
+  // ── Hold-to-highlight: press/sweep lights to pin them full-bright while the scene plays ──
+  // Each pointer owns the SET of lights its (enlarged) zone currently covers. Hit zones are
+  // padded ~30% beyond the dot so neighbours overlap — a touch between two bulbs grabs both,
+  // and you can slide a finger across to light each one as you sweep over it. Multi-touch: the
+  // highlight is the union over all active pointers.
+  const _highlightPointers = new Map();   // pointerId -> Set(stage indices under this pointer)
+  const HIT_PAD = 0.30;                    // grow each hit zone by 30% of its size on every side
+  let _lastSentHL = '';
 
   function _lightIndexOf(el) {
     const m = el && el.id && el.id.match(/^light-(\d+)$/);
     return m ? parseInt(m[1], 10) : null;
   }
+  function _hitIndices(px, py) {
+    // Every non-placeholder light whose padded bounding box contains the point.
+    const hits = new Set();
+    document.querySelectorAll('.light').forEach(el => {
+      if (el.classList.contains('light-placeholder')) return;
+      const idx = _lightIndexOf(el);
+      if (idx === null) return;
+      const b = el.getBoundingClientRect();
+      if (b.width === 0) return;
+      const mx = b.width * HIT_PAD, my = b.height * HIT_PAD;
+      if (px >= b.left - mx && px <= b.right + mx &&
+          py >= b.top  - my && py <= b.bottom + my) hits.add(idx);
+    });
+    return hits;
+  }
+  function _highlightUnion() {
+    const u = new Set();
+    for (const s of _highlightPointers.values()) for (const i of s) u.add(i);
+    return u;
+  }
   function _sendHighlight() {
-    const indices = [...new Set(_highlightPointers.values())];
+    const indices = [..._highlightUnion()];
+    const key = indices.slice().sort((a, b) => a - b).join(',');
+    if (key === _lastSentHL) return;   // union unchanged — don't spam the server during a sweep
+    _lastSentHL = key;
     fetch('/highlight', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2409,19 +2439,24 @@
     }).catch(() => {});
   }
   function highlightApplyClasses() {
-    const held = new Set(_highlightPointers.values());
+    const held = _highlightUnion();
     document.querySelectorAll('.light').forEach(el => {
       const idx = _lightIndexOf(el);
       el.classList.toggle('held-highlight', idx !== null && held.has(idx));
     });
   }
   function highlightDown(e) {
-    const el = e.target.closest('.light');
-    if (!el || el.classList.contains('light-placeholder')) return;
-    const idx = _lightIndexOf(el);
-    if (idx === null) return;
+    const hits = _hitIndices(e.clientX, e.clientY);
+    if (!hits.size) return;   // started on empty space — let the page do its thing
     e.preventDefault();
-    _highlightPointers.set(e.pointerId, idx);
+    _highlightPointers.set(e.pointerId, hits);
+    highlightApplyClasses();
+    _sendHighlight();
+  }
+  function highlightMove(e) {
+    if (!_highlightPointers.has(e.pointerId)) return;   // not a sweep we started
+    e.preventDefault();
+    _highlightPointers.set(e.pointerId, _hitIndices(e.clientX, e.clientY));
     highlightApplyClasses();
     _sendHighlight();
   }
@@ -2437,7 +2472,8 @@
   (() => {
     const sm = document.getElementById('stage-map');
     sm.addEventListener('pointerdown', highlightDown);
-    // Catch releases anywhere — a finger can lift off the edge of the dot.
+    // Track moves/releases anywhere — a finger sweeps across gaps and lifts off the edge.
+    document.addEventListener('pointermove', highlightMove);
     document.addEventListener('pointerup', highlightUp);
     document.addEventListener('pointercancel', highlightUp);
   })();

@@ -1118,14 +1118,25 @@ class SceneEngine:
                 new_frame.append({"r": r, "g": g, "b": b, "on": on})
             else:
                 new_frame.append({"r": 0, "g": 0, "b": 0, "on": False})
+        # Held bulbs show full-bright in the UI mirror too (parity with _set_light).
+        if self._highlight:
+            for i in self._highlight:
+                if i < n:
+                    base = (r, g, b) if i in on_set else (0, 0, 0)
+                    hr, hg, hb, hon = self._highlight_color(*base)
+                    new_frame[i] = {"r": hr, "g": hg, "b": hb, "on": hon}
         self.virtual.apply_frame(new_frame)
         if self.real:
             self._last_frame_t = time.monotonic()
             for i in range(n):
                 if i in on_set:
-                    self.real.set_light(i, r, g, b, on, force=force)
+                    cr, cg, cb, con = r, g, b, on
                 else:
-                    self.real.set_light(i, 0, 0, 0, False, force=force)
+                    cr, cg, cb, con = 0, 0, 0, False
+                # Hold-to-highlight: this path skips _set_light, so apply the boost here too.
+                if self._highlight and i in self._highlight:
+                    cr, cg, cb, con = self._highlight_color(cr, cg, cb)
+                self.real.set_light(i, cr, cg, cb, con, force=force)
 
     def _set_two_groups(self, group_a, ra, ga, ba, group_b, rb, gb, bb):
         """Set two groups of lights to different colors; turn off any light in neither group."""
@@ -1581,6 +1592,8 @@ class SceneEngine:
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
             self.virtual.set_light(index, 0, 0, 0, False)
             return
+        # Hold-to-highlight boost (also mirrored in _set_all / _set_indices, which
+        # write the real driver directly and would otherwise bypass this).
         if self._highlight and index in self._highlight:
             r, g, b, on = self._highlight_color(r, g, b)
         self.virtual.set_light(index, r, g, b, on)
@@ -1590,10 +1603,13 @@ class SceneEngine:
 
     def _highlight_color(self, r, g, b):
         """Full-brightness version of a frame's color: hue/saturation preserved, value
-        maxed (brightest channel → 255). If the scene handed us black (a chase/strobe
-        off-phase), fall back to the live scene color so a held bulb stays lit, not dark."""
+        maxed (brightest channel → 255). If the scene handed us something with no usable
+        hue — black, or a near-black animation floor that's collapsed to grey (e.g. chase
+        dims its background to (1,1,1), which would otherwise scale up to WHITE) — fall
+        back to the live scene color so a held bulb stays on-hue at full brightness."""
         m = max(r, g, b)
-        if m <= 0:
+        chroma = m - min(r, g, b)
+        if m <= 0 or chroma <= 2:   # off, or greyscale (no hue to preserve)
             r, g, b = self.live_color
             m = max(r, g, b)
         if m <= 0:
@@ -1606,12 +1622,23 @@ class SceneEngine:
         changed lights immediately so hold/release feels instant even in a static scene;
         animated scenes would re-paint them on the next frame regardless."""
         new = {int(i) for i in indices if 0 <= int(i) < len(self.light_map)}
-        affected = new ^ self._highlight   # indices whose hold-state flipped
+        added = new - self._highlight
+        removed = self._highlight - new
         self._highlight = new
         # Force the push: in a static scene no frame follows, so a rate-capped drop here
         # would leave a released bulb stuck bright (or a grabbed one un-lit).
-        for i in affected:
+        # Newly held: light them now (the boost applies via _set_light since they're held).
+        for i in added:
             self._set_light(i, *self.live_color, force=True)
+        # Released: restore the scene's resting state. On a static dark scene that means
+        # OFF — so letting go of a bulb in 'off'/'blackout' turns it back off, not on.
+        # Animated scenes repaint next frame regardless; live_color is just a clean bridge.
+        if self.current in ('off', 'blackout'):
+            for i in removed:
+                self._set_light_reliable(i, 0, 0, 0, on=False)
+        else:
+            for i in removed:
+                self._set_light(i, *self.live_color, force=True)
 
     def _set_light_reliable(self, index, r, g, b, on=True):
         """Double-write one light, bypassing dirty-tracking — for on/off transitions
@@ -1624,9 +1651,28 @@ class SceneEngine:
         for i, ip in enumerate(self.light_map):
             if ip is None:
                 self.virtual.set_light(i, 0, 0, 0, False)
+        # Held bulbs show full-bright in the UI mirror too (parity with _set_light).
+        if self._highlight:
+            hr, hg, hb, hon = self._highlight_color(r, g, b)
+            for i in self._highlight:
+                if i < len(self.light_map) and self.light_map[i] is not None:
+                    self.virtual.set_light(i, hr, hg, hb, hon)
         if self.real:
             self._last_frame_t = time.monotonic()
-            self.real.set_all(r, g, b, on, force=force)
+            if self._highlight:
+                # A held bulb needs the full-bright boost; set_all can't override per
+                # index, so fan out by index while any light is held (rare — only during
+                # a touch). _highlight applies the boost; everything else gets the frame.
+                for i, ip in enumerate(self.light_map):
+                    if ip is None:
+                        continue
+                    if i in self._highlight:
+                        cr, cg, cb, con = self._highlight_color(r, g, b)
+                    else:
+                        cr, cg, cb, con = r, g, b, on
+                    self.real.set_light(i, cr, cg, cb, con, force=force)
+            else:
+                self.real.set_all(r, g, b, on, force=force)
 
     def _set_all_reliable(self, r, g, b, on=True):
         """Send twice with a short gap — for commands where a missed packet is visible.
@@ -2212,7 +2258,9 @@ class SceneEngine:
         to the bulbs for STALL_S, its loop is dead or wedged — the bulbs sit on an old
         color while the UI keeps animating client-side. Respawn the current scene so
         the operator never has to manually re-command it. Cooldown prevents thrash."""
-        if (self.current == 'off' or self._simulated or self._mapping_active
+        # 'off' and 'blackout' are static by design — they paint once and run no frame
+        # loop, so a growing frame-age is expected, not a stall. Skip them.
+        if (self.current in ('off', 'blackout') or self._simulated or self._mapping_active
                 or not self.light_map or not self.real):
             return
         age = time.monotonic() - self._last_frame_t
@@ -2429,7 +2477,8 @@ class SceneEngine:
         print(f"[Map] Mapping complete: {new_map}")
         self.start_health_monitor()  # keep offline/LAN-off state fresh post-calibration
 
-        # Go straight to Pulse on a fresh map (no disco intro).
+        # Go straight to Pulse on a fresh map (no disco intro), starting on red.
+        self._update_staged_color(255, 0, 0)
         self.set_scene("pulse")
 
     def simulate_mapping(self, grid_size, disabled_positions):
@@ -2458,7 +2507,8 @@ class SceneEngine:
         self._simulated = True
         print(f"[Simulate] Virtual grid: {grid_size} positions, {len(disabled)} disabled")
 
-        # Go straight to Pulse on a fresh map (no disco intro).
+        # Go straight to Pulse on a fresh map (no disco intro), starting on red.
+        self._update_staged_color(255, 0, 0)
         self.set_scene("pulse")
 
 
