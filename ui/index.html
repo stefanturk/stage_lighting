@@ -1541,6 +1541,24 @@
       const spd = sceneSpeedCache[currentScene] ?? 1;
       updateSpeedBtns(spd);
     }
+    if (data.auto !== undefined && data.auto !== autoMode) {
+      autoMode = data.auto;
+      const t = document.getElementById('auto-toggle');
+      if (t) t.checked = data.auto;
+    }
+    // While auto is driving from the server, follow its color on the swatches so the
+    // highlighted swatch matches what's actually playing.
+    if (autoMode && data.staged_color !== undefined) {
+      const { r, g, b } = data.staged_color;
+      const idx = PRESETS.findIndex(p => p.r === r && p.g === g && p.b === b);
+      if (idx >= 0 && idx !== selectedSwatch) {
+        selectedSwatch = idx;
+        setAppliedSwatch(idx);
+        document.querySelectorAll('.swatch').forEach((el, i) => {
+          el.classList.toggle('selected', i === idx);
+        });
+      }
+    }
     if (data.drift !== undefined && !isDraggingDrift && !PRESETS[selectedSwatch]?.noDrift
         && Date.now() - _driftCommandedAt > 500) {
       document.getElementById('drift-slider').value = Math.round(data.drift * 100);
@@ -1646,9 +1664,10 @@
   }
 
   async function setScene(name) {
-    // Pressing OFF while auto is on disables auto mode
+    // Pressing OFF while auto is on disables auto mode (the server does this too;
+    // update the toggle optimistically so it doesn't flash back on before the next poll).
     if (name === 'off' && autoMode) {
-      setAutoMode(false);
+      autoMode = false;
       document.getElementById('auto-toggle').checked = false;
     }
     // Immediately update scene button; lock polls out until both POSTs complete
@@ -1679,7 +1698,6 @@
       }
     } catch (e) {}
     _sceneLockedUntil = 0; // server is now up to date; polls can resume
-    snapAutoTimers();
   }
 
   const LIGHT_DISPLAY_DELAY = true; // set false to disable 175ms light dot delay
@@ -1774,90 +1792,21 @@
 
   setInterval(animateBeat, 25);
 
-  // ── Auto mode ────────────────────────────────────────────────────────
-  const AUTO_SCENES = [
-    'rainbow', 'split', 'alternate', 'backfront',
-    'chase', 'sparkle', 'shift', 'disco',
-  ];
-  const AUTO_COLORS = PRESETS.filter(p => !p.noDrift);
-
-  let autoMode = false;
-  let autoLastColorTime = null;
-  let autoLastSceneTime = null;
-  let autoSceneHistory = [];   // last 3 scenes, to avoid repeats
-  let autoColorHistory = [];   // last 3 colors (by swatch index), to avoid repeats
+  // ── Auto mode (server-side cycler) ───────────────────────────────────
+  // Auto now runs on the server (one shared cycler), so every device agrees on
+  // whether it's on and only ONE thing ever cycles the rig. This button just
+  // toggles the shared flag; the scene/color changes arrive via the normal poll.
+  let autoMode = false;   // mirrors the server's auto flag (synced in applyState)
 
   function setAutoMode(on) {
     autoMode = on;
-    if (on) {
-      const now = Date.now() / 1000;
-      autoLastColorTime = now;
-      autoLastSceneTime = now;
-      autoSceneHistory = [];
-      autoColorHistory = [];
-    }
+    document.getElementById('auto-toggle').checked = on;
+    fetch('/auto', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on }),
+    }).catch(() => {});
   }
-
-  function snapAutoTimers() {
-    if (!autoMode) return;
-    // Snap both timers back to the most recent 4-beat boundary so the next
-    // auto change stays in phase with the beat grid.
-    const now = Date.now() / 1000;
-    const beatsSinceOrigin = (now - phaseOrigin) / beatSeconds;
-    const snappedBeats = Math.floor(beatsSinceOrigin / 4) * 4;
-    const snappedTime = phaseOrigin + snappedBeats * beatSeconds;
-    autoLastColorTime = snappedTime;
-    autoLastSceneTime = snappedTime;
-  }
-
-  function autoTick() {
-    if (!autoMode) return;
-    const now = Date.now() / 1000;
-    const colorInterval = 16 * beatSeconds;
-    const sceneInterval = 64 * beatSeconds;
-
-    if (autoLastColorTime === null || now - autoLastColorTime >= colorInterval) {
-      autoLastColorTime = now;
-      let p, colorIdx;
-      // Avoid the last 3 colors used (white/beige already excluded via noDrift filter)
-      let tries = 0;
-      do {
-        p = AUTO_COLORS[Math.floor(Math.random() * AUTO_COLORS.length)];
-        colorIdx = PRESETS.findIndex(q => q.r === p.r && q.g === p.g && q.b === p.b);
-        tries++;
-      } while (AUTO_COLORS.length > 3 && autoColorHistory.includes(colorIdx) && tries < 20);
-      if (colorIdx >= 0) {
-        autoColorHistory.push(colorIdx);
-        if (autoColorHistory.length > 3) autoColorHistory.shift();
-        selectedSwatch = colorIdx;
-        setAppliedSwatch(colorIdx);
-        document.querySelectorAll('.swatch').forEach((el, i) => {
-          el.classList.toggle('selected', i === colorIdx);
-        });
-      }
-      fetch('/color', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ r: p.r, g: p.g, b: p.b }),
-      }).catch(() => {});
-    }
-
-    if (autoLastSceneTime === null || now - autoLastSceneTime >= sceneInterval) {
-      autoLastSceneTime = now;
-      let scene, tries = 0;
-      // Avoid the last 3 scenes used
-      do {
-        scene = AUTO_SCENES[Math.floor(Math.random() * AUTO_SCENES.length)];
-        tries++;
-      } while (AUTO_SCENES.length > 3 && autoSceneHistory.includes(scene) && tries < 20);
-      autoSceneHistory.push(scene);
-      if (autoSceneHistory.length > 3) autoSceneHistory.shift();
-      fetch(`/scene/${scene}`, { method: 'POST' })
-        .then(r => r.json()).then(applyState).catch(() => {});
-    }
-  }
-
-  setInterval(autoTick, 100);
 
   // ── Map button hold-to-calibrate ─────────────────────────────────────
   let _mapHoldTimer = null;

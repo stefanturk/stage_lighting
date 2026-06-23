@@ -23,6 +23,7 @@ try:
     import webbrowser
 except ImportError:
     webbrowser = None
+from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -140,6 +141,7 @@ class GoveeDriver:
             return
         self._last[ip] = (r, g, b)
         self._last_t[ip] = now
+        _diag_tx(ip, r, g, b)   # forensics: count the real on-wire packet
 
     def set_all(self, r, g, b, on=True, force=False):
         """Unicast to each known IP — broadcast goes via WAN on multi-interface router."""
@@ -159,6 +161,172 @@ class GoveeDriver:
 
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
+
+# ── Command audit (phantom-change diagnostics) ────────────────────────────────
+# Records every state-changing POST with who/what/when so we can attribute
+# unexpected ("phantom") scene/color changes to a source device. Pure
+# instrumentation — never affects the show. Exposed via GET /audit.
+_AUDIT_LOCK = threading.Lock()
+_CMD_LOG: deque = deque(maxlen=400)   # recent commands: {ts, ip, ua, path, detail}
+_CLIENTS: dict = {}                    # {ip: {ua, last_seen, polls, cmds}} — connected-device roster
+
+def _short_ua(ua: str) -> str:
+    """Compact a User-Agent into a recognisable device tag (iPad / iPhone / Mac / etc.)."""
+    if not ua:
+        return "?"
+    for tag in ("iPad", "iPhone", "Android", "Macintosh", "Windows", "Linux", "CrOS"):
+        if tag in ua:
+            return "Mac" if tag == "Macintosh" else tag
+    return ua[:24]
+
+def _audit_record(ip: str, ua: str, path: str, detail: str = "", is_cmd: bool = True):
+    """Log a request for the connected-device roster, and (if a command) the command ring."""
+    now = time.time()
+    sua = _short_ua(ua)
+    with _AUDIT_LOCK:
+        c = _CLIENTS.get(ip)
+        if c is None:
+            c = {"ua": sua, "first_seen": now, "last_seen": now, "polls": 0, "cmds": 0}
+            _CLIENTS[ip] = c
+        c["ua"] = sua
+        c["last_seen"] = now
+        if is_cmd:
+            c["cmds"] += 1
+            _CMD_LOG.append({"ts": now, "ip": ip, "ua": sua, "path": path, "detail": detail})
+        else:
+            c["polls"] += 1
+
+def _audit_event(detail: str):
+    """Log a server-internal event (applied scene change, watchdog restart, etc.)
+    to the command ring without touching the connected-device roster."""
+    with _AUDIT_LOCK:
+        _CMD_LOG.append({"ts": time.time(), "ip": "(engine)", "ua": "server",
+                         "path": "applied", "detail": detail})
+
+# ── Bulb forensics (drop-cause diagnostics) ───────────────────────────────────
+# Records what we SAY to each bulb (UDP packet rate) next to what the AP HEARS from
+# it (SNR, Wi-Fi lease, association) — sampled every few seconds and flushed to disk
+# — so when a bulb "falls off the Wi-Fi" we can reconstruct the seconds before the
+# drop and tell WHY: a healthy SNR + high packet rate at the moment of the drop means
+# WE flooded it (firmware/wifi-stack wedge); a decaying SNR means RF/interference.
+# Pure instrumentation: never affects the show, and never raises — a diagnostic must
+# not be able to crash the server. Exposed via GET /diag (JSON) and /diag?file=1 (raw).
+DIAG_LOG = Path(__file__).parent / "bulb_diag.log"
+DIAG_MAX_BYTES = 2_000_000           # rolling cap; keep the most-recent tail past this
+DIAG_SAMPLE_S = 5.0                  # how often the sampler snapshots every bulb
+_DIAG_LOCK = threading.Lock()
+_TX_PKTS: dict = {}                  # ip -> cumulative UDP color packets we've sent it
+_TX_LAST: dict = {}                  # ip -> "r,g,b" of the last packet sent
+_DIAG_RING: deque = deque(maxlen=900)    # recent samples + events for GET /diag (~75 min)
+
+def _diag_tx(ip, r, g, b):
+    """Record one outbound UDP color packet to a bulb. Called from GoveeDriver on
+    every actual sendto (after the dirty-check), so it measures the REAL on-wire rate
+    — keepalives included, redundant sends excluded."""
+    with _DIAG_LOCK:
+        _TX_PKTS[ip] = _TX_PKTS.get(ip, 0) + 1
+        _TX_LAST[ip] = f"{r},{g},{b}"
+
+def _diag_write(line):
+    """Append one line to the on-disk forensic log; rotate at the cap; never raises."""
+    try:
+        if DIAG_LOG.exists() and DIAG_LOG.stat().st_size > DIAG_MAX_BYTES:
+            tail = DIAG_LOG.read_bytes()[-(DIAG_MAX_BYTES // 2):]
+            DIAG_LOG.write_bytes(tail)
+        with open(DIAG_LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+def _diag_record(kind, text, data=None):
+    """Push a structured entry to the /diag ring AND the on-disk log (durable backup
+    that survives a restart / an offline period — no internet needed to write it)."""
+    ts = time.time()
+    with _DIAG_LOCK:
+        _DIAG_RING.append({"ts": ts, "kind": kind, "text": text, "data": data or {}})
+    _diag_write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} {kind} {text}")
+
+def _diag_bulb_trend(ip, n=8):
+    """Compact 'last n samples' trend for one bulb pulled from the ring: SNR history
+    and packets/sec history. Lets a DROP line carry its own before-picture."""
+    snrs, pps = [], []
+    with _DIAG_LOCK:
+        for e in list(_DIAG_RING)[-80:]:
+            if e.get("kind") != "SAMPLE":
+                continue
+            b = e.get("data", {}).get("bulbs", {}).get(ip)
+            if not b:
+                continue
+            snrs.append(b.get("snr"))
+            pps.append(b.get("pps"))
+    snrs, pps = snrs[-n:], pps[-n:]
+    fmt = lambda xs: "→".join("?" if x is None else str(x) for x in xs) or "—"
+    return f"snr[{fmt(snrs)}] tx/s[{fmt(pps)}]"
+
+def _ip_to_mac():
+    """ip -> mac, from DHCP leases first then the ARP table — so we can still name a
+    bulb that answers LAN while holding no current lease (a key drop signature)."""
+    m = {ip: mac for mac, ip in _dhcp_leases()}
+    try:
+        with open("/proc/net/arp") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 4 and p[2] == "0x2" and not p[0].startswith("127."):
+                    m.setdefault(p[0], p[3].lower())
+    except OSError:
+        pass
+    return m
+
+def _net_snapshot():
+    """Router-only ground truth of who is ACTUALLY on the AP: DHCP leases, the LAN
+    ARP table, and the association list of EVERY wifi interface. Explains a bulb that
+    answers LAN but shows no lease/SNR — associated to a different radio, a static IP,
+    or only a stale ARP entry. Read-only; adds no 2.4 GHz traffic of its own."""
+    snap = {"on_router": _on_router(), "leases": [], "arp": [], "wifi": {}, "ifaces": []}
+    if not _on_router():
+        return snap
+    snap["leases"] = [{"mac": m, "ip": ip} for m, ip in _dhcp_leases()]
+    try:
+        with open("/proc/net/arp") as f:
+            for line in list(f)[1:]:
+                p = line.split()
+                if len(p) >= 6 and p[0].startswith("192.168.8."):
+                    snap["arp"].append({"ip": p[0], "flags": p[2],
+                                        "mac": p[3].lower(), "dev": p[-1]})
+    except OSError:
+        pass
+    try:
+        out = subprocess.check_output(["iwinfo"], universal_newlines=True,
+                                      stderr=subprocess.DEVNULL, timeout=5)
+        ifaces = re.findall(r'^(\S+)\s+ESSID', out, re.MULTILINE)
+    except (OSError, subprocess.SubprocessError):
+        ifaces = []
+    snap["ifaces"] = ifaces or [_wifi_iface()]
+    for ifc in snap["ifaces"]:
+        try:
+            al = subprocess.check_output(["iwinfo", ifc, "assoclist"],
+                                         universal_newlines=True,
+                                         stderr=subprocess.DEVNULL, timeout=5)
+            snap["wifi"][ifc] = [m.lower() for m in
+                                 re.findall(r'^([0-9A-Fa-f:]{17})', al, re.MULTILINE)]
+        except (OSError, subprocess.SubprocessError):
+            snap["wifi"][ifc] = []
+    return snap
+
+def _ap_log_for_mac(mac, lines=400):
+    """Router-only: pull recent hostapd/kernel log lines mentioning a bulb's MAC
+    (deauth/disassoc reason codes, auth failures) — the AP's side of the story when
+    a bulb drops. Empty off-router or on error."""
+    if not mac or not _on_router():
+        return []
+    try:
+        out = subprocess.check_output(["logread", "-l", str(lines)],
+                                      universal_newlines=True,
+                                      stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    m = mac.lower()
+    return [ln.strip() for ln in out.splitlines() if m in ln.lower()][-12:]
 
 def _iface_broadcasts():
     """Return list of (src_ip, broadcast_ip) for all active non-loopback IPv4 interfaces."""
@@ -617,6 +785,19 @@ class SceneEngine:
     # slowest scene's inter-frame gap (disco-slow can be several seconds at low BPM).
     STALL_S = 10.0
 
+    # Auto mode (server-side cycler). Lives on the engine — NOT per-browser — so it is
+    # a single shared toggle and only ONE thing ever cycles the rig. (Previously each
+    # browser ran its own auto timer, so a backgrounded/forgotten tab kept firing scene
+    # changes nobody could see = "phantom" changes.) Lists mirror the UI's AUTO_SCENES
+    # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
+    AUTO_SCENES = ["rainbow", "split", "alternate", "backfront",
+                   "chase", "sparkle", "shift", "disco"]
+    AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
+                   (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
+                   (180, 0, 255), (255, 0, 160)]
+    AUTO_COLOR_BEATS = 16    # change color every N beats
+    AUTO_SCENE_BEATS = 64    # change scene every N beats
+
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
         self.virtual = virtual
         self.real = real
@@ -657,6 +838,15 @@ class SceneEngine:
         # drift/color-change push both write THIS set (flat) so they never paint
         # conflicting frames over each other. Empty = no location scene running.
         self._active_indices = []
+
+        # Auto mode (server-side shared cycler) — see class constants above.
+        self.auto_on = False
+        self._auto_last_color_t = 0.0
+        self._auto_last_scene_t = 0.0
+        self._auto_scene_history = []   # last few scenes, to avoid immediate repeats
+        self._auto_color_history = []   # last few color indices, to avoid immediate repeats
+        self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
+        self._auto_thread.start()
 
         # Light mapping
         self.light_map = []            # ordered list of IPs by stage position
@@ -952,6 +1142,8 @@ class SceneEngine:
 
     def _set_scene_locked(self, name):
         self.prev_scene = self.current
+        if name != self.current:
+            _audit_event(f"{self.current} -> {name}")
         self._kill()
         self.current = name
         self.phase_origin = time.time()
@@ -1304,6 +1496,68 @@ class SceneEngine:
         if self.pending_scene:
             self.set_scene(self.pending_scene)
             self.pending_scene = None
+
+    # ── Auto mode (server-side shared cycler) ──────────────────────────────
+    def set_auto(self, on):
+        on = bool(on)
+        if on and not self.auto_on:
+            # Snap the change timers to "now" so the first auto change is a full
+            # interval away, not immediate.
+            now = time.time()
+            self._auto_last_color_t = now
+            self._auto_last_scene_t = now
+            self._auto_scene_history = []
+            self._auto_color_history = []
+            _audit_event("auto ON")
+        elif not on and self.auto_on:
+            _audit_event("auto OFF")
+        self.auto_on = on
+
+    def _auto_pick_color(self):
+        idx, tries = 0, 0
+        while True:
+            idx = random.randrange(len(self.AUTO_COLORS))
+            tries += 1
+            if idx not in self._auto_color_history or tries >= 20:
+                break
+        self._auto_color_history.append(idx)
+        if len(self._auto_color_history) > 3:
+            self._auto_color_history.pop(0)
+        r, g, b = self.AUTO_COLORS[idx]
+        self._update_staged_color(r, g, b)
+        self._apply_drift_to_scene(from_color_change=True)
+
+    def _auto_pick_scene(self):
+        name, tries = self.current, 0
+        while True:
+            name = self.AUTO_SCENES[random.randrange(len(self.AUTO_SCENES))]
+            tries += 1
+            if name not in self._auto_scene_history or tries >= 20:
+                break
+        self._auto_scene_history.append(name)
+        if len(self._auto_scene_history) > 3:
+            self._auto_scene_history.pop(0)
+        self.request_scene(name)
+
+    def _auto_loop(self):
+        """Single server-side auto-cycler. Runs for the engine's whole life; gated on
+        self.auto_on so it's the ONE place auto changes originate (no per-browser timers).
+        A transient exception must never kill it (would silently freeze auto), so the
+        body is guarded and the loop keeps ticking."""
+        while True:
+            try:
+                if self.auto_on:
+                    now = time.time()
+                    bs = max(0.05, self.tap.beat_seconds)
+                    if now - self._auto_last_color_t >= self.AUTO_COLOR_BEATS * bs:
+                        self._auto_last_color_t = now
+                        self._auto_pick_color()
+                    if now - self._auto_last_scene_t >= self.AUTO_SCENE_BEATS * bs:
+                        self._auto_last_scene_t = now
+                        self._auto_pick_scene()
+            except Exception as e:
+                _crash_log(f"auto_loop tick error (continuing): {e!r}")
+            time.sleep(0.2)
 
     def _set_light(self, index, r, g, b, on=True, force=False):
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
@@ -1944,7 +2198,8 @@ class SceneEngine:
                     continue
                 mapped = [ip for ip in self.light_map if ip is not None]
                 found_set = set(discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False))
-                lease_by_ip = {ip: mac for mac, ip in _dhcp_leases()}
+                ip2mac = _ip_to_mac()          # leases + ARP — covers bulbs holding no lease
+                assoc = read_wifi_signal()     # MACs currently ASSOCIATED to the AP (truth)
 
                 # Hysteresis: a mapped bulb must miss TWO consecutive probe cycles
                 # (~60s) before we alarm — a single dropped UDP packet no longer trips
@@ -1960,19 +2215,38 @@ class SceneEngine:
                     if self._miss_counts[ip] >= 2:
                         confirmed.add(i)
 
-                # Split confirmed faults: still holding a Wi-Fi lease → on Wi-Fi but not
-                # answering LAN (LAN Control off / flaky); no lease → lost Wi-Fi entirely.
+                # Split confirmed faults by LIVE AP ASSOCIATION (authoritative), not the
+                # DHCP lease file — some bulbs hold an IP with no current lease, so a
+                # lease check under-reports Wi-Fi membership. Still associated → on Wi-Fi
+                # but not answering LAN (LAN Control off / firmware wedge); not associated
+                # → genuinely left Wi-Fi.
                 lan_off, dropped = [], []
                 for i in sorted(confirmed):
                     ip = self.light_map[i]
-                    entry = {"ip": ip, "mac": lease_by_ip.get(ip), "index": i}
-                    (lan_off if ip in lease_by_ip else dropped).append(entry)
+                    entry = {"ip": ip, "mac": ip2mac.get(ip), "index": i}
+                    (lan_off if ip2mac.get(ip) in assoc else dropped).append(entry)
 
                 if confirmed != self.offline_indices:
                     for i in confirmed - self.offline_indices:
-                        print(f"[Health] Light {i} ({self.light_map[i]}) went offline.")
+                        ip = self.light_map[i]
+                        mac = ip2mac.get(ip)
+                        # Still associated at drop time ⇒ the link was up but the bulb
+                        # stopped answering us (firmware/LAN wedge — points at something
+                        # WE sent). Gone from the AP ⇒ it left Wi-Fi (RF/deauth).
+                        cause = ("ASSOCIATED (link up, stopped answering — flood/firmware?)"
+                                 if mac in assoc else
+                                 "GONE-FROM-AP (left Wi-Fi — RF/deauth?)")
+                        _diag_record("DROP",
+                            f"L{i} {ip} mac={mac} snr={assoc.get(mac, '?')} "
+                            f"— {cause} | {_diag_bulb_trend(ip)}")
+                        for ln in _ap_log_for_mac(mac):
+                            _diag_record("APLOG", f"L{i} {ln}")
+                        print(f"[Health] Light {i} ({ip}) went offline.")
                     for i in self.offline_indices - confirmed:
-                        print(f"[Health] Light {i} ({self.light_map[i]}) back online.")
+                        ip = self.light_map[i]
+                        _diag_record("RECOVER",
+                            f"L{i} {ip} back online | {_diag_bulb_trend(ip)}")
+                        print(f"[Health] Light {i} ({ip}) back online.")
                     self.offline_indices = confirmed
                 self.lan_off = lan_off
                 self.dropped = dropped
@@ -1999,6 +2273,56 @@ class SceneEngine:
 
         threading.Thread(target=_signal_monitor, daemon=True).start()
 
+        def _diag_sampler():
+            """Every DIAG_SAMPLE_S, snapshot each mapped bulb: the packet rate WE sent
+            it, its SNR (reads the AP table — no extra RF), whether it holds a Wi-Fi
+            lease, and whether it's answering LAN. One SAMPLE line per cycle ties our
+            TX behaviour to the bulb's link health for post-mortem correlation."""
+            prev_tx, prev_t = {}, time.monotonic()
+            while True:
+                time.sleep(DIAG_SAMPLE_S)
+                try:
+                    if self._simulated or not self.light_map:
+                        continue
+                    now = time.monotonic()
+                    elapsed = max(0.001, now - prev_t)
+                    prev_t = now
+                    lease_ips = {ip for _, ip in _dhcp_leases()}
+                    ip_to_mac = _ip_to_mac()
+                    with _DIAG_LOCK:
+                        tx_snapshot = dict(_TX_PKTS)
+                    bulbs, parts = {}, []
+                    for i, ip in enumerate(self.light_map):
+                        if ip is None:
+                            continue
+                        mac = ip_to_mac.get(ip)
+                        tot = tx_snapshot.get(ip, 0)
+                        pps = round((tot - prev_tx.get(ip, tot)) / elapsed, 1)
+                        prev_tx[ip] = tot
+                        # Smoothed SNR from the engine's EMA (matches /state, no extra RF).
+                        ema = self.signal_ema.get(mac) if mac else None
+                        snr = int(round(ema)) if ema is not None else None
+                        online = i not in self.offline_indices
+                        lease = ip in lease_ips  # holds a current DHCP lease (else ARP-only)
+                        bulbs[ip] = {"i": i, "mac": mac, "pps": pps, "snr": snr,
+                                     "online": online, "lease": lease}
+                        # snr present ⇒ associated to the AP; lease shows DHCP state;
+                        # lan shows whether it's answering our commands.
+                        parts.append(
+                            f"L{i}({ip}) tx={pps:.1f}/s snr={snr if snr is not None else '?'} "
+                            f"lease={'Y' if lease else 'N'} lan={'Y' if online else 'N'}")
+                    line = (f"SAMPLE scene={self.current} "
+                            f"bps={self.tap.beat_seconds:.2f} | " + " | ".join(parts))
+                    with _DIAG_LOCK:
+                        _DIAG_RING.append({"ts": time.time(), "kind": "SAMPLE",
+                                           "text": line,
+                                           "data": {"scene": self.current, "bulbs": bulbs}})
+                    _diag_write(time.strftime("%Y-%m-%d %H:%M:%S") + " " + line)
+                except Exception as e:
+                    _crash_log(f"diag sampler error (continuing): {e!r}")
+
+        threading.Thread(target=_diag_sampler, daemon=True).start()
+
     def signal_levels(self):
         """Per stage-position smoothed signal level for the UI. Returns a list
         parallel to light_map: None where unmapped or no reading yet,
@@ -2006,7 +2330,10 @@ class SceneEngine:
         the loss instead of a stale last-known level), else
         {"snr": dB margin, "status": good|fair|weak}."""
         offline = self.offline_indices
-        ip_to_mac = {ip: mac for mac, ip in _dhcp_leases()} if self.signal_ema else {}
+        # Resolve IP→MAC via leases AND ARP: a bulb associated to the AP with a healthy
+        # signal but holding no current DHCP lease must still show its level (was a
+        # blind spot — lease-only keying hid half the rig from the signal display).
+        ip_to_mac = _ip_to_mac() if self.signal_ema else {}
         out = []
         for idx, ip in enumerate(self.light_map):
             if ip is None:
@@ -2127,7 +2454,53 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     print(f"Discovered Govee bulbs: {ips}")
                 self._json({"discovered": ips, "connected": bool(ips),
                             "lan_off": govee_lan_off(ips)})
+            elif self.path == "/audit":
+                now = time.time()
+                with _AUDIT_LOCK:
+                    clients = [
+                        {"ip": ip, "ua": c["ua"],
+                         "polls": c["polls"], "cmds": c["cmds"],
+                         "last_seen_ago": round(now - c["last_seen"], 1),
+                         "first_seen_ago": round(now - c["first_seen"], 1)}
+                        for ip, c in sorted(_CLIENTS.items(),
+                                            key=lambda kv: kv[1]["last_seen"], reverse=True)
+                    ]
+                    cmds = [
+                        {"ago": round(now - e["ts"], 1), "ip": e["ip"],
+                         "ua": e["ua"], "path": e["path"], "detail": e["detail"]}
+                        for e in reversed(_CMD_LOG)
+                    ]
+                self._json({"now": now, "clients": clients, "commands": cmds})
+            elif self.path.startswith("/diag"):
+                if "net=1" in self.path:
+                    # Router ground truth: who's really on the AP (leases/ARP/assoclist).
+                    self._json(_net_snapshot())
+                elif "file=1" in self.path:
+                    # Raw durable log — pull the whole forensic file over HTTP (no SSH).
+                    try:
+                        txt = DIAG_LOG.read_text(errors="replace")[-400000:]
+                    except OSError:
+                        txt = "(no diagnostics log yet)\n"
+                    body = txt.encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", len(body))
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    now = time.time()
+                    with _DIAG_LOCK:
+                        entries = [{"ago": round(now - e["ts"], 1), "kind": e["kind"],
+                                    "text": e["text"]} for e in reversed(_DIAG_RING)]
+                    events = [e for e in entries
+                              if e["kind"] in ("DROP", "RECOVER", "APLOG")]
+                    self._json({"now": now, "sample_s": DIAG_SAMPLE_S,
+                                "light_map": engine.light_map,
+                                "events": events, "entries": entries})
             elif self.path == "/state":
+                _audit_record(self.client_address[0],
+                              self.headers.get("User-Agent", ""), "/state", is_cmd=False)
                 sc = engine.staged_color
                 self._json({
                     "scene": engine.current,
@@ -2137,6 +2510,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "speeds": engine.scene_speeds,
                     "scene_drifts": engine.scene_drifts,
                     "beat_sync": engine.beat_sync,
+                    "auto": engine.auto_on,
                     "drift": engine.drift_amount,
                     "phase_origin": engine.phase_origin,
                     "live_color": {"r": engine.live_color[0], "g": engine.live_color[1], "b": engine.live_color[2]},
@@ -2170,8 +2544,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self.send_response(404); self.end_headers()
 
         def do_POST(self):
+            # Audit every command with its source so phantom changes can be traced.
+            _audit_record(self.client_address[0],
+                          self.headers.get("User-Agent", ""), self.path)
             if self.path.startswith("/scene/"):
                 name = self.path[len("/scene/"):]
+                # Hitting Off means "stop" — cancel auto so it doesn't cycle back on.
+                if name == "off":
+                    engine.set_auto(False)
                 engine.request_scene(name)
                 self._json({
                     "scene": name if engine.beat_sync else engine.current,
@@ -2217,6 +2597,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 engine.set_drift(amount)
                 save_presets(engine.scene_speeds, engine.scene_drifts)
                 self._json({"drift": engine.drift_amount})
+            elif self.path == "/auto":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                engine.set_auto(body.get("on", False))
+                self._json({"auto": engine.auto_on})
             elif self.path == "/mapping/start":
                 engine.start_mapping()
                 self._json({"mapping": "starting"})
@@ -2417,22 +2802,14 @@ def main():
         threading.Thread(target=_finish_disco, daemon=True).start()
 
     if not args.bulbs:
-        def _startup_sequence():
-            print("\n[Govee] Scanning for bulbs on LAN (3s)...")
+        def _attempt_connect():
+            """Scan the LAN and, if any bulbs answer, build the real driver from the
+            saved map (or adopt the discovered set) and start the health monitor.
+            Returns True once connected. Safe to call repeatedly — this is both the
+            boot path and the background self-heal retry."""
             discovered = discover_govee(timeout=3.0)
-            print(f"[Govee] Found {len(discovered)} bulb(s): {discovered or 'none'}")
-
             if not discovered:
-                if saved_map:
-                    engine.light_map = list(saved_map)
-                    engine.virtual.resize(len(saved_map))
-                    print("[Govee] No bulbs found — simulation mode with saved map.")
-                    _play_startup_disco()
-                else:
-                    engine.virtual.resize(args.lights)
-                    print("[Govee] No bulbs found — simulation mode.")
-                return
-
+                return False
             mapped_ips = [ip for ip in saved_map if ip is not None]
             if saved_map and len(discovered) > len(mapped_ips):
                 engine.requires_remap = True
@@ -2441,20 +2818,57 @@ def main():
                 engine.virtual.resize(len(saved_map))
                 print(f"[Govee] {len(discovered)} lights found but map has {len(mapped_ips)} — remap required.")
                 engine.start_health_monitor()
-                return
-
+                return True
             if saved_map:
                 engine.light_map = list(saved_map)
                 found_set = set(discovered)
                 engine.offline_indices = {i for i, ip in enumerate(saved_map) if ip is not None and ip not in found_set}
             else:
                 engine.light_map = list(discovered)
-
             engine.real = GoveeDriver(engine.light_map)
             engine.virtual.resize(len(engine.light_map))
             print(f"[Govee] Connected — {len(engine.light_map)} position(s) mapped.")
-            _play_startup_disco()
             engine.start_health_monitor()
+            return True
+
+        def _startup_sequence():
+            print("\n[Govee] Scanning for bulbs on LAN (3s)...")
+            if _attempt_connect():
+                _play_startup_disco()
+                return
+
+            # No bulbs at boot. Do NOT give up to a permanent sim mode — after a
+            # power-cycle/outage the bulbs are often still re-associating (Govee's
+            # BLE→Wi-Fi handshake is slow), so the one-shot boot scan used to leave the
+            # rig dark until someone manually restarted. Show the saved map in sim and
+            # keep retrying; reconnect automatically the moment bulbs reappear.
+            if saved_map:
+                engine.light_map = list(saved_map)
+                engine.virtual.resize(len(saved_map))
+                print("[Govee] No bulbs found — sim mode with saved map; will keep retrying.")
+            else:
+                engine.virtual.resize(args.lights)
+                print("[Govee] No bulbs found — sim mode; will keep retrying.")
+
+            def _retry_connect():
+                while engine.real is None:
+                    time.sleep(30)
+                    if engine._mapping_active or engine.real is not None:
+                        continue   # calibration owns the driver; or we connected meanwhile
+                    try:
+                        if _attempt_connect():
+                            print("[Govee] Bulbs reappeared — reconnected automatically.")
+                            # Push a frame to the now-real bulbs so they don't sit at the
+                            # Govee firmware power-on BRIGHT WHITE. Resume the operator's
+                            # scene, or play the alive-disco if still idle (mirrors boot).
+                            if engine.current and engine.current != "off":
+                                engine.set_scene(engine.current)
+                            else:
+                                _play_startup_disco()
+                            return
+                    except Exception as e:
+                        _crash_log(f"discovery retry error (continuing): {e!r}")
+            threading.Thread(target=_retry_connect, daemon=True).start()
 
         threading.Thread(target=_startup_sequence, daemon=True).start()
 
