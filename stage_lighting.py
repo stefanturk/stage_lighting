@@ -2005,7 +2005,10 @@ class SceneEngine:
             cur_hue = light_hues[target]
             for _ in range(20):
                 hue = (h + random.uniform(-variation, variation)) % 1.0
-                if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.08:
+                # Force the next color at least ~1/4 of the wheel (~90°) from this bulb's
+                # previous color, so it never lands on a near-identical hue (no blue→light-blue
+                # "beats" where a light barely changes).
+                if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.25:
                     break
             light_hues[target] = hue
             v = 0.50 + self.drift_amount * 0.50   # drift=0→50%, drift=1→100%
