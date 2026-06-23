@@ -670,6 +670,26 @@ def load_settings():
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
+def _write_settings_durably(data):
+    """Persist settings so they survive a HARD power-cut, not just a graceful restart.
+
+    A plain write_text() leaves the data in the router's page cache; on a power yank
+    (e.g. cycling the modem/power strip) the unflushed write is lost and the bulbs come
+    back with default speeds/drifts — even though a graceful os.execv restart kept them.
+    Fix: write a temp file, fsync it, atomically rename over the real file, then fsync
+    the directory so the rename itself is durable on flash."""
+    tmp = SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".tmp")
+    with open(tmp, "w") as f:
+        f.write(json.dumps(data, indent=2))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, SETTINGS_PATH)
+    dfd = os.open(str(SETTINGS_PATH.parent), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
 def save_settings(light_map):
     """Persist light_map to disk, preserving other settings keys."""
     def _write():
@@ -680,7 +700,7 @@ def save_settings(light_map):
                 except (FileNotFoundError, json.JSONDecodeError):
                     data = {}
                 data['light_map'] = light_map
-                SETTINGS_PATH.write_text(json.dumps(data, indent=2))
+                _write_settings_durably(data)
         except OSError as e:
             print(f"[settings] Save failed: {e}")
     threading.Thread(target=_write, daemon=True).start()
@@ -702,7 +722,7 @@ def save_presets(scene_speeds, scene_drifts, delay=10.0):
                     data = {}
                 data['scene_speeds'] = speeds
                 data['scene_drifts'] = drifts
-                SETTINGS_PATH.write_text(json.dumps(data, indent=2))
+                _write_settings_durably(data)
         except OSError as e:
             print(f"[settings] Preset save failed: {e}")
 
