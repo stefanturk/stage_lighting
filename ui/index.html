@@ -126,6 +126,12 @@
       display: flex;
       align-items: center;
       justify-content: center;
+      touch-action: none;   /* hold-to-highlight: don't scroll/zoom on a press */
+    }
+    /* Held for the full-brightness spotlight — bright ring so you can see what you grabbed */
+    .light.held-highlight {
+      border-color: #fff;
+      box-shadow: 0 0 0 2px #fff, 0 0 14px 3px rgba(255,255,255,0.6);
     }
     /* Two-row mode: squish lights to ovals so bottom controls stay visible */
     .map-two-row .light { aspect-ratio: unset; height: 78px; }
@@ -511,7 +517,12 @@
     .s-white    { background: #ffffff; color: #999; text-shadow: 0 0 4px #000; box-shadow: 0 0 18px 4px rgba(255,255,255,0.55); }
     .s-off      { background: #0c0c0c; border-color: #181818; color: #666; }
 
-    /* ── Map button ── */
+    /* ── Map / Signals buttons ── */
+    .map-group {
+      display: flex;
+      gap: 8px;
+      flex-shrink: 0;
+    }
     .map-btn {
       position: relative;
       overflow: hidden;
@@ -677,7 +688,7 @@
       pointer-events: none;
       z-index: 2;
     }
-    /* ── Signal-level overlay (long-press the stage) ── */
+    /* ── Signal-level overlay (opened by the Signals button) ── */
     .signal-modal {
       position: fixed; inset: 0;
       background: rgba(0,0,0,0.75);
@@ -1144,15 +1155,20 @@
 
     <div class="divider"></div>
 
-    <!-- Tap tempo + Map button -->
+    <!-- Tap tempo + Map / Signals buttons -->
     <div class="top-bar">
-      <button id="map-btn" class="map-btn"
-              onmousedown="mapHoldStart(event)" onmouseup="mapHoldEnd(event)"
-              ontouchstart="mapHoldStart(event)" ontouchend="mapHoldEnd(event)"
-              ontouchcancel="mapHoldEnd(event)">
-        Map
-        <div class="map-btn-fill" id="map-btn-fill"></div>
-      </button>
+      <div class="map-group">
+        <button id="map-btn" class="map-btn"
+                onmousedown="mapHoldStart(event)" onmouseup="mapHoldEnd(event)"
+                ontouchstart="mapHoldStart(event)" ontouchend="mapHoldEnd(event)"
+                ontouchcancel="mapHoldEnd(event)">
+          Map
+          <div class="map-btn-fill" id="map-btn-fill"></div>
+        </button>
+        <button id="signals-btn" class="map-btn signals-btn" onclick="openSignalModal()">
+          Signals
+        </button>
+      </div>
       <div class="tap-block">
         <button id="tap-btn" onclick="tap()">TAP</button>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
@@ -1174,7 +1190,7 @@
     </div>
   </div>
 
-  <!-- Signal-level overlay (long-press the stage map) -->
+  <!-- Signal-level overlay (opened by the Signals button) -->
   <div id="signal-modal" class="signal-modal hidden" onclick="closeSignalModal()">
     <div class="signal-inner">
       <h3>Signal level</h3>
@@ -1322,6 +1338,8 @@
         map.appendChild(row);
       });
     }
+    // Re-mark any lights still under a finger (grid can rebuild mid-hold).
+    if (typeof highlightApplyClasses === 'function') highlightApplyClasses();
   }
 
   // ── Colour swatches ──────────────────────────────────────────────────
@@ -2306,7 +2324,7 @@
     });
   }
 
-  // ── Signal level (long-press the stage to reveal; weak bulbs auto-flag) ──
+  // ── Signal level (opened by the Signals button; weak bulbs auto-flag) ──
   function applySignal(signal, offlineIndices) {
     _lastSignal = signal || [];
     const offline = new Set(offlineIndices || []);
@@ -2372,24 +2390,56 @@
     if (_sigRefresh) { clearInterval(_sigRefresh); _sigRefresh = null; }
   }
 
-  let _sigHoldTimer = null;
-  function sigHoldStart() {
-    _sigHoldTimer = setTimeout(() => { _sigHoldTimer = null; openSignalModal(); }, 500);
+  // (Signal levels now open from the dedicated "Signals" button — openSignalModal().)
+
+  // ── Hold-to-highlight: press a light to pin it full-bright while the scene plays ──
+  // Multi-touch: every finger down adds its light; hitting several at once is fine.
+  const _highlightPointers = new Map();   // pointerId -> stage index being held
+
+  function _lightIndexOf(el) {
+    const m = el && el.id && el.id.match(/^light-(\d+)$/);
+    return m ? parseInt(m[1], 10) : null;
   }
-  function sigHoldEnd() {
-    if (_sigHoldTimer) { clearTimeout(_sigHoldTimer); _sigHoldTimer = null; }
+  function _sendHighlight() {
+    const indices = [...new Set(_highlightPointers.values())];
+    fetch('/highlight', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ indices }),
+    }).catch(() => {});
+  }
+  function highlightApplyClasses() {
+    const held = new Set(_highlightPointers.values());
+    document.querySelectorAll('.light').forEach(el => {
+      const idx = _lightIndexOf(el);
+      el.classList.toggle('held-highlight', idx !== null && held.has(idx));
+    });
+  }
+  function highlightDown(e) {
+    const el = e.target.closest('.light');
+    if (!el || el.classList.contains('light-placeholder')) return;
+    const idx = _lightIndexOf(el);
+    if (idx === null) return;
+    e.preventDefault();
+    _highlightPointers.set(e.pointerId, idx);
+    highlightApplyClasses();
+    _sendHighlight();
+  }
+  function highlightUp(e) {
+    if (!_highlightPointers.has(e.pointerId)) return;
+    _highlightPointers.delete(e.pointerId);
+    highlightApplyClasses();
+    _sendHighlight();
   }
 
   // ── Init ─────────────────────────────────────────────────────────────
   buildStageMap(8);
   (() => {
     const sm = document.getElementById('stage-map');
-    sm.addEventListener('mousedown', sigHoldStart);
-    sm.addEventListener('mouseup', sigHoldEnd);
-    sm.addEventListener('mouseleave', sigHoldEnd);
-    sm.addEventListener('touchstart', sigHoldStart, { passive: true });
-    sm.addEventListener('touchend', sigHoldEnd);
-    sm.addEventListener('touchmove', sigHoldEnd, { passive: true });
+    sm.addEventListener('pointerdown', highlightDown);
+    // Catch releases anywhere — a finger can lift off the edge of the dot.
+    document.addEventListener('pointerup', highlightUp);
+    document.addEventListener('pointercancel', highlightUp);
   })();
   buildSwatches();
   buildSpeedBtns();

@@ -105,6 +105,12 @@ class VirtualDriver:
 class GoveeDriver:
     PORT = 4003
     KEEPALIVE_S = 1.0   # re-send an unchanged color at most this often (heals dropped UDP)
+    # Firmware-friendly ceiling: never push the same bulb faster than this. Govee LAN bulbs
+    # choke on high command rates (the suspected "blacklist our Wi-Fi" trigger — forensics
+    # caught smooth scenes blasting ~30/s/bulb). Smooth-animation loops get coalesced down to
+    # ~10 fps here; a newer frame always carries the latest color shortly after a dropped one.
+    # Forced sends (on/off, color changes, zone-change re-sends) bypass this and always land.
+    MIN_SEND_S = 0.1   # 100 ms → ≤10 packets/sec/bulb
 
     def __init__(self, ips):
         self._ips = list(ips)
@@ -132,9 +138,13 @@ class GoveeDriver:
             r, g, b = 1, 1, 1
         r, g, b = int(r), int(g), int(b)
         now = time.monotonic()
-        if not force and self._last.get(ip) == (r, g, b) \
-                and now - self._last_t.get(ip, 0.0) < self.KEEPALIVE_S:
-            return  # already at this color and keepalive not yet due
+        if not force:
+            same = self._last.get(ip) == (r, g, b)
+            since = now - self._last_t.get(ip, 0.0)
+            if same and since < self.KEEPALIVE_S:
+                return  # already at this color and keepalive not yet due
+            if not same and since < self.MIN_SEND_S:
+                return  # rate cap: a newer frame will carry the latest color in <100ms
         try:
             self._sock.sendto(self._pkt(r, g, b), (ip, self.PORT))
         except OSError:
@@ -839,6 +849,11 @@ class SceneEngine:
         # conflicting frames over each other. Empty = no location scene running.
         self._active_indices = []
 
+        # Hold-to-highlight: stage indices the user is pressing. While held, _set_light
+        # pins them to full brightness (hue preserved) so they spotlight whatever the
+        # scene is painting, without dimming/strobing/going off with the rest.
+        self._highlight = set()
+
         # Auto mode (server-side shared cycler) — see class constants above.
         self.auto_on = False
         self._auto_last_color_t = 0.0
@@ -999,11 +1014,14 @@ class SceneEngine:
         # Location scenes: push the SAME flat frame the maintenance loop paints, over the
         # exact index set the running thread owns. Single pattern from both writers = no
         # flicker. Skip while _active_indices is empty (mid-switch) so we never blank all.
+        # A user color change is a one-shot push in a static scene — force it so the
+        # per-bulb rate cap can't drop it and leave the wrong color showing (drift ticks
+        # are periodic, so they don't need to bypass the cap).
         if self.current in self.LOCATION_SCENES:
             if self._active_indices:
-                self._set_indices(self._active_indices, *self.live_color)
+                self._set_indices(self._active_indices, *self.live_color, force=from_color_change)
         elif self.current in ('all', 'white'):
-            self._set_all(*self.live_color)
+            self._set_all(*self.live_color, force=from_color_change)
         # blackout / backfront / other animated scenes read live_color dynamically — no push needed
 
     def _rollout_step(self):
@@ -1090,7 +1108,7 @@ class SceneEngine:
         back = list(range(n // 2 - 1, -1, -1))
         return front + back
 
-    def _set_indices(self, indices, r, g, b, on=True):
+    def _set_indices(self, indices, r, g, b, on=True, force=False):
         """Set specific lights to color; turn off all others. Virtual update is atomic."""
         on_set = set(indices)
         n = self._n()
@@ -1105,9 +1123,9 @@ class SceneEngine:
             self._last_frame_t = time.monotonic()
             for i in range(n):
                 if i in on_set:
-                    self.real.set_light(i, r, g, b, on)
+                    self.real.set_light(i, r, g, b, on, force=force)
                 else:
-                    self.real.set_light(i, 0, 0, 0, False)
+                    self.real.set_light(i, 0, 0, 0, False, force=force)
 
     def _set_two_groups(self, group_a, ra, ga, ba, group_b, rb, gb, bb):
         """Set two groups of lights to different colors; turn off any light in neither group."""
@@ -1463,7 +1481,7 @@ class SceneEngine:
                             row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * (phase + stagger) + row_offset))
                             r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                             self._set_light(light, int(r2 * 255), int(g2 * 255), int(b2 * 255))
-                    time.sleep(0.04)   # ~25 fps
+                    time.sleep(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
             self._start(_ocean_thread)
         elif name == "pulse":
             self._start(lambda: self._pulse_loop(r, g, b))
@@ -1563,10 +1581,37 @@ class SceneEngine:
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
             self.virtual.set_light(index, 0, 0, 0, False)
             return
+        if self._highlight and index in self._highlight:
+            r, g, b, on = self._highlight_color(r, g, b)
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
             self.real.set_light(index, r, g, b, on, force=force)
+
+    def _highlight_color(self, r, g, b):
+        """Full-brightness version of a frame's color: hue/saturation preserved, value
+        maxed (brightest channel → 255). If the scene handed us black (a chase/strobe
+        off-phase), fall back to the live scene color so a held bulb stays lit, not dark."""
+        m = max(r, g, b)
+        if m <= 0:
+            r, g, b = self.live_color
+            m = max(r, g, b)
+        if m <= 0:
+            return 255, 255, 255, True   # nothing to scale from — white spotlight
+        scale = 255.0 / m
+        return int(r * scale), int(g * scale), int(b * scale), True
+
+    def set_highlight(self, indices):
+        """Set which stage indices are being held (full-brightness spotlight). Pushes the
+        changed lights immediately so hold/release feels instant even in a static scene;
+        animated scenes would re-paint them on the next frame regardless."""
+        new = {int(i) for i in indices if 0 <= int(i) < len(self.light_map)}
+        affected = new ^ self._highlight   # indices whose hold-state flipped
+        self._highlight = new
+        # Force the push: in a static scene no frame follows, so a rate-capped drop here
+        # would leave a released bulb stuck bright (or a grabbed one un-lit).
+        for i in affected:
+            self._set_light(i, *self.live_color, force=True)
 
     def _set_light_reliable(self, index, r, g, b, on=True):
         """Double-write one light, bypassing dirty-tracking — for on/off transitions
@@ -1765,7 +1810,7 @@ class SceneEngine:
             # +cos so phase 0 starts at MAX (60%) and pulses down, not up from the floor
             v = MIN_V + (MAX_V - MIN_V) * (0.5 + 0.5 * math.cos(2 * math.pi * phase))
             self._set_all(max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
-            self._stop.wait(0.04)
+            self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _chase_loop(self, r, g, b):
         n = self._n()
@@ -2384,14 +2429,8 @@ class SceneEngine:
         print(f"[Map] Mapping complete: {new_map}")
         self.start_health_monitor()  # keep offline/LAN-off state fresh post-calibration
 
-        self.set_scene("disco")
-        beat_s = self.tap.beat_seconds
-
-        def _end_disco():
-            time.sleep(64 * beat_s)
-            if self.current == "disco":
-                self.set_scene("pulse")
-        threading.Thread(target=_end_disco, daemon=True).start()
+        # Go straight to Pulse on a fresh map (no disco intro).
+        self.set_scene("pulse")
 
     def simulate_mapping(self, grid_size, disabled_positions):
         """Set up a virtual stage grid with no real lights — session only, not saved."""
@@ -2419,14 +2458,8 @@ class SceneEngine:
         self._simulated = True
         print(f"[Simulate] Virtual grid: {grid_size} positions, {len(disabled)} disabled")
 
-        self.set_scene("disco")
-        beat_s = self.tap.beat_seconds
-
-        def _end_disco():
-            time.sleep(64 * beat_s)
-            if self.current == "disco":
-                self.set_scene("pulse")
-        threading.Thread(target=_end_disco, daemon=True).start()
+        # Go straight to Pulse on a fresh map (no disco intro).
+        self.set_scene("pulse")
 
 
 # ── HTTP Server ───────────────────────────────────────────────────────────────
@@ -2602,6 +2635,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 engine.set_auto(body.get("on", False))
                 self._json({"auto": engine.auto_on})
+            elif self.path == "/highlight":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                engine.set_highlight(body.get("indices", []))
+                self._json({"highlight": sorted(engine._highlight)})
             elif self.path == "/mapping/start":
                 engine.start_mapping()
                 self._json({"mapping": "starting"})
