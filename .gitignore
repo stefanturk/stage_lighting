@@ -4,3 +4,4 @@ __pycache__/
 .DS_Store
 crash.log
 bulb_diag.log
+settings.json

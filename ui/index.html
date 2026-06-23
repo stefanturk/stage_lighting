@@ -2402,6 +2402,7 @@
   const _highlightPointers = new Map();   // pointerId -> Set(stage indices under this pointer)
   const HIT_PAD = 0.30;                    // grow each hit zone by 30% of its size on every side
   let _lastSentHL = '';
+  let _hlHeartbeat = null;                 // keepalive timer while any finger is down
 
   function _lightIndexOf(el) {
     const m = el && el.id && el.id.match(/^light-(\d+)$/);
@@ -2427,16 +2428,28 @@
     for (const s of _highlightPointers.values()) for (const i of s) u.add(i);
     return u;
   }
-  function _sendHighlight() {
+  function _sendHighlight(force) {
     const indices = [..._highlightUnion()];
     const key = indices.slice().sort((a, b) => a - b).join(',');
-    if (key === _lastSentHL) return;   // union unchanged — don't spam the server during a sweep
+    if (!force && key === _lastSentHL) return;   // union unchanged — don't spam during a sweep
     _lastSentHL = key;
     fetch('/highlight', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ indices }),
     }).catch(() => {});
+  }
+  function _updateHeartbeat() {
+    // While any finger is down, re-POST the held set ~every 1.5s so the server's
+    // HIGHLIGHT_TTL keepalive never expires a genuine hold (even across scene changes).
+    // When the last finger lifts we stop refreshing; if that release POST is then lost,
+    // the server auto-clears the highlight instead of stranding a bulb at full brightness.
+    if (_highlightPointers.size > 0 && !_hlHeartbeat) {
+      _hlHeartbeat = setInterval(() => _sendHighlight(true), 1500);
+    } else if (_highlightPointers.size === 0 && _hlHeartbeat) {
+      clearInterval(_hlHeartbeat);
+      _hlHeartbeat = null;
+    }
   }
   function highlightApplyClasses() {
     const held = _highlightUnion();
@@ -2452,6 +2465,7 @@
     _highlightPointers.set(e.pointerId, hits);
     highlightApplyClasses();
     _sendHighlight();
+    _updateHeartbeat();
   }
   function highlightMove(e) {
     if (!_highlightPointers.has(e.pointerId)) return;   // not a sweep we started
@@ -2465,6 +2479,7 @@
     _highlightPointers.delete(e.pointerId);
     highlightApplyClasses();
     _sendHighlight();
+    _updateHeartbeat();
   }
 
   // ── Init ─────────────────────────────────────────────────────────────

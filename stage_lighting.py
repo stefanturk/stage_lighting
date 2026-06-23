@@ -172,47 +172,6 @@ class GoveeDriver:
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
 
-# ── Command audit (phantom-change diagnostics) ────────────────────────────────
-# Records every state-changing POST with who/what/when so we can attribute
-# unexpected ("phantom") scene/color changes to a source device. Pure
-# instrumentation — never affects the show. Exposed via GET /audit.
-_AUDIT_LOCK = threading.Lock()
-_CMD_LOG: deque = deque(maxlen=400)   # recent commands: {ts, ip, ua, path, detail}
-_CLIENTS: dict = {}                    # {ip: {ua, last_seen, polls, cmds}} — connected-device roster
-
-def _short_ua(ua: str) -> str:
-    """Compact a User-Agent into a recognisable device tag (iPad / iPhone / Mac / etc.)."""
-    if not ua:
-        return "?"
-    for tag in ("iPad", "iPhone", "Android", "Macintosh", "Windows", "Linux", "CrOS"):
-        if tag in ua:
-            return "Mac" if tag == "Macintosh" else tag
-    return ua[:24]
-
-def _audit_record(ip: str, ua: str, path: str, detail: str = "", is_cmd: bool = True):
-    """Log a request for the connected-device roster, and (if a command) the command ring."""
-    now = time.time()
-    sua = _short_ua(ua)
-    with _AUDIT_LOCK:
-        c = _CLIENTS.get(ip)
-        if c is None:
-            c = {"ua": sua, "first_seen": now, "last_seen": now, "polls": 0, "cmds": 0}
-            _CLIENTS[ip] = c
-        c["ua"] = sua
-        c["last_seen"] = now
-        if is_cmd:
-            c["cmds"] += 1
-            _CMD_LOG.append({"ts": now, "ip": ip, "ua": sua, "path": path, "detail": detail})
-        else:
-            c["polls"] += 1
-
-def _audit_event(detail: str):
-    """Log a server-internal event (applied scene change, watchdog restart, etc.)
-    to the command ring without touching the connected-device roster."""
-    with _AUDIT_LOCK:
-        _CMD_LOG.append({"ts": time.time(), "ip": "(engine)", "ua": "server",
-                         "path": "applied", "detail": detail})
-
 # ── Bulb forensics (drop-cause diagnostics) ───────────────────────────────────
 # Records what we SAY to each bulb (UDP packet rate) next to what the AP HEARS from
 # it (SNR, Wi-Fi lease, association) — sampled every few seconds and flushed to disk
@@ -758,9 +717,7 @@ def save_presets(scene_speeds, scene_drifts, delay=10.0):
 # ── Scene Engine ──────────────────────────────────────────────────────────────
 
 class SceneEngine:
-    RAINBOW_SECONDS = 20.0
     RAINBOW_STEP = 0.12
-    BRIGHT_SCENES = frozenset({'strobe', 'white'})
     # Location cascade: beat fractions per light (front/back/ocean).  Default idx=2 → 0.25 beats/light
     SPEED_LOCATION = [1.0, 0.5, 0.25, 0.08]
     SPEED_BEATS   = [16.0, 8.0, 4.0, 2.0]
@@ -783,7 +740,6 @@ class SceneEngine:
     DRIFT_SPEED_MULT  = [1.0, 2.0, 3.0, 4.0]  # slow→ultra multiplier on the drift rate
     DRIFT_TICK_S      = 0.25                  # drift update / push interval in seconds
     DRIFT_RETURN_S    = 3.0                   # ease back to the chosen color over this long when drift→0
-    WARM_WHITE = (255, 175, 110)   # warm ~2700K white — replaces cold (255,255,255) as a secondary
     DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
     SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
@@ -794,6 +750,12 @@ class SceneEngine:
     # for this long, the loop is dead/wedged — auto-restart it. Must exceed the
     # slowest scene's inter-frame gap (disco-slow can be several seconds at low BPM).
     STALL_S = 10.0
+    # Hold-to-highlight keepalive: the UI re-POSTs the held set ~every 1.5s while a finger
+    # is down, so a genuine hold survives indefinitely (incl. across auto scene changes). If
+    # the client drops the release POST (network blip / Safari app-switch mid-touch), no
+    # refresh arrives and the highlight auto-clears after this long instead of stranding a
+    # bulb at full brightness forever.
+    HIGHLIGHT_TTL_S = 4.0
 
     # Auto mode (server-side cycler). Lives on the engine — NOT per-browser — so it is
     # a single shared toggle and only ONE thing ever cycles the rig. (Previously each
@@ -828,7 +790,6 @@ class SceneEngine:
         self._last_stall = None                  # wall-clock ts of last stall
         self._last_stall_mono = 0.0              # monotonic ts of last stall (cooldown)
         self.current = "off"
-        self.prev_scene = None
         self.staged_color = (255, 255, 255)
         self.live_color = (255, 255, 255)
         self.scene_speeds = {}
@@ -853,6 +814,7 @@ class SceneEngine:
         # pins them to full brightness (hue preserved) so they spotlight whatever the
         # scene is painting, without dimming/strobing/going off with the rest.
         self._highlight = set()
+        self._highlight_ts = 0.0   # monotonic time of the last non-empty highlight refresh
 
         # Auto mode (server-side shared cycler) — see class constants above.
         self.auto_on = False
@@ -1170,9 +1132,6 @@ class SceneEngine:
             self._set_scene_locked(name)
 
     def _set_scene_locked(self, name):
-        self.prev_scene = self.current
-        if name != self.current:
-            _audit_event(f"{self.current} -> {name}")
         self._kill()
         self.current = name
         self.phase_origin = time.time()
@@ -1537,9 +1496,6 @@ class SceneEngine:
             self._auto_last_scene_t = now
             self._auto_scene_history = []
             self._auto_color_history = []
-            _audit_event("auto ON")
-        elif not on and self.auto_on:
-            _audit_event("auto OFF")
         self.auto_on = on
 
     def _auto_pick_color(self):
@@ -1625,6 +1581,8 @@ class SceneEngine:
         added = new - self._highlight
         removed = self._highlight - new
         self._highlight = new
+        if new:
+            self._highlight_ts = time.monotonic()   # keepalive: see _highlight_check
         # Force the push: in a static scene no frame follows, so a rate-capped drop here
         # would leave a released bulb stuck bright (or a grabbed one un-lit).
         # Newly held: light them now (the boost applies via _set_light since they're held).
@@ -1639,6 +1597,14 @@ class SceneEngine:
         else:
             for i in removed:
                 self._set_light(i, *self.live_color, force=True)
+
+    def _highlight_check(self):
+        """Expire a stranded highlight: if bulbs are held but the UI keepalive has gone
+        silent for HIGHLIGHT_TTL_S (dropped release POST / crashed client), release them
+        so they don't sit stuck at full brightness. set_highlight([]) restores them to the
+        scene's resting state. Called from the signal-monitor loop alongside _stall_check."""
+        if self._highlight and time.monotonic() - self._highlight_ts > self.HIGHLIGHT_TTL_S:
+            self.set_highlight([])
 
     def _set_light_reliable(self, index, r, g, b, on=True):
         """Double-write one light, bypassing dirty-tracking — for on/off transitions
@@ -2353,16 +2319,29 @@ class SceneEngine:
             # list — no extra 2.4 GHz traffic.
             while True:
                 time.sleep(self.SIGNAL_SAMPLE_S)
-                self._stall_check()   # catch a dead/wedged scene loop and auto-restart
+                self._stall_check()       # catch a dead/wedged scene loop and auto-restart
+                self._highlight_check()   # release a stranded hold (dropped release POST)
                 if self._simulated:
                     continue
                 raw = read_wifi_signal()
                 if not raw:
                     continue
+                # Only track our bulbs' MACs — read_wifi_signal() returns EVERY station on
+                # the AP (guest phones included), so keying the EMA on all of them would grow
+                # unboundedly over a weeks-long uptime. Cap it to the mapped bulbs.
+                ip2mac = _ip_to_mac()
+                bulb_macs = {ip2mac.get(ip) for ip in self.light_map if ip is not None}
+                bulb_macs.discard(None)
                 a = self.SIGNAL_EMA_ALPHA
                 for mac, snr in raw.items():
+                    if mac not in bulb_macs:
+                        continue
                     prev = self.signal_ema.get(mac)
                     self.signal_ema[mac] = snr if prev is None else a * snr + (1 - a) * prev
+                # Drop EMA entries for MACs that are no longer mapped bulbs (post-remap).
+                for mac in list(self.signal_ema):
+                    if mac not in bulb_macs:
+                        del self.signal_ema[mac]
 
         threading.Thread(target=_signal_monitor, daemon=True).start()
 
@@ -2537,23 +2516,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     print(f"Discovered Govee bulbs: {ips}")
                 self._json({"discovered": ips, "connected": bool(ips),
                             "lan_off": govee_lan_off(ips)})
-            elif self.path == "/audit":
-                now = time.time()
-                with _AUDIT_LOCK:
-                    clients = [
-                        {"ip": ip, "ua": c["ua"],
-                         "polls": c["polls"], "cmds": c["cmds"],
-                         "last_seen_ago": round(now - c["last_seen"], 1),
-                         "first_seen_ago": round(now - c["first_seen"], 1)}
-                        for ip, c in sorted(_CLIENTS.items(),
-                                            key=lambda kv: kv[1]["last_seen"], reverse=True)
-                    ]
-                    cmds = [
-                        {"ago": round(now - e["ts"], 1), "ip": e["ip"],
-                         "ua": e["ua"], "path": e["path"], "detail": e["detail"]}
-                        for e in reversed(_CMD_LOG)
-                    ]
-                self._json({"now": now, "clients": clients, "commands": cmds})
             elif self.path.startswith("/diag"):
                 if "net=1" in self.path:
                     # Router ground truth: who's really on the AP (leases/ARP/assoclist).
@@ -2582,8 +2544,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                 "light_map": engine.light_map,
                                 "events": events, "entries": entries})
             elif self.path == "/state":
-                _audit_record(self.client_address[0],
-                              self.headers.get("User-Agent", ""), "/state", is_cmd=False)
                 sc = engine.staged_color
                 self._json({
                     "scene": engine.current,
@@ -2627,9 +2587,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self.send_response(404); self.end_headers()
 
         def do_POST(self):
-            # Audit every command with its source so phantom changes can be traced.
-            _audit_record(self.client_address[0],
-                          self.headers.get("User-Agent", ""), self.path)
             if self.path.startswith("/scene/"):
                 name = self.path[len("/scene/"):]
                 # Hitting Off means "stop" — cancel auto so it doesn't cycle back on.
