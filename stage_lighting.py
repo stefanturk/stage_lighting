@@ -2027,57 +2027,32 @@ class SceneEngine:
             self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _chase_loop(self, r, g, b):
-        # One comet per row. Each row's columns are its own track; the head sweeps the
-        # row and a tail trails BEHIND it, fading monotonically down to the speed floor
-        # so the cells just AHEAD of (and a clean gap before) the head are the darkest —
-        # the comet's tail clearly ends before the head comes back around. The two rows
-        # run MIRRORED (opposite directions, criss-cross). n≤5 → a single row, one comet.
+        # A single dot runs around the WHOLE stage — front L→R, then back R→L, looping —
+        # over a dim/dark floor (no tail). It infrequently, randomly reverses direction so it
+        # occasionally doubles back. The dot shows live_color (picks up drift/color changes);
+        # every other light sits at the speed floor of live_color (off at the ultra 0% floor),
+        # so switching in builds up gracefully — one dot appears and travels, no full-row flash.
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
+        # front then back-reversed → the dot traces a loop around the stage perimeter (n≤5 → one row).
+        track = [i for i in (self._front() + self._back()[::-1]) if i not in disabled]
+        n = len(track)
+        if n == 0:
+            return
 
-        back  = self._back()    # [] when n≤5
-        front = self._front()
-        rows = [row for row in (back, front) if row]
-        directions = [1, -1]    # row 0 sweeps L→R, row 1 sweeps R→L (mirrored)
-        # Each column shows its OWN committed color, painted by the comet head as it sweeps past.
-        # Columns start uncommitted (None → off), so the comet draws itself onto a dark stage
-        # (build-up, not an instant full-row flash). On a color change the head re-commits
-        # live_color as it laps, so the new color flows in over one sweep instead of the whole
-        # row recoloring at once (and drift refreshes each lap the same way).
-        committed = [[None] * len(row) for row in rows]
-
-        step = 0
+        pos = 0
+        direction = 1
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('chase', 1)
             r, g, b = self.live_color           # live color (picks up drift/color changes)
-            minf = self.SPEED_CHASE_MIN[speed]   # background floor: slow 30% … ultra 0%
-
-            for ri, row in enumerate(rows):
-                cols = len(row)
-                if cols == 0:
-                    continue
-                # Tail length ≈ just over half the row's columns (5 cols → 3-wide comet).
-                comet = max(2, cols // 2 + 1)
-                direction = directions[ri % len(directions)]
-                head_col = (step % cols) if direction > 0 else (cols - 1 - (step % cols))
-                committed[ri][head_col] = (r, g, b)   # head paints the live color as it passes
-                for ci, idx in enumerate(row):
-                    if idx in disabled:
-                        continue
-                    cc = committed[ri][ci]
-                    if cc is None:
-                        self._set_light(idx, 0, 0, 0, False)   # not yet reached → dark (build-up)
-                        continue
-                    cr, cg, cb = cc
-                    # Circular distance BEHIND the head (opposite travel); 0 = head.
-                    d = ((head_col - ci) * direction) % cols
-                    if d < comet:
-                        # head (d=0) full, fading linearly down to the floor at the tail end
-                        factor = 1.0 - (1.0 - minf) * (d / comet)
-                    else:
-                        factor = minf       # dark gap ahead of / before the head
-                    self._set_light(idx, int(cr * factor), int(cg * factor), int(cb * factor))
-
-            step += 1
+            minf = self.SPEED_CHASE_MIN[speed]   # background floor: slow 30% … ultra 0% (off)
+            for ci, idx in enumerate(track):
+                if ci == pos:
+                    self._set_light(idx, r, g, b)          # the dot
+                else:
+                    self._set_light(idx, int(r * minf), int(g * minf), int(b * minf), minf > 0)
+            if random.random() < 0.06:                     # infrequent random doubling-back
+                direction = -direction
+            pos = (pos + direction) % n
             self._next_beat_wait(self.tap.beat_seconds * self.SPEED_CHASE[speed])
 
     def _explode_loop(self, r, g, b):
@@ -2110,6 +2085,9 @@ class SceneEngine:
         # old color lingers in the ember floor until the front re-reaches each cell.
         committed = [[None] * len(front), [None] * len(back)]
         stale     = [[True] * len(front), [True] * len(back)]
+        # Build-up: hold whatever color was already on each light until the first blast reaches it
+        # (don't black the edges out before the wave arrives). Snapshot the displayed colors at entry.
+        prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
 
         def _fall(x, length):
             return 0.0 if x < 0 else max(0.0, 1.0 - x / length)
@@ -2150,7 +2128,9 @@ class SceneEngine:
                         stale[ri][ci] = False
                     cc = committed[ri][ci]
                     if cc is None:
-                        self._set_light(idx, 0, 0, 0, False)   # blast hasn't reached it yet
+                        # Blast hasn't reached it yet → hold the color it already had (build-up).
+                        pc = prev[idx] if idx < len(prev) else (0, 0, 0)
+                        self._set_light(idx, *pc, on=any(pc))
                         continue
                     base_h, s0, _ = colorsys.rgb_to_hsv(cc[0] / 255, cc[1] / 255, cc[2] / 255)
                     # Center lingers (long decay) so a persistent core stays lit while the blast

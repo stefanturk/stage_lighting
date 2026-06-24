@@ -135,8 +135,8 @@
       border-color: #fff !important;
       box-shadow: 0 0 0 3px #fff, 0 0 18px 5px rgba(255,255,255,0.75) !important;
     }
-    /* Two-row mode: squish lights to ovals so bottom controls stay visible */
-    .map-two-row .light { aspect-ratio: unset; height: 56px; }
+    /* Two-row mode: squish lights to short ovals so bottom controls stay on-screen */
+    .map-two-row .light { aspect-ratio: unset; height: 38px; }
     .map-two-row .light-num { font-size: 10px; }
     .light.front-dot { border-style: solid; }
     .light.on { border-color: transparent; }
@@ -513,7 +513,7 @@
       font-weight: 700;
       letter-spacing: 1.5px;
       text-transform: uppercase;
-      border: 1.5px solid transparent;
+      border: 3px solid transparent;   /* reserved so the active red border doesn't shift layout */
       cursor: pointer;
       display: flex;
       flex-direction: column;
@@ -533,7 +533,7 @@
     .sb:not(.active) .mini-stage { opacity: 0.35; }
     .sb > span:not(.icon) { color: #999; transition: color 0.12s; }
     .sb.active > span:not(.icon) { color: #eee; }
-    .sb.active { opacity: 1; border-color: rgba(255,255,255,0.4); }
+    .sb.active { opacity: 1; border-color: #e02020; }   /* thick red = clearly the selected scene */
     .sb.holding { border-color: rgba(255,255,255,0.15); border-style: dashed; }
 
     /* Mini light diagrams (location scenes) */
@@ -554,22 +554,22 @@
       background: #1a1a1a;
       border-radius: 10px;
       overflow: hidden;
-      border: 1.5px solid transparent;
+      border: 3px solid transparent;   /* match .sb so active red border doesn't shift layout */
       transition: border-color 0.12s;
     }
     .sb-pair.col { flex-direction: column; }
-    .sb-pair:has(.sb.active) { border-color: rgba(255,255,255,0.4); }
+    .sb-pair:has(.sb.active) { border-color: #e02020; }
     .sb-pair .sb { border-radius: 0; border: none; flex: 1; min-width: 0; }
     .sb-pair.col .sb { padding: 4px 4px; gap: 2px; }
     .sb-pair.col .mini-stage { margin-bottom: 1px; transform: scale(0.85); transform-origin: center top; }
-    .s-split    { background: linear-gradient(90deg, #0d0d18 50%, #180d0d 50%); border-color: #1a1a1a; color: #aaa; }
+    .s-split    { background: linear-gradient(90deg, #16213e 50%, #d9b25a 50%); border-color: #1a1a1a; color: #aaa; }
     .s-rainbow  { background: linear-gradient(135deg, #ff0000 0%, #ffaa00 25%, #00ff00 50%, #00ccff 75%, #cc00ff 100%); color: #ddd; text-shadow: 0 0 4px #000; }
-    .s-alternate{ background: linear-gradient(135deg, #1a1a2e 50%, #2a2a2a 50%); color: #bbb; }
-    .s-backfront{ background: linear-gradient(180deg, #120012 50%, #1e1e1e 50%); color: #bbb; }
-    .s-backfront .icon { color: #9933ff; }
-    .s-pulse    { background: radial-gradient(ellipse at center, #3a0055 0%, #0d0018 100%); color: #bb55ff; border-color: #1a0033; }
+    .s-alternate{ background: linear-gradient(135deg, #d0d0d0 50%, #5a2424 50%); color: #bbb; }
+    .s-backfront{ background: linear-gradient(135deg, #04263f, #0a5a8a 45%, #1488c8 70%, #04263f); color: #cfe9ff; }
+    .s-backfront .icon { color: #eaf6ff; font-size: 20px; }
+    .s-pulse    { background: radial-gradient(ellipse at center, #3a0a55 0%, #150022 100%); color: #bb55ff; border-color: #1a0033; }
     .s-chase    { background: linear-gradient(90deg, #001133, #0055cc 40%, #001133); color: #55aaff; }
-    .s-sparkle  { background: radial-gradient(circle at 25% 30%, #fff 1.5px, transparent 2.5px), radial-gradient(circle at 70% 65%, #fff 1.5px, transparent 2.5px), radial-gradient(circle at 50% 80%, #fff 1px, transparent 2px), #060612; color: #aaaaee; }
+    .s-sparkle  { background: radial-gradient(circle at 25% 30%, #fff 1.5px, transparent 2.5px), radial-gradient(circle at 70% 65%, #fff 1.5px, transparent 2.5px), radial-gradient(circle at 50% 80%, #fff 1px, transparent 2px), #062b14; color: #aaaaee; }
     .s-shift    { background: linear-gradient(90deg, #001a00, #003300, #004400, #002200); color: #44cc44; }
     .s-explode  { background: linear-gradient(90deg, #1a0500, #5a1500, #ff5a00, #ffd000); color: #ffe0a0; }
     .s-blackout { background: #000; color: #ccc; border-color: #111; }
