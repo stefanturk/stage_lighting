@@ -863,6 +863,10 @@ class SceneEngine:
         self._gliding = False          # True while a drift→0 return-glide thread is running
         self._prev_staged = None
         self._color_changed_at = None
+        # Set on a discrete user/auto color change; a scene's maintenance loop sees it and
+        # flows the new color in via the scene's own sequence (instead of an all-at-once
+        # snap), then clears it. Drift ticks leave it alone — only big jumps flow in.
+        self._color_dirty = False
         # Indices the active location scene owns. The scene's maintenance loop and the
         # drift/color-change push both write THIS set (flat) so they never paint
         # conflicting frames over each other. Empty = no location scene running.
@@ -918,6 +922,7 @@ class SceneEngine:
             self._stop_drift()
         self._prev_staged = self.staged_color
         self._color_changed_at = time.time()
+        self._color_dirty = True   # let the running scene flow the new color in via its sequence
         self.staged_color = (int(r), int(g), int(b))
         self._drift_anchor_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         self.live_color = self.staged_color
@@ -1037,16 +1042,41 @@ class SceneEngine:
         # A user color change is a one-shot push in a static scene — force it so the
         # per-bulb rate cap can't drop it and leave the wrong color showing (drift ticks
         # are periodic, so they don't need to bypass the cap).
+        # A discrete user/auto color change no longer snaps location/all flat — the scene's
+        # maintenance loop flows it in via its sequence (it watches self._color_dirty). And a
+        # drift tick must NOT flat-push while that flow-in is pending, or it would snap the new
+        # color before the sweep runs. So bail in both cases; drift ticks otherwise push flat as
+        # before for smooth hue wander.
+        if from_color_change or self._color_dirty:
+            return
         if self.current in self.LOCATION_SCENES:
             if self._active_indices:
-                self._set_indices(self._active_indices, *self.live_color, force=from_color_change)
+                self._set_indices(self._active_indices, *self.live_color)
         elif self.current in ('all', 'white'):
-            self._set_all(*self.live_color, force=from_color_change)
+            self._set_all(*self.live_color)
         # blackout / backfront / other animated scenes read live_color dynamically — no push needed
 
     def _rollout_step(self):
         """Half-beat step time for breathing/sequence entry cascades, min 50ms."""
         return max(0.05, 0.5 * self.tap.beat_seconds)
+
+    def _repaint_or_sweep(self, zone, flat):
+        """A location/all maintenance repaint. Normally just calls `flat` (a flat snap that also
+        re-asserts non-zone lights off). But when a discrete color change is pending
+        (self._color_dirty), wash the new color across the zone one light at a time so it flows
+        in via the scene's order instead of snapping the whole stage. The flag stays set for the
+        duration so drift ticks don't snap the remainder mid-sweep; it's cleared once the wash
+        completes. Returns early (flag intact, reset on the next scene change) if interrupted."""
+        if not self._color_dirty:
+            flat()
+            return
+        step_t = max(0.03, self._rollout_step() / 2)
+        for i in zone[::random.choice([1, -1])]:
+            if self._stop.is_set() or not self._is_current():
+                return
+            self._set_light(i, *self.live_color)
+            self._stop.wait(step_t)
+        self._color_dirty = False
 
     def _scene_intro(self, indices, r, g, b, delay=0.035):
         """Cascade lights on one-at-a-time, random L→R or R→L. Returns False if interrupted."""
@@ -1196,6 +1226,7 @@ class SceneEngine:
         self._kill()
         self.current = name
         self.phase_origin = time.time()
+        self._color_dirty = False   # don't let a pending flow-in leak into the new scene
         self._active_indices = []   # cleared until a location thread publishes its zone
         r, g, b = self.staged_color
 
@@ -1215,8 +1246,8 @@ class SceneEngine:
             self._set_all_reliable(r, g, b)
             def _all_thread():
                 while not self._stop.is_set() and self._is_current():
-                    rv, gv, bv = self.live_color
-                    self._set_all(rv, gv, bv)
+                    self._repaint_or_sweep(list(range(self._n())),
+                                           lambda: self._set_all(*self.live_color))
                     self._next_beat_wait(self.tap.beat_seconds)
             self._start(_all_thread)
         elif name == "front":
@@ -1237,8 +1268,7 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
-                    rv, gv, bv = self.live_color
-                    self._set_indices(front, rv, gv, bv)
+                    self._repaint_or_sweep(front, lambda: self._set_indices(front, *self.live_color))
             self._start(_front_thread)
         elif name == "back":
             def _back_thread():
@@ -1260,8 +1290,7 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
-                    rv, gv, bv = self.live_color
-                    self._set_indices(back, rv, gv, bv)
+                    self._repaint_or_sweep(back, lambda: self._set_indices(back, *self.live_color))
             self._start(_back_thread)
         elif name == "left":
             def _left_thread():
@@ -1283,8 +1312,7 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
-                    rv, gv, bv = self.live_color
-                    self._set_indices(left, rv, gv, bv)
+                    self._repaint_or_sweep(left, lambda: self._set_indices(left, *self.live_color))
             self._start(_left_thread)
         elif name == "right":
             def _right_thread():
@@ -1306,8 +1334,7 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
-                    rv, gv, bv = self.live_color
-                    self._set_indices(right, rv, gv, bv)
+                    self._repaint_or_sweep(right, lambda: self._set_indices(right, *self.live_color))
             self._start(_right_thread)
         elif name == "center":
             def _center_thread():
@@ -1338,8 +1365,7 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
-                    rv, gv, bv = self.live_color
-                    self._set_indices(center, rv, gv, bv)
+                    self._repaint_or_sweep(center, lambda: self._set_indices(center, *self.live_color))
             self._start(_center_thread)
         elif name == "mid":
             def _mid_thread():
@@ -1368,8 +1394,7 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._stop.is_set():
                         return
-                    rv, gv, bv = self.live_color
-                    self._set_indices(mid, rv, gv, bv)
+                    self._repaint_or_sweep(mid, lambda: self._set_indices(mid, *self.live_color))
             self._start(_mid_thread)
         elif name == "everywhere":
             def _everywhere_thread():
@@ -1967,18 +1992,38 @@ class SceneEngine:
     def _pulse_loop(self, r, g, b):
         MIN_V = 0.20   # 20% floor
         MAX_V = 0.60   # 60% ceiling
+        n = self._n()
         phase = 0.0
         prev_t = time.time()
+        # Pulse has no spatial layout, so its rollout is a left/right color wash over ~1 beat:
+        # each light shows `sweep_from` until the wash reaches it, then live_color (the global
+        # brightness pulse rides on top either way). At entry the wash rises from black (build-up,
+        # not an instant full-stage flash); on a color change it rises from the previous color so
+        # the new one flows across instead of every light flipping at once.
+        order, sweep_from, sweep_t0 = list(range(n)), (0, 0, 0), time.time()
+        def _begin_sweep(frm):
+            nonlocal order, sweep_from, sweep_t0
+            order = list(range(n))[::random.choice([1, -1])]
+            sweep_from, sweep_t0 = frm, time.time()
+        _begin_sweep((0, 0, 0))
         while not self._stop.is_set() and self._is_current():
             now = time.time()
             speed = self.scene_speeds.get('pulse', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_PULSE[speed]
             phase = (phase + (now - prev_t) / beat_s) % 1.0
             prev_t = now
+            if self._color_dirty:
+                _begin_sweep(self._prev_staged or self.live_color)
+                self._color_dirty = False
             rv, gv, bv = self.live_color
+            fr, fg, fb = sweep_from
+            sweep_dur = max(0.25, self.tap.beat_seconds)
+            reached = set(order[: int(n * min(1.0, (now - sweep_t0) / sweep_dur))])
             # +cos so phase 0 starts at MAX (60%) and pulses down, not up from the floor
             v = MIN_V + (MAX_V - MIN_V) * (0.5 + 0.5 * math.cos(2 * math.pi * phase))
-            self._set_all(max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
+            for i in range(n):
+                cr, cg, cb = (rv, gv, bv) if i in reached else (fr, fg, fb)
+                self._set_light(i, max(1, int(cr * v)), max(1, int(cg * v)), max(1, int(cb * v)))
             self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _chase_loop(self, r, g, b):
@@ -1993,6 +2038,12 @@ class SceneEngine:
         front = self._front()
         rows = [row for row in (back, front) if row]
         directions = [1, -1]    # row 0 sweeps L→R, row 1 sweeps R→L (mirrored)
+        # Each column shows its OWN committed color, painted by the comet head as it sweeps past.
+        # Columns start uncommitted (None → off), so the comet draws itself onto a dark stage
+        # (build-up, not an instant full-row flash). On a color change the head re-commits
+        # live_color as it laps, so the new color flows in over one sweep instead of the whole
+        # row recoloring at once (and drift refreshes each lap the same way).
+        committed = [[None] * len(row) for row in rows]
 
         step = 0
         while not self._stop.is_set() and self._is_current():
@@ -2008,9 +2059,15 @@ class SceneEngine:
                 comet = max(2, cols // 2 + 1)
                 direction = directions[ri % len(directions)]
                 head_col = (step % cols) if direction > 0 else (cols - 1 - (step % cols))
+                committed[ri][head_col] = (r, g, b)   # head paints the live color as it passes
                 for ci, idx in enumerate(row):
                     if idx in disabled:
                         continue
+                    cc = committed[ri][ci]
+                    if cc is None:
+                        self._set_light(idx, 0, 0, 0, False)   # not yet reached → dark (build-up)
+                        continue
+                    cr, cg, cb = cc
                     # Circular distance BEHIND the head (opposite travel); 0 = head.
                     d = ((head_col - ci) * direction) % cols
                     if d < comet:
@@ -2018,7 +2075,7 @@ class SceneEngine:
                         factor = 1.0 - (1.0 - minf) * (d / comet)
                     else:
                         factor = minf       # dark gap ahead of / before the head
-                    self._set_light(idx, int(r * factor), int(g * factor), int(b * factor))
+                    self._set_light(idx, int(cr * factor), int(cg * factor), int(cb * factor))
 
             step += 1
             self._next_beat_wait(self.tap.beat_seconds * self.SPEED_CHASE[speed])
@@ -2045,6 +2102,15 @@ class SceneEngine:
         front = self._front()
         back  = self._back()    # [] when n≤5 → single row, no trailing row
 
+        # Per-cell committed base color. A cell stays None (rendered off) until the blast
+        # wavefront first reaches it → the first blast spreads onto a dark stage (build-up, no
+        # instant ember floor). Each new blast (on phase wrap) re-stales every cell, so the wave
+        # re-commits the current live_color from the center outward — drift, and any color change,
+        # bloom out of the middle with the blast rather than the whole stage flipping at once; the
+        # old color lingers in the ember floor until the front re-reaches each cell.
+        committed = [[None] * len(front), [None] * len(back)]
+        stale     = [[True] * len(front), [True] * len(back)]
+
         def _fall(x, length):
             return 0.0 if x < 0 else max(0.0, 1.0 - x / length)
 
@@ -2054,14 +2120,20 @@ class SceneEngine:
             now = time.time()
             speed = self.scene_speeds.get('explode', 1)
             spread_s = self.tap.beat_seconds * self.SPEED_EXPLODE[speed]
+            phase_prev = phase
             phase = (phase + (now - prev_t) / spread_s) % 1.0
             prev_t = now
+            wrapped = phase < phase_prev   # a new blast ignites at center → re-commit from center out
+            if wrapped:
+                for ri in (0, 1):
+                    for ci in range(len(stale[ri])):
+                        if stale[ri][ci]:                  # straggler (exact-edge cell) — paint it now
+                            committed[ri][ci] = self.live_color
+                        stale[ri][ci] = True               # new blast: re-commit everyone center→out
 
-            r, g, b = self.live_color
-            base_h, s0, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
             sweep = SWEEP_FIXED + self.drift_amount * SWEEP_DRIFT
 
-            for row, row_phase in ((front, phase), (back, (phase - BACK_DELAY) % 1.0)):
+            for ri, (row, row_phase) in enumerate(((front, phase), (back, (phase - BACK_DELAY) % 1.0))):
                 cols = len(row)
                 if cols == 0:
                     continue
@@ -2071,6 +2143,16 @@ class SceneEngine:
                     if idx in disabled:
                         continue
                     d = abs(ci - center) / max_d
+                    # Commit live_color the moment the wavefront reaches this cell. (The exact edge
+                    # cell at d=1.0, which row_phase∈[0,1) never quite reaches, is caught on wrap.)
+                    if stale[ri][ci] and row_phase >= d:
+                        committed[ri][ci] = self.live_color
+                        stale[ri][ci] = False
+                    cc = committed[ri][ci]
+                    if cc is None:
+                        self._set_light(idx, 0, 0, 0, False)   # blast hasn't reached it yet
+                        continue
+                    base_h, s0, _ = colorsys.rgb_to_hsv(cc[0] / 255, cc[1] / 255, cc[2] / 255)
                     # Center lingers (long decay) so a persistent core stays lit while the blast
                     # spreads; outer cells fade fast (bloom and go) so it doesn't just chase across.
                     # The previous blast's tail (+1.0) keeps the core from fully dying before the
