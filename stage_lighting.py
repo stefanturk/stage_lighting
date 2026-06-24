@@ -791,7 +791,7 @@ class SceneEngine:
     # everything"); a value of 1.0 maps to bri_max (the safety ceiling).
     BRI_REF_MIN = 0.30
     BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
-    DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
+    DIM_WARM   = (204, 140, 88)    # warm white at ~80% — brighter secondary for split & alternate
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
     SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
     SIGNAL_EMA_ALPHA = 0.25        # smoothing — ~10 samples (~20s) to settle
