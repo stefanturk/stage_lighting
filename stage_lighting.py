@@ -733,6 +733,26 @@ def save_presets(scene_speeds, scene_drifts, delay=10.0):
         _presets_timer.daemon = True
         _presets_timer.start()
 
+def save_brightness(bri_min, bri_max):
+    """Persist the global brightness window as top-level settings keys. Infrequent (a knob
+    you set occasionally), so write straight through on a daemon thread — durable, same
+    fsync path as the presets."""
+    bmin, bmax = float(bri_min), float(bri_max)
+
+    def _write():
+        try:
+            with _settings_write_lock:
+                try:
+                    data = json.loads(SETTINGS_PATH.read_text())
+                except (FileNotFoundError, json.JSONDecodeError):
+                    data = {}
+                data['bri_min'] = bmin
+                data['bri_max'] = bmax
+                _write_settings_durably(data)
+        except OSError as e:
+            print(f"[settings] Brightness save failed: {e}")
+    threading.Thread(target=_write, daemon=True).start()
+
 
 # ── Scene Engine ──────────────────────────────────────────────────────────────
 
@@ -760,6 +780,14 @@ class SceneEngine:
     DRIFT_SPEED_MULT  = [1.0, 2.0, 3.0, 4.0]  # slow→ultra multiplier on the drift rate
     DRIFT_TICK_S      = 0.25                  # drift update / push interval in seconds
     DRIFT_RETURN_S    = 3.0                   # ease back to the chosen color over this long when drift→0
+    # Global brightness window (min/max), applied as a final value-remap at the output choke
+    # points so it caps/floors EVERY scene without rewriting their render loops. BRI_REF_MIN is
+    # the authored baseline floor the scenes were tuned in — picking it equal to the default
+    # bri_min makes the default window (0.30→1.0) an identity transform (today's look unchanged
+    # for the main-band scenes). A new value below BRI_REF_MIN floors to bri_min ("floor
+    # everything"); a value of 1.0 maps to bri_max (the safety ceiling).
+    BRI_REF_MIN = 0.30
+    BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
     DIM_WARM   = (153, 105, 66)    # warm white at ~60% — dim secondary for split & alternate
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
     SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
@@ -814,6 +842,15 @@ class SceneEngine:
         self.live_color = (255, 255, 255)
         self.scene_speeds = {}
         self.scene_drifts = {}
+        # Global brightness window — live (eased) values + their ease targets. See BRI_REF_MIN /
+        # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
+        self.bri_min = 0.30
+        self.bri_max = 1.0
+        self.bri_min_target = 0.30
+        self.bri_max_target = 1.0
+        self._bri_gen = 0
+        self._bri_stop = threading.Event()
+        self._bri_thread = None
         self.beat_sync = False
         self.phase_origin = time.time()
         self.pending_scene = None
@@ -1118,6 +1155,7 @@ class SceneEngine:
                 # Hold-to-highlight: this path skips _set_light, so apply the boost here too.
                 if self._highlight and i in self._highlight:
                     cr, cg, cb, con = self._highlight_color(cr, cg, cb)
+                cr, cg, cb, con = self._bri_apply(cr, cg, cb, con)
                 self.real.set_light(i, cr, cg, cb, con, force=force)
 
     def _set_two_groups(self, group_a, ra, ga, ba, group_b, rb, gb, bb):
@@ -1575,7 +1613,8 @@ class SceneEngine:
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
-            self.real.set_light(index, r, g, b, on, force=force)
+            rr, rg, rb, ron = self._bri_apply(r, g, b, on)
+            self.real.set_light(index, rr, rg, rb, ron, force=force)
 
     def _highlight_color(self, r, g, b):
         """Full-brightness version of a frame's color: hue/saturation preserved, value
@@ -1592,6 +1631,83 @@ class SceneEngine:
             return 255, 255, 255, True   # nothing to scale from — white spotlight
         scale = 255.0 / m
         return int(r * scale), int(g * scale), int(b * scale), True
+
+    def _bri_apply(self, r, g, b, on):
+        """Remap a frame pixel's brightness (value) into the live global window
+        [bri_min, bri_max] — the final transform before the real driver, so the window
+        caps/floors EVERY scene without touching their render loops.
+
+        The explicit off/blackout SCENES bypass this and stay truly dark (a deliberate
+        go-dark command). For "floor everything", an off/black pixel in an active scene
+        rises to bri_min, carried on the scene's live color (same black/grey fallback as
+        _highlight_color), so it glows in-scene rather than as white. At the default window
+        (0.30→1.0) with BRI_REF_MIN=0.30 this is the identity transform for the authored
+        band — today's look is unchanged until the knob moves."""
+        if self.current in ('off', 'blackout'):
+            return r, g, b, on
+        m = max(r, g, b)
+        v = m / 255.0
+        span = 1.0 - self.BRI_REF_MIN
+        norm = (v - self.BRI_REF_MIN) / span if span > 0 else 0.0
+        norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
+        new_v = self.bri_min + (self.bri_max - self.bri_min) * norm
+        if new_v <= 0.001:
+            return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
+        chroma = m - min(r, g, b)
+        if m <= 0 or chroma <= 2:        # off, or greyscale (no hue) — borrow the scene color
+            r, g, b = self.live_color
+            m = max(r, g, b)
+            if m <= 0:
+                r = g = b = 255
+                m = 255
+        scale = (new_v * 255.0) / m
+        return int(r * scale), int(g * scale), int(b * scale), True
+
+    def set_brightness(self, bmin, bmax):
+        """Set the global brightness-window targets and ease the live scalars toward them
+        over BRI_EASE_S. Clamps to [0,1] and keeps the thumbs ≥0.20 apart (server-side
+        defense — the UI enforces it too)."""
+        bmin = max(0.0, min(1.0, float(bmin)))
+        bmax = max(0.0, min(1.0, float(bmax)))
+        if bmax - bmin < 0.20:
+            bmax = min(1.0, bmin + 0.20)
+            if bmax - bmin < 0.20:       # bmin too high to fit the gap below 1.0
+                bmin = max(0.0, bmax - 0.20)
+        self.bri_min_target = bmin
+        self.bri_max_target = bmax
+        self._start_brightness_ease()
+
+    def _start_brightness_ease(self):
+        if self._bri_thread and self._bri_thread.is_alive():
+            self._bri_stop.set()
+            self._bri_thread.join(timeout=1)
+        self._bri_stop = threading.Event()
+        self._bri_gen += 1
+        gen = self._bri_gen
+        self._bri_thread = threading.Thread(
+            target=lambda: self._brightness_ease_loop(gen), daemon=True)
+        self._bri_thread.start()
+
+    def _brightness_ease_loop(self, gen):
+        # Ramp the two scalars to their targets over BRI_EASE_S. Scenes read bri_min/bri_max
+        # live each frame via _bri_apply, so they pick the change up on their own re-push;
+        # _apply_drift_to_scene re-pushes the slow-repaint scenes (location / all) each tick
+        # so they ease smoothly instead of stepping a beat at a time. Own thread + generation
+        # guard so it never fights the drift/glide thread (which owns _drift_thread).
+        start_min, start_max = self.bri_min, self.bri_max
+        t0 = time.monotonic()
+        while not self._bri_stop.is_set() and self._bri_gen == gen:
+            frac = (time.monotonic() - t0) / self.BRI_EASE_S
+            if frac >= 1.0:
+                break
+            self.bri_min = start_min + (self.bri_min_target - start_min) * frac
+            self.bri_max = start_max + (self.bri_max_target - start_max) * frac
+            self._apply_drift_to_scene(from_color_change=False)
+            self._bri_stop.wait(self.DRIFT_TICK_S)
+        if self._bri_gen == gen and not self._bri_stop.is_set():
+            self.bri_min = self.bri_min_target
+            self.bri_max = self.bri_max_target
+            self._apply_drift_to_scene(from_color_change=False)
 
     def set_highlight(self, indices):
         """Set which stage indices are being held (full-brightness spotlight). Pushes the
@@ -1656,9 +1772,11 @@ class SceneEngine:
                         cr, cg, cb, con = self._highlight_color(r, g, b)
                     else:
                         cr, cg, cb, con = r, g, b, on
+                    cr, cg, cb, con = self._bri_apply(cr, cg, cb, con)
                     self.real.set_light(i, cr, cg, cb, con, force=force)
             else:
-                self.real.set_all(r, g, b, on, force=force)
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
+                self.real.set_all(rr, rg, rb, ron, force=force)
 
     def _set_all_reliable(self, r, g, b, on=True):
         """Send twice with a short gap — for commands where a missed packet is visible.
@@ -2575,6 +2693,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
                     "speeds": engine.scene_speeds,
                     "scene_drifts": engine.scene_drifts,
+                    "bri_min": engine.bri_min_target,
+                    "bri_max": engine.bri_max_target,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
                     "drift": engine.drift_amount,
@@ -2660,6 +2780,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 engine.set_drift(amount)
                 save_presets(engine.scene_speeds, engine.scene_drifts)
                 self._json({"drift": engine.drift_amount})
+            elif self.path == "/brightness":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                # Accept 0..1 floats or 0..100 ints; set_brightness clamps + enforces the gap.
+                bmin = float(body["min"]); bmax = float(body["max"])
+                if bmin > 1.0 or bmax > 1.0:
+                    bmin /= 100.0; bmax /= 100.0
+                engine.set_brightness(bmin, bmax)
+                save_brightness(engine.bri_min_target, engine.bri_max_target)
+                self._json({"bri_min": engine.bri_min_target, "bri_max": engine.bri_max_target})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -2852,10 +2982,18 @@ def main():
             {k: int(v) for k, v in settings.get("scene_speeds", {}).items()})
         engine.scene_drifts.update(
             {k: float(v) for k, v in settings.get("scene_drifts", {}).items()})
+        if "bri_min" in settings or "bri_max" in settings:
+            bmin = max(0.0, min(1.0, float(settings.get("bri_min", 0.30))))
+            bmax = max(0.0, min(1.0, float(settings.get("bri_max", 1.0))))
+            if bmax - bmin < 0.20:        # repair an impossible saved window
+                bmax = min(1.0, bmin + 0.20)
+            engine.bri_min = engine.bri_min_target = bmin
+            engine.bri_max = engine.bri_max_target = bmax
         if engine.scene_speeds or engine.scene_drifts:
             print(f"[settings] Restored presets: "
                   f"{len(engine.scene_speeds)} speed(s), "
-                  f"{len(engine.scene_drifts)} drift(s)")
+                  f"{len(engine.scene_drifts)} drift(s), "
+                  f"brightness {int(engine.bri_min*100)}–{int(engine.bri_max*100)}%")
     except (TypeError, ValueError) as e:
         print(f"[settings] Ignoring malformed presets: {e}")
 

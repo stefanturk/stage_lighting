@@ -345,6 +345,64 @@
       box-shadow: 0 0 8px var(--drift-color, #888);
     }
 
+    /* ── Brightness row (dual-thumb min/max rail) ── */
+    .brightness-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+    }
+    .range-rail {
+      position: relative;
+      flex: 1;
+      height: 22px;
+    }
+    .range-track {
+      position: absolute;
+      top: 8px; left: 0; right: 0;
+      height: 6px;
+      border-radius: 3px;
+      background: #1a1a1a;
+    }
+    .range-fill {
+      position: absolute;
+      top: 8px;
+      height: 6px;
+      border-radius: 3px;
+      background: linear-gradient(to right, #444, #ddd);
+      pointer-events: none;
+    }
+    /* Two range inputs overlaid on one rail; track is transparent so only the thumbs show.
+       pointer-events live on the thumbs so each is independently draggable. */
+    .range-input {
+      -webkit-appearance: none;
+      appearance: none;
+      position: absolute;
+      top: 0; left: 0;
+      width: 100%;
+      height: 22px;
+      margin: 0;
+      background: none;
+      pointer-events: none;
+      outline: none;
+    }
+    .range-input::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      pointer-events: auto;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      cursor: pointer;
+    }
+    #bri-min::-webkit-slider-thumb {
+      background: #555;
+      box-shadow: 0 0 8px #555;
+    }
+    #bri-max::-webkit-slider-thumb {
+      background: #eee;
+      box-shadow: 0 0 8px #eee;
+    }
+
     /* ── Speed row ── */
     .speed-row {
       display: flex;
@@ -1140,6 +1198,16 @@
       <input type="range" id="drift-slider" class="drift-slider" min="0" max="100" value="50" step="1">
     </div>
 
+    <div class="brightness-row">
+      <span class="drift-label">bright</span>
+      <div class="range-rail" id="bri-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-fill"></div>
+        <input type="range" id="bri-min" class="range-input" min="0" max="100" value="30" step="1">
+        <input type="range" id="bri-max" class="range-input" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
+
     <div class="divider"></div>
 
     <!-- Speed + beat sync + auto -->
@@ -1587,6 +1655,12 @@
       const { r, g, b } = data.live_color;
       document.getElementById('drift-slider').style.setProperty('--drift-color', `rgb(${r},${g},${b})`);
     }
+    if (data.bri_min !== undefined && data.bri_max !== undefined
+        && !isDraggingBri && Date.now() - _briCommandedAt > 500) {
+      briMin.value = Math.round(data.bri_min * 100);
+      briMax.value = Math.round(data.bri_max * 100);
+      updateBriFill();
+    }
     if (data.phase_origin !== undefined) phaseOrigin = data.phase_origin;
     if (data.bpm !== undefined && data.bpm > 0) beatSeconds = 60 / data.bpm;
     if (data.bulb_count !== undefined) {
@@ -1774,6 +1848,60 @@
       body: JSON.stringify({ amount: this.value / 100 }),
     }).catch(() => {});
   });
+
+  // ── Brightness min/max dual-thumb rail ──────────────────────────────
+  const briMin  = document.getElementById('bri-min');
+  const briMax  = document.getElementById('bri-max');
+  const briFill = document.getElementById('bri-fill');
+  const BRI_GAP = 20;               // thumbs must stay ≥20% apart (matches server-side clamp)
+  let isDraggingBri = false;
+  let _briCommandedAt = 0;
+  let _briTimer = null;
+
+  function updateBriFill() {
+    const lo = Math.min(+briMin.value, +briMax.value);
+    const hi = Math.max(+briMin.value, +briMax.value);
+    briFill.style.left  = lo + '%';
+    briFill.style.width = (hi - lo) + '%';
+  }
+
+  function commitBrightness() {
+    _briCommandedAt = Date.now();
+    clearTimeout(_briTimer);
+    _briTimer = setTimeout(() => {
+      fetch('/brightness', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ min: +briMin.value, max: +briMax.value }),
+      }).catch(() => {});
+    }, 120);
+  }
+
+  // Enforce the ≥20% gap by pushing the *other* thumb: drag min up and it shoves max ahead,
+  // drag max down and it shoves min back — so the thumbs can never cross or touch.
+  briMin.addEventListener('input', function() {
+    if (+briMin.value > +briMax.value - BRI_GAP) {
+      briMax.value = Math.min(100, +briMin.value + BRI_GAP);
+      if (+briMax.value - BRI_GAP < +briMin.value) briMin.value = +briMax.value - BRI_GAP;
+    }
+    updateBriFill();
+    commitBrightness();
+  });
+  briMax.addEventListener('input', function() {
+    if (+briMax.value < +briMin.value + BRI_GAP) {
+      briMin.value = Math.max(0, +briMax.value - BRI_GAP);
+      if (+briMin.value + BRI_GAP > +briMax.value) briMax.value = +briMin.value + BRI_GAP;
+    }
+    updateBriFill();
+    commitBrightness();
+  });
+  [briMin, briMax].forEach(el => {
+    el.addEventListener('mousedown',  () => { isDraggingBri = true; });
+    el.addEventListener('touchstart', () => { isDraggingBri = true; }, { passive: true });
+    el.addEventListener('mouseup',    () => { isDraggingBri = false; });
+    el.addEventListener('touchend',   () => { isDraggingBri = false; });
+  });
+  updateBriFill();
 
   // ── Beat pulse ───────────────────────────────────────────────────────
   let phaseOrigin = Date.now() / 1000;
