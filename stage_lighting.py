@@ -768,7 +768,7 @@ class SceneEngine:
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
     SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
-    SPEED_EXPLODE = [8.0, 4.0, 2.0, 1.0]   # beats per pulse cycle (== spread time): slow 8 beats … ultra 1
+    SPEED_EXPLODE = [6.0, 4.0, 2.0, 1.5]   # beats per pulse cycle (== spread): narrowed — slow 6 / ultra 1.5; middle (4,2) kept as the sweet spot
     SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
@@ -2022,11 +2022,13 @@ class SceneEngine:
         # at zero drift); color drift widens that sweep. Each blast's start hue rides
         # live_color (chosen color + global drift). The back row trails the front by a
         # phase fraction, so the wall-clock trail scales with the speed setting.
-        LINGER_CENTER = 3.0    # center decay length — core fades slowly (sustained bright core)
-        LINGER_EDGE   = 0.30   # outer cells fade fast — same peak as center, but blink off quickly
+        LINGER_CENTER = 2.5    # center decay length — core fades slowly (sustained bright core)
+        LINGER_EDGE   = 1.0    # outer cells decay closer to the core now (less of a fast blink-off)
+        EXPLODE_FLOOR = 0.30   # cells never fall below this — an always-on ember glow between blasts
+        EDGE_MAX      = 0.75   # peak cap at the outermost bulb (center stays 1.0; tapers with distance)
         BACK_DELAY    = 0.03   # back row trails the front by this fraction of a pulse (barely noticeable)
-        SWEEP_FIXED   = 0.03   # core→rim hue sweep at drift=0 — a whisper of sunrise; barely varies
-        SWEEP_DRIFT   = 0.10   # extra core→rim sweep added at full drift
+        SWEEP_FIXED   = 0.07   # core→rim hue sweep at drift=0 — outer cells shift further off the core
+        SWEEP_DRIFT   = 0.18   # extra core→rim sweep added at full drift
 
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
         front = self._front()
@@ -2068,9 +2070,8 @@ class SceneEngine:
                     # blast flashes full as it spreads, then lingers as a bright central core.
                     linger = LINGER_EDGE + (LINGER_CENTER - LINGER_EDGE) * (1.0 - d) ** 2
                     inten = max(_fall(row_phase - d, linger), _fall(row_phase + 1.0 - d, linger))
-                    if inten <= 0.01:
-                        self._set_light(idx, 0, 0, 0)
-                        continue
+                    cap = 1.0 - (1.0 - EDGE_MAX) * d        # peak tapers center→edge (1.0 … EDGE_MAX)
+                    inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten   # floor 30% … cap, never fully dark
                     h = (base_h + sweep * d) % 1.0
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                     self._set_light(idx, int(rr * 255), int(gg * 255), int(bb * 255))
