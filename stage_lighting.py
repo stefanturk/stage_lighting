@@ -764,6 +764,7 @@ class SceneEngine:
     SPEED_SPLIT   = [4.0, 2.0, 1.0, 0.5]
     SPEED_CHASE   = [2.0, 1.0, 0.5, 0.25]
     SPEED_CHASE_MIN = [0.30, 0.20, 0.10, 0.0]   # background floor, inversely ∝ speed (slow→ultra)
+    CHASE_BRI_FLOOR = 0.30   # chase never dims below 30%, even with the brightness knob at 0
     SPEED_SPARKLE = [12.0, 6.0, 3.0, 1.5]
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
@@ -1696,6 +1697,8 @@ class SceneEngine:
         norm = (v - self.BRI_REF_MIN) / span if span > 0 else 0.0
         norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
         new_v = self.bri_min + (self.bri_max - self.bri_min) * norm
+        if self.current == 'chase':
+            new_v = max(new_v, self.CHASE_BRI_FLOOR)   # chase keeps a 30% floor even at knob 0
         if new_v <= 0.001:
             return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
         chroma = m - min(r, g, b)
@@ -2069,7 +2072,7 @@ class SceneEngine:
         LINGER_EDGE   = 1.0    # outer cells decay closer to the core now (less of a fast blink-off)
         EXPLODE_FLOOR = 0.30   # cells never fall below this — an always-on ember glow between blasts
         EDGE_MAX      = 0.75   # peak cap at the outermost bulb (center stays 1.0; tapers with distance)
-        BACK_DELAY    = 0.03   # back row trails the front by this fraction of a pulse (barely noticeable)
+        BACK_DELAY    = 0.0    # front & back blast together (no trailing offset)
         SWEEP_FIXED   = 0.07   # core→rim hue sweep at drift=0 — outer cells shift further off the core
         SWEEP_DRIFT   = 0.18   # extra core→rim sweep added at full drift
 
