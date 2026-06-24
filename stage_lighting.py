@@ -2030,17 +2030,19 @@ class SceneEngine:
             self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _chase_loop(self, r, g, b):
-        # A single dot runs around the WHOLE stage — front L→R, then back R→L, looping —
-        # over a dim/dark floor (no tail). It infrequently, randomly reverses direction so it
-        # occasionally doubles back. The dot shows live_color (picks up drift/color changes);
-        # every other light sits at the speed floor of live_color (off at the ultra 0% floor),
-        # so switching in builds up gracefully — one dot appears and travels, no full-row flash.
+        # A single comet runs around the WHOLE stage — front L→R, then back R→L, looping — over a
+        # dim/dark floor. The head is full-bright with a ~3-light tail fading behind it (in the
+        # travel direction); it infrequently, randomly reverses direction so it occasionally doubles
+        # back. The comet shows live_color (picks up drift/color changes); cells outside the tail sit
+        # at the speed floor of live_color (off at the ultra 0% floor), so switching in builds up
+        # gracefully — the comet draws itself in, no full-row flash.
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
-        # front then back-reversed → the dot traces a loop around the stage perimeter (n≤5 → one row).
+        # front then back-reversed → the comet traces a loop around the stage perimeter (n≤5 → one row).
         track = [i for i in (self._front() + self._back()[::-1]) if i not in disabled]
         n = len(track)
         if n == 0:
             return
+        comet = min(4, n)   # head + ~3-light fading tail (clamped to track length)
 
         pos = 0
         direction = 1
@@ -2049,8 +2051,10 @@ class SceneEngine:
             r, g, b = self.live_color           # live color (picks up drift/color changes)
             minf = self.SPEED_CHASE_MIN[speed]   # background floor: slow 30% … ultra 0% (off)
             for ci, idx in enumerate(track):
-                if ci == pos:
-                    self._set_light(idx, r, g, b)          # the dot
+                d = ((pos - ci) * direction) % n   # circular distance BEHIND the head; 0 = head
+                if d < comet:
+                    factor = 1.0 - (1.0 - minf) * (d / comet)   # head full → fades to floor over the tail
+                    self._set_light(idx, int(r * factor), int(g * factor), int(b * factor))
                 else:
                     self._set_light(idx, int(r * minf), int(g * minf), int(b * minf), minf > 0)
             if random.random() < 0.06:                     # infrequent random doubling-back
