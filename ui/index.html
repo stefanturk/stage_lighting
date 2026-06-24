@@ -535,6 +535,8 @@
     .sb.active > span:not(.icon) { color: #eee; }
     /* Selected scene: same white glowing ring as a held light bulb (.light.held-highlight). */
     .sb.active { opacity: 1; border-color: #fff; box-shadow: 0 0 0 3px #fff, 0 0 18px 5px rgba(255,255,255,0.75); }
+    /* White-background scenes (All, Strobe): red ring so it reads against the bright button. */
+    .sb.active.s-white, .sb.active.s-strobe { border-color: #e02020; box-shadow: 0 0 0 3px #e02020, 0 0 18px 5px rgba(224,32,32,0.75); }
     .sb.holding { border-color: rgba(255,255,255,0.15); border-style: dashed; }
 
     /* Mini light diagrams (location scenes) */
