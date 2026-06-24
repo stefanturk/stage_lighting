@@ -2022,17 +2022,18 @@ class SceneEngine:
         # at zero drift); color drift widens that sweep. Each blast's start hue rides
         # live_color (chosen color + global drift). The back row trails the front by a
         # phase fraction, so the wall-clock trail scales with the speed setting.
-        FALLOFF_LEN = 0.85   # tail length in normalized-radius units — long & glowy
-        BACK_DELAY  = 0.12   # back row trails the front by this fraction of a pulse
-        SWEEP_FIXED = 0.10   # core→rim hue sweep at drift=0 (consistent "sunrise", ~36°)
-        SWEEP_DRIFT = 0.30   # extra core→rim sweep added at full drift
+        LINGER_CENTER = 1.25   # center decay length (>1 → the core never fully dies before the next blast)
+        LINGER_EDGE   = 0.45   # outer cells fade fast — energy stays central, edges just bloom and go
+        BACK_DELAY    = 0.03   # back row trails the front by this fraction of a pulse (barely noticeable)
+        SWEEP_FIXED   = 0.03   # core→rim hue sweep at drift=0 — a whisper of sunrise; barely varies
+        SWEEP_DRIFT   = 0.10   # extra core→rim sweep added at full drift
 
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
         front = self._front()
         back  = self._back()    # [] when n≤5 → single row, no trailing row
 
-        def _falloff(x):
-            return 0.0 if x < 0 else max(0.0, 1.0 - x / FALLOFF_LEN)
+        def _fall(x, length):
+            return 0.0 if x < 0 else max(0.0, 1.0 - x / length)
 
         phase = 0.0
         prev_t = time.time()
@@ -2057,8 +2058,12 @@ class SceneEngine:
                     if idx in disabled:
                         continue
                     d = abs(ci - center) / max_d
-                    # Current front + previous front's lingering tail (glowy overlap).
-                    inten = max(_falloff(row_phase - d), _falloff(row_phase + 1.0 - d))
+                    # Center lingers (long decay) so a persistent core stays lit while the blast
+                    # spreads; outer cells fade fast (bloom and go) so it doesn't just chase across.
+                    # The previous blast's tail (+1.0) keeps the core from fully dying before the
+                    # next one re-ignites it.
+                    linger = LINGER_EDGE + (LINGER_CENTER - LINGER_EDGE) * (1.0 - d)
+                    inten = max(_fall(row_phase - d, linger), _fall(row_phase + 1.0 - d, linger))
                     if inten <= 0.01:
                         self._set_light(idx, 0, 0, 0)
                         continue
