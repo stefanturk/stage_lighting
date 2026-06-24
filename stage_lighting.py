@@ -1532,7 +1532,7 @@ class SceneEngine:
                 back  = self._back() or self._front()
                 HUE_SPREAD = 0.06   # ±0.03 hue across each row — keep Ocean close to one color
                 DIM_BASE   = 0.30   # minimum brightness fraction — sits on the 30% floor (scales with the min thumb)
-                MAX_V      = 0.85   # ceiling — prevents full-brightness spikes
+                MAX_V      = 1.0    # ceiling — full brightness (the max fader caps it if you want less)
 
                 def _spread_colors(row, h, s, v, v_scale):
                     n_r = max(len(row) - 1, 1)
@@ -2119,7 +2119,7 @@ class SceneEngine:
         # swing ~30%→80%. _bri_apply remaps the authored band [BRI_REF_MIN..1] onto [bri_min..bri_max],
         # so at full range an authored v shows as (v-0.30)/0.70: 0.51→30%, 0.86→80%.
         MIN_V = 0.51   # ~30% floor of the steady pulse oscillation at full range
-        MAX_V = 0.86   # ~80% ceiling of the steady pulse oscillation at full range
+        MAX_V = 1.0    # full-brightness ceiling — pulse swings 30%→100% (the max fader caps it if you want less)
         n = self._n()
         phase = 0.0
         prev_t = time.time()
@@ -2230,7 +2230,7 @@ class SceneEngine:
         LINGER_CENTER = 2.0    # center decay length — core fades slowly (sustained bright core)
         LINGER_EDGE   = 0.6    # outer cells decay fast — a quick flash as the shockwave passes
         EXPLODE_FLOOR = 0.30   # cells never fall below this — an always-on ember glow between blasts
-        EDGE_MAX      = 0.75   # peak cap at the outermost bulb (center stays 1.0; tapers with distance)
+        EDGE_MAX      = 1.0    # every bulb peaks at full brightness (no center→edge taper; the center-out timing still reads as a blast)
         BACK_DELAY    = 0.0    # front & back blast together (no trailing offset)
         SWEEP_FIXED   = 0.07   # core→rim hue sweep at drift=0 — outer cells shift further off the core
         SWEEP_DRIFT   = 0.18   # extra core→rim sweep added at full drift
@@ -2406,7 +2406,7 @@ class SceneEngine:
             if self._stop.is_set():
                 return
             hue = (h0 + random.uniform(-variation, variation)) % 1.0
-            v = 0.30 + self.drift_amount * 0.70   # drift=0→30% (on the floor), drift=1→100%
+            v = 1.0   # always full brightness; drift only varies the hue spread, not brightness
             dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, v)
             self._set_light(i, int(dr * 255), int(dg * 255), int(db * 255))
             light_hues[i] = hue
@@ -2429,7 +2429,7 @@ class SceneEngine:
                 if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.25:
                     break
             light_hues[target] = hue
-            v = 0.30 + self.drift_amount * 0.70   # drift=0→30% (on the floor), drift=1→100%
+            v = 1.0   # always full brightness; drift only varies the hue spread, not brightness
             dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, v)
             self._set_light(target, int(dr * 255), int(dg * 255), int(db * 255))
             idx += 1
