@@ -521,7 +521,7 @@
       justify-content: center;
       gap: 5px;
       -webkit-tap-highlight-color: transparent;
-      transition: opacity 0.12s, border-color 0.12s;
+      transition: opacity 0.12s, border-color 0.12s, box-shadow 0.12s;
     }
     .sb .icon {
       display: block;
@@ -533,7 +533,8 @@
     .sb:not(.active) .mini-stage { opacity: 0.35; }
     .sb > span:not(.icon) { color: #999; transition: color 0.12s; }
     .sb.active > span:not(.icon) { color: #eee; }
-    .sb.active { opacity: 1; border-color: #e02020; }   /* thick red = clearly the selected scene */
+    /* Selected scene: same white glowing ring as a held light bulb (.light.held-highlight). */
+    .sb.active { opacity: 1; border-color: #fff; box-shadow: 0 0 0 3px #fff, 0 0 18px 5px rgba(255,255,255,0.75); }
     .sb.holding { border-color: rgba(255,255,255,0.15); border-style: dashed; }
 
     /* Mini light diagrams (location scenes) */
@@ -554,11 +555,11 @@
       background: #1a1a1a;
       border-radius: 10px;
       overflow: hidden;
-      border: 3px solid transparent;   /* match .sb so active red border doesn't shift layout */
-      transition: border-color 0.12s;
+      border: 3px solid transparent;   /* match .sb so the active border doesn't shift layout */
+      transition: border-color 0.12s, box-shadow 0.12s;
     }
     .sb-pair.col { flex-direction: column; }
-    .sb-pair:has(.sb.active) { border-color: #e02020; }
+    .sb-pair:has(.sb.active) { border-color: #fff; box-shadow: 0 0 0 3px #fff, 0 0 18px 5px rgba(255,255,255,0.75); }
     .sb-pair .sb { border-radius: 0; border: none; flex: 1; min-width: 0; }
     .sb-pair.col .sb { padding: 4px 4px; gap: 2px; }
     .sb-pair.col .mini-stage { margin-bottom: 1px; transform: scale(0.85); transform-origin: center top; }
