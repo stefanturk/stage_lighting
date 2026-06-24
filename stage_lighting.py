@@ -791,7 +791,6 @@ class SceneEngine:
     # everything"); a value of 1.0 maps to bri_max (the safety ceiling).
     BRI_REF_MIN = 0.30
     BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
-    DIM_WARM   = (204, 140, 88)    # warm white at ~80% — brighter secondary for split & alternate
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
     SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
     SIGNAL_EMA_ALPHA = 0.25        # smoothing — ~10 samples (~20s) to settle
@@ -1922,6 +1921,17 @@ class SceneEngine:
 
             self._stop.wait(self.RAINBOW_STEP)
 
+    def _faded_complement(self, base):
+        """The secondary (background) tint for split & alternate: the complement of `base`
+        (opposite hue on the color wheel) faded hard toward a dim white, so it reads as a soft
+        tint of the opposite color rather than a saturated clash. Greyscale input → dim white."""
+        r, g, b = base
+        h, s, _ = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+        cr, cg, cb = colorsys.hsv_to_rgb((h + 0.5) % 1.0, s, 1.0)   # complement at full value
+        FADE = 0.75            # pull 75% toward dim white (faded pretty hard)
+        DIM_WHITE = 175        # dim-white target the complement fades into
+        return tuple(int(c * 255 * (1 - FADE) + DIM_WHITE * FADE) for c in (cr, cg, cb))
+
     def _alternate_loop(self, r, g, b):
         n = self._n()
         even = list(range(0, n, 2))
@@ -1929,13 +1939,14 @@ class SceneEngine:
         # Cascade entry: each light gets its initial phase-0 value
         step_t = self._rollout_step()
         r, g, b = self.staged_color
+        sec = self._faded_complement((r, g, b))   # faded-complement secondary
         for i in range(n):
             if self._stop.is_set():
                 return
             if i % 2 == 0:
                 self._set_light(i, r, g, b)
             else:
-                self._set_light(i, *self.DIM_WARM)
+                self._set_light(i, *sec)
             time.sleep(step_t)
         phase = 0
         while not self._stop.is_set() and self._is_current():
@@ -1943,10 +1954,11 @@ class SceneEngine:
             beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
             if phase % 2 == 0:
                 r, g, b = self.live_color   # new color at start of each 2-beat cycle
+            sec = self._faded_complement((r, g, b))
             if phase % 2 == 0:
-                self._set_two_groups(even, r, g, b, odd, *self.DIM_WARM)
+                self._set_two_groups(even, r, g, b, odd, *sec)
             else:
-                self._set_two_groups(odd, r, g, b, even, *self.DIM_WARM)
+                self._set_two_groups(odd, r, g, b, even, *sec)
             phase += 1
             self._next_beat_wait(beat_s)
 
@@ -2004,12 +2016,13 @@ class SceneEngine:
                 all_lights = self._split_corner_track(prev=all_lights)
 
             boundary = pos if pos <= n else period - pos
+            sec = self._faded_complement((rv, gv, bv))   # faded-complement secondary
 
             for j, light_idx in enumerate(all_lights):
                 if j < boundary:
                     self._set_light(light_idx, rv, gv, bv)
                 else:
-                    self._set_light(light_idx, *self.DIM_WARM)
+                    self._set_light(light_idx, *sec)
 
             step += 1
             self._next_beat_wait(beat_s)
