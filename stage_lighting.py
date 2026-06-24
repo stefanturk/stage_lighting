@@ -2022,8 +2022,8 @@ class SceneEngine:
         # at zero drift); color drift widens that sweep. Each blast's start hue rides
         # live_color (chosen color + global drift). The back row trails the front by a
         # phase fraction, so the wall-clock trail scales with the speed setting.
-        LINGER_CENTER = 1.25   # center decay length (>1 → the core never fully dies before the next blast)
-        LINGER_EDGE   = 0.45   # outer cells fade fast — energy stays central, edges just bloom and go
+        LINGER_CENTER = 3.0    # center decay length — core fades slowly (sustained bright core)
+        LINGER_EDGE   = 0.30   # outer cells fade fast — same peak as center, but blink off quickly
         BACK_DELAY    = 0.03   # back row trails the front by this fraction of a pulse (barely noticeable)
         SWEEP_FIXED   = 0.03   # core→rim hue sweep at drift=0 — a whisper of sunrise; barely varies
         SWEEP_DRIFT   = 0.10   # extra core→rim sweep added at full drift
@@ -2062,7 +2062,11 @@ class SceneEngine:
                     # spreads; outer cells fade fast (bloom and go) so it doesn't just chase across.
                     # The previous blast's tail (+1.0) keeps the core from fully dying before the
                     # next one re-ignites it.
-                    linger = LINGER_EDGE + (LINGER_CENTER - LINGER_EDGE) * (1.0 - d)
+                    # Every cell PEAKS at full brightness when the front reaches it (_fall(0)=1.0);
+                    # only the DECAY length varies with distance — center fades much slower (long
+                    # linger, biased to the center via the square), edges blink off fast. So the
+                    # blast flashes full as it spreads, then lingers as a bright central core.
+                    linger = LINGER_EDGE + (LINGER_CENTER - LINGER_EDGE) * (1.0 - d) ** 2
                     inten = max(_fall(row_phase - d, linger), _fall(row_phase + 1.0 - d, linger))
                     if inten <= 0.01:
                         self._set_light(idx, 0, 0, 0)
