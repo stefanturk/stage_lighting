@@ -2028,8 +2028,11 @@ class SceneEngine:
             self._next_beat_wait(beat_s)
 
     def _pulse_loop(self, r, g, b):
-        MIN_V = 0.20   # 20% floor of the steady pulse oscillation
-        MAX_V = 0.60   # 60% ceiling of the steady pulse oscillation
+        # Authored so that through a FULL-range brightness window (bri_min=0, bri_max=1) the lights
+        # swing ~30%→80%. _bri_apply remaps the authored band [BRI_REF_MIN..1] onto [bri_min..bri_max],
+        # so at full range an authored v shows as (v-0.30)/0.70: 0.51→30%, 0.86→80%.
+        MIN_V = 0.51   # ~30% floor of the steady pulse oscillation at full range
+        MAX_V = 0.86   # ~80% ceiling of the steady pulse oscillation at full range
         n = self._n()
         phase = 0.0
         prev_t = time.time()
