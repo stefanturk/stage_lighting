@@ -1153,9 +1153,11 @@ class SceneEngine:
                 else:
                     cr, cg, cb, con = 0, 0, 0, False
                 # Hold-to-highlight: this path skips _set_light, so apply the boost here too.
+                # A held bulb bypasses the brightness cap entirely → full 100%.
                 if self._highlight and i in self._highlight:
                     cr, cg, cb, con = self._highlight_color(cr, cg, cb)
-                cr, cg, cb, con = self._bri_apply(cr, cg, cb, con)
+                else:
+                    cr, cg, cb, con = self._bri_apply(cr, cg, cb, con)
                 self.real.set_light(i, cr, cg, cb, con, force=force)
 
     def _set_two_groups(self, group_a, ra, ga, ba, group_b, rb, gb, bb):
@@ -1608,12 +1610,16 @@ class SceneEngine:
             return
         # Hold-to-highlight boost (also mirrored in _set_all / _set_indices, which
         # write the real driver directly and would otherwise bypass this).
-        if self._highlight and index in self._highlight:
+        held = bool(self._highlight and index in self._highlight)
+        if held:
             r, g, b, on = self._highlight_color(r, g, b)
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
-            rr, rg, rb, ron = self._bri_apply(r, g, b, on)
+            if held:
+                rr, rg, rb, ron = r, g, b, on   # hold bypasses the brightness cap → full 100%
+            else:
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
             self.real.set_light(index, rr, rg, rb, ron, force=force)
 
     def _highlight_color(self, r, g, b):
@@ -1769,10 +1775,9 @@ class SceneEngine:
                     if ip is None:
                         continue
                     if i in self._highlight:
-                        cr, cg, cb, con = self._highlight_color(r, g, b)
+                        cr, cg, cb, con = self._highlight_color(r, g, b)   # held → bypass cap, 100%
                     else:
-                        cr, cg, cb, con = r, g, b, on
-                    cr, cg, cb, con = self._bri_apply(cr, cg, cb, con)
+                        cr, cg, cb, con = self._bri_apply(r, g, b, on)
                     self.real.set_light(i, cr, cg, cb, con, force=force)
             else:
                 rr, rg, rb, ron = self._bri_apply(r, g, b, on)
@@ -1963,70 +1968,45 @@ class SceneEngine:
             self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _chase_loop(self, r, g, b):
-        n = self._n()
-        forward  = list(range(n))
-        backward = list(range(n - 1, -1, -1))
-        circle   = self._circle()
-        bounce   = list(range(n)) + list(range(n - 2, 0, -1))
-        patterns = [forward, backward, circle, bounce]
-
+        # One comet per row. Each row's columns are its own track; the head sweeps the
+        # row and a tail trails BEHIND it, fading monotonically down to the speed floor
+        # so the cells just AHEAD of (and a clean gap before) the head are the darkest —
+        # the comet's tail clearly ends before the head comes back around. The two rows
+        # run MIRRORED (opposite directions, criss-cross). n≤5 → a single row, one comet.
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
-        def _enabled_pat(base):
-            filtered = [p for p in base if p not in disabled]
-            return filtered if filtered else base
 
-        pat_idx = random.choice([0, 1])   # 50% chance to start L→R vs R→L
+        back  = self._back()    # [] when n≤5
+        front = self._front()
+        rows = [row for row in (back, front) if row]
+        directions = [1, -1]    # row 0 sweeps L→R, row 1 sweeps R→L (mirrored)
+
         step = 0
-        history = []   # list of head sets, oldest first, max 5 entries
-
-        r, g, b = self.live_color   # snapshot per pattern traversal, not per beat
-
-        # Dim all lights to the speed-dependent background floor as background
-        minf = self.SPEED_CHASE_MIN[self.scene_speeds.get('chase', 1)]
-        dr, dg, db = max(1, int(r * minf)), max(1, int(g * minf)), max(1, int(b * minf))
-        for i in range(n):
-            self._set_light(i, dr, dg, db)
-
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('chase', 1)
-            pat = _enabled_pat(patterns[pat_idx % len(patterns)])
-            L = len(pat)
-            pos1 = pat[step % L]
-            head_set = {pos1}
+            r, g, b = self.live_color           # live color (picks up drift/color changes)
+            minf = self.SPEED_CHASE_MIN[speed]   # background floor: slow 30% … ultra 0%
 
-            trail_depth = min(5, 2 + int(self.drift_amount * 3))
-            first_ghost_factor = 0.35 + self.drift_amount * 0.3
-            # Background floor scales inversely with speed (slow=30% … ultra=0%)
-            minf = self.SPEED_CHASE_MIN[speed]
-            dr, dg, db = max(1, int(r * minf)), max(1, int(g * minf)), max(1, int(b * minf))
-            lit = head_set.copy()
-            for age, hist in enumerate(reversed(history)):   # 0 = most recent
-                factor = first_ghost_factor * (0.5 ** age)
-                for p in hist:
-                    if p in lit:
+            for ri, row in enumerate(rows):
+                cols = len(row)
+                if cols == 0:
+                    continue
+                # Tail length ≈ just over half the row's columns (5 cols → 3-wide comet).
+                comet = max(2, cols // 2 + 1)
+                direction = directions[ri % len(directions)]
+                head_col = (step % cols) if direction > 0 else (cols - 1 - (step % cols))
+                for ci, idx in enumerate(row):
+                    if idx in disabled:
                         continue
-                    if age < trail_depth:
-                        self._set_light(p, max(1, int(r * factor)), max(1, int(g * factor)), max(1, int(b * factor)))
-                        lit.add(p)
+                    # Circular distance BEHIND the head (opposite travel); 0 = head.
+                    d = ((head_col - ci) * direction) % cols
+                    if d < comet:
+                        # head (d=0) full, fading linearly down to the floor at the tail end
+                        factor = 1.0 - (1.0 - minf) * (d / comet)
                     else:
-                        self._set_light(p, dr, dg, db)
-
-            # Dim all lights not in head or tail to 10%
-            for i in range(n):
-                if i not in lit:
-                    self._set_light(i, dr, dg, db)
-
-            self._set_light(pos1, r, g, b)
-
-            history.append(head_set)
-            if len(history) > 5:
-                history.pop(0)
+                        factor = minf       # dark gap ahead of / before the head
+                    self._set_light(idx, int(r * factor), int(g * factor), int(b * factor))
 
             step += 1
-            if step >= L:
-                step = 0
-                pat_idx += 1
-                r, g, b = self.live_color   # pick up new color at pattern boundary
             self._next_beat_wait(self.tap.beat_seconds * self.SPEED_CHASE[speed])
 
     def _sparkle_loop(self, r, g, b):

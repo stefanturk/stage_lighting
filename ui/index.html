@@ -136,7 +136,7 @@
       box-shadow: 0 0 0 3px #fff, 0 0 18px 5px rgba(255,255,255,0.75) !important;
     }
     /* Two-row mode: squish lights to ovals so bottom controls stay visible */
-    .map-two-row .light { aspect-ratio: unset; height: 78px; }
+    .map-two-row .light { aspect-ratio: unset; height: 56px; }
     .map-two-row .light-num { font-size: 10px; }
     .light.front-dot { border-style: solid; }
     .light.on { border-color: transparent; }
@@ -604,6 +604,17 @@
     .map-btn.mapping-active {
       background: #3a0000;
       border-color: #a00;
+      color: #f66;
+    }
+    /* Hold confirmation: pulse red the instant a press registers (calibrate only
+       fires after the slow 3s fill, so this gives immediate "you hit it" feedback). */
+    @keyframes map-hold-pulse {
+      0%   { border-color: #a00; box-shadow: 0 0 0 0 rgba(220, 0, 0, 0.7); }
+      50%  { border-color: #f33; box-shadow: 0 0 10px 3px rgba(220, 0, 0, 0.55); }
+      100% { border-color: #a00; box-shadow: 0 0 0 0 rgba(220, 0, 0, 0.7); }
+    }
+    .map-btn.holding {
+      animation: map-hold-pulse 0.7s ease-in-out infinite;
       color: #f66;
     }
     .map-btn-fill {
@@ -1166,6 +1177,19 @@
 
     <div class="divider"></div>
 
+    <!-- Global brightness min/max -->
+    <div class="brightness-row">
+      <span class="drift-label">brightness</span>
+      <div class="range-rail" id="bri-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-fill"></div>
+        <input type="range" id="bri-min" class="range-input" min="0" max="100" value="30" step="1">
+        <input type="range" id="bri-max" class="range-input" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
     <!-- Next color swatches -->
     <div class="colour-row">
       <span class="colour-label">next</span>
@@ -1194,18 +1218,8 @@
 
     <!-- Drift slider -->
     <div class="drift-row">
-      <span class="drift-label">drift</span>
+      <span class="drift-label">color drift</span>
       <input type="range" id="drift-slider" class="drift-slider" min="0" max="100" value="50" step="1">
-    </div>
-
-    <div class="brightness-row">
-      <span class="drift-label">bright</span>
-      <div class="range-rail" id="bri-rail">
-        <div class="range-track"></div>
-        <div class="range-fill" id="bri-fill"></div>
-        <input type="range" id="bri-min" class="range-input" min="0" max="100" value="30" step="1">
-        <input type="range" id="bri-max" class="range-input" min="0" max="100" value="100" step="1">
-      </div>
     </div>
 
     <div class="divider"></div>
@@ -1236,7 +1250,7 @@
           <div class="map-btn-fill" id="map-btn-fill"></div>
         </button>
         <button id="signals-btn" class="map-btn signals-btn" onclick="openSignalModal()">
-          Signals
+          SNR
         </button>
       </div>
       <div class="tap-block">
@@ -1304,14 +1318,14 @@
     },
     { id: 'everywhere', cls: 's-everywhere', label: 'Everywhere all at once', icon: '✦' },
     { section: 'Solid & Slow' },
-    { id: 'split',     cls: 's-split',    label: 'Split',      icon: '◑' },
-    { id: 'alternate', cls: 's-alternate',label: 'Alternate',  icon: '⇄' },
-    { id: 'backfront', cls: 's-backfront',label: 'Ocean',      icon: '🌊' },
-    { id: 'rainbow',   cls: 's-rainbow',  label: 'Rainbow',    icon: '◑' },
-    { section: 'Getting Crazier' },
     { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
     { id: 'sparkle',   cls: 's-sparkle',  label: 'Sparkle',    icon: '✦' },
+    { id: 'split',     cls: 's-split',    label: 'Split',      icon: '◑' },
+    { id: 'alternate', cls: 's-alternate',label: 'Alternate',  icon: '⇄' },
+    { section: 'Getting Crazier' },
     { id: 'shift',     cls: 's-shift',    label: 'Shift',      icon: '⇥' },
+    { id: 'backfront', cls: 's-backfront',label: 'Ocean',      icon: '🌊' },
+    { id: 'rainbow',   cls: 's-rainbow',  label: 'Rainbow',    icon: '◑' },
     { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
     { section: 'Dynamic' },
     { id: 'white',     cls: 's-white',    label: 'All',        icon: '☀' },
@@ -1332,6 +1346,7 @@
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
   let _appliedSwatch = 6; // last color actually pushed to the lights (vs. merely staged)
+  let _prevAppliedSwatch = 6; // the applied color from ONE step back — what a hold reverts to
 
   // Hold-to-return: scene plays while held (>HOLD_THRESHOLD_MS), reverts BOTH the
   // scene and the color on release. A quick tap is a permanent change instead.
@@ -1448,11 +1463,13 @@
     }
   }
 
-  // Record the last color actually pushed to the lights (vs. merely staged). A hold snapshots
-  // this at grab-time and reverts to it on release, so releasing returns to exactly what was
-  // live when you grabbed the hold.
+  // Record the applied color, keeping _prevAppliedSwatch trailing one step behind so a
+  // hold-release can revert to the color that was live BEFORE the most recent change
+  // (e.g. blue → tap red → hold → release = blue). Skipped while a hold is active so the
+  // hold's own temporary scene/color changes don't pollute the history.
   function setAppliedSwatch(idx) {
     if (idx === _appliedSwatch) return;
+    if (!_holdActive) _prevAppliedSwatch = _appliedSwatch;
     _appliedSwatch = idx;
   }
 
@@ -1713,9 +1730,9 @@
       try { btn.setPointerCapture(e.pointerId); } catch (_) {}
       _released = false;
       _holdPrevScene = currentScene;
-      // Snapshot the color that's live right now, so releasing the hold returns to exactly
-      // what was showing when you grabbed it (the held scene preview is temporary).
-      _holdPrevSwatch = _appliedSwatch;
+      // Restore the color from ONE step back — the look that was live before the most
+      // recent change — so blue → tap red → hold → release returns to blue, not red.
+      _holdPrevSwatch = _prevAppliedSwatch;
       _holdBtnId = sceneName;
       _holdActive = true;
       _holdStart = Date.now();
@@ -1961,10 +1978,13 @@
 
   function mapHoldStart(e) {
     e.preventDefault();
+    const btn = document.getElementById('map-btn');
+    btn.classList.add('holding');   // immediate red pulse so you know the press registered
     const fill = document.getElementById('map-btn-fill');
     fill.style.transition = 'transform 3s linear';
     fill.style.transform = 'scaleX(1)';
     _mapHoldTimer = setTimeout(() => {
+      btn.classList.remove('holding');
       fill.style.transition = '';
       fill.style.transform = 'scaleX(0)';
       fetch('/mapping/start', { method: 'POST' }).catch(() => {});
@@ -1975,6 +1995,7 @@
     e.preventDefault();
     clearTimeout(_mapHoldTimer);
     _mapHoldTimer = null;
+    document.getElementById('map-btn').classList.remove('holding');
     const fill = document.getElementById('map-btn-fill');
     fill.style.transition = 'transform 0.2s ease';
     fill.style.transform = 'scaleX(0)';
