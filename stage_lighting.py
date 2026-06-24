@@ -839,8 +839,8 @@ class SceneEngine:
         self._last_stall = None                  # wall-clock ts of last stall
         self._last_stall_mono = 0.0              # monotonic ts of last stall (cooldown)
         self.current = "off"
-        self.staged_color = (255, 255, 255)
-        self.live_color = (255, 255, 255)
+        self.staged_color = (180, 0, 255)   # purple on startup (was white)
+        self.live_color = (180, 0, 255)
         self.scene_speeds = {}
         self.scene_drifts = {}
         # Global brightness window — live (eased) values + their ease targets. See BRI_REF_MIN /
@@ -1560,6 +1560,17 @@ class SceneEngine:
             self._auto_scene_history = []
             self._auto_color_history = []
         self.auto_on = on
+
+    def note_user_activity(self):
+        """Reset the auto-cycler's idle countdown whenever the user does something,
+        so an auto change never lands a beat after a manual tweak. Auto effectively
+        pauses while the user is active and resumes a full interval after they stop.
+        No-op when auto is off (timers get snapped fresh in set_auto on enable)."""
+        if not self.auto_on:
+            return
+        now = time.time()
+        self._auto_last_color_t = now
+        self._auto_last_scene_t = now
 
     def _auto_pick_color(self):
         idx, tries = 0, 0
@@ -2778,6 +2789,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self.send_response(404); self.end_headers()
 
         def do_POST(self):
+            # Any genuine user action resets the auto-cycler's idle countdown, so
+            # auto won't change scene/color a moment after the user just did. (Auto
+            # toggling, mapping, deploy and read-only paths are intentionally excluded.)
+            _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed",
+                             "/drift", "/brightness", "/highlight", "/settings")
+            if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
+                engine.note_user_activity()
             if self.path.startswith("/scene/"):
                 name = self.path[len("/scene/"):]
                 # Hitting Off means "stop" — cancel auto so it doesn't cycle back on.
