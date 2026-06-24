@@ -764,7 +764,8 @@ class SceneEngine:
     SPEED_SPLIT   = [4.0, 2.0, 1.0, 0.5]
     SPEED_CHASE   = [2.0, 1.0, 0.5, 0.25]
     SPEED_CHASE_MIN = [0.30, 0.20, 0.10, 0.0]   # background floor, inversely ∝ speed (slow→ultra)
-    CHASE_BRI_FLOOR = 0.30   # chase never dims below 30%, even with the brightness knob at 0
+    SCENE_BRI_FLOOR = 0.30   # these scenes never dim below 30%, even with the brightness knob at 0
+    SCENE_BRI_FLOOR_SCENES = ('chase', 'sparkle')
     SPEED_SPARKLE = [12.0, 6.0, 3.0, 1.5]
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
@@ -1697,8 +1698,8 @@ class SceneEngine:
         norm = (v - self.BRI_REF_MIN) / span if span > 0 else 0.0
         norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
         new_v = self.bri_min + (self.bri_max - self.bri_min) * norm
-        if self.current == 'chase':
-            new_v = max(new_v, self.CHASE_BRI_FLOOR)   # chase keeps a 30% floor even at knob 0
+        if self.current in self.SCENE_BRI_FLOOR_SCENES:
+            new_v = max(new_v, self.SCENE_BRI_FLOOR)   # chase/sparkle keep a 30% floor even at knob 0
         if new_v <= 0.001:
             return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
         chroma = m - min(r, g, b)
@@ -1993,22 +1994,25 @@ class SceneEngine:
             self._next_beat_wait(beat_s)
 
     def _pulse_loop(self, r, g, b):
-        MIN_V = 0.20   # 20% floor
-        MAX_V = 0.60   # 60% ceiling
+        MIN_V = 0.20   # 20% floor of the steady pulse oscillation
+        MAX_V = 0.60   # 60% ceiling of the steady pulse oscillation
         n = self._n()
         phase = 0.0
         prev_t = time.time()
-        # Pulse has no spatial layout, so its rollout is a left/right color wash over ~1 beat:
-        # each light shows `sweep_from` until the wash reaches it, then live_color (the global
-        # brightness pulse rides on top either way). At entry the wash rises from black (build-up,
-        # not an instant full-stage flash); on a color change it rises from the previous color so
-        # the new one flows across instead of every light flipping at once.
-        order, sweep_from, sweep_t0 = list(range(n)), (0, 0, 0), time.time()
+        # Entry brightness follows the scene we came FROM: snapshot the stage and start the pulse at
+        # its average brightness, then ease into the oscillation over the first beat. No hardcoded
+        # per-scene table — bright scenes (e.g. all purple) start bright, OFF starts from black, and
+        # medium scenes (chase, sparkle) naturally start around half.
+        levels = [max(d["r"], d["g"], d["b"]) / 255.0 for d in self.virtual.state()]
+        start_level = sum(levels) / len(levels) if levels else 0.0
+        ramp_t0 = time.time()
+        # Mid-scene color change: wash the new color across the lights (L/R) instead of flipping all
+        # at once. sweep_from is None except while such a wash is in flight.
+        order, sweep_from, sweep_t0 = list(range(n)), None, 0.0
         def _begin_sweep(frm):
             nonlocal order, sweep_from, sweep_t0
             order = list(range(n))[::random.choice([1, -1])]
             sweep_from, sweep_t0 = frm, time.time()
-        _begin_sweep((0, 0, 0))
         while not self._stop.is_set() and self._is_current():
             now = time.time()
             speed = self.scene_speeds.get('pulse', 1)
@@ -2019,14 +2023,24 @@ class SceneEngine:
                 _begin_sweep(self._prev_staged or self.live_color)
                 self._color_dirty = False
             rv, gv, bv = self.live_color
-            fr, fg, fb = sweep_from
-            sweep_dur = max(0.25, self.tap.beat_seconds)
-            reached = set(order[: int(n * min(1.0, (now - sweep_t0) / sweep_dur))])
             # +cos so phase 0 starts at MAX (60%) and pulses down, not up from the floor
             v = MIN_V + (MAX_V - MIN_V) * (0.5 + 0.5 * math.cos(2 * math.pi * phase))
-            for i in range(n):
-                cr, cg, cb = (rv, gv, bv) if i in reached else (fr, fg, fb)
-                self._set_light(i, max(1, int(cr * v)), max(1, int(cg * v)), max(1, int(cb * v)))
+            ramp = min(1.0, (now - ramp_t0) / max(0.25, self.tap.beat_seconds))
+            if ramp < 1.0:                       # ease from the incoming stage brightness into the pulse
+                v = start_level + (v - start_level) * ramp
+            if sweep_from is not None:
+                sweep_dur = max(0.25, self.tap.beat_seconds)
+                frac = min(1.0, (now - sweep_t0) / sweep_dur)
+                reached = set(order[: int(n * frac)])
+                fr, fg, fb = sweep_from
+                for i in range(n):
+                    cr, cg, cb = (rv, gv, bv) if i in reached else (fr, fg, fb)
+                    self._set_light(i, max(1, int(cr * v)), max(1, int(cg * v)), max(1, int(cb * v)))
+                if frac >= 1.0:
+                    sweep_from = None
+            else:
+                for i in range(n):
+                    self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
             self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _chase_loop(self, r, g, b):
