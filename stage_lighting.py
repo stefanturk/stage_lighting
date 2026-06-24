@@ -1950,23 +1950,29 @@ class SceneEngine:
             phase += 1
             self._next_beat_wait(beat_s)
 
-    def _split_corner_track(self):
+    def _split_corner_track(self, prev=None):
         """A boustrophedon ("U-turn") track over the stage starting from a random corner.
         Two rows → snake one row then the other in the opposite direction (e.g. front L→R,
         back R→L), one of the 4 corner orientations; one row → either end. The color fills
-        along this track and recedes back along it, so a 2×4 reads e.g. 5-8,4-1 then 1-4,8-5."""
+        along this track and recedes back along it, so a 2×4 reads e.g. 5-8,4-1 then 1-4,8-5.
+        `prev` (the last track) is excluded so two consecutive cycles never start at the same
+        corner."""
         front = self._front()
         back  = self._back()
         if back:
-            return random.choice([
+            tracks = [
                 front + back[::-1],     # front-left  start (e.g. 5-8, 4-1)
                 front[::-1] + back,     # front-right start (e.g. 8-5, 1-4)
                 back + front[::-1],     # back-left   start (e.g. 1-4, 8-5)
                 back[::-1] + front,     # back-right  start (e.g. 4-1, 5-8)
-            ])
-        # One row only: use it directly (don't duplicate indices — they'd overwrite each
-        # other each frame). Random end so it can start from either corner.
-        return random.choice([front, front[::-1]])
+            ]
+        else:
+            # One row only: use it directly (don't duplicate indices — they'd overwrite each
+            # other each frame). Either end so it can start from either corner.
+            tracks = [front, front[::-1]]
+        if prev:
+            tracks = [t for t in tracks if t[0] != prev[0]] or tracks   # never repeat the start corner
+        return random.choice(tracks)
 
     def _split_loop(self, r, g, b):
         all_lights = self._split_corner_track()
@@ -1995,7 +2001,7 @@ class SceneEngine:
             pos = step % period
             if pos == 0:
                 rv, gv, bv = self.live_color
-                all_lights = self._split_corner_track()
+                all_lights = self._split_corner_track(prev=all_lights)
 
             boundary = pos if pos <= n else period - pos
 
