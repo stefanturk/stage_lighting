@@ -768,6 +768,7 @@ class SceneEngine:
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
     SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
+    SPEED_EXPLODE = [8.0, 4.0, 2.0, 1.0]   # beats per pulse cycle (== spread time): slow 8 beats … ultra 1
     SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
@@ -811,7 +812,7 @@ class SceneEngine:
     # changes nobody could see = "phantom" changes.) Lists mirror the UI's AUTO_SCENES
     # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
     AUTO_SCENES = ["rainbow", "split", "alternate", "backfront",
-                   "chase", "sparkle", "shift", "disco"]
+                   "chase", "sparkle", "explode", "disco"]
     AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
                    (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
                    (180, 0, 255), (255, 0, 160)]
@@ -1517,6 +1518,8 @@ class SceneEngine:
             self._start(lambda: self._pulse_loop(r, g, b))
         elif name == "chase":
             self._start(lambda: self._chase_loop(r, g, b))
+        elif name == "explode":
+            self._start(lambda: self._explode_loop(r, g, b))
         elif name == "sparkle":
             self._start(lambda: self._sparkle_loop(r, g, b))
         elif name == "shift":
@@ -2008,6 +2011,61 @@ class SceneEngine:
 
             step += 1
             self._next_beat_wait(self.tap.beat_seconds * self.SPEED_CHASE[speed])
+
+    def _explode_loop(self, r, g, b):
+        # A blast ignites at the CENTER of each row and radiates outward to both edges,
+        # repeating continuously. Speed sets both the pulse rate and the travel speed:
+        # period == spread time (ultra = 1 beat, slow = 8 beats), so a blast is always in
+        # flight. A long, glowy falloff (longer than chase) trails behind each wavefront —
+        # the previous blast's tail still glows at the edges as the next ignites at center.
+        # Within one blast the hue sweeps core→rim by a FIXED amount (a sunrise visible even
+        # at zero drift); color drift widens that sweep. Each blast's start hue rides
+        # live_color (chosen color + global drift). The back row trails the front by a
+        # phase fraction, so the wall-clock trail scales with the speed setting.
+        FALLOFF_LEN = 0.85   # tail length in normalized-radius units — long & glowy
+        BACK_DELAY  = 0.12   # back row trails the front by this fraction of a pulse
+        SWEEP_FIXED = 0.10   # core→rim hue sweep at drift=0 (consistent "sunrise", ~36°)
+        SWEEP_DRIFT = 0.30   # extra core→rim sweep added at full drift
+
+        disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
+        front = self._front()
+        back  = self._back()    # [] when n≤5 → single row, no trailing row
+
+        def _falloff(x):
+            return 0.0 if x < 0 else max(0.0, 1.0 - x / FALLOFF_LEN)
+
+        phase = 0.0
+        prev_t = time.time()
+        while not self._stop.is_set() and self._is_current():
+            now = time.time()
+            speed = self.scene_speeds.get('explode', 1)
+            spread_s = self.tap.beat_seconds * self.SPEED_EXPLODE[speed]
+            phase = (phase + (now - prev_t) / spread_s) % 1.0
+            prev_t = now
+
+            r, g, b = self.live_color
+            base_h, s0, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            sweep = SWEEP_FIXED + self.drift_amount * SWEEP_DRIFT
+
+            for row, row_phase in ((front, phase), (back, (phase - BACK_DELAY) % 1.0)):
+                cols = len(row)
+                if cols == 0:
+                    continue
+                center = (cols - 1) / 2.0
+                max_d = center or 1.0
+                for ci, idx in enumerate(row):
+                    if idx in disabled:
+                        continue
+                    d = abs(ci - center) / max_d
+                    # Current front + previous front's lingering tail (glowy overlap).
+                    inten = max(_falloff(row_phase - d), _falloff(row_phase + 1.0 - d))
+                    if inten <= 0.01:
+                        self._set_light(idx, 0, 0, 0)
+                        continue
+                    h = (base_h + sweep * d) % 1.0
+                    rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
+                    self._set_light(idx, int(rr * 255), int(gg * 255), int(bb * 255))
+            self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _sparkle_loop(self, r, g, b):
         n = self._n()
