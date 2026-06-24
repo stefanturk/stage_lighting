@@ -1088,14 +1088,20 @@
       }
       .light-num { font-size: 14px; }
 
-      /* Color swatches: compact landscape rectangles */
+      /* Color swatches: compact landscape rectangles (shorter in Y to free bottom space) */
       .swatch {
         aspect-ratio: unset;
-        height: 26px;
+        height: 20px;
       }
+      .swatches { gap: 3px; }
 
-      /* Right-col: tighten gap between sections */
-      .right-col { gap: 4px; }
+      /* Right-col: tighten the gaps between sections so the bottom Map/SNR/TAP row stays
+         on-screen (the dead space between the knobs/buttons was pushing it off). */
+      .right-col { gap: 2px; }
+      .divider { margin: 0; }
+      /* The "update color" caption + apply arrow eat a whole row — slim them right down. */
+      .apply-row { min-height: 0; }
+      .apply-btn { width: 22px; height: 22px; line-height: 22px; font-size: 13px; }
 
       /* Scene grid: shorter rows, ~9% narrower columns (82px vs 90px) */
       .scenes {
@@ -1345,8 +1351,10 @@
   let numLights    = 8;
   let emptyPositions = new Set();  // position indices that are null in light_map
   let _lastSignal = [];            // latest per-position signal levels from /state
-  // Stage map layout: explicit 1-row vs 2-row choice (no auto-split). Persisted; default 2.
+  // Stage map layout: explicit 1-row vs 2-row choice (no auto-split). The server is the source
+  // of truth (shared across devices); localStorage is just a first-paint guess until /state lands.
   let _rowLayout = (localStorage.getItem('rowLayout') === '1') ? 1 : 2;
+  let _rowLayoutCommandedAt = 0;   // debounce: ignore server echo right after we set it locally
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
   let _appliedSwatch = 6; // last color actually pushed to the lights (vs. merely staged)
@@ -1622,6 +1630,17 @@
       document.getElementById('bpm-display').innerHTML =
         data.bpm.toFixed(1) + '<span class="bpm-unit">BPM</span>';
     }
+    // Adopt the server's shared row layout (so a device joining mid-show matches everyone else),
+    // unless we just changed it locally and are waiting for the echo.
+    if (data.row_layout !== undefined && Date.now() - _rowLayoutCommandedAt > 3000) {
+      const srv = data.row_layout === 1 ? 1 : 2;
+      if (srv !== _rowLayout) {
+        _rowLayout = srv;
+        localStorage.setItem('rowLayout', String(srv));
+        _updateRowSelButtons();
+        buildStageMap(numLights);
+      }
+    }
     if (data.empty_positions !== undefined) {
       const newSet = new Set(data.empty_positions);
       const changed = newSet.size !== emptyPositions.size ||
@@ -1726,6 +1745,7 @@
   function attachHoldBehavior(btn, sceneName) {
     let _holdTimer = null;
     let _released = false;
+    let _holdFired = false;   // the hold threshold elapsed → this press is a HOLD, not a tap
     btn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       // Capture the pointer so the release always fires on THIS button, even if
@@ -1733,6 +1753,7 @@
       // and the next tap elsewhere gets swallowed.
       try { btn.setPointerCapture(e.pointerId); } catch (_) {}
       _released = false;
+      _holdFired = false;
       _holdPrevScene = currentScene;
       // Restore the color from ONE step back — the look that was live before the most
       // recent change — so blue → tap red → hold → release returns to blue, not red.
@@ -1740,9 +1761,17 @@
       _holdBtnId = sceneName;
       _holdActive = true;
       _holdStart = Date.now();
-      setScene(sceneName);
+      // Optimistic press feedback: light up the button now, lock polls so they don't revert it.
+      // The actual scene fire is DEFERRED until we know tap vs hold — a tap rolls out, a hold
+      // snaps. (Firing on press would force every tap to skip its roll-out too.)
+      _sceneLockedUntil = Date.now() + 5000;
+      document.querySelectorAll('.sb').forEach(el => {
+        el.classList.toggle('active', el.id === `btn-${sceneName}`);
+      });
       _holdTimer = setTimeout(() => {
+        _holdFired = true;
         btn.classList.add('holding');
+        setScene(sceneName, true);   // confirmed hold → snap the preview in, no roll-out
       }, HOLD_THRESHOLD_MS);
     });
     function onRelease() {
@@ -1751,15 +1780,16 @@
       clearTimeout(_holdTimer);
       btn.classList.remove('holding');
       _holdActive = false;
-      const wasHold = (_holdBtnId === sceneName &&
-                       Date.now() - _holdStart >= HOLD_THRESHOLD_MS);
       _holdBtnId = null;
-      if (wasHold) {
-        // Revert the color to whatever was selected before the hold (ignoring any
-        // cycling during it), then re-fire the previous scene with that color.
+      if (_holdFired) {
+        // Hold: revert the color to whatever was selected before the hold (ignoring any
+        // cycling during it), then snap the previous scene back instantly — no roll-out.
         const prev = PRESETS[_holdPrevSwatch];
         if (prev) selectColor(_holdPrevSwatch, prev.r, prev.g, prev.b);
-        setScene(_holdPrevScene);
+        setScene(_holdPrevScene, true);
+      } else {
+        // Tap: a permanent change — fire it WITH its roll-out (hold is the only thing that skips).
+        setScene(sceneName, false);
       }
     }
     btn.addEventListener('pointerup', onRelease);
@@ -1778,7 +1808,7 @@
     } catch (e) {}
   }
 
-  async function setScene(name) {
+  async function setScene(name, instant = false) {
     // Pressing OFF while auto is on disables auto mode (the server does this too;
     // update the toggle optimistically so it doesn't flash back on before the next poll).
     if (name === 'off' && autoMode) {
@@ -1802,7 +1832,8 @@
       setAppliedSwatch(selectedSwatch);
     }
     try {
-      applyState(await fetch(`/scene/${name}`, { method: 'POST' }).then(r => r.json()));
+      const sceneUrl = instant ? `/scene/${name}?instant=1` : `/scene/${name}`;
+      applyState(await fetch(sceneUrl, { method: 'POST' }).then(r => r.json()));
       if (p?.noDrift) {
         _driftCommandedAt = Date.now();
         fetch('/drift', {
@@ -2332,6 +2363,14 @@
   function setRowLayout(rows) {
     _rowLayout = rows;
     localStorage.setItem('rowLayout', String(rows));
+    // Share the choice with the server so every device (and any phone that joins mid-show)
+    // shows the same configuration without re-calibrating.
+    _rowLayoutCommandedAt = Date.now();
+    fetch('/rows', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ layout: rows }),
+    }).catch(() => {});
     _updateRowSelButtons();
     renderGridPreview();
     buildStageMap(numLights);
