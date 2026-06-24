@@ -1950,20 +1950,33 @@ class SceneEngine:
             phase += 1
             self._next_beat_wait(beat_s)
 
-    def _split_loop(self, r, g, b):
+    def _split_corner_track(self):
+        """A boustrophedon ("U-turn") track over the stage starting from a random corner.
+        Two rows → snake one row then the other in the opposite direction (e.g. front L→R,
+        back R→L), one of the 4 corner orientations; one row → either end. The color fills
+        along this track and recedes back along it, so a 2×4 reads e.g. 5-8,4-1 then 1-4,8-5."""
         front = self._front()
         back  = self._back()
-        # One row only: use it directly. Don't fall back to front+front — duplicate
-        # indices overwrite each other each frame, which left a single-row rig stuck
-        # showing the secondary colour and killed the step-through motion.
-        all_lights = front + back if back else front   # L→R front, then L→R back
+        if back:
+            return random.choice([
+                front + back[::-1],     # front-left  start (e.g. 5-8, 4-1)
+                front[::-1] + back,     # front-right start (e.g. 8-5, 1-4)
+                back + front[::-1],     # back-left   start (e.g. 1-4, 8-5)
+                back[::-1] + front,     # back-right  start (e.g. 4-1, 5-8)
+            ])
+        # One row only: use it directly (don't duplicate indices — they'd overwrite each
+        # other each frame). Random end so it can start from either corner.
+        return random.choice([front, front[::-1]])
+
+    def _split_loop(self, r, g, b):
+        all_lights = self._split_corner_track()
         n = len(all_lights)
         if n == 0:
             return
         period = 2 * n
         rv, gv, bv = self.live_color
 
-        # Entry rollout: sweep primary color across all lights before starting ping-pong
+        # Entry rollout: sweep primary color across the track before starting ping-pong
         step_t = self._rollout_step()
         for light_idx in all_lights:
             if self._stop.is_set():
@@ -1977,10 +1990,12 @@ class SceneEngine:
             speed = self.scene_speeds.get('split', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_SPLIT[speed]
 
-            # Pick up new color only at cycle boundary
+            # At each full-cycle boundary (all dim): pick up the new color AND re-pick the
+            # starting corner, so every cycle the U-turn can begin at a different corner.
             pos = step % period
             if pos == 0:
                 rv, gv, bv = self.live_color
+                all_lights = self._split_corner_track()
 
             boundary = pos if pos <= n else period - pos
 
