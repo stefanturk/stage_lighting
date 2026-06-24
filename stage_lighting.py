@@ -803,10 +803,12 @@ class SceneEngine:
     DRIFT_RETURN_S    = 3.0                   # ease back to the chosen color over this long when drift→0
     # Global brightness window (min/max), applied as a final value-remap at the output choke
     # points so it caps/floors EVERY scene without rewriting their render loops. BRI_REF_MIN is
-    # the authored baseline floor the scenes were tuned in — picking it equal to the default
-    # bri_min makes the default window (0.30→1.0) an identity transform (today's look unchanged
-    # for the main-band scenes). A new value below BRI_REF_MIN floors to bri_min ("floor
-    # everything"); a value of 1.0 maps to bri_max (the safety ceiling).
+    # the authored baseline floor the scenes were tuned in AND the hard bottom of the live window:
+    # the two thumbs (0..1) are remapped into [BRI_REF_MIN..1] before scaling, so the min thumb at
+    # 0 yields a 30% floor (NOT black) and the slider physically can't author lows below 30%. min
+    # thumb 1 → 100%, max thumb 1 → 100% (the ceiling). The default window (min=0, max=1) is the
+    # identity [0.30→1.0] — today's look unchanged. Scenes that need true black do it via on=False
+    # cells (strobe off-beats, location inactive zones, off/blackout), which bypass the remap.
     BRI_REF_MIN = 0.30
     BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
@@ -868,9 +870,9 @@ class SceneEngine:
         self.row_layout = 2
         # Global brightness window — live (eased) values + their ease targets. See BRI_REF_MIN /
         # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
-        self.bri_min = 0.30
+        self.bri_min = 0.0          # 0 → 30% floor after the [BRI_REF_MIN..1] remap (see _bri_apply)
         self.bri_max = 1.0
-        self.bri_min_target = 0.30
+        self.bri_min_target = 0.0
         self.bri_max_target = 1.0
         self._bri_gen = 0
         self._bri_stop = threading.Event()
@@ -1742,12 +1744,13 @@ class SceneEngine:
 
         The explicit off/blackout SCENES bypass this and stay truly dark (a deliberate
         go-dark command), and any cell a scene turns OFF (on=False) stays truly dark too —
-        the floor only lifts dim *lit* pixels, never gaps. Every scene authors its darkest
-        lit pixel at BRI_REF_MIN, so it lands exactly on bri_min and rides the min thumb
-        smoothly (raise it to compress the range, lower it for more contrast) — no hard
-        clamp, identical control on every scene. At the default window (0.30→1.0) with
-        BRI_REF_MIN=0.30 the authored band is an identity transform — today's look is
-        unchanged until the knob moves."""
+        the floor only lifts dim *lit* pixels, never gaps. The two thumbs (0..1) are remapped
+        into the [BRI_REF_MIN..1] band first, so the WHOLE controllable window lives in
+        30%–100%: the min thumb at 0 gives a 30% floor (never black), 10% gives ~37%, and
+        the lows can't be driven below 30% no matter where the slider sits. That's exactly
+        "every scene except strobe/off keeps a 30% floor" with no per-scene code — strobe's
+        off-beats and Off go dark via on=False above. At the default window (min=0, max=1)
+        this is the identity [0.30→1.0] — today's look is unchanged until the knob moves."""
         if self.current in ('off', 'blackout'):
             return r, g, b, on
         # A cell the scene explicitly turned OFF stays truly dark — this is what lets strobe
@@ -1760,10 +1763,13 @@ class SceneEngine:
         span = 1.0 - self.BRI_REF_MIN
         norm = (v - self.BRI_REF_MIN) / span if span > 0 else 0.0
         norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
-        # Scale the authored band [BRI_REF_MIN..1] into the live window [bri_min..bri_max] —
-        # the floor is purely bri_min (no hard clamp), so every scene's darkest lit pixel
-        # scales smoothly with the min thumb.
-        new_v = self.bri_min + (self.bri_max - self.bri_min) * norm
+        # Remap the two thumbs (0..1) into the [BRI_REF_MIN..1] band, THEN scale the authored
+        # band [BRI_REF_MIN..1] onto that window. So min thumb 0 → a 30% floor (not black),
+        # min thumb 1 → 100%; the lows can never be driven below 30% wherever the slider sits.
+        win = 1.0 - self.BRI_REF_MIN
+        eff_min = self.BRI_REF_MIN + win * self.bri_min
+        eff_max = self.BRI_REF_MIN + win * self.bri_max
+        new_v = eff_min + (eff_max - eff_min) * norm
         if new_v <= 0.001:
             return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
         chroma = m - min(r, g, b)
@@ -2172,9 +2178,9 @@ class SceneEngine:
         # dim/dark floor, with NO tail. It infrequently, randomly reverses direction so it occasionally
         # doubles back. The dot's color tracks live_color (picks up drift/color changes) and is
         # value-maxed to FULL brightness so it's always a crisp point regardless of how dim the chosen
-        # color is. Cells the dot has already passed sit at the speed floor of live_color (off at the
-        # ultra 0% floor); cells not yet reached stay dark, so switching in builds up gracefully — the
-        # dot draws the floor in behind itself on its first lap, no full-stage flash.
+        # color is. Cells the dot has already passed sit on the 30% floor of live_color (never black);
+        # cells not yet reached stay dark on the FIRST lap only, so switching in builds up gracefully —
+        # the dot draws the floor in behind itself on its first lap, no full-stage flash.
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
         # front then back-reversed → the dot traces a loop around the stage perimeter (n≤5 → one row).
         track = [i for i in (self._front() + self._back()[::-1]) if i not in disabled]
@@ -2193,7 +2199,7 @@ class SceneEngine:
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('chase', 1)
             r, g, b = self.live_color           # live color (picks up drift/color changes)
-            minf = self.SPEED_CHASE_MIN[speed]   # background floor: slow 30% … ultra 0% (off)
+            minf = self.SPEED_CHASE_MIN[speed]   # speed's background dim level (floored to 30% below)
             # Dot at FULL brightness: value-maxed live color so it's always a crisp bright point
             # regardless of how dim the chosen color is.
             m = max(r, g, b)
@@ -2207,9 +2213,10 @@ class SceneEngine:
                     painted.add(idx)
                     self._set_light(idx, hr, hg, hb)            # the dot — full brightness, no tail
                 elif idx in painted:
-                    self._set_light(idx, int(r * minf), int(g * minf), int(b * minf), minf > 0)
+                    bg = max(minf, self.BRI_REF_MIN)            # background rides the 30% floor (never black)
+                    self._set_light(idx, int(r * bg), int(g * bg), int(b * bg))
                 else:
-                    self._set_light(idx, 0, 0, 0, False)        # not yet reached by the dot → dark
+                    self._set_light(idx, 0, 0, 0, False)        # not yet reached → dark (first-lap build-up only)
             if len(painted) >= n and random.random() < 0.06:   # reverse only after a clean first lap
                 direction = -direction
             pos = (pos + direction) % n
@@ -3281,7 +3288,7 @@ def main():
         if "row_layout" in settings:
             engine.row_layout = 1 if int(settings.get("row_layout", 2)) == 1 else 2
         if "bri_min" in settings or "bri_max" in settings:
-            bmin = max(0.0, min(1.0, float(settings.get("bri_min", 0.30))))
+            bmin = max(0.0, min(1.0, float(settings.get("bri_min", 0.0))))
             bmax = max(0.0, min(1.0, float(settings.get("bri_max", 1.0))))
             if bmax - bmin < 0.20:        # repair an impossible saved window
                 bmax = min(1.0, bmin + 0.20)
