@@ -778,6 +778,11 @@ def save_row_layout(layout):
 
 class SceneEngine:
     RAINBOW_STEP = 0.12
+    # Generic entry-cascade pace multiplier on _rollout_step(), indexed by the scene's speed
+    # slider (slow→ultra). Keeps the one-at-a-time reveal STYLE for the geometric scenes
+    # (split/alternate/shift/disco) but makes ultra roll out ~6x faster than slow — the roll-out
+    # used to be pure-beat and ignore the slider entirely.
+    ROLLOUT_SPEED = [1.0, 0.6, 0.33, 0.15]
     # Location cascade: beat fractions per light (front/back/ocean).  Default idx=2 → 0.25 beats/light
     SPEED_LOCATION = [1.0, 0.5, 0.25, 0.08]
     SPEED_BEATS   = [16.0, 8.0, 4.0, 2.0]
@@ -1069,6 +1074,39 @@ class SceneEngine:
             self._apply_drift_to_scene(from_color_change=False)
             self._gliding = False
 
+    def _crossfade_in(self, target, beats=2.0):
+        """Freeze whatever colors are currently on stage and blend them into `target` (a list of
+        (r,g,b) per global light index) over `beats` beats — a smooth cinematic entry for the wave
+        scenes (rainbow/ocean) instead of a staccato one-at-a-time cascade. The musical length is
+        fixed (not slider-scaled). A hold/preview entry (self._instant) snaps straight to the target
+        with no fade — hold is the ONLY thing that skips roll-outs. Bails cleanly if the scene is
+        stopped/superseded mid-fade; settles exactly on the target when it finishes."""
+        n = self._n()
+        m = min(n, len(target))
+        if self._instant:
+            for i in range(m):
+                self._set_light(i, *target[i])
+            return
+        prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
+        dur = max(0.2, beats * self.tap.beat_seconds)
+        t0 = time.monotonic()
+        while not self._stop.is_set() and self._is_current():
+            frac = (time.monotonic() - t0) / dur
+            if frac >= 1.0:
+                break
+            e = frac * frac * (3 - 2 * frac)   # smoothstep ease in/out
+            for i in range(m):
+                pr, pg, pb = prev[i] if i < len(prev) else (0, 0, 0)
+                tr, tg, tb = target[i]
+                self._set_light(i,
+                    int(pr + (tr - pr) * e),
+                    int(pg + (tg - pg) * e),
+                    int(pb + (tb - pb) * e))
+            self._stop.wait(0.08)   # ~12 fps
+        if not self._stop.is_set() and self._is_current():
+            for i in range(m):
+                self._set_light(i, *target[i])
+
     LOCATION_SCENES = frozenset({'front', 'back', 'left', 'right', 'center', 'mid'})
 
     def _apply_drift_to_scene(self, from_color_change=False):
@@ -1093,8 +1131,10 @@ class SceneEngine:
         # blackout / backfront / other animated scenes read live_color dynamically — no push needed
 
     def _rollout_step(self):
-        """Half-beat step time for breathing/sequence entry cascades, min 50ms."""
-        return max(0.05, 0.5 * self.tap.beat_seconds)
+        """Half-beat step time for breathing/sequence entry cascades, scaled by the current
+        scene's speed slider so ultra rolls out fast (was pure-beat, ignored the slider). Min 40ms."""
+        speed = max(0, min(3, self.scene_speeds.get(self.current, 1)))
+        return max(0.04, 0.5 * self.tap.beat_seconds * self.ROLLOUT_SPEED[speed])
 
     def _entry_wait(self, step_t):
         """Pause between steps of an entry roll-out — but skip it when the scene was entered
@@ -1559,27 +1599,24 @@ class SceneEngine:
                         out.append((light, int(r2 * 255), int(g2 * 255), int(b2 * 255)))
                     return out
 
-                def _cascade(r, g, b):
-                    spd = self.scene_speeds.get('backfront', 2)
-                    step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
+                # Crossfade entry — Ocean is a smooth wave, so instead of a staccato back-then-front
+                # cascade we freeze the prior stage and melt it into the oscillation's phase=0 rest
+                # frame (back row dim, front row full) over ~2 beats → seamless hand-off into the loop.
+                def _rest_frame(r, g, b):
                     h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-                    direction = random.choice([1, -1])
-                    # Cascade back row at dim brightness, then front at full
-                    for light, r2, g2, b2 in _spread_colors(back, h, s, v, DIM_BASE)[::direction]:
-                        if self._stop.is_set():
-                            return
-                        self._set_light(light, r2, g2, b2)
-                        self._entry_wait(step_t)
-                    for light, r2, g2, b2 in _spread_colors(front, h, s, v, 1.0)[::direction]:
-                        if self._stop.is_set():
-                            return
-                        self._set_light(light, r2, g2, b2)
-                        self._entry_wait(step_t)
+                    target = [(0, 0, 0)] * self._n()
+                    for light, r2, g2, b2 in _spread_colors(back, h, s, v, DIM_BASE):
+                        if 0 <= light < len(target):
+                            target[light] = (r2, g2, b2)
+                    for light, r2, g2, b2 in _spread_colors(front, h, s, v, 1.0):
+                        if 0 <= light < len(target):
+                            target[light] = (r2, g2, b2)   # front overrides on a 1-row stage
+                    return target
 
-                # Pause drift so every light in the cascade gets the same color.
+                # Pause drift so the whole crossfade lands on one coherent color.
                 self._stop_drift()
                 r0, g0, b0 = self.live_color
-                _cascade(r0, g0, b0)
+                self._crossfade_in(_rest_frame(r0, g0, b0))
                 if self.drift_amount > 0:
                     self._restart_drift()
 
@@ -1953,15 +1990,11 @@ class SceneEngine:
         wave_pos = 0.0   # initialized before rollout so entry matches main loop
         wave_dir = 1.0
 
-        # Cascade entry — each light lit at its actual wave brightness so
-        # the rollout color matches what the main loop will immediately show.
-        step_t = self._rollout_step()
-        order = list(range(n))
-        if random.choice([True, False]):
-            order.reverse()
-        for light_i in order:
-            if self._stop.is_set():
-                return
+        # Crossfade entry — Rainbow is a smooth wave, so instead of a staccato per-light cascade
+        # we freeze the prior stage and melt it into the rainbow's phase=0 / wave_pos=0 frame over
+        # ~2 beats (the exact frame the main loop shows on its first tick → seamless hand-off).
+        target = []
+        for light_i in range(n):
             hue = (start_h + light_i / max(n, 1) * 0.22) % 1.0
             rv2, gv2, bv2 = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
             x = light_i / max(n - 1, 1)
@@ -1969,8 +2002,10 @@ class SceneEngine:
             wb = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
             min_v = 0.30 + self.drift_amount * 0.50   # drift=0→30% floor, drift=1→80% floor
             value = min_v + (1.0 - min_v) * wb
-            self._set_light(light_i, int(rv2 * 255 * value), int(gv2 * 255 * value), int(bv2 * 255 * value))
-            self._entry_wait(step_t)
+            target.append((int(rv2 * 255 * value), int(gv2 * 255 * value), int(bv2 * 255 * value)))
+        self._crossfade_in(target)
+        if self._stop.is_set():
+            return
 
         phase = 0.0
         prev_t = time.time()
@@ -2973,6 +3008,26 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     ui_file = Path(__file__).parent / "ui" / "index.html"
 
     class Handler(BaseHTTPRequestHandler):
+        # Bound every blocking socket op (header readline + body rfile.read).
+        # The server is single-threaded: without this, a /deploy POST that's cut
+        # off mid-upload (Mac walks off the wifi/bridge while the body streams)
+        # leaves rfile.read() blocking forever on a Content-Length that never
+        # arrives — the process stays alive and LISTENing but never accepts
+        # another connection, and procd won't restart it because it didn't crash.
+        # 30s is far more than any legit request needs (a ~170KB deploy over wifi
+        # is well under 1s); on timeout the read raises socket.timeout, the
+        # handler unwinds, the connection closes, and serve_forever() carries on.
+        timeout = 30
+
+        def handle_one_request(self):
+            # A timed-out / dropped connection raises socket.timeout (or a reset)
+            # out of the base reader. Swallow it quietly so it doesn't spew a
+            # traceback per drop; just mark the connection done and move on.
+            try:
+                super().handle_one_request()
+            except socket.timeout:
+                self.close_connection = True
+
         def do_GET(self):
             if self.path == "/":
                 self._file(ui_file, "text/html")
