@@ -786,7 +786,7 @@ class SceneEngine:
     # Location cascade: beat fractions per light (front/back/ocean).  Default idx=2 → 0.25 beats/light
     SPEED_LOCATION = [1.0, 0.5, 0.25, 0.08]
     SPEED_BEATS   = [16.0, 8.0, 4.0, 2.0]
-    SPEED_SPLIT   = [4.0, 2.0, 1.0, 0.5]
+    SPEED_SPLIT   = [2.0, 1.0, 0.5, 0.25]   # beats per ping-pong step (slow→ultra); halved = 2x faster
     SPEED_CHASE   = [2.0, 1.0, 0.5, 0.25]
     SPEED_CHASE_MIN = [0.30, 0.20, 0.10, 0.0]   # background floor, inversely ∝ speed (slow→ultra)
     SPEED_SPARKLE = [12.0, 6.0, 3.0, 1.5]
