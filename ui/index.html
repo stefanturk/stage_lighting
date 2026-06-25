@@ -779,12 +779,19 @@
       margin: 0 0 12px; font-size: 13px; color: #aaa;
       text-transform: uppercase; letter-spacing: 1.5px; font-weight: 600;
     }
+    /* Two side-by-side columns: Front on the left, Back on the right (single column when 1-row). */
+    .signal-cols { display: flex; gap: 28px; align-items: flex-start; }
+    .signal-col { flex: 1 1 0; min-width: 150px; }
+    .signal-col h4 {
+      margin: 0 0 4px; font-size: 11px; color: #888;
+      text-transform: uppercase; letter-spacing: 1px; font-weight: 600;
+    }
     .signal-row {
-      display: flex; align-items: center; justify-content: space-between;
-      gap: 16px; padding: 7px 0; border-top: 1px solid #222; font-size: 15px;
+      display: flex; align-items: baseline; justify-content: flex-start;
+      gap: 10px; padding: 7px 0; border-top: 1px solid #222; font-size: 15px;
     }
     .signal-row:first-of-type { border-top: none; }
-    .signal-pos { color: #ccc; }
+    .signal-pos { color: #ccc; min-width: 58px; }
     .signal-val { font-variant-numeric: tabular-nums; }
     .signal-val.good { color: #6c6; }
     .signal-val.fair { color: #e8a33d; }
@@ -1327,13 +1334,13 @@
       ], col: true
     },
     { id: 'everywhere', cls: 's-everywhere', label: 'Everywhere all at once', icon: '✦' },
-    { section: 'Solid & Slow' },
-    { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
-    { id: 'sparkle',   cls: 's-sparkle',  label: 'Sparkle',    icon: '✦' },
+    { section: 'Solid' },
     { id: 'split',     cls: 's-split',    label: 'Split',      icon: '◑' },
     { id: 'alternate', cls: 's-alternate',label: 'Alternate',  icon: '⇄' },
+    { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
+    { id: 'sparkle',   cls: 's-sparkle',  label: 'Sparkle',    icon: '✦' },
     { section: 'Getting Crazier' },
-    { id: 'explode',   cls: 's-explode',  label: 'Explosion',  icon: '💥' },
+    { id: 'fireworks', cls: 's-explode',  label: 'Fireworks',  icon: '💥' },
     { id: 'backfront', cls: 's-backfront',label: 'Ocean',      icon: '🌊' },
     { id: 'rainbow',   cls: 's-rainbow',  label: 'Rainbow',    icon: '◑' },
     { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
@@ -2507,6 +2514,7 @@
       body: JSON.stringify({
         grid_size: _gridSize,
         disabled_positions: [..._disabledPositions],
+        layout: _rowLayout,   // persist the calibrated 1-row/2-row choice so joiners match
       }),
     }).catch(() => {});
   }
@@ -2529,46 +2537,64 @@
     });
   }
 
-  function signalPosLabel(i) {
-    // Mirror buildStageMap's row split so labels match the on-stage numbering.
-    const n = _lastSignal.length;
-    if (_rowLayout === 2 && i < Math.floor(n / 2)) return 'Back ' + (i + 1);
-    return 'Front ' + (i + 1);
+  // One name+value row. `num` is the 1-based position within its column.
+  function makeSignalRow(i, num) {
+    const s = _lastSignal[i];
+    const row = document.createElement('div');
+    row.className = 'signal-row';
+    const pos = document.createElement('span');
+    pos.className = 'signal-pos';
+    pos.textContent = num;
+    const val = document.createElement('span');
+    if (s && s.status === 'lost') {
+      val.className = 'signal-val lost';
+      val.textContent = 'lost';
+    } else if (s) {
+      val.className = 'signal-val ' + s.status;
+      val.textContent = `${s.snr} dB · ${s.status}`;
+    } else {
+      val.className = 'signal-val none';
+      val.textContent = '…';
+    }
+    row.appendChild(pos);
+    row.appendChild(val);
+    return row;
   }
 
-  // Render rows from the latest _lastSignal. Called on open AND on a timer while
-  // open, so you can walk the bulbs around and watch the level update live.
+  // Render the latest _lastSignal into two columns — Front on the left, Back on the right
+  // (mirrors the server's front/back zones). Single column when in 1-row layout. Called on
+  // open AND on a timer while open, so you can walk a bulb around and watch its level update.
   function renderSignalRows() {
-    const rows = document.getElementById('signal-rows');
-    rows.innerHTML = '';
-    let any = false;
-    for (let i = 0; i < _lastSignal.length; i++) {
+    const container = document.getElementById('signal-rows');
+    container.innerHTML = '';
+    const n = _lastSignal.length;
+    const twoRow = _rowLayout === 2;
+    const nBack = twoRow ? Math.floor(n / 2) : 0;
+    // Back = indices 0..nBack-1, Front = indices nBack..n-1 (matches buildStageMap / server).
+    const frontIdx = [], backIdx = [];
+    for (let i = 0; i < n; i++) {
       if (emptyPositions.has(i)) continue;   // no bulb at this position
-      any = true;
-      const s = _lastSignal[i];
-      const row = document.createElement('div');
-      row.className = 'signal-row';
-      const pos = document.createElement('span');
-      pos.className = 'signal-pos';
-      pos.textContent = signalPosLabel(i);
-      const val = document.createElement('span');
-      if (s && s.status === 'lost') {
-        val.className = 'signal-val lost';
-        val.textContent = 'lost';
-      } else if (s) {
-        val.className = 'signal-val ' + s.status;
-        val.textContent = `${s.snr} dB · ${s.status}`;
-      } else {
-        val.className = 'signal-val none';
-        val.textContent = '…';
-      }
-      row.appendChild(pos);
-      row.appendChild(val);
-      rows.appendChild(row);
+      if (twoRow && i < nBack) backIdx.push(i);
+      else frontIdx.push(i);
     }
-    if (!any) {
-      rows.innerHTML = '<div class="signal-row"><span class="signal-pos">No mapped lights</span></div>';
+    if (frontIdx.length === 0 && backIdx.length === 0) {
+      container.innerHTML = '<div class="signal-row"><span class="signal-pos">No mapped lights</span></div>';
+      return;
     }
+    const makeCol = (label, idxs) => {
+      const col = document.createElement('div');
+      col.className = 'signal-col';
+      const h = document.createElement('h4');
+      h.textContent = label;
+      col.appendChild(h);
+      idxs.forEach((idx, k) => col.appendChild(makeSignalRow(idx, k + 1)));
+      return col;
+    };
+    const cols = document.createElement('div');
+    cols.className = 'signal-cols';
+    cols.appendChild(makeCol('Front', frontIdx));   // Front on the left
+    if (twoRow) cols.appendChild(makeCol('Back', backIdx));   // Back on the right
+    container.appendChild(cols);
   }
 
   let _sigRefresh = null;

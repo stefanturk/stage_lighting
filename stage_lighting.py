@@ -833,7 +833,7 @@ class SceneEngine:
     # changes nobody could see = "phantom" changes.) Lists mirror the UI's AUTO_SCENES
     # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
     AUTO_SCENES = ["rainbow", "split", "alternate", "backfront",
-                   "chase", "sparkle", "explode", "disco"]
+                   "chase", "sparkle", "fireworks", "disco"]
     AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
                    (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
                    (180, 0, 255), (255, 0, 160)]
@@ -879,6 +879,12 @@ class SceneEngine:
         self._bri_thread = None
         self.beat_sync = False
         self.phase_origin = time.time()
+        # Output-latency compensation. The Govee bulbs physically change ~this long AFTER we
+        # send a frame, so beat-aligned scenes fire each beat's frame this much EARLY so the
+        # visible change lands ON the beat (not ~100ms late). Tunable via settings.json
+        # "beat_latency_s" — refine on the rig. Applied as a phase shift in _next_beat_wait,
+        # so tapping still feels live (a constant offset, no per-tap glitch).
+        self.beat_latency = 0.10
         self.pending_scene = None
         self._switch_timer = None
         self.drift_amount = 0.5
@@ -1129,13 +1135,19 @@ class SceneEngine:
     def _n(self):
         return len(self.virtual._lights)
 
+    def _two_rows(self):
+        """Whether the stage is a 2-row (front/back) layout. Driven by the explicit, persisted
+        row_layout (not a light-count guess) so a 1×8 reads as a single row — left/right/center
+        run along the one row and there is no bogus front/back split."""
+        return self.row_layout == 2 and self._n() >= 2
+
     def _front(self):
         n = self._n()
-        return list(range(n)) if n <= 5 else list(range(n // 2, n))
+        return list(range(n)) if not self._two_rows() else list(range(n // 2, n))
 
     def _back(self):
         n = self._n()
-        return [] if n <= 5 else list(range(0, n // 2))
+        return [] if not self._two_rows() else list(range(0, n // 2))
 
     def _live(self, indices):
         """Filter indices to those with a real (non-None) physical light."""
@@ -1243,7 +1255,9 @@ class SceneEngine:
     def _next_beat_wait(self, beat_s):
         """Wait until the next multiple of beat_s from phase_origin.
         Exits early if the scene stops or the speed for the current scene changes."""
-        elapsed = time.time() - self.phase_origin
+        # Pull the phase reference EARLIER by beat_latency so every beat-aligned frame is
+        # sent that much ahead — the bulbs' physical change then lands on the beat.
+        elapsed = time.time() - (self.phase_origin - self.beat_latency)
         wait = beat_s - (elapsed % beat_s)
         if wait < 0.02:
             wait += beat_s
@@ -1600,8 +1614,8 @@ class SceneEngine:
             self._start(lambda: self._pulse_loop(r, g, b))
         elif name == "chase":
             self._start(lambda: self._chase_loop(r, g, b))
-        elif name == "explode":
-            self._start(lambda: self._explode_loop(r, g, b))
+        elif name == "fireworks":
+            self._start(lambda: self._fireworks_loop(r, g, b))
         elif name == "sparkle":
             self._start(lambda: self._sparkle_loop(r, g, b))
         elif name == "shift":
@@ -2174,28 +2188,41 @@ class SceneEngine:
             self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _chase_loop(self, r, g, b):
-        # A single bright DOT runs around the WHOLE stage — front L→R, then back R→L, looping — over a
-        # dim/dark floor, with NO tail. It infrequently, randomly reverses direction so it occasionally
-        # doubles back. The dot's color tracks live_color (picks up drift/color changes) and is
-        # value-maxed to FULL brightness so it's always a crisp point regardless of how dim the chosen
-        # color is. Cells the dot has already passed sit on the 30% floor of live_color (never black);
-        # cells not yet reached stay dark on the FIRST lap only, so switching in builds up gracefully —
-        # the dot draws the floor in behind itself on its first lap, no full-stage flash.
+        # A bright DOT runs over a dim/dark floor with NO tail. TWO rows → ONE dot PER row (each runs
+        # along its own row); ONE row → a SINGLE dot that runs around the whole stage. Each dot
+        # infrequently, randomly reverses direction so it occasionally doubles back. The dot color
+        # tracks live_color (picks up drift/color changes) and is value-maxed to FULL brightness so
+        # it's always a crisp point regardless of how dim the chosen color is. Cells a dot has already
+        # passed sit on the 30% floor of live_color (never black); cells not yet reached KEEP whatever
+        # color was already on them (the prior scene) until a dot FIRST reaches them — so switching in
+        # doesn't disturb the stage, the dots paint chase in behind themselves, no full-stage flash.
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
-        # front then back-reversed → the dot traces a loop around the stage perimeter (n≤5 → one row).
-        track = [i for i in (self._front() + self._back()[::-1]) if i not in disabled]
-        n = len(track)
-        if n == 0:
+        if self._two_rows():
+            # One dot per row — the front row and the back row each get their own travelling dot.
+            tracks = [
+                [i for i in self._front() if i not in disabled],
+                [i for i in self._back()  if i not in disabled],
+            ]
+        else:
+            # Single row: one dot around the whole stage (front then back-reversed = perimeter loop).
+            tracks = [[i for i in (self._front() + self._back()[::-1]) if i not in disabled]]
+        tracks = [t for t in tracks if t]
+        if not tracks:
             return
+        all_cells = set()
+        for t in tracks:
+            all_cells.update(t)
+        n_all = len(all_cells)
 
-        pos = 0
-        direction = 1
-        # Roll-out: cells start dark and only light to the floor once the dot has FIRST passed over
-        # them — so switching to chase, the dot draws the dim floor in behind itself on its first lap
-        # instead of the whole stage snapping to the floor at once. Direction stays fixed until the dot
-        # has painted every cell once (a clean lap), then it can randomly reverse. A hold/preview entry
-        # (self._instant) paints everything immediately.
-        painted = set(track) if self._instant else set()
+        pos = [0 for _ in tracks]
+        direction = [1 for _ in tracks]
+        # Snapshot the colors already on stage so not-yet-reached cells hold their prior look until a
+        # dot arrives (instead of snapping dark/floor). Indexed by global light index.
+        prev = [(d["r"], d["g"], d["b"], d.get("on", True)) for d in self.virtual.state()]
+        # Roll-out: cells keep their prior color and only convert to the chase floor once a dot has
+        # FIRST passed over them. Directions stay fixed until every cell is painted once (a clean lap),
+        # then each dot can randomly reverse. A hold/preview entry (self._instant) paints immediately.
+        painted = set(all_cells) if self._instant else set()
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('chase', 1)
             r, g, b = self.live_color           # live color (picks up drift/color changes)
@@ -2208,21 +2235,26 @@ class SceneEngine:
                 hr, hg, hb = int(r * hs), int(g * hs), int(b * hs)
             else:
                 hr, hg, hb = r, g, b
-            for ci, idx in enumerate(track):
-                if ci == pos:
-                    painted.add(idx)
-                    self._set_light(idx, hr, hg, hb)            # the dot — full brightness, no tail
-                elif idx in painted:
-                    bg = max(minf, self.BRI_REF_MIN)            # background rides the 30% floor (never black)
-                    self._set_light(idx, int(r * bg), int(g * bg), int(b * bg))
-                else:
-                    self._set_light(idx, 0, 0, 0, False)        # not yet reached → dark (first-lap build-up only)
-            if len(painted) >= n and random.random() < 0.06:   # reverse only after a clean first lap
-                direction = -direction
-            pos = (pos + direction) % n
+            for ti, track in enumerate(tracks):
+                for ci, idx in enumerate(track):
+                    if ci == pos[ti]:
+                        painted.add(idx)
+                        self._set_light(idx, hr, hg, hb)        # the dot — full brightness, no tail
+                    elif idx in painted:
+                        bg = max(minf, self.BRI_REF_MIN)        # background rides the 30% floor (never black)
+                        self._set_light(idx, int(r * bg), int(g * bg), int(b * bg))
+                    elif idx < len(prev):
+                        self._set_light(idx, *prev[idx])        # not yet reached → hold the prior color
+                    else:
+                        self._set_light(idx, 0, 0, 0, False)
+            clean_lap = len(painted) >= n_all
+            for ti, track in enumerate(tracks):
+                if clean_lap and random.random() < 0.06:        # reverse only after a clean first lap
+                    direction[ti] = -direction[ti]
+                pos[ti] = (pos[ti] + direction[ti]) % len(track)
             self._next_beat_wait(self.tap.beat_seconds * self.SPEED_CHASE[speed])
 
-    def _explode_loop(self, r, g, b):
+    def _fireworks_loop(self, r, g, b):
         # A blast IGNITES at the dead center of each row and a shockwave races outward to both
         # edges: the middle flashes to full FIRST, then after a short delay each ring out to the
         # rim flashes in turn — a clean center-out explosion. The whole expansion happens in the
@@ -2244,7 +2276,7 @@ class SceneEngine:
 
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
         front = self._front()
-        back  = self._back()    # [] when n≤5 → single row, no trailing row
+        back  = self._back()    # [] for a 1-row layout → single centered blast, no trailing row
 
         # Per-cell committed base color. A cell stays None (rendered off) until the blast
         # wavefront first reaches it → the first blast spreads onto a dark stage (build-up, no
@@ -2265,7 +2297,7 @@ class SceneEngine:
         prev_t = time.time()
         while not self._stop.is_set() and self._is_current():
             now = time.time()
-            speed = self.scene_speeds.get('explode', 1)
+            speed = self.scene_speeds.get('fireworks', 1)
             spread_s = self.tap.beat_seconds * self.SPEED_EXPLODE[speed]
             phase_prev = phase
             phase = (phase + (now - prev_t) / spread_s) % 1.0
@@ -2317,22 +2349,37 @@ class SceneEngine:
             self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _sparkle_loop(self, r, g, b):
+        # The two rows sparkle in OPPOSITE directions (e.g. bottom L→R while top R→L), interleaved so
+        # the fill spreads across the stage. Every TWO passes the starting direction flips (bottom→R→L,
+        # top→L→R) — still opposite — so it doesn't always run the same way. A single row just sweeps,
+        # flipping its sweep direction every two passes.
         n = self._n()
-        # Build center-outward traversal order once (n doesn't change mid-scene)
-        lo, hi = (n - 1) // 2, n // 2
-        order, seen = [], set()
-        while len(order) < n:
-            for idx in (lo, hi):
-                if 0 <= idx < n and idx not in seen:
-                    order.append(idx)
-                    seen.add(idx)
-            lo -= 1
-            hi += 1
+
+        def build_order(flip):
+            two_rows = self._two_rows()
+            if two_rows:
+                back  = list(range(0, n // 2))   # top row, L→R indices
+                front = list(range(n // 2, n))   # bottom row, L→R indices
+            else:
+                back, front = [], list(range(n))
+            # Default (flip=False): bottom (front) L→R, top (back) R→L. flip swaps both, staying opposite.
+            front_seq = front if not flip else front[::-1]
+            back_seq  = back[::-1] if not flip else back
+            order = []
+            for k in range(max(len(front_seq), len(back_seq))):
+                if k < len(back_seq):
+                    order.append(back_seq[k])
+                if k < len(front_seq):
+                    order.append(front_seq[k])
+            return order
+
+        cycle = 0
         while not self._stop.is_set() and self._is_current():
+            order = build_order((cycle // 2) % 2 == 1)   # flip starting direction every 2 passes
             r, g, b = self.live_color
             br, bg, bb = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))   # background sits on the 30% floor
             speed = self.scene_speeds.get('sparkle', 1)
-            step_time = self.SPEED_SPARKLE[speed] / (n * 2)
+            step_time = self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
             for i in order:
                 if self._stop.is_set():
                     return
@@ -2343,6 +2390,7 @@ class SceneEngine:
                     return
                 self._set_light(i, br, bg, bb)
                 self._stop.wait(step_time)
+            cycle += 1
 
     def _shift_loop(self, r, g, b):
         front = self._front()
@@ -2983,6 +3031,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_min": engine.bri_min_target,
                     "bri_max": engine.bri_max_target,
                     "row_layout": engine.row_layout,
+                    "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
                     "drift": engine.drift_amount,
@@ -3131,6 +3180,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 engine._mapping_grid_size = int(body.get('grid_size', engine._mapping_found_count))
                 engine._mapping_disabled_positions = set(body.get('disabled_positions', []))
+                # Persist the row layout chosen during calibration so devices that join mid-show
+                # (and the server's /state) match the calibrated 1-row/2-row config — fixes a phone
+                # joining after an iPad calibration showing 1×8 instead of the calibrated 2×4.
+                if 'layout' in body:
+                    engine.row_layout = 1 if int(body.get('layout', 2)) == 1 else 2
+                    save_row_layout(engine.row_layout)
                 engine._mapping_grid_configured = True
                 engine._mapping_active = True
                 def _start_assign():
@@ -3287,6 +3342,8 @@ def main():
             {k: float(v) for k, v in settings.get("scene_drifts", {}).items()})
         if "row_layout" in settings:
             engine.row_layout = 1 if int(settings.get("row_layout", 2)) == 1 else 2
+        if "beat_latency_s" in settings:
+            engine.beat_latency = max(0.0, min(0.5, float(settings.get("beat_latency_s", 0.10))))
         if "bri_min" in settings or "bri_max" in settings:
             bmin = max(0.0, min(1.0, float(settings.get("bri_min", 0.0))))
             bmax = max(0.0, min(1.0, float(settings.get("bri_max", 1.0))))
