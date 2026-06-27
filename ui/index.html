@@ -122,7 +122,7 @@
       border-radius: 50%;
       background: #141414;
       border: 1.5px solid #222;
-      transition: background 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+      transition: background 0.07s ease, box-shadow 0.07s ease, border-color 0.07s ease;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -350,6 +350,23 @@
       cursor: pointer;
       box-shadow: 0 0 8px var(--drift-color, #888);
     }
+    /* ── Smoothness / update-rate sliders ── */
+    .fps-val {
+      font-size: 9px;
+      color: #aaa;
+      flex-shrink: 0;
+      width: 34px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .fps-val .hz { font-size: 7px; color: #666; margin-left: 1px; }
+    #fps-slider { --drift-color: #4ea1ff; }
+    #send-slider { --drift-color: #3ddc84; }
+    /* caution zone: the send-rate knob glows amber/red as it climbs past the proven-safe band */
+    #send-slider.caution { --drift-color: #ffb030; }
+    #send-slider.danger  { --drift-color: #ff5a5a; }
+    #send-slider.caution + .fps-val { color: #ffb030; }
+    #send-slider.danger  + .fps-val { color: #ff5a5a; }
 
     /* ── Brightness row (dual-thumb min/max rail) ── */
     .brightness-row {
@@ -1248,6 +1265,18 @@
       <input type="range" id="drift-slider" class="drift-slider" min="0" max="100" value="50" step="1">
     </div>
 
+    <!-- Smoothness (source FPS) + Send Rate (per-bulb wire cap) -->
+    <div class="drift-row">
+      <span class="drift-label">smooth</span>
+      <input type="range" id="fps-slider" class="drift-slider" min="6" max="40" value="24" step="1">
+      <span class="fps-val" id="fps-val">24<span class="hz">fps</span></span>
+    </div>
+    <div class="drift-row">
+      <span class="drift-label">send</span>
+      <input type="range" id="send-slider" class="drift-slider" min="4" max="25" value="10" step="1">
+      <span class="fps-val" id="send-val">10<span class="hz">Hz</span></span>
+    </div>
+
     <div class="divider"></div>
 
     <!-- Speed + beat sync + auto -->
@@ -1389,7 +1418,10 @@
   }
   function gridColsFor(n, R) {
     if (R <= 2) return Math.ceil(n / Math.max(1, R));
-    return (_gridCols && _gridCols > 0) ? _gridCols : Math.max(1, Math.floor(n / R));
+    // Honor a stored grid_cols only if it can hold every light; a too-small stale value (e.g.
+    // persisted from a smaller rig) would collapse the map to a sliver, so fall back to ceil(n/R).
+    const need = Math.max(1, Math.ceil(n / R));
+    return (_gridCols && _gridCols >= need) ? _gridCols : need;
   }
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
@@ -1779,6 +1811,14 @@
       briMax.value = Math.round(data.bri_max * 100);
       updateBriFill();
     }
+    // Adopt the shared smoothness controls (so devices match), unless we just moved them locally.
+    if (data.target_fps !== undefined && data.send_hz !== undefined
+        && Date.now() - _fpsCommandedAt > 800) {
+      const f = Math.round(data.target_fps), h = Math.round(data.send_hz);
+      if (+fpsSlider.value !== f || +sendSlider.value !== h) {
+        fpsSlider.value = f; sendSlider.value = h; _renderFpsLabels();
+      }
+    }
     if (data.phase_origin !== undefined) phaseOrigin = data.phase_origin;
     if (data.bpm !== undefined && data.bpm > 0) beatSeconds = 60 / data.bpm;
     if (data.bulb_count !== undefined) {
@@ -1978,6 +2018,35 @@
       body: JSON.stringify({ amount: this.value / 100 }),
     }).catch(() => {});
   });
+
+  // ── Smoothness (source FPS) + Send Rate (per-bulb wire cap) ──────────
+  // FPS is CPU/sim only (safe to crank). Send Rate is the per-bulb wire cap — the documented Govee
+  // airtime-risk knob — so its thumb glows amber past ~12 Hz and red past ~16 Hz as a warning.
+  const fpsSlider  = document.getElementById('fps-slider');
+  const sendSlider = document.getElementById('send-slider');
+  let _fpsCommandedAt = 0;
+  let _pollIntervalMs = 80;   // adapts to the FPS slider so the sim keeps up (see schedulePoll)
+
+  function _renderFpsLabels() {
+    document.getElementById('fps-val').innerHTML = fpsSlider.value + '<span class="hz">fps</span>';
+    const hz = +sendSlider.value;
+    document.getElementById('send-val').innerHTML = hz + '<span class="hz">Hz</span>';
+    sendSlider.classList.toggle('caution', hz > 12 && hz <= 16);
+    sendSlider.classList.toggle('danger', hz > 16);
+    // Poll roughly as fast as we animate, clamped so we never hammer the server (25–80 ms).
+    _pollIntervalMs = Math.max(25, Math.min(80, Math.round(1000 / +fpsSlider.value)));
+  }
+  function _postFps() {
+    _fpsCommandedAt = Date.now();
+    fetch('/fps', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_fps: +fpsSlider.value, send_hz: +sendSlider.value }),
+    }).catch(() => {});
+  }
+  fpsSlider.addEventListener('input',  () => { _renderFpsLabels(); _postFps(); });
+  sendSlider.addEventListener('input', () => { _renderFpsLabels(); _postFps(); });
+  _renderFpsLabels();
 
   // ── Brightness min/max dual-thumb rail ──────────────────────────────
   const briMin  = document.getElementById('bri-min');
@@ -2824,8 +2893,14 @@
       localStorage.setItem('liveMode', lt.checked ? '1' : '0');
     });
   })();
-  poll();
-  setInterval(poll, 80);
+  // Self-scheduling poll: the interval follows the smoothness slider (_pollIntervalMs, 25–80 ms)
+  // so cranking FPS makes the sim keep up, while backing off relaxes the request rate. Always
+  // re-arms in a finally so a transient fetch error can't stop the loop.
+  async function pollLoop() {
+    try { await poll(); }
+    finally { setTimeout(pollLoop, _pollIntervalMs); }
+  }
+  pollLoop();
 </script>
 </body>
 </html>

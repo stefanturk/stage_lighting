@@ -116,6 +116,10 @@ class GoveeDriver:
         self._ips = list(ips)
         self._lock = threading.Lock()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # Per-bulb wire rate cap. Defaults to the class ceiling but is live-tunable (the "Send Rate"
+        # slider) so a new driver instance inherits whatever the user last set. Higher = smoother on
+        # the bulbs but more 2.4 GHz airtime — the documented Govee BLE-fallback risk.
+        self.min_send_s = type(self).MIN_SEND_S
         # Dirty-tracking: skip a send when the bulb is already at that color.
         self._last = {}     # ip -> (r, g, b) last actually sent
         self._last_t = {}   # ip -> monotonic time of last send
@@ -143,8 +147,8 @@ class GoveeDriver:
             since = now - self._last_t.get(ip, 0.0)
             if same and since < self.KEEPALIVE_S:
                 return  # already at this color and keepalive not yet due
-            if not same and since < self.MIN_SEND_S:
-                return  # rate cap: a newer frame will carry the latest color in <100ms
+            if not same and since < self.min_send_s:
+                return  # rate cap: a newer frame will carry the latest color in <min_send_s
         try:
             self._sock.sendto(self._pkt(r, g, b), (ip, self.PORT))
         except OSError:
@@ -811,7 +815,7 @@ def apply_layout_from_body(engine, body, grid_size=None):
         engine.row_variant = 'background' if str(body.get('variant')) == 'background' else 'audience'
     cols = int(body.get('cols', 0) or 0)
     if cols <= 0 and grid_size and layout >= 1:
-        cols = max(1, int(grid_size) // layout)
+        cols = max(1, -(-int(grid_size) // layout))   # ceil so every light fits in a row
     if cols > 0:
         engine.grid_cols = cols
     save_row_layout(engine.row_layout, engine.row_variant, engine.grid_cols)
@@ -937,6 +941,12 @@ class SceneEngine:
         # Columns per row for a true R×C grid (R ≥ 3). 0 → derive from the light count (n // rows).
         # Required for column-aligned waves once there are 3–4 rows; set when the grid is mapped.
         self.grid_cols = 0
+        # Smoothness controls (live-tunable via /fps, persisted). target_fps = how fast the animation
+        # loops compute frames (sim smoothness + sampling resolution; CPU-only, no bulb risk).
+        # send_hz = per-bulb wire rate cap (1/min_send_s); the documented Govee airtime-risk knob, so
+        # it defaults to the proven-safe 10 Hz and the user pushes it on real hardware.
+        self.target_fps = 24.0
+        self.send_hz = 10.0
         # Global brightness window — live (eased) values + their ease targets. See BRI_REF_MIN /
         # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
         self.bri_min = 0.0          # 0 → 30% floor after the [BRI_REF_MIN..1] remap (see _bri_apply)
@@ -1166,7 +1176,7 @@ class SceneEngine:
                     int(pr + (tr - pr) * e),
                     int(pg + (tg - pg) * e),
                     int(pb + (tb - pb) * e))
-            self._stop.wait(self._frame_dt())   # ~12 fps
+            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider)
         if not self._stop.is_set() and self._is_current():
             for i in range(m):
                 self._set_light(i, *target[i])
@@ -1239,17 +1249,29 @@ class SceneEngine:
     def _n(self):
         return len(self.virtual._lights)
 
-    def _frame_dt(self, base=0.08):
-        """Source frame interval for the free-running (~12 fps) animation loops, auto-throttled by
-        light count so a big rig doesn't slam the router CPU and the 2.4 GHz airtime. Small rigs
-        (≤40 lights, incl. the proven 8) are unchanged. The per-bulb 10/s cap in the driver still
-        applies on top; fewer source frames at scale just means less synchronized burst pressure."""
-        n = self._n()
-        if n >= 80:
-            return max(base, 0.16)   # ~6 fps
-        if n >= 50:
-            return max(base, 0.125)  # ~8 fps
-        return base
+    FPS_MIN, FPS_MAX = 6.0, 40.0
+    SEND_HZ_MIN, SEND_HZ_MAX = 4.0, 25.0
+
+    def _frame_dt(self, base=None):
+        """Source frame interval for the free-running animation loops. Driven by the user's
+        target_fps slider (CPU/sim only — the per-bulb send cap in the driver still gates the wire,
+        so cranking this is safe for the bulbs). Clamped to [FPS_MIN, FPS_MAX]."""
+        fps = min(self.FPS_MAX, max(self.FPS_MIN, float(self.target_fps or 24.0)))
+        return 1.0 / fps
+
+    def set_speed_controls(self, target_fps=None, send_hz=None):
+        """Live-tune the two smoothness knobs and apply the send rate to the driver immediately.
+        target_fps is the animation/sim frame rate; send_hz is the per-bulb wire cap (the airtime
+        risk knob). New driver instances inherit send_hz via the GoveeDriver class default."""
+        if target_fps is not None:
+            self.target_fps = min(self.FPS_MAX, max(self.FPS_MIN, float(target_fps)))
+        if send_hz is not None:
+            self.send_hz = min(self.SEND_HZ_MAX, max(self.SEND_HZ_MIN, float(send_hz)))
+            min_send_s = 1.0 / self.send_hz
+            GoveeDriver.MIN_SEND_S = min_send_s          # future driver instances inherit it
+            if self.real:
+                self.real.min_send_s = min_send_s        # apply to the running driver now
+        return self.target_fps, self.send_hz
 
     def _two_rows(self):
         """Whether the stage is exactly a 2-row (front/back) layout. Driven by the explicit,
@@ -1283,10 +1305,16 @@ class SceneEngine:
         return [SLOT_BACKGROUND, SLOT_STAGE_BACK, SLOT_STAGE_FRONT, SLOT_AUDIENCE]
 
     def _cols(self):
-        """Columns per row for the R×C grid. 0 → derive from an even split of the light count."""
-        if self.grid_cols and self.grid_cols > 0:
+        """Columns per row for the R×C grid. A stored grid_cols is honored ONLY if it's wide enough
+        to hold every light (grid_cols × R ≥ n); otherwise it's stale/too-small (e.g. persisted from
+        a smaller rig) and would orphan most lights into no row — so fall back to the minimum that
+        fits, ceil(n / R). This keeps an intentionally-wide grid (4×25 with trailing nulls) while
+        never collapsing a grown rig down to a sliver."""
+        R = max(1, self.row_layout)
+        need = -(-self._n() // R)   # ceil(n / R) — min cols to fit all lights
+        if self.grid_cols and self.grid_cols >= need:
             return self.grid_cols
-        return max(1, self._n() // max(1, self.row_layout))
+        return max(1, need)
 
     def _rows(self):
         """Active rows as lists of global light indices, back → front, row-major by column. R ≤ 2
@@ -1866,7 +1894,7 @@ class SceneEngine:
                             row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * (phase + stagger) + row_offset))
                             r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                             self._set_light(light, int(r2 * 255), int(g2 * 255), int(b2 * 255))
-                    time.sleep(self._frame_dt())   # ~12 fps source (driver caps the wire at ~10/s/bulb)
+                    time.sleep(self._frame_dt())   # source frame rate (target_fps slider); driver gates the wire at send_hz
             self._start(_ocean_thread)
         elif name == "pulse":
             self._start(lambda: self._pulse_loop(r, g, b))
@@ -2509,7 +2537,7 @@ class SceneEngine:
             else:
                 for i in range(n):
                     self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
-            self._stop.wait(self._frame_dt())   # ~12 fps source (driver caps the wire at ~10/s/bulb)
+            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver gates the wire at send_hz
 
     def _chase_loop(self, r, g, b):
         # A bright DOT runs over a dim/dark floor with NO tail. TWO rows → ONE dot PER row (each runs
@@ -2777,7 +2805,7 @@ class SceneEngine:
                     h = (base_h + sweep * d) % 1.0
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                     self._set_light(idx, int(rr * 255), int(gg * 255), int(bb * 255))
-            self._stop.wait(self._frame_dt())   # ~12 fps source (driver caps the wire at ~10/s/bulb)
+            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver gates the wire at send_hz
 
     def _sparkle_loop(self, r, g, b):
         # The two rows sparkle in OPPOSITE directions (e.g. bottom L→R while top R→L), interleaved so
@@ -3518,6 +3546,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "row_layout": engine.row_layout,
                     "row_variant": engine.row_variant,
                     "grid_cols": engine.grid_cols,
+                    "target_fps": round(engine.target_fps, 1),
+                    "send_hz": round(engine.send_hz, 1),
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
@@ -3628,6 +3658,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 layout, variant, cols = apply_layout_from_body(engine, body, grid_size=engine._n())
                 self._json({"row_layout": layout, "row_variant": variant, "grid_cols": cols})
+            elif self.path == "/fps":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                fps, hz = engine.set_speed_controls(
+                    target_fps=body.get("target_fps"), send_hz=body.get("send_hz"))
+                save_settings_keys(target_fps=fps, send_hz=hz)
+                self._json({"target_fps": round(fps, 1), "send_hz": round(hz, 1)})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -3834,6 +3871,11 @@ def main():
             engine.row_variant = 'background' if str(settings.get("row_variant")) == 'background' else 'audience'
         if "grid_cols" in settings:
             engine.grid_cols = max(0, int(settings.get("grid_cols", 0)))
+        # Smoothness controls — apply send_hz through set_speed_controls so the driver's cap is set
+        # before the scene loop starts (target_fps is read live each frame).
+        engine.set_speed_controls(
+            target_fps=settings.get("target_fps", engine.target_fps),
+            send_hz=settings.get("send_hz", engine.send_hz))
         if "beat_latency_s" in settings:
             engine.beat_latency = max(0.0, min(0.5, float(settings.get("beat_latency_s", 0.10))))
         if "bri_min" in settings or "bri_max" in settings:
