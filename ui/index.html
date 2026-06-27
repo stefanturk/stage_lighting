@@ -138,6 +138,12 @@
     /* Two-row mode: squish lights to short ovals so bottom controls stay on-screen */
     .map-two-row .light { aspect-ratio: unset; height: 38px; }
     .map-two-row .light-num { font-size: 10px; }
+    /* 3–4 row grids: shorter dots + tighter gaps so all rows fit on screen. */
+    .map-multi-row .stage-row { gap: 4px; }
+    .map-multi-row .lights-row { gap: 6px; }
+    .map-3row .light { height: 30px; }
+    .map-4row .light { height: 24px; }
+    .map-multi-row .light-num { font-size: 9px; }
     .light.front-dot { border-style: solid; }
     .light.on { border-color: transparent; }
     .light-num {
@@ -1155,8 +1161,11 @@
         <button type="button" onclick="gridSizeAdjust(+1)">+</button>
       </div>
       <div class="grid-config-rowsel">
-        <button type="button" id="rowsel-1" onclick="setRowLayout(1)">1 row</button>
-        <button type="button" id="rowsel-2" onclick="setRowLayout(2)">2 rows</button>
+        <button type="button" id="rowsel-1" onclick="setRowLayout(1)">1</button>
+        <button type="button" id="rowsel-2" onclick="setRowLayout(2)">2</button>
+        <button type="button" id="rowsel-3b" onclick="setRowLayout(3,'background')">3+bg</button>
+        <button type="button" id="rowsel-3a" onclick="setRowLayout(3,'audience')">3+aud</button>
+        <button type="button" id="rowsel-4" onclick="setRowLayout(4)">4</button>
       </div>
       <div class="grid-config-hint" id="grid-config-hint"></div>
       <div id="grid-config-preview"></div>
@@ -1360,8 +1369,28 @@
   let _lastSignal = [];            // latest per-position signal levels from /state
   // Stage map layout: explicit 1-row vs 2-row choice (no auto-split). The server is the source
   // of truth (shared across devices); localStorage is just a first-paint guess until /state lands.
-  let _rowLayout = (localStorage.getItem('rowLayout') === '1') ? 1 : 2;
+  let _rowLayout = (localStorage.getItem('rowLayout') === '1') ? 1 : 2;   // rows: 1–4
+  let _rowVariant = localStorage.getItem('rowVariant') === 'background' ? 'background' : 'audience'; // for 3-row
+  let _gridCols = parseInt(localStorage.getItem('gridCols') || '0', 10) || 0;   // cols per row (R≥3)
   let _rowLayoutCommandedAt = 0;   // debounce: ignore server echo right after we set it locally
+
+  // Named stage rows, back → front, for a given layout (mirrors the server's _row_slots). 3-row is
+  // 4-row with one outer row dropped (audience keeps the front row, background the back row).
+  function rowSlots(R, variant) {
+    if (R <= 1) return [{ label: 'front', cls: 'front-dot' }];
+    if (R === 2) return [{ label: 'back', cls: 'back-dot' }, { label: 'front', cls: 'front-dot' }];
+    if (R === 3) {
+      return variant === 'background'
+        ? [{ label: 'background', cls: 'back-dot' }, { label: 'back', cls: 'back-dot' }, { label: 'front', cls: 'front-dot' }]
+        : [{ label: 'back', cls: 'back-dot' }, { label: 'front', cls: 'front-dot' }, { label: 'audience', cls: 'front-dot' }];
+    }
+    return [{ label: 'background', cls: 'back-dot' }, { label: 'back', cls: 'back-dot' },
+            { label: 'front', cls: 'front-dot' }, { label: 'audience', cls: 'front-dot' }];
+  }
+  function gridColsFor(n, R) {
+    if (R <= 2) return Math.ceil(n / Math.max(1, R));
+    return (_gridCols && _gridCols > 0) ? _gridCols : Math.max(1, Math.floor(n / R));
+  }
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
   let _appliedSwatch = 6; // last color actually pushed to the lights (vs. merely staged)
@@ -1380,6 +1409,44 @@
   function buildStageMap(n) {
     const map = document.getElementById('stage-map');
     map.innerHTML = '';
+    map.classList.remove('map-multi-row', 'map-3row', 'map-4row');
+    if (_rowLayout >= 3) {
+      // R×C grid, row-major, back → front. Named rows; compact dots so 3–4 rows fit.
+      map.classList.add('map-two-row', 'map-multi-row', _rowLayout === 4 ? 'map-4row' : 'map-3row');
+      const R = _rowLayout;
+      const C = gridColsFor(n, R);
+      const slots = rowSlots(R, _rowVariant);
+      for (let r = 0; r < R; r++) {
+        const row = document.createElement('div');
+        row.className = 'stage-row';
+        const lbl = document.createElement('div');
+        lbl.className = 'stage-label';
+        lbl.textContent = slots[r] ? slots[r].label : '';
+        row.appendChild(lbl);
+        const lr = document.createElement('div');
+        lr.className = 'lights-row';
+        for (let c = 0; c < C; c++) {
+          const pos = r * C + c;
+          if (pos >= n) break;
+          const dot = document.createElement('div');
+          if (emptyPositions.has(pos)) {
+            dot.className = 'light light-placeholder';
+          } else {
+            dot.className = `light ${slots[r] ? slots[r].cls : 'front-dot'}`;
+            const num = document.createElement('span');
+            num.className = 'light-num';
+            num.textContent = pos + 1;
+            dot.appendChild(num);
+          }
+          dot.id = `light-${pos}`;
+          lr.appendChild(dot);
+        }
+        row.appendChild(lr);
+        map.appendChild(row);
+      }
+      if (typeof highlightApplyClasses === 'function') highlightApplyClasses();
+      return;
+    }
     if (_rowLayout === 1) {
       map.classList.remove('map-two-row');
       const row = document.createElement('div');
@@ -1640,10 +1707,14 @@
     // Adopt the server's shared row layout (so a device joining mid-show matches everyone else),
     // unless we just changed it locally and are waiting for the echo.
     if (data.row_layout !== undefined && Date.now() - _rowLayoutCommandedAt > 3000) {
-      const srv = data.row_layout === 1 ? 1 : 2;
-      if (srv !== _rowLayout) {
-        _rowLayout = srv;
+      const srv = [1, 2, 3, 4].includes(data.row_layout) ? data.row_layout : 2;
+      const srvVar = data.row_variant === 'background' ? 'background' : 'audience';
+      const srvCols = (data.grid_cols && data.grid_cols > 0) ? data.grid_cols : _gridCols;
+      if (srv !== _rowLayout || srvVar !== _rowVariant || srvCols !== _gridCols) {
+        _rowLayout = srv; _rowVariant = srvVar; _gridCols = srvCols;
         localStorage.setItem('rowLayout', String(srv));
+        localStorage.setItem('rowVariant', srvVar);
+        localStorage.setItem('gridCols', String(srvCols));
         _updateRowSelButtons();
         buildStageMap(numLights);
       }
@@ -2186,7 +2257,14 @@
         area.appendChild(row);
       }
 
-      if (_rowLayout === 1) {
+      if (_rowLayout >= 3) {
+        const C = gridColsFor(n, _rowLayout);
+        const slots = rowSlots(_rowLayout, _rowVariant);
+        for (let r = 0; r < _rowLayout; r++) {
+          const count = Math.min(C, n - r * C);
+          if (count > 0) makeRow(r * C, count, slots[r].label);
+        }
+      } else if (_rowLayout === 1) {
         makeRow(0, n, 'front');
       } else {
         const nBack = Math.floor(n / 2);
@@ -2359,24 +2437,30 @@
   }
 
   function _updateRowSelButtons() {
-    const b1 = document.getElementById('rowsel-1');
-    const b2 = document.getElementById('rowsel-2');
-    if (b1) b1.classList.toggle('active', _rowLayout === 1);
-    if (b2) b2.classList.toggle('active', _rowLayout === 2);
+    const set = (id, on) => { const b = document.getElementById(id); if (b) b.classList.toggle('active', on); };
+    set('rowsel-1', _rowLayout === 1);
+    set('rowsel-2', _rowLayout === 2);
+    set('rowsel-3b', _rowLayout === 3 && _rowVariant === 'background');
+    set('rowsel-3a', _rowLayout === 3 && _rowVariant === 'audience');
+    set('rowsel-4', _rowLayout === 4);
   }
 
-  // Explicit 1-row / 2-row choice (no auto-split). Persists and re-renders both the
+  // Explicit 1–4 row choice (no auto-split). 3-row picks which outer row is present (audience or
+  // background). Persists + shares with the server so every device matches, and re-renders both the
   // calibration preview and the live stage map.
-  function setRowLayout(rows) {
+  function setRowLayout(rows, variant) {
     _rowLayout = rows;
+    if (variant) _rowVariant = variant;
+    const base = (typeof _gridConfigOpen !== 'undefined' && _gridConfigOpen) ? _gridSize : numLights;
+    _gridCols = rows >= 3 ? Math.max(1, Math.ceil(base / rows)) : 0;
     localStorage.setItem('rowLayout', String(rows));
-    // Share the choice with the server so every device (and any phone that joins mid-show)
-    // shows the same configuration without re-calibrating.
+    localStorage.setItem('rowVariant', _rowVariant);
+    localStorage.setItem('gridCols', String(_gridCols));
     _rowLayoutCommandedAt = Date.now();
     fetch('/rows', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ layout: rows }),
+      body: JSON.stringify({ layout: rows, variant: _rowVariant, cols: _gridCols }),
     }).catch(() => {});
     _updateRowSelButtons();
     renderGridPreview();
@@ -2406,10 +2490,13 @@
   }
 
   function gridSizeAdjust(delta) {
-    const minSize = simulateMode ? 4 : _gridFoundCount;
-    const newSize = Math.max(minSize, Math.min(20, _gridSize + delta));
+    // For 3–4 rows, step by a whole column (delta × rows) so the grid stays rectangular.
+    if (_rowLayout >= 3) delta *= _rowLayout;
+    const minSize = simulateMode ? Math.max(1, _rowLayout) : _gridFoundCount;
+    const newSize = Math.max(minSize, Math.min(100, _gridSize + delta));
     if (newSize === _gridSize) return;
     _gridSize = newSize;
+    if (_rowLayout >= 3) _gridCols = Math.max(1, Math.ceil(_gridSize / _rowLayout));
     if (!simulateMode) _syncDisabledToSize();
     renderGridPreview();
   }
@@ -2445,12 +2532,27 @@
   function renderGridPreview() {
     const n = _gridSize;
     document.getElementById('grid-size-val').textContent = n;
-    const twoRow = _rowLayout === 2;
-    const nBack = twoRow ? Math.floor(n / 2) : 0;
-    const nFront = n - nBack;
-    const cols = twoRow ? Math.ceil(n / 2) : n;
-    document.getElementById('grid-config-hint').textContent =
-      twoRow ? `2 rows × ${cols} columns` : `1 row × ${n} columns`;
+    let rows, cols, hint;
+    if (_rowLayout >= 3) {
+      cols = gridColsFor(n, _rowLayout);
+      const slots = rowSlots(_rowLayout, _rowVariant);
+      rows = [];
+      for (let r = 0; r < _rowLayout; r++) {
+        rows.push({ start: r * cols, count: Math.min(cols, n - r * cols), label: slots[r].label });
+      }
+      rows = rows.filter(r => r.count > 0);
+      hint = `${_rowLayout} rows × ${cols} cols (${n} spots)`;
+    } else if (_rowLayout === 2) {
+      const nBack = Math.floor(n / 2);
+      cols = Math.ceil(n / 2);
+      rows = [{ start: 0, count: nBack, label: 'back' }, { start: nBack, count: n - nBack, label: 'front' }];
+      hint = `2 rows × ${cols} columns`;
+    } else {
+      cols = n;
+      rows = [{ start: 0, count: n, label: 'front' }];
+      hint = `1 row × ${n} columns`;
+    }
+    document.getElementById('grid-config-hint').textContent = hint;
 
     const toDisable = _gridSize - _gridFoundCount;
     const tapHint = document.getElementById('grid-config-tap-hint');
@@ -2464,9 +2566,6 @@
 
     const preview = document.getElementById('grid-config-preview');
     preview.innerHTML = '';
-    const rows = twoRow
-      ? [{ start: 0, count: nBack }, { start: nBack, count: nFront }]
-      : [{ start: 0, count: n }];
     const maxRowCount = Math.max(...rows.map(r => r.count));
     for (const { start, count } of rows) {
       const rowEl = document.createElement('div');
@@ -2501,6 +2600,7 @@
         body: JSON.stringify({
           grid_size: _gridSize,
           disabled_positions: [..._disabledPositions],
+          layout: _rowLayout, variant: _rowVariant, cols: _gridCols,
         }),
       }).catch(() => {});
       return;
@@ -2514,7 +2614,7 @@
       body: JSON.stringify({
         grid_size: _gridSize,
         disabled_positions: [..._disabledPositions],
-        layout: _rowLayout,   // persist the calibrated 1-row/2-row choice so joiners match
+        layout: _rowLayout, variant: _rowVariant, cols: _gridCols,   // persist calibrated grid so joiners match
       }),
     }).catch(() => {});
   }

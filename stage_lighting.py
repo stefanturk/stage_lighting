@@ -153,9 +153,23 @@ class GoveeDriver:
         self._last_t[ip] = now
         _diag_tx(ip, r, g, b)   # forensics: count the real on-wire packet
 
-    def set_all(self, r, g, b, on=True, force=False):
-        """Unicast to each known IP — broadcast goes via WAN on multi-interface router."""
+    def set_all(self, r, g, b, on=True, force=False, spread_s=0.0):
+        """Unicast to each known IP — broadcast goes via WAN on multi-interface router.
+
+        `spread_s` smears a big forced full-stage burst across a short window instead of firing all
+        N packets in one tight loop — at 70–80 bulbs a synchronized burst is the worst case for the
+        shared 2.4 GHz airtime (the trigger for Govee BLE-fallback drops). Off (0.0) by default, so
+        small rigs send exactly as before."""
         if not self._ips:
+            return
+        live = [ip for ip in self._ips if ip is not None]
+        if spread_s > 0 and len(live) > 40:
+            gap = spread_s / len(live)
+            for ip in self._ips:
+                with self._lock:
+                    self._send_ip(ip, r, g, b, on, force)
+                if gap:
+                    time.sleep(gap)
             return
         with self._lock:
             for ip in self._ips:
@@ -754,12 +768,10 @@ def save_brightness(bri_min, bri_max):
     threading.Thread(target=_write, daemon=True).start()
 
 
-def save_row_layout(layout):
-    """Persist the stage-map row layout (1 = single row, 2 = front/back) as a top-level
-    settings key so EVERY device shows the same configuration — a phone joining mid-show
-    reads it from /state and doesn't have to re-calibrate or guess."""
-    n = 1 if int(layout) == 1 else 2
-
+def save_settings_keys(**kwargs):
+    """Durably persist arbitrary top-level settings keys (merged into the existing file) on a
+    daemon thread. Used for the stage-map config (row_layout, row_variant, grid_cols) so every
+    device that reads /state — or rejoins mid-show — sees the same calibrated grid."""
     def _write():
         try:
             with _settings_write_lock:
@@ -767,14 +779,60 @@ def save_row_layout(layout):
                     data = json.loads(SETTINGS_PATH.read_text())
                 except (FileNotFoundError, json.JSONDecodeError):
                     data = {}
-                data['row_layout'] = n
+                data.update(kwargs)
                 _write_settings_durably(data)
         except OSError as e:
-            print(f"[settings] Row-layout save failed: {e}")
+            print(f"[settings] Save failed: {e}")
     threading.Thread(target=_write, daemon=True).start()
 
 
+def save_row_layout(layout, variant=None, grid_cols=None):
+    """Persist the stage-map row layout (1–4 rows) and, for a 3-row stage, which outer row is
+    present (variant: 'audience' or 'background'), plus the grid column count. Shared via /state
+    so EVERY device shows the same configuration — a phone joining mid-show reads it and doesn't
+    have to re-calibrate or guess."""
+    n = int(layout) if int(layout) in (1, 2, 3, 4) else 2
+    keys = {'row_layout': n}
+    if variant is not None:
+        keys['row_variant'] = 'background' if str(variant) == 'background' else 'audience'
+    if grid_cols is not None:
+        keys['grid_cols'] = int(grid_cols)
+    save_settings_keys(**keys)
+
+
+def apply_layout_from_body(engine, body, grid_size=None):
+    """Read row_layout / row_variant / grid_cols out of a request body onto the engine and persist
+    them. `grid_size` (if given) is used to derive cols when the body omits them. Returns the
+    normalized (layout, variant, cols)."""
+    layout = int(body.get('layout', engine.row_layout) or engine.row_layout)
+    layout = layout if layout in (1, 2, 3, 4) else 2
+    engine.row_layout = layout
+    if 'variant' in body:
+        engine.row_variant = 'background' if str(body.get('variant')) == 'background' else 'audience'
+    cols = int(body.get('cols', 0) or 0)
+    if cols <= 0 and grid_size and layout >= 1:
+        cols = max(1, int(grid_size) // layout)
+    if cols > 0:
+        engine.grid_cols = cols
+    save_row_layout(engine.row_layout, engine.row_variant, engine.grid_cols)
+    return engine.row_layout, engine.row_variant, engine.grid_cols
+
+
 # ── Scene Engine ──────────────────────────────────────────────────────────────
+
+# Named stage rows, ordered BACK → FRONT (low light-index = backmost row, matching the
+# historical n//2 front/back split). The two middle slots are the original 2-row "Stage";
+# Background extends behind it and Audience in front. A row layout selects a contiguous subset:
+#   1 → single row · 2 → [Stage Back, Stage Front] · 3-Background → [Background, Stage Back,
+#   Stage Front] · 3-Audience → [Stage Back, Stage Front, Audience] · 4 → all four.
+SLOT_BACKGROUND  = 'background'
+SLOT_STAGE_BACK  = 'stage_back'
+SLOT_STAGE_FRONT = 'stage_front'
+SLOT_AUDIENCE    = 'audience'
+FRONT_SIDE_SLOTS = frozenset({SLOT_STAGE_FRONT, SLOT_AUDIENCE})
+BACK_SIDE_SLOTS  = frozenset({SLOT_STAGE_BACK, SLOT_BACKGROUND})
+STAGE_SLOTS      = frozenset({SLOT_STAGE_BACK, SLOT_STAGE_FRONT})
+
 
 class SceneEngine:
     RAINBOW_STEP = 0.12
@@ -869,10 +927,16 @@ class SceneEngine:
         self.live_color = (180, 0, 255)
         self.scene_speeds = {}
         self.scene_drifts = {}
-        # Stage-map row layout (1 = single row, 2 = front/back). Shared via /state so every
-        # device shows the same config; persisted in settings.json. Display-only — the engine
-        # already derives front/back zones from the light count.
+        # Stage-map row layout: number of rows, 1–4 (see SLOT_* and _row_slots). 1 = single row,
+        # 2 = front/back (the original Stage). 3/4 add the Background and/or Audience rows. Shared
+        # via /state so every device shows the same config; persisted in settings.json.
         self.row_layout = 2
+        # For a 3-row stage, which outer row is present: 'audience' (front) or 'background' (back).
+        # 3 is just 4 with one outer row dropped. Ignored for 1/2/4-row layouts.
+        self.row_variant = 'audience'
+        # Columns per row for a true R×C grid (R ≥ 3). 0 → derive from the light count (n // rows).
+        # Required for column-aligned waves once there are 3–4 rows; set when the grid is mapped.
+        self.grid_cols = 0
         # Global brightness window — live (eased) values + their ease targets. See BRI_REF_MIN /
         # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
         self.bri_min = 0.0          # 0 → 30% floor after the [BRI_REF_MIN..1] remap (see _bri_apply)
@@ -1102,7 +1166,7 @@ class SceneEngine:
                     int(pr + (tr - pr) * e),
                     int(pg + (tg - pg) * e),
                     int(pb + (tb - pb) * e))
-            self._stop.wait(0.08)   # ~12 fps
+            self._stop.wait(self._frame_dt())   # ~12 fps
         if not self._stop.is_set() and self._is_current():
             for i in range(m):
                 self._set_light(i, *target[i])
@@ -1175,19 +1239,94 @@ class SceneEngine:
     def _n(self):
         return len(self.virtual._lights)
 
+    def _frame_dt(self, base=0.08):
+        """Source frame interval for the free-running (~12 fps) animation loops, auto-throttled by
+        light count so a big rig doesn't slam the router CPU and the 2.4 GHz airtime. Small rigs
+        (≤40 lights, incl. the proven 8) are unchanged. The per-bulb 10/s cap in the driver still
+        applies on top; fewer source frames at scale just means less synchronized burst pressure."""
+        n = self._n()
+        if n >= 80:
+            return max(base, 0.16)   # ~6 fps
+        if n >= 50:
+            return max(base, 0.125)  # ~8 fps
+        return base
+
     def _two_rows(self):
-        """Whether the stage is a 2-row (front/back) layout. Driven by the explicit, persisted
-        row_layout (not a light-count guess) so a 1×8 reads as a single row — left/right/center
-        run along the one row and there is no bogus front/back split."""
+        """Whether the stage is exactly a 2-row (front/back) layout. Driven by the explicit,
+        persisted row_layout (not a light-count guess) so a 1×8 reads as a single row — left/right/
+        center run along the one row and there is no bogus front/back split. False for 3–4 rows
+        (those take the _multi_row grid paths)."""
         return self.row_layout == 2 and self._n() >= 2
 
-    def _front(self):
+    # ── (row, col) grid model (R ≥ 3) ───────────────────────────────────────────
+    # R ≤ 2 keeps the historical n//2 front/back split untouched — the byte-for-byte safety
+    # contract for the proven rigs. The helpers below add named-row, column-aligned geometry so a
+    # 3–4-row stage can run real depth/diagonal/2D waves.
+
+    def _multi_row(self):
+        """3- or 4-row stage → use the generalized grid paths."""
+        return self.row_layout >= 3 and self._n() >= 3
+
+    def _row_slots(self):
+        """Named row slots present, ordered back → front (see SLOT_*). 3-row is 4-row with one
+        outer row dropped, chosen by row_variant ('audience' keeps the front row, 'background'
+        the back row)."""
+        R = self.row_layout
+        if R <= 1:
+            return [SLOT_STAGE_FRONT]
+        if R == 2:
+            return [SLOT_STAGE_BACK, SLOT_STAGE_FRONT]
+        if R == 3:
+            if self.row_variant == 'background':
+                return [SLOT_BACKGROUND, SLOT_STAGE_BACK, SLOT_STAGE_FRONT]
+            return [SLOT_STAGE_BACK, SLOT_STAGE_FRONT, SLOT_AUDIENCE]
+        return [SLOT_BACKGROUND, SLOT_STAGE_BACK, SLOT_STAGE_FRONT, SLOT_AUDIENCE]
+
+    def _cols(self):
+        """Columns per row for the R×C grid. 0 → derive from an even split of the light count."""
+        if self.grid_cols and self.grid_cols > 0:
+            return self.grid_cols
+        return max(1, self._n() // max(1, self.row_layout))
+
+    def _rows(self):
+        """Active rows as lists of global light indices, back → front, row-major by column. R ≤ 2
+        reproduces the historical split exactly (back = [0, n//2), front = [n//2, n))."""
         n = self._n()
-        return list(range(n)) if not self._two_rows() else list(range(n // 2, n))
+        if not self._multi_row():
+            if not self._two_rows():
+                return [list(range(n))]
+            return [list(range(0, n // 2)), list(range(n // 2, n))]
+        C = self._cols()
+        return [list(range(r * C, min((r + 1) * C, n))) for r in range(self.row_layout)]
+
+    def _rows_for(self, slots):
+        """Row index-lists whose named slot is in `slots`, back → front order."""
+        rows = self._rows()
+        names = self._row_slots()
+        return [rows[r] for r in range(min(len(rows), len(names))) if names[r] in slots]
+
+    def _stage_rows(self):
+        """The Stage rows (Stage Back + Stage Front). center/mid live only here, never on the
+        Audience/Background rows."""
+        return self._rows_for(STAGE_SLOTS)
+
+    def _front(self):
+        if not self._multi_row():
+            n = self._n()
+            return list(range(n)) if not self._two_rows() else list(range(n // 2, n))
+        out = []
+        for row in self._rows_for(FRONT_SIDE_SLOTS):
+            out += row
+        return out
 
     def _back(self):
-        n = self._n()
-        return [] if not self._two_rows() else list(range(0, n // 2))
+        if not self._multi_row():
+            n = self._n()
+            return [] if not self._two_rows() else list(range(0, n // 2))
+        out = []
+        for row in self._rows_for(BACK_SIDE_SLOTS):
+            out += row
+        return out
 
     def _live(self, indices):
         """Filter indices to those with a real (non-None) physical light."""
@@ -1203,50 +1342,89 @@ class SceneEngine:
         start = (n - count) // 2
         return row[start : start + count]
 
+    def _center_width(self):
+        """Shared center-column band width used by both center and mid so they match in X (the
+        center third — same proportion as the historical 1/3 reveal)."""
+        C = self._cols()
+        return max(1, C - 2 * (C // 3))
+
     def _center(self):
-        front = self._front()
-        back  = self._back()
-        bf = len(front) // 3
-        cf = front[bf : len(front) - bf]
-        if not back:
-            return cf or front[:1]
-        bb = len(back) // 3
-        cb = back[bb : len(back) - bb]
-        return (cf + cb) or front[:1]
+        if not self._multi_row():
+            front = self._front()
+            back  = self._back()
+            bf = len(front) // 3
+            cf = front[bf : len(front) - bf]
+            if not back:
+                return cf or front[:1]
+            bb = len(back) // 3
+            cb = back[bb : len(back) - bb]
+            return (cf + cb) or front[:1]
+        w = self._center_width()
+        out = []
+        for row in self._stage_rows():
+            out += self._center_slice(row, w)
+        return out or self._front()[:1]
 
     def _mid(self):
-        """Center of the front row; falls back to back center if front center is all disabled."""
-        front_row = self._front()
-        fc = 2 if len(front_row) % 2 == 0 else 1
-        front_center = self._center_slice(front_row, fc) or front_row[:1]
-        if not self._live(front_center):
-            back_row = self._back()
-            if back_row:
-                bc = 2 if len(back_row) % 2 == 0 else 1
-                return self._center_slice(back_row, bc) or back_row[:1]
-        return front_center
+        """Center of the front row; falls back to back center if front center is all disabled.
+        On a 3–4-row stage: the center band of just Stage Front, widened to match center's X
+        width (it used to be only ~2 lights)."""
+        if not self._multi_row():
+            front_row = self._front()
+            fc = 2 if len(front_row) % 2 == 0 else 1
+            front_center = self._center_slice(front_row, fc) or front_row[:1]
+            if not self._live(front_center):
+                back_row = self._back()
+                if back_row:
+                    bc = 2 if len(back_row) % 2 == 0 else 1
+                    return self._center_slice(back_row, bc) or back_row[:1]
+            return front_center
+        stage = self._stage_rows()   # [Stage Back, Stage Front], back first
+        if not stage:
+            return self._front()[:1]
+        w = self._center_width()
+        front_center = self._center_slice(stage[-1], w)   # Stage Front = last stage row
+        if self._live(front_center):
+            return front_center
+        return self._center_slice(stage[0], w) or front_center
 
     def _left(self):
-        front = self._front()
-        back  = self._back()
-        bf = len(front) // 3
-        lf = front[:bf + 1]
-        lb = back[:len(back) // 3 + 1] if back else []
-        return lf + lb
+        if not self._multi_row():
+            front = self._front()
+            back  = self._back()
+            bf = len(front) // 3
+            lf = front[:bf + 1]
+            lb = back[:len(back) // 3 + 1] if back else []
+            return lf + lb
+        k = self._cols() // 3 + 1
+        out = []
+        for row in self._rows():
+            out += row[:k]
+        return out
 
     def _right(self):
-        front = self._front()
-        back  = self._back()
-        bf = len(front) // 3
-        rf = front[len(front) - 1 - bf:]
-        rb = back[len(back) - 1 - len(back) // 3:] if back else []
-        return rf + rb
+        if not self._multi_row():
+            front = self._front()
+            back  = self._back()
+            bf = len(front) // 3
+            rf = front[len(front) - 1 - bf:]
+            rb = back[len(back) - 1 - len(back) // 3:] if back else []
+            return rf + rb
+        k = self._cols() // 3 + 1
+        out = []
+        for row in self._rows():
+            out += row[max(0, len(row) - k):]
+        return out
 
     def _circle(self):
-        n = self._n()
-        front = list(range(n // 2, n))
-        back = list(range(n // 2 - 1, -1, -1))
-        return front + back
+        if not self._multi_row():
+            n = self._n()
+            front = list(range(n // 2, n))
+            back = list(range(n // 2 - 1, -1, -1))
+            return front + back
+        front = self._front()
+        back = self._back()
+        return front + back[::-1]
 
     def _set_indices(self, indices, r, g, b, on=True, force=False):
         """Set specific lights to color; turn off all others. Virtual update is atomic."""
@@ -1590,6 +1768,49 @@ class SceneEngine:
                 DIM_BASE   = 0.30   # minimum brightness fraction — sits on the 30% floor (scales with the min thumb)
                 MAX_V      = 1.0    # ceiling — full brightness (the max fader caps it if you want less)
 
+                if self._multi_row():
+                    # Continuous depth gradient: a smooth brightness ramp front→back that slides
+                    # through all rows as one piece (each row phase-offset by its depth, spanning
+                    # half a cycle so it reads as a sliding gradient, not a hard front/back swap).
+                    rows = self._rows()
+                    Rn = len(rows)
+
+                    def _depth_frame(rv, gv, bv, phase, spread):
+                        h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+                        swing = MAX_V - DIM_BASE
+                        target = [(0, 0, 0)] * self._n()
+                        for ri, row in enumerate(rows):
+                            df = ri / max(Rn - 1, 1)          # 0 = backmost row … 1 = frontmost
+                            off = (df - 0.5) * math.pi        # depth gradient that slides with phase
+                            n_r = max(len(row) - 1, 1)
+                            row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase + off))
+                            for ci, light in enumerate(row):
+                                hue = (h + (ci / n_r - 0.5) * spread) % 1.0
+                                r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
+                                if 0 <= light < len(target):
+                                    target[light] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
+                        return target
+
+                    self._stop_drift()
+                    r0, g0, b0 = self.live_color
+                    self._crossfade_in(_depth_frame(r0, g0, b0, 0.0, HUE_SPREAD))
+                    if self.drift_amount > 0:
+                        self._restart_drift()
+                    phase = 0.0
+                    prev_t = time.time()
+                    while not self._stop.is_set() and self._is_current():
+                        now = time.time()
+                        speed = self.scene_speeds.get('backfront', 1)
+                        beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
+                        phase = (phase + (now - prev_t) / beat_s) % 1.0
+                        prev_t = now
+                        rv, gv, bv = self.live_color
+                        spread = 0.05 + self.drift_amount * 0.15
+                        for light, rgb in enumerate(_depth_frame(rv, gv, bv, phase, spread)):
+                            self._set_light(light, *rgb)
+                        time.sleep(self._frame_dt())
+                    return
+
                 def _spread_colors(row, h, s, v, v_scale):
                     n_r = max(len(row) - 1, 1)
                     out = []
@@ -1645,7 +1866,7 @@ class SceneEngine:
                             row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * (phase + stagger) + row_offset))
                             r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                             self._set_light(light, int(r2 * 255), int(g2 * 255), int(b2 * 255))
-                    time.sleep(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
+                    time.sleep(self._frame_dt())   # ~12 fps source (driver caps the wire at ~10/s/bulb)
             self._start(_ocean_thread)
         elif name == "pulse":
             self._start(lambda: self._pulse_loop(r, g, b))
@@ -1945,7 +2166,10 @@ class SceneEngine:
                     self.real.set_light(i, cr, cg, cb, con, force=force)
             else:
                 rr, rg, rb, ron = self._bri_apply(r, g, b, on)
-                self.real.set_all(rr, rg, rb, ron, force=force)
+                # Spread a forced full-stage burst (zone change, on/off, reliable resend) across a
+                # short window on big rigs so we don't slam the AP with N simultaneous packets.
+                spread = 0.12 if (force and len(self.light_map) > 40) else 0.0
+                self.real.set_all(rr, rg, rb, ron, force=force, spread_s=spread)
 
     def _set_all_reliable(self, r, g, b, on=True):
         """Send twice with a short gap — for commands where a missed packet is visible.
@@ -1990,19 +2214,35 @@ class SceneEngine:
         wave_pos = 0.0   # initialized before rollout so entry matches main loop
         wave_dir = 1.0
 
-        # Crossfade entry — Rainbow is a smooth wave, so instead of a staccato per-light cascade
-        # we freeze the prior stage and melt it into the rainbow's phase=0 / wave_pos=0 frame over
-        # ~2 beats (the exact frame the main loop shows on its first tick → seamless hand-off).
-        target = []
-        for light_i in range(n):
-            hue = (start_h + light_i / max(n, 1) * 0.22) % 1.0
-            rv2, gv2, bv2 = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-            x = light_i / max(n - 1, 1)
-            dist = abs(x - wave_pos)
+        # Hue spreads along the lights; the brightness wave sweeps left↔right. On a 3–4-row stage
+        # the hue spreads along the DIAGONAL (col + row) so the rainbow travels diagonally across
+        # the yard; on 1–2 rows it's the original flat-index spread (byte-for-byte unchanged).
+        multi = self._multi_row()
+        C = self._cols() if multi else max(n, 1)
+        Rn = self.row_layout if multi else 1
+        SPREAD = 0.85 if multi else 0.22
+        max_d = max((C - 1) + (Rn - 1), 1)
+
+        def light_rgb(i, phase, wp):
+            if multi:
+                row, col = divmod(i, C)
+                light_phase = (phase + ((col + row) / max_d) * SPREAD) % 1.0
+                x = col / max(C - 1, 1)
+            else:
+                light_phase = (phase + i / max(n, 1) * SPREAD) % 1.0
+                x = i / max(n - 1, 1)
+            hue = (start_h + light_phase) % 1.0
+            rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+            dist = abs(x - wp)
             wb = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
             min_v = 0.30 + self.drift_amount * 0.50   # drift=0→30% floor, drift=1→80% floor
             value = min_v + (1.0 - min_v) * wb
-            target.append((int(rv2 * 255 * value), int(gv2 * 255 * value), int(bv2 * 255 * value)))
+            return (int(rv * 255 * value), int(gv * 255 * value), int(bv * 255 * value))
+
+        # Crossfade entry — Rainbow is a smooth wave, so instead of a staccato per-light cascade
+        # we freeze the prior stage and melt it into the rainbow's phase=0 / wave_pos=0 frame over
+        # ~2 beats (the exact frame the main loop shows on its first tick → seamless hand-off).
+        target = [light_rgb(i, 0.0, 0.0) for i in range(n)]
         self._crossfade_in(target)
         if self._stop.is_set():
             return
@@ -2026,18 +2266,7 @@ class SceneEngine:
                 wave_pos = 0.0; wave_dir = 1.0
 
             for i in range(n):
-                light_phase = (phase + i / max(n, 1) * 0.22) % 1.0
-                hue = (start_h + light_phase) % 1.0
-                rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-                x = i / max(n - 1, 1)
-                dist = abs(x - wave_pos)
-                wave_brightness = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
-                min_v = 0.30 + self.drift_amount * 0.50   # drift=0→30% floor, drift=1→80% floor
-                value = min_v + (1.0 - min_v) * wave_brightness
-                self._set_light(i,
-                    int(rv * 255 * value),
-                    int(gv * 255 * value),
-                    int(bv * 255 * value))
+                self._set_light(i, *light_rgb(i, phase, wave_pos))
 
             self._stop.wait(self.RAINBOW_STEP)
 
@@ -2060,6 +2289,47 @@ class SceneEngine:
 
     def _alternate_loop(self, r, g, b):
         n = self._n()
+
+        if self._multi_row():
+            # True checkerboard: primary / faded-complement by (row + col) parity, swapping each
+            # 2-beat cycle.
+            rows = self._rows()
+            C = self._cols()
+            group_a, group_b = [], []
+            for ri, row in enumerate(rows):
+                for ci, idx in enumerate(row):
+                    (group_a if (ri + ci) % 2 == 0 else group_b).append(idx)
+            step_t = self._rollout_step()
+            r, g, b = self.staged_color
+            sec = self._faded_complement((r, g, b))
+            # Entry: sweep primary across the columns, then fade the secondary cells in.
+            for ci in list(range(C))[::random.choice([1, -1])]:
+                if self._stop.is_set():
+                    return
+                for row in rows:
+                    if ci < len(row):
+                        self._set_light(row[ci], r, g, b)
+                self._entry_wait(step_t)
+            for idx in group_b[::random.choice([1, -1])]:
+                if self._stop.is_set():
+                    return
+                self._set_light(idx, *sec)
+                self._entry_wait(step_t)
+            phase = 0
+            while not self._stop.is_set() and self._is_current():
+                speed = self.scene_speeds.get('alternate', 1)
+                beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
+                if phase % 2 == 0:
+                    r, g, b = self.live_color
+                sec = self._faded_complement((r, g, b))
+                if phase % 2 == 0:
+                    self._set_two_groups(group_a, r, g, b, group_b, *sec)
+                else:
+                    self._set_two_groups(group_b, r, g, b, group_a, *sec)
+                phase += 1
+                self._next_beat_wait(beat_s)
+            return
+
         even = list(range(0, n, 2))
         odd  = list(range(1, n, 2))
         # Entry rollout: sweep the PRIMARY color out one column at a time (both lights of a column
@@ -2105,6 +2375,25 @@ class SceneEngine:
         along this track and recedes back along it, so a 2×4 reads e.g. 5-8,4-1 then 1-4,8-5.
         `prev` (the last track) is excluded so two consecutive cycles never start at the same
         corner."""
+        if self._multi_row():
+            # One continuous boustrophedon snake over ALL rows. The primary fills along it and
+            # recedes back (the ping-pong in _split_loop is unchanged); the faded complement fills
+            # behind. Four corner orientations so consecutive cycles start at different corners.
+            rows = self._rows()
+
+            def snake(rows_order, flip_first):
+                out = []
+                for ri, row in enumerate(rows_order):
+                    out += row if ((ri % 2 == 0) != flip_first) else row[::-1]
+                return out
+
+            rev = list(reversed(rows))
+            tracks = [snake(rows, False), snake(rows, True), snake(rev, False), snake(rev, True)]
+            tracks = [t for t in tracks if t]
+            if prev and tracks:
+                tracks = [t for t in tracks if t[0] != prev[0]] or tracks
+            return random.choice(tracks) if tracks else []
+
         front = self._front()
         back  = self._back()
         if back:
@@ -2220,7 +2509,7 @@ class SceneEngine:
             else:
                 for i in range(n):
                     self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
-            self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
+            self._stop.wait(self._frame_dt())   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _chase_loop(self, r, g, b):
         # A bright DOT runs over a dim/dark floor with NO tail. TWO rows → ONE dot PER row (each runs
@@ -2232,6 +2521,54 @@ class SceneEngine:
         # color was already on them (the prior scene) until a dot FIRST reaches them — so switching in
         # doesn't disturb the stage, the dots paint chase in behind themselves, no full-stage flash.
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
+
+        if self._multi_row():
+            # 3–4 rows → ONE boustrophedon snake path winding through every row; TWO dots ride it,
+            # spaced half a lap apart and travelling opposite directions, so they sweep the whole
+            # grid (no per-row duplication). Same freeze-prev / 30%-floor behavior as the 2-row look.
+            snake = []
+            for ri, row in enumerate(self._rows()):
+                cells = [i for i in row if i not in disabled]
+                snake += cells if ri % 2 == 0 else cells[::-1]
+            if not snake:
+                return
+            L = len(snake)
+            all_cells = set(snake)
+            n_all = len(all_cells)
+            dot_pos = [0, L // 2]
+            dot_dir = [1, -1]
+            prev = [(d["r"], d["g"], d["b"], d.get("on", True)) for d in self.virtual.state()]
+            painted = set(all_cells) if self._instant else set()
+            while not self._stop.is_set() and self._is_current():
+                speed = self.scene_speeds.get('chase', 1)
+                r, g, b = self.live_color
+                minf = self.SPEED_CHASE_MIN[speed]
+                m = max(r, g, b)
+                if m > 0:
+                    hs = 255.0 / m
+                    hr, hg, hb = int(r * hs), int(g * hs), int(b * hs)
+                else:
+                    hr, hg, hb = r, g, b
+                dot_idxs = {snake[p] for p in dot_pos}
+                for idx in snake:
+                    if idx in dot_idxs:
+                        painted.add(idx)
+                        self._set_light(idx, hr, hg, hb)        # a dot — full brightness, no tail
+                    elif idx in painted:
+                        bg = max(minf, self.BRI_REF_MIN)        # background on the 30% floor
+                        self._set_light(idx, int(r * bg), int(g * bg), int(b * bg))
+                    elif idx < len(prev):
+                        self._set_light(idx, *prev[idx])        # not yet reached → hold prior color
+                    else:
+                        self._set_light(idx, 0, 0, 0, False)
+                clean_lap = len(painted) >= n_all
+                for k in range(len(dot_pos)):
+                    if clean_lap and random.random() < 0.06:    # reverse only after a clean first lap
+                        dot_dir[k] = -dot_dir[k]
+                    dot_pos[k] = (dot_pos[k] + dot_dir[k]) % L
+                self._next_beat_wait(self.tap.beat_seconds * self.SPEED_CHASE[speed])
+            return
+
         if self._two_rows():
             # One dot per row — the front row and the back row each get their own travelling dot.
             tracks = [
@@ -2310,6 +2647,65 @@ class SceneEngine:
         SWEEP_DRIFT   = 0.18   # extra core→rim sweep added at full drift
 
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
+
+        if self._multi_row():
+            # True 2D blast: one shockwave ignites at the grid's center cell and races outward in
+            # both width AND depth (Euclidean radius), so the explosion rings expand across the
+            # whole yard. Same linger/ember/hue-sweep math as the 2-row version, distance is now 2D.
+            rows = self._rows()
+            R = len(rows)
+            C = self._cols()
+            cr = (R - 1) / 2.0
+            cc = (C - 1) / 2.0
+            max_d = math.hypot(cr, cc) or 1.0
+            committed = [[None] * len(row) for row in rows]
+            stale     = [[True] * len(row) for row in rows]
+            prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
+
+            def _fall2(x, length):
+                return 0.0 if x < 0 else max(0.0, 1.0 - x / length)
+
+            phase = 0.0
+            prev_t = time.time()
+            while not self._stop.is_set() and self._is_current():
+                now = time.time()
+                speed = self.scene_speeds.get('fireworks', 1)
+                spread_s = self.tap.beat_seconds * self.SPEED_EXPLODE[speed]
+                phase_prev = phase
+                phase = (phase + (now - prev_t) / spread_s) % 1.0
+                prev_t = now
+                if phase < phase_prev:                 # new blast → re-commit from center out
+                    for ri in range(R):
+                        for ci in range(len(stale[ri])):
+                            if stale[ri][ci]:
+                                committed[ri][ci] = self.live_color
+                            stale[ri][ci] = True
+                sweep = SWEEP_FIXED + self.drift_amount * SWEEP_DRIFT
+                for ri, row in enumerate(rows):
+                    for ci, idx in enumerate(row):
+                        if idx in disabled:
+                            continue
+                        d = math.hypot(ri - cr, ci - cc) / max_d
+                        arrival = d * ARRIVAL_SPAN
+                        if stale[ri][ci] and phase >= arrival:
+                            committed[ri][ci] = self.live_color
+                            stale[ri][ci] = False
+                        cc_col = committed[ri][ci]
+                        if cc_col is None:
+                            pc = prev[idx] if idx < len(prev) else (0, 0, 0)
+                            self._set_light(idx, *pc, on=any(pc))
+                            continue
+                        base_h, s0, _ = colorsys.rgb_to_hsv(cc_col[0] / 255, cc_col[1] / 255, cc_col[2] / 255)
+                        linger = LINGER_EDGE + (LINGER_CENTER - LINGER_EDGE) * (1.0 - d) ** 2
+                        inten = _fall2(phase - arrival, linger)
+                        cap = 1.0 - (1.0 - EDGE_MAX) * d
+                        inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten
+                        h = (base_h + sweep * d) % 1.0
+                        rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
+                        self._set_light(idx, int(rr * 255), int(gg * 255), int(bb * 255))
+                self._stop.wait(self._frame_dt())
+            return
+
         front = self._front()
         back  = self._back()    # [] for a 1-row layout → single centered blast, no trailing row
 
@@ -2381,16 +2777,21 @@ class SceneEngine:
                     h = (base_h + sweep * d) % 1.0
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                     self._set_light(idx, int(rr * 255), int(gg * 255), int(bb * 255))
-            self._stop.wait(0.08)   # ~12 fps source (driver caps the wire at ~10/s/bulb)
+            self._stop.wait(self._frame_dt())   # ~12 fps source (driver caps the wire at ~10/s/bulb)
 
     def _sparkle_loop(self, r, g, b):
         # The two rows sparkle in OPPOSITE directions (e.g. bottom L→R while top R→L), interleaved so
         # the fill spreads across the stage. Every TWO passes the starting direction flips (bottom→R→L,
         # top→L→R) — still opposite — so it doesn't always run the same way. A single row just sweeps,
-        # flipping its sweep direction every two passes.
+        # flipping its sweep direction every two passes. On a 3–4-row stage it's a true RANDOM
+        # twinkle: cells light (then dim) in a fresh random order across the whole grid each pass.
         n = self._n()
 
         def build_order(flip):
+            if self._multi_row():
+                order = list(range(n))
+                random.shuffle(order)
+                return order
             two_rows = self._two_rows()
             if two_rows:
                 back  = list(range(0, n // 2))   # top row, L→R indices
@@ -2433,6 +2834,35 @@ class SceneEngine:
         r, g, b = self.staged_color
         step_t = self._rollout_step()
         step = 0
+
+        if self._multi_row():
+            # Diagonal stripes across the whole grid: a cell is bright when (col + row + step) is
+            # even, so the bright/dim bands run diagonally and slide one column per beat.
+            rows = self._rows()
+            C = self._cols()
+
+            def paint(stp, cascade=False):
+                rr, gg, bb = (self.staged_color if cascade else self.live_color)
+                dr, dg, db = max(1, int(rr * 0.30)), max(1, int(gg * 0.30)), max(1, int(bb * 0.30))
+                for ci in range(C):
+                    for ri, row in enumerate(rows):
+                        if ci < len(row):
+                            bright = (ci + ri + stp) % 2 == 0
+                            self._set_light(row[ci], rr if bright else dr, gg if bright else dg, bb if bright else db)
+                    if cascade:
+                        if self._stop.is_set():
+                            return False
+                        self._entry_wait(step_t)
+                return True
+
+            if not paint(0, cascade=True):
+                return
+            while not self._stop.is_set() and self._is_current():
+                speed = self.scene_speeds.get('shift', 1)
+                step += 1
+                paint(step)
+                self._next_beat_wait(self.tap.beat_seconds * self.SPEED_BEATS[speed])
+            return
 
         if back:
             # Vertical column stripes across the stage.
@@ -3086,6 +3516,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_min": engine.bri_min_target,
                     "bri_max": engine.bri_max_target,
                     "row_layout": engine.row_layout,
+                    "row_variant": engine.row_variant,
+                    "grid_cols": engine.grid_cols,
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
@@ -3194,9 +3626,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/rows":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
-                engine.row_layout = 1 if int(body.get("layout", 2)) == 1 else 2
-                save_row_layout(engine.row_layout)
-                self._json({"row_layout": engine.row_layout})
+                layout, variant, cols = apply_layout_from_body(engine, body, grid_size=engine._n())
+                self._json({"row_layout": layout, "row_variant": variant, "grid_cols": cols})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -3236,11 +3667,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 engine._mapping_grid_size = int(body.get('grid_size', engine._mapping_found_count))
                 engine._mapping_disabled_positions = set(body.get('disabled_positions', []))
                 # Persist the row layout chosen during calibration so devices that join mid-show
-                # (and the server's /state) match the calibrated 1-row/2-row config — fixes a phone
-                # joining after an iPad calibration showing 1×8 instead of the calibrated 2×4.
+                # (and the server's /state) match the calibrated config — fixes a phone joining after
+                # an iPad calibration showing 1×8 instead of the calibrated 2×4 (or a 4-row grid).
                 if 'layout' in body:
-                    engine.row_layout = 1 if int(body.get('layout', 2)) == 1 else 2
-                    save_row_layout(engine.row_layout)
+                    apply_layout_from_body(engine, body, grid_size=engine._mapping_grid_size)
                 engine._mapping_grid_configured = True
                 engine._mapping_active = True
                 def _start_assign():
@@ -3252,8 +3682,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/mapping/simulate":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
-                grid_size = max(4, min(20, int(body.get('grid_size', 8))))
+                grid_size = max(1, min(100, int(body.get('grid_size', 8))))
                 disabled = body.get('disabled_positions', [])
+                if 'layout' in body:
+                    apply_layout_from_body(engine, body, grid_size=grid_size)
                 engine.simulate_mapping(grid_size, disabled)
                 self._json({"ok": True})
             elif self.path.startswith("/deploy"):
@@ -3396,7 +3828,12 @@ def main():
         engine.scene_drifts.update(
             {k: float(v) for k, v in settings.get("scene_drifts", {}).items()})
         if "row_layout" in settings:
-            engine.row_layout = 1 if int(settings.get("row_layout", 2)) == 1 else 2
+            rl = int(settings.get("row_layout", 2))
+            engine.row_layout = rl if rl in (1, 2, 3, 4) else 2
+        if "row_variant" in settings:
+            engine.row_variant = 'background' if str(settings.get("row_variant")) == 'background' else 'audience'
+        if "grid_cols" in settings:
+            engine.grid_cols = max(0, int(settings.get("grid_cols", 0)))
         if "beat_latency_s" in settings:
             engine.beat_latency = max(0.0, min(0.5, float(settings.get("beat_latency_s", 0.10))))
         if "bri_min" in settings or "bri_max" in settings:
