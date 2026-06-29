@@ -146,6 +146,12 @@
     .map-multi-row .light-num { font-size: 9px; }
     .light.front-dot { border-style: solid; }
     .light.on { border-color: transparent; }
+    /* Center zone (what the Center scene targets). `outline` (not box-shadow/border) so it
+       survives applyLights(), which rewrites inline box-shadow + border-color every poll. */
+    .light.center-zone {
+      outline: 2px dashed rgba(120, 200, 255, 0.85);
+      outline-offset: 3px;
+    }
     .light-num {
       /* Overlay the number so 1- vs 2-digit labels never change the bulb's size —
          every bulb is sized purely by flex, then the number is centered on top. */
@@ -735,17 +741,37 @@
     }
     .device-item:last-child { border-bottom: none; }
     .device-item input[type=checkbox] { flex-shrink: 0; accent-color: #4a9; }
+    .device-check {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
     .device-sku {
       font-size: 12px;
       font-weight: 700;
       color: #ccc;
       flex-shrink: 0;
     }
+    .device-name-input {
+      flex: 1;
+      min-width: 0;
+      background: #161616;
+      border: 1px solid #2a2a2a;
+      border-radius: 6px;
+      color: #ddd;
+      font-size: 12px;
+      padding: 5px 8px;
+    }
+    .device-name-input::placeholder { color: #555; font-style: italic; }
+    .device-name-input:focus { outline: none; border-color: #4a9; }
     .device-ips {
       font-size: 10px;
       color: #555;
-      flex: 1;
+      flex-shrink: 0;
       text-align: right;
+      white-space: nowrap;
     }
     .device-filter-empty {
       font-size: 11px;
@@ -1032,6 +1058,10 @@
       border-style: dashed;
       border-color: #444;
       background: transparent;
+    }
+    .grid-preview-dot.center-zone {
+      outline: 2px dashed rgba(120, 200, 255, 0.85);
+      outline-offset: 3px;
     }
     .grid-preview-dot.disabled::after {
       content: '';
@@ -1343,7 +1373,7 @@
   <div id="device-filter-modal" class="device-filter-modal hidden">
     <div class="device-filter-inner">
       <h3>Device Filter</h3>
-      <p class="device-filter-hint">Uncheck SKUs to exclude them from future scans. Run a scan first to see devices.</p>
+      <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Run a scan first to see devices.</p>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
         <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
@@ -1461,6 +1491,43 @@
     const need = Math.max(1, Math.ceil(n / R));
     return (_gridCols && _gridCols >= need) ? _gridCols : need;
   }
+  // ── Center zone — mirrors the engine's _center(): the center-third columns of the STAGE rows
+  //    only (never the audience/background rows). Used to outline the zone the Center scene targets
+  //    on both the calibration preview and the live stage map. ──
+  function _stageRowIdx(R, variant) {
+    if (R <= 1) return [0];
+    if (R === 2) return [0, 1];
+    if (R === 3) return variant === 'background' ? [1, 2] : [0, 1];
+    return [1, 2];                              // 4 rows: drop background (0) + audience (3)
+  }
+  function centerZonePositions(n) {
+    const set = new Set();
+    if (n <= 0) return set;
+    if (_rowLayout >= 3) {
+      const C = gridColsFor(n, _rowLayout);
+      const w = Math.max(1, C - 2 * Math.floor(C / 3));   // _center_width()
+      const start = Math.floor((C - w) / 2);
+      for (const r of _stageRowIdx(_rowLayout, _rowVariant)) {
+        for (let c = start; c < start + w; c++) {
+          const pos = r * C + c;
+          if (pos < n) set.add(pos);
+        }
+      }
+    } else if (_rowLayout === 1) {
+      const b = Math.floor(n / 3);                          // center third of the single row
+      for (let i = b; i < n - b; i++) set.add(i);
+    } else {                                                // 2 rows: center third of back AND front
+      const nBack = Math.floor(n / 2);
+      const back = [], front = [];
+      for (let i = 0; i < nBack; i++) back.push(i);
+      for (let i = nBack; i < n; i++) front.push(i);
+      for (const arr of [back, front]) {
+        const b = Math.floor(arr.length / 3);
+        for (let i = b; i < arr.length - b; i++) set.add(arr[i]);
+      }
+    }
+    return set;
+  }
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
   let _appliedSwatch = 6; // last color actually pushed to the lights (vs. merely staged)
@@ -1480,6 +1547,7 @@
     const map = document.getElementById('stage-map');
     map.innerHTML = '';
     _lastRGB = [];   // DOM rebuilt → diff cache is stale; force a full repaint next frame
+    const centerSet = centerZonePositions(n);   // dots the Center scene targets — get a zone ring
     map.classList.remove('map-multi-row', 'map-3row', 'map-4row');
     if (_rowLayout >= 3) {
       // R×C grid, row-major, back → front. Named rows; compact dots so 3–4 rows fit.
@@ -1513,6 +1581,7 @@
             dot.appendChild(num);
             dot.id = `light-${pos}`;
           }
+          if (pos < n && centerSet.has(pos)) dot.classList.add('center-zone');
           lr.appendChild(dot);
         }
         row.appendChild(lr);
@@ -1542,6 +1611,7 @@
           num.textContent = i + 1;
           dot.appendChild(num);
         }
+        if (centerSet.has(i)) dot.classList.add('center-zone');
         dot.id = `light-${i}`;
         lr.appendChild(dot);
       }
@@ -1583,6 +1653,7 @@
               num.textContent = pos + 1;
               dot.appendChild(num);
             }
+            if (centerSet.has(pos)) dot.classList.add('center-zone');
             dot.id = `light-${pos}`;
           }
           lr.appendChild(dot);
@@ -2458,6 +2529,11 @@
   }
 
   function mappingRescan() {
+    // "Search Again" abandons a virtual-stage setup too: clear simulateMode so the poll's
+    // simulate early-return stops swallowing the fresh scan state (otherwise the overlay
+    // freezes on "Set up your virtual stage" with the grid panel hidden — no stage).
+    simulateMode = false;
+    _gridFoundCount = 0;
     closeGridConfig();
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;
@@ -2489,7 +2565,12 @@
   }
 
   // ── Device filter ─────────────────────────────────────────────────────
+  // Built-in fallback names; the user's saved names (settings.json) override these.
   const SKU_NAMES = { H14A1: 'Single Flood', H618F: 'Light Strip', H7057: 'Quad Flood' };
+
+  function escAttr(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
 
   async function openDeviceFilter() {
     document.getElementById('device-filter-modal').classList.remove('hidden');
@@ -2501,6 +2582,7 @@
         fetch('/settings').then(r => r.json()),
       ]);
       const whitelist = setResp.sku_whitelist || [];
+      const savedNames = setResp.sku_names || {};
       const entries = Object.entries(devResp);
       if (!entries.length) {
         list.innerHTML = '<div class="device-filter-empty">No devices found yet — run a scan (hold Map) first.</div>';
@@ -2517,11 +2599,16 @@
       list.innerHTML = allSkus.map(sku => {
         const checked = whitelist.length === 0 || whitelist.includes(sku);
         const qty = bySku[sku].length;
-        return `<label class="device-item">
-          <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
-          <span class="device-sku">${sku}${SKU_NAMES[sku] ? ' (' + SKU_NAMES[sku] + ')' : ''}</span>
+        const name = savedNames[sku] || SKU_NAMES[sku] || '';
+        return `<div class="device-item">
+          <label class="device-check">
+            <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
+            <span class="device-sku">${sku}</span>
+          </label>
+          <input type="text" class="device-name-input" data-sku="${sku}"
+                 value="${escAttr(name)}" placeholder="name this type…">
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
-        </label>`;
+        </div>`;
       }).join('');
     } catch (e) {
       list.innerHTML = '<div class="device-filter-empty">Failed to load devices.</div>';
@@ -2534,10 +2621,16 @@
     const selected = checkboxes.filter(c => c.checked).map(c => c.value);
     // Empty whitelist = all allowed
     const whitelist = selected.length === all.length ? [] : selected;
+    // Collect custom type names (blank = fall back to built-in default).
+    const sku_names = {};
+    for (const inp of document.querySelectorAll('#device-filter-list .device-name-input')) {
+      const v = inp.value.trim();
+      if (v) sku_names[inp.dataset.sku] = v;
+    }
     await fetch('/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sku_whitelist: whitelist }),
+      body: JSON.stringify({ sku_whitelist: whitelist, sku_names }),
     }).catch(() => {});
     closeDeviceFilter();
   }
@@ -2730,6 +2823,7 @@
 
     const preview = document.getElementById('grid-config-preview');
     preview.innerHTML = '';
+    const centerSet = centerZonePositions(n);   // outline the Center-scene zone in the preview too
     const maxRowCount = Math.max(...rows.map(r => r.count));
     // Shrink the dots so wide grids still fit the panel instead of overflowing.
     const avail = Math.min(window.innerWidth * 0.94, 860) - 56;
@@ -2750,7 +2844,9 @@
         const k = i - lead;
         if (k >= 0 && k < count) {
           const pos = start + k;
-          dot.className = 'grid-preview-dot' + (_disabledPositions.has(pos) ? ' disabled' : '');
+          dot.className = 'grid-preview-dot'
+            + (_disabledPositions.has(pos) ? ' disabled' : '')
+            + (centerSet.has(pos) ? ' center-zone' : '');
           dot.addEventListener('click', () => toggleGridDisabled(pos));
         } else {
           dot.className = 'grid-preview-dot';

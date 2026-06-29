@@ -3711,7 +3711,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({ip: {"sku": sku} for ip, sku in _last_scan_devices.items()})
             elif self.path == "/settings":
                 s = load_settings()
-                self._json({"sku_whitelist": s.get("sku_whitelist", [])})
+                self._json({"sku_whitelist": s.get("sku_whitelist", []),
+                            "sku_names": s.get("sku_names", {})})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
@@ -3845,12 +3846,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
-                if "sku_whitelist" in body:
+                if "sku_whitelist" in body or "sku_names" in body:
                     try:
                         data = json.loads(SETTINGS_PATH.read_text())
                     except (FileNotFoundError, json.JSONDecodeError):
                         data = {}
-                    data['sku_whitelist'] = body['sku_whitelist']
+                    if "sku_whitelist" in body:
+                        data['sku_whitelist'] = body['sku_whitelist']
+                    if "sku_names" in body and isinstance(body['sku_names'], dict):
+                        # Keep only non-empty trimmed names so cleared fields fall
+                        # back to the built-in defaults rather than persisting "".
+                        names = {str(k): str(v).strip()
+                                 for k, v in body['sku_names'].items() if str(v).strip()}
+                        data['sku_names'] = names
                     SETTINGS_PATH.write_text(json.dumps(data, indent=2))
                 self._json({"beat_sync": engine.beat_sync})
             elif self.path == "/drift":
