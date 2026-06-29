@@ -147,6 +147,13 @@
     .light.front-dot { border-style: solid; }
     .light.on { border-color: transparent; }
     .light-num {
+      /* Overlay the number so 1- vs 2-digit labels never change the bulb's size —
+         every bulb is sized purely by flex, then the number is centered on top. */
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       font-size: 32px;
       font-weight: 800;
       color: rgba(0, 0, 0, 0.45);
@@ -360,7 +367,6 @@
       font-variant-numeric: tabular-nums;
     }
     .fps-val .hz { font-size: 7px; color: #666; margin-left: 1px; }
-    #fps-slider { --drift-color: #4ea1ff; }
     #send-slider { --drift-color: #3ddc84; }
     /* caution zone: the send-rate knob glows amber/red as it climbs past the proven-safe band */
     #send-slider.caution { --drift-color: #ffb030; }
@@ -830,6 +836,11 @@
       pointer-events: none;
     }
     .light.light-placeholder > * { display: none; }
+    /* Invisible filler so short rows keep the same width / column alignment as full rows. */
+    .light.light-spacer {
+      visibility: hidden;
+      pointer-events: none;
+    }
 
     /* ── Remap banner ── */
     .remap-banner {
@@ -915,7 +926,7 @@
       background: #141414;
       border: 1px solid #2a2a2a;
       border-radius: 16px;
-      max-width: 480px;
+      max-width: min(94vw, 860px);
       width: 100%;
     }
     .grid-config-panel.hidden { display: none; }
@@ -944,6 +955,7 @@
     .grid-config-stepper button:active { background: #2a2a2a; }
     .grid-config-rowsel {
       display: flex;
+      flex-wrap: wrap;
       gap: 10px;
       justify-content: center;
       margin-top: 12px;
@@ -1180,8 +1192,8 @@
       <div class="grid-config-rowsel">
         <button type="button" id="rowsel-1" onclick="setRowLayout(1)">1</button>
         <button type="button" id="rowsel-2" onclick="setRowLayout(2)">2</button>
-        <button type="button" id="rowsel-3b" onclick="setRowLayout(3,'background')">3+bg</button>
-        <button type="button" id="rowsel-3a" onclick="setRowLayout(3,'audience')">3+aud</button>
+        <button type="button" id="rowsel-3b" onclick="setRowLayout(3,'background')">3 (background)</button>
+        <button type="button" id="rowsel-3a" onclick="setRowLayout(3,'audience')">3 (audience)</button>
         <button type="button" id="rowsel-4" onclick="setRowLayout(4)">4</button>
       </div>
       <div class="grid-config-hint" id="grid-config-hint"></div>
@@ -1265,18 +1277,6 @@
       <input type="range" id="drift-slider" class="drift-slider" min="0" max="100" value="50" step="1">
     </div>
 
-    <!-- Smoothness (source FPS) + Send Rate (per-bulb wire cap) -->
-    <div class="drift-row">
-      <span class="drift-label">smooth</span>
-      <input type="range" id="fps-slider" class="drift-slider" min="6" max="40" value="24" step="1">
-      <span class="fps-val" id="fps-val">24<span class="hz">fps</span></span>
-    </div>
-    <div class="drift-row">
-      <span class="drift-label">send</span>
-      <input type="range" id="send-slider" class="drift-slider" min="4" max="25" value="10" step="1">
-      <span class="fps-val" id="send-val">10<span class="hz">Hz</span></span>
-    </div>
-
     <div class="divider"></div>
 
     <!-- Speed + beat sync + auto -->
@@ -1312,6 +1312,15 @@
         <button id="tap-btn" onclick="tap()">TAP</button>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
       </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Send Rate (per-bulb wire cap) — experimental, may be removed -->
+    <div class="drift-row">
+      <span class="drift-label">send</span>
+      <input type="range" id="send-slider" class="drift-slider" min="4" max="25" value="10" step="1">
+      <span class="fps-val" id="send-val">10<span class="hz">Hz</span></span>
     </div>
 
   </div>
@@ -1396,6 +1405,21 @@
   let numLights    = 8;
   let emptyPositions = new Set();  // position indices that are null in light_map
   let _lastSignal = [];            // latest per-position signal levels from /state
+  let _lastRGB = [];               // diffing cache: last "r,g,b" (or '') written per bulb; skip unchanged
+
+  // Sim-only glow tuning: the lush double box-shadow is gorgeous but blurred shadows are the most
+  // expensive thing to repaint, so we taper it as the bulb count climbs. ≤40 (every real-rig size)
+  // is byte-for-byte the old glow; 40–80 drops to a single lighter halo; >80 has no blur at all.
+  // This changes ONLY how the sim looks — nothing about what the bulbs receive.
+  function _glowFor(r, g, b) {
+    if (numLights <= 40) {
+      return `0 0 20px 6px rgba(${r},${g},${b},0.4), 0 0 50px 20px rgba(${r},${g},${b},0.15)`;
+    }
+    if (numLights <= 80) {
+      return `0 0 12px 3px rgba(${r},${g},${b},0.35)`;
+    }
+    return 'none';
+  }
   // Stage map layout: explicit 1-row vs 2-row choice (no auto-split). The server is the source
   // of truth (shared across devices); localStorage is just a first-paint guess until /state lands.
   let _rowLayout = (localStorage.getItem('rowLayout') === '1') ? 1 : 2;   // rows: 1–4
@@ -1441,6 +1465,7 @@
   function buildStageMap(n) {
     const map = document.getElementById('stage-map');
     map.innerHTML = '';
+    _lastRGB = [];   // DOM rebuilt → diff cache is stale; force a full repaint next frame
     map.classList.remove('map-multi-row', 'map-3row', 'map-4row');
     if (_rowLayout >= 3) {
       // R×C grid, row-major, back → front. Named rows; compact dots so 3–4 rows fit.
@@ -1459,18 +1484,21 @@
         lr.className = 'lights-row';
         for (let c = 0; c < C; c++) {
           const pos = r * C + c;
-          if (pos >= n) break;
           const dot = document.createElement('div');
-          if (emptyPositions.has(pos)) {
+          if (pos >= n) {
+            // Pad short rows so every row is the same width and columns line up.
+            dot.className = 'light light-spacer';
+          } else if (emptyPositions.has(pos)) {
             dot.className = 'light light-placeholder';
+            dot.id = `light-${pos}`;
           } else {
             dot.className = `light ${slots[r] ? slots[r].cls : 'front-dot'}`;
             const num = document.createElement('span');
             num.className = 'light-num';
             num.textContent = pos + 1;
             dot.appendChild(num);
+            dot.id = `light-${pos}`;
           }
-          dot.id = `light-${pos}`;
           lr.appendChild(dot);
         }
         row.appendChild(lr);
@@ -1522,19 +1550,24 @@
         row.appendChild(lbl);
         const lr = document.createElement('div');
         lr.className = 'lights-row';
-        for (let i = 0; i < count; i++) {
-          const pos = start + i;
+        for (let i = 0; i < maxCols; i++) {
           const dot = document.createElement('div');
-          if (emptyPositions.has(pos)) {
-            dot.className = 'light light-placeholder';
+          if (i >= count) {
+            // Pad the shorter row (odd light counts) so both rows are the same width.
+            dot.className = 'light light-spacer';
           } else {
-            dot.className = `light ${cls}`;
-            const num = document.createElement('span');
-            num.className = 'light-num';
-            num.textContent = pos + 1;
-            dot.appendChild(num);
+            const pos = start + i;
+            if (emptyPositions.has(pos)) {
+              dot.className = 'light light-placeholder';
+            } else {
+              dot.className = `light ${cls}`;
+              const num = document.createElement('span');
+              num.className = 'light-num';
+              num.textContent = pos + 1;
+              dot.appendChild(num);
+            }
+            dot.id = `light-${pos}`;
           }
-          dot.id = `light-${pos}`;
           lr.appendChild(dot);
         }
         row.appendChild(lr);
@@ -1714,9 +1747,15 @@
       buildStageMap(numLights);
     }
     lights.forEach((l, i) => {
+      const off = !l.on || (l.r === 0 && l.g === 0 && l.b === 0);
+      const key = off ? '' : `${l.r},${l.g},${l.b}`;
+      // Diff: skip the DOM write entirely when this bulb's colour is unchanged since last frame
+      // (disco/sparkle touch only a handful of bulbs per tick — this drops ~all the dead writes).
+      if (_lastRGB[i] === key) return;
       const el = document.getElementById(`light-${i}`);
       if (!el) return;
-      if (!l.on || (l.r === 0 && l.g === 0 && l.b === 0)) {
+      _lastRGB[i] = key;
+      if (off) {
         el.style.background = '';
         el.style.boxShadow = 'none';
         el.style.borderColor = '';
@@ -1725,7 +1764,7 @@
         const { r, g, b } = l;
         el.classList.add('on');
         el.style.background = `rgb(${r},${g},${b})`;
-        el.style.boxShadow = `0 0 20px 6px rgba(${r},${g},${b},0.4), 0 0 50px 20px rgba(${r},${g},${b},0.15)`;
+        el.style.boxShadow = _glowFor(r, g, b);
         el.style.borderColor = 'transparent';
       }
     });
@@ -1811,13 +1850,10 @@
       briMax.value = Math.round(data.bri_max * 100);
       updateBriFill();
     }
-    // Adopt the shared smoothness controls (so devices match), unless we just moved them locally.
-    if (data.target_fps !== undefined && data.send_hz !== undefined
-        && Date.now() - _fpsCommandedAt > 800) {
-      const f = Math.round(data.target_fps), h = Math.round(data.send_hz);
-      if (+fpsSlider.value !== f || +sendSlider.value !== h) {
-        fpsSlider.value = f; sendSlider.value = h; _renderFpsLabels();
-      }
+    // Adopt the shared send-rate control (so devices match), unless we just moved it locally.
+    if (data.send_hz !== undefined && Date.now() - _fpsCommandedAt > 800) {
+      const h = Math.round(data.send_hz);
+      if (+sendSlider.value !== h) { sendSlider.value = h; _renderFpsLabels(); }
     }
     if (data.phase_origin !== undefined) phaseOrigin = data.phase_origin;
     if (data.bpm !== undefined && data.bpm > 0) beatSeconds = 60 / data.bpm;
@@ -2020,31 +2056,27 @@
   });
 
   // ── Smoothness (source FPS) + Send Rate (per-bulb wire cap) ──────────
-  // FPS is CPU/sim only (safe to crank). Send Rate is the per-bulb wire cap — the documented Govee
-  // airtime-risk knob — so its thumb glows amber past ~12 Hz and red past ~16 Hz as a warning.
-  const fpsSlider  = document.getElementById('fps-slider');
+  // Send Rate is the per-bulb wire cap — the documented Govee airtime-risk knob — so its thumb glows
+  // amber past ~12 Hz and red past ~16 Hz as a warning. (The old sim-only "smooth"/fps knob was
+  // removed once rendering was tuned; the source frame rate is now a fixed server-side value.)
   const sendSlider = document.getElementById('send-slider');
   let _fpsCommandedAt = 0;
-  let _pollIntervalMs = 80;   // adapts to the FPS slider so the sim keeps up (see schedulePoll)
+  const _pollIntervalMs = 33;   // fixed ~30 Hz poll; the server caps the real animation rate (target_fps)
 
   function _renderFpsLabels() {
-    document.getElementById('fps-val').innerHTML = fpsSlider.value + '<span class="hz">fps</span>';
     const hz = +sendSlider.value;
     document.getElementById('send-val').innerHTML = hz + '<span class="hz">Hz</span>';
     sendSlider.classList.toggle('caution', hz > 12 && hz <= 16);
     sendSlider.classList.toggle('danger', hz > 16);
-    // Poll roughly as fast as we animate, clamped so we never hammer the server (25–80 ms).
-    _pollIntervalMs = Math.max(25, Math.min(80, Math.round(1000 / +fpsSlider.value)));
   }
   function _postFps() {
     _fpsCommandedAt = Date.now();
     fetch('/fps', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target_fps: +fpsSlider.value, send_hz: +sendSlider.value }),
+      body: JSON.stringify({ send_hz: +sendSlider.value }),
     }).catch(() => {});
   }
-  fpsSlider.addEventListener('input',  () => { _renderFpsLabels(); _postFps(); });
   sendSlider.addEventListener('input', () => { _renderFpsLabels(); _postFps(); });
   _renderFpsLabels();
 
@@ -2410,8 +2442,13 @@
   function mappingSimulate() {
     simulateMode = true;
     _gridFoundCount = 0;
+    // Always open the virtual stage at the default 2×4 (2 rows of 4 = 8 spots).
+    _rowLayout = 2;
+    _rowVariant = 'audience';
+    _gridCols = 0;
     _gridSize = 8;
     _disabledPositions = new Set();
+    _updateRowSelButtons();
     document.getElementById('mapping-instruction').textContent = 'Set up your virtual stage';
     document.getElementById('mapping-progress').textContent = '';
     document.getElementById('mapping-stage-area').innerHTML = '';
@@ -2520,8 +2557,19 @@
   function setRowLayout(rows, variant) {
     _rowLayout = rows;
     if (variant) _rowVariant = variant;
-    const base = (typeof _gridConfigOpen !== 'undefined' && _gridConfigOpen) ? _gridSize : numLights;
-    _gridCols = rows >= 3 ? Math.max(1, Math.ceil(base / rows)) : 0;
+    const configOpen = (typeof _gridConfigOpen !== 'undefined' && _gridConfigOpen);
+    const base = configOpen ? _gridSize : numLights;
+    if (rows >= 3) {
+      _gridCols = Math.max(1, Math.ceil(base / rows));
+      // While editing the grid, grow the total to a full rows×cols rectangle so switching
+      // (e.g. 3→4) never leaves a short last row.
+      if (configOpen) {
+        _gridSize = _gridCols * rows;
+        if (!simulateMode) _syncDisabledToSize();
+      }
+    } else {
+      _gridCols = 0;
+    }
     localStorage.setItem('rowLayout', String(rows));
     localStorage.setItem('rowVariant', _rowVariant);
     localStorage.setItem('gridCols', String(_gridCols));
@@ -2559,13 +2607,30 @@
   }
 
   function gridSizeAdjust(delta) {
-    // For 3–4 rows, step by a whole column (delta × rows) so the grid stays rectangular.
-    if (_rowLayout >= 3) delta *= _rowLayout;
-    const minSize = simulateMode ? Math.max(1, _rowLayout) : _gridFoundCount;
+    // For 3–4 rows: step a whole column at a time AND always land on a full rows×cols rectangle.
+    // If the grid is currently short (e.g. 3×3 with one empty slot), "+" first fills it out to a
+    // complete column before the next "+" adds another column — so it's never 3×N−1.
+    if (_rowLayout >= 3) {
+      const R = _rowLayout;
+      const curCols = Math.max(1, Math.ceil(_gridSize / R));
+      const isFull = _gridSize === curCols * R;
+      let newCols = delta > 0 ? (isFull ? curCols + 1 : curCols)   // fill the partial column, else add one
+                              : curCols - 1;                        // drop the last (partial or full) column
+      const minCols = simulateMode ? 1 : Math.max(1, Math.ceil(_gridFoundCount / R));
+      const maxCols = Math.max(1, Math.floor(100 / R));
+      newCols = Math.max(minCols, Math.min(maxCols, newCols));
+      const newSize = newCols * R;
+      if (newSize === _gridSize) return;
+      _gridSize = newSize;
+      _gridCols = newCols;
+      if (!simulateMode) _syncDisabledToSize();
+      renderGridPreview();
+      return;
+    }
+    const minSize = simulateMode ? 1 : _gridFoundCount;
     const newSize = Math.max(minSize, Math.min(100, _gridSize + delta));
     if (newSize === _gridSize) return;
     _gridSize = newSize;
-    if (_rowLayout >= 3) _gridCols = Math.max(1, Math.ceil(_gridSize / _rowLayout));
     if (!simulateMode) _syncDisabledToSize();
     renderGridPreview();
   }
@@ -2636,11 +2701,18 @@
     const preview = document.getElementById('grid-config-preview');
     preview.innerHTML = '';
     const maxRowCount = Math.max(...rows.map(r => r.count));
+    // Shrink the dots so wide grids still fit the panel instead of overflowing.
+    const avail = Math.min(window.innerWidth * 0.94, 860) - 56;
+    const gap = maxRowCount > 12 ? 4 : 8;
+    const dotSize = Math.max(12, Math.min(36, Math.floor(avail / maxRowCount) - gap));
     for (const { start, count } of rows) {
       const rowEl = document.createElement('div');
       rowEl.className = 'grid-preview-row';
+      rowEl.style.gap = gap + 'px';
       for (let i = 0; i < maxRowCount; i++) {
         const dot = document.createElement('div');
+        dot.style.width = dotSize + 'px';
+        dot.style.height = dotSize + 'px';
         if (i < count) {
           const pos = start + i;
           dot.className = 'grid-preview-dot' + (_disabledPositions.has(pos) ? ' disabled' : '');
@@ -2893,8 +2965,8 @@
       localStorage.setItem('liveMode', lt.checked ? '1' : '0');
     });
   })();
-  // Self-scheduling poll: the interval follows the smoothness slider (_pollIntervalMs, 25–80 ms)
-  // so cranking FPS makes the sim keep up, while backing off relaxes the request rate. Always
+  // Self-scheduling poll at a fixed ~30 Hz (_pollIntervalMs); the server caps the real animation
+  // rate (target_fps), so polling faster just re-fetches the same frame (diffing skips it). Always
   // re-arms in a finally so a transient fetch error can't stop the loop.
   async function pollLoop() {
     try { await poll(); }

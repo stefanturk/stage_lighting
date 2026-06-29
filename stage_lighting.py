@@ -845,6 +845,17 @@ class SceneEngine:
     # (split/alternate/shift/disco) but makes ultra roll out ~6x faster than slow — the roll-out
     # used to be pure-beat and ignore the slider entirely.
     ROLLOUT_SPEED = [1.0, 0.6, 0.33, 0.15]
+    # Size-aware entry cascade (8→100 bulbs). A roll-out's TOTAL time grows gently (∝√count) but is
+    # capped, and every step stays on the BPM grid (½…1⁄16 beat); past the 1⁄16-beat floor we reveal
+    # bulbs in groups so a big stage doesn't crawl (was linear in count → 10–40 s). See _cascade_plan.
+    CASCADE_GRID = [0.5, 0.25, 0.125, 0.0625]            # musical step sizes, coarse→fine (1⁄16 floor)
+    CASCADE_BUDGET_K = 0.6                                # beats; budget = K·√zone, clamped below
+    CASCADE_BUDGET_MIN, CASCADE_BUDGET_MAX = 2.0, 6.0    # ≤~16-bulb zones stay UNCHANGED at the min
+    # Steady-state density so big stages stay lively / refresh often.
+    CHASE_REF = 20                                        # bulbs per chase dot (clamped 2–8)
+    # Disco/Sparkle: how many bulbs change per beat-tick. One more each time the bulb count passes a
+    # threshold, so it ramps 1→2→3→4→5→6 through every step instead of jumping. Tweak these to taste.
+    DENSITY_STEPS = [16, 28, 44, 60, 84]
     # Location cascade: beat fractions per light (front/back/ocean).  Default idx=2 → 0.25 beats/light
     SPEED_LOCATION = [1.0, 0.5, 0.25, 0.08]
     SPEED_BEATS   = [16.0, 8.0, 4.0, 2.0]
@@ -1210,6 +1221,17 @@ class SceneEngine:
         speed = max(0, min(3, self.scene_speeds.get(self.current, 1)))
         return max(0.04, 0.5 * self.tap.beat_seconds * self.ROLLOUT_SPEED[speed])
 
+    def _rollout_step_beats(self):
+        """The generic roll-out step expressed in BEATS (not seconds) — the base step for
+        _cascade_plan on the geometric/disco entries."""
+        speed = max(0, min(3, self.scene_speeds.get(self.current, 1)))
+        return 0.5 * self.ROLLOUT_SPEED[speed]
+
+    def _density(self, n):
+        """Bulbs changed per beat-tick for Disco/Sparkle: 1, then +1 each time n passes a
+        DENSITY_STEPS threshold (ramps 1→6 across the stage sizes). ≤16 bulbs → 1 (unchanged)."""
+        return 1 + sum(n > t for t in self.DENSITY_STEPS)
+
     def _entry_wait(self, step_t):
         """Pause between steps of an entry roll-out — but skip it when the scene was entered
         instantly (a hold/preview), so the scene snaps straight to its steady pattern with no
@@ -1217,6 +1239,42 @@ class SceneEngine:
         if self._instant:
             return
         self._stop.wait(step_t)
+
+    def _cascade_plan(self, zone_len, base_step_beats):
+        """Size-aware entry-cascade timing. Returns (step_beats, bulbs_per_step) for revealing
+        `zone_len` bulbs whose normal per-bulb step is `base_step_beats` (in beats).
+
+        Small zones are UNCHANGED (one bulb per step at the scene's own step). When the straight
+        sweep would exceed a gently-growing time budget (∝√count, capped), we first SUBDIVIDE the
+        step down the musical grid (½→1⁄16 beat) — staying locked to the BPM — and only past the
+        1⁄16-beat floor do we CHUNK (reveal several bulbs per step). Total roll-out then eases from
+        ~2 beats (small) to ~3 beats (100) instead of growing linearly to 25+ beats."""
+        if zone_len <= 1:
+            return base_step_beats, 1
+        budget = min(self.CASCADE_BUDGET_MAX,
+                     max(self.CASCADE_BUDGET_MIN, self.CASCADE_BUDGET_K * math.sqrt(zone_len)))
+        if zone_len * base_step_beats <= budget:
+            return base_step_beats, 1          # small rig → unchanged
+        for g in self.CASCADE_GRID:            # coarsest grid step whose full sweep fits the budget
+            if zone_len * g <= budget:
+                return g, 1
+        floor = self.CASCADE_GRID[-1]          # past the 1⁄16-beat floor → chunk
+        k = max(1, math.ceil(zone_len * floor / budget))
+        return floor, k
+
+    def _cascade(self, ordered, r, g, b, base_step_beats):
+        """Reveal `ordered` bulbs as a beat-synced entry cascade in a single uniform color, scaled
+        for big stages via _cascade_plan. Honors the hold/preview instant-skip. Returns False if
+        interrupted."""
+        step_beats, k = self._cascade_plan(len(ordered), base_step_beats)
+        step_t = max(0.03, step_beats * self.tap.beat_seconds)
+        for s in range(0, len(ordered), k):
+            if self._stop.is_set():
+                return False
+            for i in ordered[s:s + k]:
+                self._set_light(i, r, g, b)
+            self._entry_wait(step_t)
+        return True
 
     def _repaint_or_sweep(self, zone, flat):
         """A location/all maintenance repaint. Normally just calls `flat` (a flat snap that also
@@ -1228,11 +1286,14 @@ class SceneEngine:
         if not self._color_dirty:
             flat()
             return
-        step_t = max(0.03, self._rollout_step() / 2)
-        for i in zone[::random.choice([1, -1])]:
+        ordered = zone[::random.choice([1, -1])]
+        step_beats, k = self._cascade_plan(len(ordered), self._rollout_step_beats() / 2)
+        step_t = max(0.03, step_beats * self.tap.beat_seconds)
+        for s in range(0, len(ordered), k):
             if self._stop.is_set() or not self._is_current():
                 return
-            self._set_light(i, *self.live_color)
+            for i in ordered[s:s + k]:
+                self._set_light(i, *self.live_color)
             self._stop.wait(step_t)
         self._color_dirty = False
 
@@ -1558,12 +1619,9 @@ class SceneEngine:
                 for i in self._back():
                     self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('front', 2)
-                step_t = max(0.2, self.tap.beat_seconds * self.SPEED_LOCATION[spd])
-                for i in front[::random.choice([1, -1])]:
-                    if self._stop.is_set():
-                        return
-                    self._set_light(i, r2, g2, b2)
-                    self._entry_wait(step_t)
+                if not self._cascade(front[::random.choice([1, -1])], r2, g2, b2,
+                                     self.SPEED_LOCATION[spd]):
+                    return
                 if self.drift_amount > 0:
                     self._restart_drift()
                 while not self._stop.is_set() and self._is_current():
@@ -1583,12 +1641,9 @@ class SceneEngine:
                     if i not in back_set:
                         self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('back', 2)
-                step_t = max(0.2, self.tap.beat_seconds * self.SPEED_LOCATION[spd])
-                for i in back[::random.choice([1, -1])]:
-                    if self._stop.is_set():
-                        return
-                    self._set_light(i, r2, g2, b2)
-                    self._entry_wait(step_t)
+                if not self._cascade(back[::random.choice([1, -1])], r2, g2, b2,
+                                     self.SPEED_LOCATION[spd]):
+                    return
                 if self.drift_amount > 0:
                     self._restart_drift()
                 while not self._stop.is_set() and self._is_current():
@@ -1608,12 +1663,8 @@ class SceneEngine:
                     if i not in left_set:
                         self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('left', 2)
-                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
-                for i in left:
-                    if self._stop.is_set():
-                        return
-                    self._set_light(i, r2, g2, b2)
-                    self._entry_wait(step_t)
+                if not self._cascade(list(left), r2, g2, b2, self.SPEED_LOCATION[spd]):
+                    return
                 if self.drift_amount > 0:
                     self._restart_drift()
                 while not self._stop.is_set() and self._is_current():
@@ -1633,12 +1684,8 @@ class SceneEngine:
                     if i not in right_set:
                         self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('right', 2)
-                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd]
-                for i in right[::-1]:
-                    if self._stop.is_set():
-                        return
-                    self._set_light(i, r2, g2, b2)
-                    self._entry_wait(step_t)
+                if not self._cascade(right[::-1], r2, g2, b2, self.SPEED_LOCATION[spd]):
+                    return
                 if self.drift_amount > 0:
                     self._restart_drift()
                 while not self._stop.is_set() and self._is_current():
@@ -1659,7 +1706,6 @@ class SceneEngine:
                     if i not in center_set:
                         self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('center', 2)
-                step_t = max(0.2, self.tap.beat_seconds * self.SPEED_LOCATION[spd] * 2)
                 # Build outside-in traversal: interleave left and right edges toward center
                 lo, hi = 0, len(center) - 1
                 outside_in = []
@@ -1668,11 +1714,8 @@ class SceneEngine:
                     if lo != hi:
                         outside_in.append(center[hi])
                     lo += 1; hi -= 1
-                for i in outside_in:
-                    if self._stop.is_set():
-                        return
-                    self._set_light(i, r2, g2, b2)
-                    self._entry_wait(step_t)
+                if not self._cascade(outside_in, r2, g2, b2, self.SPEED_LOCATION[spd] * 2):
+                    return
                 if self.drift_amount > 0:
                     self._restart_drift()
                 while not self._stop.is_set() and self._is_current():
@@ -1692,7 +1735,6 @@ class SceneEngine:
                     if i not in mid_set:
                         self._set_light(i, 0, 0, 0, False)
                 spd = self.scene_speeds.get('mid', 2)
-                step_t = self.tap.beat_seconds * self.SPEED_LOCATION[spd] * 2
                 lo, hi = 0, len(mid) - 1
                 outside_in = []
                 while lo <= hi:
@@ -1700,11 +1742,8 @@ class SceneEngine:
                     if lo != hi:
                         outside_in.append(mid[hi])
                     lo += 1; hi -= 1
-                for i in outside_in:
-                    if self._stop.is_set():
-                        return
-                    self._set_light(i, r2, g2, b2)
-                    self._entry_wait(step_t)
+                if not self._cascade(outside_in, r2, g2, b2, self.SPEED_LOCATION[spd] * 2):
+                    return
                 if self.drift_amount > 0:
                     self._restart_drift()
                 while not self._stop.is_set() and self._is_current():
@@ -2327,22 +2366,23 @@ class SceneEngine:
             for ri, row in enumerate(rows):
                 for ci, idx in enumerate(row):
                     (group_a if (ri + ci) % 2 == 0 else group_b).append(idx)
-            step_t = self._rollout_step()
             r, g, b = self.staged_color
             sec = self._faded_complement((r, g, b))
             # Entry: sweep primary across the columns, then fade the secondary cells in.
-            for ci in list(range(C))[::random.choice([1, -1])]:
+            cols = list(range(C))[::random.choice([1, -1])]
+            col_step_beats, col_k = self._cascade_plan(len(cols), self._rollout_step_beats())
+            col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
+            for s in range(0, len(cols), col_k):
                 if self._stop.is_set():
                     return
-                for row in rows:
-                    if ci < len(row):
-                        self._set_light(row[ci], r, g, b)
-                self._entry_wait(step_t)
-            for idx in group_b[::random.choice([1, -1])]:
-                if self._stop.is_set():
-                    return
-                self._set_light(idx, *sec)
-                self._entry_wait(step_t)
+                for ci in cols[s:s + col_k]:
+                    for row in rows:
+                        if ci < len(row):
+                            self._set_light(row[ci], r, g, b)
+                self._entry_wait(col_step_t)
+            if not self._cascade(group_b[::random.choice([1, -1])], *sec,
+                                 self._rollout_step_beats()):
+                return
             phase = 0
             while not self._stop.is_set() and self._is_current():
                 speed = self.scene_speeds.get('alternate', 1)
@@ -2363,7 +2403,6 @@ class SceneEngine:
         # Entry rollout: sweep the PRIMARY color out one column at a time (both lights of a column
         # at once on a 2-row rig), THEN bring the alternate (secondary) lights in to the faded
         # complement — so the alternate colors roll out instead of the whole pattern snapping on.
-        step_t = self._rollout_step()
         r, g, b = self.staged_color
         sec = self._faded_complement((r, g, b))   # faded-complement secondary
         front = self._front(); back = self._back()
@@ -2371,17 +2410,18 @@ class SceneEngine:
             columns = [[back[i], front[i]] for i in range(min(len(back), len(front)))]
         else:
             columns = [[i] for i in front]
-        for col in columns[::random.choice([1, -1])]:
+        columns = columns[::random.choice([1, -1])]
+        col_step_beats, col_k = self._cascade_plan(len(columns), self._rollout_step_beats())
+        col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
+        for s in range(0, len(columns), col_k):
             if self._stop.is_set():
                 return
-            for i in col:
-                self._set_light(i, r, g, b)
-            self._entry_wait(step_t)
-        for i in odd[::random.choice([1, -1])]:
-            if self._stop.is_set():
-                return
-            self._set_light(i, *sec)
-            self._entry_wait(step_t)
+            for col in columns[s:s + col_k]:
+                for i in col:
+                    self._set_light(i, r, g, b)
+            self._entry_wait(col_step_t)
+        if not self._cascade(odd[::random.choice([1, -1])], *sec, self._rollout_step_beats()):
+            return
         phase = 0
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('alternate', 1)
@@ -2453,12 +2493,8 @@ class SceneEngine:
         bulb_sec = {idx: self._faded_complement((rv, gv, bv)) for idx in all_lights}
 
         # Entry rollout: sweep primary color across the track before starting ping-pong
-        step_t = self._rollout_step()
-        for light_idx in all_lights:
-            if self._stop.is_set():
-                return
-            self._set_light(light_idx, rv, gv, bv)
-            self._entry_wait(step_t)
+        if not self._cascade(all_lights, rv, gv, bv, self._rollout_step_beats()):
+            return
 
         step = n  # ping-pong starts at full-color position (boundary=n)
 
@@ -2563,8 +2599,11 @@ class SceneEngine:
             L = len(snake)
             all_cells = set(snake)
             n_all = len(all_cells)
-            dot_pos = [0, L // 2]
-            dot_dir = [1, -1]
+            # More dots on a bigger stage so a lap isn't endless: evenly spaced around the snake,
+            # alternating directions. ≤~CHASE_REF cells → 2 dots (unchanged).
+            D = max(2, min(8, round(n_all / self.CHASE_REF)))
+            dot_pos = [(L * k) // D for k in range(D)]
+            dot_dir = [1 if k % 2 == 0 else -1 for k in range(D)]
             prev = [(d["r"], d["g"], d["b"], d.get("on", True)) for d in self.virtual.state()]
             painted = set(all_cells) if self._instant else set()
             while not self._stop.is_set() and self._is_current():
@@ -2614,8 +2653,12 @@ class SceneEngine:
             all_cells.update(t)
         n_all = len(all_cells)
 
-        pos = [0 for _ in tracks]
-        direction = [1 for _ in tracks]
+        # Per-track dots: one for a small (proven 8-light) rig, more as a row gets long so a lap
+        # isn't endless. Each dot is [position, direction], evenly spaced with alternating dirs.
+        dots = []
+        for track in tracks:
+            Dt = max(1, min(6, round(len(track) / self.CHASE_REF)))
+            dots.append([[(len(track) * k) // Dt, 1 if k % 2 == 0 else -1] for k in range(Dt)])
         # Snapshot the colors already on stage so not-yet-reached cells hold their prior look until a
         # dot arrives (instead of snapping dark/floor). Indexed by global light index.
         prev = [(d["r"], d["g"], d["b"], d.get("on", True)) for d in self.virtual.state()]
@@ -2636,10 +2679,11 @@ class SceneEngine:
             else:
                 hr, hg, hb = r, g, b
             for ti, track in enumerate(tracks):
+                dot_positions = {p for p, _ in dots[ti]}
                 for ci, idx in enumerate(track):
-                    if ci == pos[ti]:
+                    if ci in dot_positions:
                         painted.add(idx)
-                        self._set_light(idx, hr, hg, hb)        # the dot — full brightness, no tail
+                        self._set_light(idx, hr, hg, hb)        # a dot — full brightness, no tail
                     elif idx in painted:
                         bg = max(minf, self.BRI_REF_MIN)        # background rides the 30% floor (never black)
                         self._set_light(idx, int(r * bg), int(g * bg), int(b * bg))
@@ -2649,9 +2693,10 @@ class SceneEngine:
                         self._set_light(idx, 0, 0, 0, False)
             clean_lap = len(painted) >= n_all
             for ti, track in enumerate(tracks):
-                if clean_lap and random.random() < 0.06:        # reverse only after a clean first lap
-                    direction[ti] = -direction[ti]
-                pos[ti] = (pos[ti] + direction[ti]) % len(track)
+                for d in dots[ti]:
+                    if clean_lap and random.random() < 0.06:    # reverse only after a clean first lap
+                        d[1] = -d[1]
+                    d[0] = (d[0] + d[1]) % len(track)
             self._next_beat_wait(self.tap.beat_seconds * self.SPEED_CHASE[speed])
 
     def _fireworks_loop(self, r, g, b):
@@ -2844,23 +2889,28 @@ class SceneEngine:
             br, bg, bb = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))   # background sits on the 30% floor
             speed = self.scene_speeds.get('sparkle', 1)
             step_time = self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
-            for i in order:
+            # Density: flip several cells per tick on a big stage so it reads as a dense random
+            # twinkle instead of one thin moving front; the group wait keeps the same pass duration.
+            cells_per_tick = self._density(n)
+            tick_wait = step_time * cells_per_tick
+            for s in range(0, len(order), cells_per_tick):
                 if self._stop.is_set():
                     return
-                self._set_light(i, r, g, b)
-                self._stop.wait(step_time)
-            for i in order:
+                for i in order[s:s + cells_per_tick]:
+                    self._set_light(i, r, g, b)
+                self._stop.wait(tick_wait)
+            for s in range(0, len(order), cells_per_tick):
                 if self._stop.is_set():
                     return
-                self._set_light(i, br, bg, bb)
-                self._stop.wait(step_time)
+                for i in order[s:s + cells_per_tick]:
+                    self._set_light(i, br, bg, bb)
+                self._stop.wait(tick_wait)
             cycle += 1
 
     def _shift_loop(self, r, g, b):
         front = self._front()
         back  = self._back()
         r, g, b = self.staged_color
-        step_t = self._rollout_step()
         step = 0
 
         if self._multi_row():
@@ -2868,6 +2918,8 @@ class SceneEngine:
             # even, so the bright/dim bands run diagonally and slide one column per beat.
             rows = self._rows()
             C = self._cols()
+            col_step_beats, col_k = self._cascade_plan(C, self._rollout_step_beats())
+            col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
 
             def paint(stp, cascade=False):
                 rr, gg, bb = (self.staged_color if cascade else self.live_color)
@@ -2877,10 +2929,11 @@ class SceneEngine:
                         if ci < len(row):
                             bright = (ci + ri + stp) % 2 == 0
                             self._set_light(row[ci], rr if bright else dr, gg if bright else dg, bb if bright else db)
-                    if cascade:
+                    # Reveal col_k columns per beat-step so a wide grid doesn't crawl on entry.
+                    if cascade and (ci % col_k == col_k - 1 or ci == C - 1):
                         if self._stop.is_set():
                             return False
-                        self._entry_wait(step_t)
+                        self._entry_wait(col_step_t)
                 return True
 
             if not paint(0, cascade=True):
@@ -2897,16 +2950,19 @@ class SceneEngine:
             # Use max so asymmetric rows (9 lights: 5 front, 4 back) are all covered.
             n_cols = max(len(front), len(back))
             dr, dg, db = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))
-            # Cascade entry: set columns one by one at step=0 state
-            for ci in range(n_cols):
+            # Cascade entry: set columns at step=0 state, col_k columns per beat-step at scale.
+            col_step_beats, col_k = self._cascade_plan(n_cols, self._rollout_step_beats())
+            col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
+            for s in range(0, n_cols, col_k):
                 if self._stop.is_set():
                     return
-                bright = ci % 2 == 0
-                if ci < len(front):
-                    self._set_light(front[ci], r if bright else dr, g if bright else dg, b if bright else db)
-                if ci < len(back):
-                    self._set_light(back[ci],  r if bright else dr, g if bright else dg, b if bright else db)
-                self._entry_wait(step_t)
+                for ci in range(s, min(s + col_k, n_cols)):
+                    bright = ci % 2 == 0
+                    if ci < len(front):
+                        self._set_light(front[ci], r if bright else dr, g if bright else dg, b if bright else db)
+                    if ci < len(back):
+                        self._set_light(back[ci],  r if bright else dr, g if bright else dg, b if bright else db)
+                self._entry_wait(col_step_t)
             while not self._stop.is_set() and self._is_current():
                 r, g, b = self.live_color
                 dr, dg, db = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))
@@ -2924,12 +2980,15 @@ class SceneEngine:
             # Single row: same modular approach
             n = self._n()
             dr, dg, db = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))
-            for i in range(n):
+            col_step_beats, col_k = self._cascade_plan(n, self._rollout_step_beats())
+            col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
+            for s in range(0, n, col_k):
                 if self._stop.is_set():
                     return
-                bright = i % 2 == 0
-                self._set_light(i, r if bright else dr, g if bright else dg, b if bright else db)
-                self._entry_wait(step_t)
+                for i in range(s, min(s + col_k, n)):
+                    bright = i % 2 == 0
+                    self._set_light(i, r if bright else dr, g if bright else dg, b if bright else db)
+                self._entry_wait(col_step_t)
             while not self._stop.is_set() and self._is_current():
                 r, g, b = self.live_color
                 dr, dg, db = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))
@@ -2942,24 +3001,34 @@ class SceneEngine:
 
     def _disco_loop(self, r, g, b):
         n = self._n()
-        idx = 0
         light_hues = [None] * n
 
-        # Cascade on entry: lights come on one-by-one in random order with disco hues
+        # Update order: a shuffled permutation so bulbs change in a quasi-random order (e.g.
+        # 1,6,2,4,3,8,9,7,5…), NOT a 1→N sweep. Reshuffled each time every bulb has been hit once,
+        # so it keeps roaming the whole stage instead of repeating the same path.
+        order = list(range(n))
+        random.shuffle(order)
+
+        # Cascade on entry: bulbs come on in that random order with disco hues (size-scaled so a big
+        # stage doesn't crawl in).
         h0, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         variation = 0.1 + self.drift_amount * 0.4
-        entry_order = list(range(n))
-        random.shuffle(entry_order)
-        for i in entry_order:
+        step_beats, ek = self._cascade_plan(n, self._rollout_step_beats())
+        step_t = max(0.03, step_beats * self.tap.beat_seconds)
+        for s in range(0, n, ek):
             if self._stop.is_set():
                 return
-            hue = (h0 + random.uniform(-variation, variation)) % 1.0
-            v = 1.0   # always full brightness; drift only varies the hue spread, not brightness
-            dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, v)
-            self._set_light(i, int(dr * 255), int(dg * 255), int(db * 255))
-            light_hues[i] = hue
-            self._entry_wait(self._rollout_step())
+            for i in order[s:s + ek]:
+                hue = (h0 + random.uniform(-variation, variation)) % 1.0
+                dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+                self._set_light(i, int(dr * 255), int(dg * 255), int(db * 255))
+                light_hues[i] = hue
+            self._entry_wait(step_t)
 
+        pos = 0
+        # Density: change several bulbs per beat-quantized tick on a big stage so each bulb refreshes
+        # at a roughly count-independent rate (≤16 bulbs → 1 per tick, unchanged).
+        per_tick = self._density(n)
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
@@ -2967,20 +3036,23 @@ class SceneEngine:
             changes_per_beat = self.SPEED_DISCO[speed]
             interval = self.tap.beat_seconds / changes_per_beat
             variation = 0.1 + self.drift_amount * 0.4
-            target = idx % n
-            cur_hue = light_hues[target]
-            for _ in range(20):
-                hue = (h + random.uniform(-variation, variation)) % 1.0
-                # Force the next color at least ~1/4 of the wheel (~90°) from this bulb's
-                # previous color, so it never lands on a near-identical hue (no blue→light-blue
-                # "beats" where a light barely changes).
-                if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.25:
-                    break
-            light_hues[target] = hue
-            v = 1.0   # always full brightness; drift only varies the hue spread, not brightness
-            dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, v)
-            self._set_light(target, int(dr * 255), int(dg * 255), int(db * 255))
-            idx += 1
+            for _step in range(per_tick):
+                if pos >= n:                 # whole stage hit once → reshuffle and start over
+                    random.shuffle(order)
+                    pos = 0
+                target = order[pos]
+                pos += 1
+                cur_hue = light_hues[target]
+                for _ in range(20):
+                    hue = (h + random.uniform(-variation, variation)) % 1.0
+                    # Force the next color at least ~1/4 of the wheel (~90°) from this bulb's
+                    # previous color, so it never lands on a near-identical hue (no blue→light-blue
+                    # "beats" where a light barely changes).
+                    if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.25:
+                        break
+                light_hues[target] = hue
+                dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+                self._set_light(target, int(dr * 255), int(dg * 255), int(db * 255))
             self._stop.wait(interval)
 
     def _strobe_loop(self):
@@ -3913,6 +3985,11 @@ def main():
             if not discovered:
                 return False
             mapped_ips = [ip for ip in saved_map if ip is not None]
+            # A lone bulb isn't a stage. Stay on the virtual 2×4 default until at least 2 real
+            # lights are involved, so a single discoverable bulb can't collapse the whole stage
+            # down to one dot. (Adopts normally — incl. remap/offline handling — once 2+ exist.)
+            if max(len(mapped_ips), len(discovered)) < 2:
+                return False
             if saved_map and len(discovered) > len(mapped_ips):
                 engine.requires_remap = True
                 engine.light_map = list(saved_map)
@@ -3944,13 +4021,14 @@ def main():
             # BLE→Wi-Fi handshake is slow), so the one-shot boot scan used to leave the
             # rig dark until someone manually restarted. Show the saved map in sim and
             # keep retrying; reconnect automatically the moment bulbs reappear.
-            if saved_map:
+            if len([ip for ip in saved_map if ip is not None]) >= 2:
                 engine.light_map = list(saved_map)
                 engine.virtual.resize(len(saved_map))
                 print("[Govee] No bulbs found — sim mode with saved map; will keep retrying.")
             else:
+                # No real rig (or just a stale single bulb) — keep the 2×4 sim default.
                 engine.virtual.resize(args.lights)
-                print("[Govee] No bulbs found — sim mode; will keep retrying.")
+                print(f"[Govee] No bulbs found — sim mode ({args.lights}-light default); will keep retrying.")
 
             def _retry_connect():
                 while engine.real is None:
