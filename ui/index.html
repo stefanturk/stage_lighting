@@ -146,12 +146,22 @@
     .map-multi-row .light-num { font-size: 9px; }
     .light.front-dot { border-style: solid; }
     .light.on { border-color: transparent; }
-    /* Center zone (what the Center scene targets). `outline` (not box-shadow/border) so it
-       survives applyLights(), which rewrites inline box-shadow + border-color every poll. */
-    .light.center-zone {
-      outline: 2px dashed rgba(120, 200, 255, 0.85);
-      outline-offset: 3px;
+    /* Center zone (what the Center scene targets). A single subtle outline around the WHOLE middle
+       group — not a ring per bulb, which read like the off-selector. Drawn on ::before so it survives
+       applyLights() (which rewrites inline box-shadow + border-color every poll); only the group's
+       outer edges get a border, so interior dots stay clean and the perimeter joins into one box. */
+    .light.center-zone::before {
+      content: '';
+      position: absolute;
+      inset: -6px;
+      pointer-events: none;
+      border: 0 solid rgba(120, 200, 255, 0.5);
+      z-index: 2;
     }
+    .light.cz-top::before    { border-top-width: 2px; }
+    .light.cz-bottom::before { border-bottom-width: 2px; }
+    .light.cz-left::before   { border-left-width: 2px; }
+    .light.cz-right::before  { border-right-width: 2px; }
     .light-num {
       /* Overlay the number so 1- vs 2-digit labels never change the bulb's size —
          every bulb is sized purely by flex, then the number is centered on top. */
@@ -1035,6 +1045,20 @@
       gap: 8px;
       align-items: center;
     }
+    .grid-preview-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .grid-preview-label {
+      font-size: 10px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      color: #aaa;
+      width: 64px;
+      text-align: right;
+      flex-shrink: 0;
+    }
     .grid-preview-row {
       display: flex;
       gap: 8px;
@@ -1059,10 +1083,18 @@
       border-color: #444;
       background: transparent;
     }
-    .grid-preview-dot.center-zone {
-      outline: 2px dashed rgba(120, 200, 255, 0.85);
-      outline-offset: 3px;
+    .grid-preview-dot.center-zone::before {
+      content: '';
+      position: absolute;
+      inset: -6px;
+      pointer-events: none;
+      border: 0 solid rgba(120, 200, 255, 0.5);
+      z-index: 2;
     }
+    .grid-preview-dot.cz-top::before    { border-top-width: 2px; }
+    .grid-preview-dot.cz-bottom::before { border-bottom-width: 2px; }
+    .grid-preview-dot.cz-left::before   { border-left-width: 2px; }
+    .grid-preview-dot.cz-right::before  { border-right-width: 2px; }
     .grid-preview-dot.disabled::after {
       content: '';
     }
@@ -1500,6 +1532,19 @@
     if (R === 3) return variant === 'background' ? [1, 2] : [0, 1];
     return [1, 2];                              // 4 rows: drop background (0) + audience (3)
   }
+  // Given center cells tagged with their visual {el, row, col}, add cz-top/right/bottom/left only on
+  // the group's OUTER edges (the neighbour in that direction isn't itself a center cell). The four
+  // partial borders combine into one continuous outline around the whole middle block — instead of a
+  // ring per bulb, which looked too much like the off-selector.
+  function applyCenterEdges(cells) {
+    const member = new Set(cells.map(c => c.row + ':' + c.col));
+    for (const { el, row, col } of cells) {
+      if (!member.has((row - 1) + ':' + col)) el.classList.add('cz-top');
+      if (!member.has((row + 1) + ':' + col)) el.classList.add('cz-bottom');
+      if (!member.has(row + ':' + (col - 1))) el.classList.add('cz-left');
+      if (!member.has(row + ':' + (col + 1))) el.classList.add('cz-right');
+    }
+  }
   function centerZonePositions(n) {
     const set = new Set();
     if (n <= 0) return set;
@@ -1548,6 +1593,7 @@
     map.innerHTML = '';
     _lastRGB = [];   // DOM rebuilt → diff cache is stale; force a full repaint next frame
     const centerSet = centerZonePositions(n);   // dots the Center scene targets — get a zone ring
+    const czCells = [];   // {el,row,col} of center dots → one group outline via applyCenterEdges()
     map.classList.remove('map-multi-row', 'map-3row', 'map-4row');
     if (_rowLayout >= 3) {
       // R×C grid, row-major, back → front. Named rows; compact dots so 3–4 rows fit.
@@ -1581,12 +1627,13 @@
             dot.appendChild(num);
             dot.id = `light-${pos}`;
           }
-          if (pos < n && centerSet.has(pos)) dot.classList.add('center-zone');
+          if (pos < n && centerSet.has(pos)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: r, col: c }); }
           lr.appendChild(dot);
         }
         row.appendChild(lr);
         map.appendChild(row);
       }
+      applyCenterEdges(czCells);
       if (typeof highlightApplyClasses === 'function') highlightApplyClasses();
       return;
     }
@@ -1611,12 +1658,13 @@
           num.textContent = i + 1;
           dot.appendChild(num);
         }
-        if (centerSet.has(i)) dot.classList.add('center-zone');
+        if (centerSet.has(i)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: 0, col: i }); }
         dot.id = `light-${i}`;
         lr.appendChild(dot);
       }
       row.appendChild(lr);
       map.appendChild(row);
+      applyCenterEdges(czCells);
     } else {
       map.classList.add('map-two-row');
       const nBack  = Math.floor(n / 2);
@@ -1625,7 +1673,7 @@
       [
         { label: 'back',  cls: 'back-dot',  start: 0,     count: nBack  },
         { label: 'front', cls: 'front-dot', start: nBack, count: nFront },
-      ].forEach(({ label, cls, start, count }) => {
+      ].forEach(({ label, cls, start, count }, rowIdx) => {
         const row = document.createElement('div');
         row.className = 'stage-row';
         const lbl = document.createElement('div');
@@ -1653,7 +1701,7 @@
               num.textContent = pos + 1;
               dot.appendChild(num);
             }
-            if (centerSet.has(pos)) dot.classList.add('center-zone');
+            if (centerSet.has(pos)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: rowIdx, col: i }); }
             dot.id = `light-${pos}`;
           }
           lr.appendChild(dot);
@@ -1661,6 +1709,7 @@
         row.appendChild(lr);
         map.appendChild(row);
       });
+      applyCenterEdges(czCells);
     }
     // Re-mark any lights still under a finger (grid can rebuild mid-hold).
     if (typeof highlightApplyClasses === 'function') highlightApplyClasses();
@@ -2680,7 +2729,11 @@
   function setRowLayout(rows, variant) {
     _rowLayout = rows;
     if (variant) _rowVariant = variant;
-    const configOpen = (typeof _gridConfigOpen !== 'undefined' && _gridConfigOpen);
+    // The grid-config preview is open during BOTH the real mapping flow (_gridConfigOpen) and the
+    // virtual-stage flow (simulateMode). In either case we're editing _gridSize, not the live rig —
+    // so size from _gridSize and grow to a full rectangle. (Keying only off _gridConfigOpen made the
+    // virtual stage size from numLights, collapsing 2→3/4 to one row until +/- recomputed it.)
+    const configOpen = (typeof _gridConfigOpen !== 'undefined' && _gridConfigOpen) || simulateMode;
     const base = configOpen ? _gridSize : numLights;
     if (rows >= 3) {
       _gridCols = Math.max(1, Math.ceil(base / rows));
@@ -2832,7 +2885,14 @@
     // 2-row stages right-align the shorter (back) row so it reads as set back from the front row;
     // multi-row grids stay left-aligned so their columns line up.
     const rightAlign = (_rowLayout === 2);
-    for (const { start, count } of rows) {
+    const czCells = [];   // center dots → one group outline (matches the live stage map)
+    rows.forEach(({ start, count, label }, rowIdx) => {
+      const line = document.createElement('div');
+      line.className = 'grid-preview-line';
+      const lbl = document.createElement('div');
+      lbl.className = 'grid-preview-label';
+      lbl.textContent = label || '';
+      line.appendChild(lbl);
       const rowEl = document.createElement('div');
       rowEl.className = 'grid-preview-row';
       rowEl.style.gap = gap + 'px';
@@ -2847,6 +2907,7 @@
           dot.className = 'grid-preview-dot'
             + (_disabledPositions.has(pos) ? ' disabled' : '')
             + (centerSet.has(pos) ? ' center-zone' : '');
+          if (centerSet.has(pos)) czCells.push({ el: dot, row: rowIdx, col: i });
           dot.addEventListener('click', () => toggleGridDisabled(pos));
         } else {
           dot.className = 'grid-preview-dot';
@@ -2855,8 +2916,10 @@
         }
         rowEl.appendChild(dot);
       }
-      preview.appendChild(rowEl);
-    }
+      line.appendChild(rowEl);
+      preview.appendChild(line);
+    });
+    applyCenterEdges(czCells);
 
     // Button is always enabled — disabled positions are auto-managed
     document.getElementById('grid-config-confirm').disabled = false;
