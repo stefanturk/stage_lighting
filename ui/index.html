@@ -719,6 +719,12 @@
       color: #555;
       margin: 0 0 14px;
     }
+    /* The list scrolls on its own (many device types) so the Save/Cancel row stays pinned. */
+    #device-filter-list {
+      max-height: 50vh;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+    }
     .device-item {
       display: flex;
       align-items: center;
@@ -827,6 +833,14 @@
     .signal-val.weak { color: #e35; }
     .signal-val.lost { color: #e35; font-weight: 600; }
     .signal-val.none { color: #555; }
+    /* SNR vibe tiers (red → amber → green → gold ramp) */
+    .signal-val.snr-hellabad  { color: #e35; }
+    .signal-val.snr-meh       { color: #e8733d; }
+    .signal-val.snr-good      { color: #e8c43d; }
+    .signal-val.snr-great     { color: #8bd64a; }
+    .signal-val.snr-hella     { color: #3ddc84; font-weight: 600; }
+    .signal-val.snr-yooo      { color: #4ea1ff; font-weight: 700; }
+    .signal-val.snr-legendary { color: #ffd54a; font-weight: 700; text-shadow: 0 0 8px #ffd54a88; }
     .signal-hint { margin-top: 14px; font-size: 11px; color: #555; text-align: center; }
     /* Empty (null) position in stage map — invisible placeholder, preserves grid alignment */
     .light.light-placeholder {
@@ -1273,7 +1287,7 @@
 
     <!-- Drift slider -->
     <div class="drift-row">
-      <span class="drift-label">color drift</span>
+      <span class="drift-label" id="drift-label">color drift</span>
       <input type="range" id="drift-slider" class="drift-slider" min="0" max="100" value="50" step="1">
     </div>
 
@@ -1550,13 +1564,16 @@
         row.appendChild(lbl);
         const lr = document.createElement('div');
         lr.className = 'lights-row';
+        // Right-align the shorter (back) row so it sits set-back/offset under the front row.
+        const lead = maxCols - count;
         for (let i = 0; i < maxCols; i++) {
           const dot = document.createElement('div');
-          if (i >= count) {
-            // Pad the shorter row (odd light counts) so both rows are the same width.
+          const k = i - lead;
+          if (k < 0) {
+            // Leading pad so the shorter row (odd light counts) is right-aligned, same total width.
             dot.className = 'light light-spacer';
           } else {
-            const pos = start + i;
+            const pos = start + k;
             if (emptyPositions.has(pos)) {
               dot.className = 'light light-placeholder';
             } else {
@@ -1675,6 +1692,13 @@
     }).catch(() => {});
   }
 
+  // The drift slider is plain color drift for every scene (Rainbow's wave roam is now on the SPEED
+  // buttons, not drift). Kept as a function in case a scene wants to relabel it again later.
+  function _updateDriftLabel() {
+    const el = document.getElementById('drift-label');
+    if (el) el.innerHTML = 'color drift';
+  }
+
   function updateSpeedBtns(idx) {
     document.querySelectorAll('.spd').forEach((el, i) => {
       el.classList.toggle('active', i === idx);
@@ -1776,8 +1800,11 @@
         data.bpm.toFixed(1) + '<span class="bpm-unit">BPM</span>';
     }
     // Adopt the server's shared row layout (so a device joining mid-show matches everyone else),
-    // unless we just changed it locally and are waiting for the echo.
-    if (data.row_layout !== undefined && Date.now() - _rowLayoutCommandedAt > 3000) {
+    // unless we just changed it locally and are waiting for the echo — OR we're mid-setup in the
+    // calibration / simulate panel, where the local choice owns the layout (otherwise the server's
+    // persisted layout would stomp the row-select buttons, e.g. flip "2" to "4" during setup).
+    if (data.row_layout !== undefined && Date.now() - _rowLayoutCommandedAt > 3000
+        && !_gridConfigOpen && !simulateMode) {
       const srv = [1, 2, 3, 4].includes(data.row_layout) ? data.row_layout : 2;
       const srvVar = data.row_variant === 'background' ? 'background' : 'audience';
       const srvCols = (data.grid_cols && data.grid_cols > 0) ? data.grid_cols : _gridCols;
@@ -1814,6 +1841,7 @@
         document.querySelectorAll('.sb').forEach(el => {
           el.classList.toggle('active', el.id === `btn-${currentScene}`);
         });
+        _updateDriftLabel();
       }
       const spd = sceneSpeedCache[currentScene] ?? 1;
       updateSpeedBtns(spd);
@@ -1975,6 +2003,7 @@
     document.querySelectorAll('.sb').forEach(el => {
       el.classList.toggle('active', el.id === `btn-${name}`);
     });
+    _updateDriftLabel();
     // Always commit current swatch color before firing the scene
     const p = PRESETS[selectedSwatch];
     if (p) {
@@ -2484,13 +2513,14 @@
         if (!bySku[sku]) bySku[sku] = [];
         bySku[sku].push(ip);
       }
-      const allSkus = Object.keys(bySku);
+      const allSkus = Object.keys(bySku).sort();
       list.innerHTML = allSkus.map(sku => {
         const checked = whitelist.length === 0 || whitelist.includes(sku);
+        const qty = bySku[sku].length;
         return `<label class="device-item">
           <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
           <span class="device-sku">${sku}${SKU_NAMES[sku] ? ' (' + SKU_NAMES[sku] + ')' : ''}</span>
-          <span class="device-ips">${bySku[sku].join(', ')}</span>
+          <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
         </label>`;
       }).join('');
     } catch (e) {
@@ -2705,16 +2735,21 @@
     const avail = Math.min(window.innerWidth * 0.94, 860) - 56;
     const gap = maxRowCount > 12 ? 4 : 8;
     const dotSize = Math.max(12, Math.min(36, Math.floor(avail / maxRowCount) - gap));
+    // 2-row stages right-align the shorter (back) row so it reads as set back from the front row;
+    // multi-row grids stay left-aligned so their columns line up.
+    const rightAlign = (_rowLayout === 2);
     for (const { start, count } of rows) {
       const rowEl = document.createElement('div');
       rowEl.className = 'grid-preview-row';
       rowEl.style.gap = gap + 'px';
+      const lead = rightAlign ? (maxRowCount - count) : 0;
       for (let i = 0; i < maxRowCount; i++) {
         const dot = document.createElement('div');
         dot.style.width = dotSize + 'px';
         dot.style.height = dotSize + 'px';
-        if (i < count) {
-          const pos = start + i;
+        const k = i - lead;
+        if (k >= 0 && k < count) {
+          const pos = start + k;
           dot.className = 'grid-preview-dot' + (_disabledPositions.has(pos) ? ' disabled' : '');
           dot.addEventListener('click', () => toggleGridDisabled(pos));
         } else {
@@ -2778,6 +2813,17 @@
     });
   }
 
+  // Map a raw SNR (dB margin) to a vibe tier: label + CSS color class.
+  function snrTier(snr) {
+    if (snr < 10) return { label: 'Hella Bad', cls: 'snr-hellabad' };
+    if (snr < 15) return { label: 'Meh',       cls: 'snr-meh' };
+    if (snr < 20) return { label: 'Good',      cls: 'snr-good' };
+    if (snr < 30) return { label: 'Great',     cls: 'snr-great' };
+    if (snr < 40) return { label: 'Hella',     cls: 'snr-hella' };
+    if (snr < 50) return { label: 'YOOOO',     cls: 'snr-yooo' };
+    return { label: 'LEGENDARY', cls: 'snr-legendary' };
+  }
+
   // One name+value row. `num` is the 1-based position within its column.
   function makeSignalRow(i, num) {
     const s = _lastSignal[i];
@@ -2791,8 +2837,9 @@
       val.className = 'signal-val lost';
       val.textContent = 'lost';
     } else if (s) {
-      val.className = 'signal-val ' + s.status;
-      val.textContent = `${s.snr} dB · ${s.status}`;
+      const t = snrTier(s.snr);
+      val.className = 'signal-val ' + t.cls;
+      val.textContent = `${s.snr} dB · ${t.label}`;
     } else {
       val.className = 'signal-val none';
       val.textContent = '…';
