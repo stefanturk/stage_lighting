@@ -446,8 +446,10 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
     broadcast: when False, skip the broadcast sweep + ARP probe and only unicast the
         hint_ips (a light, targeted health check — far less 2.4 GHz traffic).
     Scoped to the LAN subnet (br-lan) when it can be identified, so it never finds,
-    probes, or accepts WAN/house bulbs. Serialized via _discovery_lock to prevent
-    port 4002 conflicts. Filters by sku_whitelist from settings.json when non-empty."""
+    probes, or accepts WAN/house bulbs — EXCEPT subnets opted in via settings.bridge_prefixes
+    (e.g. ["192.168.68."]), which are swept and accepted too (for lights reachable across a
+    bridge). Serialized via _discovery_lock to prevent port 4002 conflicts. Filters by
+    sku_whitelist from settings.json when non-empty."""
     global _last_scan_devices
     SCAN_MSG = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}).encode()
     whitelist = load_settings().get('sku_whitelist', [])
@@ -469,12 +471,28 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
         # LAN scoping: when we can identify br-lan, broadcast ONLY there and accept
         # only responders on its subnet — never the WAN/house side. Off-router (dev)
         # `lan` is None and we fall back to all-interface behavior.
+        # Bridge support: settings.bridge_prefixes (e.g. ["192.168.68."]) opt-in extra
+        # subnets reachable across a wireless/physical bridge — discovery also sweeps and
+        # accepts those, so a known light on the home net (e.g. the LED strip) is reachable
+        # while the default guard still blocks every OTHER off-LAN bulb.
         lan = _lan_iface()
         lan_prefix = lan[2] if lan else None
+        bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', []) if p]
+        # The set of subnet prefixes we'll broadcast to / accept responders from. Empty only
+        # off-router with no bridge configured → no filter (dev: accept all).
+        allowed_prefixes = ([lan_prefix] if lan_prefix else []) + bridge_prefixes
 
         # Broadcast sweep (skipped for a targeted health check)
         if broadcast:
             bcasts = [(lan[0], lan[1])] if lan else _iface_broadcasts()
+            # Extend the sweep to each bridged subnet via the local interface that lives on it
+            # (e.g. the router's WAN address on the home net), so a directed broadcast actually
+            # reaches that segment instead of only br-lan.
+            if bridge_prefixes:
+                for src_ip, brd_ip in _iface_broadcasts():
+                    if any(src_ip.startswith(p) for p in bridge_prefixes) \
+                            and (src_ip, brd_ip) not in bcasts:
+                        bcasts.append((src_ip, brd_ip))
             for src_ip, brd_ip in bcasts:
                 try:
                     tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -491,8 +509,9 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
         unicast_targets = set(_arp_ips()) if broadcast else set()
         if hint_ips:
             unicast_targets.update(hint_ips)
-        if lan_prefix:
-            unicast_targets = {ip for ip in unicast_targets if ip.startswith(lan_prefix)}
+        if allowed_prefixes:
+            unicast_targets = {ip for ip in unicast_targets
+                               if any(ip.startswith(p) for p in allowed_prefixes)}
         for ip in unicast_targets:
             try:
                 tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -512,8 +531,8 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
                 except (json.JSONDecodeError, KeyError):
                     ip = addr[0]
                     sku = ''
-                if lan_prefix and not ip.startswith(lan_prefix):
-                    continue  # ignore WAN/house responders
+                if allowed_prefixes and not any(ip.startswith(p) for p in allowed_prefixes):
+                    continue  # ignore WAN/house responders outside the LAN + bridged subnets
                 if ip not in found:
                     _last_scan_devices[ip] = sku
                     if whitelist and sku and sku not in whitelist:
@@ -3712,7 +3731,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/settings":
                 s = load_settings()
                 self._json({"sku_whitelist": s.get("sku_whitelist", []),
-                            "sku_names": s.get("sku_names", {})})
+                            "sku_names": s.get("sku_names", {}),
+                            "bridge_prefixes": s.get("bridge_prefixes", [])})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
@@ -3846,7 +3866,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
-                if "sku_whitelist" in body or "sku_names" in body:
+                if "sku_whitelist" in body or "sku_names" in body or "bridge_prefixes" in body:
                     try:
                         data = json.loads(SETTINGS_PATH.read_text())
                     except (FileNotFoundError, json.JSONDecodeError):
@@ -3859,6 +3879,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         names = {str(k): str(v).strip()
                                  for k, v in body['sku_names'].items() if str(v).strip()}
                         data['sku_names'] = names
+                    if "bridge_prefixes" in body and isinstance(body['bridge_prefixes'], list):
+                        # Extra subnet prefixes reachable across a bridge. Normalize each to a
+                        # trailing-dot prefix ("192.168.68" → "192.168.68.") so startswith() is
+                        # an exact-octet match and can't leak (e.g. .68 matching .680/.6).
+                        prefixes = []
+                        for p in body['bridge_prefixes']:
+                            p = str(p).strip()
+                            if p and not p.endswith('.'):
+                                p += '.'
+                            if p:
+                                prefixes.append(p)
+                        data['bridge_prefixes'] = prefixes
                     SETTINGS_PATH.write_text(json.dumps(data, indent=2))
                 self._json({"beat_sync": engine.beat_sync})
             elif self.path == "/drift":
