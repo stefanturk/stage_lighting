@@ -7,6 +7,7 @@ Real bulbs:          python3 stage_lighting.py --bulbs 192.168.68.62,192.168.68.
 """
 
 import argparse
+import base64
 import colorsys
 import json
 import math
@@ -185,6 +186,108 @@ class GoveeDriver:
             return
         with self._lock:
             self._send_ip(self._ips[index], r, g, b, on, force)
+
+
+class StripDriver:
+    """Per-segment AND whole-device color for Govee RGBIC strips over LAN. Per-segment uses the
+    opcode `33 05 15 01 | R G B | 00*5 | <7-byte LE segment bitmask> | XOR` (proven on H618F-class
+    strips; bitmask addresses up to 56 segments). Keyed by IP — one instance drives every strip.
+
+    A frame's segments are batched by DISTINCT color into a single ptReal (one packet sets many
+    segments to the same color), dirty-tracked per segment (only changed segments are re-sent), and
+    rate-capped per device. A whole-device `fill` is the universal fallback (one colorwc/frame) used
+    by every non-Rainbow scene. Every send is try/except-wrapped: a strip error can never take down
+    the show. The strip tolerates ~10× the bulb rate (task #61) but we stay modest on purpose."""
+    PORT = 4003
+    MIN_SEND_S = 0.07   # ~15 fps/device ceiling (strip proved tolerant of far more; stay modest)
+    KEEPALIVE_S = 1.0   # re-send an unchanged whole-device fill at most this often (heals drops)
+
+    def __init__(self):
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._lock = threading.Lock()
+        self._last_seg = {}    # ip -> [(r,g,b)|None per segment] last sent (None = cache invalid)
+        self._last_fill = {}   # ip -> (r,g,b,on) last whole-device color
+        self._last_t = {}      # ip -> monotonic time of last actual send
+
+    @staticmethod
+    def _finish(b):
+        c = 0
+        for x in b:
+            c ^= x
+        return bytes(list(b) + [0] * (19 - len(b)) + [c])
+
+    @classmethod
+    def seg_packet(cls, r, g, b, segs):
+        """One per-segment opcode painting every segment number in `segs` (1-based) the given RGB."""
+        m = 0
+        for s in segs:
+            m |= 1 << (s - 1)
+        return cls._finish([0x33, 0x05, 0x15, 0x01, int(r), int(g), int(b),
+                            0, 0, 0, 0, 0] + list(m.to_bytes(7, "little")))
+
+    def _send_pt(self, ip, cmds):
+        if not cmds:
+            return
+        msg = {"msg": {"cmd": "ptReal", "data": {
+            "command": [base64.b64encode(c).decode() for c in cmds]}}}
+        try:
+            self._sock.sendto(json.dumps(msg).encode(), (ip, self.PORT))
+        except OSError:
+            pass
+
+    def fill(self, ip, r, g, b, on=True, force=False):
+        """Whole-device single color (the universal fallback). on=False → near-black (keeps the
+        strip powered, like the floods). Dirty-tracked + rate-capped, mirroring GoveeDriver."""
+        if ip is None:
+            return
+        if not on:
+            r, g, b = 1, 1, 1
+        r, g, b = int(r), int(g), int(b)
+        now = time.monotonic()
+        with self._lock:
+            same = self._last_fill.get(ip) == (r, g, b, on)
+            since = now - self._last_t.get(ip, 0.0)
+            if not force:
+                if same and since < self.KEEPALIVE_S:
+                    return
+                if not same and since < self.MIN_SEND_S:
+                    return
+            pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
+                "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0}}}).encode()
+            try:
+                self._sock.sendto(pkt, (ip, self.PORT))
+            except OSError:
+                return
+            self._last_fill[ip] = (r, g, b, on)
+            self._last_seg[ip] = None   # a whole-device fill invalidates the per-segment cache
+            self._last_t[ip] = now
+
+    def segments(self, ip, colors, force=False):
+        """Per-segment color. `colors` is a list of (r,g,b), one per resolved segment (its length
+        IS the device's segment count — never hardcoded). Batches by distinct color and sends only
+        changed segments; rate-capped per device."""
+        if ip is None or not colors:
+            return
+        now = time.monotonic()
+        with self._lock:
+            since = now - self._last_t.get(ip, 0.0)
+            if not force and since < self.MIN_SEND_S:
+                return
+            prev = self._last_seg.get(ip)
+            if prev is None or len(prev) != len(colors):
+                prev = [None] * len(colors)
+            bycolor = {}
+            for i, c in enumerate(colors):
+                c = (int(c[0]), int(c[1]), int(c[2]))
+                if force or c != prev[i]:
+                    bycolor.setdefault(c, []).append(i + 1)
+                    prev[i] = c
+            if not bycolor:
+                return
+            self._send_pt(ip, [self.seg_packet(*c, segs) for c, segs in bycolor.items()])
+            self._last_seg[ip] = prev
+            self._last_fill[ip] = None   # per-segment paint invalidates the whole-device cache
+            self._last_t[ip] = now
 
 
 _discovery_lock = threading.Lock()
@@ -548,6 +651,13 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
         print("  Discovery error: {}".format(e))
     finally:
         _discovery_lock.release()
+    # Plug-and-play: resolve the segment count for any SKU we've never seen, so a brand-new
+    # strip/multi-zone device integrates itself (zero-touch with a Govee API key; else it stays
+    # a safe single-zone flood until manually set). Best-effort + backgrounded — never blocks.
+    try:
+        _resolve_unknown_segments([_last_scan_devices.get(ip, "") for ip in found])
+    except Exception:
+        pass
     return found
 
 
@@ -809,6 +919,95 @@ def save_settings_keys(**kwargs):
     threading.Thread(target=_write, daemon=True).start()
 
 
+# ── Segment-count discovery (plug-and-play) ────────────────────────────────────
+# A strip / multi-zone device extends the stage grid by N render points; a plain flood is
+# N == 1. The segment count is the SINGLE source of truth: >1 ⇒ multi-zone (extends the
+# grid), 1 ⇒ a normal flood. It is NOT on the LAN scan wire (the scan returns only ip+sku),
+# so we resolve it through a layered system that LEARNS and caches per-SKU forever:
+#   1. learned cache  settings["sku_segments"][sku]   (written by cloud fetch OR manual entry)
+#   2. built-in seed table SKU_SEGMENTS               (known devices, fully offline)
+#   3. default 1 (single-zone flood)                  (safe — an unknown device is never
+#                                                       mis-driven; it works as one whole-device
+#                                                       color and upgrades to spatial the moment
+#                                                       its count resolves)
+# Optional zero-touch upgrade: with settings["govee_api_key"] set, discovery does ONE
+# background HTTPS call to the Govee Developer API that resolves every unknown SKU at once and
+# caches it — so internet (router WAN) is only needed the first time a new device is onboarded.
+SKU_SEGMENTS = {"H618F": 15, "H7057": 4, "H14A1": 1}
+SEG_MIN, SEG_MAX = 1, 56
+
+def device_segments(sku):
+    """Resolve a SKU's addressable-segment count. >1 ⇒ multi-zone device that extends the
+    grid; 1 ⇒ a plain flood. Precedence: learned cache > seed table > 1. Clamped [1, 56]."""
+    if not sku:
+        return 1
+    n = load_settings().get("sku_segments", {}).get(sku)
+    if n is None:
+        n = SKU_SEGMENTS.get(sku, 1)
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        n = 1
+    return max(SEG_MIN, min(SEG_MAX, n))
+
+
+def _segments_from_cloud(api_key, skus):
+    """One Govee Developer-API call resolving the segment count for every SKU it knows about.
+    Returns {sku: count}. Fully best-effort: ANY failure returns {} and never raises — discovery
+    and the show must never break on a cloud hiccup. The count for a device is the number of
+    `options` in its `segmentedColorRgb` capability's `segment` field; a device with no such
+    capability is a single-zone flood (1)."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(
+            "https://openapi.api.govee.com/router/api/v1/user/devices",
+            headers={"Govee-API-Key": api_key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception as e:            # urllib/url/json/timeout — never let it escape
+        print(f"[segments] cloud fetch skipped ({e})")
+        return {}
+    out = {}
+    for dev in (data.get("data") or []):
+        sku = dev.get("sku")
+        if not sku:
+            continue
+        count = 1
+        for cap in (dev.get("capabilities") or []):
+            if cap.get("instance") != "segmentedColorRgb":
+                continue
+            for field in (((cap.get("parameters") or {}).get("fields")) or []):
+                if field.get("fieldName") == "segment":
+                    opts = field.get("options") or []
+                    if opts:
+                        count = len(opts)
+        out[sku] = count
+    return out
+
+
+def _resolve_unknown_segments(skus):
+    """If a Govee API key is set and any SKU isn't yet resolved (cache ∪ seed table), fetch and
+    cache counts for ALL of them in one background call. No key, or all already known → no-op.
+    Cached forever via sku_segments, so this only ever fires the first time a new device is seen."""
+    s = load_settings()
+    key = s.get("govee_api_key")
+    if not key:
+        return
+    learned = s.get("sku_segments", {})
+    unknown = [k for k in set(skus) if k and k not in learned and k not in SKU_SEGMENTS]
+    if not unknown:
+        return
+
+    def _go():
+        counts = _segments_from_cloud(key, unknown)
+        if counts:
+            merged = dict(load_settings().get("sku_segments", {}))
+            merged.update({k: int(v) for k, v in counts.items()})
+            save_settings_keys(sku_segments=merged)
+            print(f"[segments] cloud resolved: {counts}")
+    threading.Thread(target=_go, daemon=True).start()
+
+
 def save_row_layout(layout, variant=None, grid_cols=None):
     """Persist the stage-map row layout (1–4 rows) and, for a 3-row stage, which outer row is
     present (variant: 'audience' or 'background'), plus the grid column count. Shared via /state
@@ -1030,6 +1229,20 @@ class SceneEngine:
         self._auto_color_history = []   # last few color indices, to avoid immediate repeats
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
         self._auto_thread.start()
+
+        # Strips / multi-zone devices. A strip is a spatial EXTENSION of the 2D grid: segment 1
+        # sits on its mapped cell, segments 2..N march outward along an axis set by its row, so a
+        # scene flows continuously off the floods into the strip. The user still sees ONE cell per
+        # device (a square); the N segments + grid extension are entirely under the hood.
+        self.strips = StripDriver()    # one instance drives every strip (keyed by IP)
+        self._seg_counts = {}          # stage_idx -> segment count N (1 = flood; >1 = multi-zone)
+        self._strip_indices = set()    # mapped indices whose device has >1 segment
+        self._strip_dir = {}           # stage_idx -> +1/-1 (which end is segment 1); persisted
+        # In-progress mapping of a multi-zone device (only meaningful while mapping that bulb):
+        self._mapping_seg = 1          # resolved segment count of the bulb being placed
+        self._mapping_dir = 1          # +1/-1 direction of its traveling-light chase
+        self._mapping_dirs = {}        # disc_idx -> chosen direction, carried into _finish_mapping
+        self._mapping_segs = {}        # disc_idx -> chosen segment count (live override, no disk race)
 
         # Light mapping
         self.light_map = []            # ordered list of IPs by stage position
@@ -1415,6 +1628,100 @@ class SceneEngine:
         C = self._cols()
         return [list(range(r * C, min((r + 1) * C, n))) for r in range(self.row_layout)]
 
+    # ── Strips as spatial grid extensions ───────────────────────────────────────
+    # The segment count (device_segments) is the single source of truth: an index whose device
+    # has >1 segment is in _strip_indices and extends the grid by N render points. A strip on a
+    # MIDDLE row extends HORIZONTALLY (lengthens that row); a strip on the top/bottom rows
+    # (Audience/Background) extends VERTICALLY, adding a Y/depth dimension the 4-row cap can't
+    # reach. Segment 1 sits on the mapped cell; 2..N march outward along that axis (direction
+    # flippable + persisted). The user still sees ONE cell — the points are under the hood.
+
+    def _resolve_seg_counts(self):
+        """(Re)compute each mapped index's segment count from its SKU and refresh the strip set.
+        Called after mapping and after scans. Defaults to a flood (1) for anything unrecognized."""
+        counts, strips = {}, set()
+        for idx, ip in enumerate(self.light_map):
+            if ip is None:
+                continue
+            n = device_segments(_last_scan_devices.get(ip, ""))
+            counts[idx] = n
+            if n > 1:
+                strips.add(idx)
+        self._seg_counts = counts
+        self._strip_indices = strips
+
+    def _cell(self, i):
+        """Grid cell (col, row) of a flood index. Mirrors the rainbow's coordinate model: the
+        multi-row grid uses divmod(i, C); 1–2-row layouts are a flat single axis (col=i, row=0)."""
+        if self._multi_row():
+            C = self._cols()
+            row, col = divmod(i, C)
+            return (col, row)
+        return (i, 0)
+
+    def _strip_axis(self, idx):
+        """'v' (vertical) for a strip on the Audience/Background row — it adds depth toward the
+        audience / behind the stage; 'h' (horizontal) for middle rows and 1–2-row layouts."""
+        if self._multi_row():
+            C = self._cols()
+            row = idx // C
+            slots = self._row_slots()
+            if row < len(slots) and slots[row] in (SLOT_AUDIENCE, SLOT_BACKGROUND):
+                return 'v'
+        return 'h'
+
+    def _strip_base_dir(self, idx):
+        """Default outward direction for a HORIZONTAL strip (before any user flip): extend AWAY from
+        the stage's center column. (Vertical strips don't use this — they're always audience-facing;
+        see _strip_dir_of.)"""
+        col, _ = self._cell(idx)
+        C = self._cols() if self._multi_row() else max(self._n(), 1)
+        center = (C - 1) / 2.0
+        return 1 if col >= center else -1
+
+    def _strip_dir_of(self, idx):
+        """The active extension direction for a strip index. A VERTICAL strip is ALWAYS audience-
+        facing (+1, toward the front/audience) — there's no audience-vs-background choice, since in
+        the 2D-compressed field it reads the same either way. A HORIZONTAL strip uses the persisted/
+        flipped left-vs-right value, or the outward default if never set."""
+        if self._strip_axis(idx) == 'v':
+            return 1
+        return self._strip_dir.get(idx, self._strip_base_dir(idx))
+
+    def _strip_coords(self, idx, n_seg=None):
+        """The N (x, y) render points for a strip at stage index idx, indexed by physical segment
+        (k=0 → segment 1 … k=n-1 → segment N). The strip extends OUTWARD from the mapped cell in
+        its direction; the ANCHOR end (the one that sits on the cell and continues the floods' color)
+        flips with direction so the chase travel, the arrow, and the rainbow gradient all agree:
+          d>0 → segment 1 anchors on the cell, segments march to +offset (right/down);
+          d<0 → segment N anchors on the cell, segment 1 lands at the far -offset (left/up)."""
+        col, row = self._cell(idx)
+        n = n_seg if n_seg is not None else self._seg_counts.get(idx, 1)
+        d = self._strip_dir_of(idx)
+        out = []
+        for k in range(n):
+            offset = k if d > 0 else -(n - 1 - k)   # d<0: seg N (k=n-1) → 0 (cell), seg 1 → -(n-1)
+            out.append((col, row + offset) if self._strip_axis(idx) == 'v' else (col + offset, row))
+        return out
+
+    def _render_points(self):
+        """Map each mapped index to its render point(s) in the (possibly extended) grid, with the
+        extents the scene field normalizes over. A flood → one (col,row); a strip → N points
+        marching outward. Returns (points, extents) where points[idx] is a list of (x,y) and
+        extents = (min_x, min_y, max_x, max_y, max_d) spans floods + every strip segment."""
+        pts = {}
+        for i, ip in enumerate(self.light_map):
+            if ip is None:
+                continue
+            pts[i] = self._strip_coords(i) if i in self._strip_indices else [self._cell(i)]
+        allpts = [p for lst in pts.values() for p in lst] or [(0, 0)]
+        xs = [p[0] for p in allpts]
+        ys = [p[1] for p in allpts]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        max_d = max((max_x - min_x) + (max_y - min_y), 1)
+        return pts, (min_x, min_y, max_x, max_y, max_d)
+
     def _rows_for(self, slots):
         """Row index-lists whose named slot is in `slots`, back → front order."""
         rows = self._rows()
@@ -1590,7 +1897,10 @@ class SceneEngine:
                     cr, cg, cb, con = self._bri_apply(r, g, b, on)        # active zone: windowed
                 else:
                     cr, cg, cb, con = rr, rg, rb, rest_on                 # rest: raw, bypasses window
-                self.real.set_light(i, cr, cg, cb, con, force=force)
+                if i in self._strip_indices:
+                    self.strips.fill(self.light_map[i], cr, cg, cb, con, force=force)
+                else:
+                    self.real.set_light(i, cr, cg, cb, con, force=force)
 
     def _set_raw(self, index, r, g, b, on=True, force=False):
         """Write an EXACT color to a single light, bypassing the brightness window (_bri_apply) — used
@@ -1604,7 +1914,10 @@ class SceneEngine:
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
-            self.real.set_light(index, r, g, b, on, force=force)
+            if index in self._strip_indices:
+                self.strips.fill(self.light_map[index], r, g, b, on, force=force)
+            else:
+                self.real.set_light(index, r, g, b, on, force=force)
 
     def _location_entry(self, ordered, r, g, b, base_step_beats):
         """Entry for a location scene: reveal the active zone (`ordered`, already in reveal order) as a
@@ -2146,7 +2459,12 @@ class SceneEngine:
                 rr, rg, rb, ron = r, g, b, on   # hold bypasses the brightness cap → full 100%
             else:
                 rr, rg, rb, ron = self._bri_apply(r, g, b, on)
-            self.real.set_light(index, rr, rg, rb, ron, force=force)
+            # A strip/multi-zone device renders as one coherent whole-device color here (the
+            # universal fallback for every scene except Rainbow, which paints it per-segment).
+            if index in self._strip_indices:
+                self.strips.fill(self.light_map[index], rr, rg, rb, ron, force=force)
+            else:
+                self.real.set_light(index, rr, rg, rb, ron, force=force)
 
     def _highlight_color(self, r, g, b):
         """Full-brightness version of a frame's color: hue/saturation preserved, value
@@ -2307,18 +2625,22 @@ class SceneEngine:
                     self.virtual.set_light(i, hr, hg, hb, hon)
         if self.real:
             self._last_frame_t = time.monotonic()
-            if self._highlight:
-                # A held bulb needs the full-bright boost; set_all can't override per
-                # index, so fan out by index while any light is held (rare — only during
-                # a touch). _highlight applies the boost; everything else gets the frame.
+            if self._highlight or self._strip_indices:
+                # A held bulb needs the full-bright boost and a strip needs a whole-device fill;
+                # set_all can't override per index, so fan out by index whenever either is present
+                # (held = rare/only during a touch; strips = whenever the rig has one).
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
                 for i, ip in enumerate(self.light_map):
                     if ip is None:
                         continue
-                    if i in self._highlight:
+                    if self._highlight and i in self._highlight:
                         cr, cg, cb, con = self._highlight_color(r, g, b)   # held → bypass cap, 100%
                     else:
-                        cr, cg, cb, con = self._bri_apply(r, g, b, on)
-                    self.real.set_light(i, cr, cg, cb, con, force=force)
+                        cr, cg, cb, con = rr, rg, rb, ron
+                    if i in self._strip_indices:
+                        self.strips.fill(ip, cr, cg, cb, con, force=force)
+                    else:
+                        self.real.set_light(i, cr, cg, cb, con, force=force)
             else:
                 rr, rg, rb, ron = self._bri_apply(r, g, b, on)
                 # Spread a forced full-stage burst (zone change, on/off, reliable resend) across a
@@ -2363,6 +2685,12 @@ class SceneEngine:
         self._thread.start()
 
     def _rainbow_loop(self, r, g, b):
+        # When the rig has a strip/multi-zone device, render the rainbow as ONE continuous field
+        # across floods + every strip segment (the spatial-extension model). With no strips the
+        # original flat/multi path runs untouched — the byte-for-byte safety contract for the
+        # proven rigs.
+        if self._strip_indices:
+            return self._rainbow_field_loop(r, g, b)
         n = self._n()
         start_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         # The SPEED buttons (slow→fast) drive BOTH the hue-change rate (SPEED_RAINBOW) AND how fast
@@ -2427,6 +2755,80 @@ class SceneEngine:
             for i in range(n):
                 self._set_light(i, *light_rgb(i, phase, wave_pos))
 
+            self._stop.wait(self.RAINBOW_STEP)
+
+    def _rainbow_field_loop(self, r, g, b):
+        """Rainbow as one continuous spatial field across floods + strip segments. Each render
+        point samples the SAME field of pure (x, y): hue spreads along the (x+y) diagonal, a bright
+        wave roams in normalized x. A flood is one point at its cell; a strip is N points marching
+        outward — so the rainbow flows off the floods straight into the strip, and two abutting
+        same-row strips sharing a coordinate read the same color automatically (the seam falls out
+        of the shared field for free). v1: the wave roams in X, so a vertical strip shares its
+        column's wave value while hue still flows correctly along its length."""
+        n = self._n()
+        start_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        WAVE_ROAM_S = [24.0, 14.0, 8.0, 4.0]
+        SPREAD = 0.85 if self._multi_row() else 0.22
+        pts, (min_x, min_y, max_x, max_y, max_d) = self._render_points()
+        span_x = max(max_x - min_x, 1)
+        strips = self._strip_indices
+
+        def field_rgb(x, y, phase, wp):
+            hx, hy = x - min_x, y - min_y
+            light_phase = (phase + ((hx + hy) / max_d) * SPREAD) % 1.0
+            nx = hx / span_x
+            hue = (start_h + light_phase) % 1.0
+            rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+            dist = abs(nx - wp)
+            wb = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
+            value = 0.30 + 0.70 * wb        # fixed wave depth (30%→100%)
+            return (int(rv * 255 * value), int(gv * 255 * value), int(bv * 255 * value))
+
+        def wcol(c):
+            """Apply the global brightness window to a segment color (rainbow is never 'off')."""
+            rr, rg, rb, ron = self._bri_apply(c[0], c[1], c[2], True)
+            return (rr, rg, rb) if ron else (0, 0, 0)
+
+        def paint(phase, wp):
+            for i in range(n):
+                if i in strips:
+                    cols = [field_rgb(x, y, phase, wp) for (x, y) in pts[i]]
+                    self.virtual.set_light(i, *cols[0], True)   # UI square = segment 1's color
+                    if self.real:
+                        self._last_frame_t = time.monotonic()
+                        self.strips.segments(self.light_map[i], [wcol(c) for c in cols])
+                elif i in pts:
+                    self._set_light(i, *field_rgb(*pts[i][0], phase, wp))
+                else:
+                    self._set_light(i, 0, 0, 0, False)          # light-map gap → off
+
+        # Crossfade entry over the floods (strips get a whole-device fill of segment 1's color
+        # during the fade via _set_light, then the loop takes over per-segment) — seamless hand-off.
+        target = []
+        for i in range(n):
+            if i in pts:
+                target.append(field_rgb(*pts[i][0], 0.0, 0.0))
+            else:
+                target.append((0, 0, 0))
+        self._crossfade_in(target)
+        if self._stop.is_set():
+            return
+
+        phase = 0.0
+        wave_pos, wave_dir = 0.0, 1.0
+        prev_t = time.time()
+        while not self._stop.is_set() and self._is_current():
+            speed = self.scene_speeds.get('rainbow', 1)
+            now = time.time()
+            dt = now - prev_t
+            prev_t = now
+            phase = (phase + dt / self.SPEED_RAINBOW[speed]) % 1.0
+            wave_pos += wave_dir * dt / WAVE_ROAM_S[speed]
+            if wave_pos >= 1.0:
+                wave_pos = 1.0; wave_dir = -1.0
+            elif wave_pos <= 0.0:
+                wave_pos = 0.0; wave_dir = 1.0
+            paint(phase, wave_pos)
             self._stop.wait(self.RAINBOW_STEP)
 
     def _faded_complement(self, base, value=0.40):
@@ -3249,6 +3651,8 @@ class SceneEngine:
         self._mapping_current = 0
         self._mapping_assignments = []
         self._mapping_assigned_positions = set()
+        self._mapping_dirs = {}
+        self._mapping_segs = {}
         self._mapping_found_count = 0
         self._mapping_lan_off = 0
         print("[Map] Starting calibration — scanning...")
@@ -3284,11 +3688,24 @@ class SceneEngine:
         self._mapping_thread = None
 
     def _light_mapping_bulb(self, disc_idx):
-        """Continuous loop: active light = bright white, all others = near-black."""
+        """Continuous loop: active light = bright white, all others = near-black. If the active
+        device is a strip/multi-zone device (segment count > 1), it instead shows a slow
+        TRAVELING LIGHT — a bright dot running segment 1 → N in the current direction — so the
+        operator can see which physical end is segment 1 (flip to match) and how far it extends
+        (bump the segment count until the dot reaches the real end)."""
         self._stop_mapping_loop()
         ips = list(self._mapping_ips)
         if disc_idx >= len(ips):
             return
+
+        # Resolve this device's segment count + direction for the chase from the live per-bulb
+        # override stores (set by flip/segments before they restart the chase) — NOT re-read from
+        # disk, which would race the async settings write and re-clobber a just-made flip. First
+        # visit seeds the count from the SKU and the direction to the +1 default.
+        sku = _last_scan_devices.get(ips[disc_idx], "")
+        self._mapping_seg = self._mapping_segs.get(disc_idx, device_segments(sku))
+        self._mapping_dir = self._mapping_dirs.get(disc_idx, 1)
+        is_strip = self._mapping_seg > 1
 
         n = len(ips)
         self.virtual.resize(n)
@@ -3304,16 +3721,31 @@ class SceneEngine:
         BRIGHT = json.dumps({"msg": {"cmd": "colorwc", "data": {
             "color": {"r": 200, "g": 200, "b": 200}, "colorTemInKelvin": 0,
         }}}).encode()
+        active_ip = ips[disc_idx]
 
         def _loop():
+            pos = 0
             while not self._mapping_stop.is_set():
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
                     for i, ip in enumerate(ips):
+                        # The strip drives itself below (chase); every OTHER device stays dim.
+                        if i == disc_idx and is_strip:
+                            continue
                         s.sendto(BRIGHT if i == disc_idx else DIM, (ip, GoveeDriver.PORT))
                 finally:
                     s.close()
-                self._mapping_stop.wait(0.6)
+                if is_strip:
+                    seg = max(1, self._mapping_seg)
+                    # The dot runs from the ANCHOR end (the one on the mapped cell) OUTWARD: d>0
+                    # anchors segment 1 (ascending), d<0 anchors segment N (descending). Flip swaps
+                    # the anchor, so the chase reverses to match how the strip is physically laid out.
+                    order = list(range(seg)) if self._mapping_dir > 0 else list(range(seg - 1, -1, -1))
+                    cols = [(2, 2, 2)] * seg
+                    cols[order[pos % seg]] = (220, 220, 220)
+                    self.strips.segments(active_ip, cols, force=True)
+                    pos += 1
+                self._mapping_stop.wait(0.25 if is_strip else 0.6)
 
         self._mapping_thread = threading.Thread(target=_loop, daemon=True)
         self._mapping_thread.start()
@@ -3326,6 +3758,7 @@ class SceneEngine:
         disc_idx = self._mapping_current
         self._mapping_assignments.append((disc_idx, stage_idx))
         self._mapping_assigned_positions.add(stage_idx)
+        self._mapping_dirs[disc_idx] = self._mapping_dir   # remember this strip's chase direction
         self._mapping_current += 1
         if self._mapping_current >= len(self._mapping_ips):
             self._finish_mapping()
@@ -3344,6 +3777,37 @@ class SceneEngine:
     def retry_mapping_bulb(self):
         if not self._mapping_active:
             return
+        self._light_mapping_bulb(self._mapping_current)
+
+    def flip_mapping_strip(self):
+        """Reverse the in-progress strip's traveling-light direction (which physical end anchors on
+        the mapped cell) and restart the chase so the operator can match it to reality. Records the
+        new direction in the per-bulb store FIRST so the chase restart reads it back (not the old
+        default) — otherwise the flip is immediately clobbered."""
+        if not self._mapping_active:
+            return
+        new_dir = -self._mapping_dir
+        self._mapping_dirs[self._mapping_current] = new_dir
+        self._light_mapping_bulb(self._mapping_current)
+
+    def set_mapping_segments(self, delta=None, value=None):
+        """Adjust the in-progress strip's segment count live (the operator bumps it until the
+        traveling dot reaches the strip's real end). Records it in the per-bulb store so the chase
+        restart reflects it immediately (no disk race), AND persists it for this SKU so every device
+        of that type is recognized from now on. Clamped to [1, 56]; 1 = a plain flood."""
+        if not self._mapping_active or self._mapping_current >= len(self._mapping_ips):
+            return
+        if value is not None:
+            seg = int(value)
+        else:
+            seg = self._mapping_seg + int(delta or 0)
+        seg = max(SEG_MIN, min(SEG_MAX, seg))
+        self._mapping_segs[self._mapping_current] = seg
+        sku = _last_scan_devices.get(self._mapping_ips[self._mapping_current], "")
+        if sku:
+            merged = dict(load_settings().get("sku_segments", {}))
+            merged[sku] = seg
+            save_settings_keys(sku_segments=merged)
         self._light_mapping_bulb(self._mapping_current)
 
     def undo_mapping(self):
@@ -3658,8 +4122,18 @@ class SceneEngine:
         self._mapping_found_count = 0
         self._mapping_ips = []
         self._simulated = False
+        # Resolve which mapped indices are strips (segment count > 1) and carry each strip's
+        # chosen traveling-light direction onto its final stage index, then persist both so a
+        # phone joining mid-show — and the next restart — sees the same spatial layout.
+        self._resolve_seg_counts()
+        strip_dir = {}
+        for disc_idx, stage_idx in self._mapping_assignments:
+            if stage_idx in self._strip_indices:
+                strip_dir[stage_idx] = self._mapping_dirs.get(disc_idx, 1)
+        self._strip_dir = dict(strip_dir)
         save_settings(new_map)
-        print(f"[Map] Mapping complete: {new_map}")
+        save_settings_keys(strip_dir={str(k): v for k, v in self._strip_dir.items()})
+        print(f"[Map] Mapping complete: {new_map}  strips={sorted(self._strip_indices)}")
         self.start_health_monitor()  # keep offline/LAN-off state fresh post-calibration
 
         # Go straight to Pulse on a fresh map (no disco intro), starting on red.
@@ -3732,7 +4206,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 s = load_settings()
                 self._json({"sku_whitelist": s.get("sku_whitelist", []),
                             "sku_names": s.get("sku_names", {}),
-                            "bridge_prefixes": s.get("bridge_prefixes", [])})
+                            "bridge_prefixes": s.get("bridge_prefixes", []),
+                            # Plug-and-play segment discovery: the learned per-SKU counts (so the
+                            # Devices menu can show + edit them) and whether a Govee API key is set
+                            # (the key itself is never sent back to the browser).
+                            "sku_segments": s.get("sku_segments", {}),
+                            "seed_segments": SKU_SEGMENTS,
+                            "govee_api_key_set": bool(s.get("govee_api_key"))})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
@@ -3803,6 +4283,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "stalls": engine._stall_count,
                     "last_stall": engine._last_stall,
                     "empty_positions": [i for i, ip in enumerate(engine.light_map) if ip is None],
+                    # Mapped strips: each one's direction + segment count, so the UI draws a
+                    # square + direction arrow for it (the user-facing grid never renumbers/grows).
+                    "strips": {str(i): {"segments": engine._seg_counts.get(i, 1),
+                                        "direction": engine._strip_dir_of(i)}
+                               for i in engine._strip_indices},
                     "mapping": {
                         "active": engine._mapping_active,
                         "scanning": engine._mapping_scanning,
@@ -3817,6 +4302,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "grid_size": engine._mapping_grid_size,
                         "disabled_positions": list(engine._mapping_disabled_positions),
                         "simulated": engine._simulated,
+                        # The bulb currently being placed: is it a strip, and its live direction +
+                        # segment count — so the mapping overlay shows Flip ⇄ and segment +/-.
+                        "is_strip": engine._mapping_active and engine._mapping_seg > 1,
+                        "direction": engine._mapping_dir,
+                        "segments": engine._mapping_seg,
                     },
                 })
             else:
@@ -3866,6 +4356,31 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
+                if any(k in body for k in ("sku_segments", "govee_api_key")):
+                    # Plug-and-play segment discovery: manual per-SKU count override (the offline
+                    # path — read the count off the Govee app, type it once, learned for that SKU)
+                    # and the optional Govee Developer API key for zero-touch cloud auto-discovery.
+                    try:
+                        data = json.loads(SETTINGS_PATH.read_text())
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        data = {}
+                    if "sku_segments" in body and isinstance(body["sku_segments"], dict):
+                        seg = dict(data.get("sku_segments", {}))
+                        for k, v in body["sku_segments"].items():
+                            try:
+                                seg[str(k)] = max(SEG_MIN, min(SEG_MAX, int(v)))
+                            except (TypeError, ValueError):
+                                pass
+                        data["sku_segments"] = seg
+                    if "govee_api_key" in body:
+                        key = str(body["govee_api_key"]).strip()
+                        if key:
+                            data["govee_api_key"] = key
+                        else:
+                            data.pop("govee_api_key", None)
+                    _write_settings_durably(data)
+                    # Re-resolve so a changed count takes effect on the live rig immediately.
+                    engine._resolve_seg_counts()
                 if "sku_whitelist" in body or "sku_names" in body or "bridge_prefixes" in body:
                     try:
                         data = json.loads(SETTINGS_PATH.read_text())
@@ -3947,6 +4462,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/mapping/retry":
                 engine.retry_mapping_bulb()
                 self._json({"ok": True})
+            elif self.path == "/mapping/flip":
+                engine.flip_mapping_strip()
+                self._json({"ok": True, "direction": engine._mapping_dir})
+            elif self.path == "/mapping/segments":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                engine.set_mapping_segments(delta=body.get("delta"), value=body.get("value"))
+                self._json({"ok": True, "segments": engine._mapping_seg})
             elif self.path == "/mapping/undo":
                 engine.undo_mapping()
                 self._json({"ok": True})
@@ -4129,6 +4652,10 @@ def main():
             engine.row_variant = 'background' if str(settings.get("row_variant")) == 'background' else 'audience'
         if "grid_cols" in settings:
             engine.grid_cols = max(0, int(settings.get("grid_cols", 0)))
+        # Restore each strip's persisted traveling-light direction (keyed by stage index).
+        if isinstance(settings.get("strip_dir"), dict):
+            engine._strip_dir = {int(k): (1 if int(v) >= 0 else -1)
+                                 for k, v in settings["strip_dir"].items()}
         # Smoothness controls — apply send_hz through set_speed_controls so the driver's cap is set
         # before the scene loop starts (target_fps is read live each frame).
         engine.set_speed_controls(
@@ -4181,6 +4708,7 @@ def main():
                 engine.light_map = list(saved_map)
                 engine.real = GoveeDriver(saved_map)
                 engine.virtual.resize(len(saved_map))
+                engine._resolve_seg_counts()
                 print(f"[Govee] {len(discovered)} lights found but map has {len(mapped_ips)} — remap required.")
                 engine.start_health_monitor()
                 return True
@@ -4192,6 +4720,7 @@ def main():
                 engine.light_map = list(discovered)
             engine.real = GoveeDriver(engine.light_map)
             engine.virtual.resize(len(engine.light_map))
+            engine._resolve_seg_counts()
             print(f"[Govee] Connected — {len(engine.light_map)} position(s) mapped.")
             engine.start_health_monitor()
             return True

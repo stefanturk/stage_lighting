@@ -158,6 +158,17 @@
       border: 0 solid rgba(120, 200, 255, 0.5);
       z-index: 2;
     }
+    /* Strip / multi-zone device: shown as ONE square (vs the round flood) with a small direction
+       arrow. The N segments + grid extension are entirely under the hood — the user sees one cell. */
+    .light.is-strip { border-radius: 4px; }
+    .strip-arrow {
+      position: absolute;
+      bottom: 1px; right: 3px;
+      font-size: 9px; line-height: 1;
+      color: rgba(255,255,255,0.85);
+      pointer-events: none;
+      z-index: 3;
+    }
     .light.cz-top::before    { border-top-width: 2px; }
     .light.cz-bottom::before { border-bottom-width: 2px; }
     .light.cz-left::before   { border-left-width: 2px; }
@@ -776,6 +787,24 @@
     }
     .device-name-input::placeholder { color: #555; font-style: italic; }
     .device-name-input:focus { outline: none; border-color: #4a9; }
+    .device-seg {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      flex-shrink: 0;
+    }
+    .device-seg-input {
+      width: 44px;
+      background: #161616;
+      border: 1px solid #2a2a2a;
+      border-radius: 6px;
+      color: #ddd;
+      font-size: 12px;
+      padding: 5px 4px;
+      text-align: center;
+    }
+    .device-seg-input:focus { outline: none; border-color: #4a9; }
+    .device-seg-unit { font-size: 10px; color: #666; }
     .device-ips {
       font-size: 10px;
       color: #555;
@@ -783,6 +812,23 @@
       text-align: right;
       white-space: nowrap;
     }
+    .device-filter-apikey {
+      margin-top: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .device-filter-apikey label { font-size: 11px; color: #aaa; font-weight: 700; }
+    .device-filter-apikey-hint { font-weight: 400; color: #666; }
+    .device-filter-apikey input {
+      background: #161616;
+      border: 1px solid #2a2a2a;
+      border-radius: 6px;
+      color: #ddd;
+      font-size: 12px;
+      padding: 7px 9px;
+    }
+    .device-filter-apikey input:focus { outline: none; border-color: #4a9; }
     .device-filter-empty {
       font-size: 11px;
       color: #555;
@@ -928,6 +974,32 @@
       max-width: 600px;
       width: 100%;
     }
+    /* ── Strip mapping controls (Flip ⇄ + segment +/-), shown only while placing a strip ── */
+    .strip-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 4px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .strip-controls.hidden { display: none; }
+    .strip-controls-label { color: #8cf; font-size: 12px; font-weight: 600; }
+    .strip-controls button {
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: 1px solid #2a4a6a;
+      background: #16202c;
+      color: #bcd;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .strip-controls button:active { background: #1f2e40; }
+    .strip-seg-stepper { display: flex; align-items: center; gap: 8px; }
+    .strip-seg-stepper #strip-seg-val { color: #eee; font-size: 15px; min-width: 22px; text-align: center; }
+    .strip-seg-unit { color: #889; font-size: 11px; }
     /* ── Mapping footer toolbar ── */
     .mapping-footer {
       position: absolute;
@@ -1152,6 +1224,17 @@
       border-color: #2a6aaa;
       cursor: pointer;
     }
+    /* Direction a strip would extend if dropped on this cell (shown only while placing a strip). */
+    .mapping-dot { position: relative; }
+    .mapping-arrow {
+      position: absolute;
+      bottom: 3px; right: 6px;
+      font-size: 12px; line-height: 1;
+      color: #8cf;
+      pointer-events: none;
+    }
+    /* Available strip cells read as squares too, matching the live stage map. */
+    .mapping-dot.available:has(.mapping-arrow) { border-radius: 8px; }
     .mapping-dot.available:active {
       background: #1a3a5a;
     }
@@ -1257,6 +1340,19 @@
   <!-- Mapping calibration overlay (full-screen) -->
   <div id="mapping-overlay" class="mapping-overlay hidden">
     <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
+    <!-- Strip controls: shown only while placing a multi-zone device. The traveling light on the
+         strip shows direction + extent — Flip ⇄ matches it to reality; +/- sets how many segments
+         (until the dot reaches the strip's real end). Persists per-SKU as you go. -->
+    <div id="strip-controls" class="strip-controls hidden">
+      <span class="strip-controls-label">light strip:</span>
+      <button type="button" onclick="mappingFlip()">Flip ⇄</button>
+      <span class="strip-seg-stepper">
+        <button type="button" onclick="mappingSegAdjust(-1)">−</button>
+        <span id="strip-seg-val">15</span>
+        <span class="strip-seg-unit">segs</span>
+        <button type="button" onclick="mappingSegAdjust(+1)">+</button>
+      </span>
+    </div>
     <!-- Grid config step: shown between scan and assign -->
     <div id="grid-config-panel" class="grid-config-panel hidden">
       <div class="grid-config-label">Stage positions</div>
@@ -1405,8 +1501,12 @@
   <div id="device-filter-modal" class="device-filter-modal hidden">
     <div class="device-filter-inner">
       <h3>Device Filter</h3>
-      <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Run a scan first to see devices.</p>
+      <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. <strong>Segments</strong> sets how many addressable zones a strip / multi-zone device has (1 = a normal flood) — set it once and it's learned for that type. Run a scan first to see devices.</p>
       <div id="device-filter-list"></div>
+      <div class="device-filter-apikey">
+        <label>Govee API key <span class="device-filter-apikey-hint">(optional — auto-detects segment counts for brand-new device types)</span></label>
+        <input type="text" id="govee-api-key" placeholder="leave blank to keep the saved key" autocomplete="off">
+      </div>
       <div class="device-filter-actions">
         <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
         <button class="device-filter-cancel" onclick="closeDeviceFilter()">Cancel</button>
@@ -1480,6 +1580,8 @@
 
   let numLights    = 8;
   let emptyPositions = new Set();  // position indices that are null in light_map
+  let stripInfo = {};              // {idx: {segments, direction}} — strips shown as a square + arrow
+  let _stripSig = '';              // last strips signature, to rebuild the map only on change
   let _lastSignal = [];            // latest per-position signal levels from /state
   let _lastRGB = [];               // diffing cache: last "r,g,b" (or '') written per bulb; skip unchanged
 
@@ -1588,6 +1690,20 @@
   const HOLD_THRESHOLD_MS = 200;
 
   // ── Stage map ────────────────────────────────────────────────────────
+  // A strip/multi-zone device shows as a square with a small direction arrow (vs a round flood).
+  // `vertical` = it extends in the Y/depth direction (Audience/Background rows); else horizontal.
+  // direction +1 → right/down, -1 → left/up — matching the server's outward extension.
+  function decorateStripCell(dot, idx, vertical) {
+    const info = stripInfo[idx];
+    if (!info) return;
+    dot.classList.add('is-strip');
+    const a = document.createElement('span');
+    a.className = 'strip-arrow';
+    a.textContent = vertical ? (info.direction > 0 ? '▼' : '▲')
+                             : (info.direction > 0 ? '▶' : '◀');
+    dot.appendChild(a);
+  }
+
   function buildStageMap(n) {
     const map = document.getElementById('stage-map');
     map.innerHTML = '';
@@ -1626,6 +1742,8 @@
             num.textContent = pos + 1;
             dot.appendChild(num);
             dot.id = `light-${pos}`;
+            const lbl = slots[r] ? slots[r].label : '';
+            decorateStripCell(dot, pos, lbl === 'audience' || lbl === 'background');
           }
           if (pos < n && centerSet.has(pos)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: r, col: c }); }
           lr.appendChild(dot);
@@ -1657,6 +1775,7 @@
           num.className = 'light-num';
           num.textContent = i + 1;
           dot.appendChild(num);
+          decorateStripCell(dot, i, false);
         }
         if (centerSet.has(i)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: 0, col: i }); }
         dot.id = `light-${i}`;
@@ -1700,6 +1819,7 @@
               num.className = 'light-num';
               num.textContent = pos + 1;
               dot.appendChild(num);
+              decorateStripCell(dot, pos, false);
             }
             if (centerSet.has(pos)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: rowIdx, col: i }); }
             dot.id = `light-${pos}`;
@@ -1943,6 +2063,16 @@
         data.empty_positions.some(i => !emptyPositions.has(i));
       if (changed) {
         emptyPositions = newSet;
+        buildStageMap(numLights);
+      }
+    }
+    if (data.strips !== undefined) {
+      // Strips render as a square + direction arrow. Rebuild the map only when the set/direction
+      // actually changes (cheap signature compare) so the live poll doesn't thrash the DOM.
+      const sig = JSON.stringify(data.strips);
+      if (sig !== _stripSig) {
+        _stripSig = sig;
+        stripInfo = data.strips || {};
         buildStageMap(numLights);
       }
     }
@@ -2401,6 +2531,8 @@
 
     overlay.classList.remove('hidden');
     mapBtn.classList.add('mapping-active');
+    // Strip controls only make sense on the assign step for a multi-zone device; hide by default.
+    document.getElementById('strip-controls').classList.add('hidden');
 
     if (mapping.scanning) {
       const fc = mapping.found_count || 0;
@@ -2449,6 +2581,15 @@
     document.getElementById('mapping-simulate-btn').classList.add('hidden');
     closeGridConfig();
 
+    // Strip controls: the bulb being placed is a multi-zone device → show Flip ⇄ + segment +/-.
+    const stripCtl = document.getElementById('strip-controls');
+    if (mapping.is_strip) {
+      stripCtl.classList.remove('hidden');
+      document.getElementById('strip-seg-val').textContent = mapping.segments;
+    } else {
+      stripCtl.classList.add('hidden');
+    }
+
     const { current, total, assigned_positions } = mapping;
     const n = mapping.grid_size > 0 ? mapping.grid_size : total;
     const disabledSet = new Set(mapping.disabled_positions || []);
@@ -2471,20 +2612,26 @@
       current < total ? `Light ${current + 1} of ${total}${foundNote}` : 'Done!';
     document.getElementById('mapping-rescan-btn').classList.remove('hidden');
 
-    // Only rebuild dot grid when state actually changes
-    const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}`;
+    // Only rebuild dot grid when state actually changes. Include strip state + direction so the
+    // arrows re-render the moment the operator flips while placing a strip.
+    const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}/${mapping.is_strip ? 1 : 0}/${mapping.direction}`;
     if (renderKey !== _lastMappingRenderKey) {
       _lastMappingRenderKey = renderKey;
       const area = document.getElementById('mapping-stage-area');
       area.innerHTML = '';
 
-      function makeRow(startIdx, count, label) {
+      // While placing a strip, every still-available cell shows the direction it would extend if
+      // the strip were dropped there — so the operator sees the on-screen direction (matching the
+      // physical traveling light) before committing. A cell on the Audience/Background row extends
+      // vertically (always audience-facing ▼); every other cell extends horizontally per the flip.
+      function makeRow(startIdx, count, label, axisVertical) {
         const row = document.createElement('div');
         row.className = 'mapping-row';
         const lbl = document.createElement('div');
         lbl.className = 'mapping-row-label';
         lbl.textContent = label;
         row.appendChild(lbl);
+        const arrowGlyph = axisVertical ? '▼' : (mapping.direction > 0 ? '▶' : '◀');
         for (let i = 0; i < count; i++) {
           const stageIdx = startIdx + i;
           const dot = document.createElement('div');
@@ -2497,6 +2644,12 @@
           } else {
             dot.classList.add('available');
             dot.textContent = stageIdx + 1;
+            if (mapping.is_strip) {
+              const a = document.createElement('span');
+              a.className = 'mapping-arrow';
+              a.textContent = arrowGlyph;
+              dot.appendChild(a);
+            }
             dot.addEventListener('pointerdown', (e) => {
               e.preventDefault();
               mappingAssign(stageIdx);
@@ -2512,15 +2665,16 @@
         const slots = rowSlots(_rowLayout, _rowVariant);
         for (let r = 0; r < _rowLayout; r++) {
           const count = Math.min(C, n - r * C);
-          if (count > 0) makeRow(r * C, count, slots[r].label);
+          const vert = slots[r] && (slots[r].label === 'audience' || slots[r].label === 'background');
+          if (count > 0) makeRow(r * C, count, slots[r].label, vert);
         }
       } else if (_rowLayout === 1) {
-        makeRow(0, n, 'front');
+        makeRow(0, n, 'front', false);
       } else {
         const nBack = Math.floor(n / 2);
         const nFront = n - nBack;
-        makeRow(0, nBack, 'back');
-        makeRow(nBack, nFront, 'front');
+        makeRow(0, nBack, 'back', false);
+        makeRow(nBack, nFront, 'front', false);
       }
     }
   }
@@ -2575,6 +2729,24 @@
     _lastMappingCurrent = -1;
     document.getElementById('mapping-not-responding').classList.add('hidden');
     fetch('/mapping/skip', { method: 'POST' }).catch(() => {});
+  }
+
+  // Reverse the strip's traveling-light direction (which physical end is segment 1).
+  function mappingFlip() {
+    fetch('/mapping/flip', { method: 'POST' }).catch(() => {});
+  }
+
+  // Bump the strip's segment count until the traveling dot reaches its real end. Optimistically
+  // update the label; the next /state poll confirms the persisted value.
+  function mappingSegAdjust(delta) {
+    const el = document.getElementById('strip-seg-val');
+    const cur = parseInt(el.textContent, 10) || 1;
+    el.textContent = Math.max(1, Math.min(56, cur + delta));
+    fetch('/mapping/segments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ delta }),
+    }).catch(() => {});
   }
 
   function mappingRescan() {
@@ -2632,6 +2804,11 @@
       ]);
       const whitelist = setResp.sku_whitelist || [];
       const savedNames = setResp.sku_names || {};
+      const learnedSeg = setResp.sku_segments || {};
+      const seedSeg = setResp.seed_segments || {};
+      document.getElementById('govee-api-key').value = '';
+      document.getElementById('govee-api-key').placeholder = setResp.govee_api_key_set
+        ? 'key saved — leave blank to keep it' : 'paste a Govee API key (optional)';
       const entries = Object.entries(devResp);
       if (!entries.length) {
         list.innerHTML = '<div class="device-filter-empty">No devices found yet — run a scan (hold Map) first.</div>';
@@ -2649,6 +2826,7 @@
         const checked = whitelist.length === 0 || whitelist.includes(sku);
         const qty = bySku[sku].length;
         const name = savedNames[sku] || SKU_NAMES[sku] || '';
+        const seg = learnedSeg[sku] ?? seedSeg[sku] ?? 1;
         return `<div class="device-item">
           <label class="device-check">
             <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
@@ -2656,6 +2834,11 @@
           </label>
           <input type="text" class="device-name-input" data-sku="${sku}"
                  value="${escAttr(name)}" placeholder="name this type…">
+          <span class="device-seg">
+            <input type="number" class="device-seg-input" data-sku="${sku}" min="1" max="56"
+                   value="${seg}" title="addressable segments (1 = flood)">
+            <span class="device-seg-unit">seg</span>
+          </span>
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
         </div>`;
       }).join('');
@@ -2676,10 +2859,20 @@
       const v = inp.value.trim();
       if (v) sku_names[inp.dataset.sku] = v;
     }
+    // Per-SKU segment counts (the offline / manual override path for the plug-and-play resolver).
+    const sku_segments = {};
+    for (const inp of document.querySelectorAll('#device-filter-list .device-seg-input')) {
+      const v = parseInt(inp.value, 10);
+      if (v >= 1) sku_segments[inp.dataset.sku] = Math.min(56, v);
+    }
+    const body = { sku_whitelist: whitelist, sku_names, sku_segments };
+    // Only send the API key when the user actually typed one (blank keeps the saved key).
+    const key = document.getElementById('govee-api-key').value.trim();
+    if (key) body.govee_api_key = key;
     await fetch('/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sku_whitelist: whitelist, sku_names }),
+      body: JSON.stringify(body),
     }).catch(() => {});
     closeDeviceFilter();
   }
