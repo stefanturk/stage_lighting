@@ -1238,6 +1238,22 @@ class SceneEngine:
         self._seg_counts = {}          # stage_idx -> segment count N (1 = flood; >1 = multi-zone)
         self._strip_indices = set()    # mapped indices whose device has >1 segment
         self._strip_dir = {}           # stage_idx -> +1/-1 (which end is segment 1); persisted
+        # Slot space (see _build_slots): the expanded render array. Empty until a map resolves.
+        self._slots = []               # list of (device_idx, seg)  seg=0 flood, 1..N strip segment
+        self._slot_xy = []             # parallel (x, y) per slot
+        self._dev_anchor = {}          # device_idx -> its representative slot (for the UI square)
+        # Strip output buffer: scenes write the latest per-segment colors here (never straight to the
+        # wire); a steady flush thread coalesces each strip into ONE batched per-segment packet. This
+        # decouples wire cadence from scene write cadence — killing the stale/laggy desync the old
+        # per-call StripDriver.fill (1 s keepalive + rate cap) produced when a scene touched the strip
+        # index only intermittently.
+        self._strip_buf = {}           # ip -> [(r,g,b) | None per segment]  latest pending colors
+        self._strip_dirty = set()      # ips with unflushed changes
+        self._strip_n = {}             # ip -> resolved segment count (from _build_slots)
+        self._strip_lock = threading.Lock()
+        self._strip_flush_stop = threading.Event()
+        self._strip_flush_thread = threading.Thread(target=self._strip_flush_loop, daemon=True)
+        self._strip_flush_thread.start()
         # In-progress mapping of a multi-zone device (only meaningful while mapping that bulb):
         self._mapping_seg = 1          # resolved segment count of the bulb being placed
         self._mapping_dir = 1          # +1/-1 direction of its traveling-light chase
@@ -1649,6 +1665,155 @@ class SceneEngine:
                 strips.add(idx)
         self._seg_counts = counts
         self._strip_indices = strips
+        self._build_slots()
+
+    # ── Slot space: the expanded render array ────────────────────────────────────
+    # The grid scenes iterate is the SLOT array: a flood is ONE slot at its cell; an N-segment
+    # strip is N slots at explicit (x, y) marching outward (via _strip_coords). The browser
+    # `virtual` driver and /state stay DEVICE-sized (one square per device — what the user sees);
+    # the strip's segments live only in the slot array + the strip output buffer. With no strip
+    # present the slot array is 1:1 with devices, so every device-space helper and the no-strip
+    # render path are byte-for-byte unchanged.
+
+    def _build_slots(self):
+        """Build the slot table from the current light_map + resolved segment counts. Each slot is
+        (device_idx, seg) where seg=0 is a flood and seg∈[1..N] a strip segment; _slot_xy holds the
+        matching (x, y). Also caches per-strip segment count (_strip_n, keyed by IP) and each
+        device's anchor slot (the seg-1 slot whose color mirrors to the UI square)."""
+        slots, xy, anchor, strip_n = [], [], {}, {}
+        for dev, ip in enumerate(self.light_map):
+            n = self._seg_counts.get(dev, 1)
+            if dev in self._strip_indices and n > 1 and ip is not None:
+                coords = self._strip_coords(dev, n)
+                strip_n[ip] = n
+                for k in range(n):
+                    if k == 0:
+                        anchor[dev] = len(slots)
+                    slots.append((dev, k + 1))
+                    xy.append(coords[k])
+            else:
+                anchor[dev] = len(slots)
+                slots.append((dev, 0))
+                xy.append(self._cell(dev))
+        self._slots = slots
+        self._slot_xy = xy
+        self._dev_anchor = anchor
+        self._strip_n = strip_n
+
+    def _n_slots(self):
+        # Falls back to device space before the slot table is first built (e.g. the pre-map idle
+        # animation on the virtual grid), so a scene always has cells to paint.
+        return len(self._slots) if self._slots else self._n()
+
+    def _cell_slot(self, slot):
+        """The (x, y) grid coordinate of a render slot (slot space). Mirrors _cell for floods."""
+        return self._slot_xy[slot] if slot < len(self._slot_xy) else self._cell(slot)
+
+    def _field_extents(self):
+        """(min_x, min_y, max_x, max_y, max_d, span_x) over every slot cell — the normalization
+        span a continuous-field scene samples across, so floods + strip segments share one field.
+        With no strip this is just the flood grid's extents."""
+        pts = self._slot_xy or [(0, 0)]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        max_d = max((max_x - min_x) + (max_y - min_y), 1)
+        return min_x, min_y, max_x, max_y, max_d, max(max_x - min_x, 1)
+
+    def _rows_slots(self):
+        """The expanded grid as rows of SLOT indices for 2D scenes. Multi-row → bucket slots by
+        their y coordinate (a horizontal strip lengthens its row; a vertical strip adds depth rows);
+        2-row → split by the device half; 1-row → one row. With no strip this equals _rows() exactly
+        (slots are 1:1 with devices), so the no-strip 2D look is unchanged."""
+        if not self._strip_indices:
+            return self._rows()
+        if self._multi_row():
+            buckets = {}
+            for s, (x, y) in enumerate(self._slot_xy):
+                buckets.setdefault(y, []).append((x, s))
+            return [[s for _, s in sorted(buckets[y])] for y in sorted(buckets)]
+        if self._two_rows():
+            half = (len(self.light_map) // 2)
+            back = [s for s, (dev, _) in enumerate(self._slots) if dev < half]
+            front = [s for s, (dev, _) in enumerate(self._slots) if dev >= half]
+            return [back, front]
+        return [list(range(len(self._slots)))]
+
+    # ── Strip output buffer + flush thread ───────────────────────────────────────
+    def _strip_fill(self, ip, r, g, b, on=True):
+        """Buffer a whole-device color for a strip (every segment the same) — the universal path
+        for every scene that treats the strip as one coherent color. off → near-black (powered)."""
+        if ip is None:
+            return
+        n = self._strip_n.get(ip, 1)
+        col = (int(r), int(g), int(b)) if on else (1, 1, 1)
+        with self._strip_lock:
+            self._strip_buf[ip] = [col] * n
+            self._strip_dirty.add(ip)
+
+    def _strip_write_seg(self, ip, seg, r, g, b, on=True):
+        """Buffer one segment's color (the per-segment field path: rainbow, fireworks, …)."""
+        if ip is None:
+            return
+        n = self._strip_n.get(ip, 1)
+        if seg < 1 or seg > n:
+            return
+        col = (int(r), int(g), int(b)) if on else (1, 1, 1)
+        with self._strip_lock:
+            buf = self._strip_buf.get(ip)
+            if buf is None or len(buf) != n:
+                buf = [(0, 0, 0)] * n
+                self._strip_buf[ip] = buf
+            buf[seg - 1] = col
+            self._strip_dirty.add(ip)
+
+    def _strip_flush_loop(self):
+        """Steady ~20 Hz coalescing flush: send each strip's latest buffered colors as ONE batched
+        per-segment packet. Normal ticks send only dirty strips (StripDriver.segments dirty-tracks +
+        rate-caps per device); every KEEPALIVE_S it force-resends all strips so a dropped UDP packet
+        self-heals. Always running, fully guarded — a strip error can never take down the show."""
+        last_keepalive = 0.0
+        while not self._strip_flush_stop.is_set():
+            try:
+                now = time.monotonic()
+                keep = (now - last_keepalive) >= self.strips.KEEPALIVE_S
+                with self._strip_lock:
+                    ips = list(self._strip_buf.keys()) if keep else list(self._strip_dirty)
+                    self._strip_dirty.clear()
+                    snap = {ip: list(self._strip_buf[ip]) for ip in ips if ip in self._strip_buf}
+                if keep:
+                    last_keepalive = now
+                for ip, buf in snap.items():
+                    colors = [c if c is not None else (0, 0, 0) for c in buf]
+                    self.strips.segments(ip, colors, force=keep)
+            except Exception:
+                pass
+            self._strip_flush_stop.wait(0.05)
+
+    def _set_slot(self, slot, r, g, b, on=True, force=False):
+        """Paint ONE render slot (slot space). A flood slot delegates to _set_light (byte-for-byte —
+        with no strip the slot index IS the device index). A strip segment mirrors segment 1 to the
+        UI square and buffers its windowed color for the flush thread."""
+        dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
+        if seg == 0:
+            self._set_light(dev, r, g, b, on, force=force)
+            return
+        ip = self.light_map[dev] if dev < len(self.light_map) else None
+        if ip is None:
+            return
+        held = bool(self._highlight and dev in self._highlight)
+        if held:
+            r, g, b, on = self._highlight_color(r, g, b)
+        if seg == 1:
+            self.virtual.set_light(dev, r, g, b, on)   # UI square = segment 1's color
+        if self.real:
+            self._last_frame_t = time.monotonic()
+            if held:
+                rr, rg, rb, ron = r, g, b, on
+            else:
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
+            self._strip_write_seg(ip, seg, rr, rg, rb, ron)
 
     def _cell(self, i):
         """Grid cell (col, row) of a flood index. Mirrors the rainbow's coordinate model: the
@@ -1703,24 +1868,6 @@ class SceneEngine:
             offset = k if d > 0 else -(n - 1 - k)   # d<0: seg N (k=n-1) → 0 (cell), seg 1 → -(n-1)
             out.append((col, row + offset) if self._strip_axis(idx) == 'v' else (col + offset, row))
         return out
-
-    def _render_points(self):
-        """Map each mapped index to its render point(s) in the (possibly extended) grid, with the
-        extents the scene field normalizes over. A flood → one (col,row); a strip → N points
-        marching outward. Returns (points, extents) where points[idx] is a list of (x,y) and
-        extents = (min_x, min_y, max_x, max_y, max_d) spans floods + every strip segment."""
-        pts = {}
-        for i, ip in enumerate(self.light_map):
-            if ip is None:
-                continue
-            pts[i] = self._strip_coords(i) if i in self._strip_indices else [self._cell(i)]
-        allpts = [p for lst in pts.values() for p in lst] or [(0, 0)]
-        xs = [p[0] for p in allpts]
-        ys = [p[1] for p in allpts]
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(ys), max(ys)
-        max_d = max((max_x - min_x) + (max_y - min_y), 1)
-        return pts, (min_x, min_y, max_x, max_y, max_d)
 
     def _rows_for(self, slots):
         """Row index-lists whose named slot is in `slots`, back → front order."""
@@ -1898,7 +2045,7 @@ class SceneEngine:
                 else:
                     cr, cg, cb, con = rr, rg, rb, rest_on                 # rest: raw, bypasses window
                 if i in self._strip_indices:
-                    self.strips.fill(self.light_map[i], cr, cg, cb, con, force=force)
+                    self._strip_fill(self.light_map[i], cr, cg, cb, con)
                 else:
                     self.real.set_light(i, cr, cg, cb, con, force=force)
 
@@ -1915,7 +2062,7 @@ class SceneEngine:
         if self.real:
             self._last_frame_t = time.monotonic()
             if index in self._strip_indices:
-                self.strips.fill(self.light_map[index], r, g, b, on, force=force)
+                self._strip_fill(self.light_map[index], r, g, b, on)
             else:
                 self.real.set_light(index, r, g, b, on, force=force)
 
@@ -2462,7 +2609,7 @@ class SceneEngine:
             # A strip/multi-zone device renders as one coherent whole-device color here (the
             # universal fallback for every scene except Rainbow, which paints it per-segment).
             if index in self._strip_indices:
-                self.strips.fill(self.light_map[index], rr, rg, rb, ron, force=force)
+                self._strip_fill(self.light_map[index], rr, rg, rb, ron)
             else:
                 self.real.set_light(index, rr, rg, rb, ron, force=force)
 
@@ -2638,7 +2785,7 @@ class SceneEngine:
                     else:
                         cr, cg, cb, con = rr, rg, rb, ron
                     if i in self._strip_indices:
-                        self.strips.fill(ip, cr, cg, cb, con, force=force)
+                        self._strip_fill(ip, cr, cg, cb, con)
                     else:
                         self.real.set_light(i, cr, cg, cb, con, force=force)
             else:
@@ -2685,13 +2832,12 @@ class SceneEngine:
         self._thread.start()
 
     def _rainbow_loop(self, r, g, b):
-        # When the rig has a strip/multi-zone device, render the rainbow as ONE continuous field
-        # across floods + every strip segment (the spatial-extension model). With no strips the
-        # original flat/multi path runs untouched — the byte-for-byte safety contract for the
-        # proven rigs.
-        if self._strip_indices:
-            return self._rainbow_field_loop(r, g, b)
-        n = self._n()
+        # ONE continuous field across every render SLOT — floods AND strip segments. A flood is one
+        # slot at its cell; a strip is N slots marching outward (via the slot table), so the rainbow
+        # flows off the floods straight into the strip with no special path. With NO strip the slot
+        # array is 1:1 with the devices and _set_slot delegates to _set_light, so this is byte-for-
+        # byte the original flat/multi rainbow — the proven-rig safety contract.
+        n = self._n_slots()
         start_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         # The SPEED buttons (slow→fast) drive BOTH the hue-change rate (SPEED_RAINBOW) AND how fast
         # the BRIGHT WAVE roams across the stage (WAVE_ROAM_S, indexed by the same speed). So one
@@ -2703,7 +2849,9 @@ class SceneEngine:
 
         # Hue spreads along the lights; the brightness wave sweeps left↔right. On a 3–4-row stage
         # the hue spreads along the DIAGONAL (col + row) so the rainbow travels diagonally across
-        # the yard; on 1–2 rows it's the original flat-index spread (byte-for-byte unchanged).
+        # the yard; on 1–2 rows it's the original flat-index spread. Normalization uses the STAGE
+        # extents (cols × row_layout), so a strip extending past the grid simply continues the
+        # diagonal beyond it.
         multi = self._multi_row()
         C = self._cols() if multi else max(n, 1)
         Rn = self.row_layout if multi else 1
@@ -2712,7 +2860,7 @@ class SceneEngine:
 
         def light_rgb(i, phase, wp):
             if multi:
-                row, col = divmod(i, C)
+                col, row = self._cell_slot(i)
                 light_phase = (phase + ((col + row) / max_d) * SPREAD) % 1.0
                 x = col / max(C - 1, 1)
             else:
@@ -2726,10 +2874,14 @@ class SceneEngine:
             value = min_v + (1.0 - min_v) * wb
             return (int(rv * 255 * value), int(gv * 255 * value), int(bv * 255 * value))
 
-        # Crossfade entry — Rainbow is a smooth wave, so instead of a staccato per-light cascade
-        # we freeze the prior stage and melt it into the rainbow's phase=0 / wave_pos=0 frame over
-        # ~2 beats (the exact frame the main loop shows on its first tick → seamless hand-off).
-        target = [light_rgb(i, 0.0, 0.0) for i in range(n)]
+        # Crossfade entry (device space — strips fill to segment 1's color during the fade, then the
+        # loop takes over per-segment): freeze the prior stage and melt it into the phase=0 frame.
+        target = []
+        for dev in range(self._n()):
+            if dev < len(self.light_map) and self.light_map[dev] is None:
+                target.append((0, 0, 0))
+            else:
+                target.append(light_rgb(self._dev_anchor.get(dev, dev), 0.0, 0.0))
         self._crossfade_in(target)
         if self._stop.is_set():
             return
@@ -2753,82 +2905,8 @@ class SceneEngine:
                 wave_pos = 0.0; wave_dir = 1.0
 
             for i in range(n):
-                self._set_light(i, *light_rgb(i, phase, wave_pos))
+                self._set_slot(i, *light_rgb(i, phase, wave_pos))
 
-            self._stop.wait(self.RAINBOW_STEP)
-
-    def _rainbow_field_loop(self, r, g, b):
-        """Rainbow as one continuous spatial field across floods + strip segments. Each render
-        point samples the SAME field of pure (x, y): hue spreads along the (x+y) diagonal, a bright
-        wave roams in normalized x. A flood is one point at its cell; a strip is N points marching
-        outward — so the rainbow flows off the floods straight into the strip, and two abutting
-        same-row strips sharing a coordinate read the same color automatically (the seam falls out
-        of the shared field for free). v1: the wave roams in X, so a vertical strip shares its
-        column's wave value while hue still flows correctly along its length."""
-        n = self._n()
-        start_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-        WAVE_ROAM_S = [24.0, 14.0, 8.0, 4.0]
-        SPREAD = 0.85 if self._multi_row() else 0.22
-        pts, (min_x, min_y, max_x, max_y, max_d) = self._render_points()
-        span_x = max(max_x - min_x, 1)
-        strips = self._strip_indices
-
-        def field_rgb(x, y, phase, wp):
-            hx, hy = x - min_x, y - min_y
-            light_phase = (phase + ((hx + hy) / max_d) * SPREAD) % 1.0
-            nx = hx / span_x
-            hue = (start_h + light_phase) % 1.0
-            rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-            dist = abs(nx - wp)
-            wb = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
-            value = 0.30 + 0.70 * wb        # fixed wave depth (30%→100%)
-            return (int(rv * 255 * value), int(gv * 255 * value), int(bv * 255 * value))
-
-        def wcol(c):
-            """Apply the global brightness window to a segment color (rainbow is never 'off')."""
-            rr, rg, rb, ron = self._bri_apply(c[0], c[1], c[2], True)
-            return (rr, rg, rb) if ron else (0, 0, 0)
-
-        def paint(phase, wp):
-            for i in range(n):
-                if i in strips:
-                    cols = [field_rgb(x, y, phase, wp) for (x, y) in pts[i]]
-                    self.virtual.set_light(i, *cols[0], True)   # UI square = segment 1's color
-                    if self.real:
-                        self._last_frame_t = time.monotonic()
-                        self.strips.segments(self.light_map[i], [wcol(c) for c in cols])
-                elif i in pts:
-                    self._set_light(i, *field_rgb(*pts[i][0], phase, wp))
-                else:
-                    self._set_light(i, 0, 0, 0, False)          # light-map gap → off
-
-        # Crossfade entry over the floods (strips get a whole-device fill of segment 1's color
-        # during the fade via _set_light, then the loop takes over per-segment) — seamless hand-off.
-        target = []
-        for i in range(n):
-            if i in pts:
-                target.append(field_rgb(*pts[i][0], 0.0, 0.0))
-            else:
-                target.append((0, 0, 0))
-        self._crossfade_in(target)
-        if self._stop.is_set():
-            return
-
-        phase = 0.0
-        wave_pos, wave_dir = 0.0, 1.0
-        prev_t = time.time()
-        while not self._stop.is_set() and self._is_current():
-            speed = self.scene_speeds.get('rainbow', 1)
-            now = time.time()
-            dt = now - prev_t
-            prev_t = now
-            phase = (phase + dt / self.SPEED_RAINBOW[speed]) % 1.0
-            wave_pos += wave_dir * dt / WAVE_ROAM_S[speed]
-            if wave_pos >= 1.0:
-                wave_pos = 1.0; wave_dir = -1.0
-            elif wave_pos <= 0.0:
-                wave_pos = 0.0; wave_dir = 1.0
-            paint(phase, wave_pos)
             self._stop.wait(self.RAINBOW_STEP)
 
     def _faded_complement(self, base, value=0.40):
@@ -3265,17 +3343,24 @@ class SceneEngine:
         SWEEP_DRIFT   = 0.18   # extra core→rim sweep added at full drift
 
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
+        slots = self._slots
+
+        def _dev_of(idx):
+            return slots[idx][0] if idx < len(slots) else idx
 
         if self._multi_row():
             # True 2D blast: one shockwave ignites at the grid's center cell and races outward in
             # both width AND depth (Euclidean radius), so the explosion rings expand across the
-            # whole yard. Same linger/ember/hue-sweep math as the 2-row version, distance is now 2D.
-            rows = self._rows()
-            R = len(rows)
+            # whole yard. Renders over the SLOT grid (_rows_slots) and measures distance from each
+            # slot's real (x, y) (_cell_slot) — so a strip's segments are true cells the shockwave
+            # travels through, not one fat flash. With no strip the slots are the floods (byte-for-
+            # byte: _cell_slot == the old (col,row), _set_slot delegates to _set_light).
+            rows = self._rows_slots()
+            R = self.row_layout
             C = self._cols()
-            cr = (R - 1) / 2.0
-            cc = (C - 1) / 2.0
-            max_d = math.hypot(cr, cc) or 1.0
+            cy = (R - 1) / 2.0
+            cx = (C - 1) / 2.0
+            max_d = math.hypot(cy, cx) or 1.0
             committed = [[None] * len(row) for row in rows]
             stale     = [[True] * len(row) for row in rows]
             prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
@@ -3293,7 +3378,7 @@ class SceneEngine:
                 phase = (phase + (now - prev_t) / spread_s) % 1.0
                 prev_t = now
                 if phase < phase_prev:                 # new blast → re-commit from center out
-                    for ri in range(R):
+                    for ri in range(len(rows)):
                         for ci in range(len(stale[ri])):
                             if stale[ri][ci]:
                                 committed[ri][ci] = self.live_color
@@ -3301,17 +3386,18 @@ class SceneEngine:
                 sweep = SWEEP_FIXED + self.drift_amount * SWEEP_DRIFT
                 for ri, row in enumerate(rows):
                     for ci, idx in enumerate(row):
-                        if idx in disabled:
+                        if _dev_of(idx) in disabled:
                             continue
-                        d = math.hypot(ri - cr, ci - cc) / max_d
+                        x, y = self._cell_slot(idx)
+                        d = math.hypot(y - cy, x - cx) / max_d
                         arrival = d * ARRIVAL_SPAN
                         if stale[ri][ci] and phase >= arrival:
                             committed[ri][ci] = self.live_color
                             stale[ri][ci] = False
                         cc_col = committed[ri][ci]
                         if cc_col is None:
-                            pc = prev[idx] if idx < len(prev) else (0, 0, 0)
-                            self._set_light(idx, *pc, on=any(pc))
+                            pc = prev[_dev_of(idx)] if _dev_of(idx) < len(prev) else (0, 0, 0)
+                            self._set_slot(idx, *pc, on=any(pc))
                             continue
                         base_h, s0, _ = colorsys.rgb_to_hsv(cc_col[0] / 255, cc_col[1] / 255, cc_col[2] / 255)
                         linger = LINGER_EDGE + (LINGER_CENTER - LINGER_EDGE) * (1.0 - d) ** 2
@@ -3320,12 +3406,17 @@ class SceneEngine:
                         inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten
                         h = (base_h + sweep * d) % 1.0
                         rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
-                        self._set_light(idx, int(rr * 255), int(gg * 255), int(bb * 255))
+                        self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
                 self._stop.wait(self._frame_dt())
             return
 
-        front = self._front()
-        back  = self._back()    # [] for a 1-row layout → single centered blast, no trailing row
+        # Front/back as SLOT rows so a horizontal strip lengthens its row and the blast travels
+        # through its segments; with no strip these are exactly the old _front()/_back() index lists.
+        sr = self._rows_slots()
+        if len(sr) >= 2:
+            back, front = sr[0], sr[-1]
+        else:
+            front, back = (sr[0] if sr else []), []    # 1-row → single centered blast, no trailing row
 
         # Per-cell committed base color. A cell stays None (rendered off) until the blast
         # wavefront first reaches it → the first blast spreads onto a dark stage (build-up, no
@@ -3368,7 +3459,7 @@ class SceneEngine:
                 center = (cols - 1) / 2.0
                 max_d = center or 1.0
                 for ci, idx in enumerate(row):
-                    if idx in disabled:
+                    if _dev_of(idx) in disabled:
                         continue
                     d = abs(ci - center) / max_d
                     arrival = d * ARRIVAL_SPAN   # phase at which the shockwave reaches this cell
@@ -3380,8 +3471,8 @@ class SceneEngine:
                     cc = committed[ri][ci]
                     if cc is None:
                         # Shockwave hasn't reached it yet → hold the color it already had (build-up).
-                        pc = prev[idx] if idx < len(prev) else (0, 0, 0)
-                        self._set_light(idx, *pc, on=any(pc))
+                        pc = prev[_dev_of(idx)] if _dev_of(idx) < len(prev) else (0, 0, 0)
+                        self._set_slot(idx, *pc, on=any(pc))
                         continue
                     base_h, s0, _ = colorsys.rgb_to_hsv(cc[0] / 255, cc[1] / 255, cc[2] / 255)
                     # Each cell PEAKS at full the instant the shockwave reaches it (_fall(0)=1.0), then
@@ -3394,7 +3485,7 @@ class SceneEngine:
                     inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten   # floor 30% … cap, never fully dark
                     h = (base_h + sweep * d) % 1.0
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
-                    self._set_light(idx, int(rr * 255), int(gg * 255), int(bb * 255))
+                    self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
             self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver gates the wire at send_hz
 
     def _sparkle_loop(self, r, g, b):
@@ -3826,6 +3917,7 @@ class SceneEngine:
             if self.light_map:
                 self.real = GoveeDriver(self.light_map)
                 self.virtual.resize(len(self.light_map))
+            self._resolve_seg_counts()
             self.set_scene("off")
             return
         disc_idx, stage_idx = self._mapping_assignments.pop()
@@ -3847,6 +3939,7 @@ class SceneEngine:
         if self.light_map:
             self.real = GoveeDriver(self.light_map)
             self.virtual.resize(len(self.light_map))
+        self._resolve_seg_counts()
         self.requires_remap = False
         self._simulated = False
         self.set_scene("off")
@@ -4161,6 +4254,7 @@ class SceneEngine:
         self.light_map = new_map
         self.real = None  # no UDP sends — _set_light skips real driver when None
         self.virtual.resize(grid_size)
+        self._resolve_seg_counts()
         self.offline_indices = set()
         self.requires_remap = False
         self._simulated = True
