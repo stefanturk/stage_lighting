@@ -292,6 +292,7 @@ class StripDriver:
 
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
+_last_scan_ids: dict = {}      # {ip: govee_device_id} stable hardware ID, survives IP drift
 
 # ── Bulb forensics (drop-cause diagnostics) ───────────────────────────────────
 # Records what we SAY to each bulb (UDP packet rate) next to what the AP HEARS from
@@ -553,7 +554,7 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
     (e.g. ["192.168.68."]), which are swept and accepted too (for lights reachable across a
     bridge). Serialized via _discovery_lock to prevent port 4002 conflicts. Filters by
     sku_whitelist from settings.json when non-empty."""
-    global _last_scan_devices
+    global _last_scan_devices, _last_scan_ids
     SCAN_MSG = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}).encode()
     whitelist = load_settings().get('sku_whitelist', [])
     found = []
@@ -631,13 +632,17 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
                     msg_data = json.loads(data).get('msg', {}).get('data', {})
                     ip = msg_data.get('ip', addr[0])
                     sku = msg_data.get('sku', '')
+                    device_id = msg_data.get('device', '')
                 except (json.JSONDecodeError, KeyError):
                     ip = addr[0]
                     sku = ''
+                    device_id = ''
                 if allowed_prefixes and not any(ip.startswith(p) for p in allowed_prefixes):
                     continue  # ignore WAN/house responders outside the LAN + bridged subnets
                 if ip not in found:
                     _last_scan_devices[ip] = sku
+                    if device_id:
+                        _last_scan_ids[ip] = device_id
                     if whitelist and sku and sku not in whitelist:
                         pass  # filtered out by whitelist
                     else:
@@ -4028,6 +4033,46 @@ class SceneEngine:
                     continue
                 mapped = [ip for ip in self.light_map if ip is not None]
                 found_set = set(discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False))
+
+                # Auto-reconnect: if any device didn't respond, check whether it moved to
+                # a new DHCP IP (common for bridged 192.168.68.x devices). We match by the
+                # stable Govee hardware device ID captured at mapping time.
+                missing_ips = {ip for ip in mapped if ip not in found_set}
+                if missing_ips:
+                    dev_id_map = load_settings().get('device_id_map', {})
+                    missing_with_id = [i for i, ip in enumerate(self.light_map)
+                                       if ip in missing_ips and dev_id_map.get(str(i))]
+                    if missing_with_id:
+                        fresh = set(discover_govee(timeout=3.0, broadcast=True))
+                        mapped_set = set(mapped)
+                        for pos in missing_with_id:
+                            old_ip = self.light_map[pos]
+                            expected_id = dev_id_map[str(pos)]
+                            for new_ip in fresh - mapped_set:
+                                if _last_scan_ids.get(new_ip) == expected_id:
+                                    self.light_map[pos] = new_ip
+                                    if self.real and pos < len(self.real._ips):
+                                        with self.real._lock:
+                                            for d in (self.real._last, self.real._last_t):
+                                                if old_ip in d:
+                                                    d[new_ip] = d.pop(old_ip)
+                                        self.real._ips[pos] = new_ip
+                                    with self._strip_lock:
+                                        if old_ip in self._strip_buf:
+                                            self._strip_buf[new_ip] = self._strip_buf.pop(old_ip)
+                                        if old_ip in self._strip_n:
+                                            self._strip_n[new_ip] = self._strip_n.pop(old_ip)
+                                        if old_ip in self._strip_dirty:
+                                            self._strip_dirty.discard(old_ip)
+                                            self._strip_dirty.add(new_ip)
+                                    found_set.add(new_ip)
+                                    mapped_set.add(new_ip)
+                                    missing_ips.discard(old_ip)
+                                    save_settings(list(self.light_map))
+                                    print(f"[Reconnect] L{pos} {old_ip} → {new_ip} (auto)")
+                                    _diag_record("RECONNECT", f"L{pos} {old_ip}→{new_ip} id={expected_id}")
+                                    break
+
                 ip2mac = _ip_to_mac()          # leases + ARP — covers bulbs holding no lease
                 assoc = read_wifi_signal()     # MACs currently ASSOCIATED to the AP (truth)
 
@@ -4232,8 +4277,14 @@ class SceneEngine:
             if stage_idx in self._strip_indices:
                 strip_dir[stage_idx] = self._mapping_dirs.get(disc_idx, 1)
         self._strip_dir = dict(strip_dir)
+        # Save stable device IDs so the health monitor can auto-reconnect a device
+        # that came back on a new DHCP IP (common for bridged 192.168.68.x devices).
+        device_id_map = {str(i): _last_scan_ids[ip]
+                         for i, ip in enumerate(new_map)
+                         if ip and _last_scan_ids.get(ip)}
         save_settings(new_map)
-        save_settings_keys(strip_dir={str(k): v for k, v in self._strip_dir.items()})
+        save_settings_keys(strip_dir={str(k): v for k, v in self._strip_dir.items()},
+                           device_id_map=device_id_map)
         print(f"[Map] Mapping complete: {new_map}  strips={sorted(self._strip_indices)}")
         self.start_health_monitor()  # keep offline/LAN-off state fresh post-calibration
 
