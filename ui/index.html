@@ -1691,16 +1691,16 @@
 
   // ── Stage map ────────────────────────────────────────────────────────
   // A strip/multi-zone device shows as a square with a small direction arrow (vs a round flood).
-  // `vertical` = it extends in the Y/depth direction (Audience/Background rows); else horizontal.
-  // direction +1 → right/down, -1 → left/up — matching the server's outward extension.
-  function decorateStripCell(dot, idx, vertical) {
+  // The arrow is POSITIONAL and computed server-side (see _strip_arrow): info.vertical = it extends
+  // in the Y/depth axis (▼/▲); else horizontal (▶/◀). info.direction +1 → right/down, -1 → left/up.
+  function decorateStripCell(dot, idx) {
     const info = stripInfo[idx];
     if (!info) return;
     dot.classList.add('is-strip');
     const a = document.createElement('span');
     a.className = 'strip-arrow';
-    a.textContent = vertical ? (info.direction > 0 ? '▼' : '▲')
-                             : (info.direction > 0 ? '▶' : '◀');
+    a.textContent = info.vertical ? (info.direction > 0 ? '▼' : '▲')
+                                  : (info.direction > 0 ? '▶' : '◀');
     dot.appendChild(a);
   }
 
@@ -1743,7 +1743,7 @@
             dot.appendChild(num);
             dot.id = `light-${pos}`;
             const lbl = slots[r] ? slots[r].label : '';
-            decorateStripCell(dot, pos, lbl === 'audience' || lbl === 'background');
+            decorateStripCell(dot, pos);
           }
           if (pos < n && centerSet.has(pos)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: r, col: c }); }
           lr.appendChild(dot);
@@ -1775,7 +1775,7 @@
           num.className = 'light-num';
           num.textContent = i + 1;
           dot.appendChild(num);
-          decorateStripCell(dot, i, false);
+          decorateStripCell(dot, i);
         }
         if (centerSet.has(i)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: 0, col: i }); }
         dot.id = `light-${i}`;
@@ -1819,7 +1819,7 @@
               num.className = 'light-num';
               num.textContent = pos + 1;
               dot.appendChild(num);
-              decorateStripCell(dot, pos, false);
+              decorateStripCell(dot, pos);
             }
             if (centerSet.has(pos)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: rowIdx, col: i }); }
             dot.id = `light-${pos}`;
@@ -2612,26 +2612,30 @@
       current < total ? `Light ${current + 1} of ${total}${foundNote}` : 'Done!';
     document.getElementById('mapping-rescan-btn').classList.remove('hidden');
 
-    // Only rebuild dot grid when state actually changes. Include strip state + direction so the
-    // arrows re-render the moment the operator flips while placing a strip.
-    const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}/${mapping.is_strip ? 1 : 0}/${mapping.direction}`;
+    // Only rebuild dot grid when state actually changes. Arrows are positional (independent of the
+    // flip), so the flip is NOT part of the key — flipping never moves an arrow.
+    const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}/${mapping.is_strip ? 1 : 0}`;
     if (renderKey !== _lastMappingRenderKey) {
       _lastMappingRenderKey = renderKey;
       const area = document.getElementById('mapping-stage-area');
       area.innerHTML = '';
 
-      // While placing a strip, every still-available cell shows the direction it would extend if
-      // the strip were dropped there — so the operator sees the on-screen direction (matching the
-      // physical traveling light) before committing. A cell on the Audience/Background row extends
-      // vertically (always audience-facing ▼); every other cell extends horizontally per the flip.
-      function makeRow(startIdx, count, label, axisVertical) {
+      // While placing a strip, every still-available cell shows the POSITIONAL direction it would
+      // extend if the strip were dropped there — so the operator sees it before committing. The
+      // arrow depends ONLY on the cell's position (edge col → outward ◀/▶, interior → vertical
+      // ▲ upper half / ▼ lower half & center), never on the flip. Mirrors the server's _strip_arrow.
+      function arrowFor(col, row, C, R) {
+        if (C >= 2 && col === 0) return '◀';
+        if (C >= 2 && col === C - 1) return '▶';
+        return row < (R - 1) / 2 ? '▲' : '▼';
+      }
+      function makeRow(startIdx, count, label, rowIdx, C, R) {
         const row = document.createElement('div');
         row.className = 'mapping-row';
         const lbl = document.createElement('div');
         lbl.className = 'mapping-row-label';
         lbl.textContent = label;
         row.appendChild(lbl);
-        const arrowGlyph = axisVertical ? '▼' : (mapping.direction > 0 ? '▶' : '◀');
         for (let i = 0; i < count; i++) {
           const stageIdx = startIdx + i;
           const dot = document.createElement('div');
@@ -2647,7 +2651,7 @@
             if (mapping.is_strip) {
               const a = document.createElement('span');
               a.className = 'mapping-arrow';
-              a.textContent = arrowGlyph;
+              a.textContent = arrowFor(i, rowIdx, C, R);
               dot.appendChild(a);
             }
             dot.addEventListener('pointerdown', (e) => {
@@ -2665,16 +2669,15 @@
         const slots = rowSlots(_rowLayout, _rowVariant);
         for (let r = 0; r < _rowLayout; r++) {
           const count = Math.min(C, n - r * C);
-          const vert = slots[r] && (slots[r].label === 'audience' || slots[r].label === 'background');
-          if (count > 0) makeRow(r * C, count, slots[r].label, vert);
+          if (count > 0) makeRow(r * C, count, slots[r].label, r, C, _rowLayout);
         }
       } else if (_rowLayout === 1) {
-        makeRow(0, n, 'front', false);
+        makeRow(0, n, 'front', 0, n, 1);
       } else {
         const nBack = Math.floor(n / 2);
         const nFront = n - nBack;
-        makeRow(0, nBack, 'back', false);
-        makeRow(nBack, nFront, 'front', false);
+        makeRow(0, nBack, 'back', 0, nBack, 2);
+        makeRow(nBack, nFront, 'front', 1, nFront, 2);
       }
     }
   }

@@ -1686,8 +1686,10 @@ class SceneEngine:
             if dev in self._strip_indices and n > 1 and ip is not None:
                 coords = self._strip_coords(dev, n)
                 strip_n[ip] = n
+                mapped = self._cell(dev)   # the UI square mirrors whichever segment sits on the cell
+                anchor_k = next((k for k in range(n) if coords[k] == mapped), 0)
                 for k in range(n):
-                    if k == 0:
+                    if k == anchor_k:
                         anchor[dev] = len(slots)
                     slots.append((dev, k + 1))
                     xy.append(coords[k])
@@ -1824,50 +1826,56 @@ class SceneEngine:
             return (col, row)
         return (i, 0)
 
-    def _strip_axis(self, idx):
-        """'v' (vertical) for a strip on the Audience/Background row — it adds depth toward the
-        audience / behind the stage; 'h' (horizontal) for middle rows and 1–2-row layouts."""
+    def _grid_pos(self, idx):
+        """User-visible (col, row, n_cols, n_rows) of a device — the grid as drawn in the UI. R≥3 is
+        the true C×R grid; R==2 the historical back/front split (2 rows); R==1 a single row. Used to
+        place the strip's POSITIONAL arrow (see _strip_arrow)."""
+        R = max(1, self.row_layout)
+        n = self._n()
         if self._multi_row():
             C = self._cols()
-            row = idx // C
-            slots = self._row_slots()
-            if row < len(slots) and slots[row] in (SLOT_AUDIENCE, SLOT_BACKGROUND):
-                return 'v'
-        return 'h'
+            row, col = divmod(idx, C)
+            return col, row, C, R
+        if self._two_rows():
+            half = n // 2                      # back = [0, half), front = [half, n)
+            if idx < half:
+                return idx, 0, max(half, 1), 2
+            return idx - half, 1, max(n - half, 1), 2
+        return idx, 0, max(n, 1), 1
 
-    def _strip_base_dir(self, idx):
-        """Default outward direction for a HORIZONTAL strip (before any user flip): extend AWAY from
-        the stage's center column. (Vertical strips don't use this — they're always audience-facing;
-        see _strip_dir_of.)"""
-        col, _ = self._cell(idx)
-        C = self._cols() if self._multi_row() else max(self._n(), 1)
-        center = (C - 1) / 2.0
-        return 1 if col >= center else -1
+    def _strip_arrow(self, idx):
+        """A strip's extension axis + direction — PURELY positional, independent of the flip toggle.
+        Edge column → horizontal outward (col 0 → -1 left, last col → +1 right); interior column →
+        vertical by row half (upper half → -1 up, lower half & exact-center row → +1 down). A single-
+        column grid (C<2) has no sideways room → vertical. Returns ('h'|'v', +1|-1) where +1 = right
+        for 'h' / down for 'v'."""
+        col, row, C, R = self._grid_pos(idx)
+        if C >= 2 and col == 0:
+            return 'h', -1
+        if C >= 2 and col == C - 1:
+            return 'h', 1
+        center = (R - 1) / 2.0
+        return 'v', (-1 if row < center else 1)
 
-    def _strip_dir_of(self, idx):
-        """The active extension direction for a strip index. A VERTICAL strip is ALWAYS audience-
-        facing (+1, toward the front/audience) — there's no audience-vs-background choice, since in
-        the 2D-compressed field it reads the same either way. A HORIZONTAL strip uses the persisted/
-        flipped left-vs-right value, or the outward default if never set."""
-        if self._strip_axis(idx) == 'v':
-            return 1
-        return self._strip_dir.get(idx, self._strip_base_dir(idx))
+    def _strip_flipped(self, idx):
+        """Whether the flip toggle is set — swaps which physical end is segment 1 WITHOUT moving the
+        positional arrow. Persisted in settings['strip_dir'] reinterpreted as a flip flag: -1 =
+        flipped, +1/absent = default (segment 1 on the mapped cell)."""
+        return self._strip_dir.get(idx, 1) < 0
 
     def _strip_coords(self, idx, n_seg=None):
-        """The N (x, y) render points for a strip at stage index idx, indexed by physical segment
-        (k=0 → segment 1 … k=n-1 → segment N). The strip extends OUTWARD from the mapped cell in
-        its direction; the ANCHOR end (the one that sits on the cell and continues the floods' color)
-        flips with direction so the chase travel, the arrow, and the rainbow gradient all agree:
-          d>0 → segment 1 anchors on the cell, segments march to +offset (right/down);
-          d<0 → segment N anchors on the cell, segment 1 lands at the far -offset (left/up)."""
+        """The N (x, y) render points indexed by physical segment (k=0 → segment 1 … k=n-1 → seg N).
+        The strip occupies the mapped cell plus (n-1) cells marching OUTWARD in its positional arrow
+        direction (see _strip_arrow) — the arrow never moves. The FLIP only chooses which physical
+        end is segment 1: default → segment 1 sits on the mapped cell; flipped → segment 1 is the far
+        end (same cells, reversed numbering)."""
         col, row = self._cell(idx)
         n = n_seg if n_seg is not None else self._seg_counts.get(idx, 1)
-        d = self._strip_dir_of(idx)
-        out = []
-        for k in range(n):
-            offset = k if d > 0 else -(n - 1 - k)   # d<0: seg N (k=n-1) → 0 (cell), seg 1 → -(n-1)
-            out.append((col, row + offset) if self._strip_axis(idx) == 'v' else (col + offset, row))
-        return out
+        axis, d = self._strip_arrow(idx)
+        cells = [((col + j * d, row) if axis == 'h' else (col, row + j * d)) for j in range(n)]
+        if self._strip_flipped(idx):
+            cells.reverse()
+        return cells
 
     def _rows_for(self, slots):
         """Row index-lists whose named slot is in `slots`, back → front order."""
@@ -3828,9 +3836,9 @@ class SceneEngine:
                     s.close()
                 if is_strip:
                     seg = max(1, self._mapping_seg)
-                    # The dot runs from the ANCHOR end (the one on the mapped cell) OUTWARD: d>0
-                    # anchors segment 1 (ascending), d<0 anchors segment N (descending). Flip swaps
-                    # the anchor, so the chase reverses to match how the strip is physically laid out.
+                    # The dot runs along the physical segments; flip (_mapping_dir<0) reverses the
+                    # travel so the operator can match it to how the strip is physically laid out.
+                    # This does NOT move the on-screen arrow (that's positional — see _strip_arrow).
                     order = list(range(seg)) if self._mapping_dir > 0 else list(range(seg - 1, -1, -1))
                     cols = [(2, 2, 2)] * seg
                     cols[order[pos % seg]] = (220, 220, 220)
@@ -3871,9 +3879,9 @@ class SceneEngine:
         self._light_mapping_bulb(self._mapping_current)
 
     def flip_mapping_strip(self):
-        """Reverse the in-progress strip's traveling-light direction (which physical end anchors on
-        the mapped cell) and restart the chase so the operator can match it to reality. Records the
-        new direction in the per-bulb store FIRST so the chase restart reads it back (not the old
+        """Toggle which physical end is segment 1 (the traveling-light origin) WITHOUT moving the
+        positional arrow, and restart the chase so the operator can match it to the real strip.
+        Records the flip in the per-bulb store FIRST so the chase restart reads it back (not the old
         default) — otherwise the flip is immediately clobbered."""
         if not self._mapping_active:
             return
@@ -4380,7 +4388,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Mapped strips: each one's direction + segment count, so the UI draws a
                     # square + direction arrow for it (the user-facing grid never renumbers/grows).
                     "strips": {str(i): {"segments": engine._seg_counts.get(i, 1),
-                                        "direction": engine._strip_dir_of(i)}
+                                        "direction": engine._strip_arrow(i)[1],
+                                        "vertical": engine._strip_arrow(i)[0] == 'v'}
                                for i in engine._strip_indices},
                     "mapping": {
                         "active": engine._mapping_active,
