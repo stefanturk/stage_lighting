@@ -1256,6 +1256,7 @@ class SceneEngine:
         self._strip_dirty = set()      # ips with unflushed changes
         self._strip_n = {}             # ip -> resolved segment count (from _build_slots)
         self._strip_lock = threading.Lock()
+        self._strip_mapping_suppress = set()  # IPs the flush loop must skip during the mapping chase
         self._strip_flush_stop = threading.Event()
         self._strip_flush_thread = threading.Thread(target=self._strip_flush_loop, daemon=True)
         self._strip_flush_thread.start()
@@ -1702,10 +1703,14 @@ class SceneEngine:
                 anchor[dev] = len(slots)
                 slots.append((dev, 0))
                 xy.append(self._cell(dev))
+        dev_lists = {}
+        for s, (dev, _) in enumerate(slots):
+            dev_lists.setdefault(dev, []).append(s)
         self._slots = slots
         self._slot_xy = xy
         self._dev_anchor = anchor
         self._strip_n = strip_n
+        self._dev_slot_lists = dev_lists   # device_idx -> [slot_idx, ...] in segment order
 
     def _n_slots(self):
         # Falls back to device space before the slot table is first built (e.g. the pre-map idle
@@ -1727,6 +1732,27 @@ class SceneEngine:
         min_y, max_y = min(ys), max(ys)
         max_d = max((max_x - min_x) + (max_y - min_y), 1)
         return min_x, min_y, max_x, max_y, max_d, max(max_x - min_x, 1)
+
+    def _dev_slot_list(self, dev):
+        """Slot indices for a device in segment order. One entry for a flood; N entries (seg 1..N)
+        for a strip. Fast: precomputed in _build_slots. Falls back to a direct anchor lookup."""
+        lst = self._dev_slot_lists.get(dev)
+        if lst is not None:
+            return lst
+        a = self._dev_anchor.get(dev, dev)
+        return [a]
+
+    def _device_extents(self):
+        """(min_x, min_y, max_x, max_y) from device cells only — ignores strip segment extensions.
+        Used so geometry that should reflect the real stage size (explosion center, etc.) isn't
+        skewed by a strip that extends far off to one side."""
+        pts = [self._cell(i) for i in range(self._n())
+               if self.light_map and i < len(self.light_map) and self.light_map[i] is not None]
+        if not pts:
+            return 0, 0, 0, 0
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return min(xs), min(ys), max(xs), max(ys)
 
     def _rows_slots(self):
         """The expanded grid as rows of SLOT indices for 2D scenes. Multi-row → bucket slots by
@@ -1788,7 +1814,9 @@ class SceneEngine:
                 with self._strip_lock:
                     ips = list(self._strip_buf.keys()) if keep else list(self._strip_dirty)
                     self._strip_dirty.clear()
-                    snap = {ip: list(self._strip_buf[ip]) for ip in ips if ip in self._strip_buf}
+                    suppress = self._strip_mapping_suppress
+                    snap = {ip: list(self._strip_buf[ip]) for ip in ips
+                            if ip in self._strip_buf and ip not in suppress}
                 if keep:
                     last_keepalive = now
                 for ip, buf in snap.items():
@@ -3224,10 +3252,13 @@ class SceneEngine:
         if self._multi_row():
             # 3–4 rows → ONE boustrophedon snake winding through every row; dots ride it evenly
             # spaced, alternating directions, so they sweep the whole grid (no per-row duplication).
+            # Snake is in SLOT space: strip devices expand to N segment slots so the dot travels
+            # physically through the strip rather than flashing it as one unit.
             snake = []
             for ri, row in enumerate(self._rows()):
                 cells = [i for i in row if i not in disabled]
-                snake += cells if ri % 2 == 0 else cells[::-1]
+                expanded = [s for dev in cells for s in self._dev_slot_list(dev)]
+                snake += expanded if ri % 2 == 0 else expanded[::-1]
             if not snake:
                 return
             L = len(snake)
@@ -3238,11 +3269,11 @@ class SceneEngine:
             # (_disperse then bounces any that close in).
             off = random.randrange(L)
             dots = [[((L * k) // D + off) % L, random.choice([1, -1])] for k in range(D)]
-            cellset = set(snake)
+            slot_set = set(snake)
             prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
-            for idx in range(self._n()):
-                if idx not in cellset:
-                    self._set_light(idx, 0, 0, 0, False)   # off-stage cells stay dark
+            for slot in range(len(self._slots)):
+                if slot not in slot_set:
+                    self._set_slot(slot, 0, 0, 0, False)   # off-stage cells stay dark
             fade_dur = 0.0 if self._instant else max(0.2, 2.0 * self.tap.beat_seconds)
             t0 = time.monotonic()
             last_beat = self._beat_index(self.tap.beat_seconds *
@@ -3252,16 +3283,17 @@ class SceneEngine:
                 e = e * e * (3 - 2 * e)             # smoothstep ease for the background fade-in
                 hr, hg, hb = dot_rgb()
                 fr, fg, fb = floor_rgb()
-                dot_idxs = {snake[d[0]] for d in dots}
-                for idx in snake:
-                    if idx in dot_idxs:
-                        self._set_light(idx, hr, hg, hb)       # dot — full, relights even mid-fade
+                dot_slots = {snake[d[0]] for d in dots}
+                for slot in snake:
+                    dev = self._slots[slot][0] if slot < len(self._slots) else slot
+                    if slot in dot_slots:
+                        self._set_slot(slot, hr, hg, hb)       # dot — full, relights even mid-fade
                     elif e >= 1.0:
-                        self._set_light(idx, fr, fg, fb)       # settled background floor
+                        self._set_slot(slot, fr, fg, fb)       # settled background floor
                     else:                                       # still fading prior → floor
-                        pr, pg, pb = prev[idx] if idx < len(prev) else (0, 0, 0)
-                        self._set_light(idx, int(pr + (fr - pr) * e),
-                                        int(pg + (fg - pg) * e), int(pb + (fb - pb) * e))
+                        pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
+                        self._set_slot(slot, int(pr + (fr - pr) * e),
+                                       int(pg + (fg - pg) * e), int(pb + (fb - pb) * e))
                 beat_s = self.tap.beat_seconds * self.SPEED_CHASE[self.scene_speeds.get('chase', 1)]
                 bi = self._beat_index(beat_s)
                 for _ in range(min(4, max(0, bi - last_beat))):   # step on each beat boundary crossed
@@ -3272,15 +3304,15 @@ class SceneEngine:
                 self._stop.wait(self._frame_dt())
             return
 
+        def _expand_devs(devs):
+            return [s for dev in devs if dev not in disabled for s in self._dev_slot_list(dev)]
+
         if self._two_rows():
-            # One travelling track per row — the front row and the back row each get their own.
-            tracks = [
-                [i for i in self._front() if i not in disabled],
-                [i for i in self._back()  if i not in disabled],
-            ]
+            # One travelling track per row in SLOT space — the dot travels through strip segments.
+            tracks = [_expand_devs(self._front()), _expand_devs(self._back())]
         else:
-            # Single row: one loop around the whole stage (front then back-reversed = perimeter).
-            tracks = [[i for i in (self._front() + self._back()[::-1]) if i not in disabled]]
+            # Single row: perimeter loop in slot space.
+            tracks = [_expand_devs(self._front() + self._back()[::-1])]
         tracks = [t for t in tracks if t]
         if not tracks:
             return
@@ -3302,9 +3334,9 @@ class SceneEngine:
             dots.append([[((len(track) * k) // Dt + off) % len(track), random.choice([1, -1])]
                          for k in range(Dt)])
         prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
-        for idx in range(self._n()):
-            if idx not in seen:
-                self._set_light(idx, 0, 0, 0, False)   # off-stage cells stay dark
+        for slot in range(len(self._slots)):
+            if slot not in seen:
+                self._set_slot(slot, 0, 0, 0, False)   # off-stage cells stay dark
         fade_dur = 0.0 if self._instant else max(0.2, 2.0 * self.tap.beat_seconds)
         t0 = time.monotonic()
         last_beat = self._beat_index(self.tap.beat_seconds *
@@ -3316,15 +3348,16 @@ class SceneEngine:
             fr, fg, fb = floor_rgb()
             for ti, track in enumerate(tracks):
                 dot_positions = {p for p, _ in dots[ti]}
-                for ci, idx in enumerate(track):
+                for ci, slot in enumerate(track):
+                    dev = self._slots[slot][0] if slot < len(self._slots) else slot
                     if ci in dot_positions:
-                        self._set_light(idx, hr, hg, hb)       # dot — full, relights even mid-fade
+                        self._set_slot(slot, hr, hg, hb)       # dot — full, relights even mid-fade
                     elif e >= 1.0:
-                        self._set_light(idx, fr, fg, fb)       # settled floor (never black)
+                        self._set_slot(slot, fr, fg, fb)       # settled floor (never black)
                     else:                                       # still fading prior → floor
-                        pr, pg, pb = prev[idx] if idx < len(prev) else (0, 0, 0)
-                        self._set_light(idx, int(pr + (fr - pr) * e),
-                                        int(pg + (fg - pg) * e), int(pb + (fb - pb) * e))
+                        pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
+                        self._set_slot(slot, int(pr + (fr - pr) * e),
+                                       int(pg + (fg - pg) * e), int(pb + (fb - pb) * e))
             beat_s = self.tap.beat_seconds * self.SPEED_CHASE[self.scene_speeds.get('chase', 1)]
             bi = self._beat_index(beat_s)
             for _ in range(min(4, max(0, bi - last_beat))):   # step on each beat boundary crossed
@@ -3373,7 +3406,10 @@ class SceneEngine:
             C = self._cols()
             cy = (R - 1) / 2.0
             cx = (C - 1) / 2.0
-            max_d = math.hypot(cy, cx) or 1.0
+            # max_d spans ALL slots (floods + strip segments) so the shockwave can reach them.
+            # Center stays in device space so a strip on one side can't shift the origin.
+            max_d = max((math.hypot(y - cy, x - cx) for x, y in self._slot_xy),
+                        default=math.hypot(cy, cx)) or 1.0
             committed = [[None] * len(row) for row in rows]
             stale     = [[True] * len(row) for row in rows]
             prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
@@ -3466,15 +3502,23 @@ class SceneEngine:
             sweep = SWEEP_FIXED + self.drift_amount * SWEEP_DRIFT
 
             for ri, (row, row_phase) in enumerate(((front, phase), (back, (phase - BACK_DELAY) % 1.0))):
-                cols = len(row)
-                if cols == 0:
+                if not row:
                     continue
-                center = (cols - 1) / 2.0
-                max_d = center or 1.0
+                # Device-space center: midpoint of the actual mapped device x-coords in this row
+                # (one per device, ignoring strip segment extensions).
+                seen_devs: set = set()
+                dev_xs = []
+                for s in row:
+                    dv = self._slots[s][0]
+                    if dv not in seen_devs:
+                        seen_devs.add(dv)
+                        dev_xs.append(self._cell(dv)[0])
+                center_x = (min(dev_xs) + max(dev_xs)) / 2.0 if dev_xs else self._cell_slot(row[len(row)//2])[0]
+                max_d = max(abs(self._cell_slot(s)[0] - center_x) for s in row) or 1.0
                 for ci, idx in enumerate(row):
                     if _dev_of(idx) in disabled:
                         continue
-                    d = abs(ci - center) / max_d
+                    d = abs(self._cell_slot(idx)[0] - center_x) / max_d
                     arrival = d * ARRIVAL_SPAN   # phase at which the shockwave reaches this cell
                     # Commit live_color the moment the shockwave reaches this cell (center→out), so a
                     # color change / drift blooms out of the middle rather than the row flipping at once.
@@ -3790,6 +3834,8 @@ class SceneEngine:
             self._mapping_thread.join(timeout=2)
         self._mapping_stop.clear()
         self._mapping_thread = None
+        with self._strip_lock:
+            self._strip_mapping_suppress.clear()
 
     def _light_mapping_bulb(self, disc_idx):
         """Continuous loop: active light = bright white, all others = near-black. If the active
@@ -3826,6 +3872,11 @@ class SceneEngine:
             "color": {"r": 200, "g": 200, "b": 200}, "colorTemInKelvin": 0,
         }}}).encode()
         active_ip = ips[disc_idx]
+
+        if is_strip:
+            with self._strip_lock:
+                self._strip_buf.pop(active_ip, None)   # clear stale scene colors
+                self._strip_mapping_suppress.add(active_ip)   # block flush loop keepalive
 
         def _loop():
             pos = 0
