@@ -384,23 +384,6 @@
       cursor: pointer;
       box-shadow: 0 0 8px var(--drift-color, #888);
     }
-    /* ── Smoothness / update-rate sliders ── */
-    .fps-val {
-      font-size: 9px;
-      color: #aaa;
-      flex-shrink: 0;
-      width: 34px;
-      text-align: right;
-      font-variant-numeric: tabular-nums;
-    }
-    .fps-val .hz { font-size: 7px; color: #666; margin-left: 1px; }
-    #send-slider { --drift-color: #3ddc84; }
-    /* caution zone: the send-rate knob glows amber/red as it climbs past the proven-safe band */
-    #send-slider.caution { --drift-color: #ffb030; }
-    #send-slider.danger  { --drift-color: #ff5a5a; }
-    #send-slider.caution + .fps-val { color: #ffb030; }
-    #send-slider.danger  + .fps-val { color: #ff5a5a; }
-
     /* ── Brightness row (dual-thumb min/max rail) ── */
     .brightness-row {
       display: flex;
@@ -793,17 +776,7 @@
       gap: 3px;
       flex-shrink: 0;
     }
-    .device-seg-input {
-      width: 44px;
-      background: #161616;
-      border: 1px solid #2a2a2a;
-      border-radius: 6px;
-      color: #ddd;
-      font-size: 12px;
-      padding: 5px 4px;
-      text-align: center;
-    }
-    .device-seg-input:focus { outline: none; border-color: #4a9; }
+    .device-seg-val { font-size: 12px; color: #4a9; font-weight: 600; }
     .device-seg-unit { font-size: 10px; color: #666; }
     .device-ips {
       font-size: 10px;
@@ -974,7 +947,7 @@
       max-width: 600px;
       width: 100%;
     }
-    /* ── Strip mapping controls (Flip ⇄ + segment +/-), shown only while placing a strip ── */
+    /* ── Strip mapping controls (Flip ⇄), shown only while placing a strip ── */
     .strip-controls {
       display: flex;
       align-items: center;
@@ -997,9 +970,6 @@
       -webkit-tap-highlight-color: transparent;
     }
     .strip-controls button:active { background: #1f2e40; }
-    .strip-seg-stepper { display: flex; align-items: center; gap: 8px; }
-    .strip-seg-stepper #strip-seg-val { color: #eee; font-size: 15px; min-width: 22px; text-align: center; }
-    .strip-seg-unit { color: #889; font-size: 11px; }
     /* ── Mapping footer toolbar ── */
     .mapping-footer {
       position: absolute;
@@ -1340,18 +1310,11 @@
   <!-- Mapping calibration overlay (full-screen) -->
   <div id="mapping-overlay" class="mapping-overlay hidden">
     <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
-    <!-- Strip controls: shown only while placing a multi-zone device. The traveling light on the
-         strip shows direction + extent — Flip ⇄ matches it to reality; +/- sets how many segments
-         (until the dot reaches the strip's real end). Persists per-SKU as you go. -->
+    <!-- Strip controls: shown only while placing a multi-zone device. Flip ⇄ reverses which
+         physical end is segment 1. Segment count is auto-detected and shown in the Devices menu. -->
     <div id="strip-controls" class="strip-controls hidden">
       <span class="strip-controls-label">light strip:</span>
       <button type="button" onclick="mappingFlip()">Flip ⇄</button>
-      <span class="strip-seg-stepper">
-        <button type="button" onclick="mappingSegAdjust(-1)">−</button>
-        <span id="strip-seg-val">15</span>
-        <span class="strip-seg-unit">segs</span>
-        <button type="button" onclick="mappingSegAdjust(+1)">+</button>
-      </span>
     </div>
     <!-- Grid config step: shown between scan and assign -->
     <div id="grid-config-panel" class="grid-config-panel hidden">
@@ -1488,20 +1451,13 @@
 
     <div class="divider"></div>
 
-    <!-- Send Rate (per-bulb wire cap) — experimental, may be removed -->
-    <div class="drift-row">
-      <span class="drift-label">send</span>
-      <input type="range" id="send-slider" class="drift-slider" min="4" max="25" value="10" step="1">
-      <span class="fps-val" id="send-val">10<span class="hz">Hz</span></span>
-    </div>
-
   </div>
 
   <!-- Device filter modal -->
   <div id="device-filter-modal" class="device-filter-modal hidden">
     <div class="device-filter-inner">
       <h3>Device Filter</h3>
-      <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. <strong>Segments</strong> sets how many addressable zones a strip / multi-zone device has (1 = a normal flood) — set it once and it's learned for that type. Run a scan first to see devices.</p>
+      <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Strip segment counts are auto-detected. Run a scan first to see devices.</p>
       <div id="device-filter-list"></div>
       <div class="device-filter-apikey">
         <label>Govee API key <span class="device-filter-apikey-hint">(optional — auto-detects segment counts for brand-new device types)</span></label>
@@ -2128,11 +2084,6 @@
       briMax.value = Math.round(data.bri_max * 100);
       updateBriFill();
     }
-    // Adopt the shared send-rate control (so devices match), unless we just moved it locally.
-    if (data.send_hz !== undefined && Date.now() - _fpsCommandedAt > 800) {
-      const h = Math.round(data.send_hz);
-      if (+sendSlider.value !== h) { sendSlider.value = h; _renderFpsLabels(); }
-    }
     if (data.phase_origin !== undefined) phaseOrigin = data.phase_origin;
     if (data.bpm !== undefined && data.bpm > 0) beatSeconds = 60 / data.bpm;
     if (data.bulb_count !== undefined) {
@@ -2334,30 +2285,7 @@
     }).catch(() => {});
   });
 
-  // ── Smoothness (source FPS) + Send Rate (per-bulb wire cap) ──────────
-  // Send Rate is the per-bulb wire cap — the documented Govee airtime-risk knob — so its thumb glows
-  // amber past ~12 Hz and red past ~16 Hz as a warning. (The old sim-only "smooth"/fps knob was
-  // removed once rendering was tuned; the source frame rate is now a fixed server-side value.)
-  const sendSlider = document.getElementById('send-slider');
-  let _fpsCommandedAt = 0;
   const _pollIntervalMs = 33;   // fixed ~30 Hz poll; the server caps the real animation rate (target_fps)
-
-  function _renderFpsLabels() {
-    const hz = +sendSlider.value;
-    document.getElementById('send-val').innerHTML = hz + '<span class="hz">Hz</span>';
-    sendSlider.classList.toggle('caution', hz > 12 && hz <= 16);
-    sendSlider.classList.toggle('danger', hz > 16);
-  }
-  function _postFps() {
-    _fpsCommandedAt = Date.now();
-    fetch('/fps', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ send_hz: +sendSlider.value }),
-    }).catch(() => {});
-  }
-  sendSlider.addEventListener('input', () => { _renderFpsLabels(); _postFps(); });
-  _renderFpsLabels();
 
   // ── Brightness min/max dual-thumb rail ──────────────────────────────
   const briMin  = document.getElementById('bri-min');
@@ -2581,14 +2509,9 @@
     document.getElementById('mapping-simulate-btn').classList.add('hidden');
     closeGridConfig();
 
-    // Strip controls: the bulb being placed is a multi-zone device → show Flip ⇄ + segment +/-.
+    // Strip controls: show Flip ⇄ only when placing a multi-zone device.
     const stripCtl = document.getElementById('strip-controls');
-    if (mapping.is_strip) {
-      stripCtl.classList.remove('hidden');
-      document.getElementById('strip-seg-val').textContent = mapping.segments;
-    } else {
-      stripCtl.classList.add('hidden');
-    }
+    stripCtl.classList.toggle('hidden', !mapping.is_strip);
 
     const { current, total, assigned_positions } = mapping;
     const n = mapping.grid_size > 0 ? mapping.grid_size : total;
@@ -2739,19 +2662,6 @@
     fetch('/mapping/flip', { method: 'POST' }).catch(() => {});
   }
 
-  // Bump the strip's segment count until the traveling dot reaches its real end. Optimistically
-  // update the label; the next /state poll confirms the persisted value.
-  function mappingSegAdjust(delta) {
-    const el = document.getElementById('strip-seg-val');
-    const cur = parseInt(el.textContent, 10) || 1;
-    el.textContent = Math.max(1, Math.min(56, cur + delta));
-    fetch('/mapping/segments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ delta }),
-    }).catch(() => {});
-  }
-
   function mappingRescan() {
     // "Search Again" abandons a virtual-stage setup too: clear simulateMode so the poll's
     // simulate early-return stops swallowing the fresh scan state (otherwise the overlay
@@ -2837,11 +2747,7 @@
           </label>
           <input type="text" class="device-name-input" data-sku="${sku}"
                  value="${escAttr(name)}" placeholder="name this type…">
-          <span class="device-seg">
-            <input type="number" class="device-seg-input" data-sku="${sku}" min="1" max="56"
-                   value="${seg}" title="addressable segments (1 = flood)">
-            <span class="device-seg-unit">seg</span>
-          </span>
+          ${seg > 1 ? `<span class="device-seg"><span class="device-seg-val">${seg}</span><span class="device-seg-unit"> segs</span></span>` : ''}
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
         </div>`;
       }).join('');
@@ -2862,13 +2768,7 @@
       const v = inp.value.trim();
       if (v) sku_names[inp.dataset.sku] = v;
     }
-    // Per-SKU segment counts (the offline / manual override path for the plug-and-play resolver).
-    const sku_segments = {};
-    for (const inp of document.querySelectorAll('#device-filter-list .device-seg-input')) {
-      const v = parseInt(inp.value, 10);
-      if (v >= 1) sku_segments[inp.dataset.sku] = Math.min(56, v);
-    }
-    const body = { sku_whitelist: whitelist, sku_names, sku_segments };
+    const body = { sku_whitelist: whitelist, sku_names };
     // Only send the API key when the user actually typed one (blank keeps the saved key).
     const key = document.getElementById('govee-api-key').value.trim();
     if (key) body.govee_api_key = key;

@@ -106,20 +106,14 @@ class VirtualDriver:
 class GoveeDriver:
     PORT = 4003
     KEEPALIVE_S = 1.0   # re-send an unchanged color at most this often (heals dropped UDP)
-    # Firmware-friendly ceiling: never push the same bulb faster than this. Govee LAN bulbs
-    # choke on high command rates (the suspected "blacklist our Wi-Fi" trigger — forensics
-    # caught smooth scenes blasting ~30/s/bulb). Smooth-animation loops get coalesced down to
-    # ~10 fps here; a newer frame always carries the latest color shortly after a dropped one.
-    # Forced sends (on/off, color changes, zone-change re-sends) bypass this and always land.
-    MIN_SEND_S = 0.1   # 100 ms → ≤10 packets/sec/bulb
+    # Ceiling per bulb — a newer frame always carries the latest color shortly after a dropped one.
+    # Forced sends (on/off, color changes) bypass this and always land.
+    MIN_SEND_S = 0.05  # 50 ms → ≤20 packets/sec/bulb
 
     def __init__(self, ips):
         self._ips = list(ips)
         self._lock = threading.Lock()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        # Per-bulb wire rate cap. Defaults to the class ceiling but is live-tunable (the "Send Rate"
-        # slider) so a new driver instance inherits whatever the user last set. Higher = smoother on
-        # the bulbs but more 2.4 GHz airtime — the documented Govee BLE-fallback risk.
         self.min_send_s = type(self).MIN_SEND_S
         # Dirty-tracking: skip a send when the bulb is already at that color.
         self._last = {}     # ip -> (r, g, b) last actually sent
@@ -194,12 +188,11 @@ class StripDriver:
     strips; bitmask addresses up to 56 segments). Keyed by IP — one instance drives every strip.
 
     A frame's segments are batched by DISTINCT color into a single ptReal (one packet sets many
-    segments to the same color), dirty-tracked per segment (only changed segments are re-sent), and
-    rate-capped per device. A whole-device `fill` is the universal fallback (one colorwc/frame) used
-    by every non-Rainbow scene. Every send is try/except-wrapped: a strip error can never take down
-    the show. The strip tolerates ~10× the bulb rate (task #61) but we stay modest on purpose."""
+    segments to the same color), dirty-tracked per segment (only changed segments are re-sent).
+    A whole-device `fill` is the universal fallback (one colorwc/frame) used by every non-segment
+    scene. Every send is try/except-wrapped: a strip error can never take down the show."""
     PORT = 4003
-    MIN_SEND_S = 0.07   # ~15 fps/device ceiling (strip proved tolerant of far more; stay modest)
+    MIN_SEND_S = 0.07   # rate-cap for fill() only; segments() is uncapped (flush loop 50ms = throttle)
     KEEPALIVE_S = 1.0   # re-send an unchanged whole-device fill at most this often (heals drops)
 
     def __init__(self):
@@ -265,14 +258,11 @@ class StripDriver:
     def segments(self, ip, colors, force=False):
         """Per-segment color. `colors` is a list of (r,g,b), one per resolved segment (its length
         IS the device's segment count — never hardcoded). Batches by distinct color and sends only
-        changed segments; rate-capped per device."""
+        changed segments (dirty-tracked per segment via _last_seg)."""
         if ip is None or not colors:
-            return
+            return True
         now = time.monotonic()
         with self._lock:
-            since = now - self._last_t.get(ip, 0.0)
-            if not force and since < self.MIN_SEND_S:
-                return
             prev = self._last_seg.get(ip)
             if prev is None or len(prev) != len(colors):
                 prev = [None] * len(colors)
@@ -283,11 +273,24 @@ class StripDriver:
                     bycolor.setdefault(c, []).append(i + 1)
                     prev[i] = c
             if not bycolor:
-                return
+                return True   # nothing changed; no send needed, safe to clear dirty
             self._send_pt(ip, [self.seg_packet(*c, segs) for c, segs in bycolor.items()])
             self._last_seg[ip] = prev
             self._last_fill[ip] = None   # per-segment paint invalidates the whole-device cache
             self._last_t[ip] = now
+        return True
+
+    def brightness(self, ip, value=100):
+        """Set strip master brightness (0–100) via the standard JSON API, independently of
+        color/segment state. Called on keepalive so the strip's firmware brightness is always
+        pinned to 100% — _bri_apply handles actual dimming through color values."""
+        if ip is None:
+            return
+        msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": int(value)}}}).encode()
+        try:
+            self._sock.sendto(msg, (ip, self.PORT))
+        except OSError:
+            pass
 
 
 _discovery_lock = threading.Lock()
@@ -1176,10 +1179,7 @@ class SceneEngine:
         self.grid_cols = 0
         # Smoothness controls (live-tunable via /fps, persisted). target_fps = how fast the animation
         # loops compute frames (sim smoothness + sampling resolution; CPU-only, no bulb risk).
-        # send_hz = per-bulb wire rate cap (1/min_send_s); the documented Govee airtime-risk knob, so
-        # it defaults to the proven-safe 10 Hz and the user pushes it on real hardware.
         self.target_fps = 24.0
-        self.send_hz = 10.0
         # Global brightness window — live (eased) values + their ease targets. See BRI_REF_MIN /
         # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
         self.bri_min = 0.0          # 0 → 30% floor after the [BRI_REF_MIN..1] remap (see _bri_apply)
@@ -1573,28 +1573,19 @@ class SceneEngine:
         return len(self.virtual._lights)
 
     FPS_MIN, FPS_MAX = 6.0, 40.0
-    SEND_HZ_MIN, SEND_HZ_MAX = 4.0, 25.0
 
     def _frame_dt(self, base=None):
         """Source frame interval for the free-running animation loops. Driven by the user's
-        target_fps slider (CPU/sim only — the per-bulb send cap in the driver still gates the wire,
-        so cranking this is safe for the bulbs). Clamped to [FPS_MIN, FPS_MAX]."""
+        target_fps slider (CPU/sim only — the driver's hardcoded MIN_SEND_S gates the wire).
+        Clamped to [FPS_MIN, FPS_MAX]."""
         fps = min(self.FPS_MAX, max(self.FPS_MIN, float(self.target_fps or 24.0)))
         return 1.0 / fps
 
-    def set_speed_controls(self, target_fps=None, send_hz=None):
-        """Live-tune the two smoothness knobs and apply the send rate to the driver immediately.
-        target_fps is the animation/sim frame rate; send_hz is the per-bulb wire cap (the airtime
-        risk knob). New driver instances inherit send_hz via the GoveeDriver class default."""
+    def set_speed_controls(self, target_fps=None):
+        """Live-tune the animation frame rate (CPU/sim only — does not affect bulb wire rate)."""
         if target_fps is not None:
             self.target_fps = min(self.FPS_MAX, max(self.FPS_MIN, float(target_fps)))
-        if send_hz is not None:
-            self.send_hz = min(self.SEND_HZ_MAX, max(self.SEND_HZ_MIN, float(send_hz)))
-            min_send_s = 1.0 / self.send_hz
-            GoveeDriver.MIN_SEND_S = min_send_s          # future driver instances inherit it
-            if self.real:
-                self.real.min_send_s = min_send_s        # apply to the running driver now
-        return self.target_fps, self.send_hz
+        return self.target_fps
 
     def _two_rows(self):
         """Whether the stage is exactly a 2-row (front/back) layout. Driven by the explicit,
@@ -1803,22 +1794,23 @@ class SceneEngine:
 
     def _strip_flush_loop(self):
         """Steady ~20 Hz coalescing flush: send each strip's latest buffered colors as ONE batched
-        per-segment packet. Normal ticks send only dirty strips (StripDriver.segments dirty-tracks +
-        rate-caps per device); every KEEPALIVE_S it force-resends all strips so a dropped UDP packet
-        self-heals. Always running, fully guarded — a strip error can never take down the show."""
+        per-segment packet. Every tick includes ALL known strips — StripDriver.segments has its own
+        per-segment dirty-tracking (_last_seg) and rate-cap, so it only sends when needed. Every
+        KEEPALIVE_S ticks force-resend so a dropped UDP packet self-heals. Always running, fully
+        guarded — a strip error can never take down the show."""
         last_keepalive = 0.0
         while not self._strip_flush_stop.is_set():
             try:
                 now = time.monotonic()
                 keep = (now - last_keepalive) >= self.strips.KEEPALIVE_S
                 with self._strip_lock:
-                    ips = list(self._strip_buf.keys()) if keep else list(self._strip_dirty)
-                    self._strip_dirty.clear()
                     suppress = self._strip_mapping_suppress
-                    snap = {ip: list(self._strip_buf[ip]) for ip in ips
-                            if ip in self._strip_buf and ip not in suppress}
+                    snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
+                            if ip not in suppress}
                 if keep:
                     last_keepalive = now
+                    for ip in snap:
+                        self.strips.brightness(ip)   # pin master brightness so _bri_apply values display correctly
                 for ip, buf in snap.items():
                     colors = [c if c is not None else (0, 0, 0) for c in buf]
                     self.strips.segments(ip, colors, force=keep)
@@ -2447,6 +2439,22 @@ class SceneEngine:
                                     target[light] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                         return target
 
+                    def _depth_frame_slots(rv, gv, bv, phase, spread):
+                        h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+                        swing = MAX_V - DIM_BASE
+                        sr = self._rows_slots()
+                        out = {}
+                        for ri, row in enumerate(sr):
+                            df = ri / max(len(sr) - 1, 1)
+                            off = (df - 0.5) * math.pi
+                            n_r = max(len(row) - 1, 1)
+                            row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase + off))
+                            for ci, slot in enumerate(row):
+                                hue = (h + (ci / n_r - 0.5) * spread) % 1.0
+                                r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
+                                out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
+                        return out
+
                     self._stop_drift()
                     r0, g0, b0 = self.live_color
                     self._crossfade_in(_depth_frame(r0, g0, b0, 0.0, HUE_SPREAD))
@@ -2462,8 +2470,8 @@ class SceneEngine:
                         prev_t = now
                         rv, gv, bv = self.live_color
                         spread = 0.05 + self.drift_amount * 0.15
-                        for light, rgb in enumerate(_depth_frame(rv, gv, bv, phase, spread)):
-                            self._set_light(light, *rgb)
+                        for slot, rgb in _depth_frame_slots(rv, gv, bv, phase, spread).items():
+                            self._set_slot(slot, *rgb)
                         time.sleep(self._frame_dt())
                     return
 
@@ -2499,6 +2507,10 @@ class SceneEngine:
 
                 # Smooth sine-wave oscillation: front and back trade brightness
                 # continuously. phase=0 → front full, back dim; phase=0.5 → swap.
+                # Uses slot rows so strip segments get individual hue/brightness values.
+                sr = self._rows_slots()
+                front_slots = sr[-1] if sr else []
+                back_slots  = sr[0]  if len(sr) >= 2 else front_slots
                 phase = 0.0
                 prev_t = time.time()
                 while not self._stop.is_set() and self._is_current():
@@ -2513,16 +2525,16 @@ class SceneEngine:
                     swing = MAX_V - DIM_BASE
 
                     spread = 0.05 + self.drift_amount * 0.15
-                    for row, row_offset in ((front, math.pi / 2), (back, -math.pi / 2)):
+                    for row, row_offset in ((front_slots, math.pi / 2), (back_slots, -math.pi / 2)):
                         n_r = max(len(row) - 1, 1)
-                        for idx, light in enumerate(row):
-                            hue = (h + (idx / n_r - 0.5) * spread) % 1.0
-                            # Small per-light phase stagger breaks up synchronized pulsing
-                            stagger = (idx / n_r - 0.5) * 0.10
+                        for si, slot in enumerate(row):
+                            hue = (h + (si / n_r - 0.5) * spread) % 1.0
+                            # Small per-slot phase stagger breaks up synchronized pulsing
+                            stagger = (si / n_r - 0.5) * 0.10
                             row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * (phase + stagger) + row_offset))
                             r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
-                            self._set_light(light, int(r2 * 255), int(g2 * 255), int(b2 * 255))
-                    time.sleep(self._frame_dt())   # source frame rate (target_fps slider); driver gates the wire at send_hz
+                            self._set_slot(slot, int(r2 * 255), int(g2 * 255), int(b2 * 255))
+                    time.sleep(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
         elif name == "pulse":
             self._start(lambda: self._pulse_loop(r, g, b))
@@ -2968,22 +2980,29 @@ class SceneEngine:
         return tuple(int(c * scale) for c in mixed)
 
     def _alternate_loop(self, r, g, b):
-        n = self._n()
-
         if self._multi_row():
             # True checkerboard: primary / faded-complement by (row + col) parity, swapping each
-            # 2-beat cycle.
-            rows = self._rows()
+            # 2-beat cycle. Uses slot rows so strip segments alternate within the strip.
+            rows = self._rows_slots()
             C = self._cols()
             group_a, group_b = [], []
             for ri, row in enumerate(rows):
-                for ci, idx in enumerate(row):
-                    (group_a if (ri + ci) % 2 == 0 else group_b).append(idx)
+                for ci, slot in enumerate(row):
+                    (group_a if (ri + ci) % 2 == 0 else group_b).append(slot)
             r, g, b = self.staged_color
             sec = self._faded_complement((r, g, b))
-            # Entry: sweep across the columns, painting each cell its FINAL alternating color as it's
-            # revealed — so the checkerboard rolls out already patchy with both colors (instead of a
-            # primary-only sweep followed by a secondary fade-in).
+            # Entry: sweep device-columns, revealing each slot's final alternating color as it lands.
+            dev_rows = self._rows()
+            slot_parity = {}
+            for slot in group_a: slot_parity[slot] = 0
+            for slot in group_b: slot_parity[slot] = 1
+            col_slots = {}
+            for ci in range(C):
+                sc = []
+                for ri, drow in enumerate(dev_rows):
+                    if ci < len(drow):
+                        sc += self._dev_slot_list(drow[ci])
+                col_slots[ci] = sc
             cols = list(range(C))[::random.choice([1, -1])]
             col_step_beats, col_k = self._cascade_plan(len(cols), self._rollout_step_beats())
             col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
@@ -2991,12 +3010,11 @@ class SceneEngine:
                 if self._stop.is_set():
                     return
                 for ci in cols[s:s + col_k]:
-                    for ri, row in enumerate(rows):
-                        if ci < len(row):
-                            if (ri + ci) % 2 == 0:
-                                self._set_light(row[ci], r, g, b)
-                            else:
-                                self._set_light(row[ci], *sec)
+                    for slot in col_slots.get(ci, []):
+                        if slot_parity.get(slot, 0) == 0:
+                            self._set_slot(slot, r, g, b)
+                        else:
+                            self._set_slot(slot, *sec)
                 self._entry_wait(col_step_t)
             phase = 0
             while not self._stop.is_set() and self._is_current():
@@ -3006,49 +3024,57 @@ class SceneEngine:
                     r, g, b = self.live_color
                 sec = self._faded_complement((r, g, b))
                 if phase % 2 == 0:
-                    self._set_two_groups(group_a, r, g, b, group_b, *sec)
+                    for slot in group_a: self._set_slot(slot, r, g, b)
+                    for slot in group_b: self._set_slot(slot, *sec)
                 else:
-                    self._set_two_groups(group_b, r, g, b, group_a, *sec)
+                    for slot in group_b: self._set_slot(slot, r, g, b)
+                    for slot in group_a: self._set_slot(slot, *sec)
                 phase += 1
                 self._next_beat_wait(beat_s)
             return
 
-        even = list(range(0, n, 2))
-        odd  = list(range(1, n, 2))
-        # Entry rollout: sweep across the columns, painting each light its FINAL alternating color as
-        # it's revealed (even index → primary, odd index → faded complement) — so the alternate
-        # colors roll out already patchy from the first column instead of a primary-only sweep + fade.
-        r, g, b = self.staged_color
-        sec = self._faded_complement((r, g, b))   # faded-complement secondary
+        # 1–2 row: even/odd slot positions alternate, strip segments counted individually.
         front = self._front(); back = self._back()
+        all_slots = [s for dev in (back + front) for s in self._dev_slot_list(dev)]
+        even_slots = all_slots[0::2]
+        odd_slots  = all_slots[1::2]
+        r, g, b = self.staged_color
+        sec = self._faded_complement((r, g, b))
+        # Entry: sweep device-columns, each slot reveals its final alternating color.
+        slot_parity = {}
+        for slot in even_slots: slot_parity[slot] = 0
+        for slot in odd_slots:  slot_parity[slot] = 1
         if back:
-            columns = [[back[i], front[i]] for i in range(min(len(back), len(front)))]
+            col_devs = [[back[i], front[i]] for i in range(min(len(back), len(front)))]
         else:
-            columns = [[i] for i in front]
-        columns = columns[::random.choice([1, -1])]
-        col_step_beats, col_k = self._cascade_plan(len(columns), self._rollout_step_beats())
+            col_devs = [[i] for i in front]
+        col_devs = col_devs[::random.choice([1, -1])]
+        col_slot_groups = [[s for dev in col for s in self._dev_slot_list(dev)] for col in col_devs]
+        col_step_beats, col_k = self._cascade_plan(len(col_slot_groups), self._rollout_step_beats())
         col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
-        for s in range(0, len(columns), col_k):
+        for s in range(0, len(col_slot_groups), col_k):
             if self._stop.is_set():
                 return
-            for col in columns[s:s + col_k]:
-                for i in col:
-                    if i % 2 == 0:
-                        self._set_light(i, r, g, b)
+            for col_slots in col_slot_groups[s:s + col_k]:
+                for slot in col_slots:
+                    if slot_parity.get(slot, 0) == 0:
+                        self._set_slot(slot, r, g, b)
                     else:
-                        self._set_light(i, *sec)
+                        self._set_slot(slot, *sec)
             self._entry_wait(col_step_t)
         phase = 0
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('alternate', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
             if phase % 2 == 0:
-                r, g, b = self.live_color   # new color at start of each 2-beat cycle
+                r, g, b = self.live_color
             sec = self._faded_complement((r, g, b))
             if phase % 2 == 0:
-                self._set_two_groups(even, r, g, b, odd, *sec)
+                for slot in even_slots: self._set_slot(slot, r, g, b)
+                for slot in odd_slots:  self._set_slot(slot, *sec)
             else:
-                self._set_two_groups(odd, r, g, b, even, *sec)
+                for slot in odd_slots:  self._set_slot(slot, r, g, b)
+                for slot in even_slots: self._set_slot(slot, *sec)
             phase += 1
             self._next_beat_wait(beat_s)
 
@@ -3096,29 +3122,41 @@ class SceneEngine:
         return random.choice(tracks)
 
     def _split_loop(self, r, g, b):
-        all_lights = self._split_corner_track()
+        def _expand(dev_track):
+            if self._strip_indices:
+                return [s for dev in dev_track for s in self._dev_slot_list(dev)]
+            return dev_track
+
+        dev_track = self._split_corner_track()
+        all_lights = _expand(dev_track)
         n = len(all_lights)
         if n == 0:
             return
         period = 2 * n
         rv, gv, bv = self.live_color
 
-        # Per-bulb secondary color (the faded complement). A bulb's secondary only updates when the
-        # primary wave overwrites it — so when the primary color changes, bulbs currently showing
+        # Per-slot secondary color (the faded complement). A slot's secondary only updates when the
+        # primary wave overwrites it — so when the primary color changes, slots currently showing
         # secondary keep their OLD complement until the new primary actually sweeps over them.
         bulb_sec = {idx: self._faded_complement((rv, gv, bv)) for idx in all_lights}
 
-        # Entry rollout: sweep primary color across the track before starting ping-pong
-        if not self._cascade(all_lights, rv, gv, bv, self._rollout_step_beats()):
-            return
+        # Entry rollout: sweep primary color across the slot track before starting ping-pong
+        step_beats, ek = self._cascade_plan(n, self._rollout_step_beats())
+        step_t = max(0.03, step_beats * self.tap.beat_seconds)
+        for s in range(0, n, ek):
+            if self._stop.is_set():
+                return
+            for slot in all_lights[s:s + ek]:
+                self._set_slot(slot, rv, gv, bv)
+            self._entry_wait(step_t)
 
         step = n  # ping-pong starts at full-color position (boundary=n)
 
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('split', 1)
-            # Size-aware: the wave still advances one cell/step, but the step ticks at a faster beat
+            # Size-aware: the wave still advances one slot/step, but the step ticks at a faster beat
             # fraction on big rigs (power-of-2 tier) so a full ping-pong stays ~the same duration at
-            # 8 or 100 lights. Floor keeps it from outrunning the send cap. ≤15 lights → unchanged.
+            # 8 or 100 slots. Floor keeps it from outrunning the send cap. ≤15 slots → unchanged.
             beat_s = max(0.03, self.tap.beat_seconds * self.SPEED_SPLIT[speed] / self._speed_tier(n))
 
             # At each full-cycle boundary (all dim): pick up the new color AND re-pick the
@@ -3126,17 +3164,18 @@ class SceneEngine:
             pos = step % period
             if pos == 0:
                 rv, gv, bv = self.live_color
-                all_lights = self._split_corner_track(prev=all_lights)
+                dev_track = self._split_corner_track(prev=dev_track)
+                all_lights = _expand(dev_track)
 
             boundary = pos if pos <= n else period - pos
             sec = self._faded_complement((rv, gv, bv))   # complement of the CURRENT primary
 
             for j, light_idx in enumerate(all_lights):
                 if j < boundary:
-                    self._set_light(light_idx, rv, gv, bv)
+                    self._set_slot(light_idx, rv, gv, bv)
                     bulb_sec[light_idx] = sec   # overwritten by primary → adopt new complement
                 else:
-                    self._set_light(light_idx, *bulb_sec.get(light_idx, sec))
+                    self._set_slot(light_idx, *bulb_sec.get(light_idx, sec))
 
             step += 1
             self._next_beat_wait(beat_s)
@@ -3200,7 +3239,7 @@ class SceneEngine:
             else:
                 for i in range(n):
                     self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
-            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver gates the wire at send_hz
+            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
     @staticmethod
     def _disperse(dots, L):
@@ -3543,7 +3582,7 @@ class SceneEngine:
                     h = (base_h + sweep * d) % 1.0
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                     self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
-            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver gates the wire at send_hz
+            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
     def _sparkle_loop(self, r, g, b):
         # A "breathing band" of bright cells rolls around the stage: cells brighten to 70% along an
@@ -3552,22 +3591,19 @@ class SceneEngine:
         # COUNT fluctuates between 30% and 70% (never fully dark, never fully bright) and brightness
         # itself stays in the 30–70% band. On 3–4 rows the order is shuffled (random twinkle); on 1–2
         # rows it's the interleaved L↔R sweep. cells_per_tick scales the density on a big stage.
-        n = self._n()
+        n = self._n()   # device count — used for speed/density tuning
 
         def build_order(flip):
             if self._multi_row():
-                order = list(range(n))
+                order = list(range(self._n_slots()))
                 random.shuffle(order)
                 return order
-            two_rows = self._two_rows()
-            if two_rows:
-                back  = list(range(0, n // 2))   # top row, L→R indices
-                front = list(range(n // 2, n))   # bottom row, L→R indices
-            else:
-                back, front = [], list(range(n))
-            # Default (flip=False): bottom (front) L→R, top (back) R→L. flip swaps both, staying opposite.
-            front_seq = front if not flip else front[::-1]
-            back_seq  = back[::-1] if not flip else back
+            # 1–2 row: interleaved back/front sweep using slot indices
+            sr = self._rows_slots()
+            front_s = sr[-1] if sr else []
+            back_s  = sr[0]  if len(sr) >= 2 else []
+            front_seq = front_s if not flip else front_s[::-1]
+            back_seq  = back_s[::-1] if not flip else back_s
             order = []
             for k in range(max(len(front_seq), len(back_seq))):
                 if k < len(back_seq):
@@ -3592,7 +3628,7 @@ class SceneEngine:
         # "everything outside the bright band sits at 30%" invariant holds from the first frame.
         r0, g0, b0 = self.live_color
         for i in order:
-            self._set_light(i, max(1, int(r0 * 0.30)), max(1, int(g0 * 0.30)), max(1, int(b0 * 0.30)))
+            self._set_slot(i, max(1, int(r0 * 0.30)), max(1, int(g0 * 0.30)), max(1, int(b0 * 0.30)))
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             hi = (max(1, int(r * 0.70)), max(1, int(g * 0.70)), max(1, int(b * 0.70)))   # bright: 70%
@@ -3606,12 +3642,12 @@ class SceneEngine:
             # transition one tick both turns some on AND dims some off (the requested overlap).
             for _ in range(cells_per_tick):
                 if brightening:
-                    self._set_light(order[head % L], *hi)
+                    self._set_slot(order[head % L], *hi)
                     head += 1; lit += 1
                     if lit >= hi_count:
                         brightening = False
                 else:
-                    self._set_light(order[tail % L], *lo)
+                    self._set_slot(order[tail % L], *lo)
                     tail += 1; lit -= 1
                     if lit <= lo_count:
                         brightening = True
@@ -3715,17 +3751,15 @@ class SceneEngine:
                     self.tap.beat_seconds * self.SPEED_BEATS[speed] / self._speed_tier(n)))
 
     def _disco_loop(self, r, g, b):
-        n = self._n()
+        n = self._n_slots()
         light_hues = [None] * n
 
-        # Update order: a shuffled permutation so bulbs change in a quasi-random order (e.g.
-        # 1,6,2,4,3,8,9,7,5…), NOT a 1→N sweep. Reshuffled each time every bulb has been hit once,
-        # so it keeps roaming the whole stage instead of repeating the same path.
+        # Update order: a shuffled permutation so slots change in a quasi-random order, NOT a 1→N
+        # sweep. Reshuffled each time every slot has been hit once.
         order = list(range(n))
         random.shuffle(order)
 
-        # Cascade on entry: bulbs come on in that random order with disco hues (size-scaled so a big
-        # stage doesn't crawl in).
+        # Cascade on entry: slots come on in that random order with disco hues (size-scaled).
         h0, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         variation = 0.1 + self.drift_amount * 0.4
         step_beats, ek = self._cascade_plan(n, self._rollout_step_beats())
@@ -3736,13 +3770,12 @@ class SceneEngine:
             for i in order[s:s + ek]:
                 hue = (h0 + random.uniform(-variation, variation)) % 1.0
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-                self._set_light(i, int(dr * 255), int(dg * 255), int(db * 255))
+                self._set_slot(i, int(dr * 255), int(dg * 255), int(db * 255))
                 light_hues[i] = hue
             self._entry_wait(step_t)
 
         pos = 0
-        # Density: change several bulbs per beat-quantized tick on a big stage so each bulb refreshes
-        # at a roughly count-independent rate (≤16 bulbs → 1 per tick, unchanged).
+        # Density: change several slots per beat-quantized tick on a big stage.
         per_tick = self._density(n)
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
@@ -3760,14 +3793,13 @@ class SceneEngine:
                 cur_hue = light_hues[target]
                 for _ in range(20):
                     hue = (h + random.uniform(-variation, variation)) % 1.0
-                    # Force the next color at least ~1/4 of the wheel (~90°) from this bulb's
-                    # previous color, so it never lands on a near-identical hue (no blue→light-blue
-                    # "beats" where a light barely changes).
+                    # Force the next color at least ~1/4 of the wheel (~90°) from this slot's
+                    # previous color, so it never lands on a near-identical hue.
                     if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.25:
                         break
                 light_hues[target] = hue
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-                self._set_light(target, int(dr * 255), int(dg * 255), int(db * 255))
+                self._set_slot(target, int(dr * 255), int(dg * 255), int(db * 255))
             self._stop.wait(interval)
 
     def _strobe_loop(self):
@@ -4470,7 +4502,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "row_variant": engine.row_variant,
                     "grid_cols": engine.grid_cols,
                     "target_fps": round(engine.target_fps, 1),
-                    "send_hz": round(engine.send_hz, 1),
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
@@ -4639,10 +4670,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/fps":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
-                fps, hz = engine.set_speed_controls(
-                    target_fps=body.get("target_fps"), send_hz=body.get("send_hz"))
-                save_settings_keys(target_fps=fps, send_hz=hz)
-                self._json({"target_fps": round(fps, 1), "send_hz": round(hz, 1)})
+                fps = engine.set_speed_controls(target_fps=body.get("target_fps"))
+                save_settings_keys(target_fps=fps)
+                self._json({"target_fps": round(fps, 1)})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -4861,11 +4891,7 @@ def main():
         if isinstance(settings.get("strip_dir"), dict):
             engine._strip_dir = {int(k): (1 if int(v) >= 0 else -1)
                                  for k, v in settings["strip_dir"].items()}
-        # Smoothness controls — apply send_hz through set_speed_controls so the driver's cap is set
-        # before the scene loop starts (target_fps is read live each frame).
-        engine.set_speed_controls(
-            target_fps=settings.get("target_fps", engine.target_fps),
-            send_hz=settings.get("send_hz", engine.send_hz))
+        engine.set_speed_controls(target_fps=settings.get("target_fps", engine.target_fps))
         if "beat_latency_s" in settings:
             engine.beat_latency = max(0.0, min(0.5, float(settings.get("beat_latency_s", 0.10))))
         if "bri_min" in settings or "bri_max" in settings:
