@@ -1113,6 +1113,11 @@ class SceneEngine:
     # identity [0.30→1.0] — today's look unchanged. Scenes that need true black do it via on=False
     # cells (strobe off-beats, location inactive zones, off/blackout), which bypass the remap.
     BRI_REF_MIN = 0.30
+    # Strips live OFF-stage, so they can afford full 0→bright dynamics: their floor is 0% (dark, not
+    # the bulbs' 30% dim) and the min-brightness knob lifts them only gently (STRIP_MIN_GAIN vs the
+    # bulbs' 0.70). See _bri_apply(strip=True).
+    STRIP_REF_MIN  = 0.0
+    STRIP_MIN_GAIN = 0.20
     BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
     SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
@@ -1792,6 +1797,22 @@ class SceneEngine:
             buf[seg - 1] = col
             self._strip_dirty.add(ip)
 
+    def _strip_reset(self):
+        """Blast every mapped strip to dark via the fast whole-device colorwc (StripDriver.fill) — the
+        path that clears the MCU's per-segment backlog instantly (cf. OFF always clearing fast) — and
+        drop the stale buffer so an incoming strip effect hands off cleanly instead of waiting for the
+        old scene to drain. fill() also nulls _last_seg so the next segments() frame repaints fresh.
+        Call ONCE at a strip-driving scene's entry (not per frame)."""
+        if not self.real:
+            return
+        for dev in list(self._strip_indices):
+            ip = self.light_map[dev] if dev < len(self.light_map) else None
+            if ip is None:
+                continue
+            self.strips.fill(ip, 0, 0, 0, on=False, force=True)   # 1 colorwc packet, fast-clearing
+            with self._strip_lock:
+                self._strip_buf.pop(ip, None)
+
     def _strip_flush_loop(self):
         """Steady ~20 Hz coalescing flush: send each strip's latest buffered colors as ONE batched
         per-segment packet. Every tick includes ALL known strips — StripDriver.segments has its own
@@ -1839,7 +1860,7 @@ class SceneEngine:
             if held:
                 rr, rg, rb, ron = r, g, b, on
             else:
-                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=True)
             self._strip_write_seg(ip, seg, rr, rg, rb, ron)
 
     def _cell(self, i):
@@ -2658,7 +2679,7 @@ class SceneEngine:
             if held:
                 rr, rg, rb, ron = r, g, b, on   # hold bypasses the brightness cap → full 100%
             else:
-                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=index in self._strip_indices)
             # A strip/multi-zone device renders as one coherent whole-device color here (the
             # universal fallback for every scene except Rainbow, which paints it per-segment).
             if index in self._strip_indices:
@@ -2682,10 +2703,14 @@ class SceneEngine:
         scale = 255.0 / m
         return int(r * scale), int(g * scale), int(b * scale), True
 
-    def _bri_apply(self, r, g, b, on):
+    def _bri_apply(self, r, g, b, on, strip=False):
         """Remap a frame pixel's brightness (value) into the live global window
         [bri_min, bri_max] — the final transform before the real driver, so the window
         caps/floors EVERY scene without touching their render loops.
+
+        strip=True uses the off-stage strip rule: a 0% floor (STRIP_REF_MIN) instead of the
+        bulbs' 30%, and a gentler min-knob lift (STRIP_MIN_GAIN), so an authored 30% floor maps
+        to dark on a strip and the min thumb barely raises it — strips stay high-contrast.
 
         The explicit off/blackout SCENES bypass this and stay truly dark (a deliberate
         go-dark command), and any cell a scene turns OFF (on=False) stays truly dark too —
@@ -2712,7 +2737,10 @@ class SceneEngine:
         # band [BRI_REF_MIN..1] onto that window. So min thumb 0 → a 30% floor (not black),
         # min thumb 1 → 100%; the lows can never be driven below 30% wherever the slider sits.
         win = 1.0 - self.BRI_REF_MIN
-        eff_min = self.BRI_REF_MIN + win * self.bri_min
+        if strip:
+            eff_min = self.STRIP_REF_MIN + self.STRIP_MIN_GAIN * self.bri_min
+        else:
+            eff_min = self.BRI_REF_MIN + win * self.bri_min
         eff_max = self.BRI_REF_MIN + win * self.bri_max
         new_v = eff_min + (eff_max - eff_min) * norm
         if new_v <= 0.001:
@@ -3272,6 +3300,7 @@ class SceneEngine:
         # full as it passes, then the cell resumes dimming. The render runs at frame rate; dots STEP
         # on the beat grid (_beat_index). 3–4 rows ride one boustrophedon snake; 1–2 rows use tracks.
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
+        self._strip_reset()   # flush each strip dark so its own chase hands off instantly (no old-scene drain)
 
         def floor_rgb():
             """The 30%-ish background floor of the CURRENT live color at the CURRENT chase speed."""
@@ -3288,70 +3317,35 @@ class SceneEngine:
             hs = 255.0 / m
             return int(r * hs), int(g * hs), int(b * hs)
 
+        # Bulb tracks in SLOT space, STRIPS EXCLUDED — each strip runs as its OWN track below so it
+        # chases from t=0 (concurrent with the stage), instead of only lighting when the shared snake
+        # reaches it. 3–4 rows ride one boustrophedon snake; 1–2 rows use per-row/perimeter tracks.
+        def _expand_devs(devs):
+            return [s for dev in devs
+                    if dev not in disabled and dev not in self._strip_indices
+                    for s in self._dev_slot_list(dev)]
+
         if self._multi_row():
-            # 3–4 rows → ONE boustrophedon snake winding through every row; dots ride it evenly
-            # spaced, alternating directions, so they sweep the whole grid (no per-row duplication).
-            # Snake is in SLOT space: strip devices expand to N segment slots so the dot travels
-            # physically through the strip rather than flashing it as one unit.
             snake = []
             for ri, row in enumerate(self._rows()):
-                cells = [i for i in row if i not in disabled]
+                cells = [i for i in row if i not in disabled and i not in self._strip_indices]
                 expanded = [s for dev in cells for s in self._dev_slot_list(dev)]
                 snake += expanded if ri % 2 == 0 else expanded[::-1]
-            if not snake:
-                return
-            L = len(snake)
-            n_all = L
-            D = n_all // 8 + 1                       # 1 dot per 8 lights + 1, no cap
-            # Evenly spaced for a clean initial spread, but ROTATED by a random offset and given
-            # RANDOM directions so no two launches look alike and dots don't run in lockstep
-            # (_disperse then bounces any that close in).
-            off = random.randrange(L)
-            dots = [[((L * k) // D + off) % L, random.choice([1, -1])] for k in range(D)]
-            slot_set = set(snake)
-            prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
-            for slot in range(len(self._slots)):
-                if slot not in slot_set:
-                    self._set_slot(slot, 0, 0, 0, False)   # off-stage cells stay dark
-            fade_dur = 0.0 if self._instant else max(0.2, 2.0 * self.tap.beat_seconds)
-            t0 = time.monotonic()
-            last_beat = self._beat_index(self.tap.beat_seconds *
-                                         self.SPEED_CHASE[self.scene_speeds.get('chase', 1)])
-            while not self._stop.is_set() and self._is_current():
-                e = 1.0 if fade_dur <= 0 else min(1.0, (time.monotonic() - t0) / fade_dur)
-                e = e * e * (3 - 2 * e)             # smoothstep ease for the background fade-in
-                hr, hg, hb = dot_rgb()
-                fr, fg, fb = floor_rgb()
-                dot_slots = {snake[d[0]] for d in dots}
-                for slot in snake:
-                    dev = self._slots[slot][0] if slot < len(self._slots) else slot
-                    if slot in dot_slots:
-                        self._set_slot(slot, hr, hg, hb)       # dot — full, relights even mid-fade
-                    elif e >= 1.0:
-                        self._set_slot(slot, fr, fg, fb)       # settled background floor
-                    else:                                       # still fading prior → floor
-                        pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
-                        self._set_slot(slot, int(pr + (fr - pr) * e),
-                                       int(pg + (fg - pg) * e), int(pb + (fb - pb) * e))
-                beat_s = self.tap.beat_seconds * self.SPEED_CHASE[self.scene_speeds.get('chase', 1)]
-                bi = self._beat_index(beat_s)
-                for _ in range(min(4, max(0, bi - last_beat))):   # step on each beat boundary crossed
-                    for d in dots:
-                        d[0] = (d[0] + d[1]) % L
-                    self._disperse(dots, L)
-                last_beat = bi
-                self._stop.wait(self._frame_dt())
-            return
-
-        def _expand_devs(devs):
-            return [s for dev in devs if dev not in disabled for s in self._dev_slot_list(dev)]
-
-        if self._two_rows():
-            # One travelling track per row in SLOT space — the dot travels through strip segments.
+            tracks = [snake]
+        elif self._two_rows():
             tracks = [_expand_devs(self._front()), _expand_devs(self._back())]
         else:
-            # Single row: perimeter loop in slot space.
             tracks = [_expand_devs(self._front() + self._back()[::-1])]
+
+        # Each strip is its OWN 1×N track (its segment slots) with its own dot(s), seeded at t=0 and
+        # beat-stepped exactly like the bulbs — so the strip chases itself from the first frame.
+        for dev in self._strip_indices:
+            if dev in disabled:
+                continue
+            strip_slots = self._dev_slot_list(dev)
+            if strip_slots:
+                tracks.append(strip_slots)
+
         tracks = [t for t in tracks if t]
         if not tracks:
             return
@@ -3361,10 +3355,8 @@ class SceneEngine:
         n_all = len(seen)
 
         # Dot count scales with the TOTAL light count (N//8 + 1, no cap), distributed across the
-        # tracks in proportion to their length (≥1 each) — not one-per-row. Each dot is
-        # [position, direction]: evenly spaced for a clean spread, but each track gets its OWN random
-        # rotation offset and each dot a RANDOM direction, so the front/back tracks don't run in
-        # lockstep (the old "two dots one row apart on identical paths") and launches vary.
+        # tracks in proportion to their length (≥1 each). Each track (incl. every strip) gets its OWN
+        # random rotation offset and each dot a RANDOM direction, so no two tracks run in lockstep.
         total = n_all // 8 + 1
         dots = []
         for track in tracks:
@@ -3389,11 +3381,14 @@ class SceneEngine:
                 dot_positions = {p for p, _ in dots[ti]}
                 for ci, slot in enumerate(track):
                     dev = self._slots[slot][0] if slot < len(self._slots) else slot
+                    is_strip_seg = slot < len(self._slots) and self._slots[slot][1] != 0
                     if ci in dot_positions:
                         self._set_slot(slot, hr, hg, hb)       # dot — full, relights even mid-fade
-                    elif e >= 1.0:
-                        self._set_slot(slot, fr, fg, fb)       # settled floor (never black)
-                    else:                                       # still fading prior → floor
+                    elif e >= 1.0 or is_strip_seg:
+                        # Strips snap straight to their (dark) floor — no prior-color fade — so the
+                        # _strip_reset() handoff stays clean; bulbs settle to the floor after the fade.
+                        self._set_slot(slot, fr, fg, fb)
+                    else:                                       # bulbs still fading prior → floor
                         pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
                         self._set_slot(slot, int(pr + (fr - pr) * e),
                                        int(pg + (fg - pg) * e), int(pb + (fb - pb) * e))
@@ -3429,6 +3424,7 @@ class SceneEngine:
 
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
         slots = self._slots
+        self._strip_reset()   # flush each strip dark so the comet hands off instantly (no old-scene drain)
 
         def _dev_of(idx):
             return slots[idx][0] if idx < len(slots) else idx
@@ -3476,6 +3472,8 @@ class SceneEngine:
                     for ci, idx in enumerate(row):
                         if _dev_of(idx) in disabled:
                             continue
+                        if self._slots[idx][1] != 0:
+                            continue   # strip segment — driven as its own comet (_fireworks_strips)
                         x, y = self._cell_slot(idx)
                         d = math.hypot(y - cy, x - cx) / max_d
                         arrival = d * ARRIVAL_SPAN
@@ -3495,6 +3493,7 @@ class SceneEngine:
                         h = (base_h + sweep * d) % 1.0
                         rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                         self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
+                self._fireworks_strips()
                 self._stop.wait(self._frame_dt())
             return
 
@@ -3557,6 +3556,8 @@ class SceneEngine:
                 for ci, idx in enumerate(row):
                     if _dev_of(idx) in disabled:
                         continue
+                    if self._slots[idx][1] != 0:
+                        continue   # strip segment — driven as its own comet (_fireworks_strips)
                     d = abs(self._cell_slot(idx)[0] - center_x) / max_d
                     arrival = d * ARRIVAL_SPAN   # phase at which the shockwave reaches this cell
                     # Commit live_color the moment the shockwave reaches this cell (center→out), so a
@@ -3582,7 +3583,51 @@ class SceneEngine:
                     h = (base_h + sweep * d) % 1.0
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                     self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
+            self._fireworks_strips()
             self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
+
+    # Strip comet during Fireworks: the EXACT mapping chase (its approved look), NOT the beat-synced
+    # burst the bulbs run — a single bright head loops inner→far end at a fixed 6 Hz, each segment held
+    # full for a fixed time then dropped to black. Only the head color differs from mapping: live_color
+    # (the scene's current center color) instead of plain white. Two colors only → 2 packets/frame.
+    STRIP_STEP_S  = 0.167   # head advances one segment this often → 6 Hz, identical to the mapping chase
+    STRIP_TRAIL_S = 0.45    # each segment stays full-bright this long after the head passes, then floor
+
+    def _fireworks_strips(self):
+        """Drive each mapped strip as the EXACT mapping comet, just recolored: a steady 6 Hz head
+        looping inner→far end with a fixed-time bright trail. Only two colors are ever written — the
+        head/trail in live_color (the scene's current center color, where the mapping chase uses white)
+        and a pure-black (0,0,0) floor — so a strip frame is only 2 distinct-color ptReal packets (vs
+        ~15 when it also hue-swept), keeping the H618F MCU from backing up. The head position is derived
+        STATELESSLY from the wall clock: for a segment at travel-position p, find the most recent 6 Hz
+        step when the head sat there and hold it bright for STRIP_TRAIL_S. Renders through _set_slot so
+        brightness (_bri_apply), highlight and the UI mirror still apply."""
+        if not self.real:
+            return
+        strips = {}   # dev -> [(slot_idx, seg), …]
+        for si, (dev, seg) in enumerate(self._slots):
+            if seg == 0:
+                continue
+            ip = self.light_map[dev] if dev < len(self.light_map) else None
+            if ip is None:
+                continue
+            strips.setdefault(dev, []).append((si, seg))
+        if not strips:
+            return
+        t = time.monotonic()
+        cur_step = int(t / self.STRIP_STEP_S)   # which 6 Hz step the head is on right now
+        for dev, cells in strips.items():
+            ip = self.light_map[dev]
+            n = self._strip_n.get(ip, len(cells)) or 1
+            cl = self.live_color
+            for si, seg in cells:
+                p = seg - 1                                   # travel position: inner end (seg 1) leads
+                j = cur_step - ((cur_step - p) % n)           # most recent step index the head sat on p
+                age = t - j * self.STRIP_STEP_S               # time since the head last lit this segment
+                if age < self.STRIP_TRAIL_S:
+                    self._set_slot(si, cl[0], cl[1], cl[2])   # bright dot = scene color (white in mapping)
+                else:
+                    self._set_slot(si, 0, 0, 0, on=False)     # floor OFF (pure black)
 
     def _sparkle_loop(self, r, g, b):
         # A "breathing band" of bright cells rolls around the stage: cells brighten to 70% along an
@@ -3592,16 +3637,22 @@ class SceneEngine:
         # itself stays in the 30–70% band. On 3–4 rows the order is shuffled (random twinkle); on 1–2
         # rows it's the interleaved L↔R sweep. cells_per_tick scales the density on a big stage.
         n = self._n()   # device count — used for speed/density tuning
+        self._strip_reset()   # flush each strip dark so its own band hands off instantly (no old-scene drain)
+
+        # Strip slots are pulled OUT of the stage order and run as their OWN independent band (below),
+        # so each strip breathes its own 1×N sequence from t=0 instead of only lighting when the shared
+        # sweep reaches it.
+        strip_slot_set = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
 
         def build_order(flip):
             if self._multi_row():
-                order = list(range(self._n_slots()))
+                order = [i for i in range(self._n_slots()) if i not in strip_slot_set]
                 random.shuffle(order)
                 return order
             # 1–2 row: interleaved back/front sweep using slot indices
             sr = self._rows_slots()
-            front_s = sr[-1] if sr else []
-            back_s  = sr[0]  if len(sr) >= 2 else []
+            front_s = [s for s in (sr[-1] if sr else []) if s not in strip_slot_set]
+            back_s  = [s for s in (sr[0]  if len(sr) >= 2 else []) if s not in strip_slot_set]
             front_seq = front_s if not flip else front_s[::-1]
             back_seq  = back_s[::-1] if not flip else back_s
             order = []
@@ -3612,23 +3663,53 @@ class SceneEngine:
                     order.append(front_seq[k])
             return order
 
-        order = build_order(False)
-        L = len(order)
-        if L == 0:
+        def make_band(order):
+            """A breathing-band state over `order`: brighten to ~70% lit, then dim to ~30%, forever."""
+            L = len(order)
+            if L == 0:
+                return None
+            hi_count = max(1, int(L * 0.70))
+            lo_count = max(1, int(L * 0.30))
+            if hi_count <= lo_count:
+                hi_count = min(L, lo_count + 1)
+            return {"order": order, "L": L, "hi_count": hi_count, "lo_count": lo_count,
+                    "head": 0, "tail": 0, "lit": 0, "brightening": True}
+
+        # Stage band (strips excluded) + one independent band per strip — a strip is just a 1×N row, so
+        # it runs the SAME breathing sequence, seeded at t=0. The strip's lo(30%) floor maps to DARK via
+        # the strip-aware _bri_apply, so it breathes 0→bright ("dark parts instead of dim").
+        bands = []
+        stage_band = make_band(build_order(False))
+        if stage_band:
+            bands.append(stage_band)
+        for dev in self._strip_indices:
+            sb = make_band(self._dev_slot_list(dev))   # each strip's segment slots, in sweep order
+            if sb:
+                bands.append(sb)
+        if not bands:
             return
-        hi_count = max(1, int(L * 0.70))   # brighten until ~70% are lit, then start dimming
-        lo_count = max(1, int(L * 0.30))   # dim until only ~30% remain lit, then start brightening
-        if hi_count <= lo_count:
-            hi_count = min(L, lo_count + 1)
-        head = 0      # band leading edge — advances while brightening
-        tail = 0      # band trailing edge — advances while dimming
-        lit = 0
-        brightening = True
-        # Prime to the 30% floor so we start from a clean dim base (no prior-scene leftovers) and the
-        # "everything outside the bright band sits at 30%" invariant holds from the first frame.
+
+        # Prime every band's slots to the floor (dark on strips) for a clean base from frame one.
         r0, g0, b0 = self.live_color
-        for i in order:
-            self._set_slot(i, max(1, int(r0 * 0.30)), max(1, int(g0 * 0.30)), max(1, int(b0 * 0.30)))
+        for band in bands:
+            for i in band["order"]:
+                self._set_slot(i, max(1, int(r0 * 0.30)), max(1, int(g0 * 0.30)), max(1, int(b0 * 0.30)))
+
+        def step_band(band, cells_per_tick, hi, lo):
+            # Roll the band forward: brighten the leading edge until ~70% are lit, then dim the trailing
+            # edge until only ~30% remain — flipping the instant a bound is hit (the requested overlap).
+            for _ in range(cells_per_tick):
+                if band["brightening"]:
+                    self._set_slot(band["order"][band["head"] % band["L"]], *hi)
+                    band["head"] += 1; band["lit"] += 1
+                    if band["lit"] >= band["hi_count"]:
+                        band["brightening"] = False
+                else:
+                    self._set_slot(band["order"][band["tail"] % band["L"]], *lo)
+                    band["tail"] += 1; band["lit"] -= 1
+                    if band["lit"] <= band["lo_count"]:
+                        band["brightening"] = True
+
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             hi = (max(1, int(r * 0.70)), max(1, int(g * 0.70)), max(1, int(b * 0.70)))   # bright: 70%
@@ -3637,20 +3718,8 @@ class SceneEngine:
             step_time = self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
             cells_per_tick = self._density(n)
             tick_wait = step_time * cells_per_tick
-            # Roll the breathing band forward: brighten the leading edge until ~70% are lit, then dim
-            # the trailing edge until only ~30% remain — flipping the instant a bound is hit, so near a
-            # transition one tick both turns some on AND dims some off (the requested overlap).
-            for _ in range(cells_per_tick):
-                if brightening:
-                    self._set_slot(order[head % L], *hi)
-                    head += 1; lit += 1
-                    if lit >= hi_count:
-                        brightening = False
-                else:
-                    self._set_slot(order[tail % L], *lo)
-                    tail += 1; lit -= 1
-                    if lit <= lo_count:
-                        brightening = True
+            for band in bands:
+                step_band(band, cells_per_tick, hi, lo)
             self._stop.wait(tick_wait)
 
     def _shift_loop(self, r, g, b):
@@ -3750,9 +3819,25 @@ class SceneEngine:
                 self._next_beat_wait(max(0.03,
                     self.tap.beat_seconds * self.SPEED_BEATS[speed] / self._speed_tier(n)))
 
+    def _disco_hue(self, base_h, variation, cur_hue, full=False):
+        """One disco hue for a slot, kept ≥1/4 of the wheel (~90°) from that slot's previous hue so it
+        never lands on a near-identical color. Bulbs draw from base_h ± variation (loosely tracking the
+        chosen/drifting color); STRIP segments draw a FULL-wheel hue (full=True) so the dense, adjacent
+        segments span the whole spectrum and read just as random as the separated stage bulbs — instead
+        of clustering into the narrow ±variation window around one primary."""
+        hue = base_h
+        for _ in range(20):
+            hue = random.random() if full else (base_h + random.uniform(-variation, variation)) % 1.0
+            if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.25:
+                break
+        return hue
+
     def _disco_loop(self, r, g, b):
         n = self._n_slots()
         light_hues = [None] * n
+        # Strip segments span the FULL wheel (see _disco_hue) so a 15-segment strip isn't a clustered
+        # gradient off one primary; bulbs stay tied to the chosen/drifting base color.
+        strip_slots = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
 
         # Update order: a shuffled permutation so slots change in a quasi-random order, NOT a 1→N
         # sweep. Reshuffled each time every slot has been hit once.
@@ -3768,7 +3853,7 @@ class SceneEngine:
             if self._stop.is_set():
                 return
             for i in order[s:s + ek]:
-                hue = (h0 + random.uniform(-variation, variation)) % 1.0
+                hue = self._disco_hue(h0, variation, None, full=i in strip_slots)
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
                 self._set_slot(i, int(dr * 255), int(dg * 255), int(db * 255))
                 light_hues[i] = hue
@@ -3790,13 +3875,7 @@ class SceneEngine:
                     pos = 0
                 target = order[pos]
                 pos += 1
-                cur_hue = light_hues[target]
-                for _ in range(20):
-                    hue = (h + random.uniform(-variation, variation)) % 1.0
-                    # Force the next color at least ~1/4 of the wheel (~90°) from this slot's
-                    # previous color, so it never lands on a near-identical hue.
-                    if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.25:
-                        break
+                hue = self._disco_hue(h, variation, light_hues[target], full=target in strip_slots)
                 light_hues[target] = hue
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
                 self._set_slot(target, int(dr * 255), int(dg * 255), int(db * 255))
@@ -3910,8 +3989,12 @@ class SceneEngine:
                 self._strip_buf.pop(active_ip, None)   # clear stale scene colors
                 self._strip_mapping_suppress.add(active_ip)   # block flush loop keepalive
 
+        TRAIL_S = 0.45   # hold each segment fully ON this long after the head passes (time-based, so
+                         # the comet stays bright at any chase speed — physical LEDs need ~0.5s to ramp)
+
         def _loop():
             pos = 0
+            last_hit = []   # per-segment monotonic time the head last lit it (None = never)
             while not self._mapping_stop.is_set():
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
@@ -3924,15 +4007,21 @@ class SceneEngine:
                     s.close()
                 if is_strip:
                     seg = max(1, self._mapping_seg)
+                    if len(last_hit) != seg:
+                        last_hit = [None] * seg
                     # The dot runs along the physical segments; flip (_mapping_dir<0) reverses the
                     # travel so the operator can match it to how the strip is physically laid out.
                     # This does NOT move the on-screen arrow (that's positional — see _strip_arrow).
                     order = list(range(seg)) if self._mapping_dir > 0 else list(range(seg - 1, -1, -1))
-                    cols = [(2, 2, 2)] * seg
-                    cols[order[pos % seg]] = (220, 220, 220)
+                    now = time.monotonic()
+                    last_hit[order[pos % seg]] = now
+                    # A segment is full-bright (255) while inside its trail window, else the (2,2,2)
+                    # floor — so at speed the head + a couple of trailing segs glow, a clean comet.
+                    cols = [((255, 255, 255) if (t is not None and now - t < TRAIL_S) else (2, 2, 2))
+                            for t in last_hit]
                     self.strips.segments(active_ip, cols, force=True)
                     pos += 1
-                self._mapping_stop.wait(0.25 if is_strip else 0.6)
+                self._mapping_stop.wait(0.167 if is_strip else 0.6)
 
         self._mapping_thread = threading.Thread(target=_loop, daemon=True)
         self._mapping_thread.start()
