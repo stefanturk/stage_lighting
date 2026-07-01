@@ -1813,6 +1813,74 @@ class SceneEngine:
             with self._strip_lock:
                 self._strip_buf.pop(ip, None)
 
+    def _swell_state(self, color_fn, bounce, seg_per_s, width=3.0, floor=0.0):
+        """Build traveling-swell state: one entry per mapped strip, each a bump that rolls along its
+        1×N segments. `color_fn(pos, n)` gives a segment's FULL-brightness color (hue only — brightness
+        is applied by the swell), so the whole strip is a colored field the bump lights up as it passes;
+        keep color_fn's hue range inside the drift window so the strip never varies more than drift
+        allows. `bounce` rolls end↔end (else wraps one direction), `seg_per_s` is the roll speed
+        (segments/sec), `width` the bump footprint. `floor` (authored 0..1) is the dim resting level the
+        bump tapers to AND leaves behind (0 → fade to true dark behind). Primed once at entry so the strip
+        opens as a dim field. Returns None if no strips (callers skip stepping)."""
+        strips = []
+        for dev in list(self._strip_indices):
+            slots = self._dev_slot_list(dev)
+            if len(slots) > 1:
+                strips.append({"slots": slots, "n": len(slots),
+                               "head": 0.0, "dir": 1.0, "prev_lit": set()})
+        if not strips:
+            return None
+        if self.real and floor > 0:
+            for st in strips:                       # prime the dim resting field (one-time burst)
+                for pos in range(st["n"]):
+                    br, bg, bb = color_fn(pos, st["n"])
+                    self._set_slot(st["slots"][pos], int(br * floor), int(bg * floor), int(bb * floor))
+        return {"strips": strips, "color_fn": color_fn, "bounce": bounce,
+                "seg_per_s": seg_per_s, "half": width / 2.0, "floor": floor}
+
+    def _strip_swell_step(self, state, dt):
+        """Advance every strip's traveling swell and paint ONLY the bump footprint (plus the segment it
+        just vacated). The bump is a raised-cosine SWELL_W wide: center = that segment's color at full
+        value, flanks taper to `floor`. Segment color = state['color_fn'](pos, n) — a drift-bounded
+        colored field. Outside the bump is left as-is (no packets). With floor>0 the just-vacated segment
+        is repainted DIM (so the bump leaves a colored trail refreshed as it rolls; floor==0 → dark
+        behind). Rendered through _set_slot so the strip-aware _bri_apply, highlight and UI mirror all
+        apply. bounce → roll end↔end (Ocean); else wrap one way (Rainbow). ~SWELL_W+1 writes/tick."""
+        if state is None or not self.real:
+            return
+        half = state["half"]
+        bounce = state["bounce"]
+        floor = state["floor"]
+        color_fn = state["color_fn"]
+        step = state["seg_per_s"] * dt
+        for st in state["strips"]:
+            n = st["n"]
+            st["head"] += st["dir"] * step
+            if bounce:
+                if st["head"] >= n - 1:
+                    st["head"], st["dir"] = float(n - 1), -1.0
+                elif st["head"] <= 0:
+                    st["head"], st["dir"] = 0.0, 1.0
+            else:
+                st["head"] %= n
+            head = st["head"]
+            cur = {}
+            for q in range(n):
+                dist = abs(q - head) if bounce else abs(((q - head + n / 2) % n) - n / 2)
+                if half > 0 and dist <= half:
+                    rc = 0.5 + 0.5 * math.cos(math.pi * dist / half)
+                    cur[q] = floor + (1.0 - floor) * rc
+            for q, inten in cur.items():
+                cr, cg, cb = color_fn(q, n)
+                self._set_slot(st["slots"][q], int(cr * inten), int(cg * inten), int(cb * inten))
+            for q in st["prev_lit"] - cur.keys():
+                if floor > 0:
+                    cr, cg, cb = color_fn(q, n)
+                    self._set_slot(st["slots"][q], int(cr * floor), int(cg * floor), int(cb * floor))
+                else:
+                    self._set_slot(st["slots"][q], 0, 0, 0, on=False)
+            st["prev_lit"] = set(cur.keys())
+
     def _strip_flush_loop(self):
         """Steady ~20 Hz coalescing flush: send each strip's latest buffered colors as ONE batched
         per-segment packet. Every tick includes ALL known strips — StripDriver.segments has its own
@@ -2436,6 +2504,19 @@ class SceneEngine:
                 HUE_SPREAD = 0.06   # ±0.03 hue across each row — keep Ocean close to one color
                 DIM_BASE   = 0.30   # minimum brightness fraction — sits on the 30% floor (scales with the min thumb)
                 MAX_V      = 1.0    # ceiling — full brightness (the max fader caps it if you want less)
+                OCEAN_SEG_PER_BEAT = 2.0   # strip swell rolls ~2 segments/beat → a slow wash in and back out
+                # ~10% visible resting floor: the strip _bri_apply renorms authored [0.30..1]→[0..1], so
+                # 0.30 + 0.70*0.10 = 0.37 authored lands at ~10% on the strip (dim, never fully dark).
+                SWELL_FLOOR = self.BRI_REF_MIN + (1 - self.BRI_REF_MIN) * 0.10
+
+                # Strips are pulled OUT of the stage depth/breathe and run their OWN traveling swell (a
+                # bright ocean-colored bump washing along a dim ocean field) from t=0 — see _swell_state.
+                strip_slot_set = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+
+                def _ocean_swell_color(pos, n):
+                    # Ocean's swell rides the single live ocean color (which the drift thread walks over
+                    # time); no per-segment hue spread — Ocean stays close to one color, as before.
+                    return self.live_color
 
                 if self._multi_row():
                     # Continuous depth gradient: a smooth brightness ramp front→back that slides
@@ -2454,6 +2535,8 @@ class SceneEngine:
                             n_r = max(len(row) - 1, 1)
                             row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase + off))
                             for ci, light in enumerate(row):
+                                if light in self._strip_indices:
+                                    continue   # hold strips dark through entry; their swell primes below
                                 hue = (h + (ci / n_r - 0.5) * spread) % 1.0
                                 r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                                 if 0 <= light < len(target):
@@ -2471,6 +2554,8 @@ class SceneEngine:
                             n_r = max(len(row) - 1, 1)
                             row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase + off))
                             for ci, slot in enumerate(row):
+                                if slot in strip_slot_set:
+                                    continue   # strips run their own swell, not the depth gradient
                                 hue = (h + (ci / n_r - 0.5) * spread) % 1.0
                                 r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                                 out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
@@ -2481,18 +2566,25 @@ class SceneEngine:
                     self._crossfade_in(_depth_frame(r0, g0, b0, 0.0, HUE_SPREAD))
                     if self.drift_amount > 0:
                         self._restart_drift()
+                    self._strip_reset()   # snap strips dark before their own swell hands off (no old-scene drain)
+                    swell = self._swell_state(_ocean_swell_color, bounce=True,
+                                              seg_per_s=OCEAN_SEG_PER_BEAT, floor=SWELL_FLOOR)
                     phase = 0.0
                     prev_t = time.time()
                     while not self._stop.is_set() and self._is_current():
                         now = time.time()
+                        dt = now - prev_t
                         speed = self.scene_speeds.get('backfront', 1)
                         beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
-                        phase = (phase + (now - prev_t) / beat_s) % 1.0
+                        phase = (phase + dt / beat_s) % 1.0
                         prev_t = now
                         rv, gv, bv = self.live_color
                         spread = 0.05 + self.drift_amount * 0.15
                         for slot, rgb in _depth_frame_slots(rv, gv, bv, phase, spread).items():
                             self._set_slot(slot, *rgb)
+                        if swell:
+                            swell["seg_per_s"] = OCEAN_SEG_PER_BEAT / beat_s
+                            self._strip_swell_step(swell, dt)
                         time.sleep(self._frame_dt())
                     return
 
@@ -2512,11 +2604,11 @@ class SceneEngine:
                     h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
                     target = [(0, 0, 0)] * self._n()
                     for light, r2, g2, b2 in _spread_colors(back, h, s, v, DIM_BASE):
-                        if 0 <= light < len(target):
+                        if 0 <= light < len(target) and light not in self._strip_indices:
                             target[light] = (r2, g2, b2)
                     for light, r2, g2, b2 in _spread_colors(front, h, s, v, 1.0):
-                        if 0 <= light < len(target):
-                            target[light] = (r2, g2, b2)   # front overrides on a 1-row stage
+                        if 0 <= light < len(target) and light not in self._strip_indices:
+                            target[light] = (r2, g2, b2)   # front overrides on a 1-row stage; strips held dark
                     return target
 
                 # Pause drift so the whole crossfade lands on one coherent color.
@@ -2525,20 +2617,24 @@ class SceneEngine:
                 self._crossfade_in(_rest_frame(r0, g0, b0))
                 if self.drift_amount > 0:
                     self._restart_drift()
+                self._strip_reset()   # snap strips dark before their own swell hands off
+                swell = self._swell_state(_ocean_swell_color, bounce=True,
+                                          seg_per_s=OCEAN_SEG_PER_BEAT, floor=SWELL_FLOOR)
 
                 # Smooth sine-wave oscillation: front and back trade brightness
                 # continuously. phase=0 → front full, back dim; phase=0.5 → swap.
                 # Uses slot rows so strip segments get individual hue/brightness values.
                 sr = self._rows_slots()
-                front_slots = sr[-1] if sr else []
-                back_slots  = sr[0]  if len(sr) >= 2 else front_slots
+                front_slots = [s for s in (sr[-1] if sr else []) if s not in strip_slot_set]
+                back_slots  = [s for s in (sr[0]  if len(sr) >= 2 else (sr[-1] if sr else [])) if s not in strip_slot_set]
                 phase = 0.0
                 prev_t = time.time()
                 while not self._stop.is_set() and self._is_current():
                     now = time.time()
+                    dt = now - prev_t
                     speed = self.scene_speeds.get('backfront', 1)
                     beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
-                    phase = (phase + (now - prev_t) / beat_s) % 1.0
+                    phase = (phase + dt / beat_s) % 1.0
                     prev_t = now
 
                     rv, gv, bv = self.live_color
@@ -2555,6 +2651,9 @@ class SceneEngine:
                             row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * (phase + stagger) + row_offset))
                             r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                             self._set_slot(slot, int(r2 * 255), int(g2 * 255), int(b2 * 255))
+                    if swell:
+                        swell["seg_per_s"] = OCEAN_SEG_PER_BEAT / beat_s
+                        self._strip_swell_step(swell, dt)
                     time.sleep(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
         elif name == "pulse":
@@ -2920,6 +3019,13 @@ class SceneEngine:
         # byte the original flat/multi rainbow — the proven-rig safety contract.
         n = self._n_slots()
         start_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        # Strips are pulled OUT of the diagonal field and run their OWN traveling swell — one bright
+        # bump rolling along the strip whose color cycles the wheel in lockstep with the stage rainbow.
+        strip_slot_set = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+        RAINBOW_SWELL_REF = 12.0   # segments the swell rolls per roam period → tracks the WAVE_ROAM speed
+        # ~10% visible resting floor (see Ocean note): the strip holds a DIM rainbow field and the bright
+        # bump rolls through it, repainting the dim colors behind it as it goes.
+        SWELL_FLOOR = self.BRI_REF_MIN + (1 - self.BRI_REF_MIN) * 0.10
         # The SPEED buttons (slow→fast) drive BOTH the hue-change rate (SPEED_RAINBOW) AND how fast
         # the BRIGHT WAVE roams across the stage (WAVE_ROAM_S, indexed by the same speed). So one
         # "speed" control makes the whole rainbow move faster — the drift slider stays plain color
@@ -2938,6 +3044,10 @@ class SceneEngine:
         Rn = self.row_layout if multi else 1
         SPREAD = 0.85 if multi else 0.22
         max_d = max((C - 1) + (Rn - 1), 1)
+        # Drift gates the color range for EVERYONE (bulbs + strip), like Disco: the rainbow only spans
+        # start_h ± variation, so it's a subtle color wave at low drift and a full wheel only at drift 1.
+        # Re-read live in the loop; light_rgb/_swell_color close over it.
+        variation = 0.1 + self.drift_amount * 0.4
 
         def light_rgb(i, phase, wp):
             if multi:
@@ -2947,7 +3057,7 @@ class SceneEngine:
             else:
                 light_phase = (phase + i / max(n, 1) * SPREAD) % 1.0
                 x = i / max(n - 1, 1)
-            hue = (start_h + light_phase) % 1.0
+            hue = (start_h + variation * math.sin(2 * math.pi * light_phase)) % 1.0
             rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
             dist = abs(x - wp)
             wb = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
@@ -2955,19 +3065,31 @@ class SceneEngine:
             value = min_v + (1.0 - min_v) * wb
             return (int(rv * 255 * value), int(gv * 255 * value), int(bv * 255 * value))
 
-        # Crossfade entry (device space — strips fill to segment 1's color during the fade, then the
-        # loop takes over per-segment): freeze the prior stage and melt it into the phase=0 frame.
+        # Crossfade entry (device space): freeze the prior stage and melt it into the phase=0 frame.
+        # Strips are held DARK through the crossfade (their swell primes its own dim field right after),
+        # so the strip doesn't flash "mostly on" during entry and then back off when the swell takes over.
         target = []
         for dev in range(self._n()):
-            if dev < len(self.light_map) and self.light_map[dev] is None:
+            if (dev < len(self.light_map) and self.light_map[dev] is None) or dev in self._strip_indices:
                 target.append((0, 0, 0))
             else:
                 target.append(light_rgb(self._dev_anchor.get(dev, dev), 0.0, 0.0))
         self._crossfade_in(target)
         if self._stop.is_set():
             return
+        self._strip_reset()   # ensure strips are clean, then prime the swell's dim field below
 
         phase = 0.0
+
+        def _swell_color(pos, n):
+            # drift-bounded rainbow field: each segment's hue oscillates within start_h ± variation (full
+            # wheel only at drift 1) and slides with phase, so the bright bump repaints a bounded colored
+            # field as it rolls. `variation`/`phase` read live from the enclosing scope each call.
+            hue = (start_h + variation * math.sin(2 * math.pi * (pos / max(n, 1) + phase))) % 1.0
+            rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+            return (int(rv * 255), int(gv * 255), int(bv * 255))
+
+        swell = self._swell_state(_swell_color, bounce=False, seg_per_s=1.0, floor=SWELL_FLOOR)
         prev_t = time.time()
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('rainbow', 1)
@@ -2975,6 +3097,7 @@ class SceneEngine:
             now = time.time()
             dt = now - prev_t
             phase = (phase + dt / cycle_s) % 1.0
+            variation = 0.1 + self.drift_amount * 0.4   # live drift → color range for bulbs + strip
             prev_t = now
 
             # Roam speed from the SPEED button: slow button → slow roam, fast button → fast roam.
@@ -2986,7 +3109,13 @@ class SceneEngine:
                 wave_pos = 0.0; wave_dir = 1.0
 
             for i in range(n):
+                if i in strip_slot_set:
+                    continue   # strips run their own swell below, not the diagonal field
                 self._set_slot(i, *light_rgb(i, phase, wave_pos))
+
+            if swell:
+                swell["seg_per_s"] = RAINBOW_SWELL_REF / sweep_s
+                self._strip_swell_step(swell, dt)
 
             self._stop.wait(self.RAINBOW_STEP)
 
@@ -3819,25 +3948,56 @@ class SceneEngine:
                 self._next_beat_wait(max(0.03,
                     self.tap.beat_seconds * self.SPEED_BEATS[speed] / self._speed_tier(n)))
 
-    def _disco_hue(self, base_h, variation, cur_hue, full=False):
-        """One disco hue for a slot, kept ≥1/4 of the wheel (~90°) from that slot's previous hue so it
-        never lands on a near-identical color. Bulbs draw from base_h ± variation (loosely tracking the
-        chosen/drifting color); STRIP segments draw a FULL-wheel hue (full=True) so the dense, adjacent
-        segments span the whole spectrum and read just as random as the separated stage bulbs — instead
-        of clustering into the narrow ±variation window around one primary."""
-        hue = base_h
-        for _ in range(20):
-            hue = random.random() if full else (base_h + random.uniform(-variation, variation)) % 1.0
-            if cur_hue is None or min(abs(hue - cur_hue), 1.0 - abs(hue - cur_hue)) > 0.25:
-                break
-        return hue
+    @staticmethod
+    def _hue_gap(hue, avoid):
+        """Smallest circular distance from `hue` to any hue in `avoid` (1.0 if none)."""
+        if not avoid:
+            return 1.0
+        return min(min(abs(hue - a), 1.0 - abs(hue - a)) for a in avoid)
+
+    def _disco_hue(self, base_h, variation, avoid, spread=False):
+        """One disco hue drawn from base_h ± variation — the SAME drift-limited palette for bulbs and
+        strips, so turning drift down narrows both. `avoid` is hues to stay away from: a slot's own
+        previous hue, plus (for strip segments) its neighbours' current hues. Bulbs (spread=False) take
+        the first candidate ≥1/4 of the wheel (~90°) from `avoid`, else the farthest tried. Strip
+        segments (spread=True) always take the candidate FARTHEST from `avoid`, so adjacent segments
+        don't cluster and a dense strip reads as varied as scattered bulbs — WITHOUT widening its
+        palette past what drift allows."""
+        best, best_gap = base_h, -1.0
+        for _ in range(24):
+            hue = (base_h + random.uniform(-variation, variation)) % 1.0
+            gap = self._hue_gap(hue, avoid)
+            if not spread and gap > 0.25:
+                return hue
+            if gap > best_gap:
+                best, best_gap = hue, gap
+        return best
 
     def _disco_loop(self, r, g, b):
         n = self._n_slots()
         light_hues = [None] * n
-        # Strip segments span the FULL wheel (see _disco_hue) so a 15-segment strip isn't a clustered
-        # gradient off one primary; bulbs stay tied to the chosen/drifting base color.
-        strip_slots = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+        # Strip segments draw from the same drift palette as bulbs but are pushed apart from their
+        # neighbours (see _disco_hue), so a 15-segment strip looks as random as the scattered bulbs
+        # instead of a clustered gradient — while still only using the colours drift allows.
+        strip_slots = set()
+        strip_neighbors = {}
+        for dev in self._strip_indices:
+            segs = self._dev_slot_list(dev)
+            for k, s in enumerate(segs):
+                strip_slots.add(s)
+                nb = []
+                if k > 0:
+                    nb.append(segs[k - 1])
+                if k < len(segs) - 1:
+                    nb.append(segs[k + 1])
+                strip_neighbors[s] = nb
+
+        def _hue_for(slot, base):
+            if slot in strip_slots:
+                avoid = [light_hues[slot]] + [light_hues[nb] for nb in strip_neighbors[slot]]
+                return self._disco_hue(base, variation, [a for a in avoid if a is not None], spread=True)
+            prev = light_hues[slot]
+            return self._disco_hue(base, variation, [prev] if prev is not None else [])
 
         # Update order: a shuffled permutation so slots change in a quasi-random order, NOT a 1→N
         # sweep. Reshuffled each time every slot has been hit once.
@@ -3853,7 +4013,7 @@ class SceneEngine:
             if self._stop.is_set():
                 return
             for i in order[s:s + ek]:
-                hue = self._disco_hue(h0, variation, None, full=i in strip_slots)
+                hue = _hue_for(i, h0)
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
                 self._set_slot(i, int(dr * 255), int(dg * 255), int(db * 255))
                 light_hues[i] = hue
@@ -3875,7 +4035,7 @@ class SceneEngine:
                     pos = 0
                 target = order[pos]
                 pos += 1
-                hue = self._disco_hue(h, variation, light_hues[target], full=target in strip_slots)
+                hue = _hue_for(target, h)
                 light_hues[target] = hue
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
                 self._set_slot(target, int(dr * 255), int(dg * 255), int(db * 255))
