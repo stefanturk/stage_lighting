@@ -289,6 +289,15 @@ class StripDriver:
             if seg and 0 <= i < len(seg):
                 seg[i] = None
 
+    def invalidate(self, ip):
+        """Forget all cached per-segment / whole-device state for an ip so the next send repaints
+        it from scratch. Used when a strip stops being driven per-segment (single-light mode) so a
+        later return to strip mode can't be silently skipped by a stale dirty cache."""
+        with self._lock:
+            self._last_seg.pop(ip, None)
+            self._last_fill.pop(ip, None)
+            self._last_t.pop(ip, None)
+
     def brightness(self, ip, value=100):
         """Set strip master brightness (0–100) via the standard JSON API, independently of
         color/segment state. Called on keepalive so the strip's firmware brightness is always
@@ -1673,12 +1682,21 @@ class SceneEngine:
 
     def _resolve_seg_counts(self):
         """(Re)compute each mapped index's segment count from its SKU and refresh the strip set.
-        Called after mapping and after scans. Defaults to a flood (1) for anything unrecognized."""
+        Called after mapping and after scans. Defaults to a flood (1) for anything unrecognized.
+
+        A SKU listed in settings' sku_single_light ("single light mode") is forced to 1 even
+        though it's physically a strip: that collapses its grid slots back to one cell and drops
+        it from _strip_indices, so every scene renders + drives it as one whole-device color (a
+        colorwc via GoveeDriver lights the entire strip that color — same command StripDriver.fill
+        uses). Because this only rebuilds the slot table, toggling it takes effect live mid-show
+        with no remap."""
         counts, strips = {}, set()
+        single = set(load_settings().get("sku_single_light", []))
         for idx, ip in enumerate(self.light_map):
             if ip is None:
                 continue
-            n = device_segments(_last_scan_devices.get(ip, ""))
+            sku = _last_scan_devices.get(ip, "")
+            n = 1 if sku in single else device_segments(sku)
             counts[idx] = n
             if n > 1:
                 strips.add(idx)
@@ -1724,6 +1742,27 @@ class SceneEngine:
         self._dev_anchor = anchor
         self._strip_n = strip_n
         self._dev_slot_lists = dev_lists   # device_idx -> [slot_idx, ...] in segment order
+        # Drop any strip that is no longer rendered per-segment (e.g. flipped to single-light mode):
+        # the flush loop drives EVERY ip that still has a buffer, so a stale buffer would keep
+        # repainting the physical strip per-segment and fight the new whole-device color, leaving it
+        # "stuck" in multi. Purging here (and invalidating the driver's per-segment cache) lets the
+        # colorwc flood path take over cleanly. A device coming back to strip mode repaints fresh.
+        dropped = []
+        with self._strip_lock:
+            for ip in [ip for ip in self._strip_buf if ip not in strip_n]:
+                self._strip_buf.pop(ip, None)
+                self._strip_dirty.discard(ip)
+                self._strip_next_send.pop(ip, None)
+                self._strip_heal_pos.pop(ip, None)
+                self.strips.invalidate(ip)
+                dropped.append(ip)
+        # Snap each just-dropped strip to a single whole-device color right now, so it can't freeze
+        # on its last per-segment frame if the running scene doesn't repaint that cell immediately.
+        # The next flood frame (GoveeDriver colorwc) refines it; both paths are colorwc, no conflict.
+        if self.real and dropped:
+            r, g, b = self.live_color
+            for ip in dropped:
+                self.strips.fill(ip, r, g, b, on=True, force=True)
 
     def _n_slots(self):
         # Falls back to device space before the slot table is first built (e.g. the pre-map idle
@@ -4234,6 +4273,27 @@ class SceneEngine:
         self._mapping_dirs[self._mapping_current] = new_dir
         self._light_mapping_bulb(self._mapping_current)
 
+    def _mapping_current_sku(self):
+        """SKU of the device currently being placed (empty when not mapping / out of range)."""
+        if not self._mapping_active or self._mapping_current >= len(self._mapping_ips):
+            return ""
+        return _last_scan_devices.get(self._mapping_ips[self._mapping_current], "")
+
+    def set_mapping_single_light(self, on):
+        """Toggle single-light mode for the SKU of the device being placed — i.e. treat every strip
+        of this type as one whole-device light. Persists to sku_single_light and re-resolves live so
+        the change (and the strip-controls checkbox) reflects immediately, no remap needed."""
+        sku = self._mapping_current_sku()
+        if not sku:
+            return
+        cur = set(load_settings().get("sku_single_light", []))
+        if on:
+            cur.add(sku)
+        else:
+            cur.discard(sku)
+        save_settings_keys(sku_single_light=sorted(cur))
+        self._resolve_seg_counts()
+
     def set_mapping_segments(self, delta=None, value=None):
         """Adjust the in-progress strip's segment count live (the operator bumps it until the
         traveling dot reaches the strip's real end). Records it in the per-bulb store so the chase
@@ -4705,6 +4765,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # (the key itself is never sent back to the browser).
                             "sku_segments": s.get("sku_segments", {}),
                             "seed_segments": SKU_SEGMENTS,
+                            # SKUs the user has collapsed to a single whole-device light
+                            # ("single light mode") even though they're physically strips.
+                            "sku_single_light": s.get("sku_single_light", []),
                             "govee_api_key_set": bool(s.get("govee_api_key"))})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
@@ -4800,6 +4863,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "is_strip": engine._mapping_active and engine._mapping_seg > 1,
                         "direction": engine._mapping_dir,
                         "segments": engine._mapping_seg,
+                        # The current device's SKU + whether that type is in single-light mode, so
+                        # the mapping overlay can offer the same "single light" toggle (applies to
+                        # every strip of this type) alongside Flip ⇄.
+                        "sku": engine._mapping_current_sku(),
+                        "single_light": engine._mapping_current_sku() in
+                                        set(load_settings().get("sku_single_light", [])),
                     },
                 })
             else:
@@ -4849,14 +4918,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
-                if any(k in body for k in ("sku_segments", "govee_api_key")):
+                if any(k in body for k in ("sku_segments", "govee_api_key", "sku_single_light")):
                     # Plug-and-play segment discovery: manual per-SKU count override (the offline
                     # path — read the count off the Govee app, type it once, learned for that SKU)
                     # and the optional Govee Developer API key for zero-touch cloud auto-discovery.
+                    # sku_single_light is the per-SKU "treat this strip as one light" toggle.
                     try:
                         data = json.loads(SETTINGS_PATH.read_text())
                     except (FileNotFoundError, json.JSONDecodeError):
                         data = {}
+                    if "sku_single_light" in body and isinstance(body["sku_single_light"], list):
+                        # SKUs to collapse to a single whole-device light. Deduped, non-empty.
+                        data["sku_single_light"] = sorted({
+                            str(s) for s in body["sku_single_light"] if str(s).strip()})
                     if "sku_segments" in body and isinstance(body["sku_segments"], dict):
                         seg = dict(data.get("sku_segments", {}))
                         for k, v in body["sku_segments"].items():
@@ -4962,6 +5036,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length)) if length else {}
                 engine.set_mapping_segments(delta=body.get("delta"), value=body.get("value"))
                 self._json({"ok": True, "segments": engine._mapping_seg})
+            elif self.path == "/mapping/single_light":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                engine.set_mapping_single_light(bool(body.get("on")))
+                self._json({"ok": True, "single_light": engine._mapping_current_sku() in
+                            set(load_settings().get("sku_single_light", []))})
             elif self.path == "/mapping/undo":
                 engine.undo_mapping()
                 self._json({"ok": True})

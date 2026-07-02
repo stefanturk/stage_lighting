@@ -712,7 +712,7 @@
       border: 1px solid #333;
       border-radius: 12px;
       padding: 20px;
-      width: min(340px, 90vw);
+      width: min(440px, 92vw);
       max-height: 80vh;
       overflow-y: auto;
     }
@@ -778,6 +778,19 @@
     }
     .device-seg-val { font-size: 12px; color: #4a9; font-weight: 600; }
     .device-seg-unit { font-size: 10px; color: #666; }
+    /* Single-light toggle: only shown for strips (multi-segment devices). Checked = drive the
+       whole strip as one color instead of per-segment. Applies live on change, no remap. */
+    .device-single {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+      cursor: pointer;
+      font-size: 10px;
+      color: #888;
+      white-space: nowrap;
+    }
+    .device-single input { accent-color: #4a9; }
     .device-ips {
       font-size: 10px;
       color: #555;
@@ -970,6 +983,16 @@
       -webkit-tap-highlight-color: transparent;
     }
     .strip-controls button:active { background: #1f2e40; }
+    .strip-single {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: #bcd;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .strip-single input { accent-color: #4a9; }
     /* ── Mapping footer toolbar ── */
     .mapping-footer {
       position: absolute;
@@ -1315,6 +1338,9 @@
     <div id="strip-controls" class="strip-controls hidden">
       <span class="strip-controls-label">light strip:</span>
       <button type="button" onclick="mappingFlip()">Flip ⇄</button>
+      <label class="strip-single" title="Treat every strip of this type as one whole-device light">
+        <input type="checkbox" id="strip-single-check" onchange="mappingSingleLight(this.checked)">single light
+      </label>
     </div>
     <!-- Grid config step: shown between scan and assign -->
     <div id="grid-config-panel" class="grid-config-panel hidden">
@@ -2509,9 +2535,14 @@
     document.getElementById('mapping-simulate-btn').classList.add('hidden');
     closeGridConfig();
 
-    // Strip controls: show Flip ⇄ only when placing a multi-zone device.
+    // Strip controls: show Flip ⇄ + single-light toggle only when placing a multi-zone device.
     const stripCtl = document.getElementById('strip-controls');
     stripCtl.classList.toggle('hidden', !mapping.is_strip);
+    // Reflect this type's current single-light state (don't clobber it while the user is toggling).
+    const singleChk = document.getElementById('strip-single-check');
+    if (singleChk && document.activeElement !== singleChk) {
+      singleChk.checked = !!mapping.single_light;
+    }
 
     const { current, total, assigned_positions } = mapping;
     const n = mapping.grid_size > 0 ? mapping.grid_size : total;
@@ -2662,6 +2693,16 @@
     fetch('/mapping/flip', { method: 'POST' }).catch(() => {});
   }
 
+  // Toggle single-light mode for the strip type being placed — applies live to every strip of
+  // this type (server re-resolves the slot table, no remap).
+  function mappingSingleLight(on) {
+    fetch('/mapping/single_light', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on: !!on }),
+    }).catch(() => {});
+  }
+
   function mappingRescan() {
     // "Search Again" abandons a virtual-stage setup too: clear simulateMode so the poll's
     // simulate early-return stops swallowing the fresh scan state (otherwise the overlay
@@ -2719,6 +2760,7 @@
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
       const seedSeg = setResp.seed_segments || {};
+      const singleLight = new Set(setResp.sku_single_light || []);
       document.getElementById('govee-api-key').value = '';
       document.getElementById('govee-api-key').placeholder = setResp.govee_api_key_set
         ? 'key saved — leave blank to keep it' : 'paste a Govee API key (optional)';
@@ -2740,6 +2782,7 @@
         const qty = bySku[sku].length;
         const name = savedNames[sku] || SKU_NAMES[sku] || '';
         const seg = learnedSeg[sku] ?? seedSeg[sku] ?? 1;
+        const single = singleLight.has(sku);
         return `<div class="device-item">
           <label class="device-check">
             <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
@@ -2749,11 +2792,30 @@
                  value="${escAttr(name)}" placeholder="name this type…">
           ${seg > 1 ? `<span class="device-seg"><span class="device-seg-val">${seg}</span><span class="device-seg-unit"> segs</span></span>` : ''}
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
+          ${seg > 1 ? `<label class="device-single" title="Drive the whole strip as one color instead of per-segment"><input type="checkbox" class="single-light-check" data-sku="${sku}" ${single ? 'checked' : ''} onchange="applySingleLight()">single light</label>` : ''}
         </div>`;
       }).join('');
     } catch (e) {
       list.innerHTML = '<div class="device-filter-empty">Failed to load devices.</div>';
     }
+  }
+
+  // Collect the current single-light toggles as a SKU list. Shared by the live apply-on-toggle
+  // handler and the Save button.
+  function collectSingleLight() {
+    return [...document.querySelectorAll('#device-filter-list .single-light-check')]
+      .filter(c => c.checked).map(c => c.dataset.sku);
+  }
+
+  // Apply single-light mode the moment a toggle changes — the server just rebuilds the slot table
+  // (no remap), so a strip collapses to / expands from one light live mid-show. Applying on change
+  // (not only on Save) means the change sticks even if the user backs out with Cancel.
+  async function applySingleLight() {
+    await fetch('/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sku_single_light: collectSingleLight() }),
+    }).catch(() => {});
   }
 
   async function saveDeviceFilter() {
@@ -2768,7 +2830,7 @@
       const v = inp.value.trim();
       if (v) sku_names[inp.dataset.sku] = v;
     }
-    const body = { sku_whitelist: whitelist, sku_names };
+    const body = { sku_whitelist: whitelist, sku_names, sku_single_light: collectSingleLight() };
     // Only send the API key when the user actually typed one (blank keeps the saved key).
     const key = document.getElementById('govee-api-key').value.trim();
     if (key) body.govee_api_key = key;
