@@ -1875,37 +1875,6 @@ class SceneEngine:
                 self._strip_buf[ip] = [(0, 0, 0)] * self._strip_n.get(ip, 1)
                 self._strip_dirty.add(ip)
 
-    def _strip_blocks(self, k=4):
-        """Partition each mapped strip's segments into k contiguous blocks (lists of slots). A block is
-        painted as ONE color (all its segments equal — see _strip_paint_blocks), so the flush batches the
-        whole strip to at most k distinct-colour packets no matter how busy the effect looks. This is how
-        Rainbow/Ocean stay cheap: ≤k colours that FLOW through fixed blocks instead of a per-segment
-        gradient repainted every frame. Returns [{'blocks': [[slot,...], ...], 'k': kk}, ...] or None."""
-        strips = []
-        for dev in list(self._strip_indices):
-            slots = self._dev_slot_list(dev)
-            n = len(slots)
-            if n <= 1:
-                continue
-            kk = min(k, n)
-            blocks = [slots[b * n // kk:(b + 1) * n // kk] for b in range(kk)]
-            strips.append({"blocks": blocks, "k": kk})
-        return strips or None
-
-    def _strip_paint_blocks(self, blocks, color_of):
-        """Paint every strip's blocks: block b (of k) gets the single colour color_of(b, k) → every
-        segment in the block. Rendered through _set_slot so the strip-aware _bri_apply, highlight and UI
-        mirror all still apply. Because a block is one colour, the flush sends ≤k packets/strip. No-op
-        without strips or hardware — callers throttle how often they call this (~10 Hz)."""
-        if not blocks or not self.real:
-            return
-        for st in blocks:
-            kk = st["k"]
-            for b, blk in enumerate(st["blocks"]):
-                cr, cg, cb = color_of(b, kk)
-                for s in blk:
-                    self._set_slot(s, int(cr), int(cg), int(cb))
-
     def _strip_flush_loop(self):
         """Steady ~20 Hz streaming flush: send each strip's latest buffered colors as ONE whole-strip
         razer frame. StripDriver.frame skips unchanged frames (with a KEEPALIVE_S idempotent refresh
@@ -2270,6 +2239,14 @@ class SceneEngine:
         elapsed = time.time() - (self.phase_origin - self.beat_latency)
         return int(elapsed // beat_s)
 
+    def _beat_frac(self, beat_s):
+        """Fractional progress (0..1) through the current beat-grid slot — the sub-beat companion
+        to _beat_index, for smoothly interpolating motion between beat-quantized steps."""
+        if beat_s <= 0:
+            return 0.0
+        elapsed = time.time() - (self.phase_origin - self.beat_latency)
+        return (elapsed / beat_s) % 1.0
+
     def _next_beat_wait(self, beat_s):
         """Wait until the next multiple of beat_s from phase_origin.
         Exits early if the scene stops or the speed for the current scene changes."""
@@ -2520,86 +2497,57 @@ class SceneEngine:
             def _ocean_thread():
                 front = self._front()
                 back  = self._back() or self._front()
-                HUE_SPREAD = 0.06   # ±0.03 hue across each row — keep Ocean close to one color
+                HUE_SPREAD = 0.10   # base per-column hue spread; wave height adds a small extra shift
                 DIM_BASE   = 0.30   # minimum brightness fraction — sits on the 30% floor (scales with the min thumb)
                 MAX_V      = 1.0    # ceiling — full brightness (the max fader caps it if you want less)
-                # Resting wash floor: _bri_apply renorms authored [0.30..1]→[0..1], so 0.30+0.70*0.45
-                # authored lands at ~45% visible — off-wave blocks stay a dim wash, never fully dark.
-                WAVE_FLOOR = self.BRI_REF_MIN + (1 - self.BRI_REF_MIN) * 0.45
+                swing = MAX_V - DIM_BASE
 
-                # Strips are pulled OUT of the stage depth/breathe and run their OWN cheap render: 4 colour
-                # blocks with a brightness wave washing across them in the live ocean color (≤4 packets/
-                # repaint instead of ~15/frame — see _strip_blocks). Bounces end-to-end like the old swell.
-                strip_slot_set = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
-                OCEAN_BLOCK_PER_BEAT = 1.0   # wave center moves ~1 block/beat → a slow wash in and back out
-                blocks = self._strip_blocks(4)
-                ostrip = {"head": 0.0, "dir": 1.0, "last_paint": 0.0}
+                def _wave(x, t):
+                    # Three traveling components at different wavelength/speed/amplitude, summed —
+                    # reads as real chop riding a slow swell instead of one metronomic sine pulse.
+                    # Amplitudes sum to 1.0 so the result is always in [-1, 1]. Coefficients are all
+                    # multiples of 0.05 so t can wrap every 20.0 with zero phase discontinuity.
+                    h  = 0.55 * math.sin(2 * math.pi * (1.0 * x - 0.60 * t))
+                    h += 0.30 * math.sin(2 * math.pi * (1.8 * x - 1.05 * t) + 1.7)
+                    h += 0.15 * math.sin(2 * math.pi * (3.1 * x - 0.35 * t) + 4.1)
+                    return h
 
-                def _ocean_strip_step(dt, beat_s):
-                    # Advance a brightness-wave center across the blocks (bounce end↔end), then repaint at
-                    # ≤10 Hz. Each block = live ocean color scaled by a raised-cosine of its distance from
-                    # the center; WAVE_FLOOR keeps off-wave blocks a dim wash. live_color read live so drift
-                    # walks it, exactly as the old swell did — just at 4-block granularity.
-                    if not blocks:
-                        return
-                    kk = blocks[0]["k"]
-                    half = max(kk / 2.0, 1.0)
-                    ostrip["head"] += ostrip["dir"] * (OCEAN_BLOCK_PER_BEAT / beat_s) * dt
-                    if ostrip["head"] >= kk - 1:
-                        ostrip["head"], ostrip["dir"] = float(kk - 1), -1.0
-                    elif ostrip["head"] <= 0:
-                        ostrip["head"], ostrip["dir"] = 0.0, 1.0
-                    now2 = time.monotonic()
-                    if now2 - ostrip["last_paint"] < 0.1:
-                        return
-                    ostrip["last_paint"] = now2
-                    head = ostrip["head"]
-                    rv, gv, bv = self.live_color
-                    def _ocean_block(b, k):
-                        rc = 0.5 + 0.5 * math.cos(math.pi * min(abs(b - head), half) / half)
-                        inten = WAVE_FLOOR + (1.0 - WAVE_FLOOR) * rc
-                        return (rv * inten, gv * inten, bv * inten)
-                    self._strip_paint_blocks(blocks, _ocean_block)
-
+                # Strip segments are ordinary render slots with real (x, y) coords, so they flow
+                # through the same wave field as bulbs — no separate strip render path. Razer
+                # streaming made per-segment repaint free (the old 4-block hack is gone).
                 if self._multi_row():
-                    # Continuous depth gradient: a smooth brightness ramp front→back that slides
-                    # through all rows as one piece (each row phase-offset by its depth, spanning
-                    # half a cycle so it reads as a sliding gradient, not a hard front/back swap).
+                    # A rolling wave along the depth axis: each row samples _wave at its own depth
+                    # position, so a crest visibly travels from the back row to the front (and a strip
+                    # mounted along that axis continues the same wavefront through its segments).
                     rows = self._rows()
                     Rn = len(rows)
 
-                    def _depth_frame(rv, gv, bv, phase, spread):
+                    def _depth_frame(rv, gv, bv, t, spread):
                         h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
-                        swing = MAX_V - DIM_BASE
                         target = [(0, 0, 0)] * self._n()
                         for ri, row in enumerate(rows):
-                            df = ri / max(Rn - 1, 1)          # 0 = backmost row … 1 = frontmost
-                            off = (df - 0.5) * math.pi        # depth gradient that slides with phase
+                            x = ri / max(Rn - 1, 1)          # 0 = backmost row … 1 = frontmost
                             n_r = max(len(row) - 1, 1)
-                            row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase + off))
+                            hh = _wave(x, t)
+                            row_v = DIM_BASE + swing * (0.5 + 0.5 * hh)
                             for ci, light in enumerate(row):
-                                if light in self._strip_indices:
-                                    continue   # hold strips dark through entry; their block wave paints below
-                                hue = (h + (ci / n_r - 0.5) * spread) % 1.0
+                                hue = (h + (ci / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
                                 r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                                 if 0 <= light < len(target):
                                     target[light] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                         return target
 
-                    def _depth_frame_slots(rv, gv, bv, phase, spread):
+                    def _depth_frame_slots(rv, gv, bv, t, spread):
                         h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
-                        swing = MAX_V - DIM_BASE
                         sr = self._rows_slots()
                         out = {}
                         for ri, row in enumerate(sr):
-                            df = ri / max(len(sr) - 1, 1)
-                            off = (df - 0.5) * math.pi
+                            x = ri / max(len(sr) - 1, 1)
                             n_r = max(len(row) - 1, 1)
-                            row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * phase + off))
+                            hh = _wave(x, t)
+                            row_v = DIM_BASE + swing * (0.5 + 0.5 * hh)
                             for ci, slot in enumerate(row):
-                                if slot in strip_slot_set:
-                                    continue   # strips run their own block wave, not the depth gradient
-                                hue = (h + (ci / n_r - 0.5) * spread) % 1.0
+                                hue = (h + (ci / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
                                 r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                                 out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                         return out
@@ -2609,45 +2557,40 @@ class SceneEngine:
                     self._crossfade_in(_depth_frame(r0, g0, b0, 0.0, HUE_SPREAD))
                     if self.drift_amount > 0:
                         self._restart_drift()
-                    self._strip_reset()   # snap strips dark before their own block wave hands off
-                    phase = 0.0
+                    self._strip_reset()   # clean handoff into the wave loop below
+                    wave_t = 0.0
                     prev_t = time.time()
                     while not self._stop.is_set() and self._is_current():
                         now = time.time()
                         dt = now - prev_t
                         speed = self.scene_speeds.get('backfront', 1)
                         beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
-                        phase = (phase + dt / beat_s) % 1.0
+                        wave_t = (wave_t + dt / beat_s) % 20.0
                         prev_t = now
                         rv, gv, bv = self.live_color
                         spread = 0.05 + self.drift_amount * 0.15
-                        for slot, rgb in _depth_frame_slots(rv, gv, bv, phase, spread).items():
+                        for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread).items():
                             self._set_slot(slot, *rgb)
-                        _ocean_strip_step(dt, beat_s)
                         time.sleep(self._frame_dt())
                     return
 
-                def _spread_colors(row, h, s, v, v_scale):
-                    n_r = max(len(row) - 1, 1)
-                    out = []
-                    for idx, light in enumerate(row):
-                        hue = (h + (idx / n_r - 0.5) * HUE_SPREAD) % 1.0
-                        r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * v_scale)
-                        out.append((light, int(r2 * 255), int(g2 * 255), int(b2 * 255)))
-                    return out
+                # 1–2 rows: back and front sample the same wave field at two fixed depth positions,
+                # so they still "trade" brightness as the wave passes through, but with the organic
+                # multi-component shape above instead of a fixed quarter-cycle sine offset.
+                X_BACK, X_FRONT = 0.15, 0.85
 
-                # Crossfade entry — Ocean is a smooth wave, so instead of a staccato back-then-front
-                # cascade we freeze the prior stage and melt it into the oscillation's phase=0 rest
-                # frame (back row dim, front row full) over ~2 beats → seamless hand-off into the loop.
                 def _rest_frame(r, g, b):
                     h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
                     target = [(0, 0, 0)] * self._n()
-                    for light, r2, g2, b2 in _spread_colors(back, h, s, v, DIM_BASE):
-                        if 0 <= light < len(target) and light not in self._strip_indices:
-                            target[light] = (r2, g2, b2)
-                    for light, r2, g2, b2 in _spread_colors(front, h, s, v, 1.0):
-                        if 0 <= light < len(target) and light not in self._strip_indices:
-                            target[light] = (r2, g2, b2)   # front overrides on a 1-row stage; strips held dark
+                    for row, x_row in ((back, X_BACK), (front, X_FRONT)):
+                        n_r = max(len(row) - 1, 1)
+                        hh = _wave(x_row, 0.0)
+                        row_v = DIM_BASE + swing * (0.5 + 0.5 * hh)
+                        for ci, light in enumerate(row):
+                            hue = (h + (ci / n_r - 0.5) * HUE_SPREAD + hh * HUE_SPREAD * 0.5) % 1.0
+                            r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
+                            if 0 <= light < len(target):
+                                target[light] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                     return target
 
                 # Pause drift so the whole crossfade lands on one coherent color.
@@ -2656,39 +2599,34 @@ class SceneEngine:
                 self._crossfade_in(_rest_frame(r0, g0, b0))
                 if self.drift_amount > 0:
                     self._restart_drift()
-                self._strip_reset()   # snap strips dark before their own block wave hands off
+                self._strip_reset()   # clean handoff into the wave loop below
 
-                # Smooth sine-wave oscillation: front and back trade brightness
-                # continuously. phase=0 → front full, back dim; phase=0.5 → swap.
-                # Uses slot rows so strip segments get individual hue/brightness values.
                 sr = self._rows_slots()
-                front_slots = [s for s in (sr[-1] if sr else []) if s not in strip_slot_set]
-                back_slots  = [s for s in (sr[0]  if len(sr) >= 2 else (sr[-1] if sr else [])) if s not in strip_slot_set]
-                phase = 0.0
+                front_slots = sr[-1] if sr else []
+                back_slots  = sr[0] if len(sr) >= 2 else (sr[-1] if sr else [])
+                wave_t = 0.0
                 prev_t = time.time()
                 while not self._stop.is_set() and self._is_current():
                     now = time.time()
                     dt = now - prev_t
                     speed = self.scene_speeds.get('backfront', 1)
                     beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
-                    phase = (phase + dt / beat_s) % 1.0
+                    wave_t = (wave_t + dt / beat_s) % 20.0
                     prev_t = now
 
                     rv, gv, bv = self.live_color
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
-                    swing = MAX_V - DIM_BASE
-
                     spread = 0.05 + self.drift_amount * 0.15
-                    for row, row_offset in ((front_slots, math.pi / 2), (back_slots, -math.pi / 2)):
+                    for row, x_row in ((front_slots, X_FRONT), (back_slots, X_BACK)):
                         n_r = max(len(row) - 1, 1)
                         for si, slot in enumerate(row):
-                            hue = (h + (si / n_r - 0.5) * spread) % 1.0
-                            # Small per-slot phase stagger breaks up synchronized pulsing
-                            stagger = (si / n_r - 0.5) * 0.10
-                            row_v = DIM_BASE + swing * (0.5 + 0.5 * math.sin(2 * math.pi * (phase + stagger) + row_offset))
+                            # Small per-slot spatial jitter breaks up synchronized pulsing
+                            stagger = (si / n_r - 0.5) * 0.08
+                            hh = _wave(x_row + stagger, wave_t)
+                            row_v = DIM_BASE + swing * (0.5 + 0.5 * hh)
+                            hue = (h + (si / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
                             r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * row_v)
                             self._set_slot(slot, int(r2 * 255), int(g2 * 255), int(b2 * 255))
-                    _ocean_strip_step(dt, beat_s)
                     time.sleep(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
         elif name == "pulse":
@@ -3054,10 +2992,9 @@ class SceneEngine:
         # byte the original flat/multi rainbow — the proven-rig safety contract.
         n = self._n_slots()
         start_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-        # Strips are pulled OUT of the diagonal field and run their OWN cheap render: 4 fixed colour
-        # blocks whose drift-bounded hues FLOW along the strip in lockstep with the stage rainbow's phase
-        # (≤4 packets/repaint instead of ~15/frame — see _strip_blocks / _strip_paint_blocks).
-        strip_slot_set = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+        # Strip segments are ordinary render slots with real (x, y) coords (_cell_slot / _strip_coords),
+        # so they flow through light_rgb() below exactly like a flood — no separate strip path needed.
+        # Razer streaming made per-segment repaint free, so the old 4-block hack (see git history) is gone.
         # The SPEED buttons (slow→fast) drive BOTH the hue-change rate (SPEED_RAINBOW) AND how fast
         # the BRIGHT WAVE roams across the stage (WAVE_ROAM_S, indexed by the same speed). So one
         # "speed" control makes the whole rainbow move faster — the drift slider stays plain color
@@ -3109,18 +3046,9 @@ class SceneEngine:
         self._crossfade_in(target)
         if self._stop.is_set():
             return
-        self._strip_reset()   # clear strips, then run their own 4-block rainbow below
+        self._strip_reset()   # clear strips for a clean handoff into the field loop below
 
         phase = 0.0
-
-        blocks = self._strip_blocks(4)          # ≤4 colours; hues flow through fixed blocks
-        def _rainbow_block(b, kk):
-            # drift-bounded hue that slides with `phase` (read live each call), offset per block so
-            # neighbours differ → a 4-band rainbow that flows along the strip. Full value; _bri_apply dims.
-            hue = (start_h + variation * math.sin(2 * math.pi * (phase + b / kk))) % 1.0
-            rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-            return (rv * 255, gv * 255, bv * 255)
-        last_block_paint = 0.0
         prev_t = time.time()
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('rainbow', 1)
@@ -3140,13 +3068,7 @@ class SceneEngine:
                 wave_pos = 0.0; wave_dir = 1.0
 
             for i in range(n):
-                if i in strip_slot_set:
-                    continue   # strips run their own block wave below, not the diagonal field
                 self._set_slot(i, *light_rgb(i, phase, wave_pos))
-
-            if blocks and (now - last_block_paint) >= 0.1:   # ~10 Hz strip repaint → ≤~40 pkt/s
-                last_block_paint = now
-                self._strip_paint_blocks(blocks, _rainbow_block)
 
             self._stop.wait(self.RAINBOW_STEP)
 
@@ -3338,7 +3260,9 @@ class SceneEngine:
                 self._set_slot(slot, rv, gv, bv)
             self._entry_wait(step_t)
 
-        step = n  # ping-pong starts at full-color position (boundary=n)
+        pos_f = float(n)   # continuous position, starts at full-color (== old step=n)
+        prev_cyc = pos_f % period
+        prev_t = time.time()
 
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('split', 1)
@@ -3347,26 +3271,45 @@ class SceneEngine:
             # 8 or 100 slots. Floor keeps it from outrunning the send cap. ≤15 slots → unchanged.
             beat_s = max(0.03, self.tap.beat_seconds * self.SPEED_SPLIT[speed] / self._speed_tier(n))
 
+            now = time.time()
+            dt = now - prev_t
+            prev_t = now
+            pos_f += dt / beat_s   # continuous "steps" per beat_s seconds — same wall-clock rate as before
+
+            cyc = pos_f % period
             # At each full-cycle boundary (all dim): pick up the new color AND re-pick the
             # starting corner, so every cycle the U-turn can begin at a different corner.
-            pos = step % period
-            if pos == 0:
+            if cyc < prev_cyc:
                 rv, gv, bv = self.live_color
                 dev_track = self._split_corner_track(prev=dev_track)
                 all_lights = _expand(dev_track)
+                n = len(all_lights)
+                period = 2 * n
+                bulb_sec = {idx: self._faded_complement((rv, gv, bv)) for idx in all_lights}
+                cyc = pos_f % period
+            prev_cyc = cyc
 
-            boundary = pos if pos <= n else period - pos
+            boundary = cyc if cyc <= n else period - cyc
             sec = self._faded_complement((rv, gv, bv))   # complement of the CURRENT primary
+            b_int = int(boundary)
+            b_frac = boundary - b_int
 
             for j, light_idx in enumerate(all_lights):
-                if j < boundary:
+                if j < b_int:
                     self._set_slot(light_idx, rv, gv, bv)
                     bulb_sec[light_idx] = sec   # overwritten by primary → adopt new complement
+                elif j == b_int:
+                    # Anti-alias the wipe edge: blend primary/secondary by the fractional position
+                    # instead of a hard per-segment snap — this is what makes the wipe glide.
+                    s_r, s_g, s_b = bulb_sec.get(light_idx, sec)
+                    self._set_slot(light_idx,
+                        int(s_r + (rv - s_r) * b_frac),
+                        int(s_g + (gv - s_g) * b_frac),
+                        int(s_b + (bv - s_b) * b_frac))
                 else:
                     self._set_slot(light_idx, *bulb_sec.get(light_idx, sec))
 
-            step += 1
-            self._next_beat_wait(beat_s)
+            self._stop.wait(self._frame_dt())
 
     def _pulse_loop(self, r, g, b):
         # Authored so that through a FULL-range brightness window (bri_min=0, bri_max=1) the lights
@@ -3450,15 +3393,22 @@ class SceneEngine:
                 if b[1] < 0:   # the leading dot is backing into it → send it forward
                     b[1] = 1
 
+    TAIL_LEN   = 5      # cells behind a dot's head that still glow (comet tail length)
+    TAIL_DECAY = 0.55   # per-cell brightness falloff along the tail
+
     def _chase_loop(self, r, g, b):
-        # A bright DOT runs over a dim 30%-floor background with NO tail. The dot color tracks
-        # live_color (picks up drift/color changes) and is value-maxed to FULL brightness so it's
-        # always a crisp point regardless of how dim the chosen color is. Dot COUNT scales with the
-        # total light count (N//8 + 1, no cap); dots stay spread via proximity repulsion (_disperse)
-        # rather than random reversals. ON ENTRY the dots START CHASING IMMEDIATELY while the non-dot
-        # cells fade from their prior color down to the floor over ~2 beats — a dot relights a cell to
-        # full as it passes, then the cell resumes dimming. The render runs at frame rate; dots STEP
-        # on the beat grid (_beat_index). 3–4 rows ride one boustrophedon snake; 1–2 rows use tracks.
+        # A bright DOT runs over a dim 30%-floor background with a decaying COMET TAIL behind it. The
+        # dot color tracks live_color (picks up drift/color changes) and is value-maxed to FULL
+        # brightness so it's always a crisp point regardless of how dim the chosen color is. The head
+        # position is continuous (interpolated between beat steps via _beat_frac), so motion glides
+        # instead of jumping cell-to-cell. Dot COUNT scales with the total light count (N//8 + 1, no
+        # cap); dots stay spread via proximity repulsion (_disperse) as a floor, PLUS per-dot random
+        # speed jitter and an occasional random direction flip (see the spawn/step comments below) so
+        # multi-dot tracks don't settle into a fixed bouncing pattern. ON ENTRY the dots START CHASING
+        # IMMEDIATELY while the non-dot cells fade from their prior color down to the floor over ~2
+        # beats — a dot relights a cell to full as it passes, then the cell resumes dimming. The
+        # render runs at frame rate; dots STEP on the beat grid (_beat_index). 3–4 rows ride one
+        # boustrophedon snake; 1–2 rows use tracks.
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
         self._strip_reset()   # flush each strip dark so its own chase hands off instantly (no old-scene drain)
 
@@ -3516,14 +3466,17 @@ class SceneEngine:
 
         # Dot count scales with the TOTAL light count (N//8 + 1, no cap), distributed across the
         # tracks in proportion to their length (≥1 each). Each track (incl. every strip) gets its OWN
-        # random rotation offset and each dot a RANDOM direction, so no two tracks run in lockstep.
+        # random rotation offset and each dot a RANDOM direction AND speed jitter, so no two tracks
+        # (or dots) run in lockstep. [pos, dir, speed_mult] — speed_mult is re-rolled on every beat
+        # step and a small per-beat chance flips direction outright, on top of _disperse's collision
+        # floor, so multi-dot tracks don't settle into a fixed bouncing pattern.
         total = n_all // 8 + 1
         dots = []
         for track in tracks:
             Dt = min(len(track), max(1, round(total * len(track) / max(1, n_all))))
             off = random.randrange(len(track))
-            dots.append([[((len(track) * k) // Dt + off) % len(track), random.choice([1, -1])]
-                         for k in range(Dt)])
+            dots.append([[((len(track) * k) // Dt + off) % len(track), random.choice([1, -1]),
+                          random.uniform(0.75, 1.25)] for k in range(Dt)])
         prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
         for slot in range(len(self._slots)):
             if slot not in seen:
@@ -3532,32 +3485,54 @@ class SceneEngine:
         t0 = time.monotonic()
         last_beat = self._beat_index(self.tap.beat_seconds *
                                      self.SPEED_CHASE[self.scene_speeds.get('chase', 1)])
+        FLIP_PROB = 0.08   # per-beat chance a dot flips direction on its own (not just on collision)
         while not self._stop.is_set() and self._is_current():
             e = 1.0 if fade_dur <= 0 else min(1.0, (time.monotonic() - t0) / fade_dur)
             e = e * e * (3 - 2 * e)                 # smoothstep ease for the background fade-in
             hr, hg, hb = dot_rgb()
             fr, fg, fb = floor_rgb()
+            beat_s = self.tap.beat_seconds * self.SPEED_CHASE[self.scene_speeds.get('chase', 1)]
+            frac = self._beat_frac(beat_s)
             for ti, track in enumerate(tracks):
-                dot_positions = {p for p, _ in dots[ti]}
+                L = len(track)
+                # Continuous head position: glides from d[0] toward d[0]+d[1] over this beat, at the
+                # dot's own jittered speed (clamped so a fast dot arrives early and holds, never
+                # overshoots past the next beat step).
+                heads = [((d[0] + d[1] * min(1.0, frac * d[2])) % L, d[1]) for d in dots[ti]]
                 for ci, slot in enumerate(track):
                     dev = self._slots[slot][0] if slot < len(self._slots) else slot
                     is_strip_seg = slot < len(self._slots) and self._slots[slot][1] != 0
-                    if ci in dot_positions:
-                        self._set_slot(slot, hr, hg, hb)       # dot — full, relights even mid-fade
+                    factor = 0.0
+                    for head, dirn in heads:
+                        k = (dirn * (head - ci)) % L   # cells behind this dot's head along its travel
+                        if k < self.TAIL_LEN:
+                            factor = max(factor, self.TAIL_DECAY ** k)
+                    if factor >= 0.999:
+                        self._set_slot(slot, hr, hg, hb)       # dot head — full, relights even mid-fade
                     elif e >= 1.0 or is_strip_seg:
                         # Strips snap straight to their (dark) floor — no prior-color fade — so the
                         # _strip_reset() handoff stays clean; bulbs settle to the floor after the fade.
-                        self._set_slot(slot, fr, fg, fb)
-                    else:                                       # bulbs still fading prior → floor
+                        br = fr + (hr - fr) * factor
+                        bg = fg + (hg - fg) * factor
+                        bb = fb + (hb - fb) * factor
+                        self._set_slot(slot, int(br), int(bg), int(bb))
+                    else:                                       # bulbs still fading prior → floor, tail on top
                         pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
-                        self._set_slot(slot, int(pr + (fr - pr) * e),
-                                       int(pg + (fg - pg) * e), int(pb + (fb - pb) * e))
-            beat_s = self.tap.beat_seconds * self.SPEED_CHASE[self.scene_speeds.get('chase', 1)]
+                        br = pr + (fr - pr) * e
+                        bg = pg + (fg - pg) * e
+                        bb = pb + (fb - pb) * e
+                        br += (hr - br) * factor
+                        bg += (hg - bg) * factor
+                        bb += (hb - bb) * factor
+                        self._set_slot(slot, int(br), int(bg), int(bb))
             bi = self._beat_index(beat_s)
             for _ in range(min(4, max(0, bi - last_beat))):   # step on each beat boundary crossed
                 for ti, track in enumerate(tracks):
                     for d in dots[ti]:
                         d[0] = (d[0] + d[1]) % len(track)
+                        if random.random() < FLIP_PROB:
+                            d[1] *= -1
+                        d[2] = random.uniform(0.75, 1.25)
                     self._disperse(dots[ti], len(track))
             last_beat = bi
             self._stop.wait(self._frame_dt())
@@ -3584,7 +3559,8 @@ class SceneEngine:
 
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
         slots = self._slots
-        self._strip_reset()   # flush each strip dark so the comet hands off instantly (no old-scene drain)
+        self._strip_reset()   # flush each strip dark so the comets hand off instantly (no old-scene drain)
+        self._fw_comets = {}   # dev -> comet pool state for _fireworks_strips, fresh each scene entry
 
         def _dev_of(idx):
             return slots[idx][0] if idx < len(slots) else idx
@@ -3746,22 +3722,24 @@ class SceneEngine:
             self._fireworks_strips()
             self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
-    # Strip comet during Fireworks: the EXACT mapping chase (its approved look), NOT the beat-synced
-    # burst the bulbs run — a single bright head loops inner→far end at a fixed 6 Hz, each segment held
-    # full for a fixed time then dropped to black. Only the head color differs from mapping: live_color
-    # (the scene's current center color) instead of plain white. Two colors only → 2 packets/frame.
-    STRIP_STEP_S  = 0.167   # head advances one segment this often → 6 Hz, identical to the mapping chase
-    STRIP_TRAIL_S = 0.45    # each segment stays full-bright this long after the head passes, then floor
+    # Strip comets during Fireworks: several short comets fly concurrently in random directions,
+    # spawning and dying independently, instead of one metronomic head looping the strip end-to-end.
+    # Each comet's bright head shares the scene's live_color (so a burst still reads as ONE color
+    # event, matching the bulb shockwave); each comet's TAIL gets its own drift-bounded random hue,
+    # rolled once at spawn, so tails vary while heads stay unified.
+    STRIP_COMET_SPEED   = (4.0, 9.0)   # cells/sec, randomized per comet
+    STRIP_COMET_TAIL_LEN = 6           # cells of decaying tail behind each head
+    STRIP_COMET_DECAY   = 0.6          # per-cell brightness falloff along the tail
+    STRIP_COMET_MAX     = 6            # concurrent comets per strip, spawn stalls above this
 
     def _fireworks_strips(self):
-        """Drive each mapped strip as the EXACT mapping comet, just recolored: a steady 6 Hz head
-        looping inner→far end with a fixed-time bright trail. Only two colors are ever written — the
-        head/trail in live_color (the scene's current center color, where the mapping chase uses white)
-        and a pure-black (0,0,0) floor — so a strip frame is only 2 distinct-color ptReal packets (vs
-        ~15 when it also hue-swept), keeping the H618F MCU from backing up. The head position is derived
-        STATELESSLY from the wall clock: for a segment at travel-position p, find the most recent 6 Hz
-        step when the head sat there and hold it bright for STRIP_TRAIL_S. Renders through _set_slot so
-        brightness (_bri_apply), highlight and the UI mirror still apply."""
+        """Drive each mapped strip as a pool of independent comets (see class comment above). Spawn
+        timing is randomized (exponential inter-arrival) and scaled by the scene's burst tempo
+        (spread_s) so comet density still tracks the beat like the bulb shockwave. Position is a
+        continuous float (not a wall-clock-quantized step) so motion glides, and each tail cell is
+        anti-aliased by blending across the two nearest integer segments. Renders through _set_slot so
+        brightness (_bri_apply), highlight and the UI mirror still apply. State lives in
+        self._fw_comets (dev -> pool), reset fresh each scene entry by _fireworks_loop."""
         if not self.real:
             return
         strips = {}   # dev -> [(slot_idx, seg), …]
@@ -3775,19 +3753,64 @@ class SceneEngine:
         if not strips:
             return
         t = time.monotonic()
-        cur_step = int(t / self.STRIP_STEP_S)   # which 6 Hz step the head is on right now
+        speed = self.scene_speeds.get('fireworks', 1)
+        spread_s = self.tap.beat_seconds * self.SPEED_EXPLODE[speed]
+        spawn_rate = 2.5 / max(0.2, spread_s)   # comets/sec per strip — tracks the burst tempo
+        variation = 0.1 + self.drift_amount * 0.4
+        hr, hg, hb = self.live_color
+        base_h, _, _ = colorsys.rgb_to_hsv(hr / 255, hg / 255, hb / 255)
+        pools = self._fw_comets
+
         for dev, cells in strips.items():
             ip = self.light_map[dev]
             n = self._strip_n.get(ip, len(cells)) or 1
-            cl = self.live_color
+            pool = pools.setdefault(dev, {"list": [], "last_t": t, "next_spawn": t})
+            dt = max(0.0, min(0.25, t - pool["last_t"]))
+            pool["last_t"] = t
+
+            while pool["next_spawn"] <= t and len(pool["list"]) < self.STRIP_COMET_MAX:
+                hue = (base_h + variation * math.sin(2 * math.pi * random.random())) % 1.0
+                tr, tg, tb = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
+                pool["list"].append({
+                    "pos": random.uniform(0, max(0, n - 1)),
+                    "dir": random.choice((1, -1)),
+                    "speed": random.uniform(*self.STRIP_COMET_SPEED),
+                    "tail_rgb": (tr * 255, tg * 255, tb * 255),
+                })
+                pool["next_spawn"] = t + random.expovariate(spawn_rate)
+
+            pad = self.STRIP_COMET_TAIL_LEN + 1
+            alive = []
+            for c in pool["list"]:
+                c["pos"] += c["dir"] * c["speed"] * dt
+                if -pad <= c["pos"] <= (n - 1) + pad:
+                    alive.append(c)
+            pool["list"] = alive
+
+            seg_val = [0.0] * n
+            seg_col = [(0, 0, 0)] * n
+            for c in pool["list"]:
+                tr, tg, tb = c["tail_rgb"]
+                for k in range(self.STRIP_COMET_TAIL_LEN + 1):
+                    p = c["pos"] - c["dir"] * k
+                    base_factor = 1.0 if k == 0 else self.STRIP_COMET_DECAY ** k
+                    s0 = math.floor(p)
+                    frac = p - s0
+                    col = (hr, hg, hb) if k == 0 else (tr, tg, tb)
+                    for s, w in ((int(s0), 1.0 - frac), (int(s0) + 1, frac)):
+                        if 0 <= s < n:
+                            val = base_factor * w
+                            if val > seg_val[s]:
+                                seg_val[s] = val
+                                seg_col[s] = col
+
             for si, seg in cells:
-                p = seg - 1                                   # travel position: inner end (seg 1) leads
-                j = cur_step - ((cur_step - p) % n)           # most recent step index the head sat on p
-                age = t - j * self.STRIP_STEP_S               # time since the head last lit this segment
-                if age < self.STRIP_TRAIL_S:
-                    self._set_slot(si, cl[0], cl[1], cl[2])   # bright dot = scene color (white in mapping)
+                v = seg_val[seg - 1]
+                if v <= 0.02:
+                    self._set_slot(si, 0, 0, 0, on=False)
                 else:
-                    self._set_slot(si, 0, 0, 0, on=False)     # floor OFF (pure black)
+                    cr, cg, cb = seg_col[seg - 1]
+                    self._set_slot(si, int(cr * v), int(cg * v), int(cb * v))
 
     def _sparkle_loop(self, r, g, b):
         # A "breathing band" of bright cells rolls around the stage: cells brighten to 70% along an
@@ -3824,16 +3847,16 @@ class SceneEngine:
             return order
 
         def make_band(order):
-            """A breathing-band state over `order`: brighten to ~70% lit, then dim to ~30%, forever."""
+            """A breathing-band state over `order`: head/tail are CONTINUOUS floats (not integer
+            steps) so the band's leading and trailing edges both fade smoothly instead of snapping
+            cell-to-cell — "grows and shrinks continuously" in both directions."""
             L = len(order)
             if L == 0:
                 return None
-            hi_count = max(1, int(L * 0.70))
-            lo_count = max(1, int(L * 0.30))
-            if hi_count <= lo_count:
-                hi_count = min(L, lo_count + 1)
-            return {"order": order, "L": L, "hi_count": hi_count, "lo_count": lo_count,
-                    "head": 0, "tail": 0, "lit": 0, "brightening": True}
+            hi_len = L * 0.70
+            lo_len = max(0.5, L * 0.30)
+            return {"order": order, "L": L, "hi_len": hi_len, "lo_len": lo_len,
+                    "head": 0.0, "tail": 0.0, "brightening": True}
 
         # Stage band (strips excluded) + one independent band per strip — a strip is just a 1×N row, so
         # it runs the SAME breathing sequence, seeded at t=0. The strip's lo(30%) floor maps to DARK via
@@ -3855,32 +3878,50 @@ class SceneEngine:
             for i in band["order"]:
                 self._set_slot(i, max(1, int(r0 * 0.30)), max(1, int(g0 * 0.30)), max(1, int(b0 * 0.30)))
 
-        def step_band(band, cells_per_tick, hi, lo):
-            # Roll the band forward: brighten the leading edge until ~70% are lit, then dim the trailing
-            # edge until only ~30% remain — flipping the instant a bound is hit (the requested overlap).
-            for _ in range(cells_per_tick):
-                if band["brightening"]:
-                    self._set_slot(band["order"][band["head"] % band["L"]], *hi)
-                    band["head"] += 1; band["lit"] += 1
-                    if band["lit"] >= band["hi_count"]:
-                        band["brightening"] = False
-                else:
-                    self._set_slot(band["order"][band["tail"] % band["L"]], *lo)
-                    band["tail"] += 1; band["lit"] -= 1
-                    if band["lit"] <= band["lo_count"]:
-                        band["brightening"] = True
+        EDGE_W = max(1.0, self._density(n) * 1.5)   # cells over which each edge fades — scales with density
 
+        def render_band(band, rate, dt, hi, lo):
+            # Advance the band (grow the head while brightening, then shrink from the tail once it
+            # hits hi_len, forever) and repaint every cell in `order` each frame — cheap now that
+            # razer streaming makes per-segment repaint free. A cell's brightness is a smooth function
+            # of its distance to the NEAREST edge (soft ramp within EDGE_W cells of either the tail or
+            # the head), so both the growing and shrinking edges fade continuously instead of popping.
+            if band["brightening"]:
+                band["head"] += rate * dt
+                if band["head"] - band["tail"] >= band["hi_len"]:
+                    band["brightening"] = False
+            else:
+                band["tail"] += rate * dt
+                if band["head"] - band["tail"] <= band["lo_len"]:
+                    band["brightening"] = True
+            L = band["L"]
+            tail_pos = band["tail"] % L
+            lit_len = band["head"] - band["tail"]
+            for ci, slot in enumerate(band["order"]):
+                d = (ci - tail_pos) % L
+                if d > lit_len:
+                    self._set_slot(slot, *lo)
+                    continue
+                edge = min(d, lit_len - d, EDGE_W) / EDGE_W
+                edge = max(0.0, min(1.0, edge))
+                self._set_slot(slot, int(lo[0] + (hi[0] - lo[0]) * edge),
+                               int(lo[1] + (hi[1] - lo[1]) * edge),
+                               int(lo[2] + (hi[2] - lo[2]) * edge))
+
+        prev_t = time.time()
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             hi = (max(1, int(r * 0.70)), max(1, int(g * 0.70)), max(1, int(b * 0.70)))   # bright: 70%
             lo = (max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30)))   # dim:   30%
             speed = self.scene_speeds.get('sparkle', 1)
             step_time = self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
-            cells_per_tick = self._density(n)
-            tick_wait = step_time * cells_per_tick
+            rate = 1.0 / step_time   # cells/sec the band's active edge advances
+            now = time.time()
+            dt = now - prev_t
+            prev_t = now
             for band in bands:
-                step_band(band, cells_per_tick, hi, lo)
-            self._stop.wait(tick_wait)
+                render_band(band, rate, dt, hi, lo)
+            self._stop.wait(self._frame_dt())
 
     def _shift_loop(self, r, g, b):
         front = self._front()
