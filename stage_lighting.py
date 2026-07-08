@@ -183,50 +183,54 @@ class GoveeDriver:
 
 
 class StripDriver:
-    """Per-segment AND whole-device color for Govee RGBIC strips over LAN. Per-segment uses the
-    opcode `33 05 15 01 | R G B | 00*5 | <7-byte LE segment bitmask> | XOR` (proven on H618F-class
-    strips; bitmask addresses up to 56 segments). Keyed by IP — one instance drives every strip.
+    """Per-segment AND whole-device color for Govee RGBIC strips over LAN. Keyed by IP — one
+    instance drives every strip.
 
-    A frame's segments are batched by DISTINCT color into a single ptReal (one packet sets many
-    segments to the same color), dirty-tracked per segment (only changed segments are re-sent).
+    Per-segment uses RAZER STREAMING (DreamView/Chroma mode): activate once, then each UDP packet
+    carries the WHOLE strip as one raw RGB frame (`BB 00 FA B0 00 <count> <r,g,b × count> <XOR>`,
+    base64 in a `razer` cmd). Frames are replace-latest — the firmware renders the newest frame and
+    a dropped packet self-heals on the next one. HARDWARE-PROVEN on the H618F at 40 FPS (2026-07-07).
+    The old `ptReal 33 05 15 01` opcode path was removed: the MCU services those from a tiny buffer
+    and silently DROPS commands under burst (measured: 60-opcode burst lost its final marker), which
+    was the root cause of the multi-segment lag/desync.
+
     A whole-device `fill` is the universal fallback (one colorwc/frame) used by every non-segment
-    scene. Every send is try/except-wrapped: a strip error can never take down the show."""
+    scene — never send colorwc while razer mode is active (unknown interaction); exit razer first
+    (razer_exit). Every send is try/except-wrapped: a strip error can never take down the show."""
     PORT = 4003
-    MIN_SEND_S = 0.07   # rate-cap for fill() only; segments() is uncapped (flush loop 50ms = throttle)
-    KEEPALIVE_S = 1.0   # re-send an unchanged whole-device fill at most this often (heals drops)
+    MIN_SEND_S = 0.07   # rate-cap for fill() only; frame() paces itself (flush loop 50ms = throttle)
+    KEEPALIVE_S = 1.0   # re-send an unchanged fill/frame at most this often (heals drops)
+    RAZER_REARM_S = 3.0  # re-send razer activation this often — a power-cycled strip drops out of
+                         # streaming mode and would otherwise ignore frames until a mode change
+    RAZER_ON_PT = "uwABsQEK"    # BB 00 01 B1 01 0A — enter streaming mode
+    RAZER_OFF_PT = "uwABsQAL"   # BB 00 01 B1 00 0B — leave streaming mode
 
     def __init__(self):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._lock = threading.Lock()
-        self._last_seg = {}    # ip -> [(r,g,b)|None per segment] last sent (None = cache invalid)
+        self._last_frame = {}  # ip -> [(r,g,b) per segment] last razer frame sent
         self._last_fill = {}   # ip -> (r,g,b,on) last whole-device color
         self._last_t = {}      # ip -> monotonic time of last actual send
+        self._razer_t = {}     # ip -> monotonic time razer activation was last sent
 
-    @staticmethod
-    def _finish(b):
-        c = 0
-        for x in b:
-            c ^= x
-        return bytes(list(b) + [0] * (19 - len(b)) + [c])
-
-    @classmethod
-    def seg_packet(cls, r, g, b, segs):
-        """One per-segment opcode painting every segment number in `segs` (1-based) the given RGB."""
-        m = 0
-        for s in segs:
-            m |= 1 << (s - 1)
-        return cls._finish([0x33, 0x05, 0x15, 0x01, int(r), int(g), int(b),
-                            0, 0, 0, 0, 0] + list(m.to_bytes(7, "little")))
-
-    def _send_pt(self, ip, cmds):
-        if not cmds:
-            return
-        msg = {"msg": {"cmd": "ptReal", "data": {
-            "command": [base64.b64encode(c).decode() for c in cmds]}}}
+    def _send_razer(self, ip, pt_b64):
+        msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
         try:
-            self._sock.sendto(json.dumps(msg).encode(), (ip, self.PORT))
+            self._sock.sendto(msg, (ip, self.PORT))
         except OSError:
             pass
+
+    @staticmethod
+    def frame_packet(colors):
+        """One razer frame: the whole strip's colors in a single packet (LedFx 'pre_dreams' header)."""
+        pkt = [0xBB, 0x00, 0xFA, 0xB0, 0x00, len(colors)]
+        for (r, g, b) in colors:
+            pkt += [int(r) & 0xFF, int(g) & 0xFF, int(b) & 0xFF]
+        c = 0
+        for x in pkt:
+            c ^= x
+        pkt.append(c)
+        return bytes(pkt)
 
     def fill(self, ip, r, g, b, on=True, force=False):
         """Whole-device single color (the universal fallback). on=False → near-black (keeps the
@@ -252,64 +256,65 @@ class StripDriver:
             except OSError:
                 return
             self._last_fill[ip] = (r, g, b, on)
-            self._last_seg[ip] = None   # a whole-device fill invalidates the per-segment cache
+            self._last_frame.pop(ip, None)   # a whole-device fill invalidates the frame cache
             self._last_t[ip] = now
 
-    def segments(self, ip, colors, force=False):
-        """Per-segment color. `colors` is a list of (r,g,b), one per resolved segment (its length
-        IS the device's segment count — never hardcoded). Batches by distinct color and sends only
-        changed segments (dirty-tracked per segment via _last_seg)."""
+    def frame(self, ip, colors, force=False):
+        """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
+        segment (its length IS the device's segment count — never hardcoded). (Re)activates razer
+        mode as needed: brightness → activate → brief settle, the LedFx wake ritual, then re-arms
+        every RAZER_REARM_S so a power-cycled strip rejoins the stream. Identical frames are
+        skipped until KEEPALIVE_S, then re-sent once — an idempotent refresh that heals any
+        dropped frame (no per-segment dirty tracking needed)."""
         if ip is None or not colors:
             return 0
         now = time.monotonic()
         with self._lock:
-            prev = self._last_seg.get(ip)
-            if prev is None or len(prev) != len(colors):
-                prev = [None] * len(colors)
-            bycolor = {}
-            for i, c in enumerate(colors):
-                c = (int(c[0]), int(c[1]), int(c[2]))
-                if force or c != prev[i]:
-                    bycolor.setdefault(c, []).append(i + 1)
-                    prev[i] = c
-            if not bycolor:
-                return 0   # nothing changed; no send needed, safe to clear dirty
-            self._send_pt(ip, [self.seg_packet(*c, segs) for c, segs in bycolor.items()])
-            self._last_seg[ip] = prev
-            self._last_fill[ip] = None   # per-segment paint invalidates the whole-device cache
+            if now - self._razer_t.get(ip, 0.0) >= self.RAZER_REARM_S:
+                first = ip not in self._razer_t
+                # pin firmware brightness before (re)activating — dimming is done in color math,
+                # so the strip's own brightness must stay 100 no matter what the Govee app did
+                msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": 100}}}).encode()
+                try:
+                    self._sock.sendto(msg, (ip, self.PORT))
+                except OSError:
+                    pass
+                if first:
+                    time.sleep(0.1)
+                self._send_razer(ip, self.RAZER_ON_PT)
+                self._razer_t[ip] = now
+                if first:
+                    time.sleep(0.1)   # settle before the first frame (avoids wake flicker)
+            colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
+            same = self._last_frame.get(ip) == colors
+            since = now - self._last_t.get(ip, 0.0)
+            if not force and same and since < self.KEEPALIVE_S:
+                return 0
+            self._send_razer(ip, base64.b64encode(self.frame_packet(colors)).decode())
+            self._last_frame[ip] = colors
+            self._last_fill[ip] = None   # a razer frame invalidates the whole-device cache
             self._last_t[ip] = now
-        return len(bycolor)
+        return 1
 
-    def touch(self, ip, i):
-        """Invalidate ONE segment's dirty cache so the next segments() call resends just that segment.
-        The flush loop rotates `i` across the strip → drops self-heal one segment per tick instead of a
-        single all-segments burst every keepalive, so a many-colour scene (disco) never spikes."""
+    def razer_exit(self, ip):
+        """Leave streaming mode (so colorwc works again) and forget razer state. Harmless if the
+        strip was never in razer mode — used when a strip drops to single-light mode and after
+        scans as restart insurance (a server restart must not strand a strip ignoring colorwc)."""
+        if ip is None:
+            return
         with self._lock:
-            seg = self._last_seg.get(ip)
-            if seg and 0 <= i < len(seg):
-                seg[i] = None
+            self._send_razer(ip, self.RAZER_OFF_PT)
+            self._razer_t.pop(ip, None)
+            self._last_frame.pop(ip, None)
 
     def invalidate(self, ip):
         """Forget all cached per-segment / whole-device state for an ip so the next send repaints
         it from scratch. Used when a strip stops being driven per-segment (single-light mode) so a
         later return to strip mode can't be silently skipped by a stale dirty cache."""
         with self._lock:
-            self._last_seg.pop(ip, None)
+            self._last_frame.pop(ip, None)
             self._last_fill.pop(ip, None)
             self._last_t.pop(ip, None)
-
-    def brightness(self, ip, value=100):
-        """Set strip master brightness (0–100) via the standard JSON API, independently of
-        color/segment state. Called on keepalive so the strip's firmware brightness is always
-        pinned to 100% — _bri_apply handles actual dimming through color values."""
-        if ip is None:
-            return
-        msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": int(value)}}}).encode()
-        try:
-            self._sock.sendto(msg, (ip, self.PORT))
-        except OSError:
-            pass
-
 
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
@@ -956,9 +961,10 @@ def save_settings_keys(**kwargs):
 #                                                       mis-driven; it works as one whole-device
 #                                                       color and upgrades to spatial the moment
 #                                                       its count resolves)
-# Optional zero-touch upgrade: with settings["govee_api_key"] set, discovery does ONE
-# background HTTPS call to the Govee Developer API that resolves every unknown SKU at once and
-# caches it — so internet (router WAN) is only needed the first time a new device is onboarded.
+# Zero-touch upgrade: discovery does ONE background HTTPS call to the Govee Developer API that
+# resolves every unknown SKU at once and caches it — so internet (router WAN) is only needed the
+# first time a new device is onboarded. The key is baked in below (personal developer key).
+GOVEE_API_KEY = ""
 SKU_SEGMENTS = {"H618F": 15, "H7057": 4, "H14A1": 1}
 SEG_MIN, SEG_MAX = 1, 56
 
@@ -1012,13 +1018,11 @@ def _segments_from_cloud(api_key, skus):
 
 
 def _resolve_unknown_segments(skus):
-    """If a Govee API key is set and any SKU isn't yet resolved (cache ∪ seed table), fetch and
-    cache counts for ALL of them in one background call. No key, or all already known → no-op.
-    Cached forever via sku_segments, so this only ever fires the first time a new device is seen."""
+    """If any SKU isn't yet resolved (cache ∪ seed table), fetch and cache counts for ALL of them
+    in one background call using the baked-in Govee API key. All already known → no-op. Cached
+    forever via sku_segments, so this only ever fires the first time a new device is seen."""
     s = load_settings()
-    key = s.get("govee_api_key")
-    if not key:
-        return
+    key = GOVEE_API_KEY
     learned = s.get("sku_segments", {})
     unknown = [k for k in set(skus) if k and k not in learned and k not in SKU_SEGMENTS]
     if not unknown:
@@ -1136,11 +1140,8 @@ class SceneEngine:
     # bulbs' 0.70). See _bri_apply(strip=True).
     STRIP_REF_MIN  = 0.0
     STRIP_MIN_GAIN = 0.20
-    STRIP_MAX_PPS = 160.0  # per-strip ptReal ceiling — a runaway guard against 15-distinct-per-frame
-                           # full-field streams (~300 pkt/s); set well above the swell's own ~80 pkt/s so it
-                           # never throttles a normal scene (which would itself look choppy)
-    STRIP_DRAIN_S = 0.30   # after a _strip_reset() colorwc flush, hold off per-segment sends this long so
-                           # the MCU queue drains before the new scene's per-segment stream starts
+    # (Razer streaming needs no pacing/drain machinery: one whole-strip frame per flush tick,
+    # replace-latest semantics on the device — see StripDriver.)
     BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
     SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
@@ -1276,16 +1277,13 @@ class SceneEngine:
         self._slot_xy = []             # parallel (x, y) per slot
         self._dev_anchor = {}          # device_idx -> its representative slot (for the UI square)
         # Strip output buffer: scenes write the latest per-segment colors here (never straight to the
-        # wire); a steady flush thread coalesces each strip into ONE batched per-segment packet. This
-        # decouples wire cadence from scene write cadence — killing the stale/laggy desync the old
-        # per-call StripDriver.fill (1 s keepalive + rate cap) produced when a scene touched the strip
-        # index only intermittently.
+        # wire); a steady flush thread streams each strip's buffer as ONE whole-strip razer frame per
+        # tick. This decouples wire cadence from scene write cadence — killing the stale/laggy desync
+        # the old per-call StripDriver.fill (1 s keepalive + rate cap) produced when a scene touched
+        # the strip index only intermittently.
         self._strip_buf = {}           # ip -> [(r,g,b) | None per segment]  latest pending colors
         self._strip_dirty = set()      # ips with unflushed changes
         self._strip_n = {}             # ip -> resolved segment count (from _build_slots)
-        self._strip_next_send = {}     # ip -> monotonic time the next per-segment send is allowed (rate limiter)
-        self._strip_drain_until = 0.0  # flush loop holds off per-segment sends until this time (post-reset drain)
-        self._strip_heal_pos = {}      # ip -> next segment index to round-robin drop-heal (1/tick, no burst)
         self._strip_lock = threading.Lock()
         self._strip_mapping_suppress = set()  # IPs the flush loop must skip during the mapping chase
         self._strip_flush_stop = threading.Event()
@@ -1744,25 +1742,34 @@ class SceneEngine:
         self._dev_slot_lists = dev_lists   # device_idx -> [slot_idx, ...] in segment order
         # Drop any strip that is no longer rendered per-segment (e.g. flipped to single-light mode):
         # the flush loop drives EVERY ip that still has a buffer, so a stale buffer would keep
-        # repainting the physical strip per-segment and fight the new whole-device color, leaving it
-        # "stuck" in multi. Purging here (and invalidating the driver's per-segment cache) lets the
-        # colorwc flood path take over cleanly. A device coming back to strip mode repaints fresh.
+        # streaming razer frames and fight the new whole-device color, leaving it "stuck" in multi.
+        # Purging here + razer_exit lets the colorwc flood path take over cleanly (colorwc is
+        # ignored/undefined while razer streaming is active). A device coming back to strip mode
+        # re-activates and repaints fresh.
         dropped = []
         with self._strip_lock:
             for ip in [ip for ip in self._strip_buf if ip not in strip_n]:
                 self._strip_buf.pop(ip, None)
                 self._strip_dirty.discard(ip)
-                self._strip_next_send.pop(ip, None)
-                self._strip_heal_pos.pop(ip, None)
-                self.strips.invalidate(ip)
                 dropped.append(ip)
-        # Snap each just-dropped strip to a single whole-device color right now, so it can't freeze
-        # on its last per-segment frame if the running scene doesn't repaint that cell immediately.
-        # The next flood frame (GoveeDriver colorwc) refines it; both paths are colorwc, no conflict.
-        if self.real and dropped:
-            r, g, b = self.live_color
-            for ip in dropped:
-                self.strips.fill(ip, r, g, b, on=True, force=True)
+        # Restart insurance: a physically multi-segment device NOT driven per-segment right now
+        # (single-light mode) must not be stranded in razer mode by an earlier run — the server's
+        # razer state dies with the process, the strip's doesn't. razer_exit is one harmless UDP
+        # packet, so sweep every such ip on each rebuild, not just the freshly-dropped ones.
+        if self.real:
+            for idx, ip in enumerate(self.light_map):
+                if ip is None or ip in strip_n:
+                    continue
+                if device_segments(_last_scan_devices.get(ip, "")) > 1:
+                    self.strips.razer_exit(ip)
+                    if ip not in dropped:
+                        continue
+                    self.strips.invalidate(ip)
+                    # Snap the just-dropped strip to a whole-device color right now, so it can't
+                    # freeze on its last frame if the running scene doesn't repaint that cell
+                    # immediately. The next flood frame (GoveeDriver colorwc) refines it.
+                    r, g, b = self.live_color
+                    self.strips.fill(ip, r, g, b, on=True, force=True)
 
     def _n_slots(self):
         # Falls back to device space before the slot table is first built (e.g. the pre-map idle
@@ -1854,24 +1861,19 @@ class SceneEngine:
             self._strip_dirty.add(ip)
 
     def _strip_reset(self):
-        """Blast every mapped strip to dark via the fast whole-device colorwc (StripDriver.fill) — the
-        path that clears the MCU's per-segment backlog instantly (cf. OFF always clearing fast) — and
-        drop the stale buffer so an incoming strip effect hands off cleanly instead of waiting for the
-        old scene to drain. fill() also nulls _last_seg so the next segments() frame repaints fresh.
-        Call ONCE at a strip-driving scene's entry (not per frame)."""
+        """Snap every mapped strip to dark for a clean scene handoff: overwrite its buffer with black
+        so the very next flush tick (≤50 ms) streams an all-dark razer frame. No colorwc, no drain —
+        a razer frame replaces the previous one instantly, so there is no backlog to clear (that was
+        the ptReal era). Call ONCE at a strip-driving scene's entry (not per frame)."""
         if not self.real:
             return
-        for dev in list(self._strip_indices):
-            ip = self.light_map[dev] if dev < len(self.light_map) else None
-            if ip is None:
-                continue
-            self.strips.fill(ip, 0, 0, 0, on=False, force=True)   # 1 colorwc packet, fast-clearing
-            with self._strip_lock:
-                self._strip_buf.pop(ip, None)
-        # Hold off per-segment sends briefly so the MCU queue drains from the colorwc flush before the
-        # incoming scene re-opens the per-segment stream — otherwise the strip re-saturates immediately
-        # and the switch still "holds" the old scene while the backlog drains.
-        self._strip_drain_until = time.monotonic() + self.STRIP_DRAIN_S
+        with self._strip_lock:
+            for dev in list(self._strip_indices):
+                ip = self.light_map[dev] if dev < len(self.light_map) else None
+                if ip is None:
+                    continue
+                self._strip_buf[ip] = [(0, 0, 0)] * self._strip_n.get(ip, 1)
+                self._strip_dirty.add(ip)
 
     def _strip_blocks(self, k=4):
         """Partition each mapped strip's segments into k contiguous blocks (lists of slots). A block is
@@ -1905,39 +1907,21 @@ class SceneEngine:
                     self._set_slot(s, int(cr), int(cg), int(cb))
 
     def _strip_flush_loop(self):
-        """Steady ~20 Hz coalescing flush: send each strip's latest buffered colors as ONE batched
-        per-segment packet. Every tick includes ALL known strips — StripDriver.segments has its own
-        per-segment dirty-tracking (_last_seg) and rate-cap, so it only sends when needed. Every
-        KEEPALIVE_S ticks force-resend so a dropped UDP packet self-heals. Always running, fully
-        guarded — a strip error can never take down the show."""
-        last_keepalive = 0.0
+        """Steady ~20 Hz streaming flush: send each strip's latest buffered colors as ONE whole-strip
+        razer frame. StripDriver.frame skips unchanged frames (with a KEEPALIVE_S idempotent refresh
+        that heals dropped packets) and handles razer activation/re-arming itself — so this loop is
+        just buffer → frame. No pacing, drain, or per-segment healing: razer frames are replace-latest
+        on the device, the whole reason the ptReal lane (queue + drops) was abandoned. Always running,
+        fully guarded — a strip error can never take down the show."""
         while not self._strip_flush_stop.is_set():
             try:
-                now = time.monotonic()
-                keep = (now - last_keepalive) >= self.strips.KEEPALIVE_S
                 with self._strip_lock:
                     suppress = self._strip_mapping_suppress
                     snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
                             if ip not in suppress}
-                if keep:
-                    last_keepalive = now
-                    for ip in snap:
-                        self.strips.brightness(ip)   # pin master brightness so _bri_apply values display correctly
-                draining = now < self._strip_drain_until
                 for ip, buf in snap.items():
-                    if draining:
-                        continue                     # let the MCU queue drain after a _strip_reset()
-                    if now < self._strip_next_send.get(ip, 0.0):
-                        continue                     # rate-limited; latest buffer coalesces to a later tick
-                    n = len(buf)
-                    if n:                            # round-robin drop-heal: refresh ONE segment/tick (no
-                        hp = self._strip_heal_pos.get(ip, 0) % n   # per-second all-segments burst)
-                        self.strips.touch(ip, hp)
-                        self._strip_heal_pos[ip] = hp + 1
                     colors = [c if c is not None else (0, 0, 0) for c in buf]
-                    sent = self.strips.segments(ip, colors)   # sends only changed (incl. the healed) segments
-                    if sent:
-                        self._strip_next_send[ip] = now + sent / self.STRIP_MAX_PPS
+                    self.strips.frame(ip, colors)
             except Exception:
                 pass
             self._strip_flush_stop.wait(0.05)
@@ -4226,7 +4210,7 @@ class SceneEngine:
                     # floor — so at speed the head + a couple of trailing segs glow, a clean comet.
                     cols = [((255, 255, 255) if (t is not None and now - t < TRAIL_S) else (2, 2, 2))
                             for t in last_hit]
-                    self.strips.segments(active_ip, cols, force=True)
+                    self.strips.frame(active_ip, cols, force=True)
                     pos += 1
                 self._mapping_stop.wait(0.167 if is_strip else 0.6)
 
@@ -4761,14 +4745,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "sku_names": s.get("sku_names", {}),
                             "bridge_prefixes": s.get("bridge_prefixes", []),
                             # Plug-and-play segment discovery: the learned per-SKU counts (so the
-                            # Devices menu can show + edit them) and whether a Govee API key is set
-                            # (the key itself is never sent back to the browser).
+                            # Devices menu can show + edit them). The Govee API key is baked in.
                             "sku_segments": s.get("sku_segments", {}),
                             "seed_segments": SKU_SEGMENTS,
                             # SKUs the user has collapsed to a single whole-device light
                             # ("single light mode") even though they're physically strips.
-                            "sku_single_light": s.get("sku_single_light", []),
-                            "govee_api_key_set": bool(s.get("govee_api_key"))})
+                            "sku_single_light": s.get("sku_single_light", [])})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
@@ -4918,10 +4900,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
-                if any(k in body for k in ("sku_segments", "govee_api_key", "sku_single_light")):
+                if any(k in body for k in ("sku_segments", "sku_single_light")):
                     # Plug-and-play segment discovery: manual per-SKU count override (the offline
-                    # path — read the count off the Govee app, type it once, learned for that SKU)
-                    # and the optional Govee Developer API key for zero-touch cloud auto-discovery.
+                    # path — read the count off the Govee app, type it once, learned for that SKU).
+                    # The Govee Developer API key for zero-touch cloud auto-discovery is baked in.
                     # sku_single_light is the per-SKU "treat this strip as one light" toggle.
                     try:
                         data = json.loads(SETTINGS_PATH.read_text())
@@ -4939,12 +4921,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             except (TypeError, ValueError):
                                 pass
                         data["sku_segments"] = seg
-                    if "govee_api_key" in body:
-                        key = str(body["govee_api_key"]).strip()
-                        if key:
-                            data["govee_api_key"] = key
-                        else:
-                            data.pop("govee_api_key", None)
                     _write_settings_durably(data)
                     # Re-resolve so a changed count takes effect on the live rig immediately.
                     engine._resolve_seg_counts()

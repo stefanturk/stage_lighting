@@ -798,23 +798,6 @@
       text-align: right;
       white-space: nowrap;
     }
-    .device-filter-apikey {
-      margin-top: 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-    }
-    .device-filter-apikey label { font-size: 11px; color: #aaa; font-weight: 700; }
-    .device-filter-apikey-hint { font-weight: 400; color: #666; }
-    .device-filter-apikey input {
-      background: #161616;
-      border: 1px solid #2a2a2a;
-      border-radius: 6px;
-      color: #ddd;
-      font-size: 12px;
-      padding: 7px 9px;
-    }
-    .device-filter-apikey input:focus { outline: none; border-color: #4a9; }
     .device-filter-empty {
       font-size: 11px;
       color: #555;
@@ -1485,10 +1468,6 @@
       <h3>Device Filter</h3>
       <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Strip segment counts are auto-detected. Run a scan first to see devices.</p>
       <div id="device-filter-list"></div>
-      <div class="device-filter-apikey">
-        <label>Govee API key <span class="device-filter-apikey-hint">(optional — auto-detects segment counts for brand-new device types)</span></label>
-        <input type="text" id="govee-api-key" placeholder="leave blank to keep the saved key" autocomplete="off">
-      </div>
       <div class="device-filter-actions">
         <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
         <button class="device-filter-cancel" onclick="closeDeviceFilter()">Cancel</button>
@@ -2761,9 +2740,6 @@
       const learnedSeg = setResp.sku_segments || {};
       const seedSeg = setResp.seed_segments || {};
       const singleLight = new Set(setResp.sku_single_light || []);
-      document.getElementById('govee-api-key').value = '';
-      document.getElementById('govee-api-key').placeholder = setResp.govee_api_key_set
-        ? 'key saved — leave blank to keep it' : 'paste a Govee API key (optional)';
       const entries = Object.entries(devResp);
       if (!entries.length) {
         list.innerHTML = '<div class="device-filter-empty">No devices found yet — run a scan (hold Map) first.</div>';
@@ -2831,9 +2807,6 @@
       if (v) sku_names[inp.dataset.sku] = v;
     }
     const body = { sku_whitelist: whitelist, sku_names, sku_single_light: collectSingleLight() };
-    // Only send the API key when the user actually typed one (blank keeps the saved key).
-    const key = document.getElementById('govee-api-key').value.trim();
-    if (key) body.govee_api_key = key;
     await fetch('/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
