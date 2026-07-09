@@ -791,6 +791,28 @@
       white-space: nowrap;
     }
     .device-single input { accent-color: #4a9; }
+    /* Per-SKU output delay (seconds) — shown for every device so any type can be calibrated,
+       not just strips. Small numeric input; the label text is the "s delay" suffix. */
+    .device-delay {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+      cursor: default;
+      font-size: 10px;
+      color: #888;
+      white-space: nowrap;
+    }
+    .device-delay-input {
+      width: 44px;
+      background: #161616;
+      border: 1px solid #2a2a2a;
+      border-radius: 5px;
+      color: #ddd;
+      font-size: 11px;
+      padding: 3px 4px;
+    }
+    .device-delay-input:focus { outline: none; border-color: #4a9; }
     .device-ips {
       font-size: 10px;
       color: #555;
@@ -966,16 +988,6 @@
       -webkit-tap-highlight-color: transparent;
     }
     .strip-controls button:active { background: #1f2e40; }
-    .strip-single {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      color: #bcd;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .strip-single input { accent-color: #4a9; }
     /* ── Mapping footer toolbar ── */
     .mapping-footer {
       position: absolute;
@@ -1321,9 +1333,6 @@
     <div id="strip-controls" class="strip-controls hidden">
       <span class="strip-controls-label">light strip:</span>
       <button type="button" onclick="mappingFlip()">Flip ⇄</button>
-      <label class="strip-single" title="Treat every strip of this type as one whole-device light">
-        <input type="checkbox" id="strip-single-check" onchange="mappingSingleLight(this.checked)">single light
-      </label>
     </div>
     <!-- Grid config step: shown between scan and assign -->
     <div id="grid-config-panel" class="grid-config-panel hidden">
@@ -1519,10 +1528,10 @@
     },
     { id: 'everywhere', cls: 's-everywhere', label: 'Everywhere all at once', icon: '✦' },
     { section: 'Solid' },
-    { id: 'split',     cls: 's-split',    label: 'Split',      icon: '◑' },
-    { id: 'alternate', cls: 's-alternate',label: 'Alternate',  icon: '⇄' },
-    { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
     { id: 'sparkle',   cls: 's-sparkle',  label: 'Sparkle',    icon: '✦' },
+    { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
+    { id: 'split',     cls: 's-alternate',label: 'Split',      icon: '⇄' },
+    { id: 'alternate', cls: 's-split',    label: 'Checkers',   icon: '◑' },
     { section: 'Getting Crazier' },
     { id: 'fireworks', cls: 's-explode',  label: 'Fireworks',  icon: '💥' },
     { id: 'backfront', cls: 's-backfront',label: 'Ocean',      icon: '🌊' },
@@ -1543,6 +1552,9 @@
   let emptyPositions = new Set();  // position indices that are null in light_map
   let stripInfo = {};              // {idx: {segments, direction}} — strips shown as a square + arrow
   let _stripSig = '';              // last strips signature, to rebuild the map only on change
+  let segmentLights = {};          // {cell: {r,g,b,on}} — per-segment device circles (Strip unchecked)
+  let segmentCells = new Set();    // cell indices owned by per-segment circles (applyLights skips them)
+  let _lastSegRGB = {};            // diff cache for segment circles (cell -> "r,g,b" | '')
   let _lastSignal = [];            // latest per-position signal levels from /state
   let _lastRGB = [];               // diffing cache: last "r,g,b" (or '') written per bulb; skip unchanged
 
@@ -1657,6 +1669,9 @@
   function decorateStripCell(dot, idx) {
     const info = stripInfo[idx];
     if (!info) return;
+    // Per-segment ("Strip" unchecked) devices show as N individual circles (each segment placed on
+    // its own cell), NOT one square + arrow — so leave the anchor cell as a plain flood dot.
+    if (info.per_segment) return;
     dot.classList.add('is-strip');
     const a = document.createElement('span');
     a.className = 'strip-arrow';
@@ -1972,6 +1987,9 @@
       buildStageMap(numLights);
     }
     lights.forEach((l, i) => {
+      // Per-segment device cells are painted from segment_lights (their own circle color), not the
+      // device-indexed lights array — skip them here so the two passes don't fight.
+      if (segmentCells.has(i)) return;
       const off = !l.on || (l.r === 0 && l.g === 0 && l.b === 0);
       const key = off ? '' : `${l.r},${l.g},${l.b}`;
       // Diff: skip the DOM write entirely when this bulb's colour is unchanged since last frame
@@ -1980,19 +1998,38 @@
       const el = document.getElementById(`light-${i}`);
       if (!el) return;
       _lastRGB[i] = key;
-      if (off) {
-        el.style.background = '';
-        el.style.boxShadow = 'none';
-        el.style.borderColor = '';
-        el.classList.remove('on');
-      } else {
-        const { r, g, b } = l;
-        el.classList.add('on');
-        el.style.background = `rgb(${r},${g},${b})`;
-        el.style.boxShadow = _glowFor(r, g, b);
-        el.style.borderColor = 'transparent';
-      }
+      _paintDot(el, off, l);
     });
+  }
+
+  // Shared dot painter (used by both the device-indexed pass and the per-segment circle pass).
+  function _paintDot(el, off, l) {
+    if (off) {
+      el.style.background = '';
+      el.style.boxShadow = 'none';
+      el.style.borderColor = '';
+      el.classList.remove('on');
+    } else {
+      const { r, g, b } = l;
+      el.classList.add('on');
+      el.style.background = `rgb(${r},${g},${b})`;
+      el.style.boxShadow = _glowFor(r, g, b);
+      el.style.borderColor = 'transparent';
+    }
+  }
+
+  // Paint each per-segment device's circles from segment_lights (cell -> its segment's live color).
+  function applySegmentLights() {
+    for (const cell of segmentCells) {
+      const l = segmentLights[cell] || { r: 0, g: 0, b: 0, on: false };
+      const off = !l.on || (l.r === 0 && l.g === 0 && l.b === 0);
+      const key = off ? '' : `${l.r},${l.g},${l.b}`;
+      if (_lastSegRGB[cell] === key) continue;
+      const el = document.getElementById(`light-${cell}`);
+      if (!el) continue;
+      _lastSegRGB[cell] = key;
+      _paintDot(el, off, l);
+    }
   }
 
   function applyState(data) {
@@ -2037,8 +2074,18 @@
         buildStageMap(numLights);
       }
     }
+    if (data.segment_lights !== undefined) {
+      segmentLights = data.segment_lights || {};
+      const newCells = new Set(Object.keys(segmentLights).map(Number));
+      // If the set of segment cells changed, drop stale diff entries so removed cells repaint clean.
+      if (newCells.size !== segmentCells.size || [...newCells].some(c => !segmentCells.has(c))) {
+        _lastSegRGB = {};
+      }
+      segmentCells = newCells;
+    }
     if (data.lights) {
       applyLights(data.lights);
+      applySegmentLights();
     }
     if (data.speeds !== undefined) {
       Object.assign(sceneSpeedCache, data.speeds);
@@ -2266,9 +2313,14 @@
 
   function drainLightQueue() {
     const now = Date.now();
+    let painted = false;
     while (_lightQueue.length && _lightQueue[0].showAt <= now) {
       applyLights(_lightQueue.shift().lights);
+      painted = true;
     }
+    // segment_lights rides on the (undelayed) state, but its cells are only painted alongside the
+    // device lights — repaint the per-segment circles whenever we flush a delayed lights frame.
+    if (painted) applySegmentLights();
   }
   setInterval(drainLightQueue, 16);
 
@@ -2514,14 +2566,14 @@
     document.getElementById('mapping-simulate-btn').classList.add('hidden');
     closeGridConfig();
 
-    // Strip controls: show Flip ⇄ + single-light toggle only when placing a multi-zone device.
+    // Strip controls (Flip ⇄): only for a grid-extension strip. Per-segment placement has no flip —
+    // each segment is placed individually.
     const stripCtl = document.getElementById('strip-controls');
-    stripCtl.classList.toggle('hidden', !mapping.is_strip);
-    // Reflect this type's current single-light state (don't clobber it while the user is toggling).
-    const singleChk = document.getElementById('strip-single-check');
-    if (singleChk && document.activeElement !== singleChk) {
-      singleChk.checked = !!mapping.single_light;
-    }
+    stripCtl.classList.toggle('hidden', !(mapping.is_strip && !mapping.per_segment));
+    // Instruction: per-segment placement walks the segments one at a time.
+    document.getElementById('mapping-instruction').textContent = mapping.per_segment
+      ? `Tap where segment ${mapping.seg_index} of ${mapping.segments} is`
+      : 'Tap where this light is on the stage';
 
     const { current, total, assigned_positions } = mapping;
     const n = mapping.grid_size > 0 ? mapping.grid_size : total;
@@ -2541,13 +2593,14 @@
     }
 
     const foundNote = mapping.found_count > 0 ? `  ·  ${mapping.found_count} found` : '';
+    const segNote = mapping.per_segment ? `  ·  segment ${mapping.seg_index}/${mapping.segments}` : '';
     document.getElementById('mapping-progress').textContent =
-      current < total ? `Light ${current + 1} of ${total}${foundNote}` : 'Done!';
+      current < total ? `Light ${current + 1} of ${total}${segNote}${foundNote}` : 'Done!';
     document.getElementById('mapping-rescan-btn').classList.remove('hidden');
 
     // Only rebuild dot grid when state actually changes. Arrows are positional (independent of the
     // flip), so the flip is NOT part of the key — flipping never moves an arrow.
-    const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}/${mapping.is_strip ? 1 : 0}`;
+    const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}/${mapping.is_strip ? 1 : 0}/${mapping.per_segment ? 'p' + mapping.seg_index : ''}`;
     if (renderKey !== _lastMappingRenderKey) {
       _lastMappingRenderKey = renderKey;
       const area = document.getElementById('mapping-stage-area');
@@ -2581,7 +2634,7 @@
           } else {
             dot.classList.add('available');
             dot.textContent = stageIdx + 1;
-            if (mapping.is_strip) {
+            if (mapping.is_strip && !mapping.per_segment) {
               const a = document.createElement('span');
               a.className = 'mapping-arrow';
               a.textContent = arrowFor(i, rowIdx, C, R);
@@ -2672,16 +2725,6 @@
     fetch('/mapping/flip', { method: 'POST' }).catch(() => {});
   }
 
-  // Toggle single-light mode for the strip type being placed — applies live to every strip of
-  // this type (server re-resolves the slot table, no remap).
-  function mappingSingleLight(on) {
-    fetch('/mapping/single_light', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ on: !!on }),
-    }).catch(() => {});
-  }
-
   function mappingRescan() {
     // "Search Again" abandons a virtual-stage setup too: clear simulateMode so the poll's
     // simulate early-return stops swallowing the fresh scan state (otherwise the overlay
@@ -2739,7 +2782,8 @@
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
       const seedSeg = setResp.seed_segments || {};
-      const singleLight = new Set(setResp.sku_single_light || []);
+      const perSegment = new Set(setResp.sku_per_segment || []);
+      const delayOverrides = setResp.device_delay_s || {};
       const entries = Object.entries(devResp);
       if (!entries.length) {
         list.innerHTML = '<div class="device-filter-empty">No devices found yet — run a scan (hold Map) first.</div>';
@@ -2758,7 +2802,11 @@
         const qty = bySku[sku].length;
         const name = savedNames[sku] || SKU_NAMES[sku] || '';
         const seg = learnedSeg[sku] ?? seedSeg[sku] ?? 1;
-        const single = singleLight.has(sku);
+        // "Strip" checked = one grid-extension square (default); unchecked = per-segment circles.
+        const isStrip = !perSegment.has(sku);
+        // Same default the server resolves: a multi-segment strip lags 0.2s unless calibrated.
+        const defaultDelay = seg > 1 ? 0.2 : 0.0;
+        const delay = delayOverrides[sku] ?? defaultDelay;
         return `<div class="device-item">
           <label class="device-check">
             <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
@@ -2768,7 +2816,11 @@
                  value="${escAttr(name)}" placeholder="name this type…">
           ${seg > 1 ? `<span class="device-seg"><span class="device-seg-val">${seg}</span><span class="device-seg-unit"> segs</span></span>` : ''}
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
-          ${seg > 1 ? `<label class="device-single" title="Drive the whole strip as one color instead of per-segment"><input type="checkbox" class="single-light-check" data-sku="${sku}" ${single ? 'checked' : ''} onchange="applySingleLight()">single light</label>` : ''}
+          ${seg > 1 ? `<label class="device-single" title="Checked: one square on the map (segments extend under the hood). Unchecked: map each segment as its own circle."><input type="checkbox" class="strip-check" data-sku="${sku}" ${isStrip ? 'checked' : ''} onchange="applyStrip()">Strip</label>` : ''}
+          <label class="device-delay" title="How many seconds this device's output lags behind the rest of the rig — calibrate to match reaction speed">
+            <input type="number" class="device-delay-input" data-sku="${sku}"
+                   value="${delay}" min="0" max="2" step="0.05" onchange="applyDeviceDelay()">s delay
+          </label>
         </div>`;
       }).join('');
     } catch (e) {
@@ -2776,26 +2828,49 @@
     }
   }
 
-  // Collect the current single-light toggles as a SKU list. Shared by the live apply-on-toggle
-  // handler and the Save button.
-  function collectSingleLight() {
-    return [...document.querySelectorAll('#device-filter-list .single-light-check')]
-      .filter(c => c.checked).map(c => c.dataset.sku);
+  // Collect the SKUs whose "Strip" box is UNCHECKED — i.e. mapped per-segment. Shared by the
+  // live apply-on-toggle handler and the Save button.
+  function collectPerSegment() {
+    return [...document.querySelectorAll('#device-filter-list .strip-check')]
+      .filter(c => !c.checked).map(c => c.dataset.sku);
   }
 
-  // Apply single-light mode the moment a toggle changes — the server just rebuilds the slot table
-  // (no remap), so a strip collapses to / expands from one light live mid-show. Applying on change
-  // (not only on Save) means the change sticks even if the user backs out with Cancel.
-  async function applySingleLight() {
+  // Apply the Strip toggle the moment it changes. Toggling to per-segment (unchecked) needs a
+  // remap to place the individual segments — the server rebuilds the slot table immediately, but
+  // until the strip is remapped it falls back to the grid-extension square. Applying on change
+  // (not only on Save) means the choice sticks even if the user backs out with Cancel.
+  async function applyStrip() {
     await fetch('/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sku_single_light: collectSingleLight() }),
+      body: JSON.stringify({ sku_per_segment: collectPerSegment() }),
+    }).catch(() => {});
+  }
+
+  // Collect the current per-SKU delay inputs as { sku: seconds }.
+  function collectDeviceDelay() {
+    const out = {};
+    for (const inp of document.querySelectorAll('#device-filter-list .device-delay-input')) {
+      const v = parseFloat(inp.value);
+      if (!isNaN(v)) out[inp.dataset.sku] = v;
+    }
+    return out;
+  }
+
+  // Apply a device delay change immediately (same live-apply pattern as single-light) so it can
+  // be calibrated on the fly, e.g. the night of a show, without needing to hit Save.
+  async function applyDeviceDelay() {
+    await fetch('/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device_delay_s: collectDeviceDelay() }),
     }).catch(() => {});
   }
 
   async function saveDeviceFilter() {
-    const checkboxes = [...document.querySelectorAll('#device-filter-list input[type=checkbox]')];
+    // Only the per-type whitelist checkboxes (.device-check) — NOT the Strip toggles, which live
+    // in the same list but carry their own semantics (collected via collectPerSegment).
+    const checkboxes = [...document.querySelectorAll('#device-filter-list .device-check input[type=checkbox]')];
     const all = checkboxes.map(c => c.value);
     const selected = checkboxes.filter(c => c.checked).map(c => c.value);
     // Empty whitelist = all allowed
@@ -2806,7 +2881,11 @@
       const v = inp.value.trim();
       if (v) sku_names[inp.dataset.sku] = v;
     }
-    const body = { sku_whitelist: whitelist, sku_names, sku_single_light: collectSingleLight() };
+    const body = {
+      sku_whitelist: whitelist, sku_names,
+      sku_per_segment: collectPerSegment(),
+      device_delay_s: collectDeviceDelay(),
+    };
     await fetch('/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3088,7 +3167,7 @@
   // ── Offline X marks ───────────────────────────────────────────────────
   function applyOffline(offlineIndices) {
     document.querySelectorAll('.light').forEach((el, i) => {
-      el.classList.toggle('offline', offlineIndices.includes(i));
+      el.classList.toggle('offline', !simulateMode && offlineIndices.includes(i));
     });
   }
 
