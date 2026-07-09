@@ -1398,6 +1398,19 @@
 
     <div class="divider"></div>
 
+    <!-- Sawtooth brightness envelope (split / checkers / disco): flash on change, fade to the min
+         thumb, re-flash. Rides between the two brightness thumbs above. -->
+    <div style="display:flex;align-items:center;gap:10px;padding:2px 6px">
+      <span class="drift-label">saw<br>tooth</span>
+      <label class="auto-toggle">
+        <input type="checkbox" id="sawtooth-toggle" onchange="setSawtooth(this.checked)">
+        <span class="auto-slider"></span>
+      </label>
+      <span style="font-size:8px;color:#888;line-height:1.2">flash &amp; fade — split / checkers / disco</span>
+    </div>
+
+    <div class="divider"></div>
+
     <!-- Next color swatches -->
     <div class="colour-row">
       <span class="colour-label">next</span>
@@ -2109,6 +2122,10 @@
       const t = document.getElementById('auto-toggle');
       if (t) t.checked = data.auto;
     }
+    if (data.sawtooth_on !== undefined) {
+      const st = document.getElementById('sawtooth-toggle');
+      if (st) st.checked = data.sawtooth_on;
+    }
     // While auto is driving from the server, follow its color on the swatches so the
     // highlighted swatch matches what's actually playing.
     if (autoMode && data.staged_color !== undefined) {
@@ -2448,6 +2465,17 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ on }),
+    }).catch(() => {});
+  }
+
+  // ── Sawtooth brightness envelope on/off (split / checkers / disco) ────
+  // Re-tap the active scene after toggling for the strip slew to re-evaluate (see server).
+  function setSawtooth(on) {
+    document.getElementById('sawtooth-toggle').checked = on;
+    fetch('/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sawtooth_on: on }),
     }).catch(() => {});
   }
 

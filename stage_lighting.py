@@ -1182,6 +1182,12 @@ class SceneEngine:
     SLEW_SCENES = {"all", "white", "front", "back", "left", "right",
                    "center", "mid", "checkers", "everywhere"}
     STRIP_SLEW_S = 0.5
+    # Sawtooth brightness envelope: on these mostly-one-color scenes, each light/segment snaps to
+    # full the instant it gets a new color, then decays linearly toward the min-thumb floor over the
+    # time until it's next due to change — highlighting the active change and dimming stale lights.
+    # Rides INSIDE the brightness window (authors value in [BRI_REF_MIN..1] before _set_slot, so the
+    # flash hits the max thumb and the floor hits the min thumb). Toggle via self.sawtooth_on.
+    SAWTOOTH_SCENES = {"split", "checkers", "disco"}
     AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
                    (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
                    (180, 0, 255), (255, 0, 160)]
@@ -1235,6 +1241,9 @@ class SceneEngine:
         self._bri_stop = threading.Event()
         self._bri_thread = None
         self.beat_sync = False
+        # Sawtooth brightness envelope on/off (default on). Persisted top-level in settings.json;
+        # live-toggled from the UI so it can be A/B'd on the rig. See SAWTOOTH_SCENES / _saw_frac.
+        self.sawtooth_on = True
         self.phase_origin = time.time()
         # Output-latency compensation. The Govee bulbs physically change ~this long AFTER we
         # send a frame, so beat-aligned scenes fire each beat's frame this much EARLY so the
@@ -2148,6 +2157,31 @@ class SceneEngine:
                 rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=True)
             self._strip_write_seg(ip, seg, rr, rg, rb, ron)
 
+    @staticmethod
+    def _saw_frac(t0, tau, now):
+        """Sawtooth freshness for the brightness envelope: 1.0 the instant a light changed (at t0),
+        falling linearly to 0.0 at t0+tau (its next due change), clamped. Instant attack + linear
+        release = the sawtooth. tau<=0 → always full (no decay)."""
+        if tau <= 0:
+            return 1.0
+        x = (now - t0) / tau
+        if x <= 0.0:
+            return 1.0
+        return 0.0 if x >= 1.0 else (1.0 - x)
+
+    def _set_slot_env(self, slot, r, g, b, frac, on=True):
+        """Paint a slot at sawtooth-freshness `frac` (1.0 = just-changed flash, 0.0 = fully decayed).
+        Authors the color's VALUE into [BRI_REF_MIN..1] (hue preserved) BEFORE _set_slot, so the
+        global window then maps the flash to the max thumb and the floor to the min thumb — the two
+        brightness thumbs double as the envelope's ceiling/floor, no extra depth control needed."""
+        m = max(r, g, b)
+        if m > 0:
+            f = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
+            target_v = self.BRI_REF_MIN + (1.0 - self.BRI_REF_MIN) * f
+            scale = (target_v * 255.0) / m
+            r = int(r * scale); g = int(g * scale); b = int(b * scale)
+        self._set_slot(slot, r, g, b, on)
+
     def _cell(self, i):
         """Grid cell (col, row) of a flood index. Mirrors the rainbow's coordinate model: the
         multi-row grid uses divmod(i, C); 1–2-row layouts are a flat single axis (col=i, row=0)."""
@@ -2526,6 +2560,12 @@ class SceneEngine:
         # so the held-color preview lands instantly. Set before the scene branches so the very first
         # frames of the new scene fade in from what the strip was already showing.
         self._strip_slew_s = 0.0 if instant else (self.STRIP_SLEW_S if name in self.SLEW_SCENES else 0.0)
+        # A sawtooth scene authors its own per-frame envelope, so the flush-loop slew would only
+        # smear the flash and blunt the beat — snap instead (checkers is the only sawtooth scene in
+        # SLEW_SCENES; split/disco are already 0). Toggling sawtooth live needs a scene re-tap to
+        # re-evaluate this.
+        if self.sawtooth_on and name in self.SAWTOOTH_SCENES:
+            self._strip_slew_s = 0.0
         self.phase_origin = time.time()
         self._color_dirty = False   # don't let a pending flow-in leak into the new scene
         self._active_indices = []   # cleared until a location thread publishes its zone
@@ -3525,21 +3565,32 @@ class SceneEngine:
                         else:
                             self._set_slot(slot, *sec)
                 self._entry_wait(col_step_t)
-            phase = 0
+            phase = -1
+            swap_t = time.time()
             while not self._stop.is_set() and self._is_current():
                 speed = self.scene_speeds.get('checkers', 1)
                 beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
-                if phase % 2 == 0:
-                    r, g, b = self.live_color
+                bi = self._beat_index(beat_s)
+                if bi != phase:                 # new beat → swap groups (refresh color each 2 beats)
+                    phase = bi
+                    swap_t = time.time()
+                    if phase % 2 == 0:
+                        r, g, b = self.live_color
                 sec = self._faded_complement((r, g, b))
-                if phase % 2 == 0:
-                    for slot in group_a: self._set_slot(slot, r, g, b)
-                    for slot in group_b: self._set_slot(slot, *sec)
+                # Colored group holds a constant brightness; the complement (white) group flashes to
+                # full on the swap and decays to the floor over the beat — accentuating each beat.
+                prim, comp = (group_a, group_b) if phase % 2 == 0 else (group_b, group_a)
+                for slot in prim:
+                    self._set_slot(slot, r, g, b)
+                if self.sawtooth_on:
+                    frac = self._saw_frac(swap_t, beat_s, time.time())
+                    for slot in comp:
+                        self._set_slot_env(slot, sec[0], sec[1], sec[2], frac)
+                    self._stop.wait(self._frame_dt())
                 else:
-                    for slot in group_b: self._set_slot(slot, r, g, b)
-                    for slot in group_a: self._set_slot(slot, *sec)
-                phase += 1
-                self._next_beat_wait(beat_s)
+                    for slot in comp:
+                        self._set_slot(slot, *sec)
+                    self._next_beat_wait(beat_s)
             return
 
         # 1–2 row: even/odd slot positions alternate, strip segments counted individually.
@@ -3571,21 +3622,30 @@ class SceneEngine:
                     else:
                         self._set_slot(slot, *sec)
             self._entry_wait(col_step_t)
-        phase = 0
+        phase = -1
+        swap_t = time.time()
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('checkers', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
-            if phase % 2 == 0:
-                r, g, b = self.live_color
+            bi = self._beat_index(beat_s)
+            if bi != phase:                     # new beat → swap groups (refresh color each 2 beats)
+                phase = bi
+                swap_t = time.time()
+                if phase % 2 == 0:
+                    r, g, b = self.live_color
             sec = self._faded_complement((r, g, b))
-            if phase % 2 == 0:
-                for slot in even_slots: self._set_slot(slot, r, g, b)
-                for slot in odd_slots:  self._set_slot(slot, *sec)
+            prim, comp = (even_slots, odd_slots) if phase % 2 == 0 else (odd_slots, even_slots)
+            for slot in prim:
+                self._set_slot(slot, r, g, b)
+            if self.sawtooth_on:
+                frac = self._saw_frac(swap_t, beat_s, time.time())
+                for slot in comp:
+                    self._set_slot_env(slot, sec[0], sec[1], sec[2], frac)
+                self._stop.wait(self._frame_dt())
             else:
-                for slot in odd_slots:  self._set_slot(slot, r, g, b)
-                for slot in even_slots: self._set_slot(slot, *sec)
-            phase += 1
-            self._next_beat_wait(beat_s)
+                for slot in comp:
+                    self._set_slot(slot, *sec)
+                self._next_beat_wait(beat_s)
 
     def _split_corner_track(self, prev=None):
         """A boustrophedon ("U-turn") track over the stage starting from a random corner.
@@ -3695,7 +3755,14 @@ class SceneEngine:
 
             for j, light_idx in enumerate(all_lights):
                 if j < b_int:
-                    self._set_slot(light_idx, rv, gv, bv)
+                    if self.sawtooth_on and n - j > 0:
+                        # Freshness = time since the wipe front passed this slot (cyc==j) over how long
+                        # it stays primary before the returning front reverts it (cyc==2n-j): a comet
+                        # trail brightest just behind the front, decaying to the floor by revert.
+                        frac = 1.0 - (cyc - j) / (2.0 * (n - j))
+                        self._set_slot_env(light_idx, rv, gv, bv, frac)
+                    else:
+                        self._set_slot(light_idx, rv, gv, bv)
                     bulb_sec[light_idx] = sec   # overwritten by primary → adopt new complement
                 elif j == b_int:
                     # Anti-alias the wipe edge: blend primary/secondary by the fractional position
@@ -4685,6 +4752,9 @@ class SceneEngine:
         pos = 0
         # Density: change several slots per beat-quantized tick on a big stage.
         per_tick = self._density(n)
+        now = time.time()
+        slot_t0 = [now] * n          # when each slot last got a new hue (sawtooth reset point)
+        next_change = now            # monotonic deadline for the next batch of recolors
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
@@ -4692,17 +4762,32 @@ class SceneEngine:
             changes_per_beat = self.SPEED_DISCO[speed]
             interval = self.tap.beat_seconds / changes_per_beat
             variation = 0.1 + self.drift_amount * 0.4
-            for _step in range(per_tick):
-                if pos >= n:                 # whole stage hit once → reshuffle and start over
-                    random.shuffle(order)
-                    pos = 0
-                target = order[pos]
-                pos += 1
-                hue = _hue_for(target, h)
-                light_hues[target] = hue
+            now = time.time()
+            if now >= next_change:       # scatter the next batch of new hues on the beat-tick
+                next_change = now + interval
+                for _step in range(per_tick):
+                    if pos >= n:             # whole stage hit once → reshuffle and start over
+                        random.shuffle(order)
+                        pos = 0
+                    target = order[pos]
+                    pos += 1
+                    light_hues[target] = _hue_for(target, h)
+                    slot_t0[target] = now
+            # Each slot decays from its last recolor toward the floor over the time it takes the
+            # shuffle to come back around to it (~n/per_tick ticks) — "fade until replaced". With
+            # sawtooth off, every slot renders flat (identical to the classic disco look).
+            tau = max(interval, (n / max(1, per_tick)) * interval)
+            for slot in range(n):
+                hue = light_hues[slot]
+                if hue is None:
+                    continue
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-                self._set_slot(target, int(dr * 255), int(dg * 255), int(db * 255))
-            self._stop.wait(interval)
+                cr, cg, cb = int(dr * 255), int(dg * 255), int(db * 255)
+                if self.sawtooth_on:
+                    self._set_slot_env(slot, cr, cg, cb, self._saw_frac(slot_t0[slot], tau, now))
+                else:
+                    self._set_slot(slot, cr, cg, cb)
+            self._stop.wait(self._frame_dt())
 
     def _strobe_loop(self):
         on = True
@@ -5528,6 +5613,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "target_fps": round(engine.target_fps, 1),
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
+                    "sawtooth_on": engine.sawtooth_on,
                     "auto": engine.auto_on,
                     "drift": engine.drift_amount,
                     "phase_origin": engine.phase_origin,
@@ -5633,6 +5719,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
+                if "sawtooth_on" in body:
+                    engine.sawtooth_on = bool(body["sawtooth_on"])
+                    # Persist top-level so it survives a restart; re-tap the scene to re-evaluate the
+                    # strip slew (see _set_scene_locked). Data written durably like the other flags.
+                    try:
+                        data = json.loads(SETTINGS_PATH.read_text())
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        data = {}
+                    data["sawtooth_on"] = engine.sawtooth_on
+                    _write_settings_durably(data)
                 if any(k in body for k in ("sku_segments", "sku_single_light", "sku_per_segment")):
                     # Plug-and-play segment discovery: manual per-SKU count override (the offline
                     # path — read the count off the Govee app, type it once, learned for that SKU).
@@ -5971,6 +6067,8 @@ def main():
                 bmax = min(1.0, bmin + 0.20)
             engine.bri_min = engine.bri_min_target = bmin
             engine.bri_max = engine.bri_max_target = bmax
+        if "sawtooth_on" in settings:
+            engine.sawtooth_on = bool(settings.get("sawtooth_on"))
         if engine.scene_speeds or engine.scene_drifts:
             print(f"[settings] Restored presets: "
                   f"{len(engine.scene_speeds)} speed(s), "
