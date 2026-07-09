@@ -1166,6 +1166,13 @@ class SceneEngine:
     # bulb at full brightness forever.
     HIGHLIGHT_TTL_S = 4.0
     HIGHLIGHT_FADE_S = 0.4   # ease-in/out for hold-to-highlight boost & release (0.3-0.5s target)
+    # Hold-a-strip rollout: pressing a continuous ("Strip" checked) multi-segment strip fires a
+    # full-brightness wave from segment 1 outward — each segment ignites HL_ROLL_STEP_S after the
+    # one before it and holds until release, when a matching dark wave chases it back down. A short
+    # tap sends a fixed-width bright band shooting down the line (band width = segments lit at
+    # release). Constant velocity (fixed per-segment step, not fixed total) so the wave looks the
+    # same speed on a short strip and a long one. See set_highlight / _roll_tick / _roll_seg_boosted.
+    HL_ROLL_STEP_S = 0.06
 
     # Auto mode (server-side cycler). Lives on the engine — NOT per-browser — so it is
     # a single shared toggle and only ONE thing ever cycles the rig. (Previously each
@@ -1275,6 +1282,21 @@ class SceneEngine:
         self._highlight = set()
         self._highlight_ts = 0.0   # monotonic time of the last non-empty highlight refresh
         self._highlight_fade = {}  # dev -> {'mode': 'in'|'out', 't0': monotonic, 'from': (r,g,b)}
+        # Per-segment ("Strip" unchecked) holds: (dev, seg 1-based) tuples the user is pressing on
+        # individual segment circles — each boosts JUST that segment (the naive bulb-hold, applied
+        # to whichever segment was tapped). No rollout; the tapped segment is the only one lit.
+        self._highlight_segs = set()
+        # Hold-a-strip rollout state for continuous strips: dev -> {'t0': press monotonic,
+        # 'rel': release monotonic|None, 'n': segment count}. Created on press, 'rel' stamped on
+        # release, retired by the roll pump once the dark wave has passed the last segment. Governs
+        # the rollout INDEPENDENTLY of self._highlight so the reverse wave keeps animating after
+        # the finger lifts (dev leaves self._highlight the instant the release POST lands).
+        self._strip_roll = {}
+        # Persistent rollout pump: idles cheaply until a strip is rolling, then repaints its
+        # segments at ~30 Hz so the bright/dark waves advance even on a static scene. A persistent
+        # thread (vs. spawn-on-demand) avoids a start/stop race that could strand a fresh rollout.
+        self._roll_pump_thread = threading.Thread(target=self._roll_pump_loop, daemon=True)
+        self._roll_pump_thread.start()
 
         # Hold/preview: when a scene button is HELD (and on release back to the prior scene),
         # the UI sets the scene "instant" so it snaps straight to its steady pattern with no
@@ -2136,23 +2158,35 @@ class SceneEngine:
         ip = self.light_map[dev] if dev < len(self.light_map) else None
         if ip is None:
             return
-        # A held/fading multi-segment strip only boosts segment 1 — the other segments keep
-        # rendering the scene's own pattern untouched (see _highlight_blend/_strip_highlight_write).
-        in_fade = (dev in self._highlight or dev in self._highlight_fade) and seg == 1
-        held = in_fade
-        if held:
+        # Cache the RAW (pre-boost, pre-window) scene color FIRST — the roll pump, per-segment holds,
+        # and entry blends (Chase/Sparkle) all read this as "what the scene wants this segment to
+        # show". Kept pre-boost so a segment drops back to the scene color (not the spotlight) the
+        # moment a hold/rollout lets go of it; kept pre-window so an entry blend windows the *result*
+        # once (not an already-windowed value, which would double-apply the strip curve).
+        raw = (r, g, b, on)
+        # Hold spotlight — three cases, in priority order:
+        #   • continuous strip mid-rollout → the bright/dark wave decides this segment (full snap);
+        #   • per-segment ("Strip" unchecked) hold → boost just the tapped segment;
+        #   • legacy fallback → only segment 1 boosts, eased in/out via _highlight_blend.
+        roll = self._strip_roll.get(dev)
+        held = False
+        if roll is not None:
+            if self._roll_seg_boosted(roll, seg - 1, time.monotonic()):
+                r, g, b, on = self._highlight_color(r, g, b)
+                held = True
+        elif (dev, seg) in self._highlight_segs:
+            r, g, b, on = self._highlight_color(r, g, b)
+            held = True
+        elif (dev in self._highlight or dev in self._highlight_fade) and seg == 1:
             r, g, b, on = self._highlight_blend(dev, r, g, b, on)
+            held = True
         if seg == 1:
             self.virtual.set_light(dev, r, g, b, on)   # UI square = segment 1's color
         if self.real:
             self._last_frame_t = time.monotonic()
-            # Cache the RAW (pre-window) target too — scenes that snapshot "this segment's prior
-            # color" for an entry blend (Chase/Sparkle) must blend in raw space and let the single
-            # _bri_apply below window the *result*, not blend an already-windowed _strip_buf value
-            # and re-window it (that double-applies the strip brightness curve and dims the rollout).
-            self._strip_raw_buf[slot] = (r, g, b, on)
+            self._strip_raw_buf[slot] = raw   # pre-boost scene color (see note above)
             if held:
-                rr, rg, rb, ron = r, g, b, on
+                rr, rg, rb, ron = r, g, b, on   # spotlight bypasses the brightness cap → full 100%
             else:
                 rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=True)
             self._strip_write_seg(ip, seg, rr, rg, rb, ron)
@@ -2421,7 +2455,7 @@ class SceneEngine:
                 else:
                     cr, cg, cb, con = rr, rg, rb, rest_on                 # rest: raw, bypasses window
                 if i in self._strip_indices:
-                    if held:
+                    if held or i in self._strip_roll:
                         self._strip_highlight_write(i, cr, cg, cb, con)
                     else:
                         self._strip_fill(self.light_map[i], cr, cg, cb, con)
@@ -2442,7 +2476,7 @@ class SceneEngine:
         if self.real:
             self._last_frame_t = time.monotonic()
             if index in self._strip_indices:
-                if held:
+                if held or index in self._strip_roll:
                     self._strip_highlight_write(index, r, g, b, on)
                 else:
                     self._strip_fill(self.light_map[index], r, g, b, on)
@@ -3079,7 +3113,7 @@ class SceneEngine:
             # UNLESS it's held/fading, in which case only its first segment takes the boost so
             # the rest of a multi-segment strip keeps showing whatever the active scene paints.
             if index in self._strip_indices:
-                if held:
+                if held or index in self._strip_roll:
                     self._strip_highlight_write(index, rr, rg, rb, ron)
                 else:
                     self._strip_fill(self.light_map[index], rr, rg, rb, ron)
@@ -3135,15 +3169,38 @@ class SceneEngine:
         return r, g, b, on
 
     def _strip_highlight_write(self, dev, r, g, b, on):
-        """Route a held/fading strip device's color to just its first segment when the device has
-        multiple segments — leaves the rest of the strip alone so the active scene's own per-tick
-        repaint keeps showing its pattern there. A single-segment (or unmapped) device still gets
-        the old whole-device fill, since that IS its only segment."""
+        """Held/rolling strip → paint per segment (whole-device scene paths: _set_light / _set_all /
+        _set_raw). A continuous strip mid-rollout lights the moving bright band — each boosted
+        segment gets a full-brightness spotlight derived from its OWN scene color, the rest keep the
+        scene's windowed color so the pattern survives behind the wave. With no active rollout this
+        falls back to the legacy segment-1-only boost. A single-segment (or unmapped) device still
+        gets the old whole-device fill, since that IS its only segment.
+
+        Note: for a rolling strip the passed (r,g,b) is ignored — the band + resting colors are
+        derived per segment from _strip_raw_buf (the scene's last per-segment color, or the live
+        color for a whole-device scene that never painted per segment)."""
         ip = self.light_map[dev] if dev < len(self.light_map) else None
-        if dev in self._strip_indices:
-            self._strip_write_seg(ip, 1, r, g, b, on)
-        else:
+        if dev not in self._strip_indices:
             self._strip_fill(ip, r, g, b, on)
+            return
+        roll = self._strip_roll.get(dev)
+        if roll is None:
+            self._strip_write_seg(ip, 1, r, g, b, on)
+            return
+        now = time.monotonic()
+        for slot in self._dev_slot_list(dev):
+            seg = self._slots[slot][1]
+            raw = self._strip_raw_buf.get(slot)
+            if raw is None:
+                nr, ng, nb, non = self.live_color[0], self.live_color[1], self.live_color[2], True
+            else:
+                nr, ng, nb, non = raw
+            if self._roll_seg_boosted(roll, seg - 1, now):
+                br, bg, bb, bon = self._highlight_color(nr, ng, nb)
+                self._strip_write_seg(ip, seg, br, bg, bb, bon)
+            else:
+                wr, wg, wb, won = self._bri_apply(nr, ng, nb, non, strip=True)
+                self._strip_write_seg(ip, seg, wr, wg, wb, won)
 
     def _bri_apply(self, r, g, b, on, strip=False):
         """Remap a frame pixel's brightness (value) into the live global window
@@ -3255,43 +3312,88 @@ class SceneEngine:
             self._apply_drift_to_scene(from_color_change=False)
 
     def set_highlight(self, indices):
-        """Set which stage indices are being held (full-brightness spotlight). Pushes the
-        changed lights immediately so hold/release feels instant even in a static scene;
-        animated scenes would re-paint them on the next frame regardless."""
-        new = {int(i) for i in indices if 0 <= int(i) < len(self.light_map)}
+        """Set which grid cells are being held. Three kinds of hold, resolved per incoming cell:
+          • a continuous ("Strip" checked) strip → fire / release its brightness ROLLOUT;
+          • a per-segment ("Strip" unchecked) segment circle → boost just that segment;
+          • a bulb / single-light device → the classic full-brightness spotlight.
+        Pushes changed lights immediately so hold/release feels instant even on a static scene."""
+        now = time.monotonic()
+        # Partition incoming cells. A per-segment cell resolves to (dev, seg) and is checked FIRST
+        # so tapping segment 1's own cell boosts just that segment (not the whole device).
+        seg_new, dev_new = set(), set()
+        for raw_i in indices:
+            try:
+                i = int(raw_i)
+            except (TypeError, ValueError):
+                continue
+            ds = self._cell_to_dev_seg(i)
+            if ds is not None:
+                seg_new.add(ds)
+            elif 0 <= i < len(self.light_map):
+                dev_new.add(i)
+
+        # ── Per-segment ("Strip" unchecked) holds ──────────────────────────────────
+        seg_added = seg_new - self._highlight_segs
+        seg_removed = self._highlight_segs - seg_new
+        self._highlight_segs = seg_new
+        for (dev, seg) in seg_added:
+            self._push_seg_hold(dev, seg, boost=True)
+        for (dev, seg) in seg_removed:
+            self._push_seg_hold(dev, seg, boost=False)
+
+        # ── Device holds: bulbs, single-light devices, and continuous-strip rollouts ─
+        new = dev_new
         added = new - self._highlight
         removed = self._highlight - new
-        now = time.monotonic()
+        # Continuous strips: press starts (or a mid-release re-press restarts) the rollout; release
+        # stamps the reverse wave. The rollout is governed by _strip_roll, not _highlight, so it keeps
+        # animating after the finger lifts — hence we skip the fade/restore machinery for these below.
         for i in added:
+            if self._dev_is_mode_a_strip(i):
+                entry = self._strip_roll.get(i)
+                if entry is None:
+                    self._strip_roll[i] = {'t0': now, 'rel': None,
+                                           'n': len(self._dev_slot_list(i))}
+                elif entry['rel'] is not None:
+                    entry['t0'], entry['rel'] = now, None
+        for i in removed:
+            entry = self._strip_roll.get(i)
+            if entry is not None and entry['rel'] is None:
+                entry['rel'] = now
+        # Fade seeding + immediate push for the non-rollout devices only.
+        for i in added:
+            if i in self._strip_roll:
+                continue
             self._highlight_fade[i] = {'mode': 'in', 't0': now}
         for i in removed:
+            if i in self._strip_roll:
+                continue
             hr, hg, hb, _ = self._highlight_color(*self.live_color)
             self._highlight_fade[i] = {'mode': 'out', 't0': now, 'from': (hr, hg, hb)}
         self._highlight = new
-        if new:
-            self._highlight_ts = time.monotonic()   # keepalive: see _highlight_check
-        # Force the push: in a static scene no frame follows, so a rate-capped drop here
-        # would leave a released bulb stuck bright (or a grabbed one un-lit).
-        # Newly held: light them now (the boost applies via _set_light since they're held).
-        for i in added:
+        if new or seg_new:
+            self._highlight_ts = now   # keepalive: see _highlight_check
+        # Force the push: in a static scene no frame follows, so a rate-capped drop here would
+        # leave a released bulb stuck bright (or a grabbed one un-lit). Rollout strips are driven
+        # by the roll pump instead, so exclude them.
+        bulb_added = {i for i in added if i not in self._strip_roll}
+        bulb_removed = {i for i in removed if i not in self._strip_roll}
+        for i in bulb_added:
             self._set_light(i, *self.live_color, force=True)
-        # Released: restore the scene's resting state. On a static dark scene that means
-        # OFF — so letting go of a bulb in 'off'/'blackout' turns it back off, not on.
-        # Animated scenes repaint next frame regardless; live_color is just a clean bridge.
+        # Released: restore the scene's resting state. On a static dark scene that means OFF — so
+        # letting go of a bulb in 'off'/'blackout' turns it back off, not on.
         if self.current in ('off', 'blackout'):
-            for i in removed:
+            for i in bulb_removed:
                 self._set_light_reliable(i, 0, 0, 0, on=False)
         else:
-            for i in removed:
+            for i in bulb_removed:
                 self._set_light(i, *self.live_color, force=True)
-        # Pump extra frames through the fade window so a STATIC scene (no natural per-tick
-        # repaint) still eases in/out instead of showing just the t=0 and t=end frames.
-        # Animated scenes get harmless redundant writes (the blend is time-based, not
-        # iteration-based, so re-pushing is idempotent for a given instant).
-        if added or removed:
+        # Pump extra frames through the fade window so a STATIC scene (no natural per-tick repaint)
+        # still eases in/out. Time-based blend → re-pushing is idempotent for a given instant.
+        if bulb_added or bulb_removed:
             off_scene = self.current in ('off', 'blackout')
 
-            def _pump(added=set(added), removed=set(removed), off_scene=off_scene):
+            def _pump(added=bulb_added, removed=bulb_removed, off_scene=off_scene):
                 t_end = time.monotonic() + self.HIGHLIGHT_FADE_S
                 while time.monotonic() < t_end:
                     time.sleep(0.03)
@@ -3305,12 +3407,121 @@ class SceneEngine:
 
             threading.Thread(target=_pump, daemon=True).start()
 
+    def _cell_to_dev_seg(self, cell):
+        """If `cell` is a grid cell owned by a per-segment ("Strip" unchecked) device's segment,
+        return (device_idx, seg 1-based); else None. Lets a hold on one segment circle boost just
+        that segment. Segment 1's own cell is included, so every segment is handled the same way."""
+        if not self._seg_placements:
+            return None
+        for dev, ip in enumerate(self.light_map):
+            if ip is None or self._seg_counts.get(dev, 1) <= 1:
+                continue
+            placement = self._seg_placements.get(ip)
+            if not placement or _last_scan_devices.get(ip, "") not in self._per_segment_skus:
+                continue
+            try:
+                k = placement.index(cell)
+            except ValueError:
+                continue
+            return (dev, k + 1)
+        return None
+
+    def _dev_is_mode_a_strip(self, dev):
+        """A continuous grid-extension strip ("Strip" checked, multi-segment) — the only device kind
+        eligible for the hold rollout. Excludes per-segment ("Strip" unchecked) devices and bulbs."""
+        if dev not in self._strip_indices:
+            return False
+        ip = self.light_map[dev] if dev < len(self.light_map) else None
+        if ip is None:
+            return False
+        if ip in self._seg_placements and _last_scan_devices.get(ip, "") in self._per_segment_skus:
+            return False   # per-segment (mode B)
+        return True
+
+    def _push_seg_hold(self, dev, seg, boost):
+        """Force-write one held/released per-segment segment now (static scenes don't repaint). The
+        boost/restore decision lives in _set_slot via self._highlight_segs (already updated by the
+        caller); here we just push a frame. Off/blackout restore → dark, else the scene color."""
+        slots = self._dev_slot_list(dev)
+        k = seg - 1
+        if k < 0 or k >= len(slots):
+            return
+        slot = slots[k]
+        if not boost and self.current in ('off', 'blackout'):
+            raw = (0, 0, 0, False)
+        else:
+            raw = self._strip_raw_buf.get(slot)
+            if raw is None:
+                raw = (self.live_color[0], self.live_color[1], self.live_color[2], True)
+        self._set_slot(slot, raw[0], raw[1], raw[2], raw[3], force=True)
+
+    def _roll_seg_boosted(self, entry, k, now):
+        """True if segment k (0-based) is in a hold rollout's bright band right now. The forward
+        (bright) wave from t0 lights every k<=front and holds them; after release a dark wave from
+        rel un-lights k<=back, so the lit band is back < k <= front — its width stays fixed at the
+        number of segments lit when the finger lifted, and it shoots down the strip and off the end."""
+        step = self.HL_ROLL_STEP_S
+        front = (now - entry['t0']) / step
+        if k > front:
+            return False
+        if entry['rel'] is None:
+            return True
+        back = (now - entry['rel']) / step
+        return k > back
+
+    def _roll_pump_loop(self):
+        """Persistent daemon: while any strip is mid-rollout, drive a frame every ~30 ms so the
+        bright/dark waves advance even on a static scene; idle-polls cheaply the rest of the time."""
+        while True:
+            if self._strip_roll:
+                try:
+                    self._roll_tick()
+                except Exception as e:
+                    _crash_log(f"roll_tick error (continuing): {e!r}")
+                time.sleep(0.03)
+            else:
+                time.sleep(0.1)
+
+    def _roll_tick(self):
+        """One rollout frame: retire finished strips, then repaint each rolling strip's segments via
+        _set_slot (its per-segment boost decision paints the band; the rest show the scene color)."""
+        now = time.monotonic()
+        for dev in list(self._strip_roll.keys()):
+            entry = self._strip_roll.get(dev)
+            if entry is None:
+                continue
+            if entry['rel'] is not None:
+                back = (now - entry['rel']) / self.HL_ROLL_STEP_S
+                if back >= entry['n'] - 1:   # dark wave has passed the last segment
+                    self._strip_roll.pop(dev, None)
+                    self._roll_restore(dev)
+                    continue
+            for slot in self._dev_slot_list(dev):
+                raw = self._strip_raw_buf.get(slot)
+                if raw is None:
+                    raw = (self.live_color[0], self.live_color[1], self.live_color[2], True)
+                self._set_slot(slot, raw[0], raw[1], raw[2], raw[3], force=True)
+
+    def _roll_restore(self, dev):
+        """Repaint a strip once with the scene's resting colors after its rollout finishes (the
+        _strip_roll entry is already gone, so _set_slot renders normally). Off/blackout → dark."""
+        off = self.current in ('off', 'blackout')
+        for slot in self._dev_slot_list(dev):
+            if off:
+                raw = (0, 0, 0, False)
+            else:
+                raw = self._strip_raw_buf.get(slot)
+                if raw is None:
+                    raw = (self.live_color[0], self.live_color[1], self.live_color[2], True)
+            self._set_slot(slot, raw[0], raw[1], raw[2], raw[3], force=True)
+
     def _highlight_check(self):
-        """Expire a stranded highlight: if bulbs are held but the UI keepalive has gone
-        silent for HIGHLIGHT_TTL_S (dropped release POST / crashed client), release them
-        so they don't sit stuck at full brightness. set_highlight([]) restores them to the
-        scene's resting state. Called from the signal-monitor loop alongside _stall_check."""
-        if self._highlight and time.monotonic() - self._highlight_ts > self.HIGHLIGHT_TTL_S:
+        """Expire a stranded hold: if something is held but the UI keepalive has gone silent for
+        HIGHLIGHT_TTL_S (dropped release POST / crashed client), release everything so it doesn't
+        sit stuck at full brightness. set_highlight([]) restores bulbs/segments and stamps the
+        reverse wave on any rolling strip. Called from the signal-monitor loop with _stall_check."""
+        if (self._highlight or self._highlight_segs) and \
+                time.monotonic() - self._highlight_ts > self.HIGHLIGHT_TTL_S:
             self.set_highlight([])
 
     def _set_light_reliable(self, index, r, g, b, on=True):
@@ -3347,7 +3558,7 @@ class SceneEngine:
                     else:
                         cr, cg, cb, con = rr, rg, rb, ron
                     if i in self._strip_indices:
-                        if held:
+                        if held or i in self._strip_roll:
                             self._strip_highlight_write(i, cr, cg, cb, con)
                         else:
                             self._strip_fill(ip, cr, cg, cb, con)
