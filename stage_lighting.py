@@ -1089,7 +1089,7 @@ STAGE_SLOTS      = frozenset({SLOT_STAGE_BACK, SLOT_STAGE_FRONT})
 class SceneEngine:
     # Generic entry-cascade pace multiplier on _rollout_step(), indexed by the scene's speed
     # slider (slow→ultra). Keeps the one-at-a-time reveal STYLE for the geometric scenes
-    # (split/alternate/shift/disco) but makes ultra roll out ~6x faster than slow — the roll-out
+    # (split/checkers/shift/disco) but makes ultra roll out ~6x faster than slow — the roll-out
     # used to be pure-beat and ignore the slider entirely.
     ROLLOUT_SPEED = [1.0, 0.6, 0.33, 0.15]
     # Size-aware entry cascade (8→100 bulbs). A roll-out's TOTAL time grows gently (∝√count) but is
@@ -1172,8 +1172,16 @@ class SceneEngine:
     # browser ran its own auto timer, so a backgrounded/forgotten tab kept firing scene
     # changes nobody could see = "phantom" changes.) Lists mirror the UI's AUTO_SCENES
     # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
-    AUTO_SCENES = ["rainbow", "split", "alternate", "backfront",
+    AUTO_SCENES = ["rainbow", "split", "checkers", "backfront",
                    "chase", "sparkle", "fireworks", "disco"]
+
+    # Scenes whose STRIPS ease (soft ~0.5s fade) instead of hard-cutting — the abrupt all-at-once
+    # looks (a solid flood, the checkers 2-beat swap, a location zone, everywhere). off/strobe stay
+    # sharp (the hard cut IS the effect) and the animated scenes (split/rainbow/chase/…) already
+    # smooth themselves, so they snap (slew 0). See _slew_toward / _set_scene_locked.
+    SLEW_SCENES = {"all", "white", "front", "back", "left", "right",
+                   "center", "mid", "checkers", "everywhere"}
+    STRIP_SLEW_S = 0.5
     AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
                    (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
                    (180, 0, 255), (255, 0, 160)]
@@ -1299,6 +1307,13 @@ class SceneEngine:
         self._strip_buf = {}           # ip -> [(r,g,b) | None per segment]  latest pending colors
         self._strip_raw_buf = {}       # slot -> (r,g,b,on) RAW pre-_bri_apply target, for entry blends
         self._strip_dirty = set()      # ips with unflushed changes
+        # Strip slew (soft transition): on the abrupt all-at-once scenes (all/checkers/everywhere/
+        # location) a strip should EASE to its new colors over ~_strip_slew_s instead of hard-cutting.
+        # The flush loop ramps a per-ip "wire" color toward the buffer target. 0 = snap (exact old
+        # behavior — off/strobe and the self-smoothing animated scenes keep it 0). Set per scene in
+        # _set_scene_locked. Bulbs are untouched (they already cascade and are command-rate-limited).
+        self._strip_slew_s = 0.0       # 0 = instant; >0 = ease-to-target seconds (~full fade)
+        self._strip_wire = {}          # ip -> [(r,g,b) floats]  currently-displayed color (flush-thread)
         self._strip_n = {}             # ip -> resolved segment count (from _build_slots)
         self._strip_lock = threading.Lock()
         self._strip_mapping_suppress = set()  # IPs the flush loop must skip during the mapping chase
@@ -1614,14 +1629,17 @@ class SceneEngine:
         if not self._color_dirty:
             flat()
             return
-        ordered = zone[::random.choice([1, -1])]
+        # Wash the new color across the zone in SLOT space so a strip flows the change down its
+        # segments (its own mini roll-out) instead of the whole strip snapping — matches the entry
+        # cascade. A flood = 1 slot = unchanged.
+        ordered = [s for dev in zone[::random.choice([1, -1])] for s in self._dev_slot_list(dev)]
         step_beats, k = self._cascade_plan(len(ordered), self._rollout_step_beats() / 2)
         step_t = max(0.03, step_beats * self.tap.beat_seconds)
         for s in range(0, len(ordered), k):
             if self._stop.is_set() or not self._is_current():
                 return
-            for i in ordered[s:s + k]:
-                self._set_light(i, *self.live_color)
+            for slot in ordered[s:s + k]:
+                self._set_slot(slot, *self.live_color)
             self._stop.wait(step_t)
         self._color_dirty = False
 
@@ -1995,6 +2013,32 @@ class SceneEngine:
                 self._strip_buf[ip] = [(0, 0, 0)] * self._strip_n.get(ip, 1)
                 self._strip_dirty.add(ip)
 
+    def _slew_toward(self, ip, target, dt):
+        """Ease a strip's displayed color toward `target` over ~_strip_slew_s — the soft transition for
+        the abrupt all-at-once scenes (all/checkers/everywhere/location) and Update-color. Returns the
+        per-segment color list to actually stream. When slew ≤ 0 (off/strobe and the self-smoothing
+        animated scenes) or the segment count changed, it snaps to `target` and returns it byte-for-byte
+        — exact pre-slew behavior, so identical frames still get skipped downstream. Flush-thread only
+        (no lock needed); `_strip_wire` holds float precision so slow ramps don't stair-step."""
+        slew = self._strip_slew_s
+        wire = self._strip_wire.get(ip)
+        if slew <= 0 or wire is None or len(wire) != len(target):
+            self._strip_wire[ip] = [(float(r), float(g), float(b)) for (r, g, b) in target]
+            return target
+        # Exponential ease: ~3 time-constants across `slew` ≈ a full fade in ~slew seconds, and it
+        # stays smooth when the target MOVES mid-fade (the checkers 2-beat swap, a location cascade
+        # revealing one segment at a time). alpha caps at 1.0 so a long dt (stall) just snaps, no overshoot.
+        alpha = min(1.0, (dt / slew) * 3.0)
+        out = []
+        for i, (tr, tg, tb) in enumerate(target):
+            cr, cg, cb = wire[i]
+            cr += (tr - cr) * alpha
+            cg += (tg - cg) * alpha
+            cb += (tb - cb) * alpha
+            wire[i] = (cr, cg, cb)
+            out.append((int(round(cr)), int(round(cg)), int(round(cb))))
+        return out
+
     def _strip_flush_loop(self):
         """Steady ~20 Hz streaming flush: send each strip's latest buffered colors as ONE whole-strip
         razer frame. StripDriver.frame skips unchanged frames (with a KEEPALIVE_S idempotent refresh
@@ -2009,6 +2053,7 @@ class SceneEngine:
         reacting faster than them. delay==0 (the common case once a device isn't a strip) skips the
         queue entirely and sends straight through, unchanged from before this existed."""
         delay_hist = {}   # ip -> deque[(monotonic_ts, colors)]
+        prev_t = time.monotonic()
         while not self._strip_flush_stop.is_set():
             try:
                 with self._strip_lock:
@@ -2016,8 +2061,11 @@ class SceneEngine:
                     snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
                             if ip not in suppress}
                 now = time.monotonic()
+                dt = now - prev_t
+                prev_t = now
                 for ip, buf in snap.items():
                     colors = [c if c is not None else (0, 0, 0) for c in buf]
+                    colors = self._slew_toward(ip, colors, dt)   # soft fade on abrupt scenes (0 = snap)
                     delay = self._strip_delay.get(ip, 0.0)
                     if delay <= 0:
                         delay_hist.pop(ip, None)
@@ -2368,45 +2416,54 @@ class SceneEngine:
                 self._dispatch_real(index, r, g, b, on, force=force)
 
     def _location_entry(self, ordered, r, g, b, base_step_beats):
-        """Entry for a location scene: reveal the active zone (`ordered`, already in reveal order) as a
-        beat-synced cascade while SIMULTANEOUSLY fading every OTHER light from its prior color down to
-        the dim rest level — so the off-zone darkens DURING the roll-out, not after it. Honors
-        hold/preview (_instant snaps). Returns False if interrupted."""
+        """Entry for a location scene: reveal the active zone (`ordered`, device indices in reveal
+        order) as a beat-synced cascade while SIMULTANEOUSLY fading every OTHER light from its prior
+        color down to the dim rest level — so the off-zone darkens DURING the roll-out, not after it.
+
+        The reveal runs in SLOT space: each zone device is expanded into its render slots
+        (`_dev_slot_list`), so when the cascade reaches a STRIP it lights up segment-by-segment (its
+        own little roll-out down the line) instead of the whole strip snapping on as one cell — e.g.
+        Back walks strip-to-strip across the back row, each strip cascading its segments → a moving
+        diagonal. A flood = 1 slot = unchanged. The off-zone rest-fade stays in device space.
+        Honors hold/preview (_instant snaps). Returns False if interrupted."""
         n = self._n()
-        zone_set = set(ordered)
-        rest_cells = [i for i in range(n) if i not in zone_set]
+        zone_devs = set(ordered)
+        rest_cells = [i for i in range(n) if i not in zone_devs]
+        # Expand the zone to slots in reveal order (device order preserved; a strip's segments come
+        # out contiguous, so it fully cascades before the sweep moves to the next device).
+        ordered_slots = [s for dev in ordered for s in self._dev_slot_list(dev)]
         tr, tg, tb = self._rest_dim_rgb(1.0)
         rest_on = bool(tr or tg or tb)
         if self._instant:
-            for i in ordered:
-                self._set_light(i, r, g, b)
+            for s in ordered_slots:
+                self._set_slot(s, r, g, b)
             for i in rest_cells:
                 self._set_raw(i, tr, tg, tb, on=rest_on)
             return True
         prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
-        step_beats, k = self._cascade_plan(len(ordered), base_step_beats)
+        step_beats, k = self._cascade_plan(len(ordered_slots), base_step_beats)
         step_t = max(0.03, step_beats * self.tap.beat_seconds)
-        steps_total = max(1, math.ceil(len(ordered) / k))
+        steps_total = max(1, math.ceil(len(ordered_slots) / k))
         total = steps_total * step_t                 # zone reveal + rest fade share this duration
         t0 = time.monotonic()
         while not self._stop.is_set() and self._is_current():
             el = time.monotonic() - t0
             frac = min(1.0, el / total) if total > 0 else 1.0
             e = frac * frac * (3 - 2 * frac)         # smoothstep ease for the rest fade
-            nrev = min(len(ordered), (int(el / step_t) + 1) * k)   # zone cells revealed by now
-            for i in ordered[:nrev]:
-                self._set_light(i, r, g, b)
+            nrev = min(len(ordered_slots), (int(el / step_t) + 1) * k)   # zone slots revealed by now
+            for s in ordered_slots[:nrev]:
+                self._set_slot(s, r, g, b)
             for i in rest_cells:
                 pr, pg, pb = prev[i] if i < len(prev) else (0, 0, 0)
                 self._set_raw(i, int(pr + (tr - pr) * e),
                               int(pg + (tg - pg) * e), int(pb + (tb - pb) * e), on=True)
-            if frac >= 1.0 and nrev >= len(ordered):
+            if frac >= 1.0 and nrev >= len(ordered_slots):
                 break
             self._stop.wait(self._frame_dt())
         if self._stop.is_set() or not self._is_current():
             return False
-        for i in ordered:                            # settle exactly on the target
-            self._set_light(i, r, g, b)
+        for s in ordered_slots:                      # settle exactly on the target
+            self._set_slot(s, r, g, b)
         for i in rest_cells:
             self._set_raw(i, tr, tg, tb, on=rest_on)
         return True
@@ -2464,6 +2521,11 @@ class SceneEngine:
         self._kill()
         self._instant = instant   # hold/preview → scenes skip their entry roll-out
         self.current = name
+        # Strip transition softness: the abrupt all-at-once scenes ease their strips over ~0.5s
+        # (the flush loop ramps toward the buffer); everything else snaps. Hold/preview also snaps
+        # so the held-color preview lands instantly. Set before the scene branches so the very first
+        # frames of the new scene fade in from what the strip was already showing.
+        self._strip_slew_s = 0.0 if instant else (self.STRIP_SLEW_S if name in self.SLEW_SCENES else 0.0)
         self.phase_origin = time.time()
         self._color_dirty = False   # don't let a pending flow-in leak into the new scene
         self._active_indices = []   # cleared until a location thread publishes its zone
@@ -2684,8 +2746,8 @@ class SceneEngine:
             self._start(lambda: self._split_loop(r, g, b))
         elif name == "rainbow":
             self._start(lambda: self._rainbow_loop(r, g, b))
-        elif name == "alternate":
-            self._start(lambda: self._alternate_loop(r, g, b))
+        elif name == "checkers":
+            self._start(lambda: self._checkers_loop(r, g, b))
         elif name == "backfront":
             def _ocean_thread():
                 front = self._front()
@@ -3410,7 +3472,7 @@ class SceneEngine:
             self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider) — was hardcoded RAINBOW_STEP (~8 FPS)
 
     def _faded_complement(self, base, value=0.40):
-        """The secondary (background) tint for split & alternate: the complement of `base`
+        """The secondary (background) tint for split & checkers: the complement of `base`
         (opposite hue on the color wheel) faded hard toward a dim white, so it reads as a soft
         tint of the opposite color rather than a saturated clash. Greyscale input → dim white.
         The soft tint is then rescaled to `value` (default 40%) so the secondary reads dimmer
@@ -3426,7 +3488,7 @@ class SceneEngine:
         scale = (value * 255.0) / m   # rescale the soft tint down to the target value, hue preserved
         return tuple(int(c * scale) for c in mixed)
 
-    def _alternate_loop(self, r, g, b):
+    def _checkers_loop(self, r, g, b):
         if self._multi_row():
             # True checkerboard: primary / faded-complement by (row + col) parity, swapping each
             # 2-beat cycle. Uses slot rows so strip segments alternate within the strip.
@@ -3465,7 +3527,7 @@ class SceneEngine:
                 self._entry_wait(col_step_t)
             phase = 0
             while not self._stop.is_set() and self._is_current():
-                speed = self.scene_speeds.get('alternate', 1)
+                speed = self.scene_speeds.get('checkers', 1)
                 beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
                 if phase % 2 == 0:
                     r, g, b = self.live_color
@@ -3511,7 +3573,7 @@ class SceneEngine:
             self._entry_wait(col_step_t)
         phase = 0
         while not self._stop.is_set() and self._is_current():
-            speed = self.scene_speeds.get('alternate', 1)
+            speed = self.scene_speeds.get('checkers', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
             if phase % 2 == 0:
                 r, g, b = self.live_color
@@ -5879,10 +5941,15 @@ def main():
 
     # Restore tuned per-scene presets so the mixer starts where you left it.
     try:
+        # Back-compat: the scene formerly called "alternate" is now "checkers" — remap any
+        # persisted per-scene speed/drift so a router settings.json written before the rename
+        # still applies its tuned values to the renamed scene.
+        def _mig_scene(k):
+            return "checkers" if k == "alternate" else k
         engine.scene_speeds.update(
-            {k: int(v) for k, v in settings.get("scene_speeds", {}).items()})
+            {_mig_scene(k): int(v) for k, v in settings.get("scene_speeds", {}).items()})
         engine.scene_drifts.update(
-            {k: float(v) for k, v in settings.get("scene_drifts", {}).items()})
+            {_mig_scene(k): float(v) for k, v in settings.get("scene_drifts", {}).items()})
         if "row_layout" in settings:
             rl = int(settings.get("row_layout", 2))
             engine.row_layout = rl if rl in (1, 2, 3, 4) else 2
