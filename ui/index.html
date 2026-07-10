@@ -2550,15 +2550,19 @@
     if (inGridConfig) {
       document.getElementById('mapping-instruction').textContent = 'Set up your stage grid';
       document.getElementById('mapping-stage-area').innerHTML = '';
+      const cellsNeeded = mapping.cells_needed || mapping.found_count;
       document.getElementById('mapping-progress').textContent =
         `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`
+        + (cellsNeeded > mapping.found_count ? ` (${cellsNeeded} cells incl. strip segments)` : '')
         + ((mapping.lan_off || 0) > 0
             ? `  ·  ⚠️ ${mapping.lan_off} more are on Wi-Fi but LAN Control is off, see Govee app settings`
             : '');
       document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
-      openGridConfig(mapping.found_count, mapping.grid_size, mapping.disabled_positions);
+      // Size/disable math runs on CELLS (a per-segment strip needs a cell per segment), not on
+      // the device count — otherwise the panel force-disables the very cells the segments need.
+      openGridConfig(cellsNeeded, mapping.grid_size, mapping.disabled_positions);
       return;
     }
 

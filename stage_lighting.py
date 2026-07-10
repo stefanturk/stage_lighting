@@ -4613,6 +4613,20 @@ class SceneEngine:
         hr, hg, hb = self.live_color
         m = max(hr, hg, hb) or 1
         cr0, cg0, cb0 = hr * 255.0 / m, hg * 255.0 / m, hb * 255.0 / m
+        # Hue gradient across each comet's BODY: the head is always the stage primary and the hue
+        # slides off it along the tail — the tail tip reaches half the wheel at FULL drift (e.g.
+        # purple head, blue-then-toward-green tail), 0 at drift 0. The gradient is identical for
+        # every comet, so overlaps still can't color-flicker; precompute one color per tail cell.
+        h0, s0, _ = colorsys.rgb_to_hsv(cr0 / 255.0, cg0 / 255.0, cb0 / 255.0)
+        span = self.drift_amount / 2.0
+        if span > 0.0:
+            k_rgb = []
+            for k in range(self.STRIP_COMET_TAIL_LEN + 1):
+                hh = (h0 - span * k / self.STRIP_COMET_TAIL_LEN) % 1.0   # -hue: purple → blue
+                rv, gv, bv = colorsys.hsv_to_rgb(hh, s0, 1.0)
+                k_rgb.append((rv * 255.0, gv * 255.0, bv * 255.0))
+        else:
+            k_rgb = [(cr0, cg0, cb0)] * (self.STRIP_COMET_TAIL_LEN + 1)
         pools = self._fw_comets
 
         for dev, cells in strips.items():
@@ -4650,20 +4664,23 @@ class SceneEngine:
             pool["list"] = alive
 
             # Author 0..1 per segment: a smooth gamma tail falling to 0 behind each head, max-blended
-            # (not additive) so overlaps stay unified. Bright cells map into [5% floor, max] via
-            # _bri_apply; a segment with no comet is a TRUE gap (on=False → black).
+            # (not additive) so overlaps stay unified — the winning comet's color rides along with
+            # its value. Bright cells map into [5% floor, max] via _bri_apply; a segment with no
+            # comet is a TRUE gap (on=False → black).
             seg_val = [0.0] * n
+            seg_rgb = [(cr0, cg0, cb0)] * n
             for c in pool["list"]:
                 for k in range(self.STRIP_COMET_TAIL_LEN + 1):
                     p = c["pos"] - c["dir"] * k
                     factor = (1.0 - k / self.STRIP_COMET_TAIL_LEN) ** 1.6   # smooth gamma falloff to 0
-                    s0 = math.floor(p)
-                    frac = p - s0
-                    for s, w in ((int(s0), 1.0 - frac), (int(s0) + 1, frac)):
+                    p0 = math.floor(p)
+                    frac = p - p0
+                    for s, w in ((int(p0), 1.0 - frac), (int(p0) + 1, frac)):
                         if 0 <= s < n:
                             val = factor * w
                             if val > seg_val[s]:
                                 seg_val[s] = val
+                                seg_rgb[s] = k_rgb[k]
 
             entry = self._fw_entry
             entry_e = min(1.0, (t - entry['t0']) / self.STRIP_ENTRY_FADE_S) if entry else 1.0
@@ -5308,6 +5325,18 @@ class SceneEngine:
             return ""
         return _last_scan_devices.get(self._mapping_ips[self._mapping_current], "")
 
+    def _mapping_cells_needed(self):
+        """Grid CELLS the discovered devices actually need — a per-segment strip ("Strip"
+        unchecked) occupies one cell per segment, everything else one. The grid panel must size
+        and auto-disable from this, not the device count, or the segments have nowhere to land
+        (any segment on a disabled cell makes _finish_mapping drop the whole placement)."""
+        total = 0
+        for i, ip in enumerate(self._mapping_ips):
+            sku = _last_scan_devices.get(ip, "")
+            seg = self._mapping_segs.get(i, device_segments(sku))
+            total += seg if (seg > 1 and sku in self._per_segment_skus) else 1
+        return total
+
     def set_mapping_single_light(self, on):
         """Toggle single-light mode for the SKU of the device being placed — i.e. treat every strip
         of this type as one whole-device light. Persists to sku_single_light and re-resolves live so
@@ -5938,6 +5967,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "active": engine._mapping_active,
                         "scanning": engine._mapping_scanning,
                         "found_count": engine._mapping_found_count,
+                        # Cells the found devices need (per-segment strips count each segment).
+                        # The grid panel's minimum/default/auto-disable math runs on THIS.
+                        "cells_needed": engine._mapping_cells_needed(),
                         "lan_off": engine._mapping_lan_off,
                         "error": engine._mapping_error,
                         "current": engine._mapping_current,
@@ -6153,7 +6185,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/mapping/grid":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
-                engine._mapping_grid_size = int(body.get('grid_size', engine._mapping_found_count))
+                engine._mapping_grid_size = int(body.get('grid_size',
+                                                         engine._mapping_cells_needed()
+                                                         or engine._mapping_found_count))
                 engine._mapping_disabled_positions = set(body.get('disabled_positions', []))
                 # Persist the row layout chosen during calibration so devices that join mid-show
                 # (and the server's /state) match the calibrated config — fixes a phone joining after
