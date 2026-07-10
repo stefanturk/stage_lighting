@@ -1350,10 +1350,12 @@ class SceneEngine:
         # entry roll-out. Hold (to or from) is the ONLY thing that skips roll-outs.
         self._instant = False
 
-        # Auto mode (server-side shared cycler) — see class constants above.
+        # Auto mode (server-side shared cycler) — see class constants above. Targets are
+        # beat INDICES (from the tap-tempo grid, see _beat_index), not wall-clock times,
+        # so changes land exactly on a beat instead of drifting within a poll window.
         self.auto_on = False
-        self._auto_last_color_t = 0.0
-        self._auto_last_scene_t = 0.0
+        self._auto_next_color_beat = 0
+        self._auto_next_scene_beat = 0
         self._auto_scene_history = []   # last few scenes, to avoid immediate repeats
         self._auto_color_history = []   # last few color indices, to avoid immediate repeats
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
@@ -3149,11 +3151,11 @@ class SceneEngine:
     def set_auto(self, on):
         on = bool(on)
         if on and not self.auto_on:
-            # Snap the change timers to "now" so the first auto change is a full
-            # interval away, not immediate.
-            now = time.time()
-            self._auto_last_color_t = now
-            self._auto_last_scene_t = now
+            # Snap the change targets to "the next beat grid position + a full interval"
+            # so the first auto change is a full interval away, landing on a beat.
+            bi = self._beat_index(self.tap.beat_seconds)
+            self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
+            self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
             self._auto_scene_history = []
             self._auto_color_history = []
         self.auto_on = on
@@ -3162,12 +3164,12 @@ class SceneEngine:
         """Reset the auto-cycler's idle countdown whenever the user does something,
         so an auto change never lands a beat after a manual tweak. Auto effectively
         pauses while the user is active and resumes a full interval after they stop.
-        No-op when auto is off (timers get snapped fresh in set_auto on enable)."""
+        No-op when auto is off (targets get snapped fresh in set_auto on enable)."""
         if not self.auto_on:
             return
-        now = time.time()
-        self._auto_last_color_t = now
-        self._auto_last_scene_t = now
+        bi = self._beat_index(self.tap.beat_seconds)
+        self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
+        self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
 
     def _auto_pick_color(self):
         idx, tries = 0, 0
@@ -3198,22 +3200,24 @@ class SceneEngine:
     def _auto_loop(self):
         """Single server-side auto-cycler. Runs for the engine's whole life; gated on
         self.auto_on so it's the ONE place auto changes originate (no per-browser timers).
+        Triggers are beat-INDEX thresholds (see _beat_index) rather than elapsed wall
+        time, so a change always lands exactly on a beat, in sync with tap tempo and
+        beat-locked scenes — not just "roughly every N beats" within a poll window.
         A transient exception must never kill it (would silently freeze auto), so the
         body is guarded and the loop keeps ticking."""
         while True:
             try:
                 if self.auto_on:
-                    now = time.time()
-                    bs = max(0.05, self.tap.beat_seconds)
-                    if now - self._auto_last_color_t >= self.AUTO_COLOR_BEATS * bs:
-                        self._auto_last_color_t = now
+                    bi = self._beat_index(max(0.05, self.tap.beat_seconds))
+                    if bi >= self._auto_next_color_beat:
+                        self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
                         self._auto_pick_color()
-                    if now - self._auto_last_scene_t >= self.AUTO_SCENE_BEATS * bs:
-                        self._auto_last_scene_t = now
+                    if bi >= self._auto_next_scene_beat:
+                        self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
                         self._auto_pick_scene()
             except Exception as e:
                 _crash_log(f"auto_loop tick error (continuing): {e!r}")
-            time.sleep(0.2)
+            time.sleep(0.05)
 
     def _set_light(self, index, r, g, b, on=True, force=False):
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
