@@ -3730,43 +3730,45 @@ class SceneEngine:
         wave_pos = 0.0   # initialized before rollout so entry matches main loop
         wave_dir = 1.0
 
-        # Hue spreads along the lights; the brightness wave sweeps left↔right. On a 3–4-row stage
-        # the hue spreads along the DIAGONAL (col + row) so the rainbow travels diagonally across
-        # the yard; on 1–2 rows it's the original flat-index spread. Normalization uses the STAGE
-        # extents (cols × row_layout), so a strip extending past the grid simply continues the
-        # diagonal beyond it.
+        # Hue spreads LINEARLY along the lights — the pre-strips bulb rainbow, restored exactly:
+        # the whole stage is ONE ordered rainbow (start_h → start_h+SPREAD) marching with time,
+        # adjacent cells a small ordered hue step apart. (The drift-gated ±sin() fold that briefly
+        # replaced this made hue non-monotonic across the stage — neighbors landed on opposite
+        # slopes of the sine and the "rainbow" read as low-light disco. See git history.)
+        # On a 3–4-row stage the hue spreads along the DIAGONAL (col + row) so the rainbow travels
+        # diagonally across the yard; on 1–2 rows it's the original flat-index spread.
         multi = self._multi_row()
         C = self._cols() if multi else max(n, 1)
-        Rn = self.row_layout if multi else 1
         SPREAD = 0.85 if multi else 0.22
-        max_d = max((C - 1) + (Rn - 1), 1)
-        # Drift gates the color range for EVERYONE (bulbs + strip), like Disco: the rainbow only spans
-        # start_h ± variation, so it's a subtle color wave at low drift and a full wheel only at drift 1.
-        # Re-read live in the loop; light_rgb/_rainbow_block close over it.
-        variation = 0.1 + self.drift_amount * 0.4
+        # Normalize the diagonal by the FULL slot field (bulbs + strip segments), so the total
+        # span is always exactly SPREAD — one rainbow across everything, never a second wrap
+        # where a strip extends the grid. Bulbs-only rigs: identical to the old stage-extents
+        # normalization (d_min 0, d_range (C-1)+(Rn-1)).
+        if multi:
+            dvals = [self._cell_slot(s)[0] + self._cell_slot(s)[1] for s in range(n)]
+            d_min = min(dvals) if dvals else 0.0
+            d_range = max((max(dvals) - d_min) if dvals else 1.0, 1e-6)
 
         # Strip segments flow through the SAME field as the floods (seam EXTEND): one continuous
-        # rainbow rolls off the bulbs straight into the strip via each segment's real (x,y). The only
-        # per-type difference is the wave's brightness floor — bulbs dip to 30%, strips author 0..1 so
-        # their troughs breathe down to the strip's 5% floor (via _bri_apply), matching Ocean.
-        strip_slots = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+        # rainbow rolls off the bulbs straight into the strip via each segment's real (x,y) —
+        # a side strip shows just its SLICE of the stage gradient (e.g. mostly blue/purple),
+        # scrolling continuously with the field. Same brightness band as the bulbs too: authored
+        # 0.30→1.0, which _bri_apply(strip=True) maps to ~33%→100% — the strip rides the roaming
+        # wave with the bulbs instead of crushing near-black at the trough.
 
         def light_rgb(i, phase, wp):
             if multi:
                 col, row = self._cell_slot(i)
-                light_phase = (phase + ((col + row) / max_d) * SPREAD) % 1.0
+                light_phase = (phase + ((col + row - d_min) / d_range) * SPREAD) % 1.0
                 x = col / max(C - 1, 1)
             else:
                 light_phase = (phase + i / max(n, 1) * SPREAD) % 1.0
                 x = i / max(n - 1, 1)
-            hue = (start_h + variation * math.sin(2 * math.pi * light_phase)) % 1.0
+            hue = (start_h + light_phase) % 1.0
             rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
             dist = abs(x - wp)
             wb = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
-            if i in strip_slots:
-                value = wb ** 1.4          # 0..1 -> strip 5% floor at the trough
-            else:
-                value = 0.30 + 0.70 * wb   # bulbs keep the fixed 30%→100% wave depth
+            value = 0.30 + 0.70 * wb   # fixed wave depth (30%→100%), bulbs and strips alike
             return (int(rv * 255 * value), int(gv * 255 * value), int(bv * 255 * value))
 
         def frame_color(slot, phase, wp):
@@ -3810,7 +3812,6 @@ class SceneEngine:
             now = time.time()
             dt = now - prev_t
             phase = (phase + dt / cycle_s) % 1.0
-            variation = 0.1 + self.drift_amount * 0.4   # live drift → color range for bulbs
             prev_t = now
 
             # Roam speed from the SPEED button: slow button → slow roam, fast button → fast roam.
