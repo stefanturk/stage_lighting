@@ -2338,15 +2338,17 @@ class SceneEngine:
             return 1.0
         return 0.0 if x >= 1.0 else (1.0 - x)
 
-    def _set_slot_env(self, slot, r, g, b, frac, on=True):
+    def _set_slot_env(self, slot, r, g, b, frac, on=True, peak=1.0):
         """Paint a slot at sawtooth-freshness `frac` (1.0 = just-changed flash, 0.0 = fully decayed).
-        Authors the color's VALUE into [BRI_REF_MIN..1] (hue preserved) BEFORE _set_slot, so the
+        Authors the color's VALUE into [BRI_REF_MIN..peak] (hue preserved) BEFORE _set_slot, so the
         global window then maps the flash to the max thumb and the floor to the min thumb — the two
-        brightness thumbs double as the envelope's ceiling/floor, no extra depth control needed."""
+        brightness thumbs double as the envelope's ceiling/floor, no extra depth control needed.
+        `peak` lowers the flash ceiling for colors that read too hot (near-white drives all three
+        RGB channels, so checkers caps its complement group below full)."""
         m = max(r, g, b)
         if m > 0:
             f = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
-            target_v = self.BRI_REF_MIN + (1.0 - self.BRI_REF_MIN) * f
+            target_v = self.BRI_REF_MIN + (peak - self.BRI_REF_MIN) * f
             scale = (target_v * 255.0) / m
             r = int(r * scale); g = int(g * scale); b = int(b * scale)
         self._set_slot(slot, r, g, b, on)
@@ -3902,14 +3904,16 @@ class SceneEngine:
                     if phase % 2 == 0:
                         r, g, b = self.live_color
                 sec = self._faded_complement((r, g, b))
-                # Colored group holds a constant brightness; the complement (white) group flashes to
-                # full on the swap and decays to the floor over the beat — accentuating each beat.
+                # Colored group holds a constant brightness; the complement (white) group flashes on
+                # the swap and decays to the floor over the beat — accentuating each beat. The flash
+                # peaks at 70%, not full: near-white drives all three RGB channels, so at 100% it
+                # visibly outshone the colored cells.
                 prim, comp = (group_a, group_b) if phase % 2 == 0 else (group_b, group_a)
                 for slot in prim:
                     self._set_slot(slot, r, g, b)
                 frac = self._saw_frac(swap_t, beat_s, time.time())
                 for slot in comp:
-                    self._set_slot_env(slot, sec[0], sec[1], sec[2], frac)
+                    self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
                 self._stop.wait(self._frame_dt())
             return
 
@@ -3949,7 +3953,7 @@ class SceneEngine:
                 self._set_slot(slot, r, g, b)
             frac = self._saw_frac(swap_t, beat_s, time.time())
             for slot in comp:
-                self._set_slot_env(slot, sec[0], sec[1], sec[2], frac)
+                self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)   # white caps at 70% (see multi-row note)
             self._stop.wait(self._frame_dt())
 
     def _split_corner_track(self, prev=None):
@@ -4688,11 +4692,11 @@ class SceneEngine:
                     self._set_slot(si, int(cr * v), int(cg * v), int(cb * v))
 
     def _sparkle_loop(self, r, g, b):
-        # A "breathing band" of bright cells rolls around the stage: cells brighten to 70% along an
+        # A "breathing band" of bright cells rolls around the stage: cells brighten to FULL along an
         # order, and once ~70% of the stage is lit the OLDEST bright cells start dropping back to 30%
         # while the newest keep turning on — and we STOP dimming once only ~30% remain lit. So the lit
-        # COUNT fluctuates between 30% and 70% (never fully dark, never fully bright) and brightness
-        # itself stays in the 30–70% band. On 3–4 rows the order is shuffled (random twinkle); on 1–2
+        # COUNT fluctuates between 30% and 70% of the stage and brightness rides the 30–100% band
+        # (max thumb caps it). On 3–4 rows the order is shuffled (random twinkle); on 1–2
         # rows it's the interleaved L↔R sweep. cells_per_tick scales the density on a big stage.
         n = self._n()   # device count — used for speed/density tuning
 
@@ -4861,7 +4865,7 @@ class SceneEngine:
         prev_t = time.time()
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
-            hi = (max(1, int(r * 0.70)), max(1, int(g * 0.70)), max(1, int(b * 0.70)))   # bright: 70%
+            hi = (max(1, r), max(1, g), max(1, b))                                       # bright: 100%
             lo = (max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30)))   # dim:   30%
             m = max(r, g, b) or 1
             head_col = (r * 255.0 / m, g * 255.0 / m, b * 255.0 / m)   # value-maxed shared line color
