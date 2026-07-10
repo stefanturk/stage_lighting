@@ -4576,23 +4576,20 @@ class SceneEngine:
             self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
     # Strip comets during Fireworks — an EXTENSION of the bulb shockwave, not an independent pool.
-    # Each strip segment launches ONE comet when the blast's shockwave reaches it (phase >= arrival,
-    # arrival = its distance from the strip centre × ARRIVAL_SPAN), so the dead-centre cell fires at
-    # ignition and successive pairs cascade outward — a center-out burst phase-locked to the bulbs
-    # ("comets start when the pulse reaches that light"). Every comet (head + tail) shares ONE hue
-    # (the scene's live_color), so overlaps never colour-flicker — they only add brightness. No flash
-    # on the segment itself: the moving comet is the only light (option C). Comets fly off the ends
-    # and the strip goes dark until the next blast — the sparse gaps the smooth prototype locked in.
+    # Each blast launches ONE comet from the strip's first segment, flying toward the last —
+    # phase-locked to the bulbs' ignition. Every comet's head is the scene's live_color with the tail
+    # hue sliding off it (span scales with drift), identical for all comets so overlaps never
+    # colour-flicker. No flash on the segments: the moving comet is the ONLY light. It flies off
+    # the end and the strip goes dark until the next blast — the sparse gaps the prototype locked in.
     STRIP_COMET_SPEED    = (4.0, 9.0)   # cells/sec, randomized per comet
     STRIP_COMET_TAIL_LEN = 9            # cells of gamma-decaying tail behind each head
-    STRIP_COMET_ARRIVAL  = 0.30         # shockwave reaches the strip ends by 30% of the cycle (= bulb ARRIVAL_SPAN)
     STRIP_ENTRY_FADE_S   = 0.8          # strip's prior colors fade to dark over this long at scene entry
 
     def _fireworks_strips(self, phase, wrapped):
         """Drive each mapped strip as a shockwave-triggered comet cascade (see class comment above).
         `phase` is the blast cycle position [0,1) from the bulb loop and `wrapped` is True on the frame
-        a new blast ignites. Each segment spawns one outward comet when the wavefront reaches it; the
-        spawn set clears on `wrapped` so every segment fires again on the next blast. Renders through
+        a new blast ignites. Each strip launches one first-to-last comet per blast; the spawn flag
+        clears on `wrapped` so the strip fires again on the next blast. Renders through
         _set_slot so brightness (_bri_apply), highlight and the UI mirror still apply. State lives in
         self._fw_comets (dev -> pool), reset fresh each scene entry by _fireworks_loop."""
         if not self.real:
@@ -4632,28 +4629,21 @@ class SceneEngine:
         for dev, cells in strips.items():
             ip = self.light_map[dev]
             n = self._strip_n.get(ip, len(cells)) or 1
-            pool = pools.setdefault(dev, {"list": [], "last_t": t, "spawned": set()})
+            pool = pools.setdefault(dev, {"list": [], "last_t": t, "spawned": False})
             dt = max(0.0, min(0.25, t - pool["last_t"]))
             pool["last_t"] = t
             if wrapped:
-                pool["spawned"] = set()   # new blast — every segment may launch a fresh comet
+                pool["spawned"] = False   # new blast — the strip may launch a fresh comet pair
 
-            # Spawn: a segment launches an OUTWARD comet the moment the shockwave reaches it. arrival
-            # grows with the segment's distance from the strip centre, so only the middle fires at
-            # ignition and pairs cascade toward the ends (matches the bulbs' center-out timing).
-            center = (n - 1) / 2.0
-            max_r = max(center, 1e-6)
-            for seg in range(1, n + 1):
-                cell = seg - 1
-                d = abs(cell - center) / max_r
-                arrival = d * self.STRIP_COMET_ARRIVAL
-                if seg not in pool["spawned"] and phase >= arrival:
-                    pool["spawned"].add(seg)
-                    pool["list"].append({
-                        "pos": float(cell),
-                        "dir": 1 if cell >= center else -1,
-                        "speed": random.uniform(*self.STRIP_COMET_SPEED),
-                    })
+            # Spawn: ONE comet per blast — it launches from the FIRST segment at ignition and flies
+            # toward the last. The travelling comet is the ONLY light; spawning a comet from every
+            # segment (the old behaviour) lit the whole strip at once instead of a moving streak.
+            if not pool["spawned"]:
+                pool["spawned"] = True
+                pool["list"].append({
+                    "pos": 0.0, "dir": 1,
+                    "speed": random.uniform(*self.STRIP_COMET_SPEED),
+                })
 
             pad = self.STRIP_COMET_TAIL_LEN + 1
             alive = []
@@ -4694,7 +4684,8 @@ class SceneEngine:
                     else:
                         self._set_slot(si, 0, 0, 0, on=False)   # true gap → black
                 else:
-                    self._set_slot(si, int(cr0 * v), int(cg0 * v), int(cb0 * v))
+                    cr, cg, cb = seg_rgb[seg - 1]
+                    self._set_slot(si, int(cr * v), int(cg * v), int(cb * v))
 
     def _sparkle_loop(self, r, g, b):
         # A "breathing band" of bright cells rolls around the stage: cells brighten to 70% along an
@@ -4756,16 +4747,16 @@ class SceneEngine:
                     "head": 0.0, "tail": 0.0, "brightening": True, "strip": strip}
 
         # BULBS run the breathing band (strip slots excluded from its order). STRIPS do NOT breathe —
-        # each runs its own pool of short inward "lines of light" (below), so Sparkle reads distinct
-        # from Chase's drifting blobs.
+        # each runs its own pool of short last→first "lines of light" (below), so Sparkle reads
+        # distinct from Chase's drifting blobs.
         bands = []
         stage_band = make_band(build_order(False))
         if stage_band:
             bands.append(stage_band)
 
-        # Strip "lines of light": multiple SHORT comets per strip, spawned mostly at an END (some
-        # partway toward the middle) and flying INWARD toward the strip centre — the REVERSE of the
-        # Fireworks burst — then vanishing as they reach the centre ("flow toward the stage"). Own
+        # Strip "lines of light": multiple SHORT comets per strip, spawned mostly at the LAST
+        # segment (some partway along) and all flying toward segment 1 — the REVERSE of the
+        # Fireworks comet's first-to-last flight — sliding off the start as they arrive. Own
         # timing (duplicate motion) + shared live_color (one hue), independent of the beat.
         SPARKLE_LINE_TAIL = 3               # short line: head + 3 gamma-decaying tail cells
         SPARKLE_LINE_MAX  = 6               # concurrent lines per strip
@@ -4822,27 +4813,24 @@ class SceneEngine:
                 self._set_slot(slot, *col)
 
         def render_strip_lines(pool, tm, dt, cells_lo, cells_hi, spawn_rate, head_col):
-            # Short inward comets: spawn mostly at an END (some toward the middle), fly toward the
-            # strip centre, vanish on arrival. One shared hue, short gamma tail, TRUE-black gaps.
+            # Short comets flowing last→first: spawn mostly at the LAST segment (some partway
+            # along), fly toward segment 1, slide off the start. One shared hue, short gamma
+            # tail, TRUE-black gaps.
             n_s = pool["n"]
             slots_d = pool["slots"]
-            center = (n_s - 1) / 2.0
             while pool["next_spawn"] <= tm and len(pool["list"]) < SPARKLE_LINE_MAX:
                 if random.random() < 0.65:
-                    pos = 0.0 if random.random() < 0.5 else float(n_s - 1)      # an end
+                    pos = float(n_s - 1)                                        # the far end
                 else:
-                    pos = random.uniform(0.25 * (n_s - 1), 0.75 * (n_s - 1))    # toward the middle
+                    pos = random.uniform(0.25 * (n_s - 1), 0.75 * (n_s - 1))    # partway along
                 pool["next_spawn"] = tm + random.expovariate(max(0.1, spawn_rate))
-                if abs(pos - center) < 0.5:
-                    continue
-                pool["list"].append({"pos": pos, "dir": 1 if pos < center else -1,   # inward
+                pool["list"].append({"pos": pos, "dir": -1,   # toward segment 1
                                      "speed": random.uniform(cells_lo, cells_hi)})
             alive = []
             for c in pool["list"]:
                 c["pos"] += c["dir"] * c["speed"] * dt
-                # cull once the head reaches/crosses the centre (arrived at the stage)
-                if (c["dir"] == 1 and c["pos"] <= center + 0.5) or \
-                   (c["dir"] == -1 and c["pos"] >= center - 0.5):
+                # cull once the whole tail has slid off the start of the strip
+                if c["pos"] >= -(SPARKLE_LINE_TAIL + 1):
                     alive.append(c)
             pool["list"] = alive
             seg_val = [0.0] * n_s
