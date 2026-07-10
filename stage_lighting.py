@@ -2689,6 +2689,21 @@ class SceneEngine:
             if i not in covered:
                 self._set_light(i, 0, 0, 0, False)
 
+    def _rephase_on_tempo_change(self, old_beat_s, new_beat_s):
+        """Re-anchor phase_origin so the beat GRID stays continuous across a tempo change —
+        only the rate at which future beats accrue changes, the current beat position doesn't
+        jump. Naively re-anchoring to "now" each tap (or to the tap window's oldest tap) resets
+        the beat count to ~0 every time — for any scene whose swap cycle spans more than one
+        raw tap-beat (i.e. almost all speed tiers), that meant the grid never accumulated a full
+        cycle between taps, so it froze on whatever pattern was showing when tapping began.
+        Called once per tap, with the beat_seconds in effect just before/after tap.tap()."""
+        if old_beat_s <= 0 or new_beat_s <= 0:
+            self.phase_origin = time.time()
+            return
+        now = time.time()
+        elapsed_old = now - self.phase_origin + self.beat_latency
+        self.phase_origin = now + self.beat_latency - new_beat_s * (elapsed_old / old_beat_s)
+
     def _beat_index(self, beat_s):
         """Which beat-grid slot we're in right now — same phase reference as _next_beat_wait. Lets a
         frame-rate render loop step a beat-quantized animation (it advances when this increments)."""
@@ -2716,11 +2731,14 @@ class SceneEngine:
             wait += beat_s
         deadline = time.time() + wait
         initial_speed = self.scene_speeds.get(self.current, 1)
+        initial_phase_origin = self.phase_origin
         while time.time() < deadline:
             if self._stop.is_set():
                 break
             if self.scene_speeds.get(self.current, 1) != initial_speed:
                 break  # speed changed — apply on next iteration
+            if self.phase_origin != initial_phase_origin:
+                break  # tap tempo changed — re-align on next iteration
             self._stop.wait(min(0.05, deadline - time.time()))
 
     def set_scene(self, name, instant=False):
@@ -2752,7 +2770,9 @@ class SceneEngine:
         gate_kind = self.SCENE_ENTRY.get(name)
         if gate_kind and not instant and self._n_slots() > 1:
             self._entry_gate = self._build_entry_gate(gate_kind)
-        self.phase_origin = time.time()
+        # phase_origin is intentionally left untouched here — it's the tap-tempo beat
+        # clock, not a property of the scene. Resetting it on every switch used to
+        # decouple the show from the tapped groove each time you changed scenes.
         self._color_dirty = False   # don't let a pending flow-in leak into the new scene
         self._active_indices = []   # cleared until a location thread publishes its zone
         r, g, b = self.staged_color
@@ -6012,8 +6032,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "drift": engine.drift_amount,
                 })
             elif self.path == "/tap":
+                old_beat_s = tap.beat_seconds
                 bpm = tap.tap()
-                engine.phase_origin = tap.first_tap
+                # Re-anchor the phase continuously onto the new tempo (see
+                # _rephase_on_tempo_change) instead of snapping to a fixed reference —
+                # keeps a running scene's swap cadence from freezing/resetting mid-tap.
+                engine._rephase_on_tempo_change(old_beat_s, tap.beat_seconds)
                 self._json({"bpm": bpm})
             elif self.path == "/color":
                 length = int(self.headers.get("Content-Length", 0))

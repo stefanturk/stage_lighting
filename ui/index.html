@@ -192,9 +192,9 @@
     /* Tap block */
     .tap-block {
       display: flex;
-      flex-direction: column;
+      flex-direction: row;
       align-items: center;
-      gap: 4px;
+      gap: 8px;
       flex-shrink: 0;
     }
     #tap-btn {
@@ -1462,8 +1462,8 @@
         </button>
       </div>
       <div class="tap-block">
-        <button id="tap-btn" onclick="tap()">TAP</button>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
+        <button id="tap-btn" onclick="tap()">TAP</button>
       </div>
     </div>
 
@@ -1573,7 +1573,8 @@
   }
   // Stage map layout: explicit 1-row vs 2-row choice (no auto-split). The server is the source
   // of truth (shared across devices); localStorage is just a first-paint guess until /state lands.
-  let _rowLayout = (localStorage.getItem('rowLayout') === '1') ? 1 : 2;   // rows: 1–4
+  let _rowLayout = parseInt(localStorage.getItem('rowLayout') || '2', 10);   // rows: 1–4
+  if (![1, 2, 3, 4].includes(_rowLayout)) _rowLayout = 2;
   let _rowVariant = localStorage.getItem('rowVariant') === 'background' ? 'background' : 'audience'; // for 3-row
   let _gridCols = parseInt(localStorage.getItem('gridCols') || '0', 10) || 0;   // cols per row (R≥3)
   let _rowLayoutCommandedAt = 0;   // debounce: ignore server echo right after we set it locally
@@ -1661,6 +1662,11 @@
   let _holdBtnId = null;
   let _holdStart = 0;
   const HOLD_THRESHOLD_MS = 200;
+  // Repeat-hold color memory: the color the most recent hold used. The next hold reuses it
+  // automatically unless the user picks a color first — so blue checkers ↔ red fireworks works
+  // over and over without re-picking red. A permanent scene TAP clears it (fresh start).
+  let _lastHoldSwatch = null;
+  let _pickedSinceRelease = false;   // user tapped a swatch since the last hold/tap ended
 
   // ── Stage map ────────────────────────────────────────────────────────
   // A strip/multi-zone device shows as a square with a small direction arrow (vs a round flood).
@@ -1821,7 +1827,7 @@
         (i === selectedSwatch ? ' selected' : '') +
         (p.noDrift ? ' no-drift' : '');
       el.style.background = `rgb(${p.r},${p.g},${p.b})`;
-      el.onclick = () => selectColor(i, p.r, p.g, p.b);
+      el.onclick = () => { _pickedSinceRelease = true; selectColor(i, p.r, p.g, p.b); };
       sw.appendChild(el);
     });
   }
@@ -2190,9 +2196,12 @@
       _released = false;
       _holdFired = false;
       _holdPrevScene = currentScene;
-      // Restore the color from ONE step back — the look that was live before the most
-      // recent change — so blue → tap red → hold → release returns to blue, not red.
-      _holdPrevSwatch = _prevAppliedSwatch;
+      // The color to restore on release: if the user picked a color for THIS hold, that pick
+      // already applied to the live scene, so the pre-hold look is ONE step back (blue → tap
+      // red → hold → release returns to blue). If nothing was picked, the live color IS the
+      // baseline — using one-step-back there restored the previous hold's color onto the main
+      // scene on repeat holds.
+      _holdPrevSwatch = _pickedSinceRelease ? _prevAppliedSwatch : _appliedSwatch;
       _holdBtnId = sceneName;
       _holdActive = true;
       _holdStart = Date.now();
@@ -2206,6 +2215,16 @@
       _holdTimer = setTimeout(() => {
         _holdFired = true;
         btn.classList.add('holding');
+        // No color picked since the last hold → reuse the last hold's color, so repeated
+        // hold/release cycles keep e.g. red fireworks without re-picking red every time.
+        // (Selected directly — selectColor mid-hold would re-fire the current scene.)
+        if (!_pickedSinceRelease && _lastHoldSwatch !== null
+            && PRESETS[_lastHoldSwatch] && _lastHoldSwatch !== selectedSwatch) {
+          selectedSwatch = _lastHoldSwatch;
+          document.querySelectorAll('.swatch').forEach((el, i) =>
+            el.classList.toggle('selected', i === selectedSwatch));
+          applyNoDriftState(PRESETS[selectedSwatch]);
+        }
         setScene(sceneName, true);   // confirmed hold → snap the preview in, no roll-out
       }, HOLD_THRESHOLD_MS);
     });
@@ -2217,13 +2236,18 @@
       _holdActive = false;
       _holdBtnId = null;
       if (_holdFired) {
-        // Hold: revert the color to whatever was selected before the hold (ignoring any
-        // cycling during it), then snap the previous scene back instantly — no roll-out.
+        // Hold: remember the color this hold used (so the next hold reuses it), revert the
+        // color to the pre-hold baseline, then snap the previous scene back — no roll-out.
+        _lastHoldSwatch = selectedSwatch;
+        _pickedSinceRelease = false;
         const prev = PRESETS[_holdPrevSwatch];
         if (prev) selectColor(_holdPrevSwatch, prev.r, prev.g, prev.b);
         setScene(_holdPrevScene, true);
       } else {
-        // Tap: a permanent change — fire it WITH its roll-out (hold is the only thing that skips).
+        // Tap: a permanent change — fire it WITH its roll-out (hold is the only thing that
+        // skips), and clear the repeat-hold color memory: the stage has a new baseline now.
+        _lastHoldSwatch = null;
+        _pickedSinceRelease = false;
         setScene(sceneName, false);
       }
     }
@@ -2914,15 +2938,22 @@
     if (_gridConfigOpen && _gridFoundCount === foundCount) return;
     _gridConfigOpen = true;
     _gridFoundCount = foundCount;
-    // Restore previous selection if provided (undo path), else start fresh
-    if (prevGridSize && prevGridSize >= foundCount) {
+    // Restore the last-used grid only if it still fits the found lights AND the selected row
+    // layout (R>=3 needs a full R×cols rectangle); otherwise start at the smallest stage for
+    // that layout. Either way _gridCols is re-derived from the result, so the row-select
+    // buttons and the preview can never disagree — a stale persisted cols used to render e.g.
+    // 2 long rows while the "4" button sat selected, until a button press recomputed it.
+    const R = _rowLayout;
+    if (prevGridSize && prevGridSize >= foundCount && (R < 3 || prevGridSize % R === 0)) {
       _gridSize = prevGridSize;
       _disabledPositions = new Set(prevDisabled || []);
-      _syncDisabledToSize(); // clamp to valid state in case counts changed
     } else {
-      _gridSize = foundCount;
+      _gridSize = R >= 3 ? Math.max(1, Math.ceil(foundCount / R)) * R : foundCount;
       _disabledPositions = new Set();
     }
+    _gridCols = R >= 3 ? _gridSize / R : 0;
+    localStorage.setItem('gridCols', String(_gridCols));
+    _syncDisabledToSize(); // clamp to valid state in case counts changed
     document.getElementById('grid-config-panel').classList.remove('hidden');
     _updateRowSelButtons();
     renderGridPreview();
