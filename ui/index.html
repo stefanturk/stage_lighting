@@ -75,12 +75,10 @@
     .lights-status.found { color: #4a8; }
     .lights-status.offline { color: #c44; letter-spacing: 1.5px; }
     .lan-off-warn {
-      display: block;
-      margin-top: 3px;
       color: #e8a33d;
       text-transform: none;
       letter-spacing: 0;
-      font-size: 12px;
+      font-size: 9px;
     }
     #offline-banner {
       display: none;
@@ -1380,7 +1378,6 @@
     <div id="mapping-not-responding" class="mapping-not-responding hidden">
       <span>Is this light not working?</span>
       <button onclick="mappingRetry()">Retry</button>
-      <button onclick="mappingSkip()">Skip</button>
       <button onclick="mappingDontUse()">Don't use this light</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
@@ -2214,10 +2211,10 @@
           // Distinct, debounced faults: a bulb still on Wi-Fi but not answering LAN
           // vs one that dropped Wi-Fi entirely — they need different fixes.
           if (lanOff > 0) {
-            html += `<span class="lan-off-warn">⚠️ ${lanOff} on Wi-Fi but LAN Control is off — see Govee app settings</span>`;
+            html += ` · <span class="lan-off-warn">⚠️ ${lanOff} on Wi-Fi but LAN Control is off — see Govee app settings</span>`;
           }
           if (dropped > 0) {
-            html += `<span class="lan-off-warn">⚠️ ${dropped} light${dropped === 1 ? '' : 's'} lost connection — reconnect to travel router wifi</span>`;
+            html += ` · <span class="lan-off-warn">⚠️ ${dropped} light${dropped === 1 ? '' : 's'} lost connection — reconnect to travel router wifi</span>`;
           }
           st.innerHTML = html;
           st.className = 'lights-status found';
@@ -2686,7 +2683,7 @@
         }, 12000);
       }
     }
-    // Nothing is actively being chased while waiting for a depopulate tap — Retry/Skip/Don't-use
+    // Nothing is actively being chased while waiting for a depopulate tap — Retry/Don't-use
     // don't apply to "which slot should stay empty", so keep the popup down for this sub-mode.
     if (mapping.awaiting_depopulate) {
       clearTimeout(_mappingNoResponseTimer);
@@ -2819,17 +2816,9 @@
     }, 12000);
   }
 
-  function mappingSkip() {
-    clearTimeout(_mappingNoResponseTimer);
-    _mappingNoResponseTimer = null;
-    _lastMappingCurrent = -1;
-    document.getElementById('mapping-not-responding').classList.add('hidden');
-    fetch('/mapping/skip', { method: 'POST' }).catch(() => {});
-  }
-
-  // "Don't use this light": exclude the current device from the map entirely (unlike Skip, it's
-  // never re-offered) and wait for a tap on the grid saying which cell should be the resulting
-  // hole — see mappingDepopulate(). The grid size doesn't shrink, one slot just goes empty.
+  // "Don't use this light": exclude the current device from the map entirely — never re-offered
+  // — and wait for a tap on the grid saying which cell should be the resulting hole — see
+  // mappingDepopulate(). The grid size doesn't shrink, one slot just goes empty.
   function mappingDontUse() {
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;

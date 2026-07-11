@@ -1456,7 +1456,7 @@ class SceneEngine:
         self._mapping_scanning = False
         self._mapping_error = None     # "no_lights" or None
         self._mapping_found_count = 0  # live count during scan
-        self._mapping_lan_off = 0      # bulbs on Wi-Fi w/ LAN Control off (last scan)
+        self._mapping_lan_off_entries = []  # [{"ip","mac"}] on Wi-Fi w/ LAN Control off (last scan)
         self._mapping_ips = []         # IPs discovered at mapping start
         self._mapping_current = 0      # discovery index currently being assigned
         self._mapping_assignments = [] # list of (disc_idx, stage_idx) tuples
@@ -1481,6 +1481,13 @@ class SceneEngine:
         self._disabled_rows = set()          # row indices (0-based, per _row_slots() order)
         self._disabled_row_indices = set()   # expanded stage indices, recomputed on change
         self._resolve_disabled_rows()
+
+        # SKU-level device disable (Devices panel, sku_whitelist): same live freeze treatment
+        # as row-disable — see _resolve_disabled_skus. Unlike rows, this IS sticky into a fresh
+        # mapping scan (discover_govee filters by sku_whitelist directly).
+        self._disabled_sku_indices = set()
+        self._disabled_sku_ips = set()
+        self._resolve_disabled_skus()
 
     def _update_staged_color(self, r, g, b):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
@@ -1911,6 +1918,21 @@ class SceneEngine:
         self._disabled_row_ips = {self.light_map[i] for i in indices
                                    if i < len(self.light_map) and self.light_map[i] is not None}
 
+    def _resolve_disabled_skus(self):
+        """(Re)compute which currently-mapped stage indices belong to a SKU the Devices panel
+        has excluded (sku_whitelist) — same live-freeze treatment as _resolve_disabled_rows, so
+        unchecking a device type in Devices actually stops commands to it, not just future
+        discovery. Reuses _last_scan_devices (ip->sku), already used elsewhere for light_map SKU
+        lookups (e.g. per-segment resolution)."""
+        whitelist = load_settings().get('sku_whitelist', [])
+        indices = set()
+        if whitelist:
+            for i, ip in enumerate(self.light_map):
+                if ip is not None and _last_scan_devices.get(ip, "") not in whitelist:
+                    indices.add(i)
+        self._disabled_sku_indices = indices
+        self._disabled_sku_ips = {self.light_map[i] for i in indices}
+
     # ── Strips as spatial grid extensions ───────────────────────────────────────
     # The segment count (device_segments) is the single source of truth: an index whose device
     # has >1 segment is in _strip_indices and extends the grid by N render points. A strip on a
@@ -1951,6 +1973,7 @@ class SceneEngine:
         self._build_slots()
         self._resolve_device_delays()
         self._resolve_disabled_rows()   # light_map/row_layout may have just changed underneath it
+        self._resolve_disabled_skus()   # ditto for SKU whitelist vs. light_map contents
 
     DEVICE_DELAY_DEFAULT_STRIP_S = 0.2   # multi-segment strips react faster than bulbs by default
 
@@ -2261,7 +2284,7 @@ class SceneEngine:
         while not self._strip_flush_stop.is_set():
             try:
                 with self._strip_lock:
-                    suppress = self._strip_mapping_suppress | self._disabled_row_ips
+                    suppress = self._strip_mapping_suppress | self._disabled_row_ips | self._disabled_sku_ips
                     snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
                             if ip not in suppress}
                 now = time.monotonic()
@@ -2293,11 +2316,12 @@ class SceneEngine:
         in the Devices menu, resolved per-SKU into self._dev_delay). delay==0 — the default for
         every device except a multi-segment strip — writes straight through with no added latency.
 
-        A row flagged disabled (see _resolve_disabled_rows) is frozen at whatever it was last
+        A row flagged disabled (see _resolve_disabled_rows) or a device whose SKU is excluded
+        in the Devices panel (see _resolve_disabled_skus) is frozen at whatever it was last
         showing — every further write is dropped here, the single common sink every bulb write
         (_set_light, _set_indices, _set_all) funnels through. Mapping's own direct UDP sends
         bypass this entirely (by design — a disabled row still has to be usable for calibration)."""
-        if index in self._disabled_row_indices:
+        if index in self._disabled_row_indices or index in self._disabled_sku_indices:
             return
         delay = self._dev_delay.get(index, 0.0)
         if delay <= 0:
@@ -5308,7 +5332,7 @@ class SceneEngine:
         self._mapping_seg_cells = {}
         self._mapping_current_seg = 1
         self._mapping_found_count = 0
-        self._mapping_lan_off = 0
+        self._mapping_lan_off_entries = []
         print("[Map] Starting calibration — scanning...")
 
         def _do_start():
@@ -5319,7 +5343,7 @@ class SceneEngine:
                                         hint_ips=[ip for ip in self.light_map if ip is not None],
                                         on_found=_on_found)
             self._mapping_scanning = False
-            self._mapping_lan_off = len(govee_lan_off(discovered))
+            self._mapping_lan_off_entries = govee_lan_off(discovered)
             if not discovered:
                 print("[Map] No lights found for calibration.")
                 self._mapping_error = "no_lights"
@@ -5466,19 +5490,36 @@ class SceneEngine:
         else:
             self._light_mapping_bulb(self._mapping_current)
 
-    def skip_mapping_bulb(self):
-        if not self._mapping_active or self._mapping_awaiting_depopulate:
+    def _apply_sku_whitelist_to_mapping(self):
+        """SKU whitelist changed (Devices panel) while a mapping session already scanned.
+        Exclude now-forbidden devices the same way "don't use this light" does
+        (_mapping_excluded_disc) instead of leaving them assignable until the next full rescan
+        — that's what let a disabled device keep showing up mid-session until the owner cancelled
+        and re-held Map. Already-assigned devices are left alone."""
+        if not self._mapping_ips:
             return
-        # Drop any partial per-segment placements for the skipped device, and reset the segment
-        # cursor so the next device starts at segment 1.
-        dropped = self._mapping_seg_cells.pop(self._mapping_current, [])
-        self._mapping_assigned_positions.difference_update(dropped)
-        self._mapping_current_seg = 1
-        self._mapping_current += 1
-        if self._mapping_current >= len(self._mapping_ips):
-            self._finish_mapping()
-        else:
-            self._light_mapping_bulb(self._mapping_current)
+        whitelist = load_settings().get('sku_whitelist', [])
+        if not whitelist:
+            return
+        assigned_disc = {d for d, _ in self._mapping_assignments}
+        newly_excluded = False
+        for i, ip in enumerate(self._mapping_ips):
+            if i in assigned_disc or i in self._mapping_excluded_disc:
+                continue
+            if _last_scan_devices.get(ip, "") not in whitelist:
+                self._mapping_excluded_disc.add(i)
+                newly_excluded = True
+        # If the device currently being chased just got excluded, skip past it — no depopulate
+        # tap needed, it was never tied to a claimed position yet.
+        if (newly_excluded and self._mapping_active and not self._mapping_awaiting_depopulate
+                and self._mapping_current < len(self._mapping_ips)
+                and self._mapping_current in self._mapping_excluded_disc):
+            self._stop_mapping_loop()
+            self._mapping_current += 1
+            if self._mapping_current >= len(self._mapping_ips):
+                self._finish_mapping()
+            else:
+                self._light_mapping_bulb(self._mapping_current)
 
     def dont_use_current_light(self):
         """"Don't use this light" (3rd retry-popup option): the device being placed is excluded
@@ -5530,13 +5571,23 @@ class SceneEngine:
             return ""
         return _last_scan_devices.get(self._mapping_ips[self._mapping_current], "")
 
+    def _mapping_excluded_ips(self):
+        """IPs of devices marked "don't use this light" this session (_mapping_excluded_disc
+        holds discovery indices) — used to keep every scan-derived count/warning (found_count,
+        cells_needed, lan_off) in sync with what the operator actually decided to use."""
+        return {self._mapping_ips[i] for i in self._mapping_excluded_disc
+                if i < len(self._mapping_ips)}
+
     def _mapping_cells_needed(self):
         """Grid CELLS the discovered devices actually need — a per-segment strip ("Strip"
         unchecked) occupies one cell per segment, everything else one. The grid panel must size
         and auto-disable from this, not the device count, or the segments have nowhere to land
-        (any segment on a disabled cell makes _finish_mapping drop the whole placement)."""
+        (any segment on a disabled cell makes _finish_mapping drop the whole placement).
+        Excludes "don't use this light" devices — they'll never occupy a cell."""
         total = 0
         for i, ip in enumerate(self._mapping_ips):
+            if i in self._mapping_excluded_disc:
+                continue
             sku = _last_scan_devices.get(ip, "")
             seg = self._mapping_segs.get(i, device_segments(sku))
             total += seg if (seg > 1 and sku in self._per_segment_skus) else 1
@@ -5670,7 +5721,7 @@ class SceneEngine:
         self._mapping_seg_cells = {}
         self._mapping_current_seg = 1
         self._mapping_found_count = 0
-        self._mapping_lan_off = 0
+        self._mapping_lan_off_entries = []
 
         def _do_rescan():
             def _on_found(count):
@@ -5679,7 +5730,7 @@ class SceneEngine:
                                         hint_ips=[ip for ip in self._mapping_old_map if ip is not None],
                                         on_found=_on_found)
             self._mapping_scanning = False
-            self._mapping_lan_off = len(govee_lan_off(discovered))
+            self._mapping_lan_off_entries = govee_lan_off(discovered)
             if not discovered:
                 self._mapping_error = "no_lights"
                 return
@@ -6180,9 +6231,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # empty: they're circles. Exclude them so the UI doesn't offer them as free.
                     "empty_positions": [i for i, ip in enumerate(engine.light_map)
                                         if ip is None and i not in _seg_cells],
-                    # Real, mapped positions whose row is toggled off (Rows panel) — visually
-                    # distinct from empty_positions: something IS there, it's just paused.
-                    "disabled_row_positions": sorted(engine._disabled_row_indices),
+                    # Real, mapped positions whose row (Rows panel) or device type (Devices
+                    # panel) is toggled off — visually distinct from empty_positions:
+                    # something IS there, it's just paused.
+                    "disabled_row_positions": sorted(engine._disabled_row_indices
+                                                      | engine._disabled_sku_indices),
                     # Mapped strips: each one's direction + segment count, so the UI draws a
                     # square + direction arrow for it (the user-facing grid never renumbers/grows).
                     # per_segment strips are drawn as N individual circles instead (see segment_lights).
@@ -6198,11 +6251,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "mapping": {
                         "active": engine._mapping_active,
                         "scanning": engine._mapping_scanning,
-                        "found_count": engine._mapping_found_count,
+                        # "Don't use this light" devices are dropped from every scan-derived
+                        # count below — the operator already decided not to use them, so they
+                        # shouldn't count as "missing" or need explaining (see
+                        # _mapping_excluded_disc / dont_use_current_light).
+                        "found_count": engine._mapping_found_count - len(engine._mapping_excluded_disc),
                         # Cells the found devices need (per-segment strips count each segment).
                         # The grid panel's minimum/default/auto-disable math runs on THIS.
                         "cells_needed": engine._mapping_cells_needed(),
-                        "lan_off": engine._mapping_lan_off,
+                        "lan_off": len([e for e in engine._mapping_lan_off_entries
+                                        if e["ip"] not in engine._mapping_excluded_ips()]),
                         "error": engine._mapping_error,
                         "current": engine._mapping_current,
                         "total": len(engine._mapping_ips),
@@ -6344,6 +6402,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     mutate_settings(_merge_devices)
                     if "device_delay_s" in body:
                         engine._resolve_device_delays()
+                    if "sku_whitelist" in body:
+                        # Live-freeze already-mapped devices of a now-excluded SKU (see
+                        # _resolve_disabled_skus), and drop any not-yet-assigned matching device
+                        # from an in-progress mapping session instead of leaving it stale until
+                        # the next full rescan (see _apply_sku_whitelist_to_mapping).
+                        engine._resolve_disabled_skus()
+                        engine._apply_sku_whitelist_to_mapping()
                 if "disabled_rows" in body and isinstance(body["disabled_rows"], list):
                     # Live-apply, like sku_per_segment — sticks even if the mapping overlay is
                     # later cancelled, because it's a runtime freeze, not a remap.
@@ -6410,9 +6475,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
                 engine.assign_mapping_position(int(body["index"]))
-                self._json({"ok": True})
-            elif self.path == "/mapping/skip":
-                engine.skip_mapping_bulb()
                 self._json({"ok": True})
             elif self.path == "/mapping/retry":
                 engine.retry_mapping_bulb()
