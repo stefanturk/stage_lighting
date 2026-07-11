@@ -844,6 +844,19 @@
     .device-filter-save { background: #1a3a1a; color: #6c6; border-color: #2a4a2a !important; }
     .device-filter-cancel { background: #111; color: #666; }
 
+    /* ── Rows panel: enable/disable a whole physical row without a remap ── */
+    .row-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 0;
+      border-bottom: 1px solid #222;
+    }
+    .row-item:last-child { border-bottom: none; }
+    .row-item-label { font-size: 13px; color: #ccc; text-transform: capitalize; }
+    .row-item input[type=checkbox] { accent-color: #4a9; width: 18px; height: 18px; }
+
     /* ── Offline X on stage map dots ── */
     .light { position: relative; }
     .light.offline::after {
@@ -927,6 +940,15 @@
     .light.light-spacer {
       visibility: hidden;
       pointer-events: none;
+    }
+    /* Real, mapped light whose row is toggled off (Rows panel) — visibly paused, unlike the fully
+       invisible light-placeholder (nothing there at all). Mirrors the mapping overlay's disabled-pos
+       dashed look so "disabled" reads the same in both places. */
+    .light.light-row-disabled {
+      background: #222 !important;
+      border: 1px dashed #444 !important;
+      box-shadow: none !important;
+      opacity: 0.5;
     }
 
     /* ── Remap banner ── */
@@ -1359,12 +1381,14 @@
       <span>Is this light not working?</span>
       <button onclick="mappingRetry()">Retry</button>
       <button onclick="mappingSkip()">Skip</button>
+      <button onclick="mappingDontUse()">Don't use this light</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
     <!-- All 4 controls in one bottom toolbar -->
     <div class="mapping-footer">
       <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
       <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
+      <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
       <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
       <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
       <button class="map-footer-btn map-footer-cancel" onclick="mappingCancel()">Cancel</button>
@@ -1484,6 +1508,20 @@
     </div>
   </div>
 
+  <!-- Rows panel: enable/disable a whole physical row (front/back/audience) at runtime, no remap.
+       Applies immediately on toggle (same live-apply pattern as the Strip checkbox) — Close is just
+       a close, there's nothing to Save. -->
+  <div id="row-panel-modal" class="device-filter-modal hidden">
+    <div class="device-filter-inner">
+      <h3>Rows</h3>
+      <p class="device-filter-hint">Uncheck a row to freeze it at its current color and stop sending it updates — useful mid-show if a row loses power or needs servicing. Rows stay usable for mapping either way.</p>
+      <div id="row-panel-list"></div>
+      <div class="device-filter-actions">
+        <button class="device-filter-cancel" onclick="closeRowPanel()" style="flex: 1;">Close</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Signal-level overlay (opened by the Signals button) -->
   <div id="signal-modal" class="signal-modal hidden" onclick="closeSignalModal()">
     <div class="signal-inner">
@@ -1550,6 +1588,7 @@
 
   let numLights    = 8;
   let emptyPositions = new Set();  // position indices that are null in light_map
+  let disabledRowPositions = new Set();  // real, mapped positions whose row is toggled off (Rows panel)
   let stripInfo = {};              // {idx: {segments, direction}} — strips shown as a square + arrow
   let _stripSig = '';              // last strips signature, to rebuild the map only on change
   let segmentLights = {};          // {cell: {r,g,b,on}} — per-segment device circles (Strip unchecked)
@@ -1726,6 +1765,7 @@
             dot.id = `light-${pos}`;
             const lbl = slots[r] ? slots[r].label : '';
             decorateStripCell(dot, pos);
+            if (disabledRowPositions.has(pos)) dot.classList.add('light-row-disabled');
           }
           if (pos < n && centerSet.has(pos)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: r, col: c }); }
           lr.appendChild(dot);
@@ -1758,6 +1798,7 @@
           num.textContent = i + 1;
           dot.appendChild(num);
           decorateStripCell(dot, i);
+          if (disabledRowPositions.has(i)) dot.classList.add('light-row-disabled');
         }
         if (centerSet.has(i)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: 0, col: i }); }
         dot.id = `light-${i}`;
@@ -1802,6 +1843,7 @@
               num.textContent = pos + 1;
               dot.appendChild(num);
               decorateStripCell(dot, pos);
+              if (disabledRowPositions.has(pos)) dot.classList.add('light-row-disabled');
             }
             if (centerSet.has(pos)) { dot.classList.add('center-zone'); czCells.push({ el: dot, row: rowIdx, col: i }); }
             dot.id = `light-${pos}`;
@@ -2067,6 +2109,15 @@
         data.empty_positions.some(i => !emptyPositions.has(i));
       if (changed) {
         emptyPositions = newSet;
+        buildStageMap(numLights);
+      }
+    }
+    if (data.disabled_row_positions !== undefined) {
+      const newSet = new Set(data.disabled_row_positions);
+      const changed = newSet.size !== disabledRowPositions.size ||
+        data.disabled_row_positions.some(i => !disabledRowPositions.has(i));
+      if (changed) {
+        disabledRowPositions = newSet;
         buildStageMap(numLights);
       }
     }
@@ -2607,11 +2658,15 @@
     closeGridConfig();
 
     // Strip controls (Flip ⇄): only for a grid-extension strip. Per-segment placement has no flip —
-    // each segment is placed individually.
+    // each segment is placed individually. Neither applies while waiting for a depopulate tap —
+    // there's no active device being chased, just a slot to pick.
     const stripCtl = document.getElementById('strip-controls');
-    stripCtl.classList.toggle('hidden', !(mapping.is_strip && !mapping.per_segment));
-    // Instruction: per-segment placement walks the segments one at a time.
-    document.getElementById('mapping-instruction').textContent = mapping.per_segment
+    stripCtl.classList.toggle('hidden', mapping.awaiting_depopulate || !(mapping.is_strip && !mapping.per_segment));
+    // Instruction: per-segment placement walks the segments one at a time; "don't use this light"
+    // swaps to picking which cell should stay empty instead of assigning the current device.
+    document.getElementById('mapping-instruction').textContent = mapping.awaiting_depopulate
+      ? 'Tap the position you want to leave empty'
+      : mapping.per_segment
       ? `Tap where segment ${mapping.seg_index} of ${mapping.segments} is`
       : 'Tap where this light is on the stage';
 
@@ -2631,6 +2686,13 @@
         }, 12000);
       }
     }
+    // Nothing is actively being chased while waiting for a depopulate tap — Retry/Skip/Don't-use
+    // don't apply to "which slot should stay empty", so keep the popup down for this sub-mode.
+    if (mapping.awaiting_depopulate) {
+      clearTimeout(_mappingNoResponseTimer);
+      _mappingNoResponseTimer = null;
+      document.getElementById('mapping-not-responding').classList.add('hidden');
+    }
 
     const foundNote = mapping.found_count > 0 ? `  ·  ${mapping.found_count} found` : '';
     const segNote = mapping.per_segment ? `  ·  segment ${mapping.seg_index}/${mapping.segments}` : '';
@@ -2639,8 +2701,9 @@
     document.getElementById('mapping-rescan-btn').classList.remove('hidden');
 
     // Only rebuild dot grid when state actually changes. Arrows are positional (independent of the
-    // flip), so the flip is NOT part of the key — flipping never moves an arrow.
-    const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}/${mapping.is_strip ? 1 : 0}/${mapping.per_segment ? 'p' + mapping.seg_index : ''}`;
+    // flip), so the flip is NOT part of the key — flipping never moves an arrow. awaiting_depopulate
+    // IS part of the key: it swaps every available dot's tap handler (assign vs. depopulate).
+    const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}/${mapping.is_strip ? 1 : 0}/${mapping.per_segment ? 'p' + mapping.seg_index : ''}/${mapping.awaiting_depopulate ? 'd' : ''}`;
     if (renderKey !== _lastMappingRenderKey) {
       _lastMappingRenderKey = renderKey;
       const area = document.getElementById('mapping-stage-area');
@@ -2674,7 +2737,7 @@
           } else {
             dot.classList.add('available');
             dot.textContent = stageIdx + 1;
-            if (mapping.is_strip && !mapping.per_segment) {
+            if (!mapping.awaiting_depopulate && mapping.is_strip && !mapping.per_segment) {
               const a = document.createElement('span');
               a.className = 'mapping-arrow';
               a.textContent = arrowFor(i, rowIdx, C, R);
@@ -2682,7 +2745,11 @@
             }
             dot.addEventListener('pointerdown', (e) => {
               e.preventDefault();
-              mappingAssign(stageIdx);
+              if (mapping.awaiting_depopulate) {
+                mappingDepopulate(stageIdx);
+              } else {
+                mappingAssign(stageIdx);
+              }
             });
           }
           row.appendChild(dot);
@@ -2758,6 +2825,24 @@
     _lastMappingCurrent = -1;
     document.getElementById('mapping-not-responding').classList.add('hidden');
     fetch('/mapping/skip', { method: 'POST' }).catch(() => {});
+  }
+
+  // "Don't use this light": exclude the current device from the map entirely (unlike Skip, it's
+  // never re-offered) and wait for a tap on the grid saying which cell should be the resulting
+  // hole — see mappingDepopulate(). The grid size doesn't shrink, one slot just goes empty.
+  function mappingDontUse() {
+    clearTimeout(_mappingNoResponseTimer);
+    _mappingNoResponseTimer = null;
+    document.getElementById('mapping-not-responding').classList.add('hidden');
+    fetch('/mapping/dont_use', { method: 'POST' }).catch(() => {});
+  }
+
+  function mappingDepopulate(stageIdx) {
+    fetch('/mapping/depopulate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index: stageIdx }),
+    }).catch(() => {});
   }
 
   // Reverse the strip's traveling-light direction (which physical end is segment 1).
@@ -2936,6 +3021,41 @@
 
   function closeDeviceFilter() {
     document.getElementById('device-filter-modal').classList.add('hidden');
+  }
+
+  // ── Rows panel ────────────────────────────────────────────────────────
+  async function openRowPanel() {
+    document.getElementById('row-panel-modal').classList.remove('hidden');
+    const list = document.getElementById('row-panel-list');
+    list.innerHTML = '<div class="device-filter-empty">Loading…</div>';
+    try {
+      const setResp = await fetch('/settings').then(r => r.json());
+      const disabled = new Set(setResp.disabled_rows || []);
+      const labels = rowSlots(_rowLayout, _rowVariant);
+      list.innerHTML = labels.map((slot, i) => `<div class="row-item">
+          <span class="row-item-label">${slot.label}</span>
+          <input type="checkbox" class="row-check" data-row="${i}" ${disabled.has(i) ? '' : 'checked'} onchange="applyRowToggle()">
+        </div>`).join('');
+    } catch (e) {
+      list.innerHTML = '<div class="device-filter-empty">Failed to load rows.</div>';
+    }
+  }
+
+  // Live-apply the moment a checkbox changes — same immediate pattern as applyStrip(), and for the
+  // same reason: this is a runtime freeze, not part of the mapping/remap transaction, so it must
+  // stick even if the user backs out of the mapping overlay with Cancel.
+  async function applyRowToggle() {
+    const disabledRows = [...document.querySelectorAll('#row-panel-list .row-check')]
+      .filter(c => !c.checked).map(c => parseInt(c.dataset.row, 10));
+    await fetch('/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ disabled_rows: disabledRows }),
+    }).catch(() => {});
+  }
+
+  function closeRowPanel() {
+    document.getElementById('row-panel-modal').classList.add('hidden');
   }
 
   // ── Grid config ───────────────────────────────────────────────────────

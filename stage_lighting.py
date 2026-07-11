@@ -1100,6 +1100,7 @@ def apply_layout_from_body(engine, body, grid_size=None):
     if cols > 0:
         engine.grid_cols = cols
     save_row_layout(engine.row_layout, engine.row_variant, engine.grid_cols)
+    engine._resolve_disabled_rows()   # row membership may have just shifted
     return engine.row_layout, engine.row_variant, engine.grid_cols
 
 
@@ -1466,6 +1467,20 @@ class SceneEngine:
         self._mapping_grid_configured = False
         self._mapping_grid_size = 0
         self._mapping_disabled_positions = set()
+        self._mapping_excluded_disc = set()   # disc_idx marked "don't use this light" — never placed
+        self._mapping_awaiting_depopulate = False   # waiting for a tap: which slot should go empty
+        # True once this mapping session actually left the pre-mapping state (a grid was confirmed
+        # and the identify chase started, or Simulate was entered) — see cancel_mapping(). Opening
+        # the overlay just to flip a Rows/Devices checkbox never sets this.
+        self._mapping_touched_lights = False
+
+        # Row enable/disable (see _resolve_disabled_rows): a whole physical row (front/back/
+        # audience) can be frozen at its last color without a remap — independent of the
+        # mapping/calibration state machine entirely, so toggling it never touches light_map
+        # and is unaffected by mapping cancel.
+        self._disabled_rows = set()          # row indices (0-based, per _row_slots() order)
+        self._disabled_row_indices = set()   # expanded stage indices, recomputed on change
+        self._resolve_disabled_rows()
 
     def _update_staged_color(self, r, g, b):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
@@ -1880,6 +1895,22 @@ class SceneEngine:
         C = self._cols()
         return [list(range(r * C, min((r + 1) * C, n))) for r in range(self.row_layout)]
 
+    def _resolve_disabled_rows(self):
+        """(Re)compute which stage indices are frozen from the persisted `disabled_rows` (a set of
+        row indices into _rows()'s back→front order). Call after mapping/row-layout changes and on
+        load, same pattern as _resolve_seg_counts. A stale row index (row layout shrank since the
+        row was disabled) is simply ignored rather than erroring."""
+        s = load_settings()
+        self._disabled_rows = {int(r) for r in s.get("disabled_rows", [])}
+        rows = self._rows()
+        indices = set()
+        for r in self._disabled_rows:
+            if 0 <= r < len(rows):
+                indices.update(rows[r])
+        self._disabled_row_indices = indices
+        self._disabled_row_ips = {self.light_map[i] for i in indices
+                                   if i < len(self.light_map) and self.light_map[i] is not None}
+
     # ── Strips as spatial grid extensions ───────────────────────────────────────
     # The segment count (device_segments) is the single source of truth: an index whose device
     # has >1 segment is in _strip_indices and extends the grid by N render points. A strip on a
@@ -1919,6 +1950,7 @@ class SceneEngine:
         self._strip_indices = strips
         self._build_slots()
         self._resolve_device_delays()
+        self._resolve_disabled_rows()   # light_map/row_layout may have just changed underneath it
 
     DEVICE_DELAY_DEFAULT_STRIP_S = 0.2   # multi-segment strips react faster than bulbs by default
 
@@ -2229,7 +2261,7 @@ class SceneEngine:
         while not self._strip_flush_stop.is_set():
             try:
                 with self._strip_lock:
-                    suppress = self._strip_mapping_suppress
+                    suppress = self._strip_mapping_suppress | self._disabled_row_ips
                     snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
                             if ip not in suppress}
                 now = time.monotonic()
@@ -2259,7 +2291,14 @@ class SceneEngine:
     def _dispatch_real(self, index, r, g, b, on, force=False):
         """Write to the real driver, honoring this device's calibrated output delay (device_delay_s
         in the Devices menu, resolved per-SKU into self._dev_delay). delay==0 — the default for
-        every device except a multi-segment strip — writes straight through with no added latency."""
+        every device except a multi-segment strip — writes straight through with no added latency.
+
+        A row flagged disabled (see _resolve_disabled_rows) is frozen at whatever it was last
+        showing — every further write is dropped here, the single common sink every bulb write
+        (_set_light, _set_indices, _set_all) funnels through. Mapping's own direct UDP sends
+        bypass this entirely (by design — a disabled row still has to be usable for calibration)."""
+        if index in self._disabled_row_indices:
+            return
         delay = self._dev_delay.get(index, 0.0)
         if delay <= 0:
             self.real.set_light(index, r, g, b, on, force=force)
@@ -5256,6 +5295,9 @@ class SceneEngine:
         self._mapping_grid_configured = False
         self._mapping_grid_size = 0
         self._mapping_disabled_positions = set()
+        self._mapping_excluded_disc = set()
+        self._mapping_awaiting_depopulate = False
+        self._mapping_touched_lights = False
         # Reset immediately so stale values from last session don't show during scan
         self._mapping_ips = []
         self._mapping_current = 0
@@ -5391,7 +5433,7 @@ class SceneEngine:
         self._mapping_thread.start()
 
     def assign_mapping_position(self, stage_idx):
-        if not self._mapping_active:
+        if not self._mapping_active or self._mapping_awaiting_depopulate:
             return
         if stage_idx in self._mapping_assigned_positions:
             return
@@ -5425,7 +5467,7 @@ class SceneEngine:
             self._light_mapping_bulb(self._mapping_current)
 
     def skip_mapping_bulb(self):
-        if not self._mapping_active:
+        if not self._mapping_active or self._mapping_awaiting_depopulate:
             return
         # Drop any partial per-segment placements for the skipped device, and reset the segment
         # cursor so the next device starts at segment 1.
@@ -5438,8 +5480,36 @@ class SceneEngine:
         else:
             self._light_mapping_bulb(self._mapping_current)
 
+    def dont_use_current_light(self):
+        """"Don't use this light" (3rd retry-popup option): the device being placed is excluded
+        from the map entirely — never re-offered, never auto-filled into a leftover slot (see
+        _finish_mapping). Since the grid size doesn't shrink, we need the operator to say which
+        cell should be the resulting hole — stop the chase and wait for a /mapping/depopulate tap
+        instead of immediately advancing."""
+        if not self._mapping_active or self._mapping_awaiting_depopulate:
+            return
+        self._stop_mapping_loop()
+        self._mapping_excluded_disc.add(self._mapping_current)
+        self._mapping_awaiting_depopulate = True
+
+    def depopulate_position(self, stage_idx):
+        """Completes dont_use_current_light(): the tapped cell becomes the hole left by the
+        excluded device, reusing the exact same _mapping_disabled_positions set grid-config uses
+        for pre-declared empty slots — so _finish_mapping needs no special-casing for this path."""
+        if not self._mapping_active or not self._mapping_awaiting_depopulate:
+            return
+        if stage_idx in self._mapping_assigned_positions:
+            return
+        self._mapping_disabled_positions.add(stage_idx)
+        self._mapping_awaiting_depopulate = False
+        self._mapping_current += 1
+        if self._mapping_current >= len(self._mapping_ips):
+            self._finish_mapping()
+        else:
+            self._light_mapping_bulb(self._mapping_current)
+
     def retry_mapping_bulb(self):
-        if not self._mapping_active:
+        if not self._mapping_active or self._mapping_awaiting_depopulate:
             return
         self._light_mapping_bulb(self._mapping_current)
 
@@ -5549,6 +5619,12 @@ class SceneEngine:
         self._light_mapping_bulb(disc_idx)
 
     def cancel_mapping(self):
+        """Cancel out of the mapping overlay. If nothing ever actually left the pre-mapping state
+        (see _mapping_touched_lights — scanning, grid-config, Rows/Devices toggles never drive the
+        real lights, only a confirmed grid or Simulate do), there's nothing to restore: skip the
+        light_map/real rebuild AND the forced set_scene("off") entirely, so a Rows-only or
+        Devices-only visit to the mapping menu never disturbs the running show, even on Cancel."""
+        touched = self._mapping_touched_lights
         self._stop_mapping_loop()
         self._mapping_active = False
         self._mapping_scanning = False
@@ -5556,10 +5632,15 @@ class SceneEngine:
         self._mapping_grid_configured = False
         self._mapping_grid_size = 0
         self._mapping_disabled_positions = set()
+        self._mapping_excluded_disc = set()
+        self._mapping_awaiting_depopulate = False
         self._mapping_found_count = 0
         self._mapping_ips = []
         self._mapping_seg_cells = {}
         self._mapping_current_seg = 1
+        self._mapping_touched_lights = False
+        if not touched:
+            return
         self.light_map = list(self._mapping_old_map)
         if self.light_map:
             self.real = GoveeDriver(self.light_map)
@@ -5580,6 +5661,8 @@ class SceneEngine:
         self._mapping_grid_configured = False
         self._mapping_grid_size = 0
         self._mapping_disabled_positions = set()
+        self._mapping_excluded_disc = set()
+        self._mapping_awaiting_depopulate = False
         self._mapping_ips = []
         self._mapping_current = 0
         self._mapping_assignments = []
@@ -5877,9 +5960,13 @@ class SceneEngine:
                 continue
             seg_placements[ip] = valid
             reserved.update(valid)
-        # Fill unassigned (skipped) lights into non-disabled empty slots (never a reserved seg cell)
+        # Fill unassigned (skipped) lights into non-disabled empty slots (never a reserved seg cell).
+        # Excluded devices ("don't use this light") are dropped here too — they must NOT resurface
+        # as a leftover fill, or depopulating one slot would just silently relocate the device to
+        # another, defeating the whole point.
         assigned_disc = {d for d, _ in self._mapping_assignments}
-        unassigned = [e for i, e in enumerate(self._mapping_ips) if i not in assigned_disc]
+        unassigned = [e for i, e in enumerate(self._mapping_ips)
+                     if i not in assigned_disc and i not in self._mapping_excluded_disc]
         j = 0
         for i in range(grid_size):
             if new_map[i] is None and i not in disabled and i not in reserved and j < len(unassigned):
@@ -5896,6 +5983,8 @@ class SceneEngine:
         self._mapping_grid_configured = False
         self._mapping_found_count = 0
         self._mapping_ips = []
+        self._mapping_excluded_disc = set()
+        self._mapping_awaiting_depopulate = False
         self._mapping_seg_cells = {}
         self._mapping_current_seg = 1
         self._simulated = False
@@ -5953,6 +6042,7 @@ class SceneEngine:
         self.offline_indices = set()
         self.requires_remap = False
         self._simulated = True
+        self._mapping_touched_lights = True   # left the pre-mapping map — cancel must restore it
         print(f"[Simulate] Virtual grid: {grid_size} positions, {len(disabled)} disabled")
 
         # Go straight to Pulse on a fresh map (no disco intro), starting on red.
@@ -6010,7 +6100,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # Per-SKU output delay override (seconds) — calibrated live from the
                             # Devices menu. Unlisted SKUs fall back to the resolved default (0.2s
                             # for a multi-segment strip, 0 otherwise — see _resolve_device_delays).
-                            "device_delay_s": s.get("device_delay_s", {})})
+                            "device_delay_s": s.get("device_delay_s", {}),
+                            # Physical rows (front/back/audience, per _rows()) flagged to stop
+                            # receiving runtime updates — frozen at their last color, not remapped.
+                            "disabled_rows": sorted(engine._disabled_rows),
+                            "row_count": len(engine._rows())})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
@@ -6086,6 +6180,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # empty: they're circles. Exclude them so the UI doesn't offer them as free.
                     "empty_positions": [i for i, ip in enumerate(engine.light_map)
                                         if ip is None and i not in _seg_cells],
+                    # Real, mapped positions whose row is toggled off (Rows panel) — visually
+                    # distinct from empty_positions: something IS there, it's just paused.
+                    "disabled_row_positions": sorted(engine._disabled_row_indices),
                     # Mapped strips: each one's direction + segment count, so the UI draws a
                     # square + direction arrow for it (the user-facing grid never renumbers/grows).
                     # per_segment strips are drawn as N individual circles instead (see segment_lights).
@@ -6114,6 +6211,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "grid_configured": engine._mapping_grid_configured,
                         "grid_size": engine._mapping_grid_size,
                         "disabled_positions": list(engine._mapping_disabled_positions),
+                        # "Don't use this light" was tapped for the current device — the assign
+                        # grid should ask "which position should stay empty?" instead of assigning.
+                        "awaiting_depopulate": engine._mapping_awaiting_depopulate,
                         "simulated": engine._simulated,
                         # The bulb currently being placed: is it a strip, and its live direction +
                         # segment count — so the mapping overlay shows Flip ⇄ and segment +/-.
@@ -6244,6 +6344,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     mutate_settings(_merge_devices)
                     if "device_delay_s" in body:
                         engine._resolve_device_delays()
+                if "disabled_rows" in body and isinstance(body["disabled_rows"], list):
+                    # Live-apply, like sku_per_segment — sticks even if the mapping overlay is
+                    # later cancelled, because it's a runtime freeze, not a remap.
+                    def _merge_rows(data):
+                        rows = []
+                        for r in body["disabled_rows"]:
+                            try:
+                                rows.append(int(r))
+                            except (TypeError, ValueError):
+                                pass
+                        data["disabled_rows"] = sorted(set(rows))
+                    mutate_settings(_merge_rows)
+                    engine._resolve_disabled_rows()
                 self._json({"beat_sync": engine.beat_sync})
             elif self.path == "/drift":
                 length = int(self.headers.get("Content-Length", 0))
@@ -6304,6 +6417,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/mapping/retry":
                 engine.retry_mapping_bulb()
                 self._json({"ok": True})
+            elif self.path == "/mapping/dont_use":
+                engine.dont_use_current_light()
+                self._json({"ok": True})
+            elif self.path == "/mapping/depopulate":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                engine.depopulate_position(int(body["index"]))
+                self._json({"ok": True})
             elif self.path == "/mapping/flip":
                 engine.flip_mapping_strip()
                 self._json({"ok": True, "direction": engine._mapping_dir})
@@ -6341,6 +6462,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     apply_layout_from_body(engine, body, grid_size=engine._mapping_grid_size)
                 engine._mapping_grid_configured = True
                 engine._mapping_active = True
+                engine._mapping_touched_lights = True   # the identify chase is about to start for real
                 def _start_assign():
                     engine.set_scene("off")
                     time.sleep(0.1)
