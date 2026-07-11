@@ -2187,6 +2187,7 @@
     let _holdTimer = null;
     let _released = false;
     let _holdFired = false;   // the hold threshold elapsed → this press is a HOLD, not a tap
+    let _holdIsTapChase = false;   // this hold is on the ALREADY-PLAYING scene → tap chase, not preview
     btn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       // Capture the pointer so the release always fires on THIS button, even if
@@ -2215,6 +2216,14 @@
       _holdTimer = setTimeout(() => {
         _holdFired = true;
         btn.classList.add('holding');
+        // Holding the scene that's ALREADY playing is a completely different effect (a beat-synced
+        // tap chase swept across the stage) from holding a DIFFERENT scene (preview-and-revert,
+        // handled below unchanged) — branch here rather than falling into the recolor/preview path.
+        _holdIsTapChase = (sceneName === _holdPrevScene);
+        if (_holdIsTapChase) {
+          fetch('/tapchase/start', { method: 'POST' });
+          return;
+        }
         // No color picked since the last hold → reuse the last hold's color, so repeated
         // hold/release cycles keep e.g. red fireworks without re-picking red every time.
         // (Selected directly — selectColor mid-hold would re-fire the current scene.)
@@ -2235,7 +2244,10 @@
       btn.classList.remove('holding');
       _holdActive = false;
       _holdBtnId = null;
-      if (_holdFired) {
+      if (_holdFired && _holdIsTapChase) {
+        // Tap chase: the scene never changed, so there's nothing to revert — just stop the sweep.
+        fetch('/tapchase/stop', { method: 'POST' });
+      } else if (_holdFired) {
         // Hold: remember the color this hold used (so the next hold reuses it), revert the
         // color to the pre-hold baseline, then snap the previous scene back — no roll-out.
         _lastHoldSwatch = selectedSwatch;

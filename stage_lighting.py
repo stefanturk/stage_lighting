@@ -1199,6 +1199,10 @@ class SceneEngine:
     # bulb at full brightness forever.
     HIGHLIGHT_TTL_S = 4.0
     HIGHLIGHT_FADE_S = 0.4   # ease-in/out for hold-to-highlight boost & release (0.3-0.5s target)
+    # Hold-current-scene tap chase: holding the scene button that's ALREADY playing sweeps a
+    # beat-synced tap down the stage (see _tapchase_loop) instead of the plain recolor-on-hold.
+    TAP_FADE_S = 0.5   # bulb on-time per tap (peak-to-off)
+    TAP_STRIP_HOLD_S = 0.12   # dwell before releasing a strip's turn, so its rollout gets a burst
     # Hold-a-strip rollout: pressing a continuous ("Strip" checked) multi-segment strip fires a
     # full-brightness wave from segment 1 outward — each segment ignites HL_ROLL_STEP_S after the
     # one before it and holds until release, when a matching dark wave chases it back down. A short
@@ -1360,6 +1364,17 @@ class SceneEngine:
         self._auto_color_history = []   # last few color indices, to avoid immediate repeats
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
         self._auto_thread.start()
+
+        # Hold-current-scene tap chase (see class constants above). A pure overlay on top of
+        # whatever scene is already running — never kills/restarts it. Direction is chosen fresh
+        # each time the hold starts and held constant for the whole press.
+        self._tapchase_active = False
+        self._tapchase_dir = 1
+        self._tapchase_pos = 0
+        self._tapchase_last_half = None
+        self._tapchase_dark = False   # True while holding "All" — taps go dark instead of bright
+        self._tapchase_thread = threading.Thread(target=self._tapchase_loop, daemon=True)
+        self._tapchase_thread.start()
 
         # Strips / multi-zone devices. A strip is a spatial EXTENSION of the 2D grid: segment 1
         # sits on its mapped cell, segments 2..N march outward along an axis set by its row, so a
@@ -3219,6 +3234,105 @@ class SceneEngine:
                 _crash_log(f"auto_loop tick error (continuing): {e!r}")
             time.sleep(0.05)
 
+    # ── Hold-current-scene tap chase ────────────────────────────────────────
+    def tapchase_start(self):
+        """Begin the sweep. A no-op if already running (a re-fired hold-timer or a stray
+        double POST shouldn't restart the direction/position mid-sweep). Holding the "All"
+        scene (id "all"/"white" — everything already lit) inverts the effect: instead of
+        tapping lights ON in sequence, it taps them OFF (and strips get a dark burst instead
+        of a bright one) — the natural opposite when the stage starts fully lit."""
+        if self._tapchase_active:
+            return
+        self._tapchase_dir = random.choice((1, -1))
+        self._tapchase_pos = 0
+        self._tapchase_last_half = None
+        self._tapchase_dark = self.current in ('all', 'white')
+        self._tapchase_active = True
+
+    def tapchase_stop(self):
+        """Stop advancing. The in-flight tap (bulb fade-out / strip release wave) is left to
+        finish on its own — no need to force-clear it, it's short and self-cleaning."""
+        self._tapchase_active = False
+
+    def _tapchase_order(self):
+        """Stage positions to sweep, in light_map's authoritative left-to-right order (or its
+        reverse), skipping empty slots."""
+        order = [i for i, ip in enumerate(self.light_map) if ip is not None]
+        if self._tapchase_dir < 0:
+            order.reverse()
+        return order
+
+    def _tapchase_step(self):
+        """Tap the next stage position in the sweep. Strips get the same rollout burst a manual
+        tap/hold on the calibration map produces (fires via set_highlight so continuous vs.
+        per-segment strips are dispatched exactly like a real touch); bulbs get a much quicker
+        flash (see _tap_flash) so half-beat-apart taps read as distinct hits."""
+        order = self._tapchase_order()
+        if not order:
+            return
+        idx = order[self._tapchase_pos % len(order)]
+        self._tapchase_pos += 1
+        if self._dev_is_mode_a_strip(idx):
+            self.set_highlight(self._highlight | {idx})
+            if self._tapchase_dark:
+                entry = self._strip_roll.get(idx)
+                if entry is not None:
+                    entry['dark'] = True   # roll pump lights the traveling band OFF instead of bright
+
+            def _release(idx=idx):
+                time.sleep(self.TAP_STRIP_HOLD_S)
+                self.set_highlight(self._highlight - {idx})
+
+            threading.Thread(target=_release, daemon=True).start()
+        else:
+            self._tap_flash(idx, dark=self._tapchase_dark)
+
+    def _tap_flash(self, idx, dark=False):
+        """Quick beat-tap flash for one bulb (or per-segment strip) slot: jump straight to the
+        highlight color (or to black, if `dark` — the inverted "All" effect), then ease back
+        toward the natural live color over TAP_FADE_S. Reuses _highlight_fade/_highlight_blend
+        (via a per-entry 'dur' override) rather than a parallel mechanism, so it inherits the exact
+        same reliable-cleanup pump pattern as a manual highlight release."""
+        now = time.monotonic()
+        if dark:
+            from_color = (0, 0, 0)
+        else:
+            from_color = self._highlight_color(*self.live_color)[:3]
+        self._highlight_fade[idx] = {'mode': 'out', 't0': now, 'from': from_color, 'dur': self.TAP_FADE_S}
+        off_scene = self.current in ('off', 'blackout')
+
+        def _pump(idx=idx, off_scene=off_scene, t0=now):
+            t_end = t0 + self.TAP_FADE_S
+            while True:
+                if off_scene:
+                    self._set_light_reliable(idx, 0, 0, 0, on=False)
+                else:
+                    self._set_light(idx, *self.live_color, force=True)
+                if time.monotonic() >= t_end:
+                    break
+                time.sleep(0.02)
+
+        threading.Thread(target=_pump, daemon=True).start()
+
+    def _tapchase_loop(self):
+        """Persistent daemon (same pattern as _auto_loop): idles cheaply until a hold engages
+        tapchase, then steps once per half-beat using the same beat-grid primitive every other
+        beat-locked scene uses, so taps land in sync with tap tempo (and any live tempo change)
+        rather than drifting within a poll window. A transient exception must never kill it."""
+        while True:
+            try:
+                if self._tapchase_active:
+                    beat_s = max(0.05, self.tap.beat_seconds)
+                    hi = self._beat_index(beat_s / 2.0)
+                    if hi != self._tapchase_last_half:
+                        self._tapchase_last_half = hi
+                        self._tapchase_step()
+                else:
+                    self._tapchase_last_half = None
+            except Exception as e:
+                _crash_log(f"tapchase_loop tick error (continuing): {e!r}")
+            time.sleep(0.02)
+
     def _set_light(self, index, r, g, b, on=True, force=False):
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
             self.virtual.set_light(index, 0, 0, 0, False)
@@ -3287,7 +3401,8 @@ class SceneEngine:
                         int(b + (hb - b) * ee), True)
             return hr, hg, hb, hon
         if fade and fade['mode'] == 'out':
-            e = min(1.0, (now - fade['t0']) / self.HIGHLIGHT_FADE_S)
+            dur = fade.get('dur', self.HIGHLIGHT_FADE_S)
+            e = min(1.0, (now - fade['t0']) / dur)
             if e >= 1.0:
                 del self._highlight_fade[dev]
                 return r, g, b, on
@@ -3301,9 +3416,10 @@ class SceneEngine:
         """Held/rolling strip → paint per segment (whole-device scene paths: _set_light / _set_all /
         _set_raw). A continuous strip mid-rollout lights the moving bright band — each boosted
         segment gets a full-brightness spotlight derived from its OWN scene color, the rest keep the
-        scene's windowed color so the pattern survives behind the wave. With no active rollout this
-        falls back to the legacy segment-1-only boost. A single-segment (or unmapped) device still
-        gets the old whole-device fill, since that IS its only segment.
+        scene's windowed color so the pattern survives behind the wave (roll['dark'] inverts the band
+        to black instead — the tap-chase "All" reversal). With no active rollout this falls back to
+        the legacy segment-1-only boost. A single-segment (or unmapped) device still gets the old
+        whole-device fill, since that IS its only segment.
 
         Note: for a rolling strip the passed (r,g,b) is ignored — the band + resting colors are
         derived per segment from _strip_raw_buf (the scene's last per-segment color, or the live
@@ -3325,7 +3441,10 @@ class SceneEngine:
             else:
                 nr, ng, nb, non = raw
             if self._roll_seg_boosted(roll, seg - 1, now):
-                br, bg, bb, bon = self._highlight_color(nr, ng, nb)
+                if roll.get('dark'):
+                    br, bg, bb, bon = 0, 0, 0, True   # tap-chase "All" reversal: band travels dark
+                else:
+                    br, bg, bb, bon = self._highlight_color(nr, ng, nb)
                 self._strip_write_seg(ip, seg, br, bg, bb, bon)
             else:
                 wr, wg, wb, won = self._bri_apply(nr, ng, nb, non, strip=True)
@@ -6018,7 +6137,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             # auto won't change scene/color a moment after the user just did. (Auto
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
             _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed",
-                             "/drift", "/brightness", "/highlight", "/settings")
+                             "/drift", "/brightness", "/highlight", "/settings", "/tapchase/")
             if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
                 engine.note_user_activity()
             if self.path.startswith("/scene/"):
@@ -6165,6 +6284,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length)) if length else {}
                 engine.set_highlight(body.get("indices", []))
                 self._json({"highlight": sorted(engine._highlight)})
+            elif self.path == "/tapchase/start":
+                engine.tapchase_start()
+                self._json({"tapchase": True})
+            elif self.path == "/tapchase/stop":
+                engine.tapchase_stop()
+                self._json({"tapchase": False})
             elif self.path == "/mapping/start":
                 engine.start_mapping()
                 self._json({"mapping": "starting"})
