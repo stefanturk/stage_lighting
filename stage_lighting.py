@@ -4551,25 +4551,39 @@ class SceneEngine:
         # Bulb tracks in SLOT space, STRIPS EXCLUDED — each strip runs as its OWN track below so it
         # chases from t=0 (concurrent with the stage), instead of only lighting when the shared snake
         # reaches it. 3–4 rows ride one boustrophedon snake; 1–2 rows use per-row/perimeter tracks.
-        # Uses _cell_slots (not _dev_slot_list) so a per-segment strip's placed cells each contribute
-        # their OWN one segment slot at their track position — instead of the whole device dumping
-        # all N segments, in segment order, wherever its anchor cell happens to fall in the track.
+        # A per-segment ("Strip" unchecked) strip is ALSO excluded here and gets its own single track
+        # below (built in wire/segment order via _dev_slot_list, not split across the front/back
+        # tracks by _cell_slots) — its 15 segments are one continuous physical LED run, and giving
+        # its back-placed and front-placed segments to two INDEPENDENTLY-animated tracks put two
+        # unrelated dot/tail chases driving adjacent physical LEDs, which read as a jumpy glitch
+        # right where the wire crosses from back to front placement (confirmed on hardware; see
+        # git history — the _cell_slots-per-track version tried first).
         def _expand_devs(devs):
             return [s for dev in devs
-                    if dev not in self._comet_strip_indices
-                    for s in self._cell_slots(dev)]
+                    if dev not in self._comet_strip_indices and dev not in self._per_seg_dev_cells
+                    for s in self._dev_slot_list(dev)]
 
         if self._multi_row():
             snake = []
             for ri, row in enumerate(self._rows()):
-                cells = [i for i in row if i not in self._comet_strip_indices]
-                expanded = [s for dev in cells for s in self._cell_slots(dev)]
+                cells = [i for i in row
+                         if i not in self._comet_strip_indices and i not in self._per_seg_dev_cells]
+                expanded = [s for dev in cells for s in self._dev_slot_list(dev)]
                 snake += expanded if ri % 2 == 0 else expanded[::-1]
             tracks = [snake]
         elif self._two_rows():
             tracks = [_expand_devs(self._front()), _expand_devs(self._back())]
         else:
             tracks = [_expand_devs(self._front() + self._back()[::-1])]
+
+        # Each per-segment strip rides its OWN track, in wire order, concurrent with the bulb
+        # tracks above (same "chases from t=0" treatment continuous strips get via strip_blobs).
+        for dev in self._per_seg_dev_cells:
+            if dev in disabled:
+                continue
+            segs = self._dev_slot_list(dev)
+            if segs:
+                tracks.append(segs)
 
         tracks = [t for t in tracks if t]
         if not tracks:
@@ -4622,6 +4636,29 @@ class SceneEngine:
                      for _ in range(nb)]
             strip_blobs[dev] = {"slots": slots_d, "blobs": blobs}
 
+        # Per-segment strip cells ride the SAME dot/tail math as bulbs above (each cell is its own
+        # track slot), but their color still lands on the strip via the razer flush loop's own
+        # independent ~20Hz sample — same producer/consumer beat as Ocean had (see backfront/
+        # _ocean_thread's _strip_v_ema comment): the tail's continuously-changing per-frame factor
+        # beats against that independent sample rate and reads as a glitchy strobe pulse instead of
+        # a smooth chase, especially over the strip's wider dynamic range. Same fix: a short EMA on
+        # these slots' color before it's sent, settling to the true target in ~STRIP_BRI_TAU.
+        strip_cell_slots = set(self._per_seg_cell_slot.values())
+        _strip_c_ema = {}
+        STRIP_BRI_TAU = 0.18
+
+        def _set_track_slot(slot, r, g, b):
+            if slot not in strip_cell_slots:
+                self._set_slot(slot, r, g, b)
+                return
+            pr, pg, pb = _strip_c_ema.get(slot, (r, g, b))
+            alpha = min(1.0, (dt / STRIP_BRI_TAU) * 3.0) if dt > 0 else 1.0
+            nr = pr + (r - pr) * alpha
+            ng = pg + (g - pg) * alpha
+            nb = pb + (b - pb) * alpha
+            _strip_c_ema[slot] = (nr, ng, nb)
+            self._set_slot(slot, int(nr), int(ng), int(nb))
+
         fade_dur = 0.0 if self._instant else max(1.0, 2.0 * self.tap.beat_seconds)
         t0 = time.monotonic()
         last_beat = self._beat_index(self.tap.beat_seconds *
@@ -4652,12 +4689,12 @@ class SceneEngine:
                         if k < self.TAIL_LEN:
                             factor = max(factor, self.TAIL_DECAY ** k)
                     if factor >= 0.999:
-                        self._set_slot(slot, hr, hg, hb)       # dot head — full, relights even mid-fade
+                        _set_track_slot(slot, hr, hg, hb)      # dot head — full, relights even mid-fade
                     elif e >= 1.0:
                         br = fr + (hr - fr) * factor
                         bg = fg + (hg - fg) * factor
                         bb = fb + (hb - fb) * factor
-                        self._set_slot(slot, int(br), int(bg), int(bb))
+                        _set_track_slot(slot, int(br), int(bg), int(bb))
                     else:   # bulb still fading prior → floor, tail on top
                         pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
                         br = pr + (fr - pr) * e
@@ -4666,7 +4703,7 @@ class SceneEngine:
                         br += (hr - br) * factor
                         bg += (hg - bg) * factor
                         bb += (hb - bb) * factor
-                        self._set_slot(slot, int(br), int(bg), int(bb))
+                        _set_track_slot(slot, int(br), int(bg), int(bb))
 
             smult = self.SPEED_CHASE_STRIP[self.scene_speeds.get('chase', 1)]
             for dev, sb in strip_blobs.items():
