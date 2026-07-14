@@ -4074,6 +4074,15 @@ class SceneEngine:
             dvals = [self._cell_slot(s)[0] + self._cell_slot(s)[1] for s in range(n)]
             d_min = min(dvals) if dvals else 0.0
             d_range = max((max(dvals) - d_min) if dvals else 1.0, 1e-6)
+        # NOTE: 1–2 rows intentionally keeps the RAW slot-array index for position (not each
+        # segment's real stage cell) — tried mapping a per-segment strip's segments to their true
+        # placed cell (matching the chase/checkers fix below), but rainbow's hue is a CONTINUOUS
+        # cyclic value along the physical wire, not a discrete per-zone color: real-cell mapping
+        # put a big color SEAM exactly where the strip wraps from the back row to the front row
+        # (physically adjacent segments, but far apart in flat cell-index terms), which read as
+        # "destroyed" on hardware. Segment-order keeps the strip's own gradient smooth (just
+        # possibly a narrower slice of the overall spread), which looks right for a continuous LED
+        # run even though it isn't literally "this segment's real (x,y)".
 
         # Strip segments flow through the SAME field as the floods (seam EXTEND): one continuous
         # rainbow rolls off the bulbs straight into the strip via each segment's real (x,y) —
@@ -4100,38 +4109,19 @@ class SceneEngine:
         def frame_color(slot, phase, wp):
             return light_rgb(slot, phase, wp)
 
-        # Entry rollout: outside-in cascade, like Ocean — bulbs+strip segments reveal progressively
-        # from the edges inward as the real rainbow colors arrive, instead of the whole field fading
-        # in at once (which, entering from a dark scene, read as "dark melting into dark" since the
-        # brightness wave starts most cells near its dim floor).
+        # Entry: same smooth fade-in Chase uses for its background — every light eases from its
+        # PRIOR color to its live rainbow target over ~2 beats, all together, instead of a
+        # staggered tier-by-tier cascade sweeping across the stage. The rainbow itself (hue cycle +
+        # roaming brightness wave) starts moving immediately at t=0, same as Chase's dots.
         self._stop_drift()
-        rows_s = self._rows_slots()
-        if len(rows_s) > 1:
-            tiers = []
-            i, j = 0, len(rows_s) - 1
-            while i <= j:
-                tiers.append(rows_s[i] if i == j else rows_s[i] + rows_s[j])
-                i += 1; j -= 1
-        else:
-            row = rows_s[0] if rows_s else list(range(n))
-            tiers = []
-            i, j = 0, len(row) - 1
-            while i <= j:
-                tiers.append([row[i]] if i == j else [row[i], row[j]])
-                i += 1; j -= 1
-        step_beats, _ = self._cascade_plan(len(tiers), self._rollout_step_beats())
-        step_t = max(0.03, step_beats * self.tap.beat_seconds) * 2.0
-        for tier in tiers:
-            if self._stop.is_set():
-                return
-            for slot in tier:
-                self._set_slot(slot, *frame_color(slot, 0.0, 0.0))
-            self._entry_wait(step_t)
+        prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
+        fade_dur = 0.0 if self._instant else max(1.0, 2.0 * self.tap.beat_seconds)
         if self.drift_amount > 0:
             self._restart_drift()
 
         phase = 0.0
         prev_t = time.time()
+        t0 = time.monotonic()
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('rainbow', 1)
             cycle_s = self.SPEED_RAINBOW[speed]
@@ -4148,8 +4138,17 @@ class SceneEngine:
             elif wave_pos <= 0.0:
                 wave_pos = 0.0; wave_dir = 1.0
 
+            e = 1.0 if fade_dur <= 0 else min(1.0, (time.monotonic() - t0) / fade_dur)
+            e = e * e * (3 - 2 * e)                 # smoothstep ease for the entry fade
             for i in range(n):
-                self._set_slot(i, *frame_color(i, phase, wave_pos))
+                tr, tg, tb = frame_color(i, phase, wave_pos)
+                if e >= 1.0:
+                    self._set_slot(i, tr, tg, tb)
+                else:
+                    dev = self._slots[i][0] if i < len(self._slots) else i
+                    pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
+                    self._set_slot(i, int(pr + (tr - pr) * e),
+                                   int(pg + (tg - pg) * e), int(pb + (tb - pb) * e))
 
             self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider) — was hardcoded RAINBOW_STEP (~8 FPS)
 
@@ -4242,8 +4241,11 @@ class SceneEngine:
             return
 
         # 1–2 row: even/odd slot positions alternate, strip segments counted individually.
+        # _cell_slots (not _dev_slot_list): a per-segment strip's placed cell contributes its OWN
+        # one segment slot at that cell's stage position, instead of the whole device dumping all
+        # its segments, in segment order, at wherever the anchor cell falls in front/back.
         front = self._front(); back = self._back()
-        all_slots = [s for dev in (back + front) for s in self._dev_slot_list(dev)]
+        all_slots = [s for dev in (back + front) for s in self._cell_slots(dev)]
         even_slots = all_slots[0::2]
         odd_slots  = all_slots[1::2]
         r, g, b = self.staged_color
@@ -4549,16 +4551,19 @@ class SceneEngine:
         # Bulb tracks in SLOT space, STRIPS EXCLUDED — each strip runs as its OWN track below so it
         # chases from t=0 (concurrent with the stage), instead of only lighting when the shared snake
         # reaches it. 3–4 rows ride one boustrophedon snake; 1–2 rows use per-row/perimeter tracks.
+        # Uses _cell_slots (not _dev_slot_list) so a per-segment strip's placed cells each contribute
+        # their OWN one segment slot at their track position — instead of the whole device dumping
+        # all N segments, in segment order, wherever its anchor cell happens to fall in the track.
         def _expand_devs(devs):
             return [s for dev in devs
-                    if dev not in disabled and dev not in self._comet_strip_indices
-                    for s in self._dev_slot_list(dev)]
+                    if dev not in self._comet_strip_indices
+                    for s in self._cell_slots(dev)]
 
         if self._multi_row():
             snake = []
             for ri, row in enumerate(self._rows()):
-                cells = [i for i in row if i not in disabled and i not in self._comet_strip_indices]
-                expanded = [s for dev in cells for s in self._dev_slot_list(dev)]
+                cells = [i for i in row if i not in self._comet_strip_indices]
+                expanded = [s for dev in cells for s in self._cell_slots(dev)]
                 snake += expanded if ri % 2 == 0 else expanded[::-1]
             tracks = [snake]
         elif self._two_rows():
