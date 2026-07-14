@@ -5368,27 +5368,28 @@ class SceneEngine:
         # sweep. Reshuffled each time every slot has been hit once.
         order = list(range(n))
         random.shuffle(order)
-
-        # Cascade on entry: slots come on in that random order with disco hues (size-scaled).
         h0, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         variation = 0.1 + self.drift_amount * 0.4
-        step_beats, ek = self._cascade_plan(n, self._rollout_step_beats())
-        step_t = max(0.03, step_beats * self.tap.beat_seconds)
-        for s in range(0, n, ek):
-            if self._stop.is_set():
-                return
-            for i in order[s:s + ek]:
-                hue = _hue_for(i, h0)
-                dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
-                self._set_slot(i, int(dr * 255), int(dg * 255), int(db * 255))
-                light_hues[i] = hue
-            self._entry_wait(step_t)
-
-        pos = 0
-        # Density: change several slots per beat-quantized tick on a big stage.
-        per_tick = self._density(n)
         now = time.time()
         slot_t0 = [now] * n          # when each slot last got a new hue (sawtooth reset point)
+
+        # Entry: NO separate blocking cascade phase — slots are revealed by the exact same shuffled
+        # per-tick recolor that drives ongoing motion below (light_hues starts all-None, dark, and
+        # fills in at the steady-state pace). That's what makes this a genuinely SLOW, graceful
+        # rollout instead of a fast batch-reveal, and there's no seam/flash where a faster cascade
+        # hands off to a differently-paced main loop (the old two-phase design's "10 bulbs then all
+        # at once a beat later" bug — the hand-off reset every slot's fade-envelope clock to the
+        # same instant, flashing the whole stage to full brightness together). Hold/preview
+        # (_instant) still snaps the whole stage on at once, no rollout.
+        pos = 0
+        if self._instant:
+            for i in order:
+                light_hues[i] = _hue_for(i, h0)
+                slot_t0[i] = now
+            pos = n
+
+        # Density: change several slots per beat-quantized tick on a big stage.
+        per_tick = self._density(n)
         next_change = now            # monotonic deadline for the next batch of recolors
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
