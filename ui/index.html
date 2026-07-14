@@ -2372,10 +2372,28 @@
 
   let _pollFailures = 0;
   async function poll() {
+    // Network fetch and state-render are kept in SEPARATE try/catch blocks. A render exception
+    // (e.g. a DOM-rebuild bug triggered by an unusual state, like the mapping grid mid-rebuild)
+    // used to land in the same catch as network failures — which reset _pollFailures to 0 back on
+    // the very next successful fetch, so it could never reach the "server offline" threshold, and
+    // there was no console.error to show what broke. Net effect: the render silently stayed
+    // wedged forever (e.g. the mapping stage grid frozen empty after an undo) with zero signal
+    // that anything had gone wrong short of a full page reload.
+    let data;
     try {
-      const data = await fetch('/state').then(r => r.json());
+      data = await fetch('/state').then(r => r.json());
       _pollFailures = 0;
       document.getElementById('offline-banner').style.display = 'none';
+    } catch (e) {
+      _pollFailures++;
+      if (_pollFailures >= 5) {
+        document.getElementById('offline-banner').style.display = 'block';
+        const st = document.getElementById('lights-status');
+        if (st) { st.textContent = 'server offline'; st.className = 'lights-status offline'; }
+      }
+      return;
+    }
+    try {
       // Don't let polls override a scene we just tapped — server may not have processed it yet
       if (Date.now() < _sceneLockedUntil) { delete data.scene; delete data.lights; }
       if (LIGHT_DISPLAY_DELAY && data.lights) {
@@ -2386,12 +2404,7 @@
         applyState(data);
       }
     } catch (e) {
-      _pollFailures++;
-      if (_pollFailures >= 5) {
-        document.getElementById('offline-banner').style.display = 'block';
-        const st = document.getElementById('lights-status');
-        if (st) { st.textContent = 'server offline'; st.className = 'lights-status offline'; }
-      }
+      console.error('poll() render failed:', e);
     }
   }
 
@@ -2566,6 +2579,7 @@
   // ── Mapping overlay ───────────────────────────────────────────────────
   let _mappingNoResponseTimer = null;
   let _lastMappingCurrent = -1;
+  let _lastMappingSeg = -1;
   let _lastMappingRenderKey = null;
   let simulateMode = false;
 
@@ -2593,6 +2607,7 @@
       clearTimeout(_mappingNoResponseTimer);
       _mappingNoResponseTimer = null;
       _lastMappingCurrent = -1;
+      _lastMappingSeg = -1;
       _lastMappingRenderKey = null;
       closeGridConfig();
       return;
@@ -2634,6 +2649,13 @@
     if (inGridConfig) {
       document.getElementById('mapping-instruction').textContent = 'Set up your stage grid';
       document.getElementById('mapping-stage-area').innerHTML = '';
+      // The dot grid just got wiped above — invalidate the render-skip memo so that going back to
+      // the assign step (e.g. after Undo bounces the session back here, then Set Grid is confirmed
+      // again) always rebuilds it, even if the recomputed renderKey happens to match the one from
+      // BEFORE this wipe (e.g. device 0, no assignments yet, in both cases) — otherwise the assign
+      // step's "only rebuild when renderKey changes" check thinks nothing changed and leaves the
+      // stage area permanently empty.
+      _lastMappingRenderKey = null;
       const cellsNeeded = mapping.cells_needed || mapping.found_count;
       document.getElementById('mapping-progress').textContent =
         `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`
@@ -2671,16 +2693,20 @@
     const n = mapping.grid_size > 0 ? mapping.grid_size : total;
     const disabledSet = new Set(mapping.disabled_positions || []);
 
-    // Reset "not responding" timer whenever current light advances
-    if (current !== _lastMappingCurrent) {
+    // Reset "not responding" timer whenever current light advances — including moving to the
+    // next SEGMENT of a per-segment strip, not just the next device, or segments 2..N would never
+    // get a chance to show the popup (current only changes once per whole device).
+    const segIdx = mapping.per_segment ? mapping.seg_index : 0;
+    if (current !== _lastMappingCurrent || segIdx !== _lastMappingSeg) {
       _lastMappingCurrent = current;
+      _lastMappingSeg = segIdx;
       clearTimeout(_mappingNoResponseTimer);
       _mappingNoResponseTimer = null;
       document.getElementById('mapping-not-responding').classList.add('hidden');
       if (current < total) {
         _mappingNoResponseTimer = setTimeout(() => {
           document.getElementById('mapping-not-responding').classList.remove('hidden');
-        }, 12000);
+        }, 6000);
       }
     }
     // Nothing is actively being chased while waiting for a depopulate tap — Retry/Don't-use
@@ -2793,6 +2819,7 @@
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;
     _lastMappingCurrent = -1;
+    _lastMappingSeg = -1;
     document.getElementById('mapping-not-responding').classList.add('hidden');
     fetch('/mapping/undo', { method: 'POST' }).catch(() => {});
   }
@@ -2803,6 +2830,7 @@
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;
     _lastMappingCurrent = -1;
+    _lastMappingSeg = -1;
     fetch('/mapping/cancel', { method: 'POST' }).catch(() => {});
   }
 
@@ -2813,7 +2841,7 @@
     fetch('/mapping/retry', { method: 'POST' }).catch(() => {});
     _mappingNoResponseTimer = setTimeout(() => {
       document.getElementById('mapping-not-responding').classList.remove('hidden');
-    }, 12000);
+    }, 6000);
   }
 
   // "Don't use this light": exclude the current device from the map entirely — never re-offered
@@ -2849,6 +2877,7 @@
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;
     _lastMappingCurrent = -1;
+    _lastMappingSeg = -1;
     _lastMappingRenderKey = null;
     document.getElementById('mapping-not-responding').classList.add('hidden');
     document.getElementById('mapping-rescan-btn').classList.add('hidden');

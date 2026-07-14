@@ -1393,6 +1393,12 @@ class SceneEngine:
         # device still streams ONE ordered razer frame, only each segment's (x,y) is user-chosen.
         self._per_segment_skus = set() # SKUs placed per-segment (loaded in _resolve_seg_counts)
         self._seg_placements = {}      # ip -> [stage_idx per segment]  (loaded in _resolve_seg_counts)
+        # ip -> {0-based segment indices "don't use this light" excluded}. Those indices' cell in
+        # _seg_placements is a BACKFILLED alias of a real neighboring segment (kept only so the
+        # per-segment color-array protocol stays the right length) — they must never actually be
+        # driven, or the real, working LED at that physical segment lights up live even though the
+        # map shows nothing there. Enforced in _strip_flush_loop. (loaded in _resolve_seg_counts)
+        self._seg_disabled = {}
         # Slot space (see _build_slots): the expanded render array. Empty until a map resolves.
         self._slots = []               # list of (device_idx, seg)  seg=0 flood, 1..N strip segment
         self._slot_xy = []             # parallel (x, y) per slot
@@ -1445,6 +1451,9 @@ class SceneEngine:
         # the 1-based segment being placed now; _mapping_seg_cells[disc_idx] accumulates its cells.
         self._mapping_current_seg = 1
         self._mapping_seg_cells = {}   # disc_idx -> [stage_idx placed per segment so far]
+        self._mapping_seg_holes = {}   # disc_idx -> [stage_idx disabled via a segment-skip depopulate]
+        self._mapping_seg_excluded_idx = {}   # disc_idx -> {0-based segment indices skipped}, survives
+                                               # into _finish_mapping to build self._seg_disabled
 
         # Light mapping
         self.light_map = []            # ordered list of IPs by stage position
@@ -1475,6 +1484,7 @@ class SceneEngine:
         self._mapping_disabled_positions = set()
         self._mapping_excluded_disc = set()   # disc_idx marked "don't use this light" — never placed
         self._mapping_awaiting_depopulate = False   # waiting for a tap: which slot should go empty
+        self._mapping_seg_depopulate = False   # the pending depopulate is for ONE segment, not the whole device
         # True once this mapping session actually left the pre-mapping state (a grid was confirmed
         # and the identify chase started, or Simulate was entered) — see cancel_mapping(). Opening
         # the overlay just to flip a Rows/Devices checkbox never sets this.
@@ -1974,6 +1984,10 @@ class SceneEngine:
         self._per_segment_skus = set(s.get("sku_per_segment", []))
         self._seg_placements = {ip: list(cells)
                                 for ip, cells in (s.get("seg_placements", {}) or {}).items()}
+        # ip -> {0-based segment indices "don't use this light" excluded} — those cells in
+        # _seg_placements are backfilled aliases of a real segment, never to be driven live.
+        self._seg_disabled = {ip: set(idxs)
+                              for ip, idxs in (s.get("seg_disabled", {}) or {}).items()}
         for idx, ip in enumerate(self.light_map):
             if ip is None:
                 continue
@@ -2355,6 +2369,16 @@ class SceneEngine:
                 for ip, buf in snap.items():
                     colors = [c if c is not None else (0, 0, 0) for c in buf]
                     colors = self._slew_toward(ip, colors, dt)   # soft fade on abrupt scenes (0 = snap)
+                    off_idx = self._seg_disabled.get(ip)
+                    if off_idx:
+                        # "Don't use this light" on one segment of this strip — its cell in the
+                        # array above is a backfilled alias of a real neighbor (kept only so this
+                        # array stays the right length), so force it black here, AFTER slew, or
+                        # the real, working LED at that physical segment lights up live even
+                        # though the map shows nothing there.
+                        for k in off_idx:
+                            if 0 <= k < len(colors):
+                                colors[k] = (0, 0, 0)
                     delay = self._strip_delay.get(ip, 0.0)
                     if delay <= 0:
                         delay_hist.pop(ip, None)
@@ -2446,6 +2470,8 @@ class SceneEngine:
         # Hold spotlight — three cases, in priority order:
         #   • continuous strip mid-rollout → the bright/dark wave decides this segment (full snap);
         #   • per-segment ("Strip" unchecked) hold → boost just the tapped segment;
+        #   • per-segment tap-chase flash → eased in/out via _highlight_blend, keyed (dev, seg)
+        #     instead of a bare dev so it only touches THIS segment (see _seg_tap_flash);
         #   • legacy fallback → only segment 1 boosts, eased in/out via _highlight_blend.
         roll = self._strip_roll.get(dev)
         held = False
@@ -2455,6 +2481,9 @@ class SceneEngine:
                 held = True
         elif (dev, seg) in self._highlight_segs:
             r, g, b, on = self._highlight_color(r, g, b)
+            held = True
+        elif (dev, seg) in self._highlight_fade:
+            r, g, b, on = self._highlight_blend((dev, seg), r, g, b, on)
             held = True
         elif (dev in self._highlight or dev in self._highlight_fade) and seg == 1:
             r, g, b, on = self._highlight_blend(dev, r, g, b, on)
@@ -3437,43 +3466,58 @@ class SceneEngine:
 
     def _tapchase_order(self):
         """Stage positions to sweep, in light_map's authoritative left-to-right order (or its
-        reverse), skipping empty slots."""
-        order = [i for i, ip in enumerate(self.light_map) if ip is not None]
+        reverse), skipping empty slots. A per-segment ("Strip" unchecked) device expands into one
+        entry per physical segment — (dev, seg) — so each mapped segment gets its own beat-tap,
+        exactly like a bunch of separate bulbs, instead of a single (dev, None) entry that only
+        ever touched segment 1 (_set_slot only honors a bare-dev _highlight_fade on seg==1)."""
+        order = []
+        for dev, ip in enumerate(self.light_map):
+            if ip is None:
+                continue
+            n = self._seg_counts.get(dev, 1)
+            placed = self._dev_seg_placement(dev, ip, n) if dev in self._strip_indices else None
+            if placed is not None:
+                order.extend((dev, seg) for seg in range(1, n + 1))
+            else:
+                order.append((dev, None))
         if self._tapchase_dir < 0:
             order.reverse()
         return order
 
     def _tapchase_step(self):
-        """Tap the next stage position in the sweep. Strips get the same rollout burst a manual
-        tap/hold on the calibration map produces (fires via set_highlight so continuous vs.
-        per-segment strips are dispatched exactly like a real touch); bulbs get a much quicker
-        flash (see _tap_flash) so half-beat-apart taps read as distinct hits."""
+        """Tap the next stage position in the sweep. Continuous strips get the same rollout burst
+        a manual tap/hold on the calibration map produces (fires via set_highlight so it's
+        dispatched exactly like a real touch); bulbs and per-segment strip segments get a much
+        quicker flash (see _tap_flash / _seg_tap_flash) so half-beat-apart taps read as distinct
+        hits."""
         order = self._tapchase_order()
         if not order:
             return
-        idx = order[self._tapchase_pos % len(order)]
+        dev, seg = order[self._tapchase_pos % len(order)]
         self._tapchase_pos += 1
-        if self._dev_is_mode_a_strip(idx):
-            self.set_highlight(self._highlight | {idx})
+        if seg is not None:
+            self._seg_tap_flash(dev, seg, dark=self._tapchase_dark)
+        elif self._dev_is_mode_a_strip(dev):
+            self.set_highlight(self._highlight | {dev})
             if self._tapchase_dark:
-                entry = self._strip_roll.get(idx)
+                entry = self._strip_roll.get(dev)
                 if entry is not None:
                     entry['dark'] = True   # roll pump lights the traveling band OFF instead of bright
 
-            def _release(idx=idx):
+            def _release(dev=dev):
                 time.sleep(self.TAP_STRIP_HOLD_S)
-                self.set_highlight(self._highlight - {idx})
+                self.set_highlight(self._highlight - {dev})
 
             threading.Thread(target=_release, daemon=True).start()
         else:
-            self._tap_flash(idx, dark=self._tapchase_dark)
+            self._tap_flash(dev, dark=self._tapchase_dark)
 
     def _tap_flash(self, idx, dark=False):
-        """Quick beat-tap flash for one bulb (or per-segment strip) slot: jump straight to the
-        highlight color (or to black, if `dark` — the inverted "All" effect), then ease back
-        toward the natural live color over TAP_FADE_S. Reuses _highlight_fade/_highlight_blend
-        (via a per-entry 'dur' override) rather than a parallel mechanism, so it inherits the exact
-        same reliable-cleanup pump pattern as a manual highlight release."""
+        """Quick beat-tap flash for one bulb (or continuous strip/single-light device) slot: jump
+        straight to the highlight color (or to black, if `dark` — the inverted "All" effect), then
+        ease back toward the natural live color over TAP_FADE_S. Reuses _highlight_fade/
+        _highlight_blend (via a per-entry 'dur' override) rather than a parallel mechanism, so it
+        inherits the exact same reliable-cleanup pump pattern as a manual highlight release."""
         now = time.monotonic()
         if dark:
             from_color = (0, 0, 0)
@@ -3489,6 +3533,45 @@ class SceneEngine:
                     self._set_light_reliable(idx, 0, 0, 0, on=False)
                 else:
                     self._set_light(idx, *self.live_color, force=True)
+                if time.monotonic() >= t_end:
+                    break
+                time.sleep(0.02)
+
+        threading.Thread(target=_pump, daemon=True).start()
+
+    def _seg_tap_flash(self, dev, seg, dark=False):
+        """Quick beat-tap flash for ONE segment of a per-segment ("Strip" unchecked) device — the
+        segment-level counterpart to _tap_flash. Keyed by the (dev, seg) tuple in _highlight_fade
+        (see the matching branch in _set_slot) instead of a bare dev index, so only THIS segment's
+        slot eases in/out — a bare-dev key would only ever affect segment 1 (the legacy fallback
+        _set_slot uses for a plain highlight/hold on the device's own cell). The pump repushes the
+        segment's own current scene color (_strip_raw_buf), not self.live_color, so it fades back
+        to whatever that segment is actually showing (e.g. a per-segment rainbow) rather than a
+        flat whole-device color."""
+        key = (dev, seg)
+        now = time.monotonic()
+        if dark:
+            from_color = (0, 0, 0)
+        else:
+            from_color = self._highlight_color(*self.live_color)[:3]
+        self._highlight_fade[key] = {'mode': 'out', 't0': now, 'from': from_color, 'dur': self.TAP_FADE_S}
+        off_scene = self.current in ('off', 'blackout')
+        slots = self._dev_slot_list(dev)
+        k = seg - 1
+        if k < 0 or k >= len(slots):
+            del self._highlight_fade[key]
+            return
+        slot = slots[k]
+
+        def _pump(slot=slot, off_scene=off_scene, t0=now):
+            t_end = t0 + self.TAP_FADE_S
+            while True:
+                if off_scene:
+                    self._set_slot(slot, 0, 0, 0, on=False, force=True)
+                else:
+                    raw = self._strip_raw_buf.get(slot)
+                    r, g, b, on = raw if raw is not None else (*self.live_color, True)
+                    self._set_slot(slot, r, g, b, on, force=True)
                 if time.monotonic() >= t_end:
                     break
                 time.sleep(0.02)
@@ -4688,22 +4771,17 @@ class SceneEngine:
                         k = (dirn * (head - ci)) % L   # cells behind this dot's head along its travel
                         if k < self.TAIL_LEN:
                             factor = max(factor, self.TAIL_DECAY ** k)
-                    if factor >= 0.999:
-                        _set_track_slot(slot, hr, hg, hb)      # dot head — full, relights even mid-fade
-                    elif e >= 1.0:
-                        br = fr + (hr - fr) * factor
-                        bg = fg + (hg - fg) * factor
-                        bb = fb + (hb - fb) * factor
-                        _set_track_slot(slot, int(br), int(bg), int(bb))
-                    else:   # bulb still fading prior → floor, tail on top
+                    br = fr + (hr - fr) * factor
+                    bg = fg + (hg - fg) * factor
+                    bb = fb + (hb - fb) * factor
+                    if e < 1.0:   # entry: ease from prior color to the floor/dot blend above, so the
+                                  # dot itself glides in too instead of snapping straight to full —
+                                  # same smoothstep entry rainbow uses, not just the background floor.
                         pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
-                        br = pr + (fr - pr) * e
-                        bg = pg + (fg - pg) * e
-                        bb = pb + (fb - pb) * e
-                        br += (hr - br) * factor
-                        bg += (hg - bg) * factor
-                        bb += (hb - bb) * factor
-                        _set_track_slot(slot, int(br), int(bg), int(bb))
+                        br = pr + (br - pr) * e
+                        bg = pg + (bg - pg) * e
+                        bb = pb + (bb - pb) * e
+                    _set_track_slot(slot, int(br), int(bg), int(bb))
 
             smult = self.SPEED_CHASE_STRIP[self.scene_speeds.get('chase', 1)]
             for dev, sb in strip_blobs.items():
@@ -5476,6 +5554,14 @@ class SceneEngine:
     def start_mapping(self):
         if self._mapping_active or self._mapping_scanning:
             return  # already in progress — ignore double-tap
+        # Re-read sku_per_segment/sku_segments/sku_single_light fresh off disk before this session's
+        # discovery/grid-sizing uses them — cancel_mapping/rescan_mapping/_finish_mapping/
+        # simulate_mapping all already do this, but start_mapping (the "hold Map" long-press) never
+        # did, so a SKU already configured per-segment from an earlier session could still size the
+        # very first grid of a fresh mapping pass as whole-device if _per_segment_skus happened to
+        # be stale in memory (e.g. right after a server restart's initial resolve, or any other path
+        # that touched it without a subsequent reload).
+        self._resolve_seg_counts()
         self._mapping_old_map = list(self.light_map)
         self._mapping_error = None
         self._mapping_scanning = True
@@ -5484,6 +5570,7 @@ class SceneEngine:
         self._mapping_disabled_positions = set()
         self._mapping_excluded_disc = set()
         self._mapping_awaiting_depopulate = False
+        self._mapping_seg_depopulate = False
         self._mapping_touched_lights = False
         # Reset immediately so stale values from last session don't show during scan
         self._mapping_ips = []
@@ -5493,6 +5580,8 @@ class SceneEngine:
         self._mapping_dirs = {}
         self._mapping_segs = {}
         self._mapping_seg_cells = {}
+        self._mapping_seg_holes = {}
+        self._mapping_seg_excluded_idx = {}
         self._mapping_current_seg = 1
         self._mapping_found_count = 0
         self._mapping_lan_off_entries = []
@@ -5629,8 +5718,9 @@ class SceneEngine:
         per_seg = self._mapping_seg > 1 and sku in self._per_segment_skus
         if per_seg:
             # Placing one segment of a per-segment device. Record the cell, mark it occupied, and
-            # stay on this device until all N segments are placed. Segment 1's cell is the device's
-            # representative light_map slot (recorded in _mapping_assignments once the last lands).
+            # stay on this device until all N segments are placed/skipped. Entries are appended in
+            # physical-segment order, one per segment; a skipped segment (dont_use_current_segment)
+            # appends None instead of a stage_idx at the same position — see _finish_per_seg_device.
             cells = self._mapping_seg_cells.setdefault(disc_idx, [])
             cells.append(stage_idx)
             self._mapping_assigned_positions.add(stage_idx)
@@ -5638,11 +5728,8 @@ class SceneEngine:
                 self._mapping_current_seg = len(cells) + 1
                 self._light_mapping_bulb(disc_idx)   # light the next segment, same device
                 return
-            # All segments placed → device's map cell = segment 1's cell; advance to the next device.
-            self._mapping_assignments.append((disc_idx, cells[0]))
-            self._mapping_dirs[disc_idx] = self._mapping_dir
-            self._mapping_current_seg = 1
-            self._mapping_current += 1
+            self._finish_per_seg_device(disc_idx)
+            return
         else:
             self._mapping_assignments.append((disc_idx, stage_idx))
             self._mapping_assigned_positions.add(stage_idx)
@@ -5684,28 +5771,157 @@ class SceneEngine:
             else:
                 self._light_mapping_bulb(self._mapping_current)
 
+    def _apply_per_segment_toggle_to_mapping(self):
+        """The Devices panel's per-SKU "Strip" toggle (sku_per_segment) changed — that panel is
+        reachable via a button in the mapping overlay's own footer specifically so it can be
+        adjusted mid-session. is_strip/per_seg/segment-count are all resolved LIVE from
+        _per_segment_skus/device_segments on every _light_mapping_bulb call — nothing about them
+        is cached — so the only things that can be stale after a toggle are: (1) the CURRENTLY
+        blinking device's chase, which computed its per_seg-ness when it started and won't notice
+        a toggle until restarted, and (2) an ALREADY-CONFIRMED grid, sized before the toggle, that
+        may not have enough free cells left for a device that just became per-segment (one cell
+        per segment) — without this, a strip discovered and mapped for the very first time (Strip
+        checked by default, needing just 1 cell) stayed stuck showing only 1 tappable position for
+        the rest of that session even after switching it to per-segment mid-flow, requiring a
+        cancel + full remap to actually get 15 individual circles."""
+        if not self._mapping_ips or not self._mapping_active or self._mapping_awaiting_depopulate:
+            return
+        if self._mapping_current >= len(self._mapping_ips):
+            return
+        disc_idx = self._mapping_current
+        sku = _last_scan_devices.get(self._mapping_ips[disc_idx], "")
+        if not sku:
+            return
+        seg = self._mapping_segs.get(disc_idx, device_segments(sku))
+        per_seg = seg > 1 and sku in self._per_segment_skus
+        needed = (seg if per_seg else 1) - len(self._mapping_seg_cells.get(disc_idx, []))
+        if needed > 0 and self._mapping_grid_size > 0:
+            free = sum(1 for i in range(self._mapping_grid_size)
+                       if i not in self._mapping_assigned_positions
+                       and i not in self._mapping_disabled_positions)
+            if free < needed:
+                self._mapping_grid_size += (needed - free)
+        self._light_mapping_bulb(disc_idx)
+
+    def _finish_per_seg_device(self, disc_idx):
+        """All N physical segments of a per-segment device have each been either placed (a tap) or
+        excluded (a None placeholder — the operator picked a real grid cell to hold that segment's
+        hole via the depopulate flow, same as dont_use_current_light does for a whole device;
+        see depopulate_position). Backfill the None entries with a neighboring placed cell so the
+        per-segment color array stays well-formed for the hardware protocol (an excluded segment
+        doesn't light up, so what color it's sent is unseen) — the actual grid hole those segments
+        left behind already lives in _mapping_disabled_positions from the depopulate tap, this is
+        purely about keeping the color-array length correct. Then hand off to the same "device
+        complete" path assign_mapping_position used before this was split out."""
+        entries = self._mapping_seg_cells.get(disc_idx, [])
+        if all(c is None for c in entries):
+            # Every segment on this device was individually excluded (each already got its own
+            # grid hole via its own depopulate tap) — the device itself never claims a "home" cell,
+            # so mark it excluded from the leftover-fill pass in _finish_mapping instead of trying
+            # to place it.
+            self._mapping_seg_cells.pop(disc_idx, None)
+            self._mapping_excluded_disc.add(disc_idx)
+        else:
+            last = next(c for c in entries if c is not None)
+            final = []
+            for c in entries:
+                if c is not None:
+                    last = c
+                final.append(last)
+            self._mapping_seg_cells[disc_idx] = final
+            self._mapping_assignments.append((disc_idx, final[0]))
+            self._mapping_dirs[disc_idx] = self._mapping_dir
+        self._mapping_current_seg = 1
+        self._mapping_current += 1
+        if self._mapping_current >= len(self._mapping_ips):
+            self._finish_mapping()
+        else:
+            self._light_mapping_bulb(self._mapping_current)
+
     def dont_use_current_light(self):
-        """"Don't use this light" (3rd retry-popup option): the device being placed is excluded
-        from the map entirely — never re-offered, never auto-filled into a leftover slot (see
-        _finish_mapping). Since the grid size doesn't shrink, we need the operator to say which
-        cell should be the resulting hole — stop the chase and wait for a /mapping/depopulate tap
-        instead of immediately advancing."""
+        """"Don't use this light" (3rd retry-popup option). Mid-strip on a per-segment device this
+        excludes just the CURRENT segment (see dont_use_current_segment) — otherwise (whole
+        device, or a device with only 1 segment) the device being placed is excluded from the map
+        entirely — never re-offered, never auto-filled into a leftover slot (see _finish_mapping).
+        Either way, grid sizing already reserved a cell for this light/segment (_mapping_cells_needed),
+        so we need the operator to say which cell should be the resulting hole — stop the chase and
+        wait for a /mapping/depopulate tap instead of immediately advancing."""
         if not self._mapping_active or self._mapping_awaiting_depopulate:
             return
+        disc_idx = self._mapping_current
+        sku = _last_scan_devices.get(self._mapping_ips[disc_idx], "")
+        per_seg = self._mapping_seg > 1 and sku in self._per_segment_skus
+        if per_seg:
+            self.dont_use_current_segment()
+            return
         self._stop_mapping_loop()
+        # Defensive: if this device had already had some segments individually placed (real taps)
+        # before landing here as a whole-device exclude — e.g. per_seg above evaluates differently
+        # than it did on an earlier segment of the SAME device, such as a mid-strip
+        # single_light/segments change — those cells must not stay stranded in
+        # _mapping_assigned_positions forever (permanently "used" on the grid for a device that no
+        # longer occupies any cell), which would silently eat extra grid slots beyond the one cell
+        # the operator explicitly picks as the resulting hole.
+        prev_cells = self._mapping_seg_cells.pop(self._mapping_current, None)
+        if prev_cells:
+            self._mapping_assigned_positions.difference_update(
+                c for c in prev_cells if c is not None)
+        prev_holes = self._mapping_seg_holes.pop(self._mapping_current, None)
+        if prev_holes:
+            self._mapping_disabled_positions.difference_update(prev_holes)
+        self._mapping_seg_excluded_idx.pop(self._mapping_current, None)
+        self._mapping_seg_depopulate = False
         self._mapping_excluded_disc.add(self._mapping_current)
         self._mapping_awaiting_depopulate = True
 
+    def dont_use_current_segment(self):
+        """Exclude just the segment currently blinking on a per-segment device (not the whole
+        strip). Like dont_use_current_light, the grid reserved one cell per segment
+        (_mapping_cells_needed), so the operator still needs to say which cell becomes THIS
+        segment's hole — stop the chase and wait for a /mapping/depopulate tap.
+        _mapping_seg_depopulate tells depopulate_position() to append the None placeholder and
+        stay on this device/advance the segment, instead of treating it as a whole-device
+        exclude."""
+        if not self._mapping_active or self._mapping_awaiting_depopulate:
+            return
+        self._stop_mapping_loop()
+        self._mapping_seg_depopulate = True
+        self._mapping_awaiting_depopulate = True
+
     def depopulate_position(self, stage_idx):
-        """Completes dont_use_current_light(): the tapped cell becomes the hole left by the
-        excluded device, reusing the exact same _mapping_disabled_positions set grid-config uses
-        for pre-declared empty slots — so _finish_mapping needs no special-casing for this path."""
+        """Completes dont_use_current_light() / dont_use_current_segment(): the tapped cell
+        becomes the hole left by the excluded device/segment, reusing the exact same
+        _mapping_disabled_positions set grid-config uses for pre-declared empty slots — so
+        _finish_mapping needs no special-casing for this path. For a segment exclude
+        (_mapping_seg_depopulate), stay on the same device and record the None placeholder in
+        _mapping_seg_cells (mirrors a normal segment tap) instead of advancing to the next
+        device."""
         if not self._mapping_active or not self._mapping_awaiting_depopulate:
             return
         if stage_idx in self._mapping_assigned_positions:
             return
         self._mapping_disabled_positions.add(stage_idx)
         self._mapping_awaiting_depopulate = False
+        if self._mapping_seg_depopulate:
+            self._mapping_seg_depopulate = False
+            disc_idx = self._mapping_current
+            cells = self._mapping_seg_cells.setdefault(disc_idx, [])
+            cells.append(None)
+            # Remember which real stage cell this segment's hole is, in the SAME order as the
+            # None entries in `cells`, so undo (mid-strip or of a completed device) can find and
+            # release the exact position instead of leaving it disabled forever.
+            self._mapping_seg_holes.setdefault(disc_idx, []).append(stage_idx)
+            # Remember the 0-based PHYSICAL segment index too (matches the eventual _seg_placements
+            # ordering) so _finish_mapping can carry it into self._seg_disabled — the backfilled
+            # cell this segment gets below is only there to keep the color array the right length,
+            # it must never actually be driven live.
+            self._mapping_seg_excluded_idx.setdefault(disc_idx, set()).add(len(cells) - 1)
+            if len(cells) < self._mapping_seg:
+                self._mapping_current_seg = len(cells) + 1
+                self._light_mapping_bulb(disc_idx)
+                return
+            self._finish_per_seg_device(disc_idx)
+            return
         self._mapping_current += 1
         if self._mapping_current >= len(self._mapping_ips):
             self._finish_mapping()
@@ -5794,11 +6010,38 @@ class SceneEngine:
     def undo_mapping(self):
         if not self._mapping_active:
             return
-        # Mid-way through a per-segment device: undo just the last placed segment (stay on device).
+        if self._mapping_awaiting_depopulate:
+            # "Don't use this light" was tapped (whole-device or a single segment) and never
+            # resolved with a depopulate tap — undo the pending exclusion itself and re-light the
+            # same device/segment, instead of leaving the flag stuck (which would silently route
+            # every future stage tap to depopulate instead of assign) or falling through to pop an
+            # unrelated earlier device.
+            self._mapping_awaiting_depopulate = False
+            if self._mapping_seg_depopulate:
+                self._mapping_seg_depopulate = False
+            else:
+                self._mapping_excluded_disc.discard(self._mapping_current)
+            self._light_mapping_bulb(self._mapping_current)
+            return
+        # Mid-way through a per-segment device: undo just the last segment decision (a placed cell
+        # or a dont_use_current_segment None placeholder — both live in the same ordered list), stay
+        # on this device.
         partial = self._mapping_seg_cells.get(self._mapping_current)
         if partial:
             last = partial.pop()
-            self._mapping_assigned_positions.discard(last)
+            if last is not None:
+                self._mapping_assigned_positions.discard(last)
+            else:
+                holes = self._mapping_seg_holes.get(self._mapping_current)
+                if holes:
+                    self._mapping_disabled_positions.discard(holes.pop())
+                    if not holes:
+                        self._mapping_seg_holes.pop(self._mapping_current, None)
+                excl = self._mapping_seg_excluded_idx.get(self._mapping_current)
+                if excl:
+                    excl.discard(len(partial))
+                    if not excl:
+                        self._mapping_seg_excluded_idx.pop(self._mapping_current, None)
             if not partial:
                 self._mapping_seg_cells.pop(self._mapping_current, None)
             self._mapping_current_seg = len(partial) + 1
@@ -5828,6 +6071,10 @@ class SceneEngine:
             self._mapping_assigned_positions.difference_update(prev_cells)
         else:
             self._mapping_assigned_positions.discard(stage_idx)
+        prev_holes = self._mapping_seg_holes.pop(disc_idx, None)
+        if prev_holes:
+            self._mapping_disabled_positions.difference_update(prev_holes)
+        self._mapping_seg_excluded_idx.pop(disc_idx, None)
         self._mapping_current = disc_idx
         self._mapping_current_seg = 1
         self._light_mapping_bulb(disc_idx)
@@ -5848,9 +6095,12 @@ class SceneEngine:
         self._mapping_disabled_positions = set()
         self._mapping_excluded_disc = set()
         self._mapping_awaiting_depopulate = False
+        self._mapping_seg_depopulate = False
         self._mapping_found_count = 0
         self._mapping_ips = []
         self._mapping_seg_cells = {}
+        self._mapping_seg_holes = {}
+        self._mapping_seg_excluded_idx = {}
         self._mapping_current_seg = 1
         self._mapping_touched_lights = False
         if not touched:
@@ -5877,11 +6127,14 @@ class SceneEngine:
         self._mapping_disabled_positions = set()
         self._mapping_excluded_disc = set()
         self._mapping_awaiting_depopulate = False
+        self._mapping_seg_depopulate = False
         self._mapping_ips = []
         self._mapping_current = 0
         self._mapping_assignments = []
         self._mapping_assigned_positions = set()
         self._mapping_seg_cells = {}
+        self._mapping_seg_holes = {}
+        self._mapping_seg_excluded_idx = {}
         self._mapping_current_seg = 1
         self._mapping_found_count = 0
         self._mapping_lan_off_entries = []
@@ -6163,6 +6416,7 @@ class SceneEngine:
         # (via _mapping_assignments above); segments 2..N occupy extra cells that must be RESERVED so
         # the skipped-light fill below can't drop another device onto them.
         seg_placements = {}
+        seg_disabled = {}
         reserved = set()
         for disc_idx, cells in self._mapping_seg_cells.items():
             if len(cells) != self._mapping_segs.get(
@@ -6174,6 +6428,14 @@ class SceneEngine:
                 continue
             seg_placements[ip] = valid
             reserved.update(valid)
+            # Segments individually excluded ("don't use this light") got backfilled above with a
+            # neighboring cell purely to keep this array the right length — that cell alias is NOT
+            # a real placement, so remember which indices those are (see self._seg_disabled) or the
+            # real, working LED at that physical segment would light up live despite the map
+            # showing nothing there.
+            excl = self._mapping_seg_excluded_idx.get(disc_idx)
+            if excl:
+                seg_disabled[ip] = sorted(excl)
         # Fill unassigned (skipped) lights into non-disabled empty slots (never a reserved seg cell).
         # Excluded devices ("don't use this light") are dropped here too — they must NOT resurface
         # as a leftover fill, or depopulating one slot would just silently relocate the device to
@@ -6199,7 +6461,10 @@ class SceneEngine:
         self._mapping_ips = []
         self._mapping_excluded_disc = set()
         self._mapping_awaiting_depopulate = False
+        self._mapping_seg_depopulate = False
         self._mapping_seg_cells = {}
+        self._mapping_seg_holes = {}
+        self._mapping_seg_excluded_idx = {}
         self._mapping_current_seg = 1
         self._simulated = False
         # Resolve which mapped indices are strips (segment count > 1) and carry each strip's
@@ -6209,6 +6474,7 @@ class SceneEngine:
         # slot table now, or the first frames would race the disk write and fall back to extension.
         self._resolve_seg_counts()
         self._seg_placements = {ip: list(c) for ip, c in seg_placements.items()}
+        self._seg_disabled = {ip: set(k) for ip, k in seg_disabled.items()}
         self._build_slots()
         strip_dir = {}
         for disc_idx, stage_idx in self._mapping_assignments:
@@ -6223,7 +6489,8 @@ class SceneEngine:
         save_settings(new_map)
         save_settings_keys(strip_dir={str(k): v for k, v in self._strip_dir.items()},
                            device_id_map=device_id_map,
-                           seg_placements=seg_placements)
+                           seg_placements=seg_placements,
+                           seg_disabled=seg_disabled)
         print(f"[Map] Mapping complete: {new_map}  strips={sorted(self._strip_indices)}")
         self.start_health_monitor()  # keep offline/LAN-off state fresh post-calibration
 
@@ -6526,6 +6793,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     mutate_settings(_merge_skus)
                     # Re-resolve so a changed count takes effect on the live rig immediately.
                     engine._resolve_seg_counts()
+                    if "sku_per_segment" in body:
+                        # Live-refresh an in-progress mapping session (Devices is reachable from
+                        # the mapping overlay's own footer button, precisely so a strip's "Strip"
+                        # box can be unchecked mid-session instead of needing a cancel+remap — see
+                        # _apply_per_segment_toggle_to_mapping).
+                        engine._apply_per_segment_toggle_to_mapping()
                 if any(k in body for k in
                        ("sku_whitelist", "sku_names", "bridge_prefixes", "device_delay_s")):
                     def _merge_devices(data):
