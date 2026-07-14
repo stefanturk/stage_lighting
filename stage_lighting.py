@@ -1384,6 +1384,8 @@ class SceneEngine:
         self.strips = StripDriver()    # one instance drives every strip (keyed by IP)
         self._seg_counts = {}          # stage_idx -> segment count N (1 = flood; >1 = multi-zone)
         self._strip_indices = set()    # mapped indices whose device has >1 segment
+        self._comet_strip_indices = set()  # subset of _strip_indices NOT per-segment placed —
+                                            # only these get continuous-strip comet/blob animation
         self._strip_dir = {}           # stage_idx -> +1/-1 (which end is segment 1); persisted
         # Per-segment ("Strip" unchecked) placement: a multi-segment device whose SKU is in
         # sku_per_segment isn't a single grid-extension square — each segment is an individually
@@ -1397,6 +1399,10 @@ class SceneEngine:
         self._dev_anchor = {}          # device_idx -> its representative slot (for the UI square)
         self._dev_slot_lists = {}      # device_idx -> [slot_idx, ...] (filled by _build_slots; empty
                                        # pre-map so _dev_slot_list's device-space fallback works)
+        self._per_seg_cell_slot = {}   # stage cell -> render slot, for per-segment placed segments —
+                                       # device-space code routes these cells to their segment slot so
+                                       # each placed segment behaves as its own bulb (see _set_cell)
+        self._per_seg_dev_cells = {}   # device_idx -> [cell per segment] for per-segment devices
         # Strip output buffer: scenes write the latest per-segment colors here (never straight to the
         # wire); a steady flush thread streams each strip's buffer as ONE whole-strip razer frame per
         # tick. This decouples wire cadence from scene write cadence — killing the stale/laggy desync
@@ -1740,7 +1746,9 @@ class SceneEngine:
         sched = []
         for di, dev in enumerate(ordered_devs):
             t_dev = (di // k) * step_t
-            slots = self._dev_slot_list(dev)
+            # _cell_slots, not _dev_slot_list: a per-segment strip's placed cell is ONE bulb-like
+            # step (just its segment), never the whole strip riding its anchor cell's turn.
+            slots = self._cell_slots(dev)
             for j, slot in enumerate(slots):
                 sched.append((t_dev + step_t * j / len(slots), slot))
         sched.sort(key=lambda e: e[0])
@@ -1758,10 +1766,16 @@ class SceneEngine:
         if kind == "dissolve":
             random.shuffle(order)
         else:
-            # Center in DEVICE space (mapped cells), like the fireworks blast origin — a strip's
-            # segment extension must not drag the center toward itself, it should be revealed
-            # travelling away from (bloom) or toward (converge) the stage like everything else.
-            dev_pts = [self._cell(dev) for dev, ip in enumerate(self.light_map) if ip is not None]
+            # Center over the real stage points: mapped device cells, plus every user-placed cell
+            # of a per-segment ("Strip" unchecked) device — those segments ARE the stage, each one
+            # a bulb in its own right. Grid-EXTENSION strip cells stay excluded so a strip marching
+            # off to one side doesn't drag the center toward itself.
+            dev_pts = []
+            for dev, ip in enumerate(self.light_map):
+                if ip is None:
+                    continue
+                placed = self._dev_seg_placement(dev, ip, self._seg_counts.get(dev, 1))
+                dev_pts.extend(placed if placed else [self._cell(dev)])
             if not dev_pts:
                 min_x, min_y, max_x, max_y, _, _ = self._field_extents()
             else:
@@ -1970,6 +1984,17 @@ class SceneEngine:
                 strips.add(idx)
         self._seg_counts = counts
         self._strip_indices = strips
+        # Per-segment ("Strip" unchecked) devices are still multi-slot hardware (stay in
+        # _strip_indices for addressing/output purposes above), but each of their segments is
+        # user-placed at its own independent stage position — so scene ANIMATION should treat
+        # them like separate bulbs, not drive them as one continuous strip with an order-based
+        # comet/chase running end-to-end across segment index 1..N regardless of where each
+        # segment actually sits. _comet_strip_indices is the subset that should still get the
+        # "one continuous fixture" comet/blob treatment; per-segment devices are excluded so
+        # scenes fall through to their normal per-slot/position-based bulb logic instead.
+        self._comet_strip_indices = {i for i in strips
+                                      if _last_scan_devices.get(self.light_map[i], "")
+                                      not in self._per_segment_skus}
         self._build_slots()
         self._resolve_device_delays()
         self._resolve_disabled_rows()   # light_map/row_layout may have just changed underneath it
@@ -2060,6 +2085,7 @@ class SceneEngine:
         matching (x, y). Also caches per-strip segment count (_strip_n, keyed by IP) and each
         device's anchor slot (the seg-1 slot whose color mirrors to the UI square)."""
         slots, xy, anchor, strip_n = [], [], {}, {}
+        per_seg_cell_slot, per_seg_dev_cells = {}, {}
         for dev, ip in enumerate(self.light_map):
             n = self._seg_counts.get(dev, 1)
             if dev in self._strip_indices and n > 1 and ip is not None:
@@ -2071,6 +2097,11 @@ class SceneEngine:
                 mapped = self._cell(dev)   # the UI square mirrors whichever segment sits on the cell
                 anchor_k = 0 if placed is not None else next(
                     (k for k in range(n) if coords[k] == mapped), 0)
+                if placed is not None:
+                    cells = self._seg_placements[ip]   # valid: _dev_seg_placement checked len == n
+                    per_seg_dev_cells[dev] = list(cells)
+                    for k in range(n):
+                        per_seg_cell_slot[cells[k]] = len(slots) + k
                 for k in range(n):
                     if k == anchor_k:
                         anchor[dev] = len(slots)
@@ -2088,6 +2119,8 @@ class SceneEngine:
         self._dev_anchor = anchor
         self._strip_n = strip_n
         self._dev_slot_lists = dev_lists   # device_idx -> [slot_idx, ...] in segment order
+        self._per_seg_cell_slot = per_seg_cell_slot
+        self._per_seg_dev_cells = per_seg_dev_cells
         # Drop any strip that is no longer rendered per-segment (e.g. flipped to single-light mode):
         # the flush loop drives EVERY ip that still has a buffer, so a stale buffer would keep
         # streaming razer frames and fight the new whole-device color, leaving it "stuck" in multi.
@@ -2149,6 +2182,32 @@ class SceneEngine:
         a = self._dev_anchor.get(dev, dev)
         return [a]
 
+    def _cell_slots(self, cell):
+        """Render slots that physically live at a stage CELL — the location-scene view, where a
+        per-segment strip's placed cell is one independent bulb: that cell -> just its one segment
+        slot (never the whole device); a device's own cell -> all its slots (a continuous strip
+        still 'flies by' as one fixture); an empty cell -> nothing. Pre-map (no slot table) falls
+        back to device space, where slot index == cell."""
+        if not self._slots:
+            return [cell]
+        s = self._per_seg_cell_slot.get(cell)
+        if s is not None:
+            return [s]
+        if self.light_map and cell < len(self.light_map) and self.light_map[cell] is not None:
+            return self._dev_slot_list(cell)
+        return []
+
+    def _set_cell(self, cell, r, g, b, on=True, force=False):
+        """Device-space paint that honors per-segment placement: a per-segment strip's placed cell
+        routes to that one segment's render slot (so location scenes light/darken each segment by
+        its own stage position, like a bulb); every other cell falls through to _set_light
+        (bulbs, whole continuous strips, empty cells)."""
+        s = self._per_seg_cell_slot.get(cell)
+        if s is not None:
+            self._set_slot(s, r, g, b, on, force=force)
+            return
+        self._set_light(cell, r, g, b, on, force=force)
+
     def _device_extents(self):
         """(min_x, min_y, max_x, max_y) from device cells only — ignores strip segment extensions.
         Used so geometry that should reflect the real stage size (explosion center, etc.) isn't
@@ -2162,10 +2221,13 @@ class SceneEngine:
         return min(xs), min(ys), max(xs), max(ys)
 
     def _rows_slots(self):
-        """The expanded grid as rows of SLOT indices for 2D scenes. Multi-row → bucket slots by
-        their y coordinate (a horizontal strip lengthens its row; a vertical strip adds depth rows);
-        2-row → split by the device half; 1-row → one row. With no strip this equals _rows() exactly
-        (slots are 1:1 with devices), so the no-strip 2D look is unchanged."""
+        """The expanded grid as rows of SLOT indices for 2D scenes, split by each slot's REAL
+        (x, y) — never by device order, since a per-segment strip's segments can be placed across
+        both rows while sharing one device index. Multi-row → bucket by y (a horizontal strip
+        lengthens its row; a vertical strip adds depth rows); 2-row → back/front by y, with a
+        vertical extension folded into its nearer row so the layout stays exactly two rows;
+        1-row → one row. With no strip this equals _rows() exactly (slots are 1:1 with devices),
+        so the no-strip 2D look is unchanged."""
         if not self._strip_indices:
             return self._rows()
         if self._multi_row():
@@ -2174,10 +2236,10 @@ class SceneEngine:
                 buckets.setdefault(y, []).append((x, s))
             return [[s for _, s in sorted(buckets[y])] for y in sorted(buckets)]
         if self._two_rows():
-            half = (len(self.light_map) // 2)
-            back = [s for s, (dev, _) in enumerate(self._slots) if dev < half]
-            front = [s for s, (dev, _) in enumerate(self._slots) if dev >= half]
-            return [back, front]
+            back, front = [], []
+            for s, (x, y) in enumerate(self._slot_xy):
+                (back if y < 0.5 else front).append((x, s))
+            return [[s for _, s in sorted(back)], [s for _, s in sorted(front)]]
         return [list(range(len(self._slots)))]
 
     # ── Strip output buffer + flush thread ───────────────────────────────────────
@@ -2351,10 +2413,12 @@ class SceneEngine:
                 pass
             self._delay_flush_stop.wait(0.03)
 
-    def _set_slot(self, slot, r, g, b, on=True, force=False):
+    def _set_slot(self, slot, r, g, b, on=True, force=False, raw=False):
         """Paint ONE render slot (slot space). A flood slot delegates to _set_light (byte-for-byte —
         with no strip the slot index IS the device index). A strip segment mirrors segment 1 to the
-        UI square and buffers its windowed color for the flush thread."""
+        UI square and buffers its windowed color for the flush thread. raw=True writes the segment
+        color EXACTLY (bypasses the brightness window) — the location rest floor is authored raw,
+        same as _set_raw does for bulbs; only strip segments honor it (floods go through _set_raw)."""
         # Scene-entry reveal gate: before this slot's reveal time, drop the write — the previous
         # displayed state persists until the entry (dissolve/bloom/converge) reaches it. Forced
         # writes (holds, releases, off-restores) always pass.
@@ -2378,7 +2442,7 @@ class SceneEngine:
         # show". Kept pre-boost so a segment drops back to the scene color (not the spotlight) the
         # moment a hold/rollout lets go of it; kept pre-window so an entry blend windows the *result*
         # once (not an already-windowed value, which would double-apply the strip curve).
-        raw = (r, g, b, on)
+        pre = (r, g, b, on)
         # Hold spotlight — three cases, in priority order:
         #   • continuous strip mid-rollout → the bright/dark wave decides this segment (full snap);
         #   • per-segment ("Strip" unchecked) hold → boost just the tapped segment;
@@ -2399,9 +2463,11 @@ class SceneEngine:
             self.virtual.set_light(dev, r, g, b, on)   # UI square = segment 1's color
         if self.real:
             self._last_frame_t = time.monotonic()
-            self._strip_raw_buf[slot] = raw   # pre-boost scene color (see note above)
+            self._strip_raw_buf[slot] = pre   # pre-boost scene color (see note above)
             if held:
                 rr, rg, rb, ron = r, g, b, on   # spotlight bypasses the brightness cap → full 100%
+            elif raw:
+                rr, rg, rb, ron = r, g, b, on   # location rest floor: exact authored level
             else:
                 rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=True)
             self._strip_write_seg(ip, seg, rr, rg, rb, ron)
@@ -2434,12 +2500,17 @@ class SceneEngine:
         self._set_slot(slot, r, g, b, on)
 
     def _cell(self, i):
-        """Grid cell (col, row) of a flood index. Mirrors the rainbow's coordinate model: the
-        multi-row grid uses divmod(i, C); 1–2-row layouts are a flat single axis (col=i, row=0)."""
+        """Grid cell (col, row) of a flood index. Multi-row uses divmod(i, C); 2-row is the real
+        back/front grid (back = [0, half) on row 0, front = [half, n) on row 1 — same model as
+        _grid_pos / the UI map), so distance/center math never spans both rows on one flat axis;
+        1-row is a flat single axis (col=i, row=0)."""
         if self._multi_row():
             C = self._cols()
             row, col = divmod(i, C)
             return (col, row)
+        if self._two_rows():
+            half = self._n() // 2
+            return (i, 0) if i < half else (i - half, 1)
         return (i, 0)
 
     def _grid_pos(self, idx):
@@ -2523,10 +2594,14 @@ class SceneEngine:
         return out
 
     def _live(self, indices):
-        """Filter indices to those with a real (non-None) physical light."""
+        """Filter indices to cells with a real physical light — a mapped device, OR a cell holding
+        a per-segment strip's placed segment (each segment counts as its own bulb, so a zone made
+        mostly of segments isn't collapsed down to just the mapped anchors)."""
         if not self.light_map:
             return indices
-        return [i for i in indices if i < len(self.light_map) and self.light_map[i] is not None]
+        return [i for i in indices
+                if i in self._per_seg_cell_slot
+                or (i < len(self.light_map) and self.light_map[i] is not None)]
 
     @staticmethod
     def _center_slice(row, count):
@@ -2660,7 +2735,19 @@ class SceneEngine:
         self.virtual.apply_frame(new_frame)
         if self.real:
             self._last_frame_t = time.monotonic()
+            # Per-segment ("Strip" unchecked) devices: each placed segment is its own bulb — in the
+            # zone if ITS cell is, at the rest floor otherwise. Never a whole-device fill keyed off
+            # the anchor cell (which lit/darkened the entire strip by segment 1's position alone).
+            for dev, cells in self._per_seg_dev_cells.items():
+                slots_d = self._dev_slot_lists.get(dev, [])
+                for k, c in enumerate(cells[:len(slots_d)]):
+                    if c in on_set:
+                        self._set_slot(slots_d[k], r, g, b, on)
+                    else:
+                        self._set_slot(slots_d[k], rr, rg, rb, rest_on, raw=True)
             for i in range(n):
+                if i in self._per_seg_dev_cells:
+                    continue   # per-segment anchor: its segments were painted above
                 held = i in held_or_fading
                 if held:
                     base = (r, g, b) if i in on_set else (rr, rg, rb)
@@ -2688,7 +2775,12 @@ class SceneEngine:
     def _set_raw(self, index, r, g, b, on=True, force=False):
         """Write an EXACT color to a single light, bypassing the brightness window (_bri_apply) — used
         for the location 'rest' dim floor, whose level is authored directly from the min thumb. Honors
-        light-map gaps and hold-to-highlight, like _set_light."""
+        light-map gaps and hold-to-highlight, like _set_light. A per-segment strip's placed cell is
+        one bulb here: only that segment gets the rest floor, never the whole strip."""
+        s = self._per_seg_cell_slot.get(index)
+        if s is not None:
+            self._set_slot(s, r, g, b, on, force=force, raw=True)
+            return
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
             self.virtual.set_light(index, 0, 0, 0, False)
             return
@@ -2726,12 +2818,20 @@ class SceneEngine:
         rest_on = bool(tr or tg or tb)
         if self._instant:
             for dev in ordered:
-                for s in self._dev_slot_list(dev):
+                for s in self._cell_slots(dev):
                     self._set_slot(s, r, g, b)
             for i in rest_cells:
                 self._set_raw(i, tr, tg, tb, on=rest_on)
             return True
         prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
+
+        def _prev_of(i):
+            # A per-segment cell's prior color lives in the strip raw buffer, not the virtual
+            # frame (whose square for that cell is a light-map gap) — fade from what it showed.
+            s = self._per_seg_cell_slot.get(i)
+            if s is not None and s in self._strip_raw_buf:
+                return self._strip_raw_buf[s][:3]
+            return prev[i] if i < len(prev) else (0, 0, 0)
         sched, total = self._flyby_slots(ordered, base_step_beats)
         t0 = time.monotonic()
         while not self._stop.is_set() and self._is_current():
@@ -2744,7 +2844,7 @@ class SceneEngine:
             for _, s in sched[:nrev]:
                 self._set_slot(s, r, g, b)
             for i in rest_cells:
-                pr, pg, pb = prev[i] if i < len(prev) else (0, 0, 0)
+                pr, pg, pb = _prev_of(i)
                 self._set_raw(i, int(pr + (tr - pr) * e),
                               int(pg + (tg - pg) * e), int(pb + (tb - pb) * e), on=True)
             if frac >= 1.0 and nrev >= len(sched):
@@ -2843,7 +2943,12 @@ class SceneEngine:
         # eases strips from what they physically show into the new scene, regardless of the scene's
         # steady-state slew above. This is what keeps Off→Checkers / Disco→Checkers (slew 0) and
         # scene→Off soft without smearing their steady state.
-        self._strip_entry_until = 0.0 if instant else time.monotonic() + self.STRIP_ENTRY_FADE_S
+        # Strobe re-triggers every half-beat right out of the gate, so the 0.5s entry window above
+        # would ease several of its earliest on/off toggles instead of snapping them — reads as a
+        # "glitchy" strobe for about a second before it settles, worst at ultra speed where several
+        # toggles land inside that window. Strobe wants the same instant, all-at-once cut as Off
+        # (its steady-state slew is already 0 via SLEW_SCENES exclusion); just skip the entry fade too.
+        self._strip_entry_until = 0.0 if (instant or name == "strobe") else time.monotonic() + self.STRIP_ENTRY_FADE_S
         # Spatial reveal gate (dissolve/bloom/converge) for the SCENE_ENTRY scenes. Always cleared
         # first so a mid-entry scene change can't leave a stale gate suppressing the new scene.
         self._entry_gate = None
@@ -3030,10 +3135,10 @@ class SceneEngine:
                 # stuck in the wrong zone (cf. all/strobe via _set_all_reliable).
                 for _ in range(2):
                     for i in cur_set:
-                        self._set_light(i, rv, gv, bv, force=True)
+                        self._set_cell(i, rv, gv, bv, force=True)
                     for i in range(self._n()):
                         if i not in cur_set:
-                            self._set_light(i, dr, dg, db, bool(dr or dg or db), force=True)
+                            self._set_cell(i, dr, dg, db, bool(dr or dg or db), force=True)
 
                 while not self._stop.is_set() and self._is_current():
                     spd = self.scene_speeds.get('everywhere', 2)
@@ -3043,7 +3148,7 @@ class SceneEngine:
                     while time.time() < deadline and not self._stop.is_set() and self._is_current():
                         rv, gv, bv = self.live_color
                         for i in cur_set:
-                            self._set_light(i, rv, gv, bv)
+                            self._set_cell(i, rv, gv, bv)
                         self._stop.wait(min(0.04, deadline - time.time()))
 
                     if self._stop.is_set():
@@ -3060,9 +3165,9 @@ class SceneEngine:
                     # bulb in the old zone (cf. all/strobe via _set_all_reliable).
                     for _ in range(2):
                         for i in next_set:
-                            self._set_light(i, rv, gv, bv, force=True)
+                            self._set_cell(i, rv, gv, bv, force=True)
                         for i in off_set:
-                            self._set_light(i, dr, dg, db, bool(dr or dg or db), force=True)
+                            self._set_cell(i, dr, dg, db, bool(dr or dg or db), force=True)
 
                     cur_set = next_set
             self._start(_everywhere_thread)
@@ -3084,8 +3189,16 @@ class SceneEngine:
                 swing = MAX_V - DIM_BASE
 
                 strip_slots = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+                # Strip brightness (only) gets a short EMA — the wave itself is smooth in time, but
+                # the ocean thread's ~24fps writes land against the strip flush loop's independent
+                # 20Hz sample, and the strip's much wider dynamic range (5%..100%, vs bulbs' 30%..100%
+                # band) makes any producer/consumer beat between those two rates read as an abrupt
+                # brightness jump — "glitchy like a strobe" on the wide-swing strip trace, not seen on
+                # bulbs. Settles to the target in ~STRIP_BRI_TAU seconds; hue/color is untouched.
+                STRIP_BRI_TAU = 0.18
+                _strip_v_ema = {}
 
-                def _slot_v(slot, hh):
+                def _slot_v(slot, hh, dt=0.0):
                     """Brightness fraction fed to the hsv value for one slot at wave height hh.
                     Bulbs ride the 30% floor band (DIM_BASE..MAX_V, unchanged); STRIP slots author
                     0..1 (gentle gamma) so their troughs breathe down to the strip's 5% floor
@@ -3093,7 +3206,12 @@ class SceneEngine:
                     only the per-type floor differs."""
                     w = 0.5 + 0.5 * hh
                     if slot in strip_slots:
-                        return w ** 1.4        # 0..1 -> strip 5% floor at the trough
+                        target = w ** 1.4        # 0..1 -> strip 5% floor at the trough
+                        prev = _strip_v_ema.get(slot, target)
+                        alpha = min(1.0, (dt / STRIP_BRI_TAU) * 3.0) if dt > 0 else 1.0
+                        v = prev + (target - prev) * alpha
+                        _strip_v_ema[slot] = v
+                        return v
                     return DIM_BASE + swing * w
 
                 def _wave(x, t):
@@ -3113,7 +3231,7 @@ class SceneEngine:
                     # A rolling wave along the depth axis: each row samples _wave at its own depth
                     # position, so a crest visibly travels from the back row to the front (and a strip
                     # mounted along that axis continues the same wavefront through its segments).
-                    def _depth_frame_slots(rv, gv, bv, t, spread):
+                    def _depth_frame_slots(rv, gv, bv, t, spread, dt=0.0):
                         h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                         sr = self._rows_slots()
                         out = {}
@@ -3123,7 +3241,7 @@ class SceneEngine:
                             hh = _wave(x, t)
                             for ci, slot in enumerate(row):
                                 hue = (h + (ci / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
-                                r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh))
+                                r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                                 out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                         return out
 
@@ -3141,7 +3259,7 @@ class SceneEngine:
                         prev_t = now
                         rv, gv, bv = self.live_color
                         spread = 0.05 + self.drift_amount * 0.15
-                        for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread).items():
+                        for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt).items():
                             self._set_slot(slot, *rgb)
                         time.sleep(self._frame_dt())
                     return
@@ -3151,7 +3269,7 @@ class SceneEngine:
                 # multi-component shape above instead of a fixed quarter-cycle sine offset.
                 X_BACK, X_FRONT = 0.15, 0.85
 
-                def _row_colors(row, x_row, t, spread, rv, gv, bv):
+                def _row_colors(row, x_row, t, spread, rv, gv, bv, dt=0.0):
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                     n_r = max(len(row) - 1, 1)
                     out = {}
@@ -3160,7 +3278,7 @@ class SceneEngine:
                         stagger = (si / n_r - 0.5) * 0.08
                         hh = _wave(x_row + stagger, t)
                         hue = (h + (si / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
-                        r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh))
+                        r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                         out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                     return out
 
@@ -3182,9 +3300,9 @@ class SceneEngine:
 
                     rv, gv, bv = self.live_color
                     spread = 0.05 + self.drift_amount * 0.15
-                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv).items():
+                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt).items():
                         self._set_slot(slot, *rgb)
-                    for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv).items():
+                    for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt).items():
                         self._set_slot(slot, *rgb)
                     time.sleep(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
@@ -4433,13 +4551,13 @@ class SceneEngine:
         # reaches it. 3–4 rows ride one boustrophedon snake; 1–2 rows use per-row/perimeter tracks.
         def _expand_devs(devs):
             return [s for dev in devs
-                    if dev not in disabled and dev not in self._strip_indices
+                    if dev not in disabled and dev not in self._comet_strip_indices
                     for s in self._dev_slot_list(dev)]
 
         if self._multi_row():
             snake = []
             for ri, row in enumerate(self._rows()):
-                cells = [i for i in row if i not in disabled and i not in self._strip_indices]
+                cells = [i for i in row if i not in disabled and i not in self._comet_strip_indices]
                 expanded = [s for dev in cells for s in self._dev_slot_list(dev)]
                 snake += expanded if ri % 2 == 0 else expanded[::-1]
             tracks = [snake]
@@ -4474,15 +4592,17 @@ class SceneEngine:
         # value — blending raw-with-raw and letting _set_slot's single _bri_apply window the result
         # is what avoids double-windowing (and the visible rollout dip that caused).
         strip_prev = {s: self._strip_raw_buf.get(s, (0, 0, 0, False))[:3]
-                      for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+                      for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
         for slot in range(len(self._slots)):
             if slot not in seen:
                 self._set_slot(slot, 0, 0, 0, False)   # off-stage cells stay dark
 
         # Strip blobs: short, soft-edged (both sides), continuously-positioned, each independently
         # re-picking a random direction/speed on its own timer — see class docstring above.
+        # Per-segment ("Strip" unchecked) devices are excluded — their segments already ride the
+        # normal position-based dot chase above via _comet_strip_indices, like independent bulbs.
         strip_blobs = {}
-        for dev in self._strip_indices:
+        for dev in self._comet_strip_indices:
             if dev in disabled:
                 continue
             slots_d = self._dev_slot_list(dev)
@@ -4620,7 +4740,7 @@ class SceneEngine:
         # Fade each strip's prior colors down instead of hard-cutting to black — _strip_reset() used
         # to snap every segment dark at entry, which read as a blackout before comets took over.
         strip_prev_fw = {s: self._strip_raw_buf.get(s, (0, 0, 0, False))[:3]
-                         for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+                         for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
         self._fw_entry = {'t0': time.monotonic(), 'prev': strip_prev_fw}
         self._fw_comets = {}   # dev -> comet pool state for _fireworks_strips, fresh each scene entry
 
@@ -4671,8 +4791,9 @@ class SceneEngine:
                     for ci, idx in enumerate(row):
                         if _dev_of(idx) in disabled:
                             continue
-                        if idx < len(self._slots) and self._slots[idx][1] != 0:
-                            continue   # strip segment — driven as its own comet (_fireworks_strips)
+                        if (idx < len(self._slots) and self._slots[idx][1] != 0
+                                and _dev_of(idx) in self._comet_strip_indices):
+                            continue   # real strip segment — driven as its own comet (_fireworks_strips)
                         x, y = self._cell_slot(idx)
                         d = math.hypot(y - cy, x - cx) / max_d
                         arrival = d * ARRIVAL_SPAN
@@ -4741,22 +4862,21 @@ class SceneEngine:
             for ri, (row, row_phase) in enumerate(((front, phase), (back, (phase - BACK_DELAY) % 1.0))):
                 if not row:
                     continue
-                # Device-space center: midpoint of the actual mapped device x-coords in this row
-                # (one per device, ignoring strip segment extensions).
-                seen_devs: set = set()
-                dev_xs = []
-                for s in row:
-                    dv = _dev_of(s)   # guarded — pre-map the slot table is empty (device-space rows)
-                    if dv not in seen_devs:
-                        seen_devs.add(dv)
-                        dev_xs.append(self._cell(dv)[0])
-                center_x = (min(dev_xs) + max(dev_xs)) / 2.0 if dev_xs else self._cell_slot(row[len(row)//2])[0]
-                max_d = max(abs(self._cell_slot(s)[0] - center_x) for s in row) or 1.0
+                # Slot-space center: midpoint of every real rendered x-position in this row (bulbs
+                # AND strip segments alike), matching the space `d` below is measured in — a strip's
+                # segments don't sit at one representative x (grid-extension marches outward from the
+                # mapped cell; per-segment placement scatters them anywhere), so averaging just the
+                # device anchors put the blast origin wherever the strip happened to be mapped instead
+                # of the row's true visual center.
+                row_xs = [self._cell_slot(s)[0] for s in row]
+                center_x = (min(row_xs) + max(row_xs)) / 2.0
+                max_d = max(abs(x - center_x) for x in row_xs) or 1.0
                 for ci, idx in enumerate(row):
                     if _dev_of(idx) in disabled:
                         continue
-                    if idx < len(self._slots) and self._slots[idx][1] != 0:
-                        continue   # strip segment — driven as its own comet (_fireworks_strips)
+                    if (idx < len(self._slots) and self._slots[idx][1] != 0
+                            and _dev_of(idx) in self._comet_strip_indices):
+                        continue   # real strip segment — driven as its own comet (_fireworks_strips)
                     d = abs(self._cell_slot(idx)[0] - center_x) / max_d
                     arrival = d * ARRIVAL_SPAN   # phase at which the shockwave reaches this cell
                     # Commit live_color the moment the shockwave reaches this cell (center→out), so a
@@ -4806,8 +4926,8 @@ class SceneEngine:
             return
         strips = {}   # dev -> [(slot_idx, seg), …]
         for si, (dev, seg) in enumerate(self._slots):
-            if seg == 0:
-                continue
+            if seg == 0 or dev not in self._comet_strip_indices:
+                continue   # per-segment devices are driven by the bulb loop above, not this comet
             ip = self.light_map[dev] if dev < len(self.light_map) else None
             if ip is None:
                 continue
@@ -4909,7 +5029,7 @@ class SceneEngine:
         # Strip slots are pulled OUT of the stage order and run as their OWN independent band (below),
         # so each strip breathes its own 1×N sequence from t=0 instead of only lighting when the shared
         # sweep reaches it.
-        strip_slot_set = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+        strip_slot_set = {s for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
 
         # Strip segments fade IN from their own prior color instead of instantly snapping dark (bulbs
         # are untouched — they still prime straight to the floor below, same as always). Snapshot each
@@ -4918,7 +5038,7 @@ class SceneEngine:
         # letting _set_slot's single _bri_apply window the result avoids double-windowing the strip
         # brightness curve (which was visibly dimming the rollout).
         strip_prev = {s: self._strip_raw_buf.get(s, (0, 0, 0, False))[:3]
-                      for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+                      for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
         ENTRY_FADE_S = max(1.0, 2.0 * self.tap.beat_seconds)
         t_entry0 = time.monotonic()
 
@@ -4973,7 +5093,7 @@ class SceneEngine:
         SPARKLE_SPD_MULT  = [0.5, 1.0, 2.0, 3.5]   # cells/sec scale on the (2.5,5.0) base, by speed button
         now0 = time.monotonic()
         strip_pools = {}
-        for dev in self._strip_indices:
+        for dev in self._comet_strip_indices:
             slots_d = self._dev_slot_list(dev)
             if not slots_d:
                 continue
@@ -5221,7 +5341,7 @@ class SceneEngine:
         # instead of a clustered gradient — while still only using the colours drift allows.
         strip_slots = set()
         strip_neighbors = {}
-        for dev in self._strip_indices:
+        for dev in self._comet_strip_indices:
             segs = self._dev_slot_list(dev)
             for k, s in enumerate(segs):
                 strip_slots.add(s)
