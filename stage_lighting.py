@@ -200,7 +200,11 @@ class StripDriver:
     PORT = 4003
     MIN_SEND_S = 0.07   # rate-cap for fill() only; frame() paces itself (flush loop 25ms = throttle)
     KEEPALIVE_S = 1.0   # re-send an unchanged fill/frame at most this often (heals drops)
-    RAZER_REARM_S = 3.0  # re-send razer activation this often — a power-cycled strip drops out of
+    # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
+    # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
+    # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).
+    # Power-cycle recovery is handled by the engine's strip watchdog (_strip_watchdog_loop), which
+    # probes armed strips and calls rearm() when one drops and returns. A power-cycled strip drops out of
                          # streaming mode and would otherwise ignore frames until a mode change
     RAZER_ON_PT = "uwABsQEK"    # BB 00 01 B1 01 0A — enter streaming mode
     RAZER_OFF_PT = "uwABsQAL"   # BB 00 01 B1 00 0B — leave streaming mode
@@ -261,30 +265,29 @@ class StripDriver:
 
     def frame(self, ip, colors, force=False):
         """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
-        segment (its length IS the device's segment count — never hardcoded). (Re)activates razer
-        mode as needed: brightness → activate → brief settle, the LedFx wake ritual, then re-arms
-        every RAZER_REARM_S so a power-cycled strip rejoins the stream. Identical frames are
-        skipped until KEEPALIVE_S, then re-sent once — an idempotent refresh that heals any
-        dropped frame (no per-segment dirty tracking needed)."""
+        segment (its length IS the device's segment count — never hardcoded). Activates razer
+        mode on the first frame after arming only: brightness → activate → brief settle, the
+        LedFx wake ritual. Never re-sent mid-stream — a redundant razer-ON visibly re-inits
+        streaming on some SKUs (H61D3 blinked once per re-send); a strip that power-cycles is
+        re-armed by the engine's strip watchdog via rearm(). Identical frames are skipped until
+        KEEPALIVE_S, then re-sent once — an idempotent refresh that heals any dropped frame
+        (no per-segment dirty tracking needed)."""
         if ip is None or not colors:
             return 0
         now = time.monotonic()
         with self._lock:
-            if now - self._razer_t.get(ip, 0.0) >= self.RAZER_REARM_S:
-                first = ip not in self._razer_t
-                # pin firmware brightness before (re)activating — dimming is done in color math,
+            if ip not in self._razer_t:
+                # pin firmware brightness before activating — dimming is done in color math,
                 # so the strip's own brightness must stay 100 no matter what the Govee app did
                 msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": 100}}}).encode()
                 try:
                     self._sock.sendto(msg, (ip, self.PORT))
                 except OSError:
                     pass
-                if first:
-                    time.sleep(0.1)
+                time.sleep(0.1)
                 self._send_razer(ip, self.RAZER_ON_PT)
                 self._razer_t[ip] = now
-                if first:
-                    time.sleep(0.1)   # settle before the first frame (avoids wake flicker)
+                time.sleep(0.1)   # settle before the first frame (avoids wake flicker)
             colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
             same = self._last_frame.get(ip) == colors
             since = now - self._last_t.get(ip, 0.0)
@@ -295,6 +298,17 @@ class StripDriver:
             self._last_fill[ip] = None   # a razer frame invalidates the whole-device cache
             self._last_t[ip] = now
         return 1
+
+    def rearm(self, ip):
+        """Forget an ip's razer-activation state so the next frame() redoes the full first-time
+        activation (brightness pin → razer ON → settle → repaint). Called by the engine's strip
+        watchdog when an armed strip was observed to drop and come back (power cycle / Wi-Fi
+        drop) — its razer mode died with it, and blind periodic re-activation is not an option
+        (it visibly blinks some SKUs mid-stream, see frame())."""
+        with self._lock:
+            self._razer_t.pop(ip, None)
+            self._last_frame.pop(ip, None)
+            self._last_t.pop(ip, None)
 
     def razer_exit(self, ip):
         """Leave streaming mode (so colorwc works again) and forget razer state. Harmless if the
@@ -1201,6 +1215,9 @@ class SceneEngine:
     LOCATION_REST_MIN = 0.10
     # (Razer streaming needs no pacing/drain machinery: one whole-strip frame per flush tick,
     # replace-latest semantics on the device — see StripDriver.)
+    # Strip watchdog (event-driven razer re-arm — see _strip_watchdog_loop):
+    STRIP_WATCH_S = 3.0            # unicast liveness-probe cadence for razer-armed strips
+    STRIP_WATCH_MISSES = 2         # consecutive missed probes before a strip counts as "was down"
     BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
     SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
@@ -1449,6 +1466,10 @@ class SceneEngine:
         self._strip_flush_stop = threading.Event()
         self._strip_flush_thread = threading.Thread(target=self._strip_flush_loop, daemon=True)
         self._strip_flush_thread.start()
+        # Liveness watchdog for razer-armed strips (event-driven re-arm — see _strip_watchdog_loop):
+        self._strip_watch_stop = threading.Event()
+        self._strip_watch_thread = threading.Thread(target=self._strip_watchdog_loop, daemon=True)
+        self._strip_watch_thread.start()
         # Per-device output delay (calibrated in the Devices menu, see _resolve_device_delays):
         # multi-segment strips default to DEVICE_DELAY_DEFAULT_STRIP_S since they visibly react
         # faster than the bulbs on the same rig; every other device defaults to 0 (no queue, no
@@ -2428,6 +2449,42 @@ class SceneEngine:
             except Exception:
                 pass
             self._strip_flush_stop.wait(0.025)
+
+    def _strip_watchdog_loop(self):
+        """Event-driven razer re-arm: every STRIP_WATCH_S, unicast the same harmless discovery
+        probe the health monitor uses to each razer-armed strip (proven not to disturb the light
+        path — unlike a blind periodic razer-ON, which visibly re-inits streaming on some SKUs:
+        the H61D3 rope blinked once per re-send, forever). A strip that misses
+        STRIP_WATCH_MISSES probes in a row and then answers again has power-cycled or dropped
+        Wi-Fi — its razer state died with it while ours lived on — so rearm() it: the very next
+        flush tick redoes the full first-activation and it rejoins the stream, roughly as fast
+        as the old blind 3s re-arm did. Skipped while mapping (mapping owns discovery and the
+        strips). A false positive (probe UDP lost STRIP_WATCH_MISSES times in a row) costs one
+        redundant activation blink — rare and self-limiting."""
+        misses = {}
+        while not self._strip_watch_stop.is_set():
+            self._strip_watch_stop.wait(self.STRIP_WATCH_S)
+            try:
+                if self._simulated or self._mapping_active:
+                    misses.clear()
+                    continue
+                with self.strips._lock:
+                    armed = list(self.strips._razer_t)
+                if not armed:
+                    misses.clear()
+                    continue
+                found = set(discover_govee(timeout=1.0, hint_ips=armed, broadcast=False))
+                for ip in armed:
+                    if ip in found:
+                        if misses.get(ip, 0) >= self.STRIP_WATCH_MISSES:
+                            print(f"[Strips] {ip} back after {misses[ip]} missed probes — razer re-armed")
+                            _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes")
+                            self.strips.rearm(ip)
+                        misses[ip] = 0
+                    else:
+                        misses[ip] = misses.get(ip, 0) + 1
+            except Exception:
+                pass
 
     def _dispatch_real(self, index, r, g, b, on, force=False):
         """Write to the real driver, honoring this device's calibrated output delay (device_delay_s
