@@ -5505,7 +5505,16 @@ class SceneEngine:
 
         # Density: change several slots per beat-quantized tick on a big stage.
         per_tick = self._density(n)
-        next_change = now            # monotonic deadline for the next batch of recolors
+        # Beat-grid tick (same primitive Checkers/Tapchase use via _beat_index) instead of a
+        # wall-clock "next_change" deadline: the deadline scheme drifted whenever a tick's own
+        # work (per_tick network dispatches below) ate into its own interval, so the NEXT check
+        # could land past two or more deadlines at once — collapsing multiple beat-ticks into a
+        # single per_tick recolor, then catching up with a burst of back-to-back ticks right
+        # after. That read as "sometimes 1, sometimes 3" bulbs changing instead of a steady one-
+        # per-beat-subdivision pace. _beat_index is anchored to the shared phase_origin, so it
+        # can only ever be a beat-tick behind, not several — and it lines up with the actual tap
+        # tempo instead of this loop's own possibly-late wall-clock reads.
+        last_tick = -1
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
@@ -5514,8 +5523,9 @@ class SceneEngine:
             interval = self.tap.beat_seconds / changes_per_beat
             variation = 0.1 + self.drift_amount * 0.4
             now = time.time()
-            if now >= next_change:       # scatter the next batch of new hues on the beat-tick
-                next_change = now + interval
+            tick = self._beat_index(interval)
+            if tick != last_tick:        # scatter the next batch of new hues on the beat-tick
+                last_tick = tick
                 for _step in range(per_tick):
                     if pos >= n:             # whole stage hit once → reshuffle and start over
                         random.shuffle(order)
