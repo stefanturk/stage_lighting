@@ -1198,17 +1198,17 @@ class SceneEngine:
     # points so it caps/floors EVERY scene without rewriting their render loops. BRI_REF_MIN is
     # the authored baseline floor the scenes were tuned in AND the hard bottom of the live window:
     # the two thumbs (0..1) are remapped into [BRI_REF_MIN..1] before scaling, so the min thumb at
-    # 0 yields a 30% floor (NOT black) and the slider physically can't author lows below 30%. min
+    # 0 yields a 5% floor (NOT black) and the slider physically can't author lows below 5%. min
     # thumb 1 → 100%, max thumb 1 → 100% (the ceiling). The default window (min=0, max=1) is the
-    # identity [0.30→1.0] — today's look unchanged. Scenes that need true black do it via on=False
+    # identity [0.05→1.0] — today's look unchanged. Scenes that need true black do it via on=False
     # cells (strobe off-beats, location inactive zones, off/blackout), which bypass the remap.
-    BRI_REF_MIN = 0.30
-    # Strips live OFF-stage and author 0..1 directly (NO 30% crush — a strip scene's dim end IS 0):
-    # a lit strip pixel floors at STRIP_REF_MIN (5%, vs the bulbs' 30%) and the min-brightness knob
+    BRI_REF_MIN = 0.05
+    # Strips live OFF-stage and author 0..1 directly (NO BRI_REF_MIN crush — a strip scene's dim end IS 0):
+    # a lit strip pixel floors at STRIP_REF_MIN (1%, vs the bulbs' 5%) and the min-brightness knob
     # lifts that floor only gently (STRIP_MIN_GAIN). Strips read brighter than bulbs at low level by
-    # design — at min thumb 0.10 the floor is 0.05+0.50*0.10 = 10% (bulbs come up to 37%). Genuine
+    # design — at min thumb 0.10 the floor is 0.01+0.50*0.10 = 6% (bulbs come up to ~14%). Genuine
     # gaps (on=False) still go fully black. See _bri_apply(strip=True).
-    STRIP_REF_MIN  = 0.05
+    STRIP_REF_MIN  = 0.01
     STRIP_MIN_GAIN = 0.50
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
@@ -2877,7 +2877,9 @@ class SceneEngine:
                 elif _gap(i):
                     cr, cg, cb, con = 0, 0, 0, False
                 elif i in on_set:
-                    cr, cg, cb, con = self._bri_apply(r, g, b, on)        # active zone: windowed
+                    # active zone: windowed — strip= per index so a comet strip floors at its own
+                    # STRIP_REF_MIN instead of silently inheriting the bulb floor (see _bri_apply).
+                    cr, cg, cb, con = self._bri_apply(r, g, b, on, strip=i in self._strip_indices)
                 else:
                     cr, cg, cb, con = rr, rg, rb, rest_on                 # rest: raw, bypasses window
                 if i in self._strip_indices:
@@ -3813,9 +3815,9 @@ class SceneEngine:
         caps/floors EVERY scene without touching their render loops.
 
         strip=True uses the off-stage strip rule: strip scenes AUTHOR 0..1 directly (their dim
-        end is a real 0), so there is NO 30% crush — the authored value maps straight into
-        [eff_min, eff_max]. A lit strip pixel floors at STRIP_REF_MIN (5%) instead of the bulbs'
-        30%, and the min thumb lifts that floor only gently (STRIP_MIN_GAIN). Strips therefore
+        end is a real 0), so there is NO BRI_REF_MIN crush — the authored value maps straight into
+        [eff_min, eff_max]. A lit strip pixel floors at STRIP_REF_MIN (1%) instead of the bulbs'
+        5%, and the min thumb lifts that floor only gently (STRIP_MIN_GAIN). Strips therefore
         read brighter than bulbs at the same low level; full brightness still reaches 100% at
         max thumb 1 (eff_max = bri_max, decoupled from the floor). Genuine gaps stay black below.
 
@@ -3823,11 +3825,11 @@ class SceneEngine:
         go-dark command), and any cell a scene turns OFF (on=False) stays truly dark too —
         the floor only lifts dim *lit* pixels, never gaps. The two thumbs (0..1) are remapped
         into the [BRI_REF_MIN..1] band first, so the WHOLE controllable window lives in
-        30%–100%: the min thumb at 0 gives a 30% floor (never black), 10% gives ~37%, and
-        the lows can't be driven below 30% no matter where the slider sits. That's exactly
-        "every scene except strobe/off keeps a 30% floor" with no per-scene code — strobe's
+        5%–100%: the min thumb at 0 gives a 5% floor (never black), 10% gives ~14%, and
+        the lows can't be driven below 5% no matter where the slider sits. That's exactly
+        "every scene except strobe/off keeps a 5% floor" with no per-scene code — strobe's
         off-beats and Off go dark via on=False above. At the default window (min=0, max=1)
-        this is the identity [0.30→1.0] — today's look is unchanged until the knob moves."""
+        this is the identity [0.05→1.0] — today's look is unchanged until the knob moves."""
         if self.current in ('off', 'blackout'):
             return r, g, b, on
         # A cell the scene explicitly turned OFF stays truly dark — this is what lets strobe
@@ -4155,14 +4157,19 @@ class SceneEngine:
             if held_or_fading or self._strip_indices:
                 # A held bulb needs the full-bright boost and a strip needs a whole-device fill;
                 # set_all can't override per index, so fan out by index whenever either is present
-                # (held = rare/only during a touch; strips = whenever the rig has one).
+                # (held = rare/only during a touch; strips = whenever the rig has one). Two
+                # pre-windowed flavors so a strip floors at its own STRIP_REF_MIN instead of
+                # silently inheriting the bulb floor (see _bri_apply / _set_indices' same fix).
                 rr, rg, rb, ron = self._bri_apply(r, g, b, on)
+                sr, sg, sb, son = self._bri_apply(r, g, b, on, strip=True)
                 for i, ip in enumerate(self.light_map):
                     if ip is None:
                         continue
                     held = i in held_or_fading
                     if held:
                         cr, cg, cb, con = self._highlight_blend(i, r, g, b, on)   # bypass cap
+                    elif i in self._strip_indices:
+                        cr, cg, cb, con = sr, sg, sb, son
                     else:
                         cr, cg, cb, con = rr, rg, rb, ron
                     if i in self._strip_indices:
@@ -4765,12 +4772,18 @@ class SceneEngine:
                 tracks.append(segs)
 
         tracks = [t for t in tracks if t]
-        if not tracks:
+        live_comet_strips = self._comet_strip_indices - disabled
+        if not tracks and not live_comet_strips:
             return
         seen = set()
         for t in tracks:
             seen.update(t)
         n_all = len(seen)
+        # Comet strips animate via strip_blobs below, not the seen/off-stage blanking loop just
+        # below this — excluding them here would hard-cut them to black for one frame before their
+        # own fade-in ever runs (see strip_blobs' entry-fade use of strip_prev).
+        for dev in live_comet_strips:
+            seen.update(self._dev_slot_list(dev))
 
         # Dot count scales with the TOTAL light count (N//8 + 1, no cap), distributed across the
         # tracks in proportion to their length (≥1 each). Each track (incl. every strip) gets its OWN
