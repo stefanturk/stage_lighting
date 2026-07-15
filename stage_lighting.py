@@ -198,7 +198,7 @@ class StripDriver:
     scene — never send colorwc while razer mode is active (unknown interaction); exit razer first
     (razer_exit). Every send is try/except-wrapped: a strip error can never take down the show."""
     PORT = 4003
-    MIN_SEND_S = 0.07   # rate-cap for fill() only; frame() paces itself (flush loop 50ms = throttle)
+    MIN_SEND_S = 0.07   # rate-cap for fill() only; frame() paces itself (flush loop 25ms = throttle)
     KEEPALIVE_S = 1.0   # re-send an unchanged fill/frame at most this often (heals drops)
     RAZER_REARM_S = 3.0  # re-send razer activation this often — a power-cycled strip drops out of
                          # streaming mode and would otherwise ignore frames until a mode change
@@ -1019,17 +1019,26 @@ def device_segments(sku):
 def _segments_from_cloud(api_key, skus):
     """One Govee Developer-API call resolving the segment count for every SKU it knows about.
     Returns {sku: count}. Fully best-effort: ANY failure returns {} and never raises — discovery
-    and the show must never break on a cloud hiccup. The count for a device is the number of
-    `options` in its `segmentedColorRgb` capability's `segment` field; a device with no such
-    capability is a single-zone flood (1)."""
-    import urllib.request
+    and the show must never break on a cloud hiccup.
+
+    Shells out to curl rather than using urllib/ssl: this embedded Python 3.6 build's _ssl module
+    is broken (ImportError relocating _ssl.cpython-36.so — OpenSSL/Python mismatch on this OpenWrt
+    image), so urlopen("https://...") can never succeed here even though the network path is fine.
+    curl links its own OpenSSL and works.
+
+    Govee describes a device's segment field in one of two shapes depending on model: an enum with
+    an explicit `options` list (e.g. H618F), or an `Array` with `size.max` / `elementRange` bounds
+    (e.g. the H61D3 rope light — elementRange 0..14 = 15 addressable segments). Both are handled;
+    a device with no segmentedColorRgb capability at all is a single-zone flood (1)."""
     try:
-        req = urllib.request.Request(
-            "https://openapi.api.govee.com/router/api/v1/user/devices",
-            headers={"Govee-API-Key": api_key, "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=6.0) as resp:
-            data = json.loads(resp.read().decode())
-    except Exception as e:            # urllib/url/json/timeout — never let it escape
+        proc = subprocess.run(
+            ["curl", "-s", "-m", "6",
+             "-H", f"Govee-API-Key: {api_key}",
+             "-H", "Content-Type: application/json",
+             "https://openapi.api.govee.com/router/api/v1/user/devices"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8.0)
+        data = json.loads(proc.stdout.decode())
+    except Exception as e:            # curl/subprocess/json/timeout — never let it escape
         print(f"[segments] cloud fetch skipped ({e})")
         return {}
     out = {}
@@ -1042,10 +1051,19 @@ def _segments_from_cloud(api_key, skus):
             if cap.get("instance") != "segmentedColorRgb":
                 continue
             for field in (((cap.get("parameters") or {}).get("fields")) or []):
-                if field.get("fieldName") == "segment":
-                    opts = field.get("options") or []
-                    if opts:
-                        count = len(opts)
+                if field.get("fieldName") != "segment":
+                    continue
+                opts = field.get("options") or []
+                if opts:
+                    count = len(opts)
+                else:
+                    size_max = (field.get("size") or {}).get("max")
+                    if size_max:
+                        count = int(size_max)
+                    else:
+                        er = field.get("elementRange") or {}
+                        if "min" in er and "max" in er:
+                            count = int(er["max"]) - int(er["min"]) + 1
         out[sku] = count
     return out
 
@@ -1416,7 +1434,6 @@ class SceneEngine:
         # the strip index only intermittently.
         self._strip_buf = {}           # ip -> [(r,g,b) | None per segment]  latest pending colors
         self._strip_raw_buf = {}       # slot -> (r,g,b,on) RAW pre-_bri_apply target, for entry blends
-        self._strip_dirty = set()      # ips with unflushed changes
         # Strip slew (soft transition): on the abrupt all-at-once scenes (all/checkers/everywhere/
         # location) a strip should EASE to its new colors over ~_strip_slew_s instead of hard-cutting.
         # The flush loop ramps a per-ip "wire" color toward the buffer target. 0 = snap (exact old
@@ -1635,7 +1652,7 @@ class SceneEngine:
         (_strip_fill), so fading it toward target (typically dark) over `beats` would visibly dim the
         ENTIRE physical strip to black before the scene's own continuous per-segment loop ever runs.
         The strip just keeps showing its prior content through the bulb crossfade, then the caller's
-        _strip_reset() + main loop take over within one flush tick (~50ms) — no lingering blackout."""
+        _strip_reset() + main loop take over within one flush tick (~25ms) — no lingering blackout."""
         n = self._n()
         m = min(n, len(target))
         bulb_idx = [i for i in range(m) if i not in self._strip_indices]
@@ -1859,7 +1876,7 @@ class SceneEngine:
 
     FPS_MIN, FPS_MAX = 6.0, 40.0
 
-    def _frame_dt(self, base=None):
+    def _frame_dt(self):
         """Source frame interval for the free-running animation loops. Driven by the user's
         target_fps slider (CPU/sim only — the driver's hardcoded MIN_SEND_S gates the wire).
         Clamped to [FPS_MIN, FPS_MAX]."""
@@ -2145,7 +2162,6 @@ class SceneEngine:
         with self._strip_lock:
             for ip in [ip for ip in self._strip_buf if ip not in strip_n]:
                 self._strip_buf.pop(ip, None)
-                self._strip_dirty.discard(ip)
                 dropped.append(ip)
         # Restart insurance: a physically multi-segment device NOT driven per-segment right now
         # (single-light mode) must not be stranded in razer mode by an earlier run — the server's
@@ -2195,6 +2211,25 @@ class SceneEngine:
             return lst
         a = self._dev_anchor.get(dev, dev)
         return [a]
+
+    def _live_slot_list(self):
+        """Render slots that can actually light up: the device is mapped, and (for a strip
+        segment) it isn't a "don't use this light" alias (_seg_disabled — the flush loop forces
+        those black). The counting scenes (Disco/Sparkle) draw their update orders from THIS
+        rather than every slot, so a beat-tick never lands on an empty cell or a dead segment
+        and visibly changes nothing — which read as a randomly skipped beat. Pre-map (no slot
+        table) falls back to device space, same as _n_slots."""
+        if not self._slots:
+            return list(range(self._n()))
+        out = []
+        for slot, (dev, seg) in enumerate(self._slots):
+            ip = self.light_map[dev] if dev < len(self.light_map) else None
+            if ip is None:
+                continue
+            if seg > 0 and (seg - 1) in self._seg_disabled.get(ip, ()):
+                continue
+            out.append(slot)
+        return out
 
     def _cell_slots(self, cell):
         """Render slots that physically live at a stage CELL — the location-scene view, where a
@@ -2266,7 +2301,6 @@ class SceneEngine:
         col = (int(r), int(g), int(b)) if on else (1, 1, 1)
         with self._strip_lock:
             self._strip_buf[ip] = [col] * n
-            self._strip_dirty.add(ip)
 
     def _note_fill_raw(self, dev, r, g, b, on):
         """Mirror a whole-device write into _strip_raw_buf (PRE-window color). _set_slot keeps this
@@ -2292,11 +2326,10 @@ class SceneEngine:
                 buf = [(0, 0, 0)] * n
                 self._strip_buf[ip] = buf
             buf[seg - 1] = col
-            self._strip_dirty.add(ip)
 
     def _strip_reset(self):
         """Snap every mapped strip to dark for a clean scene handoff: overwrite its buffer with black
-        so the very next flush tick (≤50 ms) streams an all-dark razer frame. No colorwc, no drain —
+        so the very next flush tick (≤25 ms) streams an all-dark razer frame. No colorwc, no drain —
         a razer frame replaces the previous one instantly, so there is no backlog to clear (that was
         the ptReal era). Call ONCE at a strip-driving scene's entry (not per frame)."""
         if not self.real:
@@ -2307,7 +2340,6 @@ class SceneEngine:
                 if ip is None:
                     continue
                 self._strip_buf[ip] = [(0, 0, 0)] * self._strip_n.get(ip, 1)
-                self._strip_dirty.add(ip)
 
     def _slew_toward(self, ip, target, dt):
         """Ease a strip's displayed color toward `target` over ~_strip_slew_s — the soft transition for
@@ -2343,8 +2375,8 @@ class SceneEngine:
         return out
 
     def _strip_flush_loop(self):
-        """Steady ~20 Hz streaming flush: send each strip's latest buffered colors as ONE whole-strip
-        razer frame. StripDriver.frame skips unchanged frames (with a KEEPALIVE_S idempotent refresh
+        """Steady ~40 Hz streaming flush (razer streaming is hardware-proven at 40 FPS on the
+        H618F): send each strip's latest buffered colors as ONE whole-strip razer frame. StripDriver.frame skips unchanged frames (with a KEEPALIVE_S idempotent refresh
         that heals dropped packets) and handles razer activation/re-arming itself — so this loop is
         just buffer → frame. No pacing, drain, or per-segment healing: razer frames are replace-latest
         on the device, the whole reason the ptReal lane (queue + drops) was abandoned. Always running,
@@ -2395,7 +2427,7 @@ class SceneEngine:
                         self.strips.frame(ip, send[1])
             except Exception:
                 pass
-            self._strip_flush_stop.wait(0.05)
+            self._strip_flush_stop.wait(0.025)
 
     def _dispatch_real(self, index, r, g, b, on, force=False):
         """Write to the real driver, honoring this device's calibrated output delay (device_delay_s
@@ -2754,7 +2786,11 @@ class SceneEngine:
             else:
                 new_frame.append({"r": rr, "g": rg, "b": rb, "on": rest_on})
         # Held/fading bulbs show full-bright in the UI mirror too (parity with _set_light).
-        held_or_fading = set(self._highlight) | set(self._highlight_fade)
+        # Device keys only: _highlight_fade also carries (dev, seg) TUPLE keys (per-segment
+        # tap-chase flashes, see _seg_tap_flash) which _set_slot handles itself — comparing one
+        # against an int index below would TypeError and kill the scene thread.
+        held_or_fading = set(self._highlight) | {k for k in self._highlight_fade
+                                                 if not isinstance(k, tuple)}
         if held_or_fading:
             for i in held_or_fading:
                 if i < n:
@@ -3220,7 +3256,7 @@ class SceneEngine:
                 strip_slots = {s for dev in self._strip_indices for s in self._dev_slot_list(dev)}
                 # Strip brightness (only) gets a short EMA — the wave itself is smooth in time, but
                 # the ocean thread's ~24fps writes land against the strip flush loop's independent
-                # 20Hz sample, and the strip's much wider dynamic range (5%..100%, vs bulbs' 30%..100%
+                # 40Hz sample, and the strip's much wider dynamic range (5%..100%, vs bulbs' 30%..100%
                 # band) makes any producer/consumer beat between those two rates read as an abrupt
                 # brightness jump — "glitchy like a strobe" on the wide-swing strip trace, not seen on
                 # bulbs. Settles to the target in ~STRIP_BRI_TAU seconds; hue/color is untouched.
@@ -3290,7 +3326,7 @@ class SceneEngine:
                         spread = 0.05 + self.drift_amount * 0.15
                         for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt).items():
                             self._set_slot(slot, *rgb)
-                        time.sleep(self._frame_dt())
+                        self._stop.wait(self._frame_dt())
                     return
 
                 # 1–2 rows: back and front sample the same wave field at two fixed depth positions,
@@ -3333,7 +3369,7 @@ class SceneEngine:
                         self._set_slot(slot, *rgb)
                     for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt).items():
                         self._set_slot(slot, *rgb)
-                    time.sleep(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
+                    self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
         elif name == "pulse":
             self._start(lambda: self._pulse_loop(r, g, b))
@@ -4048,7 +4084,10 @@ class SceneEngine:
             if ip is None:
                 self.virtual.set_light(i, 0, 0, 0, False)
         # Held/fading bulbs show full-bright in the UI mirror too (parity with _set_light).
-        held_or_fading = set(self._highlight) | set(self._highlight_fade)
+        # Device keys only — _highlight_fade's (dev, seg) tuple keys (per-segment tap-chase)
+        # belong to _set_slot; an int comparison against one would TypeError (see _set_indices).
+        held_or_fading = set(self._highlight) | {k for k in self._highlight_fade
+                                                 if not isinstance(k, tuple)}
         if held_or_fading:
             for i in held_or_fading:
                 if i < len(self.light_map) and self.light_map[i] is not None:
@@ -4721,7 +4760,7 @@ class SceneEngine:
 
         # Per-segment strip cells ride the SAME dot/tail math as bulbs above (each cell is its own
         # track slot), but their color still lands on the strip via the razer flush loop's own
-        # independent ~20Hz sample — same producer/consumer beat as Ocean had (see backfront/
+        # independent ~40Hz sample — same producer/consumer beat as Ocean had (see backfront/
         # _ocean_thread's _strip_v_ema comment): the tail's continuously-changing per-frame factor
         # beats against that independent sample rate and reads as a glitchy strobe pulse instead of
         # a smooth chase, especially over the strip's wider dynamic range. Same fix: a short EMA on
@@ -5163,14 +5202,18 @@ class SceneEngine:
         t_entry0 = time.monotonic()
 
         def build_order(flip):
+            # LIVE slots only (see _live_slot_list): an empty cell / excluded segment in the
+            # band's order consumed band length while never lighting — the visible lit fraction
+            # fluctuated with wherever the gaps happened to fall inside the band.
+            live = set(self._live_slot_list())
             if self._multi_row():
-                order = [i for i in range(self._n_slots()) if i not in strip_slot_set]
+                order = [i for i in sorted(live) if i not in strip_slot_set]
                 random.shuffle(order)
                 return order
             # 1–2 row: interleaved back/front sweep using slot indices
             sr = self._rows_slots()
-            front_s = [s for s in (sr[-1] if sr else []) if s not in strip_slot_set]
-            back_s  = [s for s in (sr[0]  if len(sr) >= 2 else []) if s not in strip_slot_set]
+            front_s = [s for s in (sr[-1] if sr else []) if s not in strip_slot_set and s in live]
+            back_s  = [s for s in (sr[0]  if len(sr) >= 2 else []) if s not in strip_slot_set and s in live]
             front_seq = front_s if not flip else front_s[::-1]
             back_seq  = back_s[::-1] if not flip else back_s
             order = []
@@ -5479,10 +5522,14 @@ class SceneEngine:
             prev = light_hues[slot]
             return self._disco_hue(base, variation, [prev] if prev is not None else [])
 
-        # Update order: a shuffled permutation so slots change in a quasi-random order, NOT a 1→N
-        # sweep. Reshuffled each time every slot has been hit once.
-        order = list(range(n))
+        # Update order: a shuffled permutation of the LIVE slots only (mapped device, drivable
+        # segment — see _live_slot_list) so slots change in a quasi-random order, NOT a 1→N sweep.
+        # Empty cells / excluded segments used to be in this order too, so a beat-tick landing on
+        # one recolored nothing visible — a randomly skipped beat ("sometimes 1, sometimes none").
+        # Reshuffled each time every live slot has been hit once.
+        order = self._live_slot_list() or list(range(n))
         random.shuffle(order)
+        n_live = len(order)
         h0, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         variation = 0.1 + self.drift_amount * 0.4
         now = time.time()
@@ -5501,10 +5548,11 @@ class SceneEngine:
             for i in order:
                 light_hues[i] = _hue_for(i, h0)
                 slot_t0[i] = now
-            pos = n
+            pos = n_live
 
-        # Density: change several slots per beat-quantized tick on a big stage.
-        per_tick = self._density(n)
+        # Density: change several slots per beat-quantized tick on a big stage — sized on the
+        # LIVE slot count, so empty cells don't inflate how many changes a tick claims to make.
+        per_tick = self._density(n_live)
         # Beat-grid tick (same primitive Checkers/Tapchase use via _beat_index) instead of a
         # wall-clock "next_change" deadline: the deadline scheme drifted whenever a tick's own
         # work (per_tick network dispatches below) ate into its own interval, so the NEXT check
@@ -5527,7 +5575,7 @@ class SceneEngine:
             if tick != last_tick:        # scatter the next batch of new hues on the beat-tick
                 last_tick = tick
                 for _step in range(per_tick):
-                    if pos >= n:             # whole stage hit once → reshuffle and start over
+                    if pos >= n_live:        # whole stage hit once → reshuffle and start over
                         random.shuffle(order)
                         pos = 0
                     target = order[pos]
@@ -5536,7 +5584,7 @@ class SceneEngine:
                     slot_t0[target] = now
             # Each slot decays from its last recolor toward the floor over the time it takes the
             # shuffle to come back around to it (~n/per_tick ticks) — "fade until replaced".
-            tau = max(interval, (n / max(1, per_tick)) * interval)
+            tau = max(interval, (n_live / max(1, per_tick)) * interval)
             for slot in range(n):
                 hue = light_hues[slot]
                 if hue is None:
@@ -6236,9 +6284,6 @@ class SceneEngine:
                                             self._strip_buf[new_ip] = self._strip_buf.pop(old_ip)
                                         if old_ip in self._strip_n:
                                             self._strip_n[new_ip] = self._strip_n.pop(old_ip)
-                                        if old_ip in self._strip_dirty:
-                                            self._strip_dirty.discard(old_ip)
-                                            self._strip_dirty.add(new_ip)
                                     found_set.add(new_ip)
                                     mapped_set.add(new_ip)
                                     missing_ips.discard(old_ip)
