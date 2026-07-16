@@ -333,6 +333,37 @@ class StripDriver:
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
 _last_scan_ids: dict = {}      # {ip: govee_device_id} stable hardware ID, survives IP drift
+_engine_ref = [None]           # set by main() once the engine exists; lets discover_govee reach it
+
+def _rearm_all_strips(reason):
+    """Best-effort: forget every strip's razer-activation state so the flush loop redoes the
+    full first-time activation (brightness pin -> razer ON -> settle) on its very next frame.
+
+    Why this exists: pairing a brand-new Govee device via the Govee app appears to trigger an
+    account-wide LAN-control/streaming-session resync on Govee's side — every OTHER strip stays
+    on Wi-Fi and keeps answering discovery probes throughout, so the engine's Wi-Fi-drop-based
+    strip watchdog (_strip_watchdog_loop) never notices anything is wrong, yet the strips
+    silently stop obeying frames (confirmed live 2026-07-16: tcpdump showed frames still
+    streaming at 40Hz to every strip while none of them were lighting up; a full service
+    restart — which wipes this same in-memory state — fixed it instantly). This re-triggers
+    that same recovery automatically instead of requiring an SSH restart.
+
+    Deliberately NOT a periodic/blind re-arm: a redundant razer-ON sent to an already-obeying
+    strip visibly re-inits streaming mode on some SKUs (H61D3 blinked once per re-send, see
+    StripDriver.frame). Only fires on the specific, rare event most likely to cause the
+    account-wide resync — a genuinely new device IP showing up on the LAN — not on a timer."""
+    engine = _engine_ref[0]
+    if engine is None:
+        return
+    try:
+        ips = list(engine.strips._razer_t)
+    except Exception:
+        return
+    if not ips:
+        return
+    print(f"[Strips] {reason} — re-arming {len(ips)} strip(s) as a precaution")
+    for ip in ips:
+        engine.strips.rearm(ip)
 
 # ── Bulb forensics (drop-cause diagnostics) ───────────────────────────────────
 # Records what we SAY to each bulb (UDP packet rate) next to what the AP HEARS from
@@ -597,6 +628,7 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
     global _last_scan_devices, _last_scan_ids
     SCAN_MSG = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}).encode()
     whitelist = load_settings().get('sku_whitelist', [])
+    ips_before_scan = set(_last_scan_devices.keys())
     found = []
     if not _discovery_lock.acquire(timeout=5.0):
         print("  Discovery skipped — another scan in progress.")
@@ -703,6 +735,18 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
         _resolve_unknown_segments([_last_scan_devices.get(ip, "") for ip in found])
     except Exception:
         pass
+    # A brand-new device IP showing up (not just a new SKU — a second device of an already-known
+    # SKU counts too) on a real broadcast sweep is the best available proxy for "something was
+    # just paired via the Govee app", the event that appears to silently knock every OTHER strip
+    # out of streaming mode. Skip the very first scan of a fresh process (ips_before_scan empty)
+    # so a normal startup never triggers a pointless rearm of not-yet-armed strips.
+    if broadcast and ips_before_scan:
+        new_ips = [ip for ip in found if ip not in ips_before_scan]
+        if new_ips:
+            try:
+                _rearm_all_strips(f"new device(s) joined LAN: {new_ips}")
+            except Exception:
+                pass
     return found
 
 
@@ -7409,6 +7453,7 @@ def main():
         mode = "sim only"
 
     engine = SceneEngine(virtual, real, tap)
+    _engine_ref[0] = engine
     try:
         _pruned = prune_dead_settings()
         if _pruned:
