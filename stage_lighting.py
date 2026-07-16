@@ -6009,10 +6009,32 @@ class SceneEngine:
         }}}).encode()
         active_ip = ips[disc_idx]
 
-        if is_strip:
-            with self._strip_lock:
-                self._strip_buf.pop(active_ip, None)   # clear stale scene colors
-                self._strip_mapping_suppress.add(active_ip)   # block flush loop keepalive
+        # Every OTHER device is about to be hammered with raw colorwc (DIM/BRIGHT) below. Two
+        # things must be true for that to be safe on a strip:
+        #  1. It must not still be armed in razer streaming mode from the last scene — colorwc
+        #     while razer is active is undefined (see StripDriver docstring) — observed to silently
+        #     knock the physical strip out of streaming while the server's _razer_t bookkeeping
+        #     still believes it's armed, so the flush loop keeps sending razer frames the hardware
+        #     now ignores (dark strip during mapping AND after, until a manual restart).
+        #  2. Its _strip_buf entry must be gone too — set_scene("off") (called right before this
+        #     loop starts, see /mapping/grid) writes a near-black buffer for EVERY strip, not just
+        #     the active one, and the flush loop keeps re-streaming that buffer as a razer frame
+        #     every KEEPALIVE_S forever (nothing else ever clears it) — fighting this loop's raw
+        #     colorwc DIM sends to the same ip the whole time this identify session runs, not just
+        #     once. Previously only active_ip got popped/suppressed, leaving every OTHER strip in
+        #     this exact fight — confirmed live via tcpdump (near-black razer frames landing on a
+        #     strip that was never even the active device yet, dark instead of dim).
+        # Both done once here (not per-tick) so this identify loop can't re-trigger the razer_exit
+        # blink repeatedly; _strip_mapping_suppress is cleared wholesale by _stop_mapping_loop, so
+        # marking every strip now is safe for the rest of this mapping session.
+        with self._strip_lock:
+            for i, ip in enumerate(ips):
+                if device_segments(_last_scan_devices.get(ip, "")) <= 1:
+                    continue
+                self._strip_buf.pop(ip, None)
+                self._strip_mapping_suppress.add(ip)
+                if i != disc_idx and ip in self.strips._razer_t:
+                    self.strips.razer_exit(ip)
 
         TRAIL_S = 0.45   # hold each segment fully ON this long after the head passes (time-based, so
                          # the comet stays bright at any chase speed — physical LEDs need ~0.5s to ramp)
