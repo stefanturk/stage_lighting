@@ -1281,6 +1281,12 @@ class SceneEngine:
     #   converge — from the SIDES in (left/right edges first, center last) — reverse bloom
     SCENE_ENTRY = {"disco": "dissolve", "fireworks": "bloom",
                    "backfront": "converge", "sparkle": "converge"}
+    # Live crossfade rollout (soft handoff): switching INTO a SCENE_ENTRY scene keeps the
+    # outgoing scene's thread alive so it keeps animating not-yet-revealed slots instead of
+    # freezing them; each slot then blends from the outgoing scene's live color to the
+    # incoming scene's color over BLEND_S right as the reveal front reaches it.
+    BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
+    OUTGOING_MAX_S = 3.0    # safety cap — the outgoing thread never outlives this either way
     # Sawtooth brightness envelope: on these mostly-one-color scenes, each light/segment snaps to
     # full the instant it gets a new color, then decays linearly toward the min-thumb floor over the
     # time until it's next due to change — highlighting the active change and dimming stale lights.
@@ -1307,6 +1313,20 @@ class SceneEngine:
         # the root cause of two loops "stepping on each other" over the bulbs.
         self._gen = 0
         self._tls = threading.local()
+        # Live crossfade rollout: on a soft handoff into a SCENE_ENTRY scene, the outgoing
+        # scene's thread is kept alive (not killed) for up to OUTGOING_MAX_S so it keeps
+        # animating the not-yet-revealed slots instead of freezing them. See _is_current(),
+        # _set_scene_locked, _set_slot.
+        self._outgoing_thread = None
+        self._outgoing_gen = -1
+        self._outgoing_deadline = 0.0
+        self._handoff_gen = -1          # the incoming gen a soft handoff was performed for
+        self._reveal_claimed = set()    # slots the incoming scene has claimed this switch
+        self._reveal_claimed_at = {}    # slot -> monotonic time of claim, for the blend window
+        self._outgoing_live_color = (180, 0, 255)   # outgoing scene's frozen live_color/drift_amount
+        self._outgoing_drift_amount = 0.5           # (see the live_color/drift_amount properties)
+        self._strip_seg_outgoing = set()   # (ip, seg) still owned by the outgoing generation —
+                                            # exempt from the entry-fade slew, see _slew_toward
         self._drift_gen = 0
         self._last_frame_t = time.monotonic()   # monotonic time of last send to bulbs
         self._stall_count = 0                    # scene-stall auto-restarts (diagnostics)
@@ -2373,25 +2393,40 @@ class SceneEngine:
 
         During the scene-entry window (_strip_entry_until) the entry fade wins over the scene's
         steady-state slew: _strip_wire survives scene switches, so the ease starts from the colors
-        physically on the LEDs — no snapshot of the previous scene needed."""
-        if time.monotonic() < self._strip_entry_until:
-            slew = max(self._strip_slew_s, self.STRIP_ENTRY_FADE_S)
-        else:
-            slew = self._strip_slew_s
+        physically on the LEDs — no snapshot of the previous scene needed.
+
+        EXCEPT for a segment still owned by a live crossfade rollout's OUTGOING generation
+        (_strip_seg_outgoing) — that segment isn't "entering" anything, it's the old scene still
+        mid-motion, and chasing its constantly-moving target with a ~STRIP_ENTRY_FADE_S time
+        constant just makes it visibly lag behind its own animation. Those segments keep the
+        scene's normal steady-state slew instead, per-segment."""
         wire = self._strip_wire.get(ip)
-        if slew <= 0 or wire is None or len(wire) != len(target):
+        if wire is None or len(wire) != len(target):
+            self._strip_wire[ip] = [(float(r), float(g), float(b)) for (r, g, b) in target]
+            return target
+        entry_active = time.monotonic() < self._strip_entry_until
+        base_slew = self._strip_slew_s
+        if not entry_active and base_slew <= 0:
             self._strip_wire[ip] = [(float(r), float(g), float(b)) for (r, g, b) in target]
             return target
         # Exponential ease: ~3 time-constants across `slew` ≈ a full fade in ~slew seconds, and it
         # stays smooth when the target MOVES mid-fade (the checkers 2-beat swap, a location cascade
         # revealing one segment at a time). alpha caps at 1.0 so a long dt (stall) just snaps, no overshoot.
-        alpha = min(1.0, (dt / slew) * 3.0)
         out = []
         for i, (tr, tg, tb) in enumerate(target):
+            seg = i + 1
+            if entry_active and (ip, seg) not in self._strip_seg_outgoing:
+                slew = max(base_slew, self.STRIP_ENTRY_FADE_S)
+            else:
+                slew = base_slew
             cr, cg, cb = wire[i]
-            cr += (tr - cr) * alpha
-            cg += (tg - cg) * alpha
-            cb += (tb - cb) * alpha
+            if slew <= 0:
+                cr, cg, cb = float(tr), float(tg), float(tb)
+            else:
+                alpha = min(1.0, (dt / slew) * 3.0)
+                cr += (tr - cr) * alpha
+                cg += (tg - cg) * alpha
+                cb += (tb - cb) * alpha
             wire[i] = (cr, cg, cb)
             out.append((int(round(cr)), int(round(cg)), int(round(cb))))
         return out
@@ -2533,17 +2568,48 @@ class SceneEngine:
         UI square and buffers its windowed color for the flush thread. raw=True writes the segment
         color EXACTLY (bypasses the brightness window) — the location rest floor is authored raw,
         same as _set_raw does for bulbs; only strip segments honor it (floods go through _set_raw)."""
-        # Scene-entry reveal gate: before this slot's reveal time, drop the write — the previous
-        # displayed state persists until the entry (dissolve/bloom/converge) reaches it. Forced
-        # writes (holds, releases, off-restores) always pass.
-        gate = self._entry_gate
-        if gate is not None:
-            g_now = time.monotonic()
-            if g_now >= gate["until"]:
-                if self._entry_gate is gate:   # don't clobber a newer gate a scene switch just built
-                    self._entry_gate = None
-            elif not force and g_now < gate["reveal"].get(slot, 0.0):
+        # Live crossfade rollout arbitration (see _set_scene_locked / _is_current): while a
+        # soft handoff is in progress, the OUTGOING generation and the INCOMING generation
+        # can both be calling _set_slot concurrently. The reveal gate below is the INCOMING
+        # scene's own rollout pacing — it must NOT also gate the outgoing writer, or the
+        # outgoing scene never gets to paint the not-yet-revealed slots it's being kept
+        # alive for in the first place (the whole point of the crossfade). So generation
+        # arbitration runs FIRST: the outgoing generation bypasses the gate entirely and
+        # backs off only once the incoming scene has actually claimed a slot; the incoming
+        # generation is the one the gate still applies to, exactly as before.
+        my_gen = getattr(self._tls, 'gen', -1)
+        if my_gen == self._outgoing_gen and time.monotonic() < self._outgoing_deadline:
+            if slot in self._reveal_claimed:
                 return
+        else:
+            # Scene-entry reveal gate: before this slot's reveal time, drop the write — the
+            # previous displayed state persists until the entry (dissolve/bloom/converge)
+            # reaches it. Forced writes (holds, releases, off-restores) always pass.
+            gate = self._entry_gate
+            if gate is not None:
+                g_now = time.monotonic()
+                if g_now >= gate["until"]:
+                    if self._entry_gate is gate:   # don't clobber a newer gate a scene switch just built
+                        self._entry_gate = None
+                elif not force and g_now < gate["reveal"].get(slot, 0.0):
+                    return
+        if my_gen == self._gen and my_gen == self._handoff_gen and not force:
+            t0 = self._reveal_claimed_at.get(slot)
+            if t0 is None:
+                # First write for this slot since the new scene claimed it — blend FROM the
+                # outgoing scene's current color starting now (elapsed 0), not just from the
+                # second write onward, so there's no one-frame pop to the raw target first.
+                t0 = time.monotonic()
+                self._reveal_claimed.add(slot)
+                self._reveal_claimed_at[slot] = t0
+            elapsed = time.monotonic() - t0
+            if elapsed < self.BLEND_S:
+                pr, pg, pb = self._slot_last_color(slot)
+                e = elapsed / self.BLEND_S
+                e = e * e * (3 - 2 * e)   # smoothstep, same ease as _rainbow_loop's entry fade
+                r = int(pr + (r - pr) * e)
+                g = int(pg + (g - pg) * e)
+                b = int(pb + (b - pb) * e)
         dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
         if seg == 0:
             self._set_light(dev, r, g, b, on, force=force)
@@ -2551,6 +2617,12 @@ class SceneEngine:
         ip = self.light_map[dev] if dev < len(self.light_map) else None
         if ip is None:
             return
+        # Track whether THIS write belongs to the live crossfade rollout's outgoing generation,
+        # so the flush loop's entry-fade slew (_slew_toward) can exempt it — see _strip_seg_outgoing.
+        if my_gen == self._outgoing_gen and time.monotonic() < self._outgoing_deadline:
+            self._strip_seg_outgoing.add((ip, seg))
+        else:
+            self._strip_seg_outgoing.discard((ip, seg))
         # Cache the RAW (pre-boost, pre-window) scene color FIRST — the roll pump, per-segment holds,
         # and entry blends (Chase/Sparkle) all read this as "what the scene wants this segment to
         # show". Kept pre-boost so a segment drops back to the scene color (not the spotlight) the
@@ -2590,6 +2662,24 @@ class SceneEngine:
             else:
                 rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=True)
             self._strip_write_seg(ip, seg, rr, rg, rb, ron)
+
+    def _slot_last_color(self, slot):
+        """What this slot is showing RIGHT NOW, for the crossfade rollout's blend source —
+        the strip raw buffer for a strip segment (kept live by the still-animating outgoing
+        thread), or the virtual/UI state for a flood. Not the gate's frozen concept; this is
+        read fresh at blend time so the fade genuinely starts from the outgoing scene's
+        current frame, not a snapshot taken at switch time."""
+        dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
+        if seg != 0:
+            pre = self._strip_raw_buf.get(slot)
+            if pre is not None:
+                r, g, b, on = pre
+                return (r, g, b) if on else (0, 0, 0)
+        st = self.virtual.state()
+        if dev < len(st):
+            d = st[dev]
+            return (d["r"], d["g"], d["b"]) if d.get("on", True) else (0, 0, 0)
+        return (0, 0, 0)
 
     @staticmethod
     def _saw_frac(t0, tau, now):
@@ -3051,7 +3141,29 @@ class SceneEngine:
             self._set_scene_locked(name, instant=instant)
 
     def _set_scene_locked(self, name, instant=False):
-        self._kill()
+        # Live crossfade rollout: switching into a SCENE_ENTRY scene (not instant, >1 slot —
+        # same eligibility as the reveal gate below) keeps the CURRENT thread alive as the
+        # "outgoing" generation instead of hard-killing it, so it keeps animating whatever
+        # slots the new scene hasn't revealed yet. Every other switch is an instant hard cut,
+        # unchanged from before.
+        handoff = (bool(self.SCENE_ENTRY.get(name)) and not instant and self._n_slots() > 1
+                   and self._thread is not None and self._thread.is_alive())
+        if handoff:
+            self._retire_outgoing()   # only one outgoing generation alive at a time
+            # Freeze the color/drift the OUTGOING scene was actually using, before the
+            # lines below overwrite live_color/drift_amount for the incoming scene — see
+            # the live_color/drift_amount properties.
+            self._outgoing_live_color = self.live_color
+            self._outgoing_drift_amount = self.drift_amount
+            self._outgoing_thread = self._thread
+            self._outgoing_gen = self._gen
+            self._thread = None       # handed off — _start()'s own _kill() below is a no-op
+            self._handoff_gen = self._gen + 1   # the incoming gen _start() is about to create
+        else:
+            self._kill()
+        self._reveal_claimed = set()
+        self._reveal_claimed_at = {}
+        self._strip_seg_outgoing = set()
         self._instant = instant   # hold/preview → scenes skip their entry roll-out
         self.current = name
         # Strip transition softness: the abrupt all-at-once scenes ease their strips over ~0.5s
@@ -3080,6 +3192,9 @@ class SceneEngine:
         gate_kind = self.SCENE_ENTRY.get(name)
         if gate_kind and not instant and self._n_slots() > 1:
             self._entry_gate = self._build_entry_gate(gate_kind)
+        if handoff:
+            self._outgoing_deadline = min(self._entry_gate["until"],
+                                           time.monotonic() + self.OUTGOING_MAX_S)
         # phase_origin is intentionally left untouched here — it's the tap-tempo beat
         # clock, not a property of the scene. Resetting it on every switch used to
         # decouple the show from the tapped groove each time you changed scenes.
@@ -4194,12 +4309,63 @@ class SceneEngine:
         # generation, so even a loop that didn't exit in time is now superseded and
         # cannot resurrect when a new loop starts.
         self._thread = None
+        self._retire_outgoing()
+
+    def _retire_outgoing(self):
+        """Force-stop any lingering soft-handoff outgoing thread (see _set_scene_locked /
+        live crossfade rollout). Called by _kill() (hard switches must leave no lingering
+        thread) and before starting a new soft handoff (only one outgoing generation is
+        ever kept alive at a time)."""
+        t = self._outgoing_thread
+        if t and t.is_alive():
+            self._outgoing_deadline = 0.0   # _is_current() now rejects that generation
+            t.join(timeout=0.5)
+        self._outgoing_thread = None
 
     def _is_current(self):
-        """A scene loop is current only while its captured generation matches _gen.
-        Lets an abandoned loop exit even if its join timed out, so two loops never
-        drive the bulbs at once."""
-        return getattr(self._tls, 'gen', -1) == self._gen
+        """A scene loop is current while its captured generation matches _gen, OR it's the
+        outgoing generation of a live crossfade rollout (soft handoff) still inside its
+        grace window. Lets an abandoned loop exit even if its join timed out, so at most
+        two generations ever drive the bulbs at once (incoming + one outgoing)."""
+        gen = getattr(self._tls, 'gen', -1)
+        if gen == self._gen:
+            return True
+        return gen == self._outgoing_gen and time.monotonic() < self._outgoing_deadline
+
+    def _outgoing_active(self):
+        """True for the calling thread while it's the outgoing generation of a live
+        crossfade rollout still inside its grace window — see _set_scene_locked."""
+        gen = getattr(self._tls, 'gen', -1)
+        return gen == self._outgoing_gen and time.monotonic() < self._outgoing_deadline
+
+    @property
+    def live_color(self):
+        """The color a scene loop should render ITSELF in. Generation-aware: many scene
+        loops (disco, fireworks, backfront, sparkle) read this every frame so a live color
+        tweak updates mid-scene — but that means the OUTGOING thread of a soft handoff
+        would instantly start rendering the INCOMING scene's color the moment
+        _set_scene_locked writes it below, defeating the point of keeping it alive to show
+        the old scene still animating. The outgoing thread gets its own frozen snapshot
+        instead (see _outgoing_live_color)."""
+        if self._outgoing_active():
+            return self._outgoing_live_color
+        return self._live_color_val
+
+    @live_color.setter
+    def live_color(self, value):
+        self._live_color_val = value
+
+    @property
+    def drift_amount(self):
+        """Same generation-aware treatment as live_color, and for the same reason — several
+        of the same scene loops read this every frame too."""
+        if self._outgoing_active():
+            return self._outgoing_drift_amount
+        return self._drift_amount_val
+
+    @drift_amount.setter
+    def drift_amount(self, value):
+        self._drift_amount_val = value
 
     def _start(self, fn):
         self._kill()
