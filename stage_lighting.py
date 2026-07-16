@@ -5806,15 +5806,30 @@ class SceneEngine:
             tick = self._beat_index(interval)
             if tick != last_tick:        # scatter the next batch of new hues on the beat-tick
                 last_tick = tick
-                for _step in range(per_tick):
+                # If this is the OUTGOING generation of a live crossfade rollout, some of `order`
+                # has been claimed by the incoming scene (see _set_slot) — those _set_slot calls
+                # are silent no-ops now, so counting them against per_tick would quietly starve
+                # disco's own pace as more of the stage gets claimed (it would look like disco
+                # was slowing down as the new scene rolled in, when really it was just wasting
+                # more and more of its per-tick budget on slots it no longer owns). Skip claimed
+                # slots without spending the budget on them instead.
+                outgoing = (self._tls.gen == self._outgoing_gen
+                            and time.monotonic() < self._outgoing_deadline)
+                changed = 0
+                scanned = 0
+                while changed < per_tick and scanned < n_live:
                     if pos >= n_live:        # whole stage hit once → reshuffle and start over
                         random.shuffle(order)
                         pos = 0
                         filling = False
                     target = order[pos]
                     pos += 1
+                    scanned += 1
+                    if outgoing and target in self._reveal_claimed:
+                        continue
                     light_hues[target] = _hue_for(target, h)
                     slot_t0[target] = now
+                    changed += 1
             # Each slot decays from its last recolor toward the floor over the time it takes the
             # shuffle to come back around to it (~n/per_tick ticks) — "fade until replaced".
             tau = max(interval, (n_live / max(1, per_tick)) * interval)
