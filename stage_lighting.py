@@ -1221,12 +1221,15 @@ class SceneEngine:
     # levels stay distinct and monotonic — was a flat halving [2.0,1.0,0.5,0.25].
     SPEED_CHASE   = [2.0, 1.587, 1.26, 1.0]
     SPEED_CHASE_MIN = [0.30, 0.20, 0.10, 0.0]   # background floor, inversely ∝ speed (slow→ultra)
-    # Strip-blob drift multiplier on the base (2.5,5.0) cells/sec range. Also SHARED by Sparkle's
-    # strip comet-lines (_sparkle_loop reads this array directly — used to have its own separate
-    # SPARKLE_SPD_MULT, twice as fast per level) so the two effects' per-level travel speed can't
-    # drift apart again; Ultra re-anchored to the old Med value for the same reason as SPEED_CHASE
-    # above (was [0.3,0.5,0.85,1.4]).
-    SPEED_CHASE_STRIP = [0.3, 0.356, 0.422, 0.5]
+    # Strip-blob drift multiplier on the base (2.5,5.0) cells/sec range. Briefly compressed the
+    # same way as SPEED_CHASE above (Ultra = old Med) AND shared with Sparkle's strip comet-lines
+    # — but with only 2 levels between a fixed Slow and an Ultra pinned at old-Med, the whole
+    # range collapsed to 0.3->0.5 (1.67x), which measured as barely-perceptible live (tcpdump:
+    # the brightest strip segment moved ~1-3 cells over 1.5s at BOTH Slow and Ultra). Restored to
+    # its original full range, and Sparkle's strip speed is its own separate array again
+    # (SPARKLE_SPD_MULT below) — a shared narrow array can't serve both effects' need for a
+    # clearly-felt Slow..Ultra spread.
+    SPEED_CHASE_STRIP = [0.3, 0.5, 0.85, 1.4]
     # Slow re-anchored to the OLD Med value (Sparkle's Slow read as much faster than Chase's
     # Slow); Ultra held fixed and Med/Fast re-spaced geometrically between them (was a flat
     # halving [12.0,6.0,3.0,1.5]). step_time = SPEED_SPARKLE[speed] / (n*2), so SMALLER is faster.
@@ -5542,11 +5545,12 @@ class SceneEngine:
         # timing (duplicate motion) + shared live_color (one hue), independent of the beat.
         SPARKLE_LINE_TAIL = 3               # short line: head + 3 gamma-decaying tail cells
         SPARKLE_LINE_MAX  = 6               # concurrent lines per strip
-        # Comet cell-speed intentionally SHARES Chase's strip-blob array (SPEED_CHASE_STRIP) —
-        # was its own SPARKLE_SPD_MULT [0.5,1.0,2.0,3.5], twice Chase's per-level speed, which
-        # (combined with spawn_rate below scaling off the same number) is why Sparkle read as
-        # "much faster than Chase" even at matching speed buttons. Now the comets themselves
-        # travel at the same pace; TWINKLE below is what makes Sparkle read as its own effect.
+        # Comet cell-speed: briefly shared Chase's strip-blob array (SPEED_CHASE_STRIP) so the two
+        # effects' base travel speed matched, but that array got compressed for Chase's own Slow-
+        # Ultra spread to stay felt (see SPEED_CHASE_STRIP) and sharing it left Sparkle just as
+        # barely-perceptible. Back to its own array — TWINKLE below is what should carry the
+        # "reads as its own effect, not just a faster Chase" job now, not a speed match.
+        SPARKLE_SPD_MULT = [0.5, 1.0, 2.0, 3.5]   # cells/sec scale on the (2.5,5.0) base, by speed button
         #
         # Twinkle: independent of the comets, each currently-lit segment has a small per-second
         # chance to go dark for a short random beat — classic string-light "sparkle" texture
@@ -5693,7 +5697,7 @@ class SceneEngine:
             speed = self.scene_speeds.get('sparkle', 1)
             step_time = self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
             rate = 1.0 / step_time   # cells/sec the band's active edge advances
-            mult = self.SPEED_CHASE_STRIP[speed]
+            mult = SPARKLE_SPD_MULT[speed]
             cells_lo, cells_hi = 2.5 * mult, 5.0 * mult
             spawn_rate = 2.0 * mult   # comets/sec per strip — more (and faster) as the speed button rises
             now = time.time()
