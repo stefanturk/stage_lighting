@@ -1298,7 +1298,7 @@ class SceneEngine:
     # browser ran its own auto timer, so a backgrounded/forgotten tab kept firing scene
     # changes nobody could see = "phantom" changes.) Lists mirror the UI's AUTO_SCENES
     # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
-    AUTO_SCENES = ["rainbow", "split", "checkers", "backfront",
+    AUTO_SCENES = ["rainbow", "split", "checkers", "ocean",
                    "chase", "sparkle", "fireworks", "disco"]
 
     # Scenes whose STRIPS ease (soft ~0.5s fade) instead of hard-cutting — the abrupt all-at-once
@@ -1324,7 +1324,7 @@ class SceneEngine:
     #   bloom    — center-out reveal (Euclidean from the grid center, like the fireworks blast)
     #   converge — from the SIDES in (left/right edges first, center last) — reverse bloom
     SCENE_ENTRY = {"disco": "dissolve", "fireworks": "bloom",
-                   "backfront": "converge", "sparkle": "converge"}
+                   "ocean": "converge", "sparkle": "converge"}
     # Live crossfade rollout (soft handoff): switching INTO a SCENE_ENTRY scene keeps the
     # outgoing scene's thread alive so it keeps animating not-yet-revealed slots instead of
     # freezing them; each slot then blends from the outgoing scene's live color to the
@@ -1787,7 +1787,7 @@ class SceneEngine:
                 self._set_indices(self._active_indices, *self.live_color)
         elif self.current in ('all', 'white'):
             self._set_all(*self.live_color)
-        # blackout / backfront / other animated scenes read live_color dynamically — no push needed
+        # blackout / ocean / other animated scenes read live_color dynamically — no push needed
 
     def _rollout_step(self):
         """Half-beat step time for breathing/sequence entry cascades, scaled by the current
@@ -3463,7 +3463,7 @@ class SceneEngine:
             self._start(lambda: self._rainbow_loop(r, g, b))
         elif name == "checkers":
             self._start(lambda: self._checkers_loop(r, g, b))
-        elif name == "backfront":
+        elif name == "ocean":
             def _ocean_thread():
                 front = self._front()
                 back  = self._back() or self._front()
@@ -3537,7 +3537,7 @@ class SceneEngine:
                     while not self._stop.is_set() and self._is_current():
                         now = time.time()
                         dt = now - prev_t
-                        speed = self.scene_speeds.get('backfront', 1)
+                        speed = self.scene_speeds.get('ocean', 1)
                         beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
                         wave_t = (wave_t + dt / beat_s) % 20.0
                         prev_t = now
@@ -3568,7 +3568,15 @@ class SceneEngine:
 
                 sr = self._rows_slots()
                 front_slots = sr[-1] if sr else []
-                back_slots  = sr[0] if len(sr) >= 2 else (sr[-1] if sr else [])
+                # A genuine second row exists only when len(sr) >= 2 — a 1-row rig must NOT fall
+                # back to re-using front_slots here: that used to sample the SAME slots twice per
+                # tick (once at X_FRONT, once at X_BACK), each write clobbering the other's target
+                # for that segment's per-slot EMA (_slot_v) — two out-of-phase wave samples racing
+                # on the same LEDs read as fast, non-monotonic flicker instead of one coherent wave
+                # (confirmed live via tcpdump: single-row strip segment brightness swinging up/down
+                # by 50-160/255 counts between consecutive frames). None (not a slot-list fallback)
+                # lets the loop below skip the back pass entirely for a 1-row rig.
+                back_slots = sr[0] if len(sr) >= 2 else None
 
                 # Entry: the generic converge reveal gate handles the both-ends-inward roll-out
                 # (same look as the old tier cascade here, now shared via SCENE_ENTRY).
@@ -3577,7 +3585,7 @@ class SceneEngine:
                 while not self._stop.is_set() and self._is_current():
                     now = time.time()
                     dt = now - prev_t
-                    speed = self.scene_speeds.get('backfront', 1)
+                    speed = self.scene_speeds.get('ocean', 1)
                     beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
                     wave_t = (wave_t + dt / beat_s) % 20.0
                     prev_t = now
@@ -3586,8 +3594,9 @@ class SceneEngine:
                     spread = 0.05 + self.drift_amount * 0.15
                     for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt).items():
                         self._set_slot(slot, *rgb)
-                    for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt).items():
-                        self._set_slot(slot, *rgb)
+                    if back_slots is not None:
+                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt).items():
+                            self._set_slot(slot, *rgb)
                     self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
         elif name == "pulse":
@@ -4385,7 +4394,7 @@ class SceneEngine:
     @property
     def live_color(self):
         """The color a scene loop should render ITSELF in. Generation-aware: many scene
-        loops (disco, fireworks, backfront, sparkle) read this every frame so a live color
+        loops (disco, fireworks, ocean, sparkle) read this every frame so a live color
         tweak updates mid-scene — but that means the OUTGOING thread of a soft handoff
         would instantly start rendering the INCOMING scene's color the moment
         _set_scene_locked writes it below, defeating the point of keeping it alive to show
@@ -5031,7 +5040,7 @@ class SceneEngine:
 
         # Per-segment strip cells ride the SAME dot/tail math as bulbs above (each cell is its own
         # track slot), but their color still lands on the strip via the razer flush loop's own
-        # independent ~40Hz sample — same producer/consumer beat as Ocean had (see backfront/
+        # independent ~40Hz sample — same producer/consumer beat as Ocean had (see ocean/
         # _ocean_thread's _strip_v_ema comment): the tail's continuously-changing per-frame factor
         # beats against that independent sample rate and reads as a glitchy strobe pulse instead of
         # a smooth chase, especially over the strip's wider dynamic range. Same fix: a short EMA on
