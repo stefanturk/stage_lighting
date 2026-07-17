@@ -3494,15 +3494,23 @@ class SceneEngine:
                 STRIP_BRI_TAU = 0.18
                 _strip_v_ema = {}
 
+                # Ocean-only strip floor: the shared STRIP_REF_MIN (1%, see _bri_apply) is every
+                # other strip scene's trough too, so raising it globally would brighten Chase/
+                # Sparkle/Fireworks' dark ends as a side effect. Instead the wave's OWN authored
+                # low end is lifted before it ever reaches _bri_apply's window — troughs on a
+                # strip now bottom out around 30% instead of 1%, same as the bulb DIM_BASE floor,
+                # nothing else about the strip brightness pipeline changes (2026-07-16 request).
+                OCEAN_STRIP_MIN = 0.30
+
                 def _slot_v(slot, hh, dt=0.0):
                     """Brightness fraction fed to the hsv value for one slot at wave height hh.
                     Bulbs ride the 30% floor band (DIM_BASE..MAX_V, unchanged); STRIP slots author
-                    0..1 (gentle gamma) so their troughs breathe down to the strip's 5% floor
-                    instead of 30% — the wave still rolls through them at the same phase (extend),
+                    OCEAN_STRIP_MIN..1 (gentle gamma) so their troughs breathe down to ~30% instead
+                    of true black — the wave still rolls through them at the same phase (extent),
                     only the per-type floor differs."""
                     w = 0.5 + 0.5 * hh
                     if slot in strip_slots:
-                        target = w ** 1.4        # 0..1 -> strip 5% floor at the trough
+                        target = OCEAN_STRIP_MIN + (1.0 - OCEAN_STRIP_MIN) * (w ** 1.4)
                         prev = _strip_v_ema.get(slot, target)
                         alpha = min(1.0, (dt / STRIP_BRI_TAU) * 3.0) if dt > 0 else 1.0
                         v = prev + (target - prev) * alpha
