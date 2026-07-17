@@ -1216,12 +1216,21 @@ class SceneEngine:
     SPEED_LOCATION = [1.0, 0.5, 0.25, 0.08]
     SPEED_BEATS   = [16.0, 8.0, 4.0, 2.0]
     SPEED_SPLIT   = [2.0, 1.0, 0.5, 0.25]   # beats per ping-pong step (slow→ultra); halved = 2x faster
-    SPEED_CHASE   = [2.0, 1.0, 0.5, 0.25]
+    # Ultra re-anchored to the OLD Med value (2026-07: Chase at Ultra read as too frantic vs.
+    # Sparkle); Slow held fixed and Med/Fast re-spaced geometrically between them so all four
+    # levels stay distinct and monotonic — was a flat halving [2.0,1.0,0.5,0.25].
+    SPEED_CHASE   = [2.0, 1.587, 1.26, 1.0]
     SPEED_CHASE_MIN = [0.30, 0.20, 0.10, 0.0]   # background floor, inversely ∝ speed (slow→ultra)
-    # Strip-blob drift multiplier on the base (2.5,5.0) cells/sec range — 2x slower than the old
-    # fixed drift, and now tracks the speed button (Slow..Ultra) like the approved prototype.
-    SPEED_CHASE_STRIP = [0.3, 0.5, 0.85, 1.4]
-    SPEED_SPARKLE = [12.0, 6.0, 3.0, 1.5]
+    # Strip-blob drift multiplier on the base (2.5,5.0) cells/sec range. Also SHARED by Sparkle's
+    # strip comet-lines (_sparkle_loop reads this array directly — used to have its own separate
+    # SPARKLE_SPD_MULT, twice as fast per level) so the two effects' per-level travel speed can't
+    # drift apart again; Ultra re-anchored to the old Med value for the same reason as SPEED_CHASE
+    # above (was [0.3,0.5,0.85,1.4]).
+    SPEED_CHASE_STRIP = [0.3, 0.356, 0.422, 0.5]
+    # Slow re-anchored to the OLD Med value (Sparkle's Slow read as much faster than Chase's
+    # Slow); Ultra held fixed and Med/Fast re-spaced geometrically between them (was a flat
+    # halving [12.0,6.0,3.0,1.5]). step_time = SPEED_SPARKLE[speed] / (n*2), so SMALLER is faster.
+    SPEED_SPARKLE = [6.0, 3.78, 2.381, 1.5]
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
     SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
@@ -5533,7 +5542,19 @@ class SceneEngine:
         # timing (duplicate motion) + shared live_color (one hue), independent of the beat.
         SPARKLE_LINE_TAIL = 3               # short line: head + 3 gamma-decaying tail cells
         SPARKLE_LINE_MAX  = 6               # concurrent lines per strip
-        SPARKLE_SPD_MULT  = [0.5, 1.0, 2.0, 3.5]   # cells/sec scale on the (2.5,5.0) base, by speed button
+        # Comet cell-speed intentionally SHARES Chase's strip-blob array (SPEED_CHASE_STRIP) —
+        # was its own SPARKLE_SPD_MULT [0.5,1.0,2.0,3.5], twice Chase's per-level speed, which
+        # (combined with spawn_rate below scaling off the same number) is why Sparkle read as
+        # "much faster than Chase" even at matching speed buttons. Now the comets themselves
+        # travel at the same pace; TWINKLE below is what makes Sparkle read as its own effect.
+        #
+        # Twinkle: independent of the comets, each currently-lit segment has a small per-second
+        # chance to go dark for a short random beat — classic string-light "sparkle" texture
+        # layered on top of the moving comet lines, not a replacement for them (see chat request
+        # 2026-07-16: "remove light randomly... while still having a moving light generally
+        # toward the stage"). Never ADDS light to a dark segment, only drops out a lit one.
+        TWINKLE_RATE = 1.2          # ~events/sec per currently-lit segment
+        TWINKLE_OFF_S = (0.05, 0.15)
         now0 = time.monotonic()
         strip_pools = {}
         for dev in self._comet_strip_indices:
@@ -5541,7 +5562,7 @@ class SceneEngine:
             if not slots_d:
                 continue
             strip_pools[dev] = {"slots": slots_d, "n": len(slots_d),
-                                "list": [], "next_spawn": now0}
+                                "list": [], "next_spawn": now0, "twinkle_until": {}}
         if not bands and not strip_pools:
             return
 
@@ -5619,6 +5640,24 @@ class SceneEngine:
                             if val > seg_val[s]:
                                 seg_val[s] = val
             entry_e = 1.0 if self._instant else min(1.0, (tm - t_entry0) / ENTRY_FADE_S)
+            # Twinkle: only once the entry reveal has fully settled (don't fight the fade-in).
+            # Only ever DROPS a currently-lit segment to dark for a short random beat — never
+            # lights one that the comets didn't already light — so the comet lines are still
+            # exactly what's moving, this just randomly blanks bits of them in transit.
+            if entry_e >= 1.0:
+                twinkle_until = pool["twinkle_until"]
+                for seg_i in range(n_s):
+                    if seg_val[seg_i] <= 0.001:
+                        continue
+                    until = twinkle_until.get(seg_i)
+                    if until is not None:
+                        if tm < until:
+                            seg_val[seg_i] = 0.0
+                            continue
+                        del twinkle_until[seg_i]
+                    if random.random() < TWINKLE_RATE * dt:
+                        twinkle_until[seg_i] = tm + random.uniform(*TWINKLE_OFF_S)
+                        seg_val[seg_i] = 0.0
             for seg_i, slot in enumerate(slots_d):
                 v = seg_val[seg_i]
                 if v <= 0.001:
@@ -5641,7 +5680,7 @@ class SceneEngine:
             speed = self.scene_speeds.get('sparkle', 1)
             step_time = self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
             rate = 1.0 / step_time   # cells/sec the band's active edge advances
-            mult = SPARKLE_SPD_MULT[speed]
+            mult = self.SPEED_CHASE_STRIP[speed]
             cells_lo, cells_hi = 2.5 * mult, 5.0 * mult
             spawn_rate = 2.0 * mult   # comets/sec per strip — more (and faster) as the speed button rises
             now = time.time()
