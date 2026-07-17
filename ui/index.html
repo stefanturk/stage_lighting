@@ -2957,7 +2957,6 @@
           </label>
           <input type="text" class="device-name-input" data-sku="${sku}"
                  value="${escAttr(name)}" placeholder="name this type…">
-          ${seg > 1 ? `<span class="device-seg"><span class="device-seg-val">${seg}</span><span class="device-seg-unit"> segs</span></span>` : ''}
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
           ${seg > 1 ? `<label class="device-single" title="Checked: one square on the map (segments extend under the hood). Unchecked: map each segment as its own circle."><input type="checkbox" class="strip-check" data-sku="${sku}" ${isStrip ? 'checked' : ''} onchange="applyStrip()">Strip</label>` : ''}
           <label class="device-delay" title="How many seconds this device's output lags behind the rest of the rig — calibrate to match reaction speed">
