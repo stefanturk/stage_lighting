@@ -5553,16 +5553,23 @@ class SceneEngine:
         # layered on top of the moving comet lines, not a replacement for them (see chat request
         # 2026-07-16: "remove light randomly... while still having a moving light generally
         # toward the stage"). Never ADDS light to a dark segment, only drops out a lit one.
-        TWINKLE_RATE = 1.2          # ~events/sec per currently-lit segment
-        TWINKLE_OFF_S = (0.05, 0.15)
+        # The dip itself is a SMOOTH ease (TWINKLE_RAMP_S), not a hard cut — a segment fades down,
+        # holds near-dark, fades back up, so it reads as a twinkle rather than a strobe blink.
+        # TWINKLE_RAMP_S must be well ABOVE this strip's actual inter-frame gap (the razer flush
+        # only sends a new frame when the buffer changed, so real spacing runs ~50-140ms even at
+        # a nominal 40Hz cap — measured live via tcpdump) or a single tick's alpha saturates to
+        # 1.0 and the "ease" plays as one hard jump instead of several visible in-between frames.
+        TWINKLE_RATE = 3.0          # ~events/sec per currently-lit segment (more, smaller twinkles)
+        TWINKLE_OFF_S = (0.15, 0.35)   # how long a segment holds near-dark before fading back up
+        TWINKLE_RAMP_S = 0.25           # linear ease duration toward the 0/1 target, each direction
         now0 = time.monotonic()
         strip_pools = {}
         for dev in self._comet_strip_indices:
             slots_d = self._dev_slot_list(dev)
             if not slots_d:
                 continue
-            strip_pools[dev] = {"slots": slots_d, "n": len(slots_d),
-                                "list": [], "next_spawn": now0, "twinkle_until": {}}
+            strip_pools[dev] = {"slots": slots_d, "n": len(slots_d), "list": [], "next_spawn": now0,
+                                "twinkle_until": {}, "twinkle_mult": {}}
         if not bands and not strip_pools:
             return
 
@@ -5646,18 +5653,24 @@ class SceneEngine:
             # exactly what's moving, this just randomly blanks bits of them in transit.
             if entry_e >= 1.0:
                 twinkle_until = pool["twinkle_until"]
+                twinkle_mult = pool["twinkle_mult"]
+                alpha = min(1.0, dt / TWINKLE_RAMP_S) if dt > 0 else 1.0
                 for seg_i in range(n_s):
                     if seg_val[seg_i] <= 0.001:
+                        twinkle_until.pop(seg_i, None)
+                        twinkle_mult.pop(seg_i, None)
                         continue
                     until = twinkle_until.get(seg_i)
-                    if until is not None:
-                        if tm < until:
-                            seg_val[seg_i] = 0.0
-                            continue
+                    if until is not None and tm >= until:
                         del twinkle_until[seg_i]
-                    if random.random() < TWINKLE_RATE * dt:
-                        twinkle_until[seg_i] = tm + random.uniform(*TWINKLE_OFF_S)
-                        seg_val[seg_i] = 0.0
+                        until = None
+                    if until is None and random.random() < TWINKLE_RATE * dt:
+                        until = tm + random.uniform(*TWINKLE_OFF_S)
+                        twinkle_until[seg_i] = until
+                    target = 0.0 if until is not None else 1.0
+                    cur = twinkle_mult.get(seg_i, 1.0) + (target - twinkle_mult.get(seg_i, 1.0)) * alpha
+                    twinkle_mult[seg_i] = cur
+                    seg_val[seg_i] *= cur
             for seg_i, slot in enumerate(slots_d):
                 v = seg_val[seg_i]
                 if v <= 0.001:
