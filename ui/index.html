@@ -771,11 +771,13 @@
     .device-seg {
       display: flex;
       align-items: center;
-      gap: 3px;
+      gap: 4px;
       flex-shrink: 0;
+      cursor: default;
+      font-size: 10px;
+      color: #888;
+      white-space: nowrap;
     }
-    .device-seg-val { font-size: 12px; color: #4a9; font-weight: 600; }
-    .device-seg-unit { font-size: 10px; color: #666; }
     /* Single-light toggle: only shown for strips (multi-segment devices). Checked = drive the
        whole strip as one color instead of per-segment. Applies live on change, no remap. */
     .device-single {
@@ -948,20 +950,6 @@
       box-shadow: none !important;
       opacity: 0.5;
     }
-
-    /* ── Remap banner ── */
-    .remap-banner {
-      position: fixed;
-      top: 0; left: 0; right: 0;
-      background: #3a2000;
-      border-bottom: 1px solid #a80;
-      color: #fa0;
-      text-align: center;
-      padding: 7px;
-      font-size: 12px;
-      z-index: 50;
-    }
-    .remap-banner.hidden { display: none; }
 
     /* ── Mapping overlay ── */
     .mapping-overlay {
@@ -1340,11 +1328,6 @@
   <!-- Server offline banner -->
   <div id="offline-banner">server offline — buttons won't work</div>
 
-  <!-- Remap required banner -->
-  <div id="remap-banner" class="remap-banner hidden">
-    New lights detected — <strong>hold Map to calibrate</strong>
-  </div>
-
   <!-- Mapping calibration overlay (full-screen) -->
   <div id="mapping-overlay" class="mapping-overlay hidden">
     <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
@@ -1586,6 +1569,18 @@
   let numLights    = 8;
   let emptyPositions = new Set();  // position indices that are null in light_map
   let disabledRowPositions = new Set();  // real, mapped positions whose row is toggled off (Rows panel)
+  let _skuNameCache = null;        // sku -> saved custom name, lazily fetched for the mapping overlay
+  let _skuNameFetchStarted = false;
+  function ensureSkuNames() {
+    // Mapping needs to show "which light is this" (custom name if set, else raw SKU) without
+    // waiting on the Devices settings panel ever being opened. Fetched once, lazily, on first
+    // use — the mapping overlay's instruction text is rebuilt every poll regardless, so once this
+    // resolves the name just appears on the next tick.
+    if (_skuNameFetchStarted) return;
+    _skuNameFetchStarted = true;
+    fetch('/settings').then(r => r.json()).then(s => { _skuNameCache = s.sku_names || {}; })
+      .catch(() => { _skuNameCache = {}; });
+  }
   let stripInfo = {};              // {idx: {segments, direction}} — strips shown as a square + arrow
   let _stripSig = '';              // last strips signature, to rebuild the map only on change
   let segmentLights = {};          // {cell: {r,g,b,on}} — per-segment device circles (Strip unchecked)
@@ -2225,8 +2220,6 @@
     if (data.signal !== undefined) applySignal(data.signal, data.offline);
     if (data.mapping !== undefined) {
       applyMappingState(data.mapping);
-      const banner = document.getElementById('remap-banner');
-      banner.classList.toggle('hidden', !data.mapping.requires_remap);
     }
   }
 
@@ -2683,11 +2676,19 @@
     stripCtl.classList.toggle('hidden', mapping.awaiting_depopulate || !(mapping.is_strip && !mapping.per_segment));
     // Instruction: per-segment placement walks the segments one at a time; "don't use this light"
     // swaps to picking which cell should stay empty instead of assigning the current device.
+    ensureSkuNames();
+    // Identify WHICH physical light is being placed — custom name if one's been saved for this
+    // SKU (Devices settings panel), else the raw SKU, else nothing if unresolved. The server
+    // already sends mapping.sku (see _mapping_current_sku); this was previously silently dropped.
+    const skuLabel = mapping.sku
+      ? ((_skuNameCache && _skuNameCache[mapping.sku]) || mapping.sku)
+      : '';
+    const skuNote = skuLabel && !mapping.awaiting_depopulate ? ` (${skuLabel})` : '';
     document.getElementById('mapping-instruction').textContent = mapping.awaiting_depopulate
       ? 'Tap the position you want to leave empty'
       : mapping.per_segment
-      ? `Tap where segment ${mapping.seg_index} of ${mapping.segments} is`
-      : 'Tap where this light is on the stage';
+      ? `Tap where segment ${mapping.seg_index} of ${mapping.segments} is${skuNote}`
+      : `Tap where this light is on the stage${skuNote}`;
 
     const { current, total, assigned_positions } = mapping;
     const n = mapping.grid_size > 0 ? mapping.grid_size : total;
@@ -2944,6 +2945,10 @@
         const checked = whitelist.length === 0 || whitelist.includes(sku);
         const qty = bySku[sku].length;
         const name = savedNames[sku] || SKU_NAMES[sku] || '';
+        // Segment count is fully automatic now: resolved via cloud/seed table, or auto-guessed
+        // server-side (GUESS_SEGMENTS, see _resolve_unknown_segments) for any SKU the cloud can't
+        // see (e.g. registered to someone else's Govee account). Nothing to type here — just show
+        // the resulting count as a badge when it's a real strip (>1).
         const seg = learnedSeg[sku] ?? seedSeg[sku] ?? 1;
         // "Strip" checked = one grid-extension square (default); unchecked = per-segment circles.
         const isStrip = !perSegment.has(sku);
@@ -2958,6 +2963,7 @@
           <input type="text" class="device-name-input" data-sku="${sku}"
                  value="${escAttr(name)}" placeholder="name this type…">
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
+          ${seg > 1 ? `<span class="device-seg" title="Addressable segments on this device — resolved automatically (cloud API, built-in table, or an auto-guess for devices we can't see in our own Govee account).">${seg} segs</span>` : ''}
           ${seg > 1 ? `<label class="device-single" title="Checked: one square on the map (segments extend under the hood). Unchecked: map each segment as its own circle."><input type="checkbox" class="strip-check" data-sku="${sku}" ${isStrip ? 'checked' : ''} onchange="applyStrip()">Strip</label>` : ''}
           <label class="device-delay" title="How many seconds this device's output lags behind the rest of the rig — calibrate to match reaction speed">
             <input type="number" class="device-delay-input" data-sku="${sku}"

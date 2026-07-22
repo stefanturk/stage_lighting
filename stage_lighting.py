@@ -715,7 +715,15 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
                     _last_scan_devices[ip] = sku
                     if device_id:
                         _last_scan_ids[ip] = device_id
-                    if whitelist and sku and sku not in whitelist:
+                    # Bridged-subnet responders bypass sku_whitelist: bridge_prefixes is
+                    # itself an opt-in list of trusted subnets, and each bulb there only
+                    # answers because its owner explicitly flipped LAN Control on for it
+                    # in the Govee app — that's the real gate, not the SKU. Without this,
+                    # every newly-added bridged bulb model needs a manual whitelist edit
+                    # before mapping can see it. The local LAN side keeps the SKU filter
+                    # (any device can join that wifi, so it's the only real guard there).
+                    is_bridged = bool(bridge_prefixes) and any(ip.startswith(p) for p in bridge_prefixes)
+                    if whitelist and sku and sku not in whitelist and not is_bridged:
                         pass  # filtered out by whitelist
                     else:
                         found.append(ip)
@@ -1056,7 +1064,64 @@ def save_settings_keys(**kwargs):
 # resolves every unknown SKU at once and caches it — so internet (router WAN) is only needed the
 # first time a new device is onboarded. The key is baked in below (personal developer key).
 GOVEE_API_KEY = ""
-SKU_SEGMENTS = {"H618F": 15, "H7057": 4, "H14A1": 1}
+SKU_SEGMENTS = {
+    "H618F": 15, "H7057": 4, "H14A1": 1,
+    "H61D3": 15, "H619Z": 15, "H3511": 42,   # this rig's own hardware — real, resolved via cloud
+                                              # since day one; hardcoded here too as a safety net
+                                              # in case settings.json's learned cache is ever reset
+    # Confirmed real specs (not the GUESS_SEGMENTS fallback) for guest-owned SKUs seen bridged in
+    # at the 2026-07 event, sourced from Govee/retail listings since the cloud API can never see
+    # another account's devices (see GUESS_SEGMENTS below). Every one of these was previously
+    # silently defaulting to the guessed 15, which is why several strips lit unevenly/incompletely.
+    "H61A9": 42,   # RGBIC neon rope light, 10ft — listing states "42 controllable segments"
+    "H70A1": 20,   # Outdoor Strip Lights Pro, 32.8ft — confirmed via real device capture (ic=20)
+    "H7052": 15,   # Outdoor Ground/Pathway Lights 2, 50ft — 15 discrete stake pucks
+    "H7053": 30,   # Outdoor Ground/Pathway Lights 2, 100ft — 30 discrete stake pucks
+    "H3501": 8,    # Outdoor Pathway Lights 2 Lite, 8-pack — 8 discrete stake heads
+    "H706A": 60,   # Permanent Outdoor Lights Pro, 100ft — 60 discrete eave lights
+    "H7037": 15,   # Outdoor String Lights 2, 48ft — 15 discrete bulbs
+    "H6056": 12,   # Flow Plus/Pro light bars (2-bar set) — real usable range is 0..11 (6 segs/bar);
+                   # the API's elementRange advertises up to 15 but segments 12-14 are "phantom"
+                   # (200 OK, nothing lights) — confirmed via a dedicated reverse-engineering repo
+                   # for this exact SKU (jbaruch/govee-h6056). H61A8/H7087 stay unresolved (guessed)
+                   # — no source found trustworthy enough to hardcode.
+    # These three do NOT expose Govee's segmentedColorRgb capability at all (confirmed via two
+    # independent reverse-engineered LAN libraries — govee-local-api and hypercolor — which both
+    # register them with 0 segments, plus LedFx's own hands-on test notes for H6811 explicitly
+    # recording "Govee Seg: NA"). They only ever accept ONE whole-device color, never per-segment
+    # — driving them as a 15-zone strip (the guess) sent commands for zones they can't address,
+    # which is exactly why they lit unevenly/partially. 1 = flood (matches SEG_MIN, whole-device).
+    "H6810": 1,    # LED Net Lights, 2.8x4.7ft — no segment API, continuous mesh, whole-device only
+    "H6811": 1,    # LED Net Lights, 2.8x9.4ft — no segment API, continuous mesh, whole-device only
+    "H608D": 1,    # RGBIC String Downlights, 32.8ft — no segment API, whole-device only
+
+    # Everything below is from a broader crawl of open-source LAN-control libraries
+    # (Galorhallen/govee-local-api, hyperb1iss/hypercolor, wez/govee2mqtt) covering Govee's whole
+    # flood/strip/string/rope catalog, NOT specifically devices this rig has seen — pre-loaded so
+    # an unfamiliar SKU at a future gig resolves correctly on sight instead of guessing 15 and
+    # waiting for someone to notice it's wrong. Less certain than the hand-verified entries above
+    # (a couple of SKUs in the source crawl — H6056, H619Z — had a stale segment number despite a
+    # correct product-type match; a Python dict keeps the LAST assignment for a repeated key, so
+    # any SKU already hardcoded above is deliberately NOT repeated here, leaving the verified value
+    # in effect). Still: a researched, form-factor-aware guess beats the blind GUESS_SEGMENTS=15
+    # fallback in nearly every case — an actual flood mis-guessed as a 15-zone strip fails the same
+    # way H6810/H6811/H608D did above. Full reference w/ per-SKU confidence: see the "Govee LAN
+    # Device Field Reference" artifact from this session.
+    "H7060": 1, "H7061": 1, "H7062": 1, "H7065": 1,
+    "H6039": 12, "H6062": 1, "H6065": 1, "H6069": 20, "H6088": 6, "H608B": 15, "H60A4": 11,
+    "H60B1": 3, "H60B2": 3, "H60C1": 3, "H610A": 1, "H610B": 1, "H610E": 7, "H610F": 7, "H6117": 1,
+    "H612C": 10, "H612D": 20, "H612F": 5, "H6141": 1, "H6159": 1, "H615E": 1, "H6163": 1,
+    "H6167": 12, "H6169": 15, "H616D": 15, "H6172": 1, "H6173": 1, "H6176": 1, "H617E": 1,
+    "H618A": 15, "H618C": 15, "H618E": 15, "H619A": 10, "H619B": 10, "H619C": 10, "H619D": 10,
+    "H619E": 10, "H61A0": 1, "H61A1": 1, "H61A2": 1, "H61A3": 1, "H61A5": 1, "H61B3": 15,
+    "H61B8": 40, "H61E1": 1, "H61E5": 12, "H61E6": 15, "H61F2": 4, "H61F5": 10, "H61F6": 20,
+    "H6609": 18, "H6640": 14, "H6641": 14,
+    "H7012": 1, "H7013": 1, "H7021": 1, "H7025": 15, "H7026": 30, "H7028": 1, "H702A": 15,
+    "H702B": 1, "H7039": 45, "H7041": 1, "H7042": 1, "H705D": 9, "H705E": 18, "H705F": 27,
+    "H7076": 15, "H7078": 4, "H7093": 2, "H70A2": 20, "H70A3": 15, "H70B5": 3, "H70C4": 10,
+    "H70C5": 10, "H70C7": 10, "H70D1": 10, "H70D2": 10, "H805C": 9, "H8072": 8, "H808A": 5,
+    "H80A1": 14, "H80C5": 10, "H80D1": 1,
+}
 SEG_MIN, SEG_MAX = 1, 56
 
 def device_segments(sku):
@@ -1126,10 +1191,20 @@ def _segments_from_cloud(api_key, skus):
     return out
 
 
+GUESS_SEGMENTS = 15  # auto-guess for a SKU the cloud can't resolve. The Govee Developer API only
+                      # ever returns devices registered to the baked-in key's OWN account — a
+                      # bridged guest's bulbs (a different house's own Govee account) can never
+                      # appear there no matter how long we wait, so there's no amount of retrying
+                      # that turns them into a real answer. 15 matches this rig's own known strips
+                      # (H618F/H61D3/H619Z are all exactly 15), a reasonable default for "probably
+                      # a strip" rather than silently mis-driving it as a single flood forever.
+
 def _resolve_unknown_segments(skus):
-    """If any SKU isn't yet resolved (cache ∪ seed table), fetch and cache counts for ALL of them
-    in one background call using the baked-in Govee API key. All already known → no-op. Cached
-    forever via sku_segments, so this only ever fires the first time a new device is seen."""
+    """If any SKU isn't yet resolved (cache ∪ seed table), fetch counts for ALL of them in one
+    background call using the baked-in Govee API key, then auto-guess GUESS_SEGMENTS for whatever
+    the cloud still couldn't resolve (out-of-account devices) — never left stuck at the unresolved
+    default. All already known → no-op. Cached forever via sku_segments, so this only ever runs
+    once per new SKU."""
     s = load_settings()
     key = GOVEE_API_KEY
     learned = s.get("sku_segments", {})
@@ -1139,11 +1214,12 @@ def _resolve_unknown_segments(skus):
 
     def _go():
         counts = _segments_from_cloud(key, unknown)
-        if counts:
-            merged = dict(load_settings().get("sku_segments", {}))
-            merged.update({k: int(v) for k, v in counts.items()})
-            save_settings_keys(sku_segments=merged)
-            print(f"[segments] cloud resolved: {counts}")
+        for k in unknown:
+            counts.setdefault(k, GUESS_SEGMENTS)
+        merged = dict(load_settings().get("sku_segments", {}))
+        merged.update({k: int(v) for k, v in counts.items()})
+        save_settings_keys(sku_segments=merged)
+        print(f"[segments] resolved: {counts}")
     threading.Thread(target=_go, daemon=True).start()
 
 
@@ -1208,6 +1284,12 @@ class SceneEngine:
     CASCADE_GRID = [0.5, 0.25, 0.125, 0.0625]            # musical step sizes, coarse→fine (1⁄16 floor)
     CASCADE_BUDGET_K = 0.6                                # beats; budget = K·√zone, clamped below
     CASCADE_BUDGET_MIN, CASCADE_BUDGET_MAX = 2.0, 6.0    # ≤~16-bulb zones stay UNCHANGED at the min
+    # A strip's own immediate internal reveal (see _strip_reveal_beats): bucketed by segment
+    # count rather than a continuous curve, so a ~50-segment strip and a 4-segment strip each get
+    # a deliberately tuned pace instead of one speed "optimized for 15" stretched or squashed to
+    # fit. (max_segments, total_beats) pairs, first match wins, ascending. Starting points — tune
+    # live on the rig.
+    STRIP_REVEAL_BUCKETS = [(7, 1.2), (15, 2.0), (32, 3.0), (64, 4.2), (float("inf"), 5.5)]
     # Steady-state density so big stages stay lively / refresh often.
     # Disco/Sparkle: how many bulbs change per beat-tick. One more each time the bulb count passes a
     # threshold, so it ramps 1→2→3→4→5→6 through every step instead of jumping. Tweak these to taste.
@@ -1336,7 +1418,7 @@ class SceneEngine:
     #   bloom    — center-out reveal (Euclidean from the grid center, like the fireworks blast)
     #   converge — from the SIDES in (left/right edges first, center last) — reverse bloom
     SCENE_ENTRY = {"disco": "dissolve", "fireworks": "bloom",
-                   "ocean": "converge", "sparkle": "converge"}
+                   "ocean": "bloom", "sparkle": "bloom"}
     # Live crossfade rollout (soft handoff): switching INTO a SCENE_ENTRY scene keeps the
     # outgoing scene's thread alive so it keeps animating not-yet-revealed slots instead of
     # freezing them; each slot then blends from the outgoing scene's live color to the
@@ -1504,6 +1586,14 @@ class SceneEngine:
         # mapped light (N circles). _seg_placements[ip] = [cell per segment] (seg 1 first); the
         # device still streams ONE ordered razer frame, only each segment's (x,y) is user-chosen.
         self._per_segment_skus = set() # SKUs placed per-segment (loaded in _resolve_seg_counts)
+        # A "string of discrete bulbs" SKU (permanent outdoor eave lights, pathway stake lights,
+        # etc. — physically separate fixtures on one addressable line, not a continuous flexible
+        # strip) still anchors/places and comets like any other strip, but its brightness should
+        # floor/curve like a BULB (STRIP_REF_MIN's 1% floor reads as basically off on a single
+        # discrete fixture, unlike a dense continuous strip where 1% of many adjacent LEDs still
+        # glows visibly). See sku_bulb_string (settings) / _bulb_string_indices.
+        self._bulb_string_skus = set()  # SKUs in sku_bulb_string (loaded in _resolve_seg_counts)
+        self._bulb_string_indices = set()  # mapped stage indices whose SKU is in the set above
         self._seg_placements = {}      # ip -> [stage_idx per segment]  (loaded in _resolve_seg_counts)
         # ip -> {0-based segment indices "don't use this light" excluded}. Those indices' cell in
         # _seg_placements is a BACKFILLED alias of a real neighboring segment (kept only so the
@@ -1880,6 +1970,18 @@ class SceneEngine:
         total = (((len(ordered_devs) - 1) // k) + 1) * step_t
         return sched, total
 
+    def _strip_reveal_beats(self, seg_count, base_step_beats):
+        """Total beats for a strip's OWN immediate internal reveal (see _location_entry /
+        _repaint_or_sweep) — bucketed by segment count via STRIP_REVEAL_BUCKETS rather than
+        scaled continuously, so tiers can be tuned independently on the rig. Falls back to
+        base_step_beats (unbucketed) if seg_count is degenerate."""
+        if seg_count <= 1:
+            return base_step_beats
+        for cap, beats in self.STRIP_REVEAL_BUCKETS:
+            if seg_count <= cap:
+                return beats
+        return self.STRIP_REVEAL_BUCKETS[-1][1]
+
     def _build_entry_gate(self, kind):
         """Build the reveal gate for a SCENE_ENTRY kind: every render slot gets a reveal time, and
         _set_slot silently drops writes to a slot before its time — so the previous displayed state
@@ -1942,11 +2044,23 @@ class SceneEngine:
         if not self._color_dirty:
             flat()
             return
-        # Wash the new color across the zone as a device sweep; a strip still flows the change
-        # down its segments but "flies by" in one device-step (_flyby_slots) — matches the entry
-        # cascade. A flood = 1 slot = unchanged.
-        sched, _ = self._flyby_slots(zone[::random.choice([1, -1])],
-                                     self._rollout_step_beats() / 2)
+        # Wash the new color across the zone as a device sweep for bulbs; a continuous strip is
+        # pulled OUT of that device-turn order and starts its own segment reveal at t=0 instead —
+        # waiting for the sweep to reach its device turn stalled a big strip's whole change behind
+        # one step. A flood = 1 slot = unchanged. See _location_entry for the matching entry-time
+        # fix and _strip_reveal_beats for the segment-count-aware pace.
+        zone = zone[::random.choice([1, -1])]
+        base_step_beats = self._rollout_step_beats() / 2
+        bulb_devs = [d for d in zone if len(self._cell_slots(d)) <= 1]
+        strip_devs = [d for d in zone if len(self._cell_slots(d)) > 1]
+        sched, _ = self._flyby_slots(bulb_devs, base_step_beats)
+        beat_s = self.tap.beat_seconds
+        for dev in strip_devs:
+            slots = self._cell_slots(dev)
+            strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
+            for j, s in enumerate(slots):
+                sched.append((strip_t * j / len(slots), s))
+        sched.sort(key=lambda e: e[0])
         t0 = time.monotonic()
         for off, slot in sched:
             if self._stop.is_set() or not self._is_current():
@@ -2103,6 +2217,8 @@ class SceneEngine:
         # _seg_placements are backfilled aliases of a real segment, never to be driven live.
         self._seg_disabled = {ip: set(idxs)
                               for ip, idxs in (s.get("seg_disabled", {}) or {}).items()}
+        self._bulb_string_skus = set(s.get("sku_bulb_string", []))
+        bulb_string_idx = set()
         for idx, ip in enumerate(self.light_map):
             if ip is None:
                 continue
@@ -2111,8 +2227,11 @@ class SceneEngine:
             counts[idx] = n
             if n > 1:
                 strips.add(idx)
+                if sku in self._bulb_string_skus:
+                    bulb_string_idx.add(idx)
         self._seg_counts = counts
         self._strip_indices = strips
+        self._bulb_string_indices = bulb_string_idx
         # Per-segment ("Strip" unchecked) devices are still multi-slot hardware (stay in
         # _strip_indices for addressing/output purposes above), but each of their segments is
         # user-placed at its own independent stage position — so scene ANIMATION should treat
@@ -2716,7 +2835,9 @@ class SceneEngine:
             elif raw:
                 rr, rg, rb, ron = r, g, b, on   # location rest floor: exact authored level
             else:
-                rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=True)
+                # A bulb-string device (discrete fixtures, e.g. eave/pathway lights) uses the
+                # bulb brightness floor/curve instead of the strip one — see _bulb_string_indices.
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=dev not in self._bulb_string_indices)
             self._strip_write_seg(ip, seg, rr, rg, rb, ron)
 
     def _slot_last_color(self, slot):
@@ -3026,7 +3147,10 @@ class SceneEngine:
                 elif i in on_set:
                     # active zone: windowed — strip= per index so a comet strip floors at its own
                     # STRIP_REF_MIN instead of silently inheriting the bulb floor (see _bri_apply).
-                    cr, cg, cb, con = self._bri_apply(r, g, b, on, strip=i in self._strip_indices)
+                    # A bulb-string device is excluded — it wants the bulb floor/curve, not the
+                    # strip one (see _bulb_string_indices).
+                    cr, cg, cb, con = self._bri_apply(r, g, b, on,
+                        strip=i in self._strip_indices and i not in self._bulb_string_indices)
                 else:
                     cr, cg, cb, con = rr, rg, rb, rest_on                 # rest: raw, bypasses window
                 if i in self._strip_indices:
@@ -3076,11 +3200,13 @@ class SceneEngine:
         order) as a beat-synced cascade while SIMULTANEOUSLY fading every OTHER light from its prior
         color down to the dim rest level — so the off-zone darkens DURING the roll-out, not after it.
 
-        The reveal runs in SLOT space via _flyby_slots: when the cascade reaches a STRIP it still
-        lights up segment-by-segment down its own line, but the WHOLE strip "flies by" in one
-        device-step (segments at sub-step offsets) — the sweep pauses one light's worth of time
-        on a strip, not one step per segment. A flood = 1 slot = unchanged. The off-zone
-        rest-fade stays in device space.
+        Bulbs run in SLOT space via _flyby_slots, one step per device turn, unchanged. A continuous
+        STRIP is pulled OUT of that device-turn order entirely: waiting for the stage sweep to
+        reach a strip's turn before it started its own segment reveal read as "the strip doesn't
+        roll out with everything else." Instead every strip starts revealing its own segments at
+        t=0, the same instant the bulb cascade starts, paced by _strip_reveal_beats (segment-count
+        bucketed). A flood = 1 slot = unchanged either way. The off-zone rest-fade stays in device
+        space and times off the combined (bulb, strip) total.
         Honors hold/preview (_instant snaps). Returns False if interrupted."""
         n = self._n()
         zone_devs = set(ordered)
@@ -3103,7 +3229,17 @@ class SceneEngine:
             if s is not None and s in self._strip_raw_buf:
                 return self._strip_raw_buf[s][:3]
             return prev[i] if i < len(prev) else (0, 0, 0)
-        sched, total = self._flyby_slots(ordered, base_step_beats)
+        bulb_devs = [d for d in ordered if len(self._cell_slots(d)) <= 1]
+        strip_devs = [d for d in ordered if len(self._cell_slots(d)) > 1]
+        sched, total = self._flyby_slots(bulb_devs, base_step_beats)
+        beat_s = self.tap.beat_seconds
+        for dev in strip_devs:
+            slots = self._cell_slots(dev)
+            strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
+            for j, s in enumerate(slots):
+                sched.append((strip_t * j / len(slots), s))
+            total = max(total, strip_t)
+        sched.sort(key=lambda e: e[0])
         t0 = time.monotonic()
         while not self._stop.is_set() and self._is_current():
             el = time.monotonic() - t0
@@ -3891,7 +4027,10 @@ class SceneEngine:
             if held:
                 rr, rg, rb, ron = r, g, b, on   # hold bypasses the brightness cap → full 100%
             else:
-                rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=index in self._strip_indices)
+                # A bulb-string device wants the bulb floor/curve, not the strip one — see
+                # _bulb_string_indices.
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on,
+                    strip=index in self._strip_indices and index not in self._bulb_string_indices)
             # A strip/multi-zone device renders as one coherent whole-device color here (the
             # universal fallback for every scene except Rainbow, which paints it per-segment) —
             # UNLESS it's held/fading, in which case only its first segment takes the boost so
@@ -3985,7 +4124,8 @@ class SceneEngine:
                 br, bg, bb, bon = self._highlight_color(nr, ng, nb)
                 self._strip_write_seg(ip, seg, br, bg, bb, bon)
             else:
-                wr, wg, wb, won = self._bri_apply(nr, ng, nb, non, strip=True)
+                wr, wg, wb, won = self._bri_apply(nr, ng, nb, non,
+                    strip=dev not in self._bulb_string_indices)
                 self._strip_write_seg(ip, seg, wr, wg, wb, won)
 
     def _bri_apply(self, r, g, b, on, strip=False):
@@ -4347,7 +4487,7 @@ class SceneEngine:
                     held = i in held_or_fading
                     if held:
                         cr, cg, cb, con = self._highlight_blend(i, r, g, b, on)   # bypass cap
-                    elif i in self._strip_indices:
+                    elif i in self._strip_indices and i not in self._bulb_string_indices:
                         cr, cg, cb, con = sr, sg, sb, son
                     else:
                         cr, cg, cb, con = rr, rg, rb, ron
