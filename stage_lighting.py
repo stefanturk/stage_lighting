@@ -103,6 +103,24 @@ class VirtualDriver:
             return list(self._lights)
 
 
+def _sendto_safe(sock, pkt, ip, port, kind):
+    """Send one UDP packet with one immediate retry on OSError, then log-and-drop.
+    Used by every Govee send site so failures are visible in bulb_diag.log instead
+    of silently vanishing — the retry heals a one-off transient error (e.g. a bridge
+    hiccup); if the retry also fails, the packet is dropped exactly like today, but
+    now recorded (rate-limited) so a burst of failures shows up in forensics."""
+    try:
+        sock.sendto(pkt, (ip, port))
+        return True
+    except OSError as e:
+        try:
+            sock.sendto(pkt, (ip, port))
+            return True
+        except OSError as e2:
+            _diag_tx_fail(ip, kind, str(e2))
+            return False
+
+
 class GoveeDriver:
     PORT = 4003
     KEEPALIVE_S = 1.0   # re-send an unchanged color at most this often (heals dropped UDP)
@@ -144,9 +162,7 @@ class GoveeDriver:
                 return  # already at this color and keepalive not yet due
             if not same and since < self.min_send_s:
                 return  # rate cap: a newer frame will carry the latest color in <min_send_s
-        try:
-            self._sock.sendto(self._pkt(r, g, b), (ip, self.PORT))
-        except OSError:
+        if not _sendto_safe(self._sock, self._pkt(r, g, b), ip, self.PORT, "colorwc"):
             return
         self._last[ip] = (r, g, b)
         self._last_t[ip] = now
@@ -219,10 +235,7 @@ class StripDriver:
 
     def _send_razer(self, ip, pt_b64):
         msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
-        try:
-            self._sock.sendto(msg, (ip, self.PORT))
-        except OSError:
-            pass
+        _sendto_safe(self._sock, msg, ip, self.PORT, "razer")
 
     @staticmethod
     def frame_packet(colors):
@@ -255,9 +268,7 @@ class StripDriver:
                     return
             pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
                 "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0}}}).encode()
-            try:
-                self._sock.sendto(pkt, (ip, self.PORT))
-            except OSError:
+            if not _sendto_safe(self._sock, pkt, ip, self.PORT, "colorwc"):
                 return
             self._last_fill[ip] = (r, g, b, on)
             self._last_frame.pop(ip, None)   # a whole-device fill invalidates the frame cache
@@ -280,10 +291,7 @@ class StripDriver:
                 # pin firmware brightness before activating — dimming is done in color math,
                 # so the strip's own brightness must stay 100 no matter what the Govee app did
                 msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": 100}}}).encode()
-                try:
-                    self._sock.sendto(msg, (ip, self.PORT))
-                except OSError:
-                    pass
+                _sendto_safe(self._sock, msg, ip, self.PORT, "brightness")
                 time.sleep(0.1)
                 self._send_razer(ip, self.RAZER_ON_PT)
                 self._razer_t[ip] = now
@@ -388,6 +396,21 @@ def _diag_tx(ip, r, g, b):
     with _DIAG_LOCK:
         _TX_PKTS[ip] = _TX_PKTS.get(ip, 0) + 1
         _TX_LAST[ip] = f"{r},{g},{b}"
+
+_TX_FAIL_LAST: dict = {}   # ip -> monotonic time of last TXFAIL record (rate-limit)
+TX_FAIL_LOG_S = 5.0        # min gap between TXFAIL log entries per ip
+
+def _diag_tx_fail(ip, kind, reason):
+    """Record a UDP send that failed even after _sendto_safe's retry. Rate-limited per ip
+    so a sustained outage doesn't spam the ring/log — first failure and periodic
+    follow-ups land in GET /diag and the on-disk log."""
+    now = time.monotonic()
+    with _DIAG_LOCK:
+        last = _TX_FAIL_LAST.get(ip, 0.0)
+        if now - last < TX_FAIL_LOG_S:
+            return
+        _TX_FAIL_LAST[ip] = now
+    _diag_record("TXFAIL", f"{ip} {kind}: {reason}", {"ip": ip, "kind": kind, "reason": reason})
 
 def _diag_write(line):
     """Append one line to the on-disk forensic log; rotate at the cap; never raises."""
@@ -1220,6 +1243,22 @@ def _resolve_unknown_segments(skus):
         merged.update({k: int(v) for k, v in counts.items()})
         save_settings_keys(sku_segments=merged)
         print(f"[segments] resolved: {counts}")
+        # Self-heal the mapping-comet race: if the operator is still sitting on the device
+        # whose SKU just resolved (and hasn't manually overridden its segment count since),
+        # restart its identify chase so it picks up the real segment count instead of the
+        # is_strip=False it locked in on first visit. Mirrors the restart pattern already
+        # used by _apply_per_segment_toggle_to_mapping when segment info changes mid-session.
+        engine = _engine_ref[0]
+        if engine is not None:
+            try:
+                if (engine._mapping_active and not engine._mapping_awaiting_depopulate
+                        and engine._mapping_current < len(engine._mapping_ips)):
+                    disc_idx = engine._mapping_current
+                    sku = _last_scan_devices.get(engine._mapping_ips[disc_idx], "")
+                    if sku in counts and disc_idx not in engine._mapping_segs:
+                        engine._light_mapping_bulb(disc_idx)
+            except Exception:
+                pass
     threading.Thread(target=_go, daemon=True).start()
 
 
@@ -6262,7 +6301,7 @@ class SceneEngine:
                         # The strip drives itself below (chase); every OTHER device stays dim.
                         if i == disc_idx and is_strip:
                             continue
-                        s.sendto(BRIGHT if i == disc_idx else DIM, (ip, GoveeDriver.PORT))
+                        _sendto_safe(s, BRIGHT if i == disc_idx else DIM, ip, GoveeDriver.PORT, "mapping")
                 finally:
                     s.close()
                 if per_seg:
