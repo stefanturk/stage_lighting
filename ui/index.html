@@ -2952,8 +2952,8 @@
         const seg = learnedSeg[sku] ?? seedSeg[sku] ?? 1;
         // "Strip" checked = one grid-extension square (default); unchecked = per-segment circles.
         const isStrip = !perSegment.has(sku);
-        // Same default the server resolves: a multi-segment strip lags 0.2s unless calibrated.
-        const defaultDelay = seg > 1 ? 0.2 : 0.0;
+        // Same default the server resolves: a multi-segment strip lags 0.1s unless calibrated.
+        const defaultDelay = seg > 1 ? 0.1 : 0.0;
         const delay = delayOverrides[sku] ?? defaultDelay;
         return `<div class="device-item">
           <label class="device-check">

@@ -2287,7 +2287,7 @@ class SceneEngine:
         self._resolve_disabled_rows()   # light_map/row_layout may have just changed underneath it
         self._resolve_disabled_skus()   # ditto for SKU whitelist vs. light_map contents
 
-    DEVICE_DELAY_DEFAULT_STRIP_S = 0.2   # multi-segment strips react faster than bulbs by default
+    DEVICE_DELAY_DEFAULT_STRIP_S = 0.1   # multi-segment strips react faster than bulbs by default
 
     def _resolve_device_delays(self):
         """(Re)compute each mapped device's output delay from its SKU, so the strip-vs-bulb
@@ -7216,7 +7216,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # driven per-segment (e.g. rejects razer). See sku_per_segment above.
                             "sku_single_light": s.get("sku_single_light", []),
                             # Per-SKU output delay override (seconds) — calibrated live from the
-                            # Devices menu. Unlisted SKUs fall back to the resolved default (0.2s
+                            # Devices menu. Unlisted SKUs fall back to the resolved default (0.1s
                             # for a multi-segment strip, 0 otherwise — see _resolve_device_delays).
                             "device_delay_s": s.get("device_delay_s", {}),
                             # Physical rows (front/back/audience, per _rows()) flagged to stop
