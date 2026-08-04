@@ -4922,11 +4922,14 @@ class SceneEngine:
 
     def _split_loop(self, r, g, b):
         """Boustrophedon color wipe. Paced on DEVICE count (via _flyby_slots for the entry and
-        _cell_slots per device below), not total segment count — a strip costs the same one
-        device-step as a bulb in the overall wipe, its own segments swept internally within
-        that single step, instead of inflating the wipe by its segment count (a big strip used
-        to stall the whole wipe behind it — same principle as _strip_reveal_beats for location-
-        scene entries, applied here to a continuous back-and-forth wave)."""
+        n=len(dev_track) for the ping-pong below) so a strip's segment count never inflates the
+        overall wipe. Each device still occupies exactly one unit of the position axis regardless
+        of its segment count, but a strip's OWN segments are spread continuously across that one
+        unit (vpos below) — so as the wipe front sweeps through a strip's unit it still glides
+        segment-by-segment (same look the original per-light model gave every bulb), it just can
+        never cost the wipe more than one device's worth of overall time to do it. A bulb (one
+        segment) reduces to exactly the original per-light math (see _flyby_slots for the same
+        device-vs-segment split idea applied to the one-shot entry rollouts elsewhere)."""
         dev_track = self._split_corner_track()
         n = len(dev_track)
         if n == 0:
@@ -4934,10 +4937,11 @@ class SceneEngine:
         period = 2 * n
         rv, gv, bv = self.live_color
 
-        # Per-device secondary color (the faded complement). A device's secondary only updates
-        # when the primary wave overwrites it — so when the primary color changes, devices
-        # currently showing secondary keep their OLD complement until the wave reaches them.
-        dev_sec = {dev: self._faded_complement((rv, gv, bv)) for dev in dev_track}
+        # Per-slot secondary color (the faded complement). A slot's secondary only updates when
+        # the primary wave overwrites it — so when the primary color changes, slots currently
+        # showing secondary keep their OLD complement until the wave actually sweeps over them.
+        slot_sec = {s: self._faded_complement((rv, gv, bv))
+                    for dev in dev_track for s in self._cell_slots(dev)}
 
         # Entry rollout: sweep primary color across the DEVICE track before starting ping-pong —
         # a strip flies by in one device-step (_flyby_slots), its segments revealed at sub-step
@@ -4980,56 +4984,46 @@ class SceneEngine:
                 dev_track = self._split_corner_track(prev=dev_track)
                 n = len(dev_track)
                 period = 2 * n
-                dev_sec = {dev: self._faded_complement((rv, gv, bv)) for dev in dev_track}
+                slot_sec = {s: self._faded_complement((rv, gv, bv))
+                            for dev in dev_track for s in self._cell_slots(dev)}
                 cyc = pos_f % period
             prev_cyc = cyc
 
             boundary = cyc if cyc <= n else period - cyc
             sec = self._faded_complement((rv, gv, bv))   # complement of the CURRENT primary
-            b_int = int(boundary)
-            b_frac = boundary - b_int
 
             for j, dev in enumerate(dev_track):
                 slots = self._cell_slots(dev)
                 L = len(slots)
-                if j < b_int:
-                    if n - j > 0:
-                        # Freshness = time since the wipe front passed this device (cyc==j) over how
-                        # long it stays primary before the returning front reverts it (cyc==2n-j): a
-                        # comet trail brightest just behind the front, decaying to the floor by revert.
-                        # Applied uniformly across a strip's segments — its own internal sweep already
-                        # happened while it WAS the boundary device, below.
-                        frac = 1.0 - (cyc - j) / (2.0 * (n - j))
-                        for slot in slots:
+                for k, slot in enumerate(slots):
+                    # Virtual continuous position of this segment within the device's one-unit
+                    # slice of the track — k/L spreads a strip's segments across that unit (a bulb,
+                    # L==1, always lands exactly on vpos=j, reproducing the original per-light math).
+                    vpos = j + (k / L if L > 1 else 0.0)
+                    diff = boundary - vpos
+                    if diff >= 1.0:
+                        # Freshness = time since the wipe front passed this position (cyc==vpos) over
+                        # how long it stays primary before the returning front reverts it
+                        # (cyc==2n-vpos): a comet trail brightest just behind the front, decaying to
+                        # the floor by revert.
+                        denom = n - vpos
+                        if denom > 0:
+                            frac = 1.0 - (cyc - vpos) / (2.0 * denom)
                             self._set_slot_env(slot, rv, gv, bv, frac)
-                    else:
-                        for slot in slots:
-                            self._set_slot(slot, rv, gv, bv)
-                    dev_sec[dev] = sec   # overwritten by primary → adopt new complement
-                elif j == b_int:
-                    # This device is the wipe's current edge. A bulb (L==1) blends primary/
-                    # secondary by b_frac — the glide, unchanged from before. A strip (L>1) sweeps
-                    # that SAME fraction across its own segments, so its whole internal reveal fits
-                    # inside this one device-step instead of extending the overall wipe.
-                    d_sec = dev_sec.get(dev, sec)
-                    local = b_frac * L
-                    lk_int = int(local)
-                    lk_frac = local - lk_int
-                    for k, slot in enumerate(slots):
-                        if k < lk_int:
-                            self._set_slot(slot, rv, gv, bv)
-                        elif k == lk_int:
-                            self._set_slot(slot,
-                                int(d_sec[0] + (rv - d_sec[0]) * lk_frac),
-                                int(d_sec[1] + (gv - d_sec[1]) * lk_frac),
-                                int(d_sec[2] + (bv - d_sec[2]) * lk_frac))
                         else:
-                            self._set_slot(slot, *d_sec)
-                    dev_sec[dev] = sec
-                else:
-                    d_sec = dev_sec.get(dev, sec)
-                    for slot in slots:
-                        self._set_slot(slot, *d_sec)
+                            self._set_slot(slot, rv, gv, bv)
+                        slot_sec[slot] = sec   # overwritten by primary → adopt new complement
+                    elif diff >= 0.0:
+                        # Anti-alias the wipe edge: blend primary/secondary by the fractional
+                        # position instead of a hard per-segment snap — this is what makes the wipe
+                        # glide segment-by-segment across a strip instead of snapping as one block.
+                        s_r, s_g, s_b = slot_sec.get(slot, sec)
+                        self._set_slot(slot,
+                            int(s_r + (rv - s_r) * diff),
+                            int(s_g + (gv - s_g) * diff),
+                            int(s_b + (bv - s_b) * diff))
+                    else:
+                        self._set_slot(slot, *slot_sec.get(slot, sec))
 
             self._stop.wait(self._frame_dt())
 
