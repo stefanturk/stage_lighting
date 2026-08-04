@@ -4921,33 +4921,39 @@ class SceneEngine:
         return random.choice(tracks)
 
     def _split_loop(self, r, g, b):
-        def _expand(dev_track):
-            if self._strip_indices:
-                return [s for dev in dev_track for s in self._dev_slot_list(dev)]
-            return dev_track
-
+        """Boustrophedon color wipe. Paced on DEVICE count (via _flyby_slots for the entry and
+        _cell_slots per device below), not total segment count — a strip costs the same one
+        device-step as a bulb in the overall wipe, its own segments swept internally within
+        that single step, instead of inflating the wipe by its segment count (a big strip used
+        to stall the whole wipe behind it — same principle as _strip_reveal_beats for location-
+        scene entries, applied here to a continuous back-and-forth wave)."""
         dev_track = self._split_corner_track()
-        all_lights = _expand(dev_track)
-        n = len(all_lights)
+        n = len(dev_track)
         if n == 0:
             return
         period = 2 * n
         rv, gv, bv = self.live_color
 
-        # Per-slot secondary color (the faded complement). A slot's secondary only updates when the
-        # primary wave overwrites it — so when the primary color changes, slots currently showing
-        # secondary keep their OLD complement until the new primary actually sweeps over them.
-        bulb_sec = {idx: self._faded_complement((rv, gv, bv)) for idx in all_lights}
+        # Per-device secondary color (the faded complement). A device's secondary only updates
+        # when the primary wave overwrites it — so when the primary color changes, devices
+        # currently showing secondary keep their OLD complement until the wave reaches them.
+        dev_sec = {dev: self._faded_complement((rv, gv, bv)) for dev in dev_track}
 
-        # Entry rollout: sweep primary color across the slot track before starting ping-pong
-        step_beats, ek = self._cascade_plan(n, self._rollout_step_beats())
-        step_t = max(0.03, step_beats * self.tap.beat_seconds)
-        for s in range(0, n, ek):
+        # Entry rollout: sweep primary color across the DEVICE track before starting ping-pong —
+        # a strip flies by in one device-step (_flyby_slots), its segments revealed at sub-step
+        # offsets, instead of costing one step per segment.
+        sched, _ = self._flyby_slots(dev_track, self._rollout_step_beats())
+        t0 = time.monotonic()
+        for off, slot in sched:
             if self._stop.is_set():
                 return
-            for slot in all_lights[s:s + ek]:
-                self._set_slot(slot, rv, gv, bv)
-            self._entry_wait(step_t)
+            if not self._instant:
+                dt = off - (time.monotonic() - t0)
+                if dt > 0:
+                    self._stop.wait(dt)
+                    if self._stop.is_set():
+                        return
+            self._set_slot(slot, rv, gv, bv)
 
         pos_f = float(n)   # continuous position, starts at full-color (== old step=n)
         prev_cyc = pos_f % period
@@ -4955,9 +4961,10 @@ class SceneEngine:
 
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('split', 1)
-            # Size-aware: the wave still advances one slot/step, but the step ticks at a faster beat
-            # fraction on big rigs (power-of-2 tier) so a full ping-pong stays ~the same duration at
-            # 8 or 100 slots. Floor keeps it from outrunning the send cap. ≤15 slots → unchanged.
+            # Size-aware: the wave still advances one DEVICE per step, but the step ticks at a
+            # faster beat fraction on big rigs (power-of-2 tier) so a full ping-pong stays ~the
+            # same duration at 8 or 100 devices. Strips no longer count toward n at all, so the
+            # wipe's pace depends only on device count, never on strip segment counts.
             beat_s = max(0.03, self.tap.beat_seconds * self.SPEED_SPLIT[speed] / self._speed_tier(n))
 
             now = time.time()
@@ -4971,10 +4978,9 @@ class SceneEngine:
             if cyc < prev_cyc:
                 rv, gv, bv = self.live_color
                 dev_track = self._split_corner_track(prev=dev_track)
-                all_lights = _expand(dev_track)
-                n = len(all_lights)
+                n = len(dev_track)
                 period = 2 * n
-                bulb_sec = {idx: self._faded_complement((rv, gv, bv)) for idx in all_lights}
+                dev_sec = {dev: self._faded_complement((rv, gv, bv)) for dev in dev_track}
                 cyc = pos_f % period
             prev_cyc = cyc
 
@@ -4983,27 +4989,47 @@ class SceneEngine:
             b_int = int(boundary)
             b_frac = boundary - b_int
 
-            for j, light_idx in enumerate(all_lights):
+            for j, dev in enumerate(dev_track):
+                slots = self._cell_slots(dev)
+                L = len(slots)
                 if j < b_int:
                     if n - j > 0:
-                        # Freshness = time since the wipe front passed this slot (cyc==j) over how long
-                        # it stays primary before the returning front reverts it (cyc==2n-j): a comet
-                        # trail brightest just behind the front, decaying to the floor by revert.
+                        # Freshness = time since the wipe front passed this device (cyc==j) over how
+                        # long it stays primary before the returning front reverts it (cyc==2n-j): a
+                        # comet trail brightest just behind the front, decaying to the floor by revert.
+                        # Applied uniformly across a strip's segments — its own internal sweep already
+                        # happened while it WAS the boundary device, below.
                         frac = 1.0 - (cyc - j) / (2.0 * (n - j))
-                        self._set_slot_env(light_idx, rv, gv, bv, frac)
+                        for slot in slots:
+                            self._set_slot_env(slot, rv, gv, bv, frac)
                     else:
-                        self._set_slot(light_idx, rv, gv, bv)
-                    bulb_sec[light_idx] = sec   # overwritten by primary → adopt new complement
+                        for slot in slots:
+                            self._set_slot(slot, rv, gv, bv)
+                    dev_sec[dev] = sec   # overwritten by primary → adopt new complement
                 elif j == b_int:
-                    # Anti-alias the wipe edge: blend primary/secondary by the fractional position
-                    # instead of a hard per-segment snap — this is what makes the wipe glide.
-                    s_r, s_g, s_b = bulb_sec.get(light_idx, sec)
-                    self._set_slot(light_idx,
-                        int(s_r + (rv - s_r) * b_frac),
-                        int(s_g + (gv - s_g) * b_frac),
-                        int(s_b + (bv - s_b) * b_frac))
+                    # This device is the wipe's current edge. A bulb (L==1) blends primary/
+                    # secondary by b_frac — the glide, unchanged from before. A strip (L>1) sweeps
+                    # that SAME fraction across its own segments, so its whole internal reveal fits
+                    # inside this one device-step instead of extending the overall wipe.
+                    d_sec = dev_sec.get(dev, sec)
+                    local = b_frac * L
+                    lk_int = int(local)
+                    lk_frac = local - lk_int
+                    for k, slot in enumerate(slots):
+                        if k < lk_int:
+                            self._set_slot(slot, rv, gv, bv)
+                        elif k == lk_int:
+                            self._set_slot(slot,
+                                int(d_sec[0] + (rv - d_sec[0]) * lk_frac),
+                                int(d_sec[1] + (gv - d_sec[1]) * lk_frac),
+                                int(d_sec[2] + (bv - d_sec[2]) * lk_frac))
+                        else:
+                            self._set_slot(slot, *d_sec)
+                    dev_sec[dev] = sec
                 else:
-                    self._set_slot(light_idx, *bulb_sec.get(light_idx, sec))
+                    d_sec = dev_sec.get(dev, sec)
+                    for slot in slots:
+                        self._set_slot(slot, *d_sec)
 
             self._stop.wait(self._frame_dt())
 
