@@ -2073,13 +2073,16 @@ class SceneEngine:
             self._entry_wait(step_t)
         return True
 
-    def _repaint_or_sweep(self, zone, flat):
+    def _repaint_or_sweep(self, zone, flat, step_mult=1.0):
         """A location/all maintenance repaint. Normally just calls `flat` (a flat snap that also
         re-asserts non-zone lights off). But when a discrete color change is pending
         (self._color_dirty), wash the new color across the zone one light at a time so it flows
         in via the scene's order instead of snapping the whole stage. The flag stays set for the
         duration so drift ticks don't snap the remainder mid-sweep; it's cleared once the wash
-        completes. Returns early (flag intact, reset on the next scene change) if interrupted."""
+        completes. Returns early (flag intact, reset on the next scene change) if interrupted.
+        step_mult scales the reveal pace for this call only (e.g. the "all" scene runs its own
+        wash 8x faster than the shared ROLLOUT_SPEED table used by front/back/left/right/etc,
+        without touching that table's speed for those other callers)."""
         if not self._color_dirty:
             flat()
             return
@@ -2089,7 +2092,7 @@ class SceneEngine:
         # one step. A flood = 1 slot = unchanged. See _location_entry for the matching entry-time
         # fix and _strip_reveal_beats for the segment-count-aware pace.
         zone = zone[::random.choice([1, -1])]
-        base_step_beats = self._rollout_step_beats() / 2
+        base_step_beats = self._rollout_step_beats() / 2 * step_mult
         bulb_devs = [d for d in zone if len(self._cell_slots(d)) <= 1]
         strip_devs = [d for d in zone if len(self._cell_slots(d)) > 1]
         sched, _ = self._flyby_slots(bulb_devs, base_step_beats)
@@ -3450,8 +3453,14 @@ class SceneEngine:
             def _all_thread():
                 while not self._stop.is_set() and self._is_current():
                     self._repaint_or_sweep(list(range(self._n())),
-                                           lambda: self._set_all(*self.live_color))
-                    self._next_beat_wait(self.tap.beat_seconds)
+                                           lambda: self._set_all(*self.live_color),
+                                           step_mult=0.125)
+                    # Poll every source frame (target_fps), same cadence Rainbow/Ocean/etc use for
+                    # their smooth color updates — not the beat grid. Beat-quantized waiting (even
+                    # at 1/8 beat) still added up to tens/hundreds of ms of dead latency before a
+                    # pending color change (_color_dirty) was even noticed, which swamped the wash
+                    # speedup below. Frame-rate polling picks it up within ~1 frame (~25-40ms).
+                    self._stop.wait(self._frame_dt())
             self._start(_all_thread)
         elif name == "front":
             def _front_thread():
