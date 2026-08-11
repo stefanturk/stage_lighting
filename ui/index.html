@@ -1326,7 +1326,7 @@
 <body>
 
   <!-- Server offline banner -->
-  <div id="offline-banner">server offline — buttons won't work</div>
+  <div id="offline-banner">Reconnect to travel router WiFi — buttons won't work</div>
 
   <!-- Mapping calibration overlay (full-screen) -->
   <div id="mapping-overlay" class="mapping-overlay hidden">
@@ -2382,7 +2382,9 @@
       if (_pollFailures >= 5) {
         document.getElementById('offline-banner').style.display = 'block';
         const st = document.getElementById('lights-status');
-        if (st) { st.textContent = 'server offline'; st.className = 'lights-status offline'; }
+        // Almost always caused by the phone dropping off travel router WiFi (the server itself
+        // rarely crashes) — so tell the operator what to actually do, not just "offline".
+        if (st) { st.textContent = 'reconnect to travel router WiFi'; st.className = 'lights-status offline'; }
       }
       return;
     }

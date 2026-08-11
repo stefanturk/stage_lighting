@@ -1257,6 +1257,15 @@ def _resolve_unknown_segments(skus):
                     sku = _last_scan_devices.get(engine._mapping_ips[disc_idx], "")
                     if sku in counts and disc_idx not in engine._mapping_segs:
                         engine._light_mapping_bulb(disc_idx)
+                else:
+                    # Not in mapping: this resolve landed for the LIVE stage (e.g. boot-time
+                    # scan of a device new this session, like "Venue A" defaulting to a single
+                    # light until its cloud segment count came back). _resolve_seg_counts()
+                    # rebuilt _strip_indices/_seg_counts synchronously at boot using the
+                    # not-yet-resolved default, and nothing else ever revisits that — previously
+                    # only opening mapping (which reruns its own scan+resolve) fixed it. Re-run
+                    # it now so the strip is correctly classified without a manual mapping trip.
+                    engine._resolve_seg_counts()
             except Exception:
                 pass
     threading.Thread(target=_go, daemon=True).start()
@@ -4766,7 +4775,9 @@ class SceneEngine:
         r, g, b = base
         h, s, _ = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
         cr, cg, cb = colorsys.hsv_to_rgb((h + 0.5) % 1.0, s, 1.0)   # complement at full value
-        FADE = 0.75            # pull 75% toward dim white (faded pretty hard)
+        FADE = 0.50             # pull 50% toward dim white (was 0.75 — read too close to plain
+                                 # white/off-white; still softened, but the complement hue reads
+                                 # clearly now) — shared by Split and Checkers
         DIM_WHITE = 175        # dim-white target the complement fades into
         mixed = [c * 255 * (1 - FADE) + DIM_WHITE * FADE for c in (cr, cg, cb)]
         m = max(mixed) or 1.0
