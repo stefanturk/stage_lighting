@@ -1383,7 +1383,9 @@ class SceneEngine:
     # All/Everywhere are flat color washes with nothing but drift to give them motion, so the
     # base drift rate above (tuned for the slower location scenes) reads as barely moving on
     # them — bump their drift rate specifically instead of touching the shared base rate.
-    DRIFT_RATE_SCENE_MULT = {"all": 8.0, "white": 8.0, "everywhere": 16.0}
+    # (Was 8x/16x — dialed back down 16x from there per feedback that it was too fast, especially
+    # now that Everywhere locks each side's color at flash-time instead of tracking live drift.)
+    DRIFT_RATE_SCENE_MULT = {"all": 0.5, "white": 0.5, "everywhere": 1.0}
     # Global brightness window (min/max), applied as a final value-remap at the output choke
     # points so it caps/floors EVERY scene without rewriting their render loops. BRI_REF_MIN is
     # the authored baseline floor the scenes were tuned in AND the hard bottom of the live window:
@@ -2567,11 +2569,15 @@ class SceneEngine:
     # ── Strip output buffer + flush thread ───────────────────────────────────────
     def _strip_fill(self, ip, r, g, b, on=True):
         """Buffer a whole-device color for a strip (every segment the same) — the universal path
-        for every scene that treats the strip as one coherent color. off → near-black (powered)."""
+        for every scene that treats the strip as one coherent color. off → genuinely black: unlike
+        the bulb driver's near-black-keeps-it-powered trick (there's no real power opcode either
+        way — colorwc is always what's sent, see GoveeDriver._send_ip), a strip's many LEDs made
+        (1,1,1) visibly glow as a line of light even though a single flood bulb at the same value
+        read as off — so Off (and any other on=False write) goes to true (0,0,0) here."""
         if ip is None:
             return
         n = self._strip_n.get(ip, 1)
-        col = (int(r), int(g), int(b)) if on else (1, 1, 1)
+        col = (int(r), int(g), int(b)) if on else (0, 0, 0)
         with self._strip_lock:
             self._strip_buf[ip] = [col] * n
 
@@ -2592,7 +2598,7 @@ class SceneEngine:
         n = self._strip_n.get(ip, 1)
         if seg < 1 or seg > n:
             return
-        col = (int(r), int(g), int(b)) if on else (1, 1, 1)
+        col = (int(r), int(g), int(b)) if on else (0, 0, 0)
         with self._strip_lock:
             buf = self._strip_buf.get(ip)
             if buf is None or len(buf) != n:
@@ -3641,16 +3647,17 @@ class SceneEngine:
                     spd = self.scene_speeds.get('everywhere', 2)
                     deadline = time.time() + self.tap.beat_seconds * self.SPEED_EVERYWHERE[spd]
 
-                    # Hold current location, tracking color at 25fps. The first EVERYWHERE_FLASH_S
-                    # after a switch eases from the highlight flash down to the tracked live color
-                    # (smoothstep) instead of snapping straight to it — gives the switch a punch.
+                    # Hold current location at the color captured when it flashed on (rv, gv, bv,
+                    # set at the switch below) — locked for the whole hold, NOT re-sampled from
+                    # live_color each frame, so a side reads as one deliberate color chosen at its
+                    # flash instead of continuously drifting like Rainbow. The first
+                    # EVERYWHERE_FLASH_S after a switch eases from the highlight flash down to
+                    # that locked color (smoothstep) instead of snapping straight to it.
                     while time.time() < deadline and not self._stop.is_set() and self._is_current():
-                        rv, gv, bv = self.live_color
                         since = time.time() - switch_t0
                         if since < EVERYWHERE_FLASH_S:
                             e = since / EVERYWHERE_FLASH_S
                             e = e * e * (3 - 2 * e)
-                            fr, fg, fb = self._highlight_color(rv, gv, bv)[:3]
                             pr = int(fr + (rv - fr) * e)
                             pg = int(fg + (gv - fg) * e)
                             pb = int(fb + (bv - fb) * e)
