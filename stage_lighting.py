@@ -1385,7 +1385,10 @@ class SceneEngine:
     # them — bump their drift rate specifically instead of touching the shared base rate.
     # (Was 8x/16x — dialed back down 16x from there per feedback that it was too fast, especially
     # now that Everywhere locks each side's color at flash-time instead of tracking live drift.)
-    DRIFT_RATE_SCENE_MULT = {"all": 0.5, "white": 0.5, "everywhere": 1.0}
+    DRIFT_RATE_SCENE_MULT = {"all": 2.0, "white": 2.0, "everywhere": 1.0}
+    # Everywhere's speed slider controls how often the lit location switches (SPEED_EVERYWHERE)
+    # — color drift rate is pinned to Ultra always, independent of that slider.
+    DRIFT_SPEED_PIN = {"everywhere": 3}
     # Global brightness window (min/max), applied as a final value-remap at the output choke
     # points so it caps/floors EVERY scene without rewriting their render loops. BRI_REF_MIN is
     # the authored baseline floor the scenes were tuned in AND the hard bottom of the live window:
@@ -1822,7 +1825,8 @@ class SceneEngine:
             # (ultra = 8x slow), NOT by the drift amount — the amount sets only how FAR the hue
             # wanders (max_dev), so at max drift the hue reaches the whole spectrum. Clamp the
             # per-tick step to half the range so a small drift can't overshoot and buzz.
-            speed = max(0, min(3, self.scene_speeds.get(self.current, 1)))
+            speed = self.DRIFT_SPEED_PIN.get(
+                self.current, max(0, min(3, self.scene_speeds.get(self.current, 1))))
             rate = (self.DRIFT_HUE_PER_SEC * self.DRIFT_SPEED_MULT[speed]
                      * self.DRIFT_RATE_SCENE_MULT.get(self.current, 1.0))
             step = rate * self.DRIFT_TICK_S * random.uniform(0.8, 1.2)
