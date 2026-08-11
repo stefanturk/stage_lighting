@@ -4028,10 +4028,15 @@ class SceneEngine:
             # flight (pressed or draining); its own release/roll-pump cleanup lets it finish
             # untouched, and this device becomes eligible again next time its slot comes up.
             if dev not in self._strip_roll:
-                self.set_highlight(self._highlight | {dev})
+                # Scale the wave's actual travel rate (roll_step) AND the dwell before release by
+                # the same factor, so the comet's band WIDTH stays put while its speed changes —
+                # otherwise a faster tap rate only stacks more simultaneous comets at the same
+                # crawl speed instead of actually moving them faster.
+                mult = self._tapchase_off_mult()
+                self.set_highlight(self._highlight | {dev}, roll_step=self.HL_ROLL_STEP_S / mult)
 
-                def _release(dev=dev):
-                    time.sleep(self.TAP_STRIP_HOLD_S)
+                def _release(dev=dev, hold_s=self.TAP_STRIP_HOLD_S / mult):
+                    time.sleep(hold_s)
                     self.set_highlight(self._highlight - {dev})
 
                 threading.Thread(target=_release, daemon=True).start()
@@ -4098,6 +4103,16 @@ class SceneEngine:
 
         threading.Thread(target=_pump, daemon=True).start()
 
+    def _tapchase_off_mult(self):
+        """Off's Speed multiplier for the hold-comet tap chase (see SPEED_OFF_TAPCHASE), or 1.0 for
+        every other scene. Shared by _tapchase_loop (how often a comet launches) and _tapchase_step
+        (how fast an already-launched comet actually travels down a strip) so both scale together —
+        otherwise a faster tap rate just stacks MORE simultaneous comets at the same crawl speed."""
+        if self.current not in ('off', 'blackout'):
+            return 1.0
+        speed = max(0, min(3, self.scene_speeds.get('off', 2)))
+        return self.SPEED_OFF_TAPCHASE[speed]
+
     def _tapchase_loop(self):
         """Persistent daemon (same pattern as _auto_loop): idles cheaply until a hold engages
         tapchase, then steps once per half-beat using the same beat-grid primitive every other
@@ -4107,10 +4122,7 @@ class SceneEngine:
             try:
                 if self._tapchase_active:
                     beat_s = max(0.05, self.tap.beat_seconds)
-                    step_s = beat_s / 2.0
-                    if self.current in ('off', 'blackout'):
-                        speed = max(0, min(3, self.scene_speeds.get('off', 2)))
-                        step_s /= self.SPEED_OFF_TAPCHASE[speed]
+                    step_s = (beat_s / 2.0) / self._tapchase_off_mult()
                     hi = self._beat_index(step_s)
                     if hi != self._tapchase_last_half:
                         self._tapchase_last_half = hi
@@ -4347,12 +4359,15 @@ class SceneEngine:
             self.bri_max = self.bri_max_target
             self._apply_drift_to_scene(from_color_change=False)
 
-    def set_highlight(self, indices):
+    def set_highlight(self, indices, roll_step=None):
         """Set which grid cells are being held. Three kinds of hold, resolved per incoming cell:
           • a continuous ("Strip" checked) strip → fire / release its brightness ROLLOUT;
           • a per-segment ("Strip" unchecked) segment circle → boost just that segment;
           • a bulb / single-light device → the classic full-brightness spotlight.
-        Pushes changed lights immediately so hold/release feels instant even on a static scene."""
+        Pushes changed lights immediately so hold/release feels instant even on a static scene.
+        `roll_step` overrides HL_ROLL_STEP_S for a freshly-started rollout (e.g. the Off tap chase
+        scaling how fast its comet actually travels, not just how often one launches); a manual
+        touch hold omits it and gets the normal constant rate."""
         now = time.monotonic()
         # Partition incoming cells. A per-segment cell resolves to (dev, seg) and is checked FIRST
         # so tapping segment 1's own cell boosts just that segment (not the whole device).
@@ -4389,9 +4404,11 @@ class SceneEngine:
                 entry = self._strip_roll.get(i)
                 if entry is None:
                     self._strip_roll[i] = {'t0': now, 'rel': None,
-                                           'n': len(self._dev_slot_list(i))}
+                                           'n': len(self._dev_slot_list(i)),
+                                           'step': roll_step if roll_step is not None else self.HL_ROLL_STEP_S}
                 elif entry['rel'] is not None:
                     entry['t0'], entry['rel'] = now, None
+                    entry['step'] = roll_step if roll_step is not None else self.HL_ROLL_STEP_S
         for i in removed:
             entry = self._strip_roll.get(i)
             if entry is not None and entry['rel'] is None:
@@ -4496,7 +4513,7 @@ class SceneEngine:
         (bright) wave from t0 lights every k<=front and holds them; after release a dark wave from
         rel un-lights k<=back, so the lit band is back < k <= front — its width stays fixed at the
         number of segments lit when the finger lifted, and it shoots down the strip and off the end."""
-        step = self.HL_ROLL_STEP_S
+        step = entry.get('step', self.HL_ROLL_STEP_S)
         front = (now - entry['t0']) / step
         if k > front:
             return False
@@ -4527,7 +4544,7 @@ class SceneEngine:
             if entry is None:
                 continue
             if entry['rel'] is not None:
-                back = (now - entry['rel']) / self.HL_ROLL_STEP_S
+                back = (now - entry['rel']) / entry.get('step', self.HL_ROLL_STEP_S)
                 if back >= entry['n'] - 1:   # dark wave has passed the last segment
                     self._strip_roll.pop(dev, None)
                     self._roll_restore(dev)
