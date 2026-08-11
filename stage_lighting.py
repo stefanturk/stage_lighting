@@ -1385,7 +1385,7 @@ class SceneEngine:
     # them — bump their drift rate specifically instead of touching the shared base rate.
     # (Was 8x/16x — dialed back down 16x from there per feedback that it was too fast, especially
     # now that Everywhere locks each side's color at flash-time instead of tracking live drift.)
-    DRIFT_RATE_SCENE_MULT = {"all": 2.0, "white": 2.0, "everywhere": 1.0}
+    DRIFT_RATE_SCENE_MULT = {"all": 2.0, "white": 2.0, "everywhere": 8.0}
     # Everywhere's speed slider controls how often the lit location switches (SPEED_EVERYWHERE)
     # — color drift rate is pinned to Ultra always, independent of that slider.
     DRIFT_SPEED_PIN = {"everywhere": 3}
@@ -3617,6 +3617,15 @@ class SceneEngine:
                     CYCLE = ['left', 'right', 'front', 'center',
                              'right', 'left', 'front', 'center']
 
+                def _dim_of(rgb):
+                    # Same rest-floor scale as _rest_dim_rgb, but applied to a GIVEN color instead
+                    # of the current (possibly since-drifted) live_color — used to dim a side down
+                    # to the floor while freezing the hue it actually held while lit.
+                    win = 1.0 - self.LOCATION_REST_MIN
+                    level = self.LOCATION_REST_MIN + win * self.bri_min
+                    r, g, b = rgb
+                    return int(r * level), int(g * level), int(b * level)
+
                 def get_indices(loc):
                     if loc == 'front':
                         return self._live(self._front()) or self._live(self._back()) or self._front()
@@ -3679,8 +3688,10 @@ class SceneEngine:
                     seq_idx += 1
                     next_set = set(get_indices(cur_loc))
                     off_set = cur_set - next_set
+                    # The outgoing side dims down to the floor at the SAME hue it just held (not a
+                    # fresh live_color sample) — only the newly-lit side actually gets recolored.
+                    dr, dg, db = _dim_of((rv, gv, bv))
                     rv, gv, bv = self.live_color
-                    dr, dg, db = self._rest_dim_rgb(1.0)
                     fr, fg, fb = self._highlight_color(rv, gv, bv)[:3]
                     switch_t0 = time.time()
                     # Double-write the on/off frame so a dropped packet can't strand a
