@@ -1436,6 +1436,11 @@ class SceneEngine:
     TAP_STRIP_HOLD_S = 0.4   # dwell before releasing a strip's turn — wide/slow enough for the
                               # travelling band to actually read as a band (was 0.12s = ~2 segments,
                               # far too quick to see on anything longer than a couple segments)
+    # Off's Speed slider didn't drive anything before — it now scales the tap-chase step rate when
+    # you hold Off while Off is already playing (the "comets" sweep). The un-slidered rate everyone
+    # was already used to IS "Fast" (index 2), so this multiplies OUT from there: Ultra = 2x Fast,
+    # Med = Fast/2, Slow = Fast/4 — not an independent [slow..ultra] curve like the other tables.
+    SPEED_OFF_TAPCHASE = [0.25, 0.5, 1.0, 2.0]
     # Hold-a-strip rollout: pressing a continuous ("Strip" checked) multi-segment strip fires a
     # full-brightness wave from segment 1 outward — each segment ignites HL_ROLL_STEP_S after the
     # one before it and holds until release, when a matching dark wave chases it back down. A short
@@ -4102,7 +4107,11 @@ class SceneEngine:
             try:
                 if self._tapchase_active:
                     beat_s = max(0.05, self.tap.beat_seconds)
-                    hi = self._beat_index(beat_s / 2.0)
+                    step_s = beat_s / 2.0
+                    if self.current in ('off', 'blackout'):
+                        speed = max(0, min(3, self.scene_speeds.get('off', 2)))
+                        step_s /= self.SPEED_OFF_TAPCHASE[speed]
+                    hi = self._beat_index(step_s)
                     if hi != self._tapchase_last_half:
                         self._tapchase_last_half = hi
                         self._tapchase_step()
