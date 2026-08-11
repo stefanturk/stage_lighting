@@ -1380,6 +1380,10 @@ class SceneEngine:
     DRIFT_SPEED_MULT  = [1.0, 2.0, 3.0, 4.0]  # slow→ultra multiplier on the drift rate
     DRIFT_TICK_S      = 0.25                  # drift update / push interval in seconds
     DRIFT_RETURN_S    = 3.0                   # ease back to the chosen color over this long when drift→0
+    # All/Everywhere are flat color washes with nothing but drift to give them motion, so the
+    # base drift rate above (tuned for the slower location scenes) reads as barely moving on
+    # them — bump their drift rate specifically instead of touching the shared base rate.
+    DRIFT_RATE_SCENE_MULT = {"all": 8.0, "white": 8.0, "everywhere": 16.0}
     # Global brightness window (min/max), applied as a final value-remap at the output choke
     # points so it caps/floors EVERY scene without rewriting their render loops. BRI_REF_MIN is
     # the authored baseline floor the scenes were tuned in AND the hard bottom of the live window:
@@ -1817,7 +1821,8 @@ class SceneEngine:
             # wanders (max_dev), so at max drift the hue reaches the whole spectrum. Clamp the
             # per-tick step to half the range so a small drift can't overshoot and buzz.
             speed = max(0, min(3, self.scene_speeds.get(self.current, 1)))
-            rate = self.DRIFT_HUE_PER_SEC * self.DRIFT_SPEED_MULT[speed]
+            rate = (self.DRIFT_HUE_PER_SEC * self.DRIFT_SPEED_MULT[speed]
+                     * self.DRIFT_RATE_SCENE_MULT.get(self.current, 1.0))
             step = rate * self.DRIFT_TICK_S * random.uniform(0.8, 1.2)
             step = min(step, max_dev * 0.5)
             offset += step * direction
@@ -3592,6 +3597,7 @@ class SceneEngine:
                     self._repaint_or_sweep(mid, lambda: self._set_indices(mid, *self.live_color))
             self._start(_mid_thread)
         elif name == "everywhere":
+            EVERYWHERE_FLASH_S = 0.2   # each switch snaps to a full-bright highlight, then eases to the live color
             def _everywhere_thread():
                 if self._back():
                     CYCLE = ['left', 'right', 'front', 'back', 'center',
@@ -3620,11 +3626,13 @@ class SceneEngine:
                 cur_set = set(get_indices(cur_loc))
                 rv, gv, bv = self.live_color
                 dr, dg, db = self._rest_dim_rgb(1.0)   # dark side sits at a dim floor, not truly off
+                fr, fg, fb = self._highlight_color(rv, gv, bv)[:3]   # flash peak for the switch-on moment
+                switch_t0 = time.time()
                 # Double-write on/off so a dropped UDP packet can't leave a bulb
                 # stuck in the wrong zone (cf. all/strobe via _set_all_reliable).
                 for _ in range(2):
                     for i in cur_set:
-                        self._set_cell(i, rv, gv, bv, force=True)
+                        self._set_cell(i, fr, fg, fb, force=True)
                     for i in range(self._n()):
                         if i not in cur_set:
                             self._set_cell(i, dr, dg, db, bool(dr or dg or db), force=True)
@@ -3633,11 +3641,23 @@ class SceneEngine:
                     spd = self.scene_speeds.get('everywhere', 2)
                     deadline = time.time() + self.tap.beat_seconds * self.SPEED_EVERYWHERE[spd]
 
-                    # Hold current location, tracking color at 25fps
+                    # Hold current location, tracking color at 25fps. The first EVERYWHERE_FLASH_S
+                    # after a switch eases from the highlight flash down to the tracked live color
+                    # (smoothstep) instead of snapping straight to it — gives the switch a punch.
                     while time.time() < deadline and not self._stop.is_set() and self._is_current():
                         rv, gv, bv = self.live_color
+                        since = time.time() - switch_t0
+                        if since < EVERYWHERE_FLASH_S:
+                            e = since / EVERYWHERE_FLASH_S
+                            e = e * e * (3 - 2 * e)
+                            fr, fg, fb = self._highlight_color(rv, gv, bv)[:3]
+                            pr = int(fr + (rv - fr) * e)
+                            pg = int(fg + (gv - fg) * e)
+                            pb = int(fb + (bv - fb) * e)
+                        else:
+                            pr, pg, pb = rv, gv, bv
                         for i in cur_set:
-                            self._set_cell(i, rv, gv, bv)
+                            self._set_cell(i, pr, pg, pb)
                         self._stop.wait(min(0.04, deadline - time.time()))
 
                     if self._stop.is_set():
@@ -3650,11 +3670,13 @@ class SceneEngine:
                     off_set = cur_set - next_set
                     rv, gv, bv = self.live_color
                     dr, dg, db = self._rest_dim_rgb(1.0)
+                    fr, fg, fb = self._highlight_color(rv, gv, bv)[:3]
+                    switch_t0 = time.time()
                     # Double-write the on/off frame so a dropped packet can't strand a
                     # bulb in the old zone (cf. all/strobe via _set_all_reliable).
                     for _ in range(2):
                         for i in next_set:
-                            self._set_cell(i, rv, gv, bv, force=True)
+                            self._set_cell(i, fr, fg, fb, force=True)
                         for i in off_set:
                             self._set_cell(i, dr, dg, db, bool(dr or dg or db), force=True)
 
@@ -5408,6 +5430,18 @@ class SceneEngine:
         BACK_DELAY    = 0.0    # front & back blast together (no trailing offset)
         SWEEP_FIXED   = 0.07   # core→rim hue sweep at drift=0 — outer cells shift further off the core
         SWEEP_DRIFT   = 0.18   # extra core→rim sweep added at full drift
+        BLAST_HUE_JITTER = 0.06   # each new blast wobbles off live_color's hue by up to this much
+
+        def _next_blast_color():
+            # A small per-blast hue wobble around the live/drifting color — reads as "fireworks in
+            # your color" with blast-to-blast variety, not independent random colors.
+            rv, gv, bv = self.live_color
+            h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+            h = (h + random.uniform(-BLAST_HUE_JITTER, BLAST_HUE_JITTER)) % 1.0
+            nr, ng, nb = colorsys.hsv_to_rgb(h, s, v)
+            return (int(nr * 255), int(ng * 255), int(nb * 255))
+
+        self._fw_blast_color = self.live_color   # committed color for the in-flight blast; read by _fireworks_strips too
 
         disabled = {i for i, ip in enumerate(self.light_map) if ip is None} if self.light_map else set()
         slots = self._slots
@@ -5455,10 +5489,11 @@ class SceneEngine:
                 prev_t = now
                 wrapped = phase < phase_prev
                 if wrapped:                            # new blast → re-commit from center out
+                    self._fw_blast_color = _next_blast_color()
                     for ri in range(len(rows)):
                         for ci in range(len(stale[ri])):
                             if stale[ri][ci]:
-                                committed[ri][ci] = self.live_color
+                                committed[ri][ci] = self._fw_blast_color
                             stale[ri][ci] = True
                 sweep = SWEEP_FIXED + self.drift_amount * SWEEP_DRIFT
                 for ri, row in enumerate(rows):
@@ -5472,7 +5507,7 @@ class SceneEngine:
                         d = math.hypot(y - cy, x - cx) / max_d
                         arrival = d * ARRIVAL_SPAN
                         if stale[ri][ci] and phase >= arrival:
-                            committed[ri][ci] = self.live_color
+                            committed[ri][ci] = self._fw_blast_color
                             stale[ri][ci] = False
                         cc_col = committed[ri][ci]
                         if cc_col is None:
@@ -5525,10 +5560,11 @@ class SceneEngine:
             prev_t = now
             wrapped = phase < phase_prev   # a new blast ignites at center → re-commit from center out
             if wrapped:
+                self._fw_blast_color = _next_blast_color()
                 for ri in (0, 1):
                     for ci in range(len(stale[ri])):
                         if stale[ri][ci]:                  # straggler (exact-edge cell) — paint it now
-                            committed[ri][ci] = self.live_color
+                            committed[ri][ci] = self._fw_blast_color
                         stale[ri][ci] = True               # new blast: re-commit everyone center→out
 
             sweep = SWEEP_FIXED + self.drift_amount * SWEEP_DRIFT
@@ -5556,7 +5592,7 @@ class SceneEngine:
                     # Commit live_color the moment the shockwave reaches this cell (center→out), so a
                     # color change / drift blooms out of the middle rather than the row flipping at once.
                     if stale[ri][ci] and row_phase >= arrival:
-                        committed[ri][ci] = self.live_color
+                        committed[ri][ci] = self._fw_blast_color
                         stale[ri][ci] = False
                     cc = committed[ri][ci]
                     if cc is None:
@@ -5609,9 +5645,10 @@ class SceneEngine:
         if not strips:
             return
         t = time.monotonic()
-        # ONE unified head colour for every comet this frame — the value-maxed live_color, so the
-        # burst reads as a single colour event and overlaps never colour-flicker.
-        hr, hg, hb = self.live_color
+        # ONE unified head colour for every comet this frame — the value-maxed blast color (same
+        # per-blast hue wobble as the bulb shockwave, see _fireworks_loop), so the burst reads as a
+        # single colour event and overlaps never colour-flicker.
+        hr, hg, hb = getattr(self, '_fw_blast_color', self.live_color)
         m = max(hr, hg, hb) or 1
         cr0, cg0, cb0 = hr * 255.0 / m, hg * 255.0 / m, hb * 255.0 / m
         # Hue gradient across each comet's BODY: the head is always the stage primary and the hue
