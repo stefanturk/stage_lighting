@@ -1807,23 +1807,23 @@
   }
 
   // Down/up-sample a strip's N segment colors to exactly `buckets` colors. N <= buckets (the
-  // common case — 15 segments into 16 tiles) uses nearest-neighbor: averaging here would blend
-  // adjacent segments' colors together, which mushes patterns like Checkers' segment-by-segment
-  // alternation into a muddy wash instead of showing them. N > buckets still averages each
-  // bucket's (non-overlapping) segment range, since there's no way to show all of them individually.
+  // common case — 15 segments into 16 tiles) uses plain nearest-neighbor (Math.floor(i*n/buckets)):
+  // averaging would blend adjacent segments together, mushing patterns like Checkers' segment-by-
+  // segment alternation into a muddy wash. Any repeat this needs (N < buckets always needs at
+  // least one) lands as a CONTIGUOUS block at the start (e.g. segment 0 fills tiles 0 AND 1) —
+  // this is deliberate, not incidental: it keeps every other segment's block exactly 1 wide, so
+  // segments 1..N-1 land at their natural offset with no cumulative drift, and this formula always
+  // resolves the very last tile to the real last segment (n-1) regardless of N. A tried alternative
+  // (spreading the repeat to the middle via Math.round) looked "more correct" in isolation but
+  // actually broke Checkers worse — it single-handedly flips the alternating phase for every tile
+  // after it, so instead of one duplicate tile you get two entire rows reading identically.
   function _bucketStripColors(segs, buckets) {
     const n = segs.length;
     if (n === 0) return null;
     const out = [];
     if (n <= buckets) {
-      // Anchored nearest-neighbor: i=0 always lands on segment 0 and i=buckets-1 always lands on
-      // the real LAST segment (n-1) exactly, by construction — Math.floor(i*n/buckets) doesn't
-      // guarantee that (e.g. 15 segments into 16 tiles repeats segment 0 at both i=0 and i=1,
-      // which shifts everything after it by one and can misalign the far end of the strip too).
-      // Any repeated segment from N < buckets falls in the middle instead, never at either end.
       for (let i = 0; i < buckets; i++) {
-        const j = n > 1 ? Math.round(i * (n - 1) / (buckets - 1)) : 0;
-        const c = segs[j] || [0, 0, 0];
+        const c = segs[Math.floor(i * n / buckets)] || [0, 0, 0];
         out.push([c[0], c[1], c[2]]);
       }
       return out;
