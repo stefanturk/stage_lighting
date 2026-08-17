@@ -505,6 +505,9 @@ class GoveeDriver:
     # Ceiling per bulb — a newer frame always carries the latest color shortly after a dropped one.
     # Forced sends (on/off, color changes) bypass this and always land.
     MIN_SEND_S = 0.05  # 50 ms → ≤20 packets/sec/bulb
+    # Beat Light reassert nudges skip wire changes smaller than this many counts (~2% brightness)
+    # — see _send_ip's min_delta. Keeps the decay tail from bursting the whole fleet per step.
+    NUDGE_MIN_DELTA = 6
 
     def __init__(self, ips):
         self._ips = list(ips)
@@ -534,8 +537,13 @@ class GoveeDriver:
             "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0,
         }}}).encode()
 
-    def _send_ip(self, ip, r, g, b, on, force=False):
-        """Unicast one bulb, skipping redundant sends. Caller must hold self._lock."""
+    def _send_ip(self, ip, r, g, b, on, force=False, min_delta=0):
+        """Unicast one bulb, skipping redundant sends. Caller must hold self._lock.
+        `min_delta` (Beat Light reassert nudges only) additionally skips a send whose wire bytes
+        moved by less than that many counts per channel — an ease-out decay's tail is a train of
+        1-6-count steps, each imperceptible but each a full fleet-wide packet burst; the ramp's
+        forced final step still lands the exact true color, so skipped tail packets cost at most
+        a ~2% brightness snap at the end."""
         if ip is None:
             return
         self._last_true[ip] = (r, g, b, on)
@@ -546,12 +554,16 @@ class GoveeDriver:
         r, g, b = int(r), int(g), int(b)
         now = time.monotonic()
         if not force:
-            same = self._last.get(ip) == (r, g, b)
+            last = self._last.get(ip)
+            same = last == (r, g, b)
             since = now - self._last_t.get(ip, 0.0)
             if same and since < self.KEEPALIVE_S:
                 return  # already at this color and keepalive not yet due
             if not same and since < self.min_send_s:
                 return  # rate cap: a newer frame will carry the latest color in <min_send_s
+            if min_delta and not same and last is not None and \
+               max(abs(r - last[0]), abs(g - last[1]), abs(b - last[2])) < min_delta:
+                return  # sub-perceptual nudge — not worth a packet (see docstring)
         if not _sendto_safe(self._sock, self._pkt(r, g, b), ip, self.PORT, "colorwc"):
             return
         self._last[ip] = (r, g, b)
@@ -587,17 +599,24 @@ class GoveeDriver:
         with self._lock:
             self._send_ip(self._ips[index], r, g, b, on, force)
 
-    def pulse_reassert(self):
+    def pulse_reassert(self, final=False):
         """Beat Light: re-send every bulb's TRUE target (self._last_true) through the normal send
-        path, so it picks up whatever self.pulse_blend currently is. Not a boost-and-cache of its
-        own — a scene writing concurrently between two calls to this always lands under the same
-        live blend instead of racing a stale boosted snapshot (that race was the original cause of
-        the strobe: a scene's true-color write landing between two forced boosted resends)."""
+        path, so it picks up whatever self.pulse_blend currently is. Runs UNFORCED mid-ramp — the
+        dirty check + per-bulb rate cap in _send_ip stay in charge, so a bulb whose post-blend
+        wire bytes haven't changed gets no packet at all, and one that just took a scene write
+        isn't pushed past min_send_s (a dropped step is retried by the next one). The old forced
+        version was the soft-mode strobe: a forced full-fleet burst on every ramp step put 91% of
+        all packets into synchronized 13-17-packet bursts at 20 bursts/sec (measured offline),
+        the exact load Govee firmware answers with BLE-fallback drops — bulbs then render stale
+        peaks late and skip decay steps, which reads as an on/off strobe for the whole decay
+        window. `final=True` (a ramp's last step, hard mode's edges) forces past the caps so the
+        peak/true-color restore is always guaranteed to land."""
         with self._lock:
             for ip, (r, g, b, on) in list(self._last_true.items()):
                 if ip not in self._ips:
                     continue
-                self._send_ip(ip, r, g, b, on, force=True)
+                self._send_ip(ip, r, g, b, on, force=final,
+                              min_delta=0 if final else self.NUDGE_MIN_DELTA)
 
 
 class StripDriver:
@@ -638,6 +657,12 @@ class StripDriver:
         # go through fill()/frame(), which apply whatever pulse_blend currently is).
         self._last_frame = {}  # ip -> [(r,g,b) per segment] last razer frame requested
         self._last_fill = {}   # ip -> (r,g,b,on) last whole-device color requested
+        # ...and the POST-pulse_blend bytes actually transmitted, which is what the dirty checks
+        # compare: a Beat Light blend change makes an otherwise-unchanged frame/fill genuinely
+        # dirty (so the 40 Hz flush loop propagates the blend by itself, no extra resends), and a
+        # true-color change that doesn't alter the wire bytes sends nothing.
+        self._last_wire = {}       # ip -> [(r,g,b) per segment] last razer frame TRANSMITTED
+        self._last_fill_wire = {}  # ip -> (r,g,b) last whole-device color TRANSMITTED
         self._last_t = {}      # ip -> monotonic time of last actual send
         self._razer_t = {}     # ip -> monotonic time razer activation was last sent
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
@@ -669,23 +694,26 @@ class StripDriver:
         r, g, b = int(r), int(g), int(b)
         now = time.monotonic()
         with self._lock:
-            same = self._last_fill.get(ip) == (r, g, b, on)
+            sr, sg, sb = (r, g, b)
+            if on and self.pulse_blend != 1.0:
+                sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
+            sr, sg, sb = int(sr), int(sg), int(sb)
+            same = self._last_fill_wire.get(ip) == (sr, sg, sb)   # wire bytes — see __init__ note
             since = now - self._last_t.get(ip, 0.0)
             if not force:
                 if same and since < self.KEEPALIVE_S:
                     return
                 if not same and since < self.MIN_SEND_S:
                     return
-            sr, sg, sb = (r, g, b)
-            if on and self.pulse_blend != 1.0:
-                sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
             pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
-                "color": {"r": int(sr), "g": int(sg), "b": int(sb)},
+                "color": {"r": sr, "g": sg, "b": sb},
                 "colorTemInKelvin": 0}}}).encode()
             if not _sendto_safe(self._sock, pkt, ip, self.PORT, "colorwc"):
                 return
             self._last_fill[ip] = (r, g, b, on)   # true target — see __init__ note
+            self._last_fill_wire[ip] = (sr, sg, sb)
             self._last_frame.pop(ip, None)   # a whole-device fill invalidates the frame cache
+            self._last_wire.pop(ip, None)
             self._last_t[ip] = now
 
     def frame(self, ip, colors, force=False):
@@ -711,17 +739,19 @@ class StripDriver:
                 self._razer_t[ip] = now
                 time.sleep(0.1)   # settle before the first frame (avoids wake flicker)
             colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
-            same = self._last_frame.get(ip) == colors
-            since = now - self._last_t.get(ip, 0.0)
-            if not force and same and since < self.KEEPALIVE_S:
-                return 0
             send_colors = colors
             if self.pulse_blend != 1.0:
                 send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
                                for (r, g, b) in colors]
+            same = self._last_wire.get(ip) == send_colors   # wire bytes — see __init__ note
+            since = now - self._last_t.get(ip, 0.0)
+            if not force and same and since < self.KEEPALIVE_S:
+                return 0
             self._send_razer(ip, base64.b64encode(self.frame_packet(send_colors)).decode())
             self._last_frame[ip] = colors   # true target — see __init__ note
+            self._last_wire[ip] = send_colors
             self._last_fill[ip] = None   # a razer frame invalidates the whole-device cache
+            self._last_fill_wire.pop(ip, None)
             self._last_t[ip] = now
         return 1
 
@@ -734,6 +764,7 @@ class StripDriver:
         with self._lock:
             self._razer_t.pop(ip, None)
             self._last_frame.pop(ip, None)
+            self._last_wire.pop(ip, None)
             self._last_t.pop(ip, None)
 
     def razer_exit(self, ip):
@@ -746,6 +777,7 @@ class StripDriver:
             self._send_razer(ip, self.RAZER_OFF_PT)
             self._razer_t.pop(ip, None)
             self._last_frame.pop(ip, None)
+            self._last_wire.pop(ip, None)
 
     def invalidate(self, ip):
         """Forget all cached per-segment / whole-device state for an ip so the next send repaints
@@ -754,21 +786,28 @@ class StripDriver:
         with self._lock:
             self._last_frame.pop(ip, None)
             self._last_fill.pop(ip, None)
+            self._last_wire.pop(ip, None)
+            self._last_fill_wire.pop(ip, None)
             self._last_t.pop(ip, None)
 
-    def pulse_reassert(self):
-        """Beat Light: re-send every strip's TRUE target (self._last_frame / self._last_fill,
-        whichever is currently live for that ip — see __init__ note) through the normal send path,
-        so it picks up whatever self.pulse_blend currently is. Not a boost-and-cache of its own —
-        a scene writing concurrently between two calls to this always lands under the same live
-        blend instead of racing a stale boosted snapshot."""
-        for ip, colors in list(self._last_frame.items()):
-            if colors:
-                self.frame(ip, colors, force=True)
+    def pulse_reassert(self, final=False):
+        """Beat Light: nudge strips toward the current pulse_blend. Razer-frame strips are
+        deliberately NOT resent mid-ramp — the 40 Hz flush loop re-derives every frame under the
+        live blend by itself (frame()'s dirty check compares post-blend wire bytes), so an extra
+        resend per blend step only pushed the frame rate past the hardware-proven 40 FPS (55+ fps
+        with back-to-back sub-4ms doubles, measured — part of the packet-burst overload that made
+        soft mode strobe; see GoveeDriver.pulse_reassert). Fills have no flush loop, so they're
+        re-sent here through fill()'s own dirty check + rate cap. `final=True` (a ramp's last
+        step, hard mode's edges) forces both paths so the peak/true-color restore lands
+        immediately instead of waiting out a flush tick or a rate-cap window."""
+        if final:
+            for ip, colors in list(self._last_frame.items()):
+                if colors:
+                    self.frame(ip, colors, force=True)
         for ip, last in list(self._last_fill.items()):
             if last:
                 r, g, b, on = last
-                self.fill(ip, r, g, b, on, force=True)
+                self.fill(ip, r, g, b, on, force=final)
 
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
@@ -3885,13 +3924,26 @@ class SceneEngine:
     # color right as the NEXT beat's peak hits, maximizing dynamic range at every tempo instead of
     # settling early and sitting flat until the next hit.
     #
-    # KNOWN ISSUE (2026-08-17, unresolved): on busy per-segment scenes (chase/sparkle/checkers),
-    # soft mode still visibly glitches brightness — a snapshot-anchored, fixed-200ms-window
-    # redesign was tried and did NOT fix it; reverted back to this version. See SESSION_NOTES.md
-    # ("Beat Light soft-mode glitch") for the full investigation and what's still unexplained.
+    # SOFT-MODE STROBE, RESOLVED (2026-08-17): the glitch was never a wrong VALUE on the wire
+    # (both value-semantics fixes — the 3x cap, the snapshot/200ms redesign — changed nothing);
+    # it was wire OVERLOAD. The old pulse_reassert() force-sent the whole fleet on every ramp
+    # step, bypassing every rate cap: measured offline, 91% of all packets landed in
+    # synchronized 13-17-packet bursts 20x/sec, strips hit 55 fps (proven max 40) with
+    # back-to-back sub-4ms doubles, and 96% of the scene's own bulb writes were starved out by
+    # the rate cap. Govee firmware's documented answer to exactly that load is BLE-fallback
+    # packet drops — bulbs render stale peaks late and skip decay steps, i.e. the on/off strobe,
+    # worst on busy scenes (max combined traffic), invisible in hard mode (2 bursts/beat, not
+    # 10-20). Fix: reasserts run UNFORCED mid-ramp (dirty check + rate cap in charge, no-change
+    # packets never sent), strip frames aren't reasserted at all mid-ramp (the 40 Hz flush loop
+    # propagates the blend itself via frame()'s post-blend wire-byte dirty check), and only a
+    # ramp's final step / hard's edges force. Full narrative: SESSION_NOTES.md.
     PULSE_DECAY_FRACTION = 0.92   # of beat_seconds — margin avoids racing the next beat's peak
     PULSE_DECAY_MIN_S = 0.05
-    PULSE_DECAY_STEPS = 10
+    PULSE_DECAY_STEPS = 10        # ceiling — see PULSE_STEP_MIN_S
+    # Floor on ramp-step spacing, just above GoveeDriver.MIN_SEND_S (0.05): an unforced reassert
+    # step that lands inside a bulb's rate-cap window is silently dropped, so steps are spaced to
+    # clear it — fast tempos get fewer, still-evenly-spaced steps instead of dropped ones.
+    PULSE_STEP_MIN_S = 0.055
     # "Hard" mode: no decay ramp at all, just the old uncapped scale-to-255 peak held briefly then
     # released. 40ms is long enough for the UDP packet to land and the bulb to visibly register
     # full brightness, short enough to still read as an instant strobe rather than a held flash.
@@ -3904,6 +3956,11 @@ class SceneEngine:
         self.pulse_enabled = False
         self._set_pulse_blend(1.0)   # defensive: don't leave any driver stuck mid-flash
         self._set_pulse_cap(3.0)     # defensive: don't leave any driver stuck uncapped
+        # ...and push the true colors back out now, so toggling Beat Light off mid-flash can't
+        # leave a slow-writing scene's bulbs sitting boosted until their next natural write.
+        if self.real is not None:
+            self.real.pulse_reassert(final=True)
+        self.strips.pulse_reassert(final=True)
 
     def _set_pulse_blend(self, blend):
         if self.real is not None:
@@ -3958,47 +4015,58 @@ class SceneEngine:
         # Hard mode: the old uncapped scale-to-255 peak, held for one instant with no decay ramp
         # at all — a crisp strobe rather than an eased fade.
         def _flash():
+            # Both edges are `final` (forced): 2 full bursts per beat is the load hard mode has
+            # always produced and the hardware demonstrably tolerates — and a strobe edge that
+            # waits out a rate cap or a flush tick wouldn't read as an instant hit.
             self._set_pulse_cap(None)
             self._set_pulse_blend(0.0)
             if self.real is not None:
-                self.real.pulse_reassert()
-            self.strips.pulse_reassert()
+                self.real.pulse_reassert(final=True)
+            self.strips.pulse_reassert(final=True)
             time.sleep(self.PULSE_HARD_HOLD_S)
             if my_gen != self._pulse_gen:
                 return   # superseded by the next beat — let it own pulse_blend/pulse_cap
             self._set_pulse_blend(1.0)
             self._set_pulse_cap(3.0)
             if self.real is not None:
-                self.real.pulse_reassert()
-            self.strips.pulse_reassert()
+                self.real.pulse_reassert(final=True)
+            self.strips.pulse_reassert(final=True)
         threading.Thread(target=_flash, daemon=True).start()
 
     def _fire_pulse_soft(self, my_gen):
-        # A tempo-scaled ease-out: instant (capped) peak, then many steps easing back to the true
+        # A tempo-scaled ease-out: instant (capped) peak, then steps easing back to the true
         # color over almost the whole beat gap (see PULSE_DECAY_* above). Each step sets the live
-        # blend on every driver, then re-asserts their true target through the normal send path
-        # (see pulse_reassert() on each driver) — so any scene write landing between two of these
-        # steps automatically picks up whatever the current blend is too, instead of racing it.
+        # blend on every driver, then nudges via pulse_reassert() — UNFORCED, so each driver's
+        # own dirty check / rate cap decides what actually goes on the wire (a bulb the scene
+        # just wrote, or whose post-blend bytes didn't change, gets no packet; razer strips get
+        # nothing at all mid-ramp — the 40 Hz flush loop carries the blend itself). Only the
+        # last step (blend=1.0) forces, guaranteeing every light lands back on its true color.
         beat_s = max(0.05, self.tap.beat_seconds)
         decay_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_DECAY_FRACTION)
-        n = self.PULSE_DECAY_STEPS
+        # Step count adapts so spacing stays ≥ PULSE_STEP_MIN_S (clears the bulbs' rate cap),
+        # capped at PULSE_DECAY_STEPS so slower tempos keep the original granularity.
+        n = max(4, min(self.PULSE_DECAY_STEPS, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
         ramp = [(decay_s * i / (n - 1), 1.0 - (1.0 - i / (n - 1)) ** 2) for i in range(n)]
 
         def _ramp():
             t0 = time.time()
-            for delay, blend in ramp:
+            for k, (delay, blend) in enumerate(ramp):
                 wait = t0 + delay - time.time()
                 if wait > 0:
                     time.sleep(wait)
                 if not self.pulse_enabled:
                     self._set_pulse_blend(1.0)
+                    if self.real is not None:
+                        self.real.pulse_reassert(final=True)
+                    self.strips.pulse_reassert(final=True)
                     return
                 if my_gen != self._pulse_gen:
                     return   # superseded by the next beat's ramp — let it own pulse_blend
+                final = k == n - 1   # last step: force the true-color restore onto the wire
                 self._set_pulse_blend(blend)
                 if self.real is not None:
-                    self.real.pulse_reassert()
-                self.strips.pulse_reassert()
+                    self.real.pulse_reassert(final=final)
+                self.strips.pulse_reassert(final=final)
                 # VirtualDriver needs no reassert — .state() applies pulse_blend live at read time.
         threading.Thread(target=_ramp, daemon=True).start()
 
