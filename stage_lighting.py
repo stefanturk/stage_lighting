@@ -2203,6 +2203,8 @@ class SceneEngine:
         self.pulse_enabled = False
         self._pulse_thread = None
         self._pulse_gen = 0   # ramp-generation token — see _fire_pulse_flash
+        self._pulse_fallback_scene = None   # scene to restore once the beat locks again — see
+                                             # _enter_pulse_fallback/_exit_pulse_fallback
 
     def _update_staged_color(self, r, g, b):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
@@ -3856,6 +3858,28 @@ class SceneEngine:
         self.strips.pulse_blend = blend
         self.virtual.pulse_blend = blend
 
+    def _enter_pulse_fallback(self):
+        """Beat lost while Auto Tap + Beat Light are both on: park the stage on the ambient
+        'pulse' scene instead of continuing to flash on a stale/frozen tempo. No-op if already
+        in fallback, or if there's nothing meaningful to fall back from (off/already pulse)."""
+        if self._pulse_fallback_scene is not None:
+            return
+        if self.current in ("off", "pulse"):
+            return
+        self._pulse_fallback_scene = self.current
+        self.request_scene("pulse")
+
+    def _exit_pulse_fallback(self):
+        """Beat locked again (or Beat Light/Auto Tap turned off): restore the scene that was
+        playing before the fallback — but only if the user hasn't since picked something else
+        (self.current would no longer be 'pulse' in that case)."""
+        if self._pulse_fallback_scene is None:
+            return
+        restore = self._pulse_fallback_scene
+        self._pulse_fallback_scene = None
+        if self.current == "pulse":
+            self.request_scene(restore)
+
     def _fire_pulse_flash(self):
         # A tempo-scaled ease-out: instant peak, then many steps easing back to the true color
         # over almost the whole beat gap (see PULSE_DECAY_* above). Each step sets the live blend
@@ -3897,11 +3921,20 @@ class SceneEngine:
         while self.pulse_enabled:
             beat_s = max(0.05, self.tap.beat_seconds)
             bi = self._beat_index(beat_s)
+            # Auto Tap driving tempo but the beat's been lost (song ended, mic went quiet): pause
+            # the flash instead of firing on a stale/frozen bpm, and park the stage on the ambient
+            # 'pulse' scene until a new tempo locks in. See _enter_pulse_fallback/_exit_pulse_fallback.
+            gated = (self.tempo_source == "audio" and not self.audio_tempo.locked)
+            if gated:
+                self._enter_pulse_fallback()
+            else:
+                self._exit_pulse_fallback()
             if bi != last_beat:
                 last_beat = bi
-                if self.current != "off":
+                if self.current != "off" and not gated:
                     self._fire_pulse_flash()
             time.sleep(0.02)
+        self._exit_pulse_fallback()   # Beat Light turned off mid-fallback -> restore the scene
 
     def set_scene(self, name, instant=False):
         with self._scene_lock:
