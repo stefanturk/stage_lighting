@@ -412,6 +412,7 @@ class VirtualDriver:
         # scene writing concurrently during a flash is read back boosted consistently with
         # whatever's currently mid-ramp, rather than racing a separately-boosted cached copy.
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
+        self.pulse_cap = 3.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
     def set_all(self, r, g, b, on=True):
         with self._lock:
@@ -439,25 +440,35 @@ class VirtualDriver:
             for d in self._lights:
                 if d["on"]:
                     orig = (d["r"], d["g"], d["b"])
-                    r, g, b = _pulse_blend(orig, _pulse_peak(*orig), self.pulse_blend)
+                    r, g, b = _pulse_blend(orig, _pulse_peak(*orig, self.pulse_cap), self.pulse_blend)
                     out.append({"r": r, "g": g, "b": b, "on": True})
                 else:
                     out.append(dict(d))
             return out
 
 
-def _pulse_peak(r, g, b):
+def _pulse_peak(r, g, b, cap=3.0):
     """Downbeat pulse peak: scale (r,g,b) up so its brightest channel hits 255, preserving hue —
     an actual "snap to full brightness", not a fixed multiply. A fixed factor (e.g. x1.7) barely
     moves an already-bright pixel and clips unevenly across channels for saturated colors; scaling
     to the pixel's own headroom makes every lit pixel hit true full brightness at the peak (a
     pixel already at max channel 255 is returned unchanged — physically can't go brighter). Near-
     black is also passed through unboosted (threshold 2, not 0) — GoveeDriver stores "off" bulbs
-    as (1,1,1), not (0,0,0), and normalizing THAT to max would flash every off bulb full white."""
+    as (1,1,1), not (0,0,0), and normalizing THAT to max would flash every off bulb full white.
+
+    `cap` bounds how many times brighter than its own current value a pixel can be pushed —
+    without it, a very dim pixel (e.g. (5,5,20)) gets scaled ~12x to near-full-white, an absolute
+    swing so much bigger than what a bright pixel gets that the decay ramp (see _fire_pulse_flash)
+    reads as a glitchy wobble on dim segments while barely showing on bright ones. `cap=None`
+    reproduces the original uncapped scale-to-255 behavior (used by Beat Light's "hard" mode);
+    capping at ≤ the natural scale always keeps every channel ≤255 already, so no extra clamping
+    is needed here — that's handled downstream by _pulse_blend regardless."""
     mx = max(r, g, b)
     if mx <= 2:
         return (r, g, b)
     scale = 255.0 / mx
+    if cap is not None:
+        scale = min(scale, cap)
     return (r * scale, g * scale, b * scale)
 
 
@@ -511,6 +522,7 @@ class GoveeDriver:
         # applies whatever pulse_blend currently is to this same true value).
         self._last_true = {}   # ip -> (r, g, b, on)
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
+        self.pulse_cap = 3.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
     @property
     def bulb_ips(self):
@@ -530,7 +542,7 @@ class GoveeDriver:
         if not on:
             r, g, b = 1, 1, 1
         elif self.pulse_blend != 1.0:
-            r, g, b = _pulse_blend((r, g, b), _pulse_peak(r, g, b), self.pulse_blend)
+            r, g, b = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
         r, g, b = int(r), int(g), int(b)
         now = time.monotonic()
         if not force:
@@ -629,6 +641,7 @@ class StripDriver:
         self._last_t = {}      # ip -> monotonic time of last actual send
         self._razer_t = {}     # ip -> monotonic time razer activation was last sent
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
+        self.pulse_cap = 3.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
     def _send_razer(self, ip, pt_b64):
         msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
@@ -665,7 +678,7 @@ class StripDriver:
                     return
             sr, sg, sb = (r, g, b)
             if on and self.pulse_blend != 1.0:
-                sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b), self.pulse_blend)
+                sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
             pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
                 "color": {"r": int(sr), "g": int(sg), "b": int(sb)},
                 "colorTemInKelvin": 0}}}).encode()
@@ -704,7 +717,7 @@ class StripDriver:
                 return 0
             send_colors = colors
             if self.pulse_blend != 1.0:
-                send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b), self.pulse_blend)
+                send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
                                for (r, g, b) in colors]
             self._send_razer(ip, base64.b64encode(self.frame_packet(send_colors)).decode())
             self._last_frame[ip] = colors   # true target — see __init__ note
@@ -2201,6 +2214,12 @@ class SceneEngine:
         # of whatever scene is currently showing — see _beat_pulse_loop/flash_boost. Orthogonal
         # to tempo_source: works with manual tap-tempo or audio tempo, whichever is driving bpm.
         self.pulse_enabled = False
+        # Soft/hard mode: soft (default) eases each flash back down over the beat gap with the
+        # peak capped at 3x a pixel's own brightness (see _pulse_peak); hard fires the old
+        # uncapped scale-to-255 peak for a single instant with no decay ramp at all. Persisted
+        # independent of pulse_enabled so the choice survives Beat Light being toggled off/on —
+        # see _fire_pulse_flash.
+        self.pulse_hard_enabled = False
         self._pulse_gen = 0   # ramp-generation token — see _fire_pulse_flash
         self._pulse_fallback_scene = None   # scene to restore once the beat locks again — see
                                              # _enter_pulse_fallback/_exit_pulse_fallback
@@ -3859,16 +3878,24 @@ class SceneEngine:
     # pulse_reassert() call — NOT by snapshotting-and-resending our own boosted copy, which raced
     # against the scene's own concurrent writes (a scene's true-color write landing between two
     # of our timed resends looked identical to the wire as a strobe, since neither side knew about
-    # the other). blend=0 is the flash PEAK (every lit pixel snapped to full brightness via
-    # _pulse_peak, not multiplied — a fixed multiply barely moves an already-bright pixel and
-    # clips unevenly for saturated colors), blend=1 is back to the scene's true color.
-    # Decay duration tracks the current beat interval (see _fire_pulse_flash) rather than a fixed
+    # the other). blend=0 is the flash PEAK (every lit pixel snapped toward full brightness via
+    # _pulse_peak, capped at pulse_cap in soft mode), blend=1 is back to the scene's true color.
+    # Decay duration tracks the current beat interval (see _fire_pulse_soft) rather than a fixed
     # length — it fills almost the entire gap between beats, so a pixel only reaches its true
     # color right as the NEXT beat's peak hits, maximizing dynamic range at every tempo instead of
     # settling early and sitting flat until the next hit.
+    #
+    # KNOWN ISSUE (2026-08-17, unresolved): on busy per-segment scenes (chase/sparkle/checkers),
+    # soft mode still visibly glitches brightness — a snapshot-anchored, fixed-200ms-window
+    # redesign was tried and did NOT fix it; reverted back to this version. See SESSION_NOTES.md
+    # ("Beat Light soft-mode glitch") for the full investigation and what's still unexplained.
     PULSE_DECAY_FRACTION = 0.92   # of beat_seconds — margin avoids racing the next beat's peak
     PULSE_DECAY_MIN_S = 0.05
     PULSE_DECAY_STEPS = 10
+    # "Hard" mode: no decay ramp at all, just the old uncapped scale-to-255 peak held briefly then
+    # released. 40ms is long enough for the UDP packet to land and the bulb to visibly register
+    # full brightness, short enough to still read as an instant strobe rather than a held flash.
+    PULSE_HARD_HOLD_S = 0.04
 
     def start_pulse(self):
         self.pulse_enabled = True
@@ -3876,12 +3903,19 @@ class SceneEngine:
     def stop_pulse(self):
         self.pulse_enabled = False
         self._set_pulse_blend(1.0)   # defensive: don't leave any driver stuck mid-flash
+        self._set_pulse_cap(3.0)     # defensive: don't leave any driver stuck uncapped
 
     def _set_pulse_blend(self, blend):
         if self.real is not None:
             self.real.pulse_blend = blend
         self.strips.pulse_blend = blend
         self.virtual.pulse_blend = blend
+
+    def _set_pulse_cap(self, cap):
+        if self.real is not None:
+            self.real.pulse_cap = cap
+        self.strips.pulse_cap = cap
+        self.virtual.pulse_cap = cap
 
     def _enter_pulse_fallback(self):
         """Beat lost while Auto Tap + Beat Light are both on: park the stage on the ambient
@@ -3909,22 +3943,46 @@ class SceneEngine:
             self.request_scene(random.choice(candidates))
 
     def _fire_pulse_flash(self):
-        # A tempo-scaled ease-out: instant peak, then many steps easing back to the true color
-        # over almost the whole beat gap (see PULSE_DECAY_* above). Each step sets the live blend
-        # on every driver, then re-asserts their true target through the normal send path (see
-        # pulse_reassert() on each driver) — so any scene write landing between two of these steps
-        # automatically picks up whatever the current blend is too, instead of racing it.
+        # A ramp generation token: if this beat's ramp/flash is still mid-flight when the NEXT
+        # beat fires, the newer one claims the token and the older one abandons its remaining
+        # steps instead of the two racing to set pulse_blend out of order.
+        self._pulse_gen += 1
+        my_gen = self._pulse_gen
+
+        if self.pulse_hard_enabled:
+            self._fire_pulse_hard(my_gen)
+        else:
+            self._fire_pulse_soft(my_gen)
+
+    def _fire_pulse_hard(self, my_gen):
+        # Hard mode: the old uncapped scale-to-255 peak, held for one instant with no decay ramp
+        # at all — a crisp strobe rather than an eased fade.
+        def _flash():
+            self._set_pulse_cap(None)
+            self._set_pulse_blend(0.0)
+            if self.real is not None:
+                self.real.pulse_reassert()
+            self.strips.pulse_reassert()
+            time.sleep(self.PULSE_HARD_HOLD_S)
+            if my_gen != self._pulse_gen:
+                return   # superseded by the next beat — let it own pulse_blend/pulse_cap
+            self._set_pulse_blend(1.0)
+            self._set_pulse_cap(3.0)
+            if self.real is not None:
+                self.real.pulse_reassert()
+            self.strips.pulse_reassert()
+        threading.Thread(target=_flash, daemon=True).start()
+
+    def _fire_pulse_soft(self, my_gen):
+        # A tempo-scaled ease-out: instant (capped) peak, then many steps easing back to the true
+        # color over almost the whole beat gap (see PULSE_DECAY_* above). Each step sets the live
+        # blend on every driver, then re-asserts their true target through the normal send path
+        # (see pulse_reassert() on each driver) — so any scene write landing between two of these
+        # steps automatically picks up whatever the current blend is too, instead of racing it.
         beat_s = max(0.05, self.tap.beat_seconds)
         decay_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_DECAY_FRACTION)
         n = self.PULSE_DECAY_STEPS
         ramp = [(decay_s * i / (n - 1), 1.0 - (1.0 - i / (n - 1)) ** 2) for i in range(n)]
-
-        # A ramp generation token: if this beat's ramp is still mid-flight when the NEXT beat
-        # fires (decay_s runs right up to the beat gap, so float jitter could overlap them), the
-        # newer ramp claims the token and the older one abandons its remaining steps instead of
-        # the two racing to set pulse_blend out of order.
-        self._pulse_gen += 1
-        my_gen = self._pulse_gen
 
         def _ramp():
             t0 = time.time()
@@ -8017,6 +8075,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "tempo_source": engine.tempo_source,
                     "audio_lock": engine.audio_tempo.locked,
                     "pulse_enabled": engine.pulse_enabled,
+                    "pulse_hard_enabled": engine.pulse_hard_enabled,
                     "silence_fallback_enabled": engine.silence_fallback_enabled,
                     "lights": engine.virtual.state(),
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
@@ -8115,7 +8174,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             # auto won't change scene/color a moment after the user just did. (Auto
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
             _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed", "/tempo_source", "/pulse",
-                             "/silence_fallback",
+                             "/pulse_hard", "/silence_fallback",
                              "/drift", "/brightness", "/highlight", "/settings", "/tapchase/")
             if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
                 engine.note_user_activity()
@@ -8167,6 +8226,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         engine.stop_pulse()
                     save_settings_keys(pulse_enabled=on)
                 self._json({"pulse_enabled": engine.pulse_enabled})
+            elif self.path == "/pulse_hard":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                on = bool(body.get("on"))
+                if on != engine.pulse_hard_enabled:
+                    engine.pulse_hard_enabled = on
+                    save_settings_keys(pulse_hard_enabled=on)
+                self._json({"pulse_hard_enabled": engine.pulse_hard_enabled})
             elif self.path == "/silence_fallback":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
@@ -8579,6 +8646,7 @@ def main():
         print("[pulse] Restoring Beat Light mode")
 
     engine.silence_fallback_enabled = bool(settings.get("silence_fallback_enabled", False))
+    engine.pulse_hard_enabled = bool(settings.get("pulse_hard_enabled", False))
 
     def _play_startup_disco():
         engine.set_scene("disco")

@@ -342,6 +342,60 @@
       color: #888;
       white-space: nowrap;
     }
+    /* Soft/Hard: off (soft) eases the beat flash back down over the beat gap with a capped
+       peak; on (hard) fires the old full-intensity peak as a single instant strobe. Only
+       meaningful with Beat Light on, so it's greyed out (but keeps its checked state) otherwise
+       — see applyState/setPulseEnabled. */
+    .pulse-hard-block {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+      flex-shrink: 0;
+      transition: opacity 0.15s;
+    }
+    .pulse-hard-block.disabled {
+      opacity: 0.35;
+      pointer-events: none;
+    }
+    .pulse-hard-toggle {
+      position: relative;
+      display: inline-block;
+      width: 30px;
+      height: 17px;
+      cursor: pointer;
+    }
+    .pulse-hard-toggle input { display: none; }
+    .pulse-hard-slider {
+      position: absolute;
+      inset: 0;
+      background: #222;
+      border-radius: 17px;
+      border: 1px solid #333;
+      transition: background 0.2s, border-color 0.2s;
+    }
+    .pulse-hard-slider::before {
+      content: '';
+      position: absolute;
+      width: 11px;
+      height: 11px;
+      left: 2px;
+      top: 2px;
+      background: #555;
+      border-radius: 50%;
+      transition: transform 0.2s, background 0.2s;
+    }
+    .pulse-hard-toggle input:checked + .pulse-hard-slider { background: #3a1a1a; border-color: #8a3a3a; }
+    .pulse-hard-toggle input:checked + .pulse-hard-slider::before {
+      transform: translateX(13px); background: #e06666;
+    }
+    .pulse-hard-label {
+      font-size: 6px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      color: #888;
+      white-space: nowrap;
+    }
     /* On Silence: falls back to the Pulse scene when Auto Tap loses a confirmed beat. Only
        meaningful with Auto Tap on, so it's greyed out and inert otherwise (see applyState). */
     .silence-fallback-block {
@@ -1499,6 +1553,13 @@
     <div class="speed-row">
       <span class="speed-label">speed</span>
       <div class="speed-btns" id="speed-btns"></div>
+      <div class="pulse-hard-block disabled" id="pulse-hard-block" title="Off: eased comedown. On: single full-intensity strobe, no decay">
+        <label class="pulse-hard-toggle">
+          <input type="checkbox" id="pulse-hard-toggle" onchange="setPulseHard(this.checked)">
+          <span class="pulse-hard-slider"></span>
+        </label>
+        <div class="pulse-hard-label">soft/hard</div>
+      </div>
       <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
         <label class="pulse-toggle">
           <input type="checkbox" id="pulse-toggle" onchange="setPulseEnabled(this.checked)">
@@ -2205,7 +2266,10 @@
       const { r, g, b } = l;
       el.classList.add('on');
       el.style.background = `rgb(${r},${g},${b})`;
-      el.style.boxShadow = _glowFor(r, g, b);
+      // Strip/multi-zone cells show their own 16-square color grid (.strip-grid) — an outer glow
+      // tinted from just the first segment's color would be misleading now that the grid shows
+      // every segment, so skip it there.
+      el.style.boxShadow = el.classList.contains('is-strip') ? 'none' : _glowFor(r, g, b);
       el.style.borderColor = 'transparent';
     }
   }
@@ -2334,6 +2398,12 @@
       pulseEnabled = data.pulse_enabled;
       const p = document.getElementById('pulse-toggle');
       if (p) p.checked = pulseEnabled;
+      document.getElementById('pulse-hard-block')?.classList.toggle('disabled', !pulseEnabled);
+    }
+    if (data.pulse_hard_enabled !== undefined && data.pulse_hard_enabled !== pulseHardEnabled) {
+      pulseHardEnabled = data.pulse_hard_enabled;
+      const ph = document.getElementById('pulse-hard-toggle');
+      if (ph) ph.checked = pulseHardEnabled;
     }
     // While auto is driving from the server, follow its color on the swatches so the
     // highlighted swatch matches what's actually playing.
@@ -2746,7 +2816,23 @@
   function setPulseEnabled(on) {
     pulseEnabled = on;
     document.getElementById('pulse-toggle').checked = on;
+    // Soft/hard only means anything while Beat Light is on — grey it out otherwise, but
+    // leave its checked state alone so the choice is preserved for next time.
+    document.getElementById('pulse-hard-block')?.classList.toggle('disabled', !on);
     fetch('/pulse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on }),
+    }).catch(() => {});
+  }
+
+  // ── Soft/Hard (Beat Light peak style) ───────────────────────────────
+  let pulseHardEnabled = false;   // mirrors the server's pulse_hard_enabled
+
+  function setPulseHard(on) {
+    pulseHardEnabled = on;
+    document.getElementById('pulse-hard-toggle').checked = on;
+    fetch('/pulse_hard', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ on }),
