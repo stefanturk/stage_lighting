@@ -3994,6 +3994,12 @@ class SceneEngine:
         self._strip_seg_outgoing = set()
         self._instant = instant   # hold/preview → scenes skip their entry roll-out
         self.current = name
+        if name == "off" and self.pulse_enabled:
+            # Off means "lights out" — Beat Light flashing on top of a dark stage makes no sense,
+            # so switching to Off also turns it off (toggle flips off in the UI, like the
+            # auto-disable-on-lock-loss path).
+            self.stop_pulse()
+            save_settings_keys(pulse_enabled=False)
         # Strip transition softness: the abrupt all-at-once scenes ease their strips over ~0.5s
         # (the flush loop ramps toward the buffer); everything else snaps. Hold/preview also snaps
         # so the held-color preview lands instantly. Set before the scene branches so the very first
