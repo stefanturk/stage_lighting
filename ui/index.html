@@ -1806,21 +1806,30 @@
     dot.appendChild(a);
   }
 
-  // Down/up-sample a strip's N segment colors to exactly `buckets` colors by averaging each
-  // bucket's segment range (N > buckets) or repeating segments across buckets (N < buckets).
+  // Down/up-sample a strip's N segment colors to exactly `buckets` colors. N <= buckets (the
+  // common case — 15 segments into 16 tiles) uses nearest-neighbor: averaging here would blend
+  // adjacent segments' colors together, which mushes patterns like Checkers' segment-by-segment
+  // alternation into a muddy wash instead of showing them. N > buckets still averages each
+  // bucket's (non-overlapping) segment range, since there's no way to show all of them individually.
   function _bucketStripColors(segs, buckets) {
     const n = segs.length;
     if (n === 0) return null;
     const out = [];
+    if (n <= buckets) {
+      for (let i = 0; i < buckets; i++) {
+        const c = segs[Math.floor(i * n / buckets)] || [0, 0, 0];
+        out.push([c[0], c[1], c[2]]);
+      }
+      return out;
+    }
     for (let i = 0; i < buckets; i++) {
-      const startF = i * n / buckets, endF = (i + 1) * n / buckets;
-      const s0 = Math.floor(startF), s1 = Math.min(n, Math.max(s0 + 1, Math.ceil(endF)));
+      const s0 = Math.floor(i * n / buckets), s1 = Math.max(s0 + 1, Math.floor((i + 1) * n / buckets));
       let r = 0, g = 0, b = 0, cnt = 0;
       for (let s = s0; s < s1; s++) {
         const c = segs[s] || [0, 0, 0];
         r += c[0]; g += c[1]; b += c[2]; cnt++;
       }
-      out.push(cnt ? [Math.round(r / cnt), Math.round(g / cnt), Math.round(b / cnt)] : [0, 0, 0]);
+      out.push([Math.round(r / cnt), Math.round(g / cnt), Math.round(b / cnt)]);
     }
     return out;
   }
