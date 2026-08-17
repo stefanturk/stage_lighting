@@ -1816,8 +1816,14 @@
     if (n === 0) return null;
     const out = [];
     if (n <= buckets) {
+      // Anchored nearest-neighbor: i=0 always lands on segment 0 and i=buckets-1 always lands on
+      // the real LAST segment (n-1) exactly, by construction — Math.floor(i*n/buckets) doesn't
+      // guarantee that (e.g. 15 segments into 16 tiles repeats segment 0 at both i=0 and i=1,
+      // which shifts everything after it by one and can misalign the far end of the strip too).
+      // Any repeated segment from N < buckets falls in the middle instead, never at either end.
       for (let i = 0; i < buckets; i++) {
-        const c = segs[Math.floor(i * n / buckets)] || [0, 0, 0];
+        const j = n > 1 ? Math.round(i * (n - 1) / (buckets - 1)) : 0;
+        const c = segs[j] || [0, 0, 0];
         out.push([c[0], c[1], c[2]]);
       }
       return out;
