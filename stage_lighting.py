@@ -412,7 +412,7 @@ class VirtualDriver:
         # scene writing concurrently during a flash is read back boosted consistently with
         # whatever's currently mid-ramp, rather than racing a separately-boosted cached copy.
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
-        self.pulse_cap = 3.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
     def set_all(self, r, g, b, on=True):
         with self._lock:
@@ -530,7 +530,7 @@ class GoveeDriver:
         # applies whatever pulse_blend currently is to this same true value).
         self._last_true = {}   # ip -> (r, g, b, on)
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
-        self.pulse_cap = 3.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
     @property
     def bulb_ips(self):
@@ -671,7 +671,7 @@ class StripDriver:
         self._last_t = {}      # ip -> monotonic time of last actual send
         self._razer_t = {}     # ip -> monotonic time razer activation was last sent
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
-        self.pulse_cap = 3.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
     def _send_razer(self, ip, pt_b64):
         msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
@@ -2051,6 +2051,7 @@ class SceneEngine:
         self._drift_thread = None
         self._gliding = False          # True while a drift→0 return-glide thread is running
         self._prev_staged = None
+        self._prev_live = None   # actual on-screen color (may be mid-drift) at the moment of change
         self._color_changed_at = None
         # Set on a discrete user/auto color change; a scene's maintenance loop sees it and
         # flows the new color in via the scene's own sequence (instead of an all-at-once
@@ -2292,6 +2293,7 @@ class SceneEngine:
         if self._gliding:
             self._stop_drift()
         self._prev_staged = self.staged_color
+        self._prev_live = self.live_color   # actual on-screen color right now (may be mid-drift)
         self._color_changed_at = time.time()
         self._color_dirty = True   # let the running scene flow the new color in via its sequence
         self.staged_color = (int(r), int(g), int(b))
@@ -3981,9 +3983,9 @@ class SceneEngine:
         # Strips: drop anything still in flight on the lag queue and restore with NO lag —
         # going off should be instant everywhere, and a pending step must not re-flash after.
         self._clear_strip_pulse_queue()
-        self._strip_pulse_now(blend=1.0, cap=3.0)
+        self._strip_pulse_now(blend=1.0, cap=5.0)
         self._set_pulse_blend(1.0, strips=False)   # defensive: don't leave any driver stuck mid-flash
-        self._set_pulse_cap(3.0, strips=False)     # defensive: don't leave any driver stuck uncapped
+        self._set_pulse_cap(5.0, strips=False)     # defensive: don't leave any driver stuck uncapped
         # ...and push the true colors back out now, so toggling Beat Light off mid-flash can't
         # leave a slow-writing scene's bulbs sitting boosted until their next natural write.
         if self.real is not None:
@@ -4129,13 +4131,13 @@ class SceneEngine:
             time.sleep(self.PULSE_HARD_HOLD_S)
             if my_gen != self._pulse_gen:
                 return   # superseded by the next beat — let it own pulse_blend/pulse_cap
-            self._set_pulse_cap(3.0, bulbs=False)          # strips release first...
+            self._set_pulse_cap(5.0, bulbs=False)          # strips release first...
             self._set_pulse_blend(1.0, bulbs=False, force=True)
             time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
             if my_gen != self._pulse_gen:
                 return
             self._set_pulse_blend(1.0, strips=False)       # ...bulbs (and the UI) hold longer
-            self._set_pulse_cap(3.0, strips=False)
+            self._set_pulse_cap(5.0, strips=False)
             if self.real is not None:
                 self.real.pulse_reassert(final=True)
         threading.Thread(target=_flash, daemon=True).start()
@@ -4217,7 +4219,12 @@ class SceneEngine:
                 self._exit_pulse_fallback()
             if bi != last_beat:
                 last_beat = bi
-                if self.current != "off" and self.pulse_enabled and not lost:
+                # Fire on every OTHER beat (bi is the absolute beat-grid index, so this stays
+                # in sync with the grid regardless of when Beat Light was toggled on/off).
+                # Strobe's own flash already conflicts visually with Beat Light's — skip firing
+                # while it's current (not a full disable: resumes instantly on any other scene).
+                if (bi % 2 == 0 and self.current not in ("off", "strobe")
+                        and self.pulse_enabled and not lost):
                     self._fire_pulse_flash()
             time.sleep(0.02)
 
@@ -5929,7 +5936,14 @@ class SceneEngine:
                 all_lights = _expand(dev_track)
                 n = len(all_lights)
                 period = 2 * n
-                bulb_sec = {idx: self._faded_complement((rv, gv, bv)) for idx in all_lights}
+                # Do NOT reset bulb_sec here: every slot is currently showing the OLD secondary
+                # (a full rollout+rollback just completed), and it must keep showing it until the
+                # NEW primary's own rollout physically sweeps that slot (line below, j < b_int) —
+                # not the instant this new cycle starts. setdefault only seeds slots with no entry
+                # yet; bulb_sec is keyed by physical light index, which _split_corner_track just
+                # reorders, so existing entries stay valid across the re-pick.
+                for idx in all_lights:
+                    bulb_sec.setdefault(idx, self._faded_complement((rv, gv, bv)))
                 cyc = pos_f % period
             prev_cyc = cyc
 
@@ -5964,20 +5978,26 @@ class SceneEngine:
 
     def _pulse_loop(self, r, g, b):
         # Authored so that through a FULL-range brightness window (bri_min=0, bri_max=1) the lights
-        # swing ~30%→80%. _bri_apply remaps the authored band [BRI_REF_MIN..1] onto [bri_min..bri_max],
-        # so at full range an authored v shows as (v-0.30)/0.70: 0.51→30%, 0.86→80%.
-        MIN_V = 0.51   # ~30% floor of the steady pulse oscillation at full range
-        MAX_V = 1.0    # full-brightness ceiling — pulse swings 30%→100% (the max fader caps it if you want less)
+        # swing 10%→40% — deliberately dimmer than every other scene. At the default window
+        # _bri_apply's bulb path is an identity map (BRI_REF_MIN=0.05, thumbs at 0/1), so the
+        # authored v IS the displayed percentage.
+        MIN_V = 0.10   # floor of the steady pulse oscillation at full range
+        MAX_V = 0.40   # ceiling of the steady pulse oscillation at full range
         n = self._n()
         phase = 0.0
         prev_t = time.time()
-        # Mid-scene color change: wash the new color across the lights (L/R) instead of flipping all
-        # at once. sweep_from is None except while such a wash is in flight.
-        order, sweep_from, sweep_t0 = list(range(n)), None, 0.0
-        def _begin_sweep(frm):
-            nonlocal order, sweep_from, sweep_t0
-            order = list(range(n))[::random.choice([1, -1])]
-            sweep_from, sweep_t0 = frm, time.time()
+        # Mid-scene color change: fade smoothly from whatever color is ACTUALLY on screen right now
+        # (which may be mid-drift, e.g. red drifted to blue) to the new color — every light moves
+        # together, no per-light stagger, since Pulse breathes in sync and has no spatial story to
+        # tell. cfade_from is None except while a fade is in flight. Two earlier attempts at this
+        # both anchored on self._prev_staged (the OLD AUTHORED primary, e.g. "red") instead of the
+        # actual live/drifted color ("blue") — so the fade visibly snapped BACK to red for an
+        # instant before easing to the new color. self._prev_live (set in _update_staged_color,
+        # captured before live_color is overwritten) is the fix: the true on-screen color.
+        cfade_from, cfade_t0 = None, 0.0
+        def _begin_fade(frm):
+            nonlocal cfade_from, cfade_t0
+            cfade_from, cfade_t0 = frm, time.time()
         # Cinematic entry: melt the prior stage into Pulse's phase-0 (full-bright) frame over ~2 beats,
         # like Ocean/Rainbow, instead of snapping the new color on. Honors hold/preview (_instant snaps).
         # _crossfade_in is bulb-only and BLOCKS for the full ~2 beats — a strip would otherwise sit
@@ -6014,7 +6034,7 @@ class SceneEngine:
             phase = (phase + (now - prev_t) / beat_s) % 1.0
             prev_t = now
             if self._color_dirty:
-                _begin_sweep(self._prev_staged or self.live_color)
+                _begin_fade(self._prev_live if self._prev_live is not None else self.live_color)
                 self._color_dirty = False
             rv, gv, bv = self.live_color
             # +cos so phase 0 starts at MAX and pulses down, not up from the floor — exactly where
@@ -6022,16 +6042,18 @@ class SceneEngine:
             # old post-fade "ease from incoming stage brightness" ramp predated the crossfade and
             # yanked brightness back down to a pre-fade snapshot — the startup glitch.)
             v = MIN_V + (MAX_V - MIN_V) * (0.5 + 0.5 * math.cos(2 * math.pi * phase))
-            if sweep_from is not None:
-                sweep_dur = max(0.25, self.tap.beat_seconds)
-                frac = min(1.0, (now - sweep_t0) / sweep_dur)
-                reached = set(order[: int(n * frac)])
-                fr, fg, fb = sweep_from
+            if cfade_from is not None:
+                fade_dur = max(0.25, beat_s)
+                frac = min(1.0, (now - cfade_t0) / fade_dur)
+                frac = frac * frac * (3 - 2 * frac)   # smoothstep — eases in/out instead of linear
+                fr, fg, fb = cfade_from
+                cr = fr + (rv - fr) * frac
+                cg = fg + (gv - fg) * frac
+                cb = fb + (bv - fb) * frac
                 for i in range(n):
-                    cr, cg, cb = (rv, gv, bv) if i in reached else (fr, fg, fb)
                     self._set_light(i, max(1, int(cr * v)), max(1, int(cg * v)), max(1, int(cb * v)))
                 if frac >= 1.0:
-                    sweep_from = None
+                    cfade_from = None
             else:
                 for i in range(n):
                     self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
