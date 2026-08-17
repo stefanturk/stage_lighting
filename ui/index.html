@@ -392,28 +392,6 @@
       gap: 6px;
       width: 100%;
     }
-    /* Apply + live row (sits just below swatches) */
-    .apply-row {
-      display: flex;
-      align-items: center;
-    }
-    /* Stretches to match swatch area; live is absolutely centered, arrow at far right */
-    .swatches-align {
-      flex: 1;
-      position: relative;
-      display: flex;
-      align-items: center;
-      justify-content: flex-end;
-    }
-    .live-mid {
-      position: absolute;
-      left: 50%;
-      transform: translateX(-50%);
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 2px;
-    }
     .colour-label {
       font-size: 7px;
       letter-spacing: 1px;
@@ -444,67 +422,6 @@
     .swatch.no-drift.selected {
       border-color: #2266cc;
     }
-    /* Apply button */
-    .apply-btn {
-      width: 30px;
-      height: 26px;
-      border-radius: 6px;
-      background: #111;
-      border: 1.5px solid #1e1e1e;
-      color: #aaa;
-      font-size: 14px;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-      -webkit-tap-highlight-color: transparent;
-      transition: background 0.1s, color 0.1s, border-color 0.1s;
-    }
-    .apply-btn:active { background: #222; color: #ccc; border-color: #444; }
-    /* Live toggle */
-    .live-block {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 2px;
-      flex-shrink: 0;
-    }
-    .live-toggle {
-      position: relative;
-      display: inline-block;
-      width: 44px;
-      height: 25px;
-      cursor: pointer;
-    }
-    .live-toggle input { display: none; }
-    .live-slider {
-      position: absolute;
-      inset: 0;
-      background: #1a1a1a;
-      border-radius: 25px;
-      border: 1px solid #2a2a2a;
-      transition: background 0.2s;
-    }
-    .live-slider::before {
-      content: '';
-      position: absolute;
-      width: 18px;
-      height: 18px;
-      left: 3px;
-      top: 3px;
-      background: #444;
-      border-radius: 50%;
-      transition: transform 0.2s, background 0.2s;
-    }
-    .live-toggle input:checked + .live-slider { background: #1a2a3a; border-color: #2a4a6a; }
-    .live-toggle input:checked + .live-slider::before { transform: translateX(19px); background: #44aaff; }
-    .live-label {
-      font-size: 6px;
-      letter-spacing: 1px;
-      color: #999;
-    }
-
     /* ── Drift row ── */
     .drift-row {
       display: flex;
@@ -1434,9 +1351,6 @@
          on-screen (the dead space between the knobs/buttons was pushing it off). */
       .right-col { gap: 2px; }
       .divider { margin: 0; }
-      /* The "update color" caption + apply arrow eat a whole row — slim them right down. */
-      .apply-row { min-height: 0; }
-      .apply-btn { width: 22px; height: 22px; line-height: 22px; font-size: 13px; }
 
       /* Scene grid: shorter rows, ~9% narrower columns (82px vs 90px) */
       .scenes {
@@ -1553,24 +1467,6 @@
       <div class="swatches" id="swatches"></div>
     </div>
 
-    <!-- Apply (far right under beige) + live (center under swatches) -->
-    <div class="apply-row">
-      <span class="colour-label">&nbsp;</span>
-      <div class="swatches-align">
-        <div class="live-mid">
-          <label class="live-toggle">
-            <input type="checkbox" id="live-toggle">
-            <span class="live-slider"></span>
-          </label>
-          <div class="live-label">live</div>
-        </div>
-        <div style="display:flex;flex-direction:column;align-items:center;gap:2px">
-          <div class="apply-btn" id="apply-btn" onclick="applyColor()" title="Apply now">→</div>
-          <div style="font-size:6px;letter-spacing:0.5px;color:#888;text-transform:lowercase;white-space:nowrap">update color</div>
-        </div>
-      </div>
-    </div>
-
     <div class="divider"></div>
 
     <!-- Drift slider -->
@@ -1585,6 +1481,13 @@
     <div class="speed-row">
       <span class="speed-label">speed</span>
       <div class="speed-btns" id="speed-btns"></div>
+      <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
+        <label class="pulse-toggle">
+          <input type="checkbox" id="pulse-toggle" onchange="setPulseEnabled(this.checked)">
+          <span class="pulse-slider"></span>
+        </label>
+        <div class="pulse-label">beat light</div>
+      </div>
     </div>
 
     <div class="divider"></div>
@@ -1604,12 +1507,12 @@
         </button>
       </div>
       <div class="tap-block">
-        <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
-          <label class="pulse-toggle">
-            <input type="checkbox" id="pulse-toggle" onchange="setPulseEnabled(this.checked)">
-            <span class="pulse-slider"></span>
+        <div class="silence-fallback-block disabled" id="silence-fallback-block" title="When Auto Tap loses the beat, fall back to the Pulse scene until a new tempo locks in">
+          <label class="silence-fallback-toggle">
+            <input type="checkbox" id="silence-fallback-toggle" onchange="setSilenceFallback(this.checked)">
+            <span class="silence-fallback-slider"></span>
           </label>
-          <div class="pulse-label">beat light</div>
+          <div class="silence-fallback-label">auto dim</div>
         </div>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
         <div class="audio-tempo-block" id="audio-tempo-block" title="Audio-sensed tempo (kick detector)">
@@ -1618,13 +1521,6 @@
             <span class="audio-tempo-slider"></span>
           </label>
           <div class="audio-tempo-label" id="audio-tempo-label">auto tap</div>
-        </div>
-        <div class="silence-fallback-block disabled" id="silence-fallback-block" title="When Auto Tap loses the beat, fall back to the Pulse scene until a new tempo locks in">
-          <label class="silence-fallback-toggle">
-            <input type="checkbox" id="silence-fallback-toggle" onchange="setSilenceFallback(this.checked)">
-            <span class="silence-fallback-slider"></span>
-          </label>
-          <div class="silence-fallback-label">on silence</div>
         </div>
         <button id="tap-btn" onclick="tap()">TAP</button>
       </div>
@@ -2066,8 +1962,8 @@
     if (_holdActive) {
       // Mid-hold: apply immediately to the held scene, as if the → button was hit.
       applyColor();
-    } else if (document.getElementById('live-toggle').checked) {
-      // Live ON: stage on server now; loops pick up at their next cycle boundary
+    } else {
+      // Live is always on: stage on server now; loops pick up at their next cycle boundary
       fetch('/color', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2075,7 +1971,6 @@
       }).catch(() => {});
       setAppliedSwatch(idx);
     }
-    // Live OFF: color is local only until the next scene tap
   }
 
   async function applyColor() {
@@ -3761,15 +3656,6 @@
   buildScenes();
   document.getElementById('btn-off')?.classList.add('active');
   applyNoDriftState(PRESETS[selectedSwatch]);
-  // Restore the Live toggle from last session and persist any change.
-  (function initLiveToggle() {
-    const lt = document.getElementById('live-toggle');
-    if (!lt) return;
-    lt.checked = localStorage.getItem('liveMode') === '1';
-    lt.addEventListener('change', () => {
-      localStorage.setItem('liveMode', lt.checked ? '1' : '0');
-    });
-  })();
   // Self-scheduling poll at a fixed ~30 Hz (_pollIntervalMs); the server caps the real animation
   // rate (target_fps), so polling faster just re-fetches the same frame (diffing skips it). Always
   // re-arms in a finally so a transient fetch error can't stop the loop.
