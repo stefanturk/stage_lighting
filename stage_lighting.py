@@ -6544,9 +6544,14 @@ class SceneEngine:
             col_step_beats, col_k = self._cascade_plan(C, self._rollout_step_beats())
             col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
 
-            def paint(stp, cascade=False):
+            def paint(stp, cascade=False, dim_color=None):
                 rr, gg, bb = (self.staged_color if cascade else self.live_color)
-                dr, dg, db = max(1, int(rr * 0.30)), max(1, int(gg * 0.30)), max(1, int(bb * 0.30))
+                # A mid-scene color change holds the OLD color on the dim ("secondary") band for
+                # this one step while the bright ("primary") band already shows the new color —
+                # so the new color visibly takes over a full band before it rolls to the other,
+                # instead of both bands snapping together. See _color_dirty handling below.
+                ddr, ddg, ddb = dim_color if dim_color is not None else (rr, gg, bb)
+                dr, dg, db = max(1, int(ddr * 0.30)), max(1, int(ddg * 0.30)), max(1, int(ddb * 0.30))
                 for ci in range(C):
                     for ri, row in enumerate(rows):
                         if ci < len(row):
@@ -6564,7 +6569,11 @@ class SceneEngine:
             while not self._stop.is_set() and self._is_current():
                 speed = self.scene_speeds.get('shift', 1)
                 step += 1
-                paint(step)
+                dim_color = None
+                if self._color_dirty:
+                    dim_color = self._prev_staged or self.live_color
+                    self._color_dirty = False
+                paint(step, dim_color=dim_color)
                 # Size-aware: stripes slide faster as the grid grows (power-of-2 tier), floored so a
                 # huge grid never outruns the send cap. ≤15 columns → unchanged.
                 self._next_beat_wait(max(0.03,
@@ -6591,7 +6600,14 @@ class SceneEngine:
                 self._entry_wait(col_step_t)
             while not self._stop.is_set() and self._is_current():
                 r, g, b = self.live_color
-                dr, dg, db = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))
+                # Hold the OLD color on the dim band for one step after a mid-scene color change —
+                # see the matching comment in the multi-row paint() above.
+                if self._color_dirty:
+                    dr0, dg0, db0 = self._prev_staged or self.live_color
+                    self._color_dirty = False
+                else:
+                    dr0, dg0, db0 = r, g, b
+                dr, dg, db = max(1, int(dr0 * 0.30)), max(1, int(dg0 * 0.30)), max(1, int(db0 * 0.30))
                 speed = self.scene_speeds.get('shift', 1)
                 step += 1
                 # (ci + step) % 2 always gives clean alternation regardless of column count
@@ -6618,7 +6634,14 @@ class SceneEngine:
                 self._entry_wait(col_step_t)
             while not self._stop.is_set() and self._is_current():
                 r, g, b = self.live_color
-                dr, dg, db = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))
+                # Hold the OLD color on the dim band for one step after a mid-scene color change —
+                # see the matching comment in the multi-row paint() above.
+                if self._color_dirty:
+                    dr0, dg0, db0 = self._prev_staged or self.live_color
+                    self._color_dirty = False
+                else:
+                    dr0, dg0, db0 = r, g, b
+                dr, dg, db = max(1, int(dr0 * 0.30)), max(1, int(dg0 * 0.30)), max(1, int(db0 * 0.30))
                 speed = self.scene_speeds.get('shift', 1)
                 step += 1
                 for i in range(n):
