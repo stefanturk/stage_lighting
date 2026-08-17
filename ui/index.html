@@ -210,6 +210,11 @@
       cursor: pointer;
       -webkit-tap-highlight-color: transparent;
     }
+    #tap-btn.auto-locked {
+      opacity: 0.35;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
     .bpm-display {
       font-size: 11px;
       font-variant-numeric: tabular-nums;
@@ -272,6 +277,7 @@
       letter-spacing: 1px;
       text-transform: lowercase;
       color: #888;
+      white-space: nowrap;
     }
     .pulse-block {
       display: flex;
@@ -316,6 +322,7 @@
       letter-spacing: 1px;
       text-transform: lowercase;
       color: #888;
+      white-space: nowrap;
     }
 
 
@@ -619,6 +626,7 @@
       font-size: 7px;
       letter-spacing: 1px;
       color: #aaa;
+      white-space: nowrap;
     }
 
     /* ── Scene grid ── */
@@ -1544,7 +1552,7 @@
           <input type="checkbox" id="auto-toggle" onchange="setAutoMode(this.checked)">
           <span class="auto-slider"></span>
         </label>
-        <div class="auto-label">auto</div>
+        <div class="auto-label">auto scene</div>
       </div>
     </div>
 
@@ -1565,20 +1573,20 @@
         </button>
       </div>
       <div class="tap-block">
+        <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
+          <label class="pulse-toggle">
+            <input type="checkbox" id="pulse-toggle" onchange="setPulseEnabled(this.checked)">
+            <span class="pulse-slider"></span>
+          </label>
+          <div class="pulse-label">beat light</div>
+        </div>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
         <div class="audio-tempo-block" id="audio-tempo-block" title="Audio-sensed tempo (kick detector)">
           <label class="audio-tempo-toggle">
             <input type="checkbox" id="audio-tempo-toggle" onchange="setTempoSource(this.checked)">
             <span class="audio-tempo-slider"></span>
           </label>
-          <div class="audio-tempo-label" id="audio-tempo-label">auto</div>
-        </div>
-        <div class="pulse-block" id="pulse-block" title="Flash all lights on beat 1 of every bar">
-          <label class="pulse-toggle">
-            <input type="checkbox" id="pulse-toggle" onchange="setPulseEnabled(this.checked)">
-            <span class="pulse-slider"></span>
-          </label>
-          <div class="pulse-label">pulse</div>
+          <div class="audio-tempo-label" id="audio-tempo-label">auto tap</div>
         </div>
         <button id="tap-btn" onclick="tap()">TAP</button>
       </div>
@@ -2277,7 +2285,9 @@
       if (t) t.checked = tempoSource === 'audio';
     }
     if (data.audio_lock !== undefined) {
-      document.getElementById('audio-tempo-block')?.classList.toggle('locked', !!data.audio_lock);
+      audioLocked = !!data.audio_lock;
+      document.getElementById('audio-tempo-block')?.classList.toggle('locked', audioLocked);
+      document.getElementById('tap-btn')?.classList.toggle('auto-locked', audioLocked);
     }
     if (data.pulse_enabled !== undefined && data.pulse_enabled !== pulseEnabled) {
       pulseEnabled = data.pulse_enabled;
@@ -2436,6 +2446,7 @@
   }
 
   async function tap() {
+    if (audioLocked) return;   // auto tap has a confirmed lock — manual taps would fight it
     phaseOrigin = Date.now() / 1000; // snap beat phase to this tap immediately
     try {
       const data = await fetch('/tap', { method: 'POST' }).then(r => r.json());
@@ -2671,11 +2682,14 @@
 
   // ── Audio tempo (server-side kick detector driving BPM) ──────────────
   let tempoSource = 'manual';   // mirrors the server's tempo_source (synced in applyState)
+  let audioLocked = false;      // mirrors the server's audio_lock — true greys out manual TAP
 
   function setTempoSource(on) {
     tempoSource = on ? 'audio' : 'manual';
     document.getElementById('audio-tempo-toggle').checked = on;
     document.getElementById('audio-tempo-block')?.classList.remove('locked');
+    audioLocked = false;   // turning it off (or re-arming) always drops any prior lock immediately
+    document.getElementById('tap-btn')?.classList.remove('auto-locked');
     fetch('/tempo_source', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2683,7 +2697,7 @@
     }).catch(() => {});
   }
 
-  // ── Downbeat pulse (server-side flash on beat 1 of every bar) ─────────
+  // ── Beat Light (server-side flash on every beat) ───────────────────────
   let pulseEnabled = false;   // mirrors the server's pulse_enabled (synced in applyState)
 
   function setPulseEnabled(on) {

@@ -407,23 +407,11 @@ class VirtualDriver:
     def __init__(self, n=4):
         self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
         self._lock = threading.Lock()
-
-    def flash_boost(self, factor):
-        """Downbeat pulse: scale every currently-lit light's RGB by `factor` (clamped to 255),
-        then send it as the new state. factor=1.0 restores the true (unboosted) values exactly,
-        so a full ramp down-to-1.0 leaves .state() reading back what the scene actually set —
-        callers that treat .state() as ground truth (e.g. crossfade `prev` snapshots) never see
-        drift from repeated pulses."""
-        with self._lock:
-            boosted = []
-            for d in self._lights:
-                if d["on"] and factor != 1.0:
-                    boosted.append({"r": min(255, int(d["r"] * factor)),
-                                     "g": min(255, int(d["g"] * factor)),
-                                     "b": min(255, int(d["b"] * factor)), "on": True})
-                else:
-                    boosted.append(dict(d))
-            self._lights = boosted
+        # Beat Light: self._lights always holds the TRUE color (set_all/set_light/apply_frame are
+        # untouched by pulsing). .state() applies pulse_blend live at read time instead — so a
+        # scene writing concurrently during a flash is read back boosted consistently with
+        # whatever's currently mid-ramp, rather than racing a separately-boosted cached copy.
+        self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
 
     def set_all(self, r, g, b, on=True):
         with self._lock:
@@ -445,7 +433,41 @@ class VirtualDriver:
 
     def state(self):
         with self._lock:
-            return list(self._lights)
+            if self.pulse_blend == 1.0:
+                return list(self._lights)
+            out = []
+            for d in self._lights:
+                if d["on"]:
+                    orig = (d["r"], d["g"], d["b"])
+                    r, g, b = _pulse_blend(orig, _pulse_peak(*orig), self.pulse_blend)
+                    out.append({"r": r, "g": g, "b": b, "on": True})
+                else:
+                    out.append(dict(d))
+            return out
+
+
+def _pulse_peak(r, g, b):
+    """Downbeat pulse peak: scale (r,g,b) up so its brightest channel hits 255, preserving hue —
+    an actual "snap to full brightness", not a fixed multiply. A fixed factor (e.g. x1.7) barely
+    moves an already-bright pixel and clips unevenly across channels for saturated colors; scaling
+    to the pixel's own headroom makes every lit pixel hit true full brightness at the peak (a
+    pixel already at max channel 255 is returned unchanged — physically can't go brighter). Near-
+    black is also passed through unboosted (threshold 2, not 0) — GoveeDriver stores "off" bulbs
+    as (1,1,1), not (0,0,0), and normalizing THAT to max would flash every off bulb full white."""
+    mx = max(r, g, b)
+    if mx <= 2:
+        return (r, g, b)
+    scale = 255.0 / mx
+    return (r * scale, g * scale, b * scale)
+
+
+def _pulse_blend(orig, peak, blend):
+    """Interpolate from `peak` (blend=0, the flash) back down to `orig` (blend=1, the scene's
+    true color), clamped/rounded to int RGB."""
+    r = peak[0] * (1 - blend) + orig[0] * blend
+    g = peak[1] * (1 - blend) + orig[1] * blend
+    b = peak[2] * (1 - blend) + orig[2] * blend
+    return (min(255, max(0, int(r))), min(255, max(0, int(g))), min(255, max(0, int(b))))
 
 
 def _sendto_safe(sock, pkt, ip, port, kind):
@@ -479,8 +501,16 @@ class GoveeDriver:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.min_send_s = type(self).MIN_SEND_S
         # Dirty-tracking: skip a send when the bulb is already at that color.
-        self._last = {}     # ip -> (r, g, b) last actually sent
+        self._last = {}     # ip -> (r, g, b) last actually TRANSMITTED (post pulse_blend)
         self._last_t = {}   # ip -> monotonic time of last send
+        # Beat Light: the last TRUE color requested by a caller (scene code or a pulse reassert),
+        # before any pulse_blend transform. Kept separate from self._last (which holds whatever
+        # was actually put on the wire) so a pulse ramp always re-derives its flash from the real
+        # target — never from its own previous boosted output, and never stomped by a scene's
+        # concurrent write landing between two ramp ticks (both paths go through _send_ip, which
+        # applies whatever pulse_blend currently is to this same true value).
+        self._last_true = {}   # ip -> (r, g, b, on)
+        self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
 
     @property
     def bulb_ips(self):
@@ -496,8 +526,11 @@ class GoveeDriver:
         """Unicast one bulb, skipping redundant sends. Caller must hold self._lock."""
         if ip is None:
             return
+        self._last_true[ip] = (r, g, b, on)
         if not on:
             r, g, b = 1, 1, 1
+        elif self.pulse_blend != 1.0:
+            r, g, b = _pulse_blend((r, g, b), _pulse_peak(r, g, b), self.pulse_blend)
         r, g, b = int(r), int(g), int(b)
         now = time.monotonic()
         if not force:
@@ -542,23 +575,17 @@ class GoveeDriver:
         with self._lock:
             self._send_ip(self._ips[index], r, g, b, on, force)
 
-    def flash_boost(self, factor):
-        """Downbeat pulse: re-send every bulb's last-known color scaled by `factor` (clamped to
-        255). Reads off self._last (the actual last-commanded color, not whatever a scene last
-        *tried* to send — same value KEEPALIVE_S resends use), so this works no matter which scene
-        is active and needs no cooperation from scene code. A near-black (1,1,1) "off" bulb only
-        moves to ~(factor,factor,factor) — negligible, so off bulbs don't visibly flash."""
+    def pulse_reassert(self):
+        """Beat Light: re-send every bulb's TRUE target (self._last_true) through the normal send
+        path, so it picks up whatever self.pulse_blend currently is. Not a boost-and-cache of its
+        own — a scene writing concurrently between two calls to this always lands under the same
+        live blend instead of racing a stale boosted snapshot (that race was the original cause of
+        the strobe: a scene's true-color write landing between two forced boosted resends)."""
         with self._lock:
-            for ip in self.bulb_ips:
-                last = self._last.get(ip)
-                if last is None:
+            for ip, (r, g, b, on) in list(self._last_true.items()):
+                if ip not in self._ips:
                     continue
-                r, g, b = last
-                if factor != 1.0:
-                    r = min(255, int(r * factor))
-                    g = min(255, int(g * factor))
-                    b = min(255, int(b * factor))
-                self._send_ip(ip, r, g, b, True, force=True)
+                self._send_ip(ip, r, g, b, on, force=True)
 
 
 class StripDriver:
@@ -591,10 +618,17 @@ class StripDriver:
     def __init__(self):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._lock = threading.Lock()
-        self._last_frame = {}  # ip -> [(r,g,b) per segment] last razer frame sent
-        self._last_fill = {}   # ip -> (r,g,b,on) last whole-device color
+        # Both caches hold the TRUE requested target (pre pulse_blend transform), not whatever was
+        # actually transmitted — dirty-tracking compares against the true target (so a scene
+        # repeating the same true color still dedupes normally), and Beat Light's pulse_reassert()
+        # re-sends from these so it always re-derives from the real target, never from its own
+        # previous boosted output, and is never stomped by a scene's concurrent write (both paths
+        # go through fill()/frame(), which apply whatever pulse_blend currently is).
+        self._last_frame = {}  # ip -> [(r,g,b) per segment] last razer frame requested
+        self._last_fill = {}   # ip -> (r,g,b,on) last whole-device color requested
         self._last_t = {}      # ip -> monotonic time of last actual send
         self._razer_t = {}     # ip -> monotonic time razer activation was last sent
+        self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
 
     def _send_razer(self, ip, pt_b64):
         msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
@@ -629,11 +663,15 @@ class StripDriver:
                     return
                 if not same and since < self.MIN_SEND_S:
                     return
+            sr, sg, sb = (r, g, b)
+            if on and self.pulse_blend != 1.0:
+                sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b), self.pulse_blend)
             pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
-                "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0}}}).encode()
+                "color": {"r": int(sr), "g": int(sg), "b": int(sb)},
+                "colorTemInKelvin": 0}}}).encode()
             if not _sendto_safe(self._sock, pkt, ip, self.PORT, "colorwc"):
                 return
-            self._last_fill[ip] = (r, g, b, on)
+            self._last_fill[ip] = (r, g, b, on)   # true target — see __init__ note
             self._last_frame.pop(ip, None)   # a whole-device fill invalidates the frame cache
             self._last_t[ip] = now
 
@@ -664,8 +702,12 @@ class StripDriver:
             since = now - self._last_t.get(ip, 0.0)
             if not force and same and since < self.KEEPALIVE_S:
                 return 0
-            self._send_razer(ip, base64.b64encode(self.frame_packet(colors)).decode())
-            self._last_frame[ip] = colors
+            send_colors = colors
+            if self.pulse_blend != 1.0:
+                send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b), self.pulse_blend)
+                               for (r, g, b) in colors]
+            self._send_razer(ip, base64.b64encode(self.frame_packet(send_colors)).decode())
+            self._last_frame[ip] = colors   # true target — see __init__ note
             self._last_fill[ip] = None   # a razer frame invalidates the whole-device cache
             self._last_t[ip] = now
         return 1
@@ -701,31 +743,19 @@ class StripDriver:
             self._last_fill.pop(ip, None)
             self._last_t.pop(ip, None)
 
-    def flash_boost(self, factor):
-        """Downbeat pulse: re-send every strip's last-known state (per-segment razer frame or
-        whole-device fill, whichever it's actually showing) scaled by `factor` (clamped to 255).
-        factor=1.0 re-sends the true unboosted state, so a ramp down-to-1.0 leaves the dirty
-        caches holding exactly what the scene actually set — no drift across repeated pulses."""
-        frame_ips = list(self._last_frame.keys())
-        fill_ips = list(self._last_fill.keys())
-        for ip in frame_ips:
-            colors = self._last_frame.get(ip)
-            if not colors:
-                continue
-            boosted = colors if factor == 1.0 else [
-                (min(255, int(r * factor)), min(255, int(g * factor)), min(255, int(b * factor)))
-                for (r, g, b) in colors]
-            self.frame(ip, boosted, force=True)
-        for ip in fill_ips:
-            last = self._last_fill.get(ip)
-            if not last:
-                continue
-            r, g, b, on = last
-            if not on:
-                continue
-            if factor != 1.0:
-                r, g, b = min(255, int(r * factor)), min(255, int(g * factor)), min(255, int(b * factor))
-            self.fill(ip, r, g, b, True, force=True)
+    def pulse_reassert(self):
+        """Beat Light: re-send every strip's TRUE target (self._last_frame / self._last_fill,
+        whichever is currently live for that ip — see __init__ note) through the normal send path,
+        so it picks up whatever self.pulse_blend currently is. Not a boost-and-cache of its own —
+        a scene writing concurrently between two calls to this always lands under the same live
+        blend instead of racing a stale boosted snapshot."""
+        for ip, colors in list(self._last_frame.items()):
+            if colors:
+                self.frame(ip, colors, force=True)
+        for ip, last in list(self._last_fill.items()):
+            if last:
+                r, g, b, on = last
+                self.fill(ip, r, g, b, on, force=True)
 
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
@@ -2167,11 +2197,12 @@ class SceneEngine:
         self.tempo_source = "manual"   # "manual" | "audio"
         self.audio_tempo = AudioTempoDetector(tap, self)
 
-        # Downbeat pulse ("Pulse" toggle): a brightness-only flash on beat 1 of every 4, layered on
-        # top of whatever scene is currently showing — see _beat_pulse_loop/flash_boost. Orthogonal
+        # Beat Light ("Beat Light" toggle): a brightness-only flash on every beat, layered on top
+        # of whatever scene is currently showing — see _beat_pulse_loop/flash_boost. Orthogonal
         # to tempo_source: works with manual tap-tempo or audio tempo, whichever is driving bpm.
         self.pulse_enabled = False
         self._pulse_thread = None
+        self._pulse_gen = 0   # ramp-generation token — see _fire_pulse_flash
 
     def _update_staged_color(self, r, g, b):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
@@ -3800,10 +3831,21 @@ class SceneEngine:
                 break  # tap tempo changed — re-align on next iteration
             self._stop.wait(min(0.05, deadline - time.time()))
 
-    # Downbeat pulse ("Pulse" toggle) — brightness-only flash on beat 1 of 4, independent of
-    # whichever scene thread is running. See flash_boost() on each driver for how the flash is
-    # composited on top of the scene's own output without the scene needing to cooperate.
-    PULSE_RAMP = ((0.0, 1.6), (0.07, 1.3), (0.16, 1.0))  # (delay_s, brightness factor)
+    # Beat Light ("Beat Light" toggle) — brightness-only flash on every beat, independent of
+    # whichever scene thread is running. Composited via each driver's live .pulse_blend + a
+    # pulse_reassert() call — NOT by snapshotting-and-resending our own boosted copy, which raced
+    # against the scene's own concurrent writes (a scene's true-color write landing between two
+    # of our timed resends looked identical to the wire as a strobe, since neither side knew about
+    # the other). blend=0 is the flash PEAK (every lit pixel snapped to full brightness via
+    # _pulse_peak, not multiplied — a fixed multiply barely moves an already-bright pixel and
+    # clips unevenly for saturated colors), blend=1 is back to the scene's true color.
+    # Decay duration tracks the current beat interval (see _fire_pulse_flash) rather than a fixed
+    # length — it fills almost the entire gap between beats, so a pixel only reaches its true
+    # color right as the NEXT beat's peak hits, maximizing dynamic range at every tempo instead of
+    # settling early and sitting flat until the next hit.
+    PULSE_DECAY_FRACTION = 0.92   # of beat_seconds — margin avoids racing the next beat's peak
+    PULSE_DECAY_MIN_S = 0.05
+    PULSE_DECAY_STEPS = 10
 
     def start_pulse(self):
         if self.pulse_enabled:
@@ -3814,33 +3856,59 @@ class SceneEngine:
 
     def stop_pulse(self):
         self.pulse_enabled = False
+        self._set_pulse_blend(1.0)   # defensive: don't leave any driver stuck mid-flash
+
+    def _set_pulse_blend(self, blend):
+        if self.real is not None:
+            self.real.pulse_blend = blend
+        self.strips.pulse_blend = blend
+        self.virtual.pulse_blend = blend
 
     def _fire_pulse_flash(self):
+        # A tempo-scaled ease-out: instant peak, then many steps easing back to the true color
+        # over almost the whole beat gap (see PULSE_DECAY_* above). Each step sets the live blend
+        # on every driver, then re-asserts their true target through the normal send path (see
+        # pulse_reassert() on each driver) — so any scene write landing between two of these steps
+        # automatically picks up whatever the current blend is too, instead of racing it.
+        beat_s = max(0.05, self.tap.beat_seconds)
+        decay_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_DECAY_FRACTION)
+        n = self.PULSE_DECAY_STEPS
+        ramp = [(decay_s * i / (n - 1), 1.0 - (1.0 - i / (n - 1)) ** 2) for i in range(n)]
+
+        # A ramp generation token: if this beat's ramp is still mid-flight when the NEXT beat
+        # fires (decay_s runs right up to the beat gap, so float jitter could overlap them), the
+        # newer ramp claims the token and the older one abandons its remaining steps instead of
+        # the two racing to set pulse_blend out of order.
+        self._pulse_gen += 1
+        my_gen = self._pulse_gen
+
         def _ramp():
             t0 = time.time()
-            for delay, factor in self.PULSE_RAMP:
+            for delay, blend in ramp:
                 wait = t0 + delay - time.time()
                 if wait > 0:
                     time.sleep(wait)
                 if not self.pulse_enabled:
+                    self._set_pulse_blend(1.0)
                     return
+                if my_gen != self._pulse_gen:
+                    return   # superseded by the next beat's ramp — let it own pulse_blend
+                self._set_pulse_blend(blend)
                 if self.real is not None:
-                    self.real.flash_boost(factor)
-                self.strips.flash_boost(factor)
-                self.virtual.flash_boost(factor)
+                    self.real.pulse_reassert()
+                self.strips.pulse_reassert()
+                # VirtualDriver needs no reassert — .state() applies pulse_blend live at read time.
         threading.Thread(target=_ramp, daemon=True).start()
 
     def _beat_pulse_loop(self):
-        last_bar = None
+        last_beat = None
         while self.pulse_enabled:
             beat_s = max(0.05, self.tap.beat_seconds)
             bi = self._beat_index(beat_s)
-            if bi % 4 == 0:
-                bar = bi // 4
-                if bar != last_bar:
-                    last_bar = bar
-                    if self.current != "off":
-                        self._fire_pulse_flash()
+            if bi != last_beat:
+                last_beat = bi
+                if self.current != "off":
+                    self._fire_pulse_flash()
             time.sleep(0.02)
 
     def set_scene(self, name, instant=False):
@@ -8391,7 +8459,7 @@ def main():
 
     if bool(settings.get("pulse_enabled", False)):
         engine.start_pulse()
-        print("[pulse] Restoring downbeat pulse mode")
+        print("[pulse] Restoring Beat Light mode")
 
     def _play_startup_disco():
         engine.set_scene("disco")
