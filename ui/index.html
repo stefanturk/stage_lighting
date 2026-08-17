@@ -173,18 +173,23 @@
       z-index: 3;
     }
     /* Overlays the strip square with up to 16 sub-cells, one per (bucketed) segment. Sits above the
-       cell's own flat background/glow, below the arrow. A light blur softens the tile edges into a
-       gradient rather than a hard checkerboard. */
-    .strip-grid {
+       cell's own flat background/glow, below the arrow. .strip-grid-wrap clips to the cell's shape;
+       .strip-grid itself overhangs the wrap (inset < 0) so the heavy blur has real color to pull in
+       from past the edges instead of fading to transparent there, then gets clipped back by the wrap. */
+    .strip-grid-wrap {
       position: absolute;
       inset: 0;
+      border-radius: inherit;
+      overflow: hidden;
+      z-index: 1;
+    }
+    .strip-grid {
+      position: absolute;
+      inset: -25%;
       display: grid;
       grid-template-columns: repeat(4, 1fr);
       grid-template-rows: repeat(4, 1fr);
-      border-radius: inherit;
-      overflow: hidden;
-      filter: blur(1.4px);
-      z-index: 1;
+      filter: blur(5px);
     }
     .strip-grid-cell { width: 100%; height: 100%; }
     .light.cz-top::before    { border-top-width: 2px; }
@@ -1788,6 +1793,10 @@
     dot.classList.add('is-strip');
     // 16 sub-cells tiled from the strip's actual per-segment colors (bucketed/repeated to fit) —
     // shows there's more going on in there than one flat color, without drawing all N segments.
+    // The grid itself overhangs its wrapper (inset < 0) so a heavy blur has real content to pull
+    // from at the edges instead of fading to transparent; the wrapper clips it back to the cell.
+    const wrap = document.createElement('div');
+    wrap.className = 'strip-grid-wrap';
     const grid = document.createElement('div');
     grid.className = 'strip-grid';
     const cells = [];
@@ -1797,7 +1806,8 @@
       grid.appendChild(c);
       cells.push(c);
     }
-    dot.appendChild(grid);
+    wrap.appendChild(grid);
+    dot.appendChild(wrap);
     stripGridEls[idx] = cells;
     const a = document.createElement('span');
     a.className = 'strip-arrow';
