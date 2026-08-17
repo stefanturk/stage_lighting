@@ -273,6 +273,50 @@
       text-transform: lowercase;
       color: #888;
     }
+    .pulse-block {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+      flex-shrink: 0;
+    }
+    .pulse-toggle {
+      position: relative;
+      display: inline-block;
+      width: 30px;
+      height: 17px;
+      cursor: pointer;
+    }
+    .pulse-toggle input { display: none; }
+    .pulse-slider {
+      position: absolute;
+      inset: 0;
+      background: #222;
+      border-radius: 17px;
+      border: 1px solid #333;
+      transition: background 0.2s, border-color 0.2s;
+    }
+    .pulse-slider::before {
+      content: '';
+      position: absolute;
+      width: 11px;
+      height: 11px;
+      left: 2px;
+      top: 2px;
+      background: #555;
+      border-radius: 50%;
+      transition: transform 0.2s, background 0.2s;
+    }
+    .pulse-toggle input:checked + .pulse-slider { background: #2e1a3a; border-color: #6a3a8a; }
+    .pulse-toggle input:checked + .pulse-slider::before {
+      transform: translateX(13px); background: #b866e0;
+    }
+    .pulse-label {
+      font-size: 6px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      color: #888;
+    }
 
 
     /* ── Divider ── */
@@ -1527,7 +1571,14 @@
             <input type="checkbox" id="audio-tempo-toggle" onchange="setTempoSource(this.checked)">
             <span class="audio-tempo-slider"></span>
           </label>
-          <div class="audio-tempo-label" id="audio-tempo-label">audio</div>
+          <div class="audio-tempo-label" id="audio-tempo-label">auto</div>
+        </div>
+        <div class="pulse-block" id="pulse-block" title="Flash all lights on beat 1 of every bar">
+          <label class="pulse-toggle">
+            <input type="checkbox" id="pulse-toggle" onchange="setPulseEnabled(this.checked)">
+            <span class="pulse-slider"></span>
+          </label>
+          <div class="pulse-label">pulse</div>
         </div>
         <button id="tap-btn" onclick="tap()">TAP</button>
       </div>
@@ -2228,6 +2279,11 @@
     if (data.audio_lock !== undefined) {
       document.getElementById('audio-tempo-block')?.classList.toggle('locked', !!data.audio_lock);
     }
+    if (data.pulse_enabled !== undefined && data.pulse_enabled !== pulseEnabled) {
+      pulseEnabled = data.pulse_enabled;
+      const p = document.getElementById('pulse-toggle');
+      if (p) p.checked = pulseEnabled;
+    }
     // While auto is driving from the server, follow its color on the swatches so the
     // highlighted swatch matches what's actually playing.
     if (autoMode && data.staged_color !== undefined) {
@@ -2624,6 +2680,19 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode: tempoSource }),
+    }).catch(() => {});
+  }
+
+  // ── Downbeat pulse (server-side flash on beat 1 of every bar) ─────────
+  let pulseEnabled = false;   // mirrors the server's pulse_enabled (synced in applyState)
+
+  function setPulseEnabled(on) {
+    pulseEnabled = on;
+    document.getElementById('pulse-toggle').checked = on;
+    fetch('/pulse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on }),
     }).catch(() => {});
   }
 

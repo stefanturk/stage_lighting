@@ -408,6 +408,23 @@ class VirtualDriver:
         self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
         self._lock = threading.Lock()
 
+    def flash_boost(self, factor):
+        """Downbeat pulse: scale every currently-lit light's RGB by `factor` (clamped to 255),
+        then send it as the new state. factor=1.0 restores the true (unboosted) values exactly,
+        so a full ramp down-to-1.0 leaves .state() reading back what the scene actually set —
+        callers that treat .state() as ground truth (e.g. crossfade `prev` snapshots) never see
+        drift from repeated pulses."""
+        with self._lock:
+            boosted = []
+            for d in self._lights:
+                if d["on"] and factor != 1.0:
+                    boosted.append({"r": min(255, int(d["r"] * factor)),
+                                     "g": min(255, int(d["g"] * factor)),
+                                     "b": min(255, int(d["b"] * factor)), "on": True})
+                else:
+                    boosted.append(dict(d))
+            self._lights = boosted
+
     def set_all(self, r, g, b, on=True):
         with self._lock:
             self._lights = [{"r": r, "g": g, "b": b, "on": on}] * len(self._lights)
@@ -524,6 +541,24 @@ class GoveeDriver:
             return
         with self._lock:
             self._send_ip(self._ips[index], r, g, b, on, force)
+
+    def flash_boost(self, factor):
+        """Downbeat pulse: re-send every bulb's last-known color scaled by `factor` (clamped to
+        255). Reads off self._last (the actual last-commanded color, not whatever a scene last
+        *tried* to send — same value KEEPALIVE_S resends use), so this works no matter which scene
+        is active and needs no cooperation from scene code. A near-black (1,1,1) "off" bulb only
+        moves to ~(factor,factor,factor) — negligible, so off bulbs don't visibly flash."""
+        with self._lock:
+            for ip in self.bulb_ips:
+                last = self._last.get(ip)
+                if last is None:
+                    continue
+                r, g, b = last
+                if factor != 1.0:
+                    r = min(255, int(r * factor))
+                    g = min(255, int(g * factor))
+                    b = min(255, int(b * factor))
+                self._send_ip(ip, r, g, b, True, force=True)
 
 
 class StripDriver:
@@ -665,6 +700,32 @@ class StripDriver:
             self._last_frame.pop(ip, None)
             self._last_fill.pop(ip, None)
             self._last_t.pop(ip, None)
+
+    def flash_boost(self, factor):
+        """Downbeat pulse: re-send every strip's last-known state (per-segment razer frame or
+        whole-device fill, whichever it's actually showing) scaled by `factor` (clamped to 255).
+        factor=1.0 re-sends the true unboosted state, so a ramp down-to-1.0 leaves the dirty
+        caches holding exactly what the scene actually set — no drift across repeated pulses."""
+        frame_ips = list(self._last_frame.keys())
+        fill_ips = list(self._last_fill.keys())
+        for ip in frame_ips:
+            colors = self._last_frame.get(ip)
+            if not colors:
+                continue
+            boosted = colors if factor == 1.0 else [
+                (min(255, int(r * factor)), min(255, int(g * factor)), min(255, int(b * factor)))
+                for (r, g, b) in colors]
+            self.frame(ip, boosted, force=True)
+        for ip in fill_ips:
+            last = self._last_fill.get(ip)
+            if not last:
+                continue
+            r, g, b, on = last
+            if not on:
+                continue
+            if factor != 1.0:
+                r, g, b = min(255, int(r * factor)), min(255, int(g * factor)), min(255, int(b * factor))
+            self.fill(ip, r, g, b, True, force=True)
 
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
@@ -2105,6 +2166,12 @@ class SceneEngine:
         # live from audio rather than resuming a stale value.
         self.tempo_source = "manual"   # "manual" | "audio"
         self.audio_tempo = AudioTempoDetector(tap, self)
+
+        # Downbeat pulse ("Pulse" toggle): a brightness-only flash on beat 1 of every 4, layered on
+        # top of whatever scene is currently showing — see _beat_pulse_loop/flash_boost. Orthogonal
+        # to tempo_source: works with manual tap-tempo or audio tempo, whichever is driving bpm.
+        self.pulse_enabled = False
+        self._pulse_thread = None
 
     def _update_staged_color(self, r, g, b):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
@@ -3732,6 +3799,49 @@ class SceneEngine:
             if self.phase_origin != initial_phase_origin:
                 break  # tap tempo changed — re-align on next iteration
             self._stop.wait(min(0.05, deadline - time.time()))
+
+    # Downbeat pulse ("Pulse" toggle) — brightness-only flash on beat 1 of 4, independent of
+    # whichever scene thread is running. See flash_boost() on each driver for how the flash is
+    # composited on top of the scene's own output without the scene needing to cooperate.
+    PULSE_RAMP = ((0.0, 1.6), (0.07, 1.3), (0.16, 1.0))  # (delay_s, brightness factor)
+
+    def start_pulse(self):
+        if self.pulse_enabled:
+            return
+        self.pulse_enabled = True
+        self._pulse_thread = threading.Thread(target=self._beat_pulse_loop, daemon=True)
+        self._pulse_thread.start()
+
+    def stop_pulse(self):
+        self.pulse_enabled = False
+
+    def _fire_pulse_flash(self):
+        def _ramp():
+            t0 = time.time()
+            for delay, factor in self.PULSE_RAMP:
+                wait = t0 + delay - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+                if not self.pulse_enabled:
+                    return
+                if self.real is not None:
+                    self.real.flash_boost(factor)
+                self.strips.flash_boost(factor)
+                self.virtual.flash_boost(factor)
+        threading.Thread(target=_ramp, daemon=True).start()
+
+    def _beat_pulse_loop(self):
+        last_bar = None
+        while self.pulse_enabled:
+            beat_s = max(0.05, self.tap.beat_seconds)
+            bi = self._beat_index(beat_s)
+            if bi % 4 == 0:
+                bar = bi // 4
+                if bar != last_bar:
+                    last_bar = bar
+                    if self.current != "off":
+                        self._fire_pulse_flash()
+            time.sleep(0.02)
 
     def set_scene(self, name, instant=False):
         with self._scene_lock:
@@ -7719,6 +7829,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bpm": round(tap.bpm, 1),
                     "tempo_source": engine.tempo_source,
                     "audio_lock": engine.audio_tempo.locked,
+                    "pulse_enabled": engine.pulse_enabled,
                     "lights": engine.virtual.state(),
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
                     "speeds": engine.scene_speeds,
@@ -7812,7 +7923,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             # Any genuine user action resets the auto-cycler's idle countdown, so
             # auto won't change scene/color a moment after the user just did. (Auto
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
-            _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed", "/tempo_source",
+            _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed", "/tempo_source", "/pulse",
                              "/drift", "/brightness", "/highlight", "/settings", "/tapchase/")
             if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
                 engine.note_user_activity()
@@ -7853,6 +7964,17 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     save_settings_keys(tempo_source=mode)
                 self._json({"tempo_source": engine.tempo_source,
                             "audio_lock": engine.audio_tempo.locked})
+            elif self.path == "/pulse":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                on = bool(body.get("on"))
+                if on != engine.pulse_enabled:
+                    if on:
+                        engine.start_pulse()
+                    else:
+                        engine.stop_pulse()
+                    save_settings_keys(pulse_enabled=on)
+                self._json({"pulse_enabled": engine.pulse_enabled})
             elif self.path == "/color":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -8266,6 +8388,10 @@ def main():
         engine.tempo_source = "audio"
         engine.audio_tempo.start()
         print("[audio-tempo] Restoring audio tempo mode (waiting for USB audio device)")
+
+    if bool(settings.get("pulse_enabled", False)):
+        engine.start_pulse()
+        print("[pulse] Restoring downbeat pulse mode")
 
     def _play_startup_disco():
         engine.set_scene("disco")
