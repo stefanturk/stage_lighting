@@ -591,7 +591,8 @@
       align-items: center;
       gap: 2px;
       flex-shrink: 0;
-      margin-left: auto;
+      align-self: flex-start;
+      margin-top: 10px;
     }
     .auto-toggle {
       position: relative;
@@ -898,28 +899,6 @@
       white-space: nowrap;
     }
     .device-single input { accent-color: #4a9; }
-    /* Per-SKU output delay (seconds) — shown for every device so any type can be calibrated,
-       not just strips. Small numeric input; the label text is the "s delay" suffix. */
-    .device-delay {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      flex-shrink: 0;
-      cursor: default;
-      font-size: 10px;
-      color: #888;
-      white-space: nowrap;
-    }
-    .device-delay-input {
-      width: 44px;
-      background: #161616;
-      border: 1px solid #2a2a2a;
-      border-radius: 5px;
-      color: #ddd;
-      font-size: 11px;
-      padding: 3px 4px;
-    }
-    .device-delay-input:focus { outline: none; border-color: #4a9; }
     .device-ips {
       font-size: 10px;
       color: #555;
@@ -1485,6 +1464,13 @@
   <!-- Left column: scene grid -->
   <div class="left-col">
     <div class="scenes" id="scenes"></div>
+    <div class="auto-block">
+      <label class="auto-toggle">
+        <input type="checkbox" id="auto-toggle" onchange="setAutoMode(this.checked)">
+        <span class="auto-slider"></span>
+      </label>
+      <div class="auto-label">auto scene</div>
+    </div>
   </div>
 
   <!-- Right column: controls -->
@@ -1547,13 +1533,6 @@
     <div class="speed-row">
       <span class="speed-label">speed</span>
       <div class="speed-btns" id="speed-btns"></div>
-      <div class="auto-block">
-        <label class="auto-toggle">
-          <input type="checkbox" id="auto-toggle" onchange="setAutoMode(this.checked)">
-          <span class="auto-slider"></span>
-        </label>
-        <div class="auto-label">auto scene</div>
-      </div>
     </div>
 
     <div class="divider"></div>
@@ -3096,7 +3075,6 @@
       const learnedSeg = setResp.sku_segments || {};
       const seedSeg = setResp.seed_segments || {};
       const perSegment = new Set(setResp.sku_per_segment || []);
-      const delayOverrides = setResp.device_delay_s || {};
       const entries = Object.entries(devResp);
       if (!entries.length) {
         list.innerHTML = '<div class="device-filter-empty">No devices found yet — run a scan (hold Map) first.</div>';
@@ -3121,9 +3099,6 @@
         const seg = learnedSeg[sku] ?? seedSeg[sku] ?? 1;
         // "Strip" checked = one grid-extension square (default); unchecked = per-segment circles.
         const isStrip = !perSegment.has(sku);
-        // Same default the server resolves: a multi-segment strip lags 0.1s unless calibrated.
-        const defaultDelay = seg > 1 ? 0.1 : 0.0;
-        const delay = delayOverrides[sku] ?? defaultDelay;
         return `<div class="device-item">
           <label class="device-check">
             <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
@@ -3134,10 +3109,6 @@
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
           ${seg > 1 ? `<span class="device-seg" title="Addressable segments on this device — resolved automatically (cloud API, built-in table, or an auto-guess for devices we can't see in our own Govee account).">${seg} segs</span>` : ''}
           ${seg > 1 ? `<label class="device-single" title="Checked: one square on the map (segments extend under the hood). Unchecked: map each segment as its own circle."><input type="checkbox" class="strip-check" data-sku="${sku}" ${isStrip ? 'checked' : ''} onchange="applyStrip()">Strip</label>` : ''}
-          <label class="device-delay" title="How many seconds this device's output lags behind the rest of the rig — calibrate to match reaction speed">
-            <input type="number" class="device-delay-input" data-sku="${sku}"
-                   value="${delay}" min="0" max="2" step="0.05" onchange="applyDeviceDelay()">s delay
-          </label>
         </div>`;
       }).join('');
     } catch (e) {
@@ -3164,26 +3135,6 @@
     }).catch(() => {});
   }
 
-  // Collect the current per-SKU delay inputs as { sku: seconds }.
-  function collectDeviceDelay() {
-    const out = {};
-    for (const inp of document.querySelectorAll('#device-filter-list .device-delay-input')) {
-      const v = parseFloat(inp.value);
-      if (!isNaN(v)) out[inp.dataset.sku] = v;
-    }
-    return out;
-  }
-
-  // Apply a device delay change immediately (same live-apply pattern as single-light) so it can
-  // be calibrated on the fly, e.g. the night of a show, without needing to hit Save.
-  async function applyDeviceDelay() {
-    await fetch('/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_delay_s: collectDeviceDelay() }),
-    }).catch(() => {});
-  }
-
   async function saveDeviceFilter() {
     // Only the per-type whitelist checkboxes (.device-check) — NOT the Strip toggles, which live
     // in the same list but carry their own semantics (collected via collectPerSegment).
@@ -3201,7 +3152,6 @@
     const body = {
       sku_whitelist: whitelist, sku_names,
       sku_per_segment: collectPerSegment(),
-      device_delay_s: collectDeviceDelay(),
     };
     await fetch('/settings', {
       method: 'POST',

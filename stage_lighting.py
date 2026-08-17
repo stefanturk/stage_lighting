@@ -2750,21 +2750,13 @@ class SceneEngine:
     DEVICE_DELAY_DEFAULT_STRIP_S = 0.1   # multi-segment strips react faster than bulbs by default
 
     def _resolve_device_delays(self):
-        """(Re)compute each mapped device's output delay from its SKU, so the strip-vs-bulb
-        lag can be calibrated per device type from the Devices menu (device_delay_s setting,
-        keyed by SKU like sku_single_light/sku_names) instead of a hardcoded constant. A SKU with
-        no override defaults to DEVICE_DELAY_DEFAULT_STRIP_S if it's currently a multi-segment
-        strip, else 0 (no queue, no added latency — bulbs are untouched unless calibrated)."""
-        overrides = load_settings().get("device_delay_s", {})
+        """(Re)compute each mapped device's output delay: DEVICE_DELAY_DEFAULT_STRIP_S for
+        multi-segment strips (they react faster than bulbs), else 0 (no queue, no added latency)."""
         dev_delay, strip_delay = {}, {}
         for idx, ip in enumerate(self.light_map):
             if ip is None:
                 continue
-            sku = _last_scan_devices.get(ip, "")
-            if sku in overrides:
-                delay = max(0.0, float(overrides[sku]))
-            else:
-                delay = self.DEVICE_DELAY_DEFAULT_STRIP_S if idx in self._strip_indices else 0.0
+            delay = self.DEVICE_DELAY_DEFAULT_STRIP_S if idx in self._strip_indices else 0.0
             dev_delay[idx] = delay
             if idx in self._strip_indices:
                 strip_delay[ip] = delay
@@ -3201,9 +3193,9 @@ class SceneEngine:
                 pass
 
     def _dispatch_real(self, index, r, g, b, on, force=False):
-        """Write to the real driver, honoring this device's calibrated output delay (device_delay_s
-        in the Devices menu, resolved per-SKU into self._dev_delay). delay==0 — the default for
-        every device except a multi-segment strip — writes straight through with no added latency.
+        """Write to the real driver, honoring this device's fixed output delay (resolved per-SKU
+        into self._dev_delay — see _resolve_device_delays). delay==0 — the default for every
+        device except a multi-segment strip — writes straight through with no added latency.
 
         A row flagged disabled (see _resolve_disabled_rows) or a device whose SKU is excluded
         in the Devices panel (see _resolve_disabled_skus) is frozen at whatever it was last
@@ -7864,10 +7856,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # Set by hand in settings.json for a multi-segment device that can't be
                             # driven per-segment (e.g. rejects razer). See sku_per_segment above.
                             "sku_single_light": s.get("sku_single_light", []),
-                            # Per-SKU output delay override (seconds) — calibrated live from the
-                            # Devices menu. Unlisted SKUs fall back to the resolved default (0.1s
-                            # for a multi-segment strip, 0 otherwise — see _resolve_device_delays).
-                            "device_delay_s": s.get("device_delay_s", {}),
                             # Physical rows (front/back/audience, per _rows()) flagged to stop
                             # receiving runtime updates — frozen at their last color, not remapped.
                             "disabled_rows": sorted(engine._disabled_rows),
@@ -8116,7 +8104,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # _apply_per_segment_toggle_to_mapping).
                         engine._apply_per_segment_toggle_to_mapping()
                 if any(k in body for k in
-                       ("sku_whitelist", "sku_names", "bridge_prefixes", "device_delay_s")):
+                       ("sku_whitelist", "sku_names", "bridge_prefixes")):
                     def _merge_devices(data):
                         if "sku_whitelist" in body:
                             data['sku_whitelist'] = body['sku_whitelist']
@@ -8126,19 +8114,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             names = {str(k): str(v).strip()
                                      for k, v in body['sku_names'].items() if str(v).strip()}
                             data['sku_names'] = names
-                        if "device_delay_s" in body and isinstance(body['device_delay_s'], dict):
-                            # Per-SKU output delay override (seconds), calibrated live from the
-                            # Devices menu — e.g. raising a strip's delay to match the bulbs'
-                            # response, or giving some other device type its own lag down the road.
-                            # Clamped to a sane range; a 0 entry is kept (explicitly overrides the
-                            # strip default).
-                            delays = {}
-                            for k, v in body['device_delay_s'].items():
-                                try:
-                                    delays[str(k)] = max(0.0, min(2.0, float(v)))
-                                except (TypeError, ValueError):
-                                    pass
-                            data['device_delay_s'] = delays
                         if "bridge_prefixes" in body and isinstance(body['bridge_prefixes'], list):
                             # Extra subnet prefixes reachable across a bridge. Normalize each to a
                             # trailing-dot prefix ("192.168.68" → "192.168.68.") so startswith() is
@@ -8152,8 +8127,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                     prefixes.append(p)
                             data['bridge_prefixes'] = prefixes
                     mutate_settings(_merge_devices)
-                    if "device_delay_s" in body:
-                        engine._resolve_device_delays()
                     if "sku_whitelist" in body:
                         # Live-freeze already-mapped devices of a now-excluded SKU (see
                         # _resolve_disabled_skus), and drop any not-yet-assigned matching device
