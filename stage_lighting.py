@@ -481,6 +481,11 @@ def _pulse_blend(orig, peak, blend):
     return (min(255, max(0, int(r))), min(255, max(0, int(g))), min(255, max(0, int(b))))
 
 
+_PULSE_KEEP = object()
+"""Sentinel for SceneEngine's strip pulse queue: "leave this field alone". Can't use None —
+pulse_cap=None is itself a meaningful value (uncapped peak, Beat Light "hard" mode)."""
+
+
 def _sendto_safe(sock, pkt, ip, port, kind):
     """Send one UDP packet with one immediate retry on OSError, then log-and-drop.
     Used by every Govee send site so failures are visible in bulb_diag.log instead
@@ -2180,6 +2185,14 @@ class SceneEngine:
         self._delay_flush_stop = threading.Event()
         self._delay_flush_thread = threading.Thread(target=self._bulb_delay_flush_loop, daemon=True)
         self._delay_flush_thread.start()
+        # Beat Light rides that same delay line on strips — see _set_pulse_blend. Blend/cap
+        # changes destined for self.strips queue here and land _pulse_strip_lag seconds late,
+        # so the flash hits at the same instant as the scene color it's flashing.
+        self._pulse_q = deque()        # (due_monotonic, blend, cap, force)
+        self._pulse_q_lock = threading.Lock()
+        self._pulse_q_stop = threading.Event()
+        self._pulse_q_thread = threading.Thread(target=self._pulse_delay_loop, daemon=True)
+        self._pulse_q_thread.start()
         # In-progress mapping of a multi-zone device (only meaningful while mapping that bulb):
         self._mapping_seg = 1          # resolved segment count of the bulb being placed
         self._mapping_dir = 1          # +1/-1 direction of its traveling-light chase
@@ -2817,6 +2830,7 @@ class SceneEngine:
         self._resolve_disabled_skus()   # ditto for SKU whitelist vs. light_map contents
 
     DEVICE_DELAY_DEFAULT_STRIP_S = 0.1   # multi-segment strips react faster than bulbs by default
+    _pulse_strip_lag = 0.0   # class default so a pulse can never precede _resolve_device_delays
 
     def _resolve_device_delays(self):
         """(Re)compute each mapped device's output delay: DEVICE_DELAY_DEFAULT_STRIP_S for
@@ -2831,6 +2845,10 @@ class SceneEngine:
                 strip_delay[ip] = delay
         self._dev_delay = dev_delay
         self._strip_delay = strip_delay
+        # Beat Light's strip lag (see _set_pulse_blend). Scalar, not per-ip: pulse_blend is one
+        # attribute on the single shared StripDriver, so a per-strip lag isn't expressible —
+        # every strip shares the same default delay today, so the max is exact in practice.
+        self._pulse_strip_lag = max(strip_delay.values(), default=0.0)
         self._bulb_delay_buf = {k: v for k, v in self._bulb_delay_buf.items() if k in dev_delay}
 
     # ── Slot space: the expanded render array ────────────────────────────────────
@@ -3948,31 +3966,110 @@ class SceneEngine:
     # released. 40ms is long enough for the UDP packet to land and the bulb to visibly register
     # full brightness, short enough to still read as an instant strobe rather than a held flash.
     PULSE_HARD_HOLD_S = 0.04
+    # Bulbs need markedly longer than strips: a bulb only visibly reaches a value if it's HELD
+    # there a while, so the strip-length hold reads weak on them. 5x, clamped per beat to
+    # PULSE_HARD_HOLD_BULB_MAX_FRAC of the beat so fast tempos keep a dark gap between hits
+    # instead of smearing into a constant on.
+    PULSE_HARD_HOLD_BULB_S = 0.20
+    PULSE_HARD_HOLD_BULB_MAX_FRAC = 0.4
 
     def start_pulse(self):
         self.pulse_enabled = True
 
     def stop_pulse(self):
         self.pulse_enabled = False
-        self._set_pulse_blend(1.0)   # defensive: don't leave any driver stuck mid-flash
-        self._set_pulse_cap(3.0)     # defensive: don't leave any driver stuck uncapped
+        # Strips: drop anything still in flight on the lag queue and restore with NO lag —
+        # going off should be instant everywhere, and a pending step must not re-flash after.
+        self._clear_strip_pulse_queue()
+        self._strip_pulse_now(blend=1.0, cap=3.0)
+        self._set_pulse_blend(1.0, strips=False)   # defensive: don't leave any driver stuck mid-flash
+        self._set_pulse_cap(3.0, strips=False)     # defensive: don't leave any driver stuck uncapped
         # ...and push the true colors back out now, so toggling Beat Light off mid-flash can't
         # leave a slow-writing scene's bulbs sitting boosted until their next natural write.
         if self.real is not None:
             self.real.pulse_reassert(final=True)
         self.strips.pulse_reassert(final=True)
 
-    def _set_pulse_blend(self, blend):
-        if self.real is not None:
-            self.real.pulse_blend = blend
-        self.strips.pulse_blend = blend
-        self.virtual.pulse_blend = blend
+    def _set_pulse_blend(self, blend, bulbs=True, strips=True, force=False):
+        """Set the live flash blend on the drivers.
 
-    def _set_pulse_cap(self, cap):
-        if self.real is not None:
-            self.real.pulse_cap = cap
-        self.strips.pulse_cap = cap
-        self.virtual.pulse_cap = cap
+        Bulbs (and the UI's virtual driver) take it immediately; STRIPS take it
+        _pulse_strip_lag seconds later. Strips run their scene colors through an output
+        delay line (_strip_flush_loop, see _resolve_device_delays) so they stop out-running
+        the bulbs — but the blend is applied at send time inside StripDriver.frame()/fill(),
+        so before this lag existed the flash landed a full delay-line AHEAD of the scene
+        change it was flashing (very visible against Checkers' beat-quantized swap).
+
+        force=True makes the strip's delayed application an explicit forced reassert — used
+        for hard mode's two edges, whose ~40ms window is too short to rely on the 40 Hz flush
+        loop sampling it. Soft mode leaves it False: the flush loop's post-blend dirty check
+        carries the ramp with no extra packets (see pulse_reassert's burst-overload notes).
+
+        Known gap: a BULB with a calibrated delay above 0 would have the same misalignment,
+        and unlike strips has no continuous carrier to heal a forced restore sent early. Every
+        non-strip device's delay is 0 today, so this isn't built."""
+        if bulbs:
+            if self.real is not None:
+                self.real.pulse_blend = blend
+            self.virtual.pulse_blend = blend
+        if strips:
+            self._apply_strip_pulse(blend=blend, force=force)
+
+    def _set_pulse_cap(self, cap, bulbs=True, strips=True):
+        """Peak-multiplier cap — same immediate-bulbs / lagged-strips split as _set_pulse_blend."""
+        if bulbs:
+            if self.real is not None:
+                self.real.pulse_cap = cap
+            self.virtual.pulse_cap = cap
+        if strips:
+            self._apply_strip_pulse(cap=cap)
+
+    def _apply_strip_pulse(self, blend=_PULSE_KEEP, cap=_PULSE_KEEP, force=False):
+        """Queue a strip blend/cap change for _pulse_strip_lag seconds from now (applied inline
+        when the lag is 0 — a rig with no strips mapped behaves exactly as it did before)."""
+        if self._pulse_strip_lag <= 0:
+            self._strip_pulse_now(blend, cap, force)
+            return
+        with self._pulse_q_lock:
+            self._pulse_q.append((time.monotonic() + self._pulse_strip_lag, blend, cap, force))
+
+    def _strip_pulse_now(self, blend=_PULSE_KEEP, cap=_PULSE_KEEP, force=False):
+        # cap before blend: the peak edge raises the cap first, so a frame sent between the two
+        # is never blended against a stale cap.
+        if cap is not _PULSE_KEEP:
+            self.strips.pulse_cap = cap
+        if blend is not _PULSE_KEEP:
+            self.strips.pulse_blend = blend
+        if force:
+            self.strips.pulse_reassert(final=True)
+
+    def _clear_strip_pulse_queue(self):
+        """Drop every pending strip blend change — Beat Light going off must not be followed by
+        one last lagged flash."""
+        with self._pulse_q_lock:
+            self._pulse_q.clear()
+
+    def _pulse_delay_loop(self):
+        """Companion to _apply_strip_pulse: applies each queued strip blend/cap once it's old
+        enough to satisfy the strips' output delay. Idle (and empty) whenever no strip is mapped."""
+        while not self._pulse_q_stop.is_set():
+            try:
+                now = time.monotonic()
+                due = []
+                with self._pulse_q_lock:
+                    while self._pulse_q and self._pulse_q[0][0] <= now:
+                        due.append(self._pulse_q.popleft())
+                for _, blend, cap, force in due:
+                    self._strip_pulse_now(blend, cap, force)
+                # Sleep to the next due entry (hard mode's ~40ms strip window can't afford a
+                # fixed coarse tick at both edges), but idle cheaply when nothing is queued.
+                nap = 0.025
+                with self._pulse_q_lock:
+                    if self._pulse_q:
+                        nap = min(nap, max(0.001, self._pulse_q[0][0] - time.monotonic()))
+            except Exception:
+                nap = 0.025
+            self._pulse_q_stop.wait(nap)
 
     def _enter_pulse_fallback(self):
         """Beat lost while Auto Tap + Beat Light are both on: park the stage on the ambient
@@ -4014,23 +4111,33 @@ class SceneEngine:
     def _fire_pulse_hard(self, my_gen):
         # Hard mode: the old uncapped scale-to-255 peak, held for one instant with no decay ramp
         # at all — a crisp strobe rather than an eased fade.
+        # Strips and bulbs release independently: the strip keeps its crisp PULSE_HARD_HOLD_S
+        # window, the bulb holds ~5x that so it has time to physically reach full brightness.
+        beat_s = max(0.05, self.tap.beat_seconds)
+        bulb_hold = min(self.PULSE_HARD_HOLD_BULB_S, self.PULSE_HARD_HOLD_BULB_MAX_FRAC * beat_s)
+        bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
+
         def _flash():
-            # Both edges are `final` (forced): 2 full bursts per beat is the load hard mode has
-            # always produced and the hardware demonstrably tolerates — and a strobe edge that
-            # waits out a rate cap or a flush tick wouldn't read as an instant hit.
+            # Every edge is `final` (forced), strips included (see _set_pulse_blend's force=):
+            # a strobe edge that waits out a rate cap or a flush tick wouldn't read as an
+            # instant hit, and 2 full bursts per beat is the load hard mode has always produced
+            # and the hardware demonstrably tolerates.
             self._set_pulse_cap(None)
-            self._set_pulse_blend(0.0)
+            self._set_pulse_blend(0.0, force=True)
             if self.real is not None:
                 self.real.pulse_reassert(final=True)
-            self.strips.pulse_reassert(final=True)
             time.sleep(self.PULSE_HARD_HOLD_S)
             if my_gen != self._pulse_gen:
                 return   # superseded by the next beat — let it own pulse_blend/pulse_cap
-            self._set_pulse_blend(1.0)
-            self._set_pulse_cap(3.0)
+            self._set_pulse_cap(3.0, bulbs=False)          # strips release first...
+            self._set_pulse_blend(1.0, bulbs=False, force=True)
+            time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
+            if my_gen != self._pulse_gen:
+                return
+            self._set_pulse_blend(1.0, strips=False)       # ...bulbs (and the UI) hold longer
+            self._set_pulse_cap(3.0, strips=False)
             if self.real is not None:
                 self.real.pulse_reassert(final=True)
-            self.strips.pulse_reassert(final=True)
         threading.Thread(target=_flash, daemon=True).start()
 
     def _fire_pulse_soft(self, my_gen):
@@ -4055,7 +4162,9 @@ class SceneEngine:
                 if wait > 0:
                     time.sleep(wait)
                 if not self.pulse_enabled:
-                    self._set_pulse_blend(1.0)
+                    self._clear_strip_pulse_queue()
+                    self._strip_pulse_now(blend=1.0)   # instant on the way out, no lag
+                    self._set_pulse_blend(1.0, strips=False)
                     if self.real is not None:
                         self.real.pulse_reassert(final=True)
                     self.strips.pulse_reassert(final=True)
@@ -4063,10 +4172,12 @@ class SceneEngine:
                 if my_gen != self._pulse_gen:
                     return   # superseded by the next beat's ramp — let it own pulse_blend
                 final = k == n - 1   # last step: force the true-color restore onto the wire
-                self._set_pulse_blend(blend)
+                # The strips' forced restore rides the lag queue (force=) rather than firing
+                # here — a direct reassert would land a full delay-line before the blend it's
+                # meant to carry.
+                self._set_pulse_blend(blend, force=final)
                 if self.real is not None:
                     self.real.pulse_reassert(final=final)
-                self.strips.pulse_reassert(final=final)
                 # VirtualDriver needs no reassert — .state() applies pulse_blend live at read time.
         threading.Thread(target=_ramp, daemon=True).start()
 
