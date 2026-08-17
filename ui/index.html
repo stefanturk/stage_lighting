@@ -221,6 +221,58 @@
       color: #999;
       margin-left: 2px;
     }
+    /* Audio tempo toggle: small, sits between the BPM readout and TAP. Grey = off, amber
+       (pulsing) = on but not locked yet, green = locked and driving the BPM. */
+    .audio-tempo-block {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+      flex-shrink: 0;
+    }
+    .audio-tempo-toggle {
+      position: relative;
+      display: inline-block;
+      width: 30px;
+      height: 17px;
+      cursor: pointer;
+    }
+    .audio-tempo-toggle input { display: none; }
+    .audio-tempo-slider {
+      position: absolute;
+      inset: 0;
+      background: #222;
+      border-radius: 17px;
+      border: 1px solid #333;
+      transition: background 0.2s, border-color 0.2s;
+    }
+    .audio-tempo-slider::before {
+      content: '';
+      position: absolute;
+      width: 11px;
+      height: 11px;
+      left: 2px;
+      top: 2px;
+      background: #555;
+      border-radius: 50%;
+      transition: transform 0.2s, background 0.2s;
+    }
+    .audio-tempo-toggle input:checked + .audio-tempo-slider { background: #3a2e1a; border-color: #8a5a2a; }
+    .audio-tempo-toggle input:checked + .audio-tempo-slider::before {
+      transform: translateX(13px); background: #e8a33d;
+    }
+    .audio-tempo-block.locked .audio-tempo-toggle input:checked + .audio-tempo-slider {
+      background: #1a3a22; border-color: #2a8a4a;
+    }
+    .audio-tempo-block.locked .audio-tempo-toggle input:checked + .audio-tempo-slider::before {
+      background: #44e07a;
+    }
+    .audio-tempo-label {
+      font-size: 6px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      color: #888;
+    }
 
 
     /* ── Divider ── */
@@ -1470,6 +1522,13 @@
       </div>
       <div class="tap-block">
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
+        <div class="audio-tempo-block" id="audio-tempo-block" title="Audio-sensed tempo (kick detector)">
+          <label class="audio-tempo-toggle">
+            <input type="checkbox" id="audio-tempo-toggle" onchange="setTempoSource(this.checked)">
+            <span class="audio-tempo-slider"></span>
+          </label>
+          <div class="audio-tempo-label" id="audio-tempo-label">audio</div>
+        </div>
         <button id="tap-btn" onclick="tap()">TAP</button>
       </div>
     </div>
@@ -2161,6 +2220,14 @@
       const t = document.getElementById('auto-toggle');
       if (t) t.checked = data.auto;
     }
+    if (data.tempo_source !== undefined && data.tempo_source !== tempoSource) {
+      tempoSource = data.tempo_source;
+      const t = document.getElementById('audio-tempo-toggle');
+      if (t) t.checked = tempoSource === 'audio';
+    }
+    if (data.audio_lock !== undefined) {
+      document.getElementById('audio-tempo-block')?.classList.toggle('locked', !!data.audio_lock);
+    }
     // While auto is driving from the server, follow its color on the swatches so the
     // highlighted swatch matches what's actually playing.
     if (autoMode && data.staged_color !== undefined) {
@@ -2543,6 +2610,20 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ on }),
+    }).catch(() => {});
+  }
+
+  // ── Audio tempo (server-side kick detector driving BPM) ──────────────
+  let tempoSource = 'manual';   // mirrors the server's tempo_source (synced in applyState)
+
+  function setTempoSource(on) {
+    tempoSource = on ? 'audio' : 'manual';
+    document.getElementById('audio-tempo-toggle').checked = on;
+    document.getElementById('audio-tempo-block')?.classList.remove('locked');
+    fetch('/tempo_source', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: tempoSource }),
     }).catch(() => {});
   }
 

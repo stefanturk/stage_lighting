@@ -7,6 +7,7 @@ Real bulbs:          python3 stage_lighting.py --bulbs 192.168.68.62,192.168.68.
 """
 
 import argparse
+import array
 import base64
 import colorsys
 import json
@@ -38,6 +39,18 @@ class TapTempo:
 
     def __init__(self):
         self._taps = []
+        self._external_bpm = None   # set by AudioTempoDetector while tempo_source == "audio";
+                                     # overrides tap-derived bpm without touching _taps, so
+                                     # switching back to manual resumes exactly where taps left off
+
+    def set_external_bpm(self, bpm):
+        """Audio-tempo mode: override bpm directly from the PLL's lock, bypassing the tap-average
+        math (built for human tap timing, not a continuously-updating audio estimate)."""
+        self._external_bpm = bpm
+
+    def clear_external_bpm(self):
+        """Return to tap-derived bpm — called when audio mode is disabled."""
+        self._external_bpm = None
 
     def tap(self):
         now = time.time()
@@ -61,6 +74,8 @@ class TapTempo:
 
     @property
     def bpm(self):
+        if self._external_bpm is not None:
+            return self._external_bpm
         if len(self._taps) < 2:
             return self.DEFAULT_BPM
         deltas = [self._taps[i] - self._taps[i - 1] for i in range(1, len(self._taps))]
@@ -69,6 +84,319 @@ class TapTempo:
     @property
     def beat_seconds(self):
         return 60.0 / self.bpm
+
+
+# ── Audio-sensed tempo (kick-triggered BPM) ─────────────────────────────────────
+# Ported from stage_lighting/tempo_detect_prototype.py (offline-validated against a synthetic
+# click track — see ~/.claude/plans/snoopy-mixing-lovelace.md for the full design writeup).
+# Stdlib-only, O(1) per audio sample — the router's MT7621 MIPS CPU has no numpy/scipy/aubio.
+
+AUDIO_SAMPLE_RATE = 8000
+AUDIO_KICK_LP_HZ = 150.0
+AUDIO_HIGH_HP_HZ = 150.0
+AUDIO_ENV_FAST_S = 0.008
+AUDIO_ENV_SLOW_S = 1.5
+AUDIO_THRESH_RATIO = 1.8
+AUDIO_NOISE_FLOOR = 40.0
+AUDIO_KICK_REFRACTORY_S = 0.16
+AUDIO_HIGH_REFRACTORY_S = 0.05   # high-band events (hats/ghost notes) can be 16ths
+AUDIO_PLL_LOCK_TOLERANCE = 0.15
+AUDIO_PLL_PHASE_GAIN = 0.35
+AUDIO_PLL_PERIOD_GAIN = 0.15
+AUDIO_PLL_BPM_MIN = 50.0
+AUDIO_PLL_BPM_MAX = 220.0
+AUDIO_QUANTUM_MIN_S = 60.0 / 400.0 / 4
+AUDIO_QUANTUM_MAX_S = 60.0 / 50.0 / 2
+AUDIO_QUANTUM_STEPS = 60
+AUDIO_QUANTUM_WINDOW = 32
+AUDIO_QUANTUM_BLEND = 0.08
+AUDIO_LOCK_DROP_S = 4.0        # no confirmed kick this long -> report lock lost (still free-runs)
+AUDIO_CAPTURE_CHUNK = 256      # frames per arecord read
+
+
+class _OnePole:
+    """One-pole IIR, used as either a low-pass or (x - lowpass) high-pass."""
+
+    def __init__(self, cutoff_hz, sample_rate, mode="lp"):
+        dt = 1.0 / sample_rate
+        rc = 1.0 / (2 * math.pi * cutoff_hz)
+        self.alpha = dt / (rc + dt)
+        self.mode = mode
+        self.y = 0.0
+
+    def process(self, x):
+        self.y += self.alpha * (x - self.y)
+        return self.y if self.mode == "lp" else x - self.y
+
+
+class _BandFilter:
+    """Two cascaded one-pole stages (~12dB/octave) — a single stage's shallow 6dB/octave rolloff
+    lets a sharp transient's broadband energy bleed across bands. High-band deliberately has no
+    upper ceiling: hi-hats carry most of their energy above 5-8kHz, and that content is useful
+    (not noise) for this channel's period-refinement role."""
+
+    def __init__(self, sample_rate, kind):
+        if kind == "lp":
+            self.stages = [_OnePole(AUDIO_KICK_LP_HZ, sample_rate, "lp"),
+                           _OnePole(AUDIO_KICK_LP_HZ, sample_rate, "lp")]
+        else:
+            self.stages = [_OnePole(AUDIO_HIGH_HP_HZ, sample_rate, "hp"),
+                           _OnePole(AUDIO_HIGH_HP_HZ, sample_rate, "hp")]
+
+    def process(self, x):
+        for s in self.stages:
+            x = s.process(x)
+        return x
+
+
+class _OnsetDetector:
+    """Envelope-follower drum trigger: fast/slow EMA + adaptive threshold + refractory gate —
+    the "software drum trigger" alternative to FFT/autocorrelation BPM estimation."""
+
+    def __init__(self, sample_rate, refractory_s):
+        self.refractory_s = refractory_s
+        dt = 1.0 / sample_rate
+        self.fast_alpha = dt / (AUDIO_ENV_FAST_S + dt)
+        self.slow_alpha = dt / (AUDIO_ENV_SLOW_S + dt)
+        self.fast = 0.0
+        self.slow = 1e-6
+        self.last_onset_t = -1e9
+
+    def process(self, sample, t):
+        mag = abs(sample)
+        self.fast += self.fast_alpha * (mag - self.fast)
+        self.slow += self.slow_alpha * (mag - self.slow)
+        if t - self.last_onset_t < self.refractory_s:
+            return False
+        if self.fast > AUDIO_THRESH_RATIO * self.slow and self.fast > AUDIO_NOISE_FLOOR:
+            self.last_onset_t = t
+            return True
+        return False
+
+
+class _QuantumEstimator:
+    """High-band inter-onset-interval clustering -> finest common pulse (~16th note), used only
+    as a small cross-check on the kick-derived period (see _BeatPLL.apply_quantum_hint)."""
+
+    def __init__(self):
+        self.times = []
+
+    def add(self, t):
+        self.times.append(t)
+        if len(self.times) > AUDIO_QUANTUM_WINDOW:
+            self.times.pop(0)
+
+    def estimate(self):
+        if len(self.times) < 4:
+            return None
+        iois = [b - a for a, b in zip(self.times, self.times[1:]) if b - a > 0.02]
+        if len(iois) < 3:
+            return None
+        # Any submultiple of the true quantum also "explains" the data (perfectly, even) — walk
+        # candidates from largest quantum down and take the first that explains the intervals
+        # well, rather than whichever scores marginally highest (which favors tiny divisors).
+        candidates = []
+        steps = AUDIO_QUANTUM_STEPS
+        for i in range(steps):
+            q = AUDIO_QUANTUM_MIN_S + (AUDIO_QUANTUM_MAX_S - AUDIO_QUANTUM_MIN_S) * i / (steps - 1)
+            per_ioi = []
+            for ioi in iois:
+                n = round(ioi / q)
+                if n < 1:
+                    continue
+                err = abs(ioi - n * q) / q
+                per_ioi.append(max(0.0, 1.0 - err * 4))
+            norm_score = sum(per_ioi) / len(iois) if per_ioi else 0.0
+            candidates.append((q, norm_score))
+        for q, norm_score in sorted(candidates, key=lambda c: -c[0]):
+            if norm_score >= 0.85:
+                return q
+        return max(candidates, key=lambda c: c[1])[0]
+
+
+class _BeatPLL:
+    """Kick-anchored phase/period lock, refined by an optional high-band quantum hint. A
+    free-running (period, phase) estimate that nudges gently toward agreeing onsets and ignores
+    disagreeing ones (syncopation), rather than resetting on every hit — see the plan's Step 3."""
+
+    def __init__(self):
+        self.period = None
+        self.phase = None
+        self.last_accepted_t = None
+        self.locked = False
+        self.pending = []
+
+    @property
+    def bpm(self):
+        return 60.0 / self.period if self.period else None
+
+    def _bootstrap(self, t):
+        self.pending.append(t)
+        if len(self.pending) < 4:
+            return
+        iois = sorted(b - a for a, b in zip(self.pending, self.pending[1:]))
+        median = iois[len(iois) // 2]
+        bpm = 60.0 / median if median > 0 else 0
+        if AUDIO_PLL_BPM_MIN <= bpm <= AUDIO_PLL_BPM_MAX:
+            self.period = median
+            self.phase = self.pending[-1]
+            self.last_accepted_t = self.pending[-1]
+            self.locked = True
+        elif len(self.pending) > 8:
+            self.pending.pop(0)
+
+    def update_kick(self, t):
+        if not self.locked:
+            self._bootstrap(t)
+            return False
+        predicted = (t - self.phase) % self.period
+        error = predicted if predicted < self.period / 2 else predicted - self.period
+        if abs(error) > self.period * AUDIO_PLL_LOCK_TOLERANCE:
+            return False
+        self.phase += AUDIO_PLL_PHASE_GAIN * error
+        if self.last_accepted_t is not None:
+            delta = t - self.last_accepted_t
+            n = max(1, round(delta / self.period))
+            period_est = delta / n
+            if AUDIO_PLL_BPM_MIN <= 60.0 / period_est <= AUDIO_PLL_BPM_MAX:
+                self.period += AUDIO_PLL_PERIOD_GAIN * (period_est - self.period)
+        self.last_accepted_t = t
+        return True
+
+    def apply_quantum_hint(self, quantum):
+        if not self.locked or quantum is None:
+            return
+        n = round(self.period / quantum)
+        if n < 1:
+            return
+        hinted = quantum * n
+        if AUDIO_PLL_BPM_MIN <= 60.0 / hinted <= AUDIO_PLL_BPM_MAX:
+            self.period += AUDIO_QUANTUM_BLEND * (hinted - self.period)
+
+
+class AudioTempoDetector:
+    """Background thread: captures mono audio via `arecord`, runs it through kick/high-band
+    onset detection and a phase-locked beat clock, and forwards grid-confirmed ticks into the
+    shared TapTempo/engine phase pipeline (tap.set_external_bpm + engine._rephase_on_tempo_change
+    — the same call the manual /tap endpoint makes) so every scene reading tap.beat_seconds needs
+    no changes. Only runs while engine.tempo_source == "audio" (see start()/stop())."""
+
+    def __init__(self, tap, engine, device=None):
+        self.tap = tap
+        self.engine = engine
+        self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
+        self._enabled = False
+        self._thread = None
+        self._proc = None
+        self.locked = False
+
+    def start(self):
+        if self._enabled:
+            return
+        self._enabled = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._enabled = False
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        self.locked = False
+        self.tap.clear_external_bpm()
+
+    def _find_device(self):
+        """Auto-detect the USB audio dongle's ALSA device from `arecord -l` (no config needed
+        when it's the only USB audio device present — the common case for this rig)."""
+        if self.device:
+            return self.device
+        try:
+            out = subprocess.run(["arecord", "-l"], capture_output=True, text=True,
+                                  timeout=3).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        m = re.search(r"card (\d+):.*USB Audio", out) or re.search(r"card (\d+):", out)
+        return f"plughw:{m.group(1)},0" if m else None
+
+    def _run(self):
+        while self._enabled:
+            device = self._find_device()
+            if not device:
+                time.sleep(5)   # no dongle plugged in yet — keep polling, never crash the rig
+                continue
+            try:
+                self._capture_loop(device)
+            except Exception as e:
+                _diag_record("AUDIO-ERR", f"capture loop error: {e!r}")
+            if self.locked:
+                self.locked = False
+                _diag_record("AUDIO-DROP", "capture stopped")
+            if self._enabled:
+                time.sleep(3)   # dongle may have been unplugged/replugged — keep retrying
+
+    def _capture_loop(self, device):
+        proc = subprocess.Popen(
+            ["arecord", "-D", device, "-f", "S16_LE", "-r", str(AUDIO_SAMPLE_RATE),
+             "-c", "1", "-t", "raw"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._proc = proc
+        try:
+            kick_filt = _BandFilter(AUDIO_SAMPLE_RATE, "lp")
+            high_filt = _BandFilter(AUDIO_SAMPLE_RATE, "hp")
+            kick_onset = _OnsetDetector(AUDIO_SAMPLE_RATE, AUDIO_KICK_REFRACTORY_S)
+            high_onset = _OnsetDetector(AUDIO_SAMPLE_RATE, AUDIO_HIGH_REFRACTORY_S)
+            quantum_est = _QuantumEstimator()
+            pll = _BeatPLL()
+            t0 = time.time()
+            samples_seen = 0
+            last_confirmed = t0
+            last_quantum_apply = 0.0
+            chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
+            while self._enabled:
+                raw = proc.stdout.read(chunk_bytes)
+                if not raw:
+                    break   # arecord exited (device unplugged / error)
+                buf = array.array("h")
+                buf.frombytes(raw[: len(raw) - (len(raw) % 2)])
+                for s in buf:
+                    t = t0 + samples_seen / AUDIO_SAMPLE_RATE
+                    samples_seen += 1
+
+                    kv = kick_filt.process(s)
+                    if kick_onset.process(kv, t):
+                        if pll.update_kick(t):
+                            last_confirmed = t
+                            old_beat_s = self.tap.beat_seconds
+                            self.tap.set_external_bpm(round(pll.bpm, 1))
+                            self.engine._rephase_on_tempo_change(old_beat_s, self.tap.beat_seconds)
+                            if not self.locked:
+                                self.locked = True
+                                _diag_record("AUDIO-LOCK", f"bpm={pll.bpm:.1f}")
+
+                    hv = high_filt.process(s)
+                    if high_onset.process(hv, t):
+                        quantum_est.add(t)
+
+                    if pll.locked and t - last_quantum_apply > 2.0:
+                        q = quantum_est.estimate()
+                        if q:
+                            pll.apply_quantum_hint(q)
+                        last_quantum_apply = t
+
+                    if self.locked and t - last_confirmed > AUDIO_LOCK_DROP_S:
+                        self.locked = False
+                        _diag_record("AUDIO-DROP",
+                                      f"no confirmed kick for {AUDIO_LOCK_DROP_S:.0f}s")
+        finally:
+            self._proc = None
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
 
 
 # ── Drivers ───────────────────────────────────────────────────────────────────
@@ -1771,6 +2099,12 @@ class SceneEngine:
         self._disabled_sku_indices = set()
         self._disabled_sku_ips = set()
         self._resolve_disabled_skus()
+
+        # Audio-sensed tempo (optional alternative to manual tap-tempo, see AudioTempoDetector).
+        # Mode only is persisted in settings.json — never the BPM itself, which always relocks
+        # live from audio rather than resuming a stale value.
+        self.tempo_source = "manual"   # "manual" | "audio"
+        self.audio_tempo = AudioTempoDetector(tap, self)
 
     def _update_staged_color(self, r, g, b):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
@@ -7023,11 +7357,20 @@ class SceneEngine:
                         for ln in _ap_log_for_mac(mac):
                             _diag_record("APLOG", f"L{i} {ln}")
                         print(f"[Health] Light {i} ({ip}) went offline.")
-                    for i in self.offline_indices - confirmed:
+                    recovered = self.offline_indices - confirmed
+                    for i in recovered:
                         ip = self.light_map[i]
                         _diag_record("RECOVER",
                             f"L{i} {ip} back online | {_diag_bulb_trend(ip)}")
                         print(f"[Health] Light {i} ({ip}) back online.")
+                    if recovered:
+                        # A device that missed the initial connect scan (e.g. a strip slower
+                        # to rejoin Wi-Fi than the bulbs after a reboot) got resolved with no
+                        # known SKU at that point, so _resolve_seg_counts() defaulted it to a
+                        # 1-segment flood ("single light mode") — now that it's answered and
+                        # _last_scan_devices has its real SKU, recompute so it picks up its
+                        # true segment count without needing a manual Map.
+                        self._resolve_seg_counts()
                     self.offline_indices = confirmed
                 self.lan_off = lan_off
                 self.dropped = dropped
@@ -7362,7 +7705,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         entries = [{"ago": round(now - e["ts"], 1), "kind": e["kind"],
                                     "text": e["text"]} for e in reversed(_DIAG_RING)]
                     events = [e for e in entries
-                              if e["kind"] in ("DROP", "RECOVER", "APLOG")]
+                              if e["kind"] in ("DROP", "RECOVER", "APLOG",
+                                               "AUDIO-LOCK", "AUDIO-DROP", "AUDIO-ERR")]
                     self._json({"now": now, "sample_s": DIAG_SAMPLE_S,
                                 "light_map": engine.light_map,
                                 "events": events, "entries": entries})
@@ -7373,6 +7717,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({
                     "scene": engine.current,
                     "bpm": round(tap.bpm, 1),
+                    "tempo_source": engine.tempo_source,
+                    "audio_lock": engine.audio_tempo.locked,
                     "lights": engine.virtual.state(),
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
                     "speeds": engine.scene_speeds,
@@ -7466,7 +7812,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             # Any genuine user action resets the auto-cycler's idle countdown, so
             # auto won't change scene/color a moment after the user just did. (Auto
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
-            _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed",
+            _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed", "/tempo_source",
                              "/drift", "/brightness", "/highlight", "/settings", "/tapchase/")
             if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
                 engine.note_user_activity()
@@ -7492,6 +7838,21 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # keeps a running scene's swap cadence from freezing/resetting mid-tap.
                 engine._rephase_on_tempo_change(old_beat_s, tap.beat_seconds)
                 self._json({"bpm": bpm})
+            elif self.path == "/tempo_source":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                mode = body.get("mode")
+                if mode not in ("manual", "audio"):
+                    self.send_response(400); self.end_headers(); return
+                if mode != engine.tempo_source:
+                    if mode == "audio":
+                        engine.audio_tempo.start()
+                    else:
+                        engine.audio_tempo.stop()   # also clears tap's external-bpm override
+                    engine.tempo_source = mode
+                    save_settings_keys(tempo_source=mode)
+                self._json({"tempo_source": engine.tempo_source,
+                            "audio_lock": engine.audio_tempo.locked})
             elif self.path == "/color":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -7897,6 +8258,14 @@ def main():
                   f"brightness {int(engine.bri_min*100)}–{int(engine.bri_max*100)}%")
     except (TypeError, ValueError) as e:
         print(f"[settings] Ignoring malformed presets: {e}")
+
+    # Audio tempo mode is persisted (enabled/disabled only, never the BPM — see
+    # AudioTempoDetector) so the rig comes back up the way it was left. The detector polls for
+    # its USB dongle in the background, so this is safe even if it isn't plugged in yet.
+    if str(settings.get("tempo_source", "manual")) == "audio":
+        engine.tempo_source = "audio"
+        engine.audio_tempo.start()
+        print("[audio-tempo] Restoring audio tempo mode (waiting for USB audio device)")
 
     def _play_startup_disco():
         engine.set_scene("disco")
