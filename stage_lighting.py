@@ -1915,7 +1915,7 @@ class SceneEngine:
     AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
                    (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
                    (180, 0, 255), (255, 0, 160)]
-    AUTO_COLOR_BEATS = 16    # change color every N beats
+    AUTO_COLOR_BEATS = 32    # change color every N beats
     AUTO_SCENE_BEATS = 64    # change scene every N beats
 
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
@@ -2201,7 +2201,6 @@ class SceneEngine:
         # of whatever scene is currently showing — see _beat_pulse_loop/flash_boost. Orthogonal
         # to tempo_source: works with manual tap-tempo or audio tempo, whichever is driving bpm.
         self.pulse_enabled = False
-        self._pulse_thread = None
         self._pulse_gen = 0   # ramp-generation token — see _fire_pulse_flash
         self._pulse_fallback_scene = None   # scene to restore once the beat locks again — see
                                              # _enter_pulse_fallback/_exit_pulse_fallback
@@ -2210,6 +2209,11 @@ class SceneEngine:
         # a new tempo locks in. Independent of Beat Light; meaningless (and left off) outside audio
         # tempo mode.
         self.silence_fallback_enabled = False
+        # Beat/silence watcher runs for the server's whole lifetime (not just while Beat Light is
+        # on) — it's what lets Beat Light auto-DISABLE itself on a lock loss and still keep
+        # watching for the relock afterward to restore/switch the scene. See _beat_pulse_loop.
+        self._pulse_thread = threading.Thread(target=self._beat_pulse_loop, daemon=True)
+        self._pulse_thread.start()
 
     def _update_staged_color(self, r, g, b):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
@@ -3847,11 +3851,7 @@ class SceneEngine:
     PULSE_DECAY_STEPS = 10
 
     def start_pulse(self):
-        if self.pulse_enabled:
-            return
         self.pulse_enabled = True
-        self._pulse_thread = threading.Thread(target=self._beat_pulse_loop, daemon=True)
-        self._pulse_thread.start()
 
     def stop_pulse(self):
         self.pulse_enabled = False
@@ -3875,15 +3875,18 @@ class SceneEngine:
         self.request_scene("pulse")
 
     def _exit_pulse_fallback(self):
-        """Beat locked again (or Beat Light/Auto Tap turned off): restore the scene that was
-        playing before the fallback — but only if the user hasn't since picked something else
-        (self.current would no longer be 'pulse' in that case)."""
+        """Beat locked again (or Beat Light/Auto Tap turned off): leave the Pulse fallback —
+        but only if the user hasn't since picked something else (self.current would no longer be
+        'pulse' in that case). Switches to a DIFFERENT scene than the one that was showing before
+        the silence, not back to the identical scene, so a relock doesn't feel like nothing
+        happened."""
         if self._pulse_fallback_scene is None:
             return
         restore = self._pulse_fallback_scene
         self._pulse_fallback_scene = None
         if self.current == "pulse":
-            self.request_scene(restore)
+            candidates = [s for s in self.AUTO_SCENES if s != restore] or [restore]
+            self.request_scene(random.choice(candidates))
 
     def _fire_pulse_flash(self):
         # A tempo-scaled ease-out: instant peak, then many steps easing back to the true color
@@ -3922,33 +3925,44 @@ class SceneEngine:
         threading.Thread(target=_ramp, daemon=True).start()
 
     def _beat_pulse_loop(self):
+        """Runs for the server's whole lifetime (started once in __init__), independent of
+        pulse_enabled — it has to keep watching for a relock (to auto-disable Beat Light and/or
+        exit the Pulse fallback) even after Beat Light has already auto-disabled itself."""
         last_beat = None
-        # Tracks whether Auto Tap has actually confirmed a lock at least once THIS run of the
-        # loop — distinguishes "beat lost" (was locked, now isn't: song ended, mic went quiet)
-        # from "never locked" (no mic, or Auto Tap just switched on, bpm sitting on its manual/
-        # default fallback). Only the former should pause anything — never-locked is a normal,
-        # steady state, not a loss worth reacting to. Resets whenever Beat Light restarts.
+        # Tracks whether Auto Tap has actually confirmed a lock at least once since tempo_source
+        # last became "audio" — distinguishes "beat lost" (was locked, now isn't: song ended, mic
+        # went quiet) from "never locked" (no mic, or Auto Tap just switched on, bpm sitting on
+        # its manual/default fallback). Only the former should pause/disable anything —
+        # never-locked is a normal, steady state, not a loss worth reacting to.
         ever_locked = False
-        while self.pulse_enabled:
+        was_lost = False
+        while True:
             beat_s = max(0.05, self.tap.beat_seconds)
             bi = self._beat_index(beat_s)
             audio_active = self.tempo_source == "audio"
-            if audio_active and self.audio_tempo.locked:
+            if not audio_active:
+                ever_locked = False   # re-arm: switching back to audio later starts fresh
+            elif self.audio_tempo.locked:
                 ever_locked = True
             lost = audio_active and ever_locked and not self.audio_tempo.locked
-            # Losing a confirmed beat pauses the flash outright. Falling back to the Pulse scene
-            # is the same trigger PLUS the separate "On Silence" toggle — Beat Light users who
-            # don't want the scene itself touched can leave that toggle off.
+            if lost and not was_lost and self.pulse_enabled:
+                # Beat lost: auto-disable Beat Light outright (toggle flips off in the UI)
+                # instead of silently pausing it.
+                self.stop_pulse()
+                save_settings_keys(pulse_enabled=False)
+            was_lost = lost
+            # Falling back to the Pulse scene is the same "lost" trigger PLUS the separate
+            # "On Silence" toggle — independent of Beat Light, since it stays live even after
+            # Beat Light auto-disables above.
             if lost and self.silence_fallback_enabled:
                 self._enter_pulse_fallback()
             else:
                 self._exit_pulse_fallback()
             if bi != last_beat:
                 last_beat = bi
-                if self.current != "off" and not lost:
+                if self.current != "off" and self.pulse_enabled and not lost:
                     self._fire_pulse_flash()
             time.sleep(0.02)
-        self._exit_pulse_fallback()   # Beat Light turned off mid-fallback -> restore the scene
 
     def set_scene(self, name, instant=False):
         with self._scene_lock:
@@ -5406,12 +5420,23 @@ class SceneEngine:
         return tuple(int(c * scale) for c in mixed)
 
     def _checkers_entry(self, ordered_devs, slot_parity, r, g, b, sec):
-        """Entry for Checkers: reveal the board as a beat-synced device sweep. A STRIP still lights
-        segment-by-segment down its own line, but "flies by" in one device-step (_flyby_slots) —
-        the same roll-out _location_entry gives the zone scenes. Each slot lands directly on its
-        final alternating color (primary or faded complement), so no cell is painted twice.
-        Honors hold/preview (_instant skips the waits). Returns False if interrupted."""
-        sched, _ = self._flyby_slots(ordered_devs, self._rollout_step_beats())
+        """Entry for Checkers: reveal the board as a beat-synced device sweep. A STRIP starts its
+        own reveal at t=0 (all strips together), segments fanning out down its own line, instead
+        of waiting on its device-index turn in the bulb sweep — matching _location_entry /
+        _repaint_or_sweep. Each slot lands directly on its final alternating color (primary or
+        faded complement), so no cell is painted twice. Honors hold/preview (_instant skips the
+        waits). Returns False if interrupted."""
+        base_step_beats = self._rollout_step_beats()
+        bulb_devs = [d for d in ordered_devs if len(self._cell_slots(d)) <= 1]
+        strip_devs = [d for d in ordered_devs if len(self._cell_slots(d)) > 1]
+        sched, _ = self._flyby_slots(bulb_devs, base_step_beats)
+        beat_s = self.tap.beat_seconds
+        for dev in strip_devs:
+            slots = self._cell_slots(dev)
+            strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
+            for j, slot in enumerate(slots):
+                sched.append((strip_t * j / len(slots), slot))
+        sched.sort(key=lambda e: e[0])
         t0 = time.monotonic()
         for off, slot in sched:
             if self._stop.is_set():
@@ -5590,10 +5615,20 @@ class SceneEngine:
         bulb_sec = {idx: self._faded_complement((rv, gv, bv)) for idx in all_lights}
 
         # Entry rollout: sweep primary color across the DEVICE track before starting ping-pong —
-        # a strip flies by in one device-step (_flyby_slots), its segments revealed at sub-step
-        # offsets, instead of costing one step per segment (so device 2 doesn't wait for device
-        # 1's whole strip to finish revealing before it starts).
-        sched, _ = self._flyby_slots(dev_track, self._rollout_step_beats())
+        # bulbs stagger by device turn (_flyby_slots); every strip starts revealing its own
+        # segments at t=0, the same instant the bulb cascade starts, instead of costing one step
+        # per segment or waiting on its device-index turn (matches _location_entry).
+        base_step_beats = self._rollout_step_beats()
+        bulb_devs = [d for d in dev_track if len(self._cell_slots(d)) <= 1]
+        strip_devs = [d for d in dev_track if len(self._cell_slots(d)) > 1]
+        sched, _ = self._flyby_slots(bulb_devs, base_step_beats)
+        beat_s = self.tap.beat_seconds
+        for dev in strip_devs:
+            slots = self._cell_slots(dev)
+            strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
+            for j, slot in enumerate(slots):
+                sched.append((strip_t * j / len(slots), slot))
+        sched.sort(key=lambda e: e[0])
         t0 = time.monotonic()
         for off, slot in sched:
             if self._stop.is_set():
