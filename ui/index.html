@@ -1834,6 +1834,11 @@
     return out;
   }
 
+  // Cell grid stays plain row-major (1..16, top-left to bottom-right) for layout — this maps each
+  // grid CELL to the bucket index that should paint it, snaking rows 2 and 4 right-to-left (8-5,
+  // 16-13) so the strip's segment order reads like a boustrophedon instead of a hard 4-8/8-4 seam.
+  const STRIP_GRID_ORDER = [0, 1, 2, 3, 7, 6, 5, 4, 8, 9, 10, 11, 15, 14, 13, 12];
+
   // Paint every strip square's 16 sub-cells from stripColors (server's per-segment data).
   function applyStripGrids() {
     for (const idx in stripGridEls) {
@@ -1850,7 +1855,10 @@
       const sig = bucketed.map(c => c.join(',')).join('|');
       if (_lastStripGridSig[idx] === sig) continue;
       _lastStripGridSig[idx] = sig;
-      bucketed.forEach((c, i) => { cells[i].style.background = `rgb(${c[0]},${c[1]},${c[2]})`; });
+      cells.forEach((cell, j) => {
+        const c = bucketed[STRIP_GRID_ORDER[j]];
+        cell.style.background = `rgb(${c[0]},${c[1]},${c[2]})`;
+      });
     }
   }
 
