@@ -2829,6 +2829,26 @@ class SceneEngine:
                 out[str(cell)] = {"r": r, "g": g, "b": b, "on": bool(r or g or b)}
         return out
 
+    def _strip_square_colors(self):
+        """Full per-segment color list for grid-extension ("Strip" checked, single-square) devices,
+        so the UI can paint the square as a blur of its N segments instead of one flat color.
+        { dev_idx(str): [[r,g,b], ...] } sourced from the same _strip_buf the physical strip gets."""
+        out = {}
+        with self._strip_lock:
+            bufs = {ip: list(buf) for ip, buf in self._strip_buf.items()}
+        for dev in self._strip_indices:
+            ip = self.light_map[dev] if dev < len(self.light_map) else None
+            if ip is None or self._seg_counts.get(dev, 1) <= 1:
+                continue
+            placement = self._seg_placements.get(ip)
+            if placement and _last_scan_devices.get(ip, "") in self._per_segment_skus:
+                continue   # per-segment devices already get individual circles
+            buf = bufs.get(ip)
+            if not buf:
+                continue
+            out[str(dev)] = [list(c) if c is not None else [0, 0, 0] for c in buf]
+        return out
+
     def _build_slots(self):
         """Build the slot table from the current light_map + resolved segment counts. Each slot is
         (device_idx, seg) where seg=0 is a flood and seg∈[1..N] a strip segment; _slot_xy holds the
@@ -8045,6 +8065,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                for i in engine._strip_indices},
                     # Per-segment device circles: cell -> its segment's live color (see above).
                     "segment_lights": _seg_lights,
+                    # Grid-extension ("Strip" checked) devices: dev_idx -> every segment's live
+                    # color, so the UI can paint the single square as a blur of N sub-squares.
+                    "strip_colors": engine._strip_square_colors(),
                     "mapping": {
                         "active": engine._mapping_active,
                         "scanning": engine._mapping_scanning,

@@ -160,7 +160,9 @@
       z-index: 2;
     }
     /* Strip / multi-zone device: shown as ONE square (vs the round flood) with a small direction
-       arrow. The N segments + grid extension are entirely under the hood — the user sees one cell. */
+       arrow. The N segments + grid extension are entirely under the hood — the user sees one cell,
+       but .strip-grid (below) tiles that cell into a blur of its actual segment colors so it still
+       reads as "more going on here" than a single flat color. */
     .light.is-strip { border-radius: 4px; }
     .strip-arrow {
       position: absolute;
@@ -170,6 +172,21 @@
       pointer-events: none;
       z-index: 3;
     }
+    /* Overlays the strip square with up to 16 sub-cells, one per (bucketed) segment. Sits above the
+       cell's own flat background/glow, below the arrow. A light blur softens the tile edges into a
+       gradient rather than a hard checkerboard. */
+    .strip-grid {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      grid-template-rows: repeat(4, 1fr);
+      border-radius: inherit;
+      overflow: hidden;
+      filter: blur(1.4px);
+      z-index: 1;
+    }
+    .strip-grid-cell { width: 100%; height: 100%; }
     .light.cz-top::before    { border-top-width: 2px; }
     .light.cz-bottom::before { border-bottom-width: 2px; }
     .light.cz-left::before   { border-left-width: 2px; }
@@ -184,6 +201,7 @@
       justify-content: center;
       font-size: 32px;
       font-weight: 800;
+      z-index: 4;
       color: rgba(0, 0, 0, 0.45);
       pointer-events: none;
       line-height: 1;
@@ -1641,6 +1659,9 @@
   let segmentLights = {};          // {cell: {r,g,b,on}} — per-segment device circles (Strip unchecked)
   let segmentCells = new Set();    // cell indices owned by per-segment circles (applyLights skips them)
   let _lastSegRGB = {};            // diff cache for segment circles (cell -> "r,g,b" | '')
+  let stripColors = {};            // {dev_idx: [[r,g,b], ...]} — every segment of a "Strip"-checked square
+  let stripGridEls = {};           // {dev_idx: [16 sub-cell divs]} for the current stage map
+  let _lastStripGridSig = {};      // diff cache for strip squares (dev_idx -> joined color string)
   let _lastSignal = [];            // latest per-position signal levels from /state
   let _lastRGB = [];               // diffing cache: last "r,g,b" (or '') written per bulb; skip unchanged
 
@@ -1765,6 +1786,19 @@
     // its own cell), NOT one square + arrow — so leave the anchor cell as a plain flood dot.
     if (info.per_segment) return;
     dot.classList.add('is-strip');
+    // 16 sub-cells tiled from the strip's actual per-segment colors (bucketed/repeated to fit) —
+    // shows there's more going on in there than one flat color, without drawing all N segments.
+    const grid = document.createElement('div');
+    grid.className = 'strip-grid';
+    const cells = [];
+    for (let i = 0; i < 16; i++) {
+      const c = document.createElement('div');
+      c.className = 'strip-grid-cell';
+      grid.appendChild(c);
+      cells.push(c);
+    }
+    dot.appendChild(grid);
+    stripGridEls[idx] = cells;
     const a = document.createElement('span');
     a.className = 'strip-arrow';
     a.textContent = info.vertical ? (info.direction > 0 ? '▼' : '▲')
@@ -1772,10 +1806,51 @@
     dot.appendChild(a);
   }
 
+  // Down/up-sample a strip's N segment colors to exactly `buckets` colors by averaging each
+  // bucket's segment range (N > buckets) or repeating segments across buckets (N < buckets).
+  function _bucketStripColors(segs, buckets) {
+    const n = segs.length;
+    if (n === 0) return null;
+    const out = [];
+    for (let i = 0; i < buckets; i++) {
+      const startF = i * n / buckets, endF = (i + 1) * n / buckets;
+      const s0 = Math.floor(startF), s1 = Math.min(n, Math.max(s0 + 1, Math.ceil(endF)));
+      let r = 0, g = 0, b = 0, cnt = 0;
+      for (let s = s0; s < s1; s++) {
+        const c = segs[s] || [0, 0, 0];
+        r += c[0]; g += c[1]; b += c[2]; cnt++;
+      }
+      out.push(cnt ? [Math.round(r / cnt), Math.round(g / cnt), Math.round(b / cnt)] : [0, 0, 0]);
+    }
+    return out;
+  }
+
+  // Paint every strip square's 16 sub-cells from stripColors (server's per-segment data).
+  function applyStripGrids() {
+    for (const idx in stripGridEls) {
+      const segs = stripColors[idx];
+      const cells = stripGridEls[idx];
+      if (!segs || !segs.length) {
+        if (_lastStripGridSig[idx] !== '') {
+          _lastStripGridSig[idx] = '';
+          cells.forEach(c => { c.style.background = ''; });
+        }
+        continue;
+      }
+      const bucketed = _bucketStripColors(segs, cells.length);
+      const sig = bucketed.map(c => c.join(',')).join('|');
+      if (_lastStripGridSig[idx] === sig) continue;
+      _lastStripGridSig[idx] = sig;
+      bucketed.forEach((c, i) => { cells[i].style.background = `rgb(${c[0]},${c[1]},${c[2]})`; });
+    }
+  }
+
   function buildStageMap(n) {
     const map = document.getElementById('stage-map');
     map.innerHTML = '';
     _lastRGB = [];   // DOM rebuilt → diff cache is stale; force a full repaint next frame
+    stripGridEls = {};      // old sub-cell divs are gone with the DOM; decorateStripCell repopulates
+    _lastStripGridSig = {}; // force a full repaint of whatever strip squares get rebuilt below
     const centerSet = centerZonePositions(n);   // dots the Center scene targets — get a zone ring
     const czCells = [];   // {el,row,col} of center dots → one group outline via applyCenterEdges()
     map.classList.remove('map-multi-row', 'map-3row', 'map-4row');
@@ -2186,9 +2261,13 @@
       }
       segmentCells = newCells;
     }
+    if (data.strip_colors !== undefined) {
+      stripColors = data.strip_colors || {};
+    }
     if (data.lights) {
       applyLights(data.lights);
       applySegmentLights();
+      applyStripGrids();
     }
     if (data.speeds !== undefined) {
       Object.assign(sceneSpeedCache, data.speeds);
@@ -2486,9 +2565,9 @@
       applyLights(_lightQueue.shift().lights);
       painted = true;
     }
-    // segment_lights rides on the (undelayed) state, but its cells are only painted alongside the
-    // device lights — repaint the per-segment circles whenever we flush a delayed lights frame.
-    if (painted) applySegmentLights();
+    // segment_lights/strip_colors ride on the (undelayed) state, but their cells are only painted
+    // alongside the device lights — repaint them whenever we flush a delayed lights frame.
+    if (painted) { applySegmentLights(); applyStripGrids(); }
   }
   setInterval(drainLightQueue, 16);
 
