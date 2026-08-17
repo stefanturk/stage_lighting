@@ -324,6 +324,58 @@
       color: #888;
       white-space: nowrap;
     }
+    /* On Silence: falls back to the Pulse scene when Auto Tap loses a confirmed beat. Only
+       meaningful with Auto Tap on, so it's greyed out and inert otherwise (see applyState). */
+    .silence-fallback-block {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+      flex-shrink: 0;
+      transition: opacity 0.15s;
+    }
+    .silence-fallback-block.disabled {
+      opacity: 0.35;
+      pointer-events: none;
+    }
+    .silence-fallback-toggle {
+      position: relative;
+      display: inline-block;
+      width: 30px;
+      height: 17px;
+      cursor: pointer;
+    }
+    .silence-fallback-toggle input { display: none; }
+    .silence-fallback-slider {
+      position: absolute;
+      inset: 0;
+      background: #222;
+      border-radius: 17px;
+      border: 1px solid #333;
+      transition: background 0.2s, border-color 0.2s;
+    }
+    .silence-fallback-slider::before {
+      content: '';
+      position: absolute;
+      width: 11px;
+      height: 11px;
+      left: 2px;
+      top: 2px;
+      background: #555;
+      border-radius: 50%;
+      transition: transform 0.2s, background 0.2s;
+    }
+    .silence-fallback-toggle input:checked + .silence-fallback-slider { background: #2e1a3a; border-color: #6a3a8a; }
+    .silence-fallback-toggle input:checked + .silence-fallback-slider::before {
+      transform: translateX(13px); background: #b866e0;
+    }
+    .silence-fallback-label {
+      font-size: 6px;
+      letter-spacing: 1px;
+      text-transform: lowercase;
+      color: #888;
+      white-space: nowrap;
+    }
 
 
     /* ── Divider ── */
@@ -1567,6 +1619,13 @@
           </label>
           <div class="audio-tempo-label" id="audio-tempo-label">auto tap</div>
         </div>
+        <div class="silence-fallback-block disabled" id="silence-fallback-block" title="When Auto Tap loses the beat, fall back to the Pulse scene until a new tempo locks in">
+          <label class="silence-fallback-toggle">
+            <input type="checkbox" id="silence-fallback-toggle" onchange="setSilenceFallback(this.checked)">
+            <span class="silence-fallback-slider"></span>
+          </label>
+          <div class="silence-fallback-label">on silence</div>
+        </div>
         <button id="tap-btn" onclick="tap()">TAP</button>
       </div>
     </div>
@@ -2262,6 +2321,12 @@
       tempoSource = data.tempo_source;
       const t = document.getElementById('audio-tempo-toggle');
       if (t) t.checked = tempoSource === 'audio';
+      document.getElementById('silence-fallback-block')?.classList.toggle('disabled', tempoSource !== 'audio');
+    }
+    if (data.silence_fallback_enabled !== undefined && data.silence_fallback_enabled !== silenceFallbackEnabled) {
+      silenceFallbackEnabled = data.silence_fallback_enabled;
+      const s = document.getElementById('silence-fallback-toggle');
+      if (s) s.checked = silenceFallbackEnabled;
     }
     if (data.audio_lock !== undefined) {
       audioLocked = !!data.audio_lock;
@@ -2669,6 +2734,8 @@
     document.getElementById('audio-tempo-block')?.classList.remove('locked');
     audioLocked = false;   // turning it off (or re-arming) always drops any prior lock immediately
     document.getElementById('tap-btn')?.classList.remove('auto-locked');
+    // "On Silence" only means anything with Auto Tap driving tempo — grey it out otherwise.
+    document.getElementById('silence-fallback-block')?.classList.toggle('disabled', !on);
     fetch('/tempo_source', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2683,6 +2750,19 @@
     pulseEnabled = on;
     document.getElementById('pulse-toggle').checked = on;
     fetch('/pulse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on }),
+    }).catch(() => {});
+  }
+
+  // ── On Silence (fall back to Pulse scene when Auto Tap loses the beat) ─
+  let silenceFallbackEnabled = false;   // mirrors the server's silence_fallback_enabled
+
+  function setSilenceFallback(on) {
+    silenceFallbackEnabled = on;
+    document.getElementById('silence-fallback-toggle').checked = on;
+    fetch('/silence_fallback', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ on }),

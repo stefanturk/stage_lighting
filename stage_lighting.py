@@ -2205,6 +2205,11 @@ class SceneEngine:
         self._pulse_gen = 0   # ramp-generation token — see _fire_pulse_flash
         self._pulse_fallback_scene = None   # scene to restore once the beat locks again — see
                                              # _enter_pulse_fallback/_exit_pulse_fallback
+        # "On Silence": when Auto Tap loses a beat it had ACTUALLY locked (not just "hasn't locked
+        # yet" — see the ever_locked guard in _beat_pulse_loop), fall back to the Pulse scene until
+        # a new tempo locks in. Independent of Beat Light; meaningless (and left off) outside audio
+        # tempo mode.
+        self.silence_fallback_enabled = False
 
     def _update_staged_color(self, r, g, b):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
@@ -3918,20 +3923,29 @@ class SceneEngine:
 
     def _beat_pulse_loop(self):
         last_beat = None
+        # Tracks whether Auto Tap has actually confirmed a lock at least once THIS run of the
+        # loop — distinguishes "beat lost" (was locked, now isn't: song ended, mic went quiet)
+        # from "never locked" (no mic, or Auto Tap just switched on, bpm sitting on its manual/
+        # default fallback). Only the former should pause anything — never-locked is a normal,
+        # steady state, not a loss worth reacting to. Resets whenever Beat Light restarts.
+        ever_locked = False
         while self.pulse_enabled:
             beat_s = max(0.05, self.tap.beat_seconds)
             bi = self._beat_index(beat_s)
-            # Auto Tap driving tempo but the beat's been lost (song ended, mic went quiet): pause
-            # the flash instead of firing on a stale/frozen bpm, and park the stage on the ambient
-            # 'pulse' scene until a new tempo locks in. See _enter_pulse_fallback/_exit_pulse_fallback.
-            gated = (self.tempo_source == "audio" and not self.audio_tempo.locked)
-            if gated:
+            audio_active = self.tempo_source == "audio"
+            if audio_active and self.audio_tempo.locked:
+                ever_locked = True
+            lost = audio_active and ever_locked and not self.audio_tempo.locked
+            # Losing a confirmed beat pauses the flash outright. Falling back to the Pulse scene
+            # is the same trigger PLUS the separate "On Silence" toggle — Beat Light users who
+            # don't want the scene itself touched can leave that toggle off.
+            if lost and self.silence_fallback_enabled:
                 self._enter_pulse_fallback()
             else:
                 self._exit_pulse_fallback()
             if bi != last_beat:
                 last_beat = bi
-                if self.current != "off" and not gated:
+                if self.current != "off" and not lost:
                     self._fire_pulse_flash()
             time.sleep(0.02)
         self._exit_pulse_fallback()   # Beat Light turned off mid-fallback -> restore the scene
@@ -7942,6 +7956,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "tempo_source": engine.tempo_source,
                     "audio_lock": engine.audio_tempo.locked,
                     "pulse_enabled": engine.pulse_enabled,
+                    "silence_fallback_enabled": engine.silence_fallback_enabled,
                     "lights": engine.virtual.state(),
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
                     "speeds": engine.scene_speeds,
@@ -8036,6 +8051,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             # auto won't change scene/color a moment after the user just did. (Auto
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
             _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed", "/tempo_source", "/pulse",
+                             "/silence_fallback",
                              "/drift", "/brightness", "/highlight", "/settings", "/tapchase/")
             if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
                 engine.note_user_activity()
@@ -8087,6 +8103,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         engine.stop_pulse()
                     save_settings_keys(pulse_enabled=on)
                 self._json({"pulse_enabled": engine.pulse_enabled})
+            elif self.path == "/silence_fallback":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                on = bool(body.get("on"))
+                if on != engine.silence_fallback_enabled:
+                    engine.silence_fallback_enabled = on
+                    save_settings_keys(silence_fallback_enabled=on)
+                self._json({"silence_fallback_enabled": engine.silence_fallback_enabled})
             elif self.path == "/color":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -8489,6 +8513,8 @@ def main():
     if bool(settings.get("pulse_enabled", False)):
         engine.start_pulse()
         print("[pulse] Restoring Beat Light mode")
+
+    engine.silence_fallback_enabled = bool(settings.get("silence_fallback_enabled", False))
 
     def _play_startup_disco():
         engine.set_scene("disco")
