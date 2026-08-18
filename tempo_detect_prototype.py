@@ -23,6 +23,7 @@ import argparse
 import array
 import math
 import wave
+from collections import deque
 
 
 KICK_LP_HZ = 150.0
@@ -31,13 +32,21 @@ HIGH_HP_HZ = 150.0
 ENV_FAST_S = 0.008
 ENV_SLOW_S = 1.5
 THRESH_RATIO = 1.8
+THRESH_RATIO_LOW = 1.1  # re-arm floor: must be well BELOW THRESH_RATIO, not just under it
 NOISE_FLOOR = 40.0
 KICK_REFRACTORY_S = 0.16
 HIGH_REFRACTORY_S = 0.05  # high-band events (hats/ghost notes) can be 16ths
 
+PLL_REJECT_WINDOW = 12       # attempts considered for the rolling reject rate
+PLL_REJECT_RATE_LIMIT = 0.4  # above this fraction, distrust the lock (not just a streak —
+                              # a bad grid rejects every OTHER correct beat, which never
+                              # forms a long consecutive streak but is still clearly wrong)
+PLL_REJECT_MIN_SAMPLES = 8   # don't judge the rate until the window has enough data
 PLL_LOCK_TOLERANCE = 0.15
 PLL_PHASE_GAIN = 0.35
-PLL_PERIOD_GAIN = 0.15
+PLL_PERIOD_GAIN = 0.15       # starting weight of the 1st accepted period estimate
+PLL_PERIOD_GAIN_MIN = 0.03   # floor once locked a while — still tracks real tempo drift
+PLL_PERIOD_GAIN_VIRTUAL_N = 1.0 / PLL_PERIOD_GAIN - 1.0  # makes accept_count=1 reproduce PLL_PERIOD_GAIN
 PLL_BPM_MIN = 50.0
 PLL_BPM_MAX = 220.0
 
@@ -45,7 +54,9 @@ QUANTUM_MIN_S = 60.0 / 400.0 / 4  # ~400bpm 16th notes, upper bound of plausibil
 QUANTUM_MAX_S = 60.0 / 50.0 / 2   # ~50bpm 8th notes, lower bound
 QUANTUM_STEPS = 60
 QUANTUM_WINDOW = 32
-QUANTUM_BLEND = 0.08
+QUANTUM_BLEND = 0.08        # starting weight — early on, this is what catches octave errors
+QUANTUM_BLEND_MIN = 0.01    # floor once the kick-only lock has plenty of evidence
+QUANTUM_BLEND_VIRTUAL_N = 1.0 / QUANTUM_BLEND - 1.0
 
 
 class OnePole:
@@ -103,15 +114,27 @@ class OnsetDetector:
         self.fast = 0.0
         self.slow = 1e-6
         self.last_onset_t = -1e9
+        self.armed = True
 
     def process(self, sample, t):
         mag = abs(sample)
         self.fast += self.fast_alpha * (mag - self.fast)
         self.slow += self.slow_alpha * (mag - self.slow)
-        if t - self.last_onset_t < self.refractory_s:
+        ratio = self.fast / self.slow if self.slow else 0.0
+        # Edge-triggered with hysteresis, not level-triggered: a single hit's decay
+        # tail routinely stays above THRESH_RATIO for longer than refractory_s (a
+        # kick's envelope doesn't clear 1.8x slow in 160ms), so a naive "fire any
+        # sample above threshold, outside refractory" re-fires on that hit's own
+        # tail. Only re-arm once the ratio has settled well below threshold
+        # (THRESH_RATIO_LOW), then require a fresh rising edge above THRESH_RATIO —
+        # refractory_s becomes a secondary minimum spacing, not the sole gate.
+        if not self.armed:
+            if ratio < THRESH_RATIO_LOW:
+                self.armed = True
             return False
-        if self.fast > THRESH_RATIO * self.slow and self.fast > NOISE_FLOOR:
+        if ratio > THRESH_RATIO and self.fast > NOISE_FLOOR and t - self.last_onset_t >= self.refractory_s:
             self.last_onset_t = t
+            self.armed = False
             return True
         return False
 
@@ -166,6 +189,8 @@ class BeatPLL:
         self.last_accepted_t = None
         self.locked = False
         self.pending = []
+        self.accept_count = 0
+        self.outcomes = deque(maxlen=PLL_REJECT_WINDOW)
 
     @property
     def bpm(self):
@@ -177,9 +202,23 @@ class BeatPLL:
             return
         iois = sorted(b - a for a, b in zip(self.pending, self.pending[1:]))
         median = iois[len(iois) // 2]
-        bpm = 60.0 / median if median > 0 else 0
+        period, bpm = median, (60.0 / median if median > 0 else 0)
+        if bpm and bpm < PLL_BPM_MIN:
+            # A kick pattern that only hits every 2nd/3rd/4th beat (half-time,
+            # "four on the floor but every other bar", etc.) has a kick-to-kick
+            # median below any plausible tactus — without this, a bootstrap window
+            # that happens to sample pure kicks (no other band's bleed-through
+            # onset to shorten the median by luck) rejects forever and never
+            # locks, since nothing here ever re-examines subdivisions of the
+            # median itself, only the raw value.
+            for d in (2, 3, 4):
+                cand_period = median / d
+                cand_bpm = 60.0 / cand_period
+                if PLL_BPM_MIN <= cand_bpm <= PLL_BPM_MAX:
+                    period, bpm = cand_period, cand_bpm
+                    break
         if PLL_BPM_MIN <= bpm <= PLL_BPM_MAX:
-            self.period = median
+            self.period = period
             self.phase = self.pending[-1]
             self.last_accepted_t = self.pending[-1]
             self.locked = True
@@ -193,14 +232,38 @@ class BeatPLL:
         predicted = (t - self.phase) % self.period
         error = predicted if predicted < self.period / 2 else predicted - self.period
         if abs(error) > self.period * PLL_LOCK_TOLERANCE:
+            self.outcomes.append(False)
+            # A wrong grid from a bad bootstrap doesn't necessarily reject every
+            # beat — e.g. locking to 2/3 of the true period rejects every OTHER
+            # correct beat forever (a stable 50% miss rate), which never forms a
+            # long consecutive streak. Judge the ROLLING RATE, not a streak: once
+            # enough of the recent window has been "syncopated", distrust the lock
+            # and re-bootstrap fresh from recent onsets instead of staying stuck.
+            if (len(self.outcomes) >= PLL_REJECT_MIN_SAMPLES
+                    and sum(1 for ok in self.outcomes if not ok) / len(self.outcomes)
+                    > PLL_REJECT_RATE_LIMIT):
+                self.locked = False
+                self.pending = [t]
+                self.accept_count = 0
+                self.outcomes.clear()
             return False
+        self.outcomes.append(True)
         self.phase += PLL_PHASE_GAIN * error
         if self.last_accepted_t is not None:
             delta = t - self.last_accepted_t
             n = max(1, round(delta / self.period))
             period_est = delta / n
             if PLL_BPM_MIN <= 60.0 / period_est <= PLL_BPM_MAX:
-                self.period += PLL_PERIOD_GAIN * (period_est - self.period)
+                self.accept_count += 1
+                # Running-average gain: starts at PLL_PERIOD_GAIN (respond fast
+                # right after lock) and shrinks like 1/n as accepted kicks pile up,
+                # so the estimate keeps tightening with evidence instead of
+                # orbiting a fixed-EMA noise floor forever. Floored at
+                # PLL_PERIOD_GAIN_MIN so a real tempo change (DJ ramp) still gets
+                # tracked instead of the estimate ossifying completely.
+                gain = max(PLL_PERIOD_GAIN_MIN,
+                           1.0 / (PLL_PERIOD_GAIN_VIRTUAL_N + self.accept_count))
+                self.period += gain * (period_est - self.period)
         self.last_accepted_t = t
         return True
 
@@ -212,7 +275,15 @@ class BeatPLL:
             return
         hinted = quantum * n
         if PLL_BPM_MIN <= 60.0 / hinted <= PLL_BPM_MAX:
-            self.period += QUANTUM_BLEND * (hinted - self.period)
+            # The quantum grid (coarse, hi-hat-derived) exists to catch octave
+            # errors (kick-only period locked to 2x/3x truth), not to fine-tune an
+            # already-good kick lock — its own resolution has multi-ms error that,
+            # multiplied by n and applied every 2s indefinitely, would out-vote a
+            # kick-only estimate that's actually more precise. Same fix as the
+            # period gain: fade this hint out as accepted-kick evidence piles up.
+            gain = max(QUANTUM_BLEND_MIN,
+                       1.0 / (QUANTUM_BLEND_VIRTUAL_N + self.accept_count))
+            self.period += gain * (hinted - self.period)
 
 
 def read_wav(path):
