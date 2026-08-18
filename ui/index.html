@@ -2829,17 +2829,20 @@
   let audioLocked = false;      // mirrors the server's audio_lock — true greys out manual TAP
   let audioConfidence = 0;      // mirrors the server's audio_confidence (0-1, synced in applyState)
 
-  // Same tiers as AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in sync if those change.
+  // Same tiers as AUDIO_CONF_LOW/AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in
+  // sync if those change.
+  const AUDIO_CONF_LOW_JS = 0.2;
   const AUDIO_CONF_MID_JS = 0.5;
   const AUDIO_CONF_HIGH_JS = 0.7;
 
-  // Beat Light's knob color reflects how much the audio lock is trusted right now: red (shaky/
-  // low, may not even be flashing every beat), yellow (normal), green (converged, flashing every
-  // beat) — grey/purple (the default toggle look) otherwise, i.e. off or not driven by audio.
+  // Beat Light's knob color reflects how much the audio lock is trusted right now: red (shaky,
+  // flashing every 4th beat), yellow (normal, every other), green (converged, every beat).
+  // Below AUDIO_CONF_LOW it isn't flashing at all — same as being unlocked — so it stays the
+  // default purple "on" color rather than red, instead of implying a flash tier that isn't firing.
   function _updateBeatLightColor() {
     const pb = document.getElementById('pulse-block');
     if (!pb) return;
-    const active = tempoSource === 'audio' && audioLocked;
+    const active = tempoSource === 'audio' && audioLocked && audioConfidence >= AUDIO_CONF_LOW_JS;
     pb.classList.toggle('conf-red', active && audioConfidence < AUDIO_CONF_MID_JS);
     pb.classList.toggle('conf-yellow', active && audioConfidence >= AUDIO_CONF_MID_JS && audioConfidence < AUDIO_CONF_HIGH_JS);
     pb.classList.toggle('conf-green', active && audioConfidence >= AUDIO_CONF_HIGH_JS);
