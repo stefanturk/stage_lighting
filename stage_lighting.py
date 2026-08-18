@@ -1965,6 +1965,17 @@ class SceneEngine:
     SPEED_EXPLODE = [6.0, 4.0, 2.0, 1.5]   # beats per pulse cycle (== spread): narrowed — slow 6 / ultra 1.5; middle (4,2) kept as the sweet spot
     SPEED_DISCO   = [0.5, 1.0, 2.0, 4.0]   # changes per beat (bigger = faster) — 2x'd across Slow-Ultra
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
+    # Aurora/Mirror: seconds for one full oscillator cycle at a slot's base rate (each slot
+    # jitters ±30% around this) — smaller = faster wander. Same "seconds per cycle,
+    # slow→ultra shrinks" convention as SPEED_RAINBOW.
+    SPEED_AURORA = [50.0, 32.0, 20.0, 12.0]
+    SPEED_MIRROR = [50.0, 32.0, 20.0, 12.0]
+    # Subdivide: multiplier on each zone's beat-subdivision stride (bigger = slower/rarer
+    # flashes everywhere at once, same "beats per step" convention as SPEED_CHASE).
+    SPEED_SUBDIVIDE = [2.0, 1.6, 1.2, 0.8]
+    # Heartbeat: decay time (seconds) of the once-per-bar cluster flash — slow→ultra shortens
+    # it from a lingering thump to a snappy hit.
+    SPEED_HEARTBEAT = [0.9, 0.6, 0.4, 0.25]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
     # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
     # DRIFT_SPEED_MULT[speed] (ultra = 4x slow). Drift AMOUNT sets only how FAR the hue wanders
@@ -3663,6 +3674,16 @@ class SceneEngine:
             return idx - half, 1, max(n - half, 1), 2
         return idx, 0, max(n, 1), 1
 
+    def _row_edge_weight(self, si, row_len):
+        """0.0 at a row's center slot, 1.0 at its outer ends — left/right distance from
+        center, in SLOT space (works identically whether the row is bulbs, strip segments,
+        or a mix, and for both 1-row and multi-row rigs since it's computed per-row). Used
+        by Subdivide to lerp stride/decay/brightness by position instead of a hard zone cut."""
+        if row_len <= 1:
+            return 0.0
+        center = (row_len - 1) / 2.0
+        return min(1.0, abs(si - center) / center)
+
     def _strip_arrow(self, idx):
         """A strip's extension axis + direction — PURELY positional, independent of the flip toggle.
         Edge column → horizontal outward (col 0 → -1 left, last col → +1 right); interior column →
@@ -5117,6 +5138,14 @@ class SceneEngine:
             self._start(lambda: self._fireworks_loop(r, g, b))
         elif name == "sparkle":
             self._start(lambda: self._sparkle_loop(r, g, b))
+        elif name == "aurora":
+            self._start(lambda: self._aurora_loop(r, g, b))
+        elif name == "mirror":
+            self._start(lambda: self._mirror_loop(r, g, b))
+        elif name == "subdivide":
+            self._start(lambda: self._subdivide_loop(r, g, b))
+        elif name == "heartbeat":
+            self._start(lambda: self._heartbeat_loop(r, g, b))
         elif name == "shift":
             self._start(lambda: self._shift_loop(r, g, b))
         elif name == "disco":
@@ -7329,6 +7358,220 @@ class SceneEngine:
             tm = time.monotonic()
             for pool in strip_pools.values():
                 render_strip_lines(pool, tm, dt, cells_lo, cells_hi, spawn_rate, head_col)
+            self._stop.wait(self._frame_dt())
+
+    @staticmethod
+    def _flash_decay(elapsed, decay_s):
+        """Eased 1.0→0.0 falloff, `elapsed` seconds into a decay_s-long flash release
+        (smoothstep, so it eases out rather than falling linearly). Shared by Subdivide and
+        Heartbeat, each of which owns its own small dict of active flashes as plain data —
+        there's no global blend to fight with Beat Light, unlike _fire_pulse_flash."""
+        if decay_s <= 0:
+            return 0.0
+        e = min(1.0, max(0.0, elapsed / decay_s))
+        f = 1.0 - e
+        return f * f * (3 - 2 * f)
+
+    def _aurora_loop(self, r, g, b):
+        """Each live slot lives its OWN slow color life, independent of every other slot: it
+        rests on a hue for a long random dwell (its 'sticking around' time — 8-18s at Medium),
+        then eases over several seconds to a freshly-picked resting hue somewhere else in the
+        band around live_color, plus a small continuous brightness wobble so it never looks
+        static even mid-dwell. No two lights are ever on the same schedule, and — unlike
+        Mirror's shared traveling ring — there's no shape linking them at all: pure
+        independent ambient drift, the calmest and slowest-changing of the four."""
+        live = self._live_slot_list()
+        if not live:
+            return
+        AURORA_HUE_SPAN = 0.18     # how far a resting hue can wander from live_color's hue
+        AURORA_VAL_SPAN = 0.12
+        GLIDE_S = (3.0, 6.0)       # time spent easing between two resting hues
+        DWELL_S = (8.0, 18.0)      # time held at a resting hue before picking the next
+
+        def pick_ofs():
+            return random.uniform(-AURORA_HUE_SPAN, AURORA_HUE_SPAN)
+
+        now0 = time.time()
+        state = {}
+        for slot in live:
+            ofs = pick_ofs()
+            state[slot] = {"from": ofs, "to": ofs, "glide_start": now0, "glide_dur": 1.0,
+                            "next_pick_at": now0 + random.uniform(*DWELL_S),
+                            "val_phase": random.uniform(0, 2 * math.pi),
+                            "val_rate": random.uniform(0.12, 0.22)}
+
+        while not self._stop.is_set() and self._is_current():
+            speed = self.scene_speeds.get('aurora', 1)
+            time_k = self.SPEED_AURORA[1] / max(1.0, self.SPEED_AURORA[speed])
+            now = time.time()
+            rv, gv, bv = self.live_color
+            h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+            for slot in live:
+                st = state[slot]
+                if now >= st["next_pick_at"]:
+                    st["from"] = st["to"]   # prior glide has always finished by next_pick_at
+                    st["to"] = pick_ofs()
+                    st["glide_start"] = now
+                    st["glide_dur"] = random.uniform(*GLIDE_S) / time_k
+                    st["next_pick_at"] = now + st["glide_dur"] + random.uniform(*DWELL_S) / time_k
+                e = min(1.0, (now - st["glide_start"]) / st["glide_dur"])
+                e = e * e * (3 - 2 * e)
+                hue_ofs = st["from"] + (st["to"] - st["from"]) * e
+                hh = (h + hue_ofs) % 1.0
+                wobble = math.sin(now * st["val_rate"] * time_k * 2 * math.pi + st["val_phase"])
+                vv = max(0.05, min(1.0, v * (1.0 - AURORA_VAL_SPAN * 0.5 + AURORA_VAL_SPAN * 0.5 * wobble)))
+                rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
+                self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
+            self._stop.wait(self._frame_dt())
+
+    def _mirror_loop(self, r, g, b):
+        """Rings of brightness/color travel outward from each row's center toward its edges —
+        a ripple, not a fixed shape — with each row (1-4, i.e. depth) offset to its own phase
+        so the different rows visibly stagger instead of moving in lockstep. Always
+        left/right-symmetric at every instant since a slot's value is a pure function of its
+        distance from ITS row's center (_row_edge_weight), never of left/right position
+        itself — distinct from Aurora, whose whole point is independent per-slot noise with
+        no shared shape at all. Not beat-quantized — pure wall-clock ripple."""
+        rows = self._rows_slots()
+        live = set(self._live_slot_list())
+        n_rows = max(1, len(rows))
+        row_cells = []   # (row_phase, [(slot, dist_from_center 0..1), ...])
+        for ri, row in enumerate(rows):
+            n = len(row)
+            cells = [(row[si], self._row_edge_weight(si, n)) for si in range(n) if row[si] in live]
+            if cells:
+                row_cells.append((ri / n_rows, cells))
+        if not row_cells:
+            return
+        RING_HUE_SPAN  = 0.08    # +/- hue tint as a ring itself passes (a flash tint, not the main color motion)
+        RING_VAL_SPAN  = 0.35    # +/- value swing — rings read as brightness pulses more than hue
+        RING_SPAN_D    = 1.4     # how many rings fit across [0,1] distance at once (visual density)
+        ANCHOR_HUE_RATE = 0.045  # hue units the BASE color rotates per full ripple cycle — successive
+                                  # ripples carry a visibly different color, a full wheel every ~22 cycles
+        t0 = time.time()
+        while not self._stop.is_set() and self._is_current():
+            speed = self.scene_speeds.get('mirror', 1)
+            cycle_s = self.SPEED_MIRROR[speed]
+            t = (time.time() - t0) / cycle_s
+            rv, gv, bv = self.live_color
+            h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+            h_anchor = (h + t * ANCHOR_HUE_RATE) % 1.0
+            for row_phase, cells in row_cells:
+                for slot, d in cells:
+                    ring = 0.5 + 0.5 * math.cos(2 * math.pi * (t - d * RING_SPAN_D - row_phase))
+                    hh = (h_anchor + RING_HUE_SPAN * (ring - 0.5)) % 1.0
+                    vv = max(0.05, min(1.0, v * (1.0 - RING_VAL_SPAN * 0.5 + RING_VAL_SPAN * ring)))
+                    rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
+                    self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
+            self._stop.wait(self._frame_dt())
+
+    def _subdivide_loop(self, r, g, b):
+        """Beat-subdivision by edge distance: center fixtures fire rarely with a long,
+        lingering decay ('kick drum'), warm and desaturated toward white; edge fixtures fire
+        often with a short, snappy decay ('hihat'), crisp and hue-shifted toward an accent
+        color — smoothly lerped across _row_edge_weight, not a hard 3-way split, so the color
+        AND the timing both read as "center vs. edges." Each slot fires independently on its
+        own beat-quantized boundary (its own stride in beats), painted from a small local
+        dict of active flashes (see _flash_decay) rather than the global Beat Light blend."""
+        live = set(self._live_slot_list())
+        rows = self._rows_slots()
+        weights = {}
+        for row in rows:
+            n = len(row)
+            for si, slot in enumerate(row):
+                if slot in live:
+                    weights[slot] = self._row_edge_weight(si, n)
+        if not weights:
+            return
+
+        CENTER_STRIDE_BEATS, EDGE_STRIDE_BEATS = 2.0, 0.5
+        CENTER_DECAY_S, EDGE_DECAY_S = 0.9, 0.25
+        CENTER_FLOOR, EDGE_FLOOR = 0.12, 0.35
+        CENTER_HUE_OFS, EDGE_HUE_OFS = 0.0, 0.09       # edges tint toward an accent hue
+        CENTER_SAT_MULT, EDGE_SAT_MULT = 0.55, 1.05    # center desaturates toward white, edges pop
+
+        last_bi = {}
+        active = {}   # slot -> (fire_time, decay_s)
+        while not self._stop.is_set() and self._is_current():
+            speed = self.scene_speeds.get('subdivide', 1)
+            beat_mult = self.SPEED_SUBDIVIDE[speed]
+            beat_s = max(0.05, self.tap.beat_seconds)
+            now = time.monotonic()
+            rv, gv, bv = self.live_color
+            h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+
+            for slot, w in weights.items():
+                stride_beats = CENTER_STRIDE_BEATS + (EDGE_STRIDE_BEATS - CENTER_STRIDE_BEATS) * w
+                bi = self._beat_index(beat_s * stride_beats * beat_mult)
+                if last_bi.get(slot) != bi:
+                    last_bi[slot] = bi
+                    decay_s = CENTER_DECAY_S + (EDGE_DECAY_S - CENTER_DECAY_S) * w
+                    active[slot] = (now, decay_s)
+
+            for slot, w in weights.items():
+                hh = (h + (CENTER_HUE_OFS + (EDGE_HUE_OFS - CENTER_HUE_OFS) * w)) % 1.0
+                ss = min(1.0, s * (CENTER_SAT_MULT + (EDGE_SAT_MULT - CENTER_SAT_MULT) * w))
+                floor_frac = CENTER_FLOOR + (EDGE_FLOOR - CENTER_FLOOR) * w
+                entry = active.get(slot)
+                f = 0.0 if entry is None else self._flash_decay(now - entry[0], entry[1])
+                if f <= 0.0:
+                    active.pop(slot, None)
+                vv = max(0.03, min(1.0, v * floor_frac + (v - v * floor_frac) * f))
+                rr, gg, bb = colorsys.hsv_to_rgb(hh, ss, vv)
+                self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
+            self._stop.wait(self._frame_dt())
+
+    def _heartbeat_loop(self, r, g, b):
+        """A small (3-5 fixture) cluster flashes together once per bar (4 beats), then a
+        fresh cluster AND a freshly-rolled accent hue are picked for the next bar — so each
+        heartbeat is visibly a different color from the last, not just a different location.
+        The accent sticks for exactly that bar (however long the tempo makes 4 beats) before
+        the next bar rolls a new one. Everything else sits at a low, static floor in the
+        TRUE picked color, so the rotating cluster's color swap reads clearly against a
+        steady background. Uses the same per-slot decaying-flash bookkeeping as Subdivide
+        (_flash_decay), with no edge-weighting — the cluster is picked uniformly at random."""
+        live = self._live_slot_list()
+        if not live:
+            return
+        BEATS_PER_BAR = 4
+        FLOOR_FRAC = 0.14
+        HEARTBEAT_HUE_SPAN = 0.30   # how far a bar's accent hue can roll from live_color's hue
+        active = {}   # slot -> fire_time
+        cur_bar = -1
+        cur_cluster = []
+        bar_hue_ofs = 0.0
+        while not self._stop.is_set() and self._is_current():
+            speed = self.scene_speeds.get('heartbeat', 1)
+            decay_s = self.SPEED_HEARTBEAT[speed]
+            beat_s = max(0.05, self.tap.beat_seconds)
+            bi = self._beat_index(beat_s)
+            bar = bi // BEATS_PER_BAR
+            now = time.monotonic()
+            if bar != cur_bar:
+                cur_bar = bar
+                k = min(len(live), random.randint(3, 5))
+                cur_cluster = random.sample(live, k)
+                bar_hue_ofs = random.uniform(-HEARTBEAT_HUE_SPAN, HEARTBEAT_HUE_SPAN)
+                for slot in cur_cluster:
+                    active[slot] = now
+
+            rv, gv, bv = self.live_color
+            h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+            floor_col = colorsys.hsv_to_rgb(h, s, v * FLOOR_FRAC)
+            floor_col = (floor_col[0] * 255, floor_col[1] * 255, floor_col[2] * 255)
+            accent_col = colorsys.hsv_to_rgb((h + bar_hue_ofs) % 1.0, s, v)
+            accent_col = (accent_col[0] * 255, accent_col[1] * 255, accent_col[2] * 255)
+
+            cluster_set = set(cur_cluster)
+            for slot in live:
+                if slot in cluster_set:
+                    f = self._flash_decay(now - active.get(slot, now), decay_s)
+                    col = (floor_col[0] + (accent_col[0] - floor_col[0]) * f,
+                           floor_col[1] + (accent_col[1] - floor_col[1]) * f,
+                           floor_col[2] + (accent_col[2] - floor_col[2]) * f)
+                    self._set_slot(slot, int(col[0]), int(col[1]), int(col[2]))
+                else:
+                    self._set_slot(slot, int(floor_col[0]), int(floor_col[1]), int(floor_col[2]))
             self._stop.wait(self._frame_dt())
 
     def _shift_loop(self, r, g, b):
