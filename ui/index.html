@@ -376,7 +376,8 @@
       pointer-events: none;
     }
     .pulse-style-btns {
-      display: flex;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
       gap: 2px;
     }
     .pst {
@@ -386,6 +387,7 @@
       font-weight: 700;
       letter-spacing: 0.5px;
       text-transform: uppercase;
+      text-align: center;
       background: #111;
       border: 1px solid #1e1e1e;
       color: #888;
@@ -690,7 +692,6 @@
 
     /* ── Scene grid ── */
     .scenes {
-      flex: 1;
       display: grid;
       grid-template-columns: repeat(4, 90px);
       /* rows: header, 4 btns, header, 4 btns, header, 4 btns, tiny-header, 4 btns */

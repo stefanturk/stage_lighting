@@ -2394,6 +2394,12 @@ class SceneEngine:
         # _fire_pulse_soft_rise/_fire_pulse_flash.
         self._pulse_soft_rise_gen = 0
         self._pulse_soft_rise_bi = None
+        # "reverse" style's build-up runs during the WHOLE gap leading up to the beat it's armed
+        # for (so the peak lands exactly ON that beat, not after it — mirror of soft's rise, but
+        # spanning virtually the whole gap instead of a short pre-rise window), claiming
+        # _pulse_gen the same way — see _fire_pulse_reverse_build/_fire_pulse_reverse_release.
+        self._pulse_reverse_build_gen = 0
+        self._pulse_reverse_build_bi = None
         self._pulse_fallback_scene = None   # scene to restore once the beat locks again — see
                                              # _enter_pulse_fallback/_exit_pulse_fallback
         # "On Silence": when Auto Tap goes genuinely quiet (no onsets at all — audio_tempo.no_signal,
@@ -4112,7 +4118,8 @@ class SceneEngine:
     PULSE_SOFT_RISE_TARGET = 0.75
     # "Reverse" mode: builds UP across most of the beat gap (opposite of every other mode, which
     # decays FROM a peak) then snaps back near-instantly — reuses hard mode's snap-back mechanics
-    # for that release, see _fire_pulse_reverse. FRACTION pushed close to the full gap (a longer
+    # for that release, see _fire_pulse_reverse_build/_fire_pulse_reverse_release. FRACTION pushed
+    # close to the full gap (a longer
     # build), EXPONENT brought down from a pure square so the climb is noticeable sooner instead
     # of sitting nearly flat for the first chunk of the beat (still an ease-in overall — rises
     # faster than it decays away, since there's no matching decay leg here at all).
@@ -4244,6 +4251,11 @@ class SceneEngine:
             self.request_scene(random.choice(candidates))
 
     def _fire_pulse_flash(self, bi=None):
+        # Covers "hard"/"medium"/"soft" — "reverse" is handled entirely separately
+        # (_fire_pulse_reverse_build/_fire_pulse_reverse_release, called directly from
+        # _beat_pulse_loop) since its build-up has to run during the WHOLE gap before the beat
+        # rather than being kicked off here at the beat itself.
+        #
         # A ramp generation token: if this beat's ramp/flash is still mid-flight when the NEXT
         # beat fires, the newer one claims the token and the older one abandons its remaining
         # steps instead of the two racing to set pulse_blend out of order.
@@ -4263,8 +4275,6 @@ class SceneEngine:
             self._fire_pulse_hard(my_gen)
         elif self.pulse_style == "soft":
             self._fire_pulse_soft(my_gen)
-        elif self.pulse_style == "reverse":
-            self._fire_pulse_reverse(my_gen)
         else:
             self._fire_pulse_medium(my_gen)
 
@@ -4414,23 +4424,28 @@ class SceneEngine:
                     self.real.pulse_reassert(final=final)
         threading.Thread(target=_ramp, daemon=True).start()
 
-    def _fire_pulse_reverse(self, my_gen):
-        # "reverse" is hard mode played backward: instead of an instant uncapped peak that then
-        # snaps off (hard), it BUILDS to an instant uncapped peak over most of the beat gap
-        # (PULSE_REVERSE_RISE_FRACTION, ease-in ramp blend 1.0 -> 0.0 via PULSE_REVERSE_RISE_EXPONENT
-        # — accelerating toward the peak, but a low-enough exponent that the climb is noticeable
-        # from early on rather than sitting nearly flat at first) and then snaps off exactly like
-        # hard's release ("virtually no tail" is exactly what that release already does — no new
-        # release logic needed). The build ramp reuses medium's safe step-thread mechanics (only
-        # the final step forces) rather than forcing every step, which is the exact wire-overload
-        # mistake documented above _fire_pulse_medium's constants.
-        beat_s = max(0.05, self.tap.beat_seconds)
-        rise_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_REVERSE_RISE_FRACTION)
+    def _fire_pulse_reverse_build(self, bi, time_to_next):
+        """Build half of "reverse" style, scheduled from _beat_pulse_loop as soon as the PREVIOUS
+        beat lands (so it has virtually the whole `time_to_next` gap to work with) rather than
+        waiting for beat `bi` itself — that's what makes the peak land ON `bi` instead of the
+        build only starting there. Ease-in ramp, blend 1.0 -> 0.0 (true color -> uncapped peak,
+        same as hard) via PULSE_REVERSE_RISE_EXPONENT — accelerating toward the peak, but a
+        low-enough exponent that the climb is noticeable from early on rather than sitting nearly
+        flat at first. PULSE_REVERSE_RISE_FRACTION leaves a small margin so the peak (and the
+        forced wire write that carries it) lands slightly BEFORE `bi`, not after. Reuses medium's
+        safe step-thread mechanics (only the final step forces) rather than forcing every step,
+        which is the exact wire-overload mistake documented above _fire_pulse_medium's constants.
+        Claims _pulse_gen itself so _fire_pulse_reverse_release can reuse the same token instead
+        of racing it — see there."""
+        self._pulse_gen += 1
+        my_gen = self._pulse_gen
+        self._pulse_reverse_build_gen = my_gen
+        self._pulse_reverse_build_bi = bi
+
+        rise_s = max(self.PULSE_DECAY_MIN_S, time_to_next * self.PULSE_REVERSE_RISE_FRACTION)
         n = max(4, min(self.PULSE_DECAY_STEPS, int(rise_s / self.PULSE_STEP_MIN_S) + 1))
         ramp = [(rise_s * i / (n - 1),
                  1.0 - (i / (n - 1)) ** self.PULSE_REVERSE_RISE_EXPONENT) for i in range(n)]
-        bulb_hold = min(self.PULSE_HARD_HOLD_BULB_S, self.PULSE_HARD_HOLD_BULB_MAX_FRAC * beat_s)
-        bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
 
         def _ramp():
             t0 = time.time()
@@ -4454,8 +4469,29 @@ class SceneEngine:
                 self._set_pulse_blend(blend, force=final)
                 if self.real is not None:
                     self.real.pulse_reassert(final=final)
-            # At peak (blend=0.0, forced) — snap back near-instantly, hard mode's exact release:
-            # strips release first on their crisp hold, bulbs held longer to physically register.
+        threading.Thread(target=_ramp, daemon=True).start()
+
+    def _fire_pulse_reverse_release(self, bi):
+        """Release half of "reverse" style, called AT beat `bi` from _beat_pulse_loop. If the
+        build (above) reached peak in time for this exact beat, blend is already sitting at 0.0
+        (forced) — this just snaps it back to true color near-instantly, hard mode's exact
+        release mechanics ("virtually no tail" is exactly what that already does). Reuses the
+        build's own _pulse_gen token (rather than bumping a fresh one) so a build still finishing
+        its last step or two isn't cut off out from under itself.
+
+        If no build reached this beat (the very first "reverse" beat after switching styles, or
+        a stride change meant nothing was armed in time) there's nothing to release — fall back
+        to an ordinary hard flash instead, since there's no time left to build one now."""
+        if self._pulse_reverse_build_bi != bi:
+            self._pulse_gen += 1
+            self._fire_pulse_hard(self._pulse_gen)
+            return
+        my_gen = self._pulse_reverse_build_gen
+        beat_s = max(0.05, self.tap.beat_seconds)
+        bulb_hold = min(self.PULSE_HARD_HOLD_BULB_S, self.PULSE_HARD_HOLD_BULB_MAX_FRAC * beat_s)
+        bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
+
+        def _release():
             time.sleep(self.PULSE_HARD_HOLD_S)
             if my_gen != self._pulse_gen:
                 return
@@ -4468,7 +4504,7 @@ class SceneEngine:
             self._set_pulse_cap(5.0, strips=False)
             if self.real is not None:
                 self.real.pulse_reassert(final=True)
-        threading.Thread(target=_ramp, daemon=True).start()
+        threading.Thread(target=_release, daemon=True).start()
 
     def _pulse_stride(self, audio_active):
         """How many beat-grid slots apart Beat Light flashes right now — scales with how
@@ -4507,6 +4543,9 @@ class SceneEngine:
         # Upcoming beat index "soft" style's pre-rise has already fired for — armed once per
         # beat so a few poll ticks landing inside the rise window don't restart it.
         soft_rise_armed_bi = None
+        # Beat index "reverse" style's build-up is currently aimed at — armed once per beat, same
+        # idea as soft_rise_armed_bi.
+        reverse_build_armed_bi = None
         while True:
             beat_s = max(0.05, self.tap.beat_seconds)
             bi = self._beat_index(beat_s)
@@ -4555,8 +4594,29 @@ class SceneEngine:
                 # regardless of when Beat Light was toggled on/off or the stride changed.
                 # Strobe's own flash already conflicts visually with Beat Light's — skip firing
                 # while it's current (not a full disable: resumes instantly on any other scene).
-                if (stride and bi % stride == 0 and self.current not in ("off", "strobe")
-                        and self.pulse_enabled and not unlocked):
+                should_fire = (stride and bi % stride == 0 and self.current not in ("off", "strobe")
+                               and self.pulse_enabled and not unlocked)
+                if self.pulse_style == "reverse":
+                    # Unlike every other style, "reverse"'s peak has to land exactly ON the beat,
+                    # which means its build-up ramp needs virtually the WHOLE gap leading up to
+                    # it — so building starts here, right as the gap begins, rather than at the
+                    # beat that will end it (see _fire_pulse_reverse_build's docstring for why).
+                    if should_fire:
+                        self._fire_pulse_reverse_release(bi)
+                    # Arm the build toward whichever beat fires NEXT (search forward past any
+                    # stride-skipped beats — bounded, stride maxes out at 4) so a lower-confidence
+                    # cadence still gets its peak on the right beat instead of a skipped one.
+                    if self.pulse_enabled and not unlocked and self.current not in ("off", "strobe"):
+                        next_stride = self._pulse_stride(audio_active)
+                        if next_stride:
+                            nb = bi + 1
+                            while nb % next_stride != 0:
+                                nb += 1
+                            if nb != reverse_build_armed_bi:
+                                reverse_build_armed_bi = nb
+                                time_to_next = (nb - bi - self._beat_frac(beat_s)) * beat_s
+                                self._fire_pulse_reverse_build(nb, time_to_next)
+                elif should_fire:
                     self._fire_pulse_flash(bi if self.pulse_style == "soft" else None)
             time.sleep(0.02)
 
