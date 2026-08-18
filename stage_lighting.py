@@ -131,8 +131,9 @@ AUDIO_QUANTUM_BLEND_MIN = 0.01      # floor once the kick-only lock has plenty o
 AUDIO_QUANTUM_BLEND_VIRTUAL_N = 1.0 / AUDIO_QUANTUM_BLEND - 1.0
 AUDIO_LOCK_DROP_S = 4.0        # no confirmed kick this long -> report lock lost (still free-runs)
 AUDIO_NO_SIGNAL_S = 8.0        # no onset heard at all this long -> genuinely silent, not just unlocked
-AUDIO_CONF_HIGH = 0.8          # confidence at/above this -> Beat Light flashes every beat
-AUDIO_CONF_LOW = 0.4           # confidence below this -> flashes every 4th beat; between = every other
+AUDIO_CONF_HIGH = 0.7          # confidence at/above this -> Beat Light flashes every beat
+AUDIO_CONF_MID = 0.5           # at/above this (below HIGH) -> every other beat (the old default)
+AUDIO_CONF_LOW = 0.2           # at/above this (below MID) -> every 4th beat; below this -> no flash
 AUDIO_CAPTURE_CHUNK = 256      # frames per arecord read
 
 
@@ -4337,20 +4338,28 @@ class SceneEngine:
                 # Stride scales with how confident the PLL currently is (AudioTempoDetector.
                 # confidence, mirrored from _BeatPLL.confidence): a solid, converged lock flashes
                 # every beat; a fresh or shaky one (still bootstrapping, or chewing through a
-                # syncopated passage) backs off to every 4th so it doesn't flash on a guess.
-                # Manual tap (no confidence signal) and "audio but not locked" both keep the
-                # long-standing every-other default — the latter doesn't matter since `unlocked`
-                # suppresses firing outright below.
+                # syncopated passage) backs off, and a near-worthless guess (< AUDIO_CONF_LOW)
+                # doesn't flash at all rather than flash on noise. Manual tap (no confidence
+                # signal) and "audio but not locked" both keep the long-standing every-other
+                # default — the latter doesn't matter since `unlocked` suppresses firing outright
+                # below. stride=0 is the sentinel for "don't flash this beat."
                 if audio_active and self.audio_tempo.locked:
                     conf = self.audio_tempo.confidence
-                    stride = 1 if conf >= AUDIO_CONF_HIGH else 4 if conf < AUDIO_CONF_LOW else 2
+                    if conf >= AUDIO_CONF_HIGH:
+                        stride = 1
+                    elif conf >= AUDIO_CONF_MID:
+                        stride = 2
+                    elif conf >= AUDIO_CONF_LOW:
+                        stride = 4
+                    else:
+                        stride = 0
                 else:
                     stride = 2
                 # bi is the absolute beat-grid index, so this stays in sync with the grid
                 # regardless of when Beat Light was toggled on/off or the stride changed.
                 # Strobe's own flash already conflicts visually with Beat Light's — skip firing
                 # while it's current (not a full disable: resumes instantly on any other scene).
-                if (bi % stride == 0 and self.current not in ("off", "strobe")
+                if (stride and bi % stride == 0 and self.current not in ("off", "strobe")
                         and self.pulse_enabled and not unlocked):
                     self._fire_pulse_flash()
             time.sleep(0.02)
