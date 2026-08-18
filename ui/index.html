@@ -357,11 +357,13 @@
       color: #888;
       white-space: nowrap;
     }
-    /* Soft/Hard: off (soft) eases the beat flash back down over the beat gap with a capped
-       peak; on (hard) fires the old full-intensity peak as a single instant strobe. Only
-       meaningful with Beat Light on, so it's greyed out (but keeps its checked state) otherwise
-       — see applyState/setPulseEnabled. */
-    .pulse-hard-block {
+    /* Flash style: 4-way pick (soft / medium / hard / reverse) for the Beat Light flash shape —
+       see stage_lighting.py's SceneEngine.pulse_style / _fire_pulse_flash for what each does.
+       Only meaningful with Beat Light on, so it's greyed out (but keeps its selection) otherwise
+       — see applyState/setPulseEnabled. Modeled on the .speed-btns/.spd segmented control
+       (same "pick 1 of N" pattern already used for the Speed row) but sized to fit this small
+       toggle-row footprint. */
+    .pulse-style-block {
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -369,42 +371,34 @@
       flex-shrink: 0;
       transition: opacity 0.15s;
     }
-    .pulse-hard-block.disabled {
+    .pulse-style-block.disabled {
       opacity: 0.35;
       pointer-events: none;
     }
-    .pulse-hard-toggle {
-      position: relative;
-      display: inline-block;
-      width: 44px;
-      height: 25px;
+    .pulse-style-btns {
+      display: flex;
+      gap: 2px;
+    }
+    .pst {
+      padding: 4px 5px;
+      border-radius: 8px;
+      font-size: 6px;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+      text-transform: uppercase;
+      background: #111;
+      border: 1px solid #1e1e1e;
+      color: #888;
       cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+      transition: background 0.1s, color 0.1s, border-color 0.1s;
     }
-    .pulse-hard-toggle input { display: none; }
-    .pulse-hard-slider {
-      position: absolute;
-      inset: 0;
-      background: #222;
-      border-radius: 25px;
-      border: 1px solid #333;
-      transition: background 0.2s, border-color 0.2s;
+    .pst.active {
+      background: #2e1a3a;
+      border-color: #6a3a8a;
+      color: #b866e0;
     }
-    .pulse-hard-slider::before {
-      content: '';
-      position: absolute;
-      width: 18px;
-      height: 18px;
-      left: 3px;
-      top: 3px;
-      background: #555;
-      border-radius: 50%;
-      transition: transform 0.2s, background 0.2s;
-    }
-    .pulse-hard-toggle input:checked + .pulse-hard-slider { background: #2e1a3a; border-color: #6a3a8a; }
-    .pulse-hard-toggle input:checked + .pulse-hard-slider::before {
-      transform: translateX(19px); background: #b866e0;
-    }
-    .pulse-hard-label {
+    .pulse-style-label {
       font-size: 6px;
       letter-spacing: 1px;
       text-transform: lowercase;
@@ -1576,12 +1570,9 @@
     <div class="speed-row">
       <span class="speed-label">speed</span>
       <div class="speed-btns" id="speed-btns"></div>
-      <div class="pulse-hard-block disabled" id="pulse-hard-block" title="Off: eased comedown. On: single full-intensity strobe, no decay">
-        <label class="pulse-hard-toggle">
-          <input type="checkbox" id="pulse-hard-toggle" onchange="setPulseHard(this.checked)">
-          <span class="pulse-hard-slider"></span>
-        </label>
-        <div class="pulse-hard-label">soft/hard</div>
+      <div class="pulse-style-block disabled" id="pulse-style-block" title="Beat Light flash shape: soft (long tail + pre-rise), medium (default), hard (instant strobe), reverse (builds up, snaps off)">
+        <div class="pulse-style-btns" id="pulse-style-btns"></div>
+        <div class="pulse-style-label">flash style</div>
       </div>
       <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
         <label class="pulse-toggle">
@@ -2431,12 +2422,11 @@
       pulseEnabled = data.pulse_enabled;
       const p = document.getElementById('pulse-toggle');
       if (p) p.checked = pulseEnabled;
-      document.getElementById('pulse-hard-block')?.classList.toggle('disabled', !pulseEnabled);
+      document.getElementById('pulse-style-block')?.classList.toggle('disabled', !pulseEnabled);
     }
-    if (data.pulse_hard_enabled !== undefined && data.pulse_hard_enabled !== pulseHardEnabled) {
-      pulseHardEnabled = data.pulse_hard_enabled;
-      const ph = document.getElementById('pulse-hard-toggle');
-      if (ph) ph.checked = pulseHardEnabled;
+    if (data.pulse_style !== undefined && data.pulse_style !== pulseStyle) {
+      pulseStyle = data.pulse_style;
+      updatePulseStyleBtns(pulseStyle);
     }
     // While auto is driving from the server, follow its color on the swatches so the
     // highlighted swatch matches what's actually playing.
@@ -2869,9 +2859,9 @@
   function setPulseEnabled(on) {
     pulseEnabled = on;
     document.getElementById('pulse-toggle').checked = on;
-    // Soft/hard only means anything while Beat Light is on — grey it out otherwise, but
-    // leave its checked state alone so the choice is preserved for next time.
-    document.getElementById('pulse-hard-block')?.classList.toggle('disabled', !on);
+    // Flash style only means anything while Beat Light is on — grey it out otherwise, but
+    // leave its selection alone so the choice is preserved for next time.
+    document.getElementById('pulse-style-block')?.classList.toggle('disabled', !on);
     fetch('/pulse', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2879,17 +2869,38 @@
     }).catch(() => {});
   }
 
-  // ── Soft/Hard (Beat Light peak style) ───────────────────────────────
-  let pulseHardEnabled = false;   // mirrors the server's pulse_hard_enabled
+  // ── Flash style (Beat Light peak/tail shape) ────────────────────────
+  const PULSE_STYLE_VALUES = ['soft', 'medium', 'hard', 'reverse'];
+  const PULSE_STYLE_LABELS = ['soft', 'med', 'hard', 'rev'];
+  let pulseStyle = 'medium';   // mirrors the server's pulse_style
 
-  function setPulseHard(on) {
-    pulseHardEnabled = on;
-    document.getElementById('pulse-hard-toggle').checked = on;
-    fetch('/pulse_hard', {
+  function buildPulseStyleBtns() {
+    const container = document.getElementById('pulse-style-btns');
+    container.innerHTML = '';
+    PULSE_STYLE_VALUES.forEach((style, i) => {
+      const el = document.createElement('div');
+      el.className = 'pst';
+      el.dataset.style = style;
+      el.textContent = PULSE_STYLE_LABELS[i];
+      el.onclick = () => setPulseStyle(style);
+      container.appendChild(el);
+    });
+  }
+
+  function setPulseStyle(style) {
+    pulseStyle = style;
+    updatePulseStyleBtns(style);
+    fetch('/pulse_style', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ on }),
+      body: JSON.stringify({ style }),
     }).catch(() => {});
+  }
+
+  function updatePulseStyleBtns(style) {
+    document.querySelectorAll('.pst').forEach(el => {
+      el.classList.toggle('active', el.dataset.style === style);
+    });
   }
 
   // ── On Silence (fall back to Pulse scene when Auto Tap loses the beat) ─
@@ -3895,6 +3906,8 @@
   })();
   buildSwatches();
   buildSpeedBtns();
+  buildPulseStyleBtns();
+  updatePulseStyleBtns(pulseStyle);
   buildScenes();
   document.getElementById('btn-off')?.classList.add('active');
   applyNoDriftState(PRESETS[selectedSwatch]);
