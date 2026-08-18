@@ -1953,11 +1953,17 @@ class SceneEngine:
     # Slow); Ultra held fixed and Med/Fast re-spaced geometrically between them (was a flat
     # halving [12.0,6.0,3.0,1.5]). step_time = SPEED_SPARKLE[speed] / (n*2), so SMALLER is faster.
     SPEED_SPARKLE = [6.0, 3.78, 2.381, 1.5]
+    # Bulb breathing band: how long (seconds) the band pauses at full width — full brightness
+    # held on its interior cells — before its tail starts chasing forward and shrinking it back
+    # down. Without this the band reversed direction the instant it hit hi_len, so a cell was
+    # only ever full-bright for a blink; Chase's dot/tail comet holds its bright head far longer
+    # by comparison. See _sparkle_loop's render_band.
+    SPARKLE_HOLD_S = 0.45
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
     SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
     SPEED_EXPLODE = [6.0, 4.0, 2.0, 1.5]   # beats per pulse cycle (== spread): narrowed — slow 6 / ultra 1.5; middle (4,2) kept as the sweet spot
-    SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]
+    SPEED_DISCO   = [0.5, 1.0, 2.0, 4.0]   # changes per beat (bigger = faster) — 2x'd across Slow-Ultra
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
     # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
@@ -2043,8 +2049,8 @@ class SceneEngine:
     # browser ran its own auto timer, so a backgrounded/forgotten tab kept firing scene
     # changes nobody could see = "phantom" changes.) Lists mirror the UI's AUTO_SCENES
     # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
-    AUTO_SCENES = ["rainbow", "split", "checkers", "ocean",
-                   "chase", "sparkle", "fireworks", "disco"]
+    AUTO_SCENES = ["rainbow", "ocean", "split", "checkers",
+                   "sparkle", "chase", "fireworks", "disco"]
 
     # Scenes whose STRIPS ease (soft ~0.5s fade) instead of hard-cutting — the abrupt all-at-once
     # looks (a solid flood, the checkers 2-beat swap, a location zone, everywhere). off/strobe stay
@@ -2087,6 +2093,8 @@ class SceneEngine:
                    (180, 0, 255), (255, 0, 160)]
     AUTO_COLOR_BEATS = 32    # change color every N beats
     AUTO_SCENE_BEATS = 64    # change scene every N beats
+    AUTO_SONGCHANGE_DROP = 0.35        # confidence must fall this far below its recent baseline to count as "sudden"
+    AUTO_SONGCHANGE_EMA_ALPHA = 0.15   # smoothing factor per _auto_loop tick (~0.05s) for the baseline
 
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
         self.virtual = virtual
@@ -2210,6 +2218,13 @@ class SceneEngine:
         self._auto_next_scene_beat = 0
         self._auto_scene_history = []   # last few scenes, to avoid immediate repeats
         self._auto_color_history = []   # last few color indices, to avoid immediate repeats
+        # Song-change short-circuit (Auto Tap only): a slow rolling baseline of audio confidence
+        # and an arm/disarm latch so a sudden drop below that baseline (new track, hard transition)
+        # force-picks a new scene and restarts both clocks instead of waiting for the next
+        # scheduled beat-count checkpoint. See _auto_loop. Disarmed while confidence stays low
+        # through a transition so it fires once, not repeatedly.
+        self._auto_conf_ema = 0.0
+        self._auto_songchange_armed = True
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
         self._auto_thread.start()
 
@@ -4509,25 +4524,26 @@ class SceneEngine:
     def _pulse_stride(self, audio_active):
         """How many beat-grid slots apart Beat Light flashes right now — scales with how
         confident the PLL currently is (AudioTempoDetector.confidence, mirrored from
-        _BeatPLL.confidence): a solid, converged lock flashes every beat; a fresh or shaky one
-        (still bootstrapping, or chewing through a syncopated passage) backs off, and a
-        near-worthless guess (< AUDIO_CONF_LOW) doesn't flash at all rather than flash on noise.
-        Manual tap (no confidence signal) and "audio but not locked" both keep the long-standing
-        every-other default — the latter doesn't matter since `unlocked` suppresses firing
-        outright at the call site. 0 is the sentinel for "don't flash this beat." Used both at
-        the beat itself and a beat ahead of time (by "soft" style's pre-rise, see
-        _beat_pulse_loop) to decide whether a beat is going to fire at all."""
+        _BeatPLL.confidence): a solid, converged lock flashes every other beat (the max rate); a
+        fresh or shaky one (still bootstrapping, or chewing through a syncopated passage) backs
+        off to every 4th, then every 8th, and a near-worthless guess (< AUDIO_CONF_LOW) doesn't
+        flash at all rather than flash on noise. Manual tap (no confidence signal) and "audio but
+        not locked" both keep the long-standing every-4th default — the latter doesn't matter
+        since `unlocked` suppresses firing outright at the call site. 0 is the sentinel for
+        "don't flash this beat." Used both at the beat itself and a beat ahead of time (by "soft"
+        style's pre-rise, see _beat_pulse_loop) to decide whether a beat is going to fire at
+        all."""
         if audio_active and self.audio_tempo.locked:
             conf = self.audio_tempo.confidence
             if conf >= AUDIO_CONF_HIGH:
-                return 1
-            elif conf >= AUDIO_CONF_MID:
                 return 2
-            elif conf >= AUDIO_CONF_LOW:
+            elif conf >= AUDIO_CONF_MID:
                 return 4
+            elif conf >= AUDIO_CONF_LOW:
+                return 8
             else:
                 return 0
-        return 2
+        return 4
 
     def _beat_pulse_loop(self):
         """Runs for the server's whole lifetime (started once in __init__), independent of
@@ -4604,7 +4620,7 @@ class SceneEngine:
                     if should_fire:
                         self._fire_pulse_reverse_release(bi)
                     # Arm the build toward whichever beat fires NEXT (search forward past any
-                    # stride-skipped beats — bounded, stride maxes out at 4) so a lower-confidence
+                    # stride-skipped beats — bounded, stride maxes out at 8) so a lower-confidence
                     # cadence still gets its peak on the right beat instead of a skipped one.
                     if self.pulse_enabled and not unlocked and self.current not in ("off", "strobe"):
                         next_stride = self._pulse_stride(audio_active)
@@ -4650,10 +4666,11 @@ class SceneEngine:
         self._strip_seg_outgoing = set()
         self._instant = instant   # hold/preview → scenes skip their entry roll-out
         self.current = name
-        if name == "off" and self.pulse_enabled:
+        if name in ("off", "blackout") and self.pulse_enabled:
             # Off means "lights out" — Beat Light flashing on top of a dark stage makes no sense,
             # so switching to Off also turns it off (toggle flips off in the UI, like the
-            # auto-disable-on-lock-loss path).
+            # auto-disable-on-lock-loss path). Blackout is the same "lights out" state (used by
+            # the startup-disco finisher), just not user-facing as its own button.
             self.stop_pulse()
             save_settings_keys(pulse_enabled=False)
         # Strip transition softness: the abrupt all-at-once scenes ease their strips over ~0.5s
@@ -4702,7 +4719,11 @@ class SceneEngine:
             self._stop_drift()
 
         # ── Static scenes ──────────────────────────────────────────────────
-        if name == "off":
+        if name in ("off", "blackout"):
+            # "blackout" was previously undispatched — set_scene("blackout") (used by the
+            # startup-disco finisher, ~64 beats after every deploy) set self.current with no
+            # matching branch below, so nothing repainted and the stage froze on disco's very
+            # last frame forever (colorful, not dark) instead of actually going dark.
             self._set_all_reliable(0, 0, 0, on=False)
         elif name in ("all", "white"):
             self._set_all_reliable(r, g, b)
@@ -5136,6 +5157,11 @@ class SceneEngine:
             self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
             self._auto_scene_history = []
             self._auto_color_history = []
+        elif not on and self.auto_on:
+            # Clear song-change detector state so a later re-enable starts clean instead
+            # of carrying a stale baseline/arm state into the new session.
+            self._auto_conf_ema = 0.0
+            self._auto_songchange_armed = True
         self.auto_on = on
 
     def note_user_activity(self):
@@ -5187,6 +5213,22 @@ class SceneEngine:
             try:
                 if self.auto_on:
                     bi = self._beat_index(max(0.05, self.tap.beat_seconds))
+                    if self.tempo_source == "audio":
+                        conf = self.audio_tempo.confidence
+                        if (self._auto_songchange_armed
+                                and self._auto_conf_ema >= AUDIO_CONF_MID
+                                and (self._auto_conf_ema - conf) >= self.AUTO_SONGCHANGE_DROP):
+                            # Sudden confidence drop below the recent baseline: treat as a
+                            # song change and short-circuit the rotation — force a new scene
+                            # now and restart both clocks, rather than waiting out the rest
+                            # of the current beat-count interval.
+                            self._auto_songchange_armed = False
+                            self._auto_pick_scene()
+                            self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
+                            self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
+                        elif conf >= AUDIO_CONF_MID:
+                            self._auto_songchange_armed = True
+                        self._auto_conf_ema += (conf - self._auto_conf_ema) * self.AUTO_SONGCHANGE_EMA_ALPHA
                     if bi >= self._auto_next_color_beat:
                         self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
                         self._auto_pick_color()
@@ -7100,7 +7142,7 @@ class SceneEngine:
             hi_len = L * 0.70
             lo_len = max(0.5, L * 0.30)
             return {"order": order, "L": L, "hi_len": hi_len, "lo_len": lo_len,
-                    "head": 0.0, "tail": 0.0, "brightening": True, "strip": strip}
+                    "head": 0.0, "tail": 0.0, "brightening": True, "strip": strip, "hold": 0.0}
 
         # BULBS run the breathing band (strip slots excluded from its order). STRIPS do NOT breathe —
         # each runs its own pool of short last→first "lines of light" (below), so Sparkle reads
@@ -7169,6 +7211,12 @@ class SceneEngine:
                 band["head"] += rate * dt
                 if band["head"] - band["tail"] >= band["hi_len"]:
                     band["brightening"] = False
+                    band["hold"] = self.SPARKLE_HOLD_S
+            elif band["hold"] > 0.0:
+                # Pause at full width — head/tail both fixed — so the interior cells actually
+                # sit at hi (not mid-fade) for a beat instead of the tail chasing forward the
+                # instant hi_len is reached.
+                band["hold"] -= dt
             else:
                 band["tail"] += rate * dt
                 if band["head"] - band["tail"] <= band["lo_len"]:
@@ -7261,10 +7309,12 @@ class SceneEngine:
         prev_t = time.time()
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
-            hi = (max(1, r), max(1, g), max(1, b))                                       # bright: 100%
-            lo = (max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30)))   # dim:   30%
             m = max(r, g, b) or 1
-            head_col = (r * 255.0 / m, g * 255.0 / m, b * 255.0 / m)   # value-maxed shared line color
+            hs = 255.0 / m
+            full = (r * hs, g * hs, b * hs)   # value-maxed live color, same trick chase's dot_rgb() uses
+            hi = (max(1, int(full[0])), max(1, int(full[1])), max(1, int(full[2])))          # bright: 100%
+            lo = (max(1, int(full[0] * 0.30)), max(1, int(full[1] * 0.30)), max(1, int(full[2] * 0.30)))  # dim: 30%
+            head_col = full   # value-maxed shared line color
             speed = self.scene_speeds.get('sparkle', 1)
             step_time = self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
             rate = 1.0 / step_time   # cells/sec the band's active edge advances
@@ -7534,8 +7584,10 @@ class SceneEngine:
                     slot_t0[target] = now
                     changed += 1
             # Each slot decays from its last recolor toward the floor over the time it takes the
-            # shuffle to come back around to it (~n/per_tick ticks) — "fade until replaced".
-            tau = max(interval, (n_live / max(1, per_tick)) * interval)
+            # shuffle to come back around to it (~n/per_tick ticks) — "fade until replaced". 2x'd
+            # so a slot lingers well past its next scheduled recolor instead of hitting true black
+            # right before the shuffle reaches it again.
+            tau = 2.0 * max(interval, (n_live / max(1, per_tick)) * interval)
             for slot in range(n):
                 hue = light_hues[slot]
                 if hue is None:
@@ -9249,16 +9301,6 @@ def main():
         _pulse_style = "hard" if settings.get("pulse_hard_enabled") else "medium"
     engine.pulse_style = _pulse_style
 
-    def _play_startup_disco():
-        engine.set_scene("disco")
-        beat_s = engine.tap.beat_seconds
-
-        def _finish_disco():
-            time.sleep(64 * beat_s)
-            if engine.current == "disco":
-                engine.set_scene("blackout")
-        threading.Thread(target=_finish_disco, daemon=True).start()
-
     if not args.bulbs:
         def _attempt_connect():
             """Scan the LAN and, if any bulbs answer, build the real driver from the
@@ -9299,7 +9341,9 @@ def main():
         def _startup_sequence():
             print("\n[Govee] Scanning for bulbs on LAN (3s)...")
             if _attempt_connect():
-                _play_startup_disco()
+                # Boot straight into Disco and stay there (also overrides the Govee firmware
+                # power-on BRIGHT WHITE default on the newly-connected real bulbs).
+                engine.set_scene("disco")
                 return
 
             # No bulbs at boot. Do NOT give up to a permanent sim mode — after a
@@ -9326,11 +9370,8 @@ def main():
                             print("[Govee] Bulbs reappeared — reconnected automatically.")
                             # Push a frame to the now-real bulbs so they don't sit at the
                             # Govee firmware power-on BRIGHT WHITE. Resume the operator's
-                            # scene, or play the alive-disco if still idle (mirrors boot).
-                            if engine.current and engine.current != "off":
-                                engine.set_scene(engine.current)
-                            else:
-                                _play_startup_disco()
+                            # scene, or fall back to Disco if still idle.
+                            engine.set_scene(engine.current if engine.current and engine.current != "off" else "disco")
                             return
                     except Exception as e:
                         _crash_log(f"discovery retry error (continuing): {e!r}")
