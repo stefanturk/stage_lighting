@@ -4097,9 +4097,13 @@ class SceneEngine:
     PULSE_HARD_HOLD_BULB_S = 0.20
     PULSE_HARD_HOLD_BULB_MAX_FRAC = 0.4
     # "Soft" mode: same ramp-thread mechanics as medium's decay, but fills virtually the whole
-    # beat gap (vs. medium's 0.92 margin) and eases more gently, so more brightness is retained
-    # deeper into the tail — see _fire_pulse_soft.
-    PULSE_SOFT_DECAY_FRACTION = 0.99
+    # beat gap (vs. medium's 0.92 margin) and eases MUCH more gently (low exponent: a
+    # 1-(1-x)**p curve gets slower/longer-held the LOWER p goes — see _fire_pulse_soft), so it
+    # stays close to peak brightness almost the whole gap and only gives way right at the very
+    # end — as long a tail as the gap between beats allows (it's still superseded the instant the
+    # NEXT beat's pre-rise claims the token, same as before, see _beat_pulse_loop).
+    PULSE_SOFT_DECAY_FRACTION = 0.995
+    PULSE_SOFT_DECAY_EXPONENT = 0.55
     # Pre-rise: starts this far ahead of the beat, easing blend from 1.0 (true color) toward
     # PULSE_SOFT_RISE_TARGET (not a full peak — "barely, gradual") so the flash has a dulled
     # onset instead of medium/hard's instant snap-to-peak. Scheduled from _beat_pulse_loop (it
@@ -4108,8 +4112,12 @@ class SceneEngine:
     PULSE_SOFT_RISE_TARGET = 0.75
     # "Reverse" mode: builds UP across most of the beat gap (opposite of every other mode, which
     # decays FROM a peak) then snaps back near-instantly — reuses hard mode's snap-back mechanics
-    # for that release, see _fire_pulse_reverse.
-    PULSE_REVERSE_RISE_FRACTION = 0.92
+    # for that release, see _fire_pulse_reverse. FRACTION pushed close to the full gap (a longer
+    # build), EXPONENT brought down from a pure square so the climb is noticeable sooner instead
+    # of sitting nearly flat for the first chunk of the beat (still an ease-in overall — rises
+    # faster than it decays away, since there's no matching decay leg here at all).
+    PULSE_REVERSE_RISE_FRACTION = 0.97
+    PULSE_REVERSE_RISE_EXPONENT = 1.4
 
     def start_pulse(self):
         self.pulse_enabled = True
@@ -4374,13 +4382,15 @@ class SceneEngine:
     def _fire_pulse_soft(self, my_gen):
         # Peak+decay half of "soft" style — the pre-rise that leads into this is scheduled
         # separately (_fire_pulse_soft_rise/_beat_pulse_loop). Identical ramp-thread mechanics to
-        # _fire_pulse_medium, just tuned for a longer, gentler tail: PULSE_SOFT_DECAY_FRACTION
-        # fills virtually the whole beat gap (vs. medium's 0.92 margin) and the softer exponent
-        # (1.3 vs. medium's 2) retains more brightness deeper into the tail.
+        # _fire_pulse_medium, just tuned for a much longer, gentler tail: PULSE_SOFT_DECAY_FRACTION
+        # fills virtually the whole beat gap (vs. medium's 0.92 margin) and PULSE_SOFT_DECAY_EXPONENT
+        # (well under medium's 2) keeps it close to peak brightness almost the whole way, only
+        # dropping right at the very end.
         beat_s = max(0.05, self.tap.beat_seconds)
         decay_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_SOFT_DECAY_FRACTION)
         n = max(4, min(self.PULSE_DECAY_STEPS, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
-        ramp = [(decay_s * i / (n - 1), 1.0 - (1.0 - i / (n - 1)) ** 1.3) for i in range(n)]
+        ramp = [(decay_s * i / (n - 1),
+                 1.0 - (1.0 - i / (n - 1)) ** self.PULSE_SOFT_DECAY_EXPONENT) for i in range(n)]
 
         def _ramp():
             t0 = time.time()
@@ -4406,16 +4416,19 @@ class SceneEngine:
 
     def _fire_pulse_reverse(self, my_gen):
         # "reverse" is hard mode played backward: instead of an instant uncapped peak that then
-        # snaps off (hard), it BUILDS to an instant uncapped peak (ease-in ramp, blend 1.0 -> 0.0,
-        # slow start/accelerating so it reads as building rather than linear) and then snaps off
-        # exactly like hard's release ("virtually no tail" is exactly what that release already
-        # does — no new release logic needed). The build ramp reuses medium's safe step-thread
-        # mechanics (only the final step forces) rather than forcing every step, which is the
-        # exact wire-overload mistake documented above _fire_pulse_medium's constants.
+        # snaps off (hard), it BUILDS to an instant uncapped peak over most of the beat gap
+        # (PULSE_REVERSE_RISE_FRACTION, ease-in ramp blend 1.0 -> 0.0 via PULSE_REVERSE_RISE_EXPONENT
+        # — accelerating toward the peak, but a low-enough exponent that the climb is noticeable
+        # from early on rather than sitting nearly flat at first) and then snaps off exactly like
+        # hard's release ("virtually no tail" is exactly what that release already does — no new
+        # release logic needed). The build ramp reuses medium's safe step-thread mechanics (only
+        # the final step forces) rather than forcing every step, which is the exact wire-overload
+        # mistake documented above _fire_pulse_medium's constants.
         beat_s = max(0.05, self.tap.beat_seconds)
         rise_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_REVERSE_RISE_FRACTION)
         n = max(4, min(self.PULSE_DECAY_STEPS, int(rise_s / self.PULSE_STEP_MIN_S) + 1))
-        ramp = [(rise_s * i / (n - 1), 1.0 - (i / (n - 1)) ** 2) for i in range(n)]
+        ramp = [(rise_s * i / (n - 1),
+                 1.0 - (i / (n - 1)) ** self.PULSE_REVERSE_RISE_EXPONENT) for i in range(n)]
         bulb_hold = min(self.PULSE_HARD_HOLD_BULB_S, self.PULSE_HARD_HOLD_BULB_MAX_FRAC * beat_s)
         bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
 
