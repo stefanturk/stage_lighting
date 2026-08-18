@@ -108,6 +108,9 @@ AUDIO_PLL_PHASE_GAIN = 0.35
 AUDIO_PLL_PERIOD_GAIN = 0.15         # starting weight of the 1st accepted period estimate
 AUDIO_PLL_PERIOD_GAIN_MIN = 0.03     # floor once locked a while — still tracks real tempo drift
 AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N = 1.0 / AUDIO_PLL_PERIOD_GAIN - 1.0
+AUDIO_PLL_CONF_FULL_N = 1.0 / AUDIO_PLL_PERIOD_GAIN_MIN - AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N
+                                      # accept_count at which the period gain schedule above
+                                      # bottoms out — reused as "fully converged" for confidence
 AUDIO_PLL_REJECT_WINDOW = 12         # attempts considered for the rolling reject rate
 AUDIO_PLL_REJECT_RATE_LIMIT = 0.55   # above this fraction, distrust the lock (not just a streak —
                                       # a bad grid rejects every OTHER correct beat, which never
@@ -127,6 +130,9 @@ AUDIO_QUANTUM_BLEND = 0.08          # starting weight — early on, this is what
 AUDIO_QUANTUM_BLEND_MIN = 0.01      # floor once the kick-only lock has plenty of evidence
 AUDIO_QUANTUM_BLEND_VIRTUAL_N = 1.0 / AUDIO_QUANTUM_BLEND - 1.0
 AUDIO_LOCK_DROP_S = 4.0        # no confirmed kick this long -> report lock lost (still free-runs)
+AUDIO_NO_SIGNAL_S = 8.0        # no onset heard at all this long -> genuinely silent, not just unlocked
+AUDIO_CONF_HIGH = 0.8          # confidence at/above this -> Beat Light flashes every beat
+AUDIO_CONF_LOW = 0.4           # confidence below this -> flashes every 4th beat; between = every other
 AUDIO_CAPTURE_CHUNK = 256      # frames per arecord read
 
 
@@ -261,6 +267,18 @@ class _BeatPLL:
     def bpm(self):
         return 60.0 / self.period if self.period else None
 
+    @property
+    def confidence(self):
+        """0-1: how much to trust the current bpm. Converged (accept_count vs. the same
+        schedule the period gain bottoms out on) times recent accept rate (outcomes window) —
+        so a lock that's freshly bootstrapped, or currently chewing through a syncopated
+        passage, reads as low confidence even though .locked is still True."""
+        if not self.locked:
+            return 0.0
+        convergence = min(1.0, self.accept_count / AUDIO_PLL_CONF_FULL_N)
+        recent_accept_rate = sum(self.outcomes) / len(self.outcomes) if self.outcomes else 1.0
+        return convergence * recent_accept_rate
+
     def _bootstrap(self, t):
         self.pending.append(t)
         if len(self.pending) < 4:
@@ -366,6 +384,8 @@ class AudioTempoDetector:
         self._thread = None
         self._proc = None
         self.locked = False
+        self.no_signal = False    # no onset heard at all recently (genuine silence) — see AUDIO_NO_SIGNAL_S
+        self.confidence = 0.0     # 0-1, mirrors pll.confidence — see _BeatPLL.confidence
 
     def start(self):
         if self._enabled:
@@ -383,6 +403,8 @@ class AudioTempoDetector:
             except OSError:
                 pass
         self.locked = False
+        self.no_signal = False
+        self.confidence = 0.0
         self.tap.clear_external_bpm()
 
     def _find_device(self):
@@ -411,6 +433,8 @@ class AudioTempoDetector:
             if self.locked:
                 self.locked = False
                 _diag_record("AUDIO-DROP", "capture stopped")
+            self.no_signal = False
+            self.confidence = 0.0
             if self._enabled:
                 time.sleep(3)   # dongle may have been unplugged/replugged — keep retrying
 
@@ -430,6 +454,7 @@ class AudioTempoDetector:
             t0 = time.time()
             samples_seen = 0
             last_confirmed = t0
+            last_onset_t = t0
             last_quantum_apply = 0.0
             chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
             while self._enabled:
@@ -444,7 +469,12 @@ class AudioTempoDetector:
 
                     kv = kick_filt.process(s)
                     if kick_onset.process(kv, t):
-                        if pll.update_kick(t):
+                        last_onset_t = t
+                        if self.no_signal:
+                            self.no_signal = False
+                        confirmed = pll.update_kick(t)
+                        self.confidence = pll.confidence
+                        if confirmed:
                             last_confirmed = t
                             old_beat_s = self.tap.beat_seconds
                             self.tap.set_external_bpm(round(pll.bpm, 1))
@@ -465,8 +495,13 @@ class AudioTempoDetector:
 
                     if self.locked and t - last_confirmed > AUDIO_LOCK_DROP_S:
                         self.locked = False
+                        self.confidence = 0.0
                         _diag_record("AUDIO-DROP",
                                       f"no confirmed kick for {AUDIO_LOCK_DROP_S:.0f}s")
+
+                    if not self.no_signal and t - last_onset_t > AUDIO_NO_SIGNAL_S:
+                        self.no_signal = True
+                        _diag_record("AUDIO-SILENCE", f"no onsets for {AUDIO_NO_SIGNAL_S:.0f}s")
         finally:
             self._proc = None
             try:
@@ -2353,14 +2388,16 @@ class SceneEngine:
         self._pulse_gen = 0   # ramp-generation token — see _fire_pulse_flash
         self._pulse_fallback_scene = None   # scene to restore once the beat locks again — see
                                              # _enter_pulse_fallback/_exit_pulse_fallback
-        # "On Silence": when Auto Tap loses a beat it had ACTUALLY locked (not just "hasn't locked
-        # yet" — see the ever_locked guard in _beat_pulse_loop), fall back to the Pulse scene until
-        # a new tempo locks in. Independent of Beat Light; meaningless (and left off) outside audio
-        # tempo mode.
+        # "On Silence": when Auto Tap goes genuinely quiet (no onsets at all — audio_tempo.no_signal,
+        # a coarser/slower signal than plain lock loss) after having ACTUALLY locked at least once
+        # (not just "hasn't locked yet" — see the ever_locked guard in _beat_pulse_loop), fall back
+        # to the Pulse scene until a new tempo locks in. Independent of Beat Light; meaningless (and
+        # left off) outside audio tempo mode.
         self.silence_fallback_enabled = False
         # Beat/silence watcher runs for the server's whole lifetime (not just while Beat Light is
-        # on) — it's what lets Beat Light auto-DISABLE itself on a lock loss and still keep
-        # watching for the relock afterward to restore/switch the scene. See _beat_pulse_loop.
+        # on) — it's what lets Beat Light pause flashing on an ordinary lock loss (and resume on its
+        # own on relock, no re-toggle) and keeps watching for a real silence to restore/switch the
+        # scene from. See _beat_pulse_loop.
         self._pulse_thread = threading.Thread(target=self._beat_pulse_loop, daemon=True)
         self._pulse_thread.start()
 
@@ -4151,9 +4188,10 @@ class SceneEngine:
             self._pulse_q_stop.wait(nap)
 
     def _enter_pulse_fallback(self):
-        """Beat lost while Auto Tap + Beat Light are both on: park the stage on the ambient
-        'pulse' scene instead of continuing to flash on a stale/frozen tempo. No-op if already
-        in fallback, or if there's nothing meaningful to fall back from (off/already pulse)."""
+        """Genuine silence (no onsets at all — audio_tempo.no_signal) after Auto Tap had actually
+        locked: park the stage on the ambient 'pulse' scene instead of continuing to show a
+        stale/frozen tempo. Independent of Beat Light. No-op if already in fallback, or if
+        there's nothing meaningful to fall back from (off/already pulse)."""
         if self._pulse_fallback_scene is not None:
             return
         if self.current in ("off", "pulse"):
@@ -4262,16 +4300,15 @@ class SceneEngine:
 
     def _beat_pulse_loop(self):
         """Runs for the server's whole lifetime (started once in __init__), independent of
-        pulse_enabled — it has to keep watching for a relock (to auto-disable Beat Light and/or
-        exit the Pulse fallback) even after Beat Light has already auto-disabled itself."""
+        pulse_enabled — it has to keep watching for a relock (to resume flashing) and for real
+        silence (to enter/exit the Pulse fallback) at all times, not just while Beat Light is on."""
         last_beat = None
         # Tracks whether Auto Tap has actually confirmed a lock at least once since tempo_source
         # last became "audio" — distinguishes "beat lost" (was locked, now isn't: song ended, mic
         # went quiet) from "never locked" (no mic, or Auto Tap just switched on, bpm sitting on
-        # its manual/default fallback). Only the former should pause/disable anything —
+        # its manual/default fallback). Only the former should pause/react to anything —
         # never-locked is a normal, steady state, not a loss worth reacting to.
         ever_locked = False
-        was_lost = False
         while True:
             beat_s = max(0.05, self.tap.beat_seconds)
             bi = self._beat_index(beat_s)
@@ -4280,28 +4317,41 @@ class SceneEngine:
                 ever_locked = False   # re-arm: switching back to audio later starts fresh
             elif self.audio_tempo.locked:
                 ever_locked = True
-            lost = audio_active and ever_locked and not self.audio_tempo.locked
-            if lost and not was_lost and self.pulse_enabled:
-                # Beat lost: auto-disable Beat Light outright (toggle flips off in the UI)
-                # instead of silently pausing it.
-                self.stop_pulse()
-                save_settings_keys(pulse_enabled=False)
-            was_lost = lost
-            # Falling back to the Pulse scene is the same "lost" trigger PLUS the separate
-            # "On Silence" toggle — independent of Beat Light, since it stays live even after
-            # Beat Light auto-disables above.
-            if lost and self.silence_fallback_enabled:
+            # Two independent tiers, driven by two different AudioTempoDetector signals:
+            # - unlocked: PLL isn't currently confirming kicks (ordinary syncopation, a fill, a
+            #   tempo change it's still catching up to). Just pause flashing — resumes on its own
+            #   the instant it relocks, no toggle change, Beat Light stays exactly as the user set it.
+            # - no_signal: no onsets heard at all in a while (audio_tempo.no_signal, a coarser and
+            #   slower timeout than plain lock loss — see AUDIO_NO_SIGNAL_S vs AUDIO_LOCK_DROP_S).
+            #   This is the genuine "nothing is playing" case, and is what drives the "On Silence"
+            #   Pulse fallback — an ordinary lock loss with the room still making noise should not
+            #   trigger it.
+            unlocked = audio_active and ever_locked and not self.audio_tempo.locked
+            no_signal = audio_active and ever_locked and self.audio_tempo.no_signal
+            if no_signal and self.silence_fallback_enabled:
                 self._enter_pulse_fallback()
             else:
                 self._exit_pulse_fallback()
             if bi != last_beat:
                 last_beat = bi
-                # Fire on every OTHER beat (bi is the absolute beat-grid index, so this stays
-                # in sync with the grid regardless of when Beat Light was toggled on/off).
+                # Stride scales with how confident the PLL currently is (AudioTempoDetector.
+                # confidence, mirrored from _BeatPLL.confidence): a solid, converged lock flashes
+                # every beat; a fresh or shaky one (still bootstrapping, or chewing through a
+                # syncopated passage) backs off to every 4th so it doesn't flash on a guess.
+                # Manual tap (no confidence signal) and "audio but not locked" both keep the
+                # long-standing every-other default — the latter doesn't matter since `unlocked`
+                # suppresses firing outright below.
+                if audio_active and self.audio_tempo.locked:
+                    conf = self.audio_tempo.confidence
+                    stride = 1 if conf >= AUDIO_CONF_HIGH else 4 if conf < AUDIO_CONF_LOW else 2
+                else:
+                    stride = 2
+                # bi is the absolute beat-grid index, so this stays in sync with the grid
+                # regardless of when Beat Light was toggled on/off or the stride changed.
                 # Strobe's own flash already conflicts visually with Beat Light's — skip firing
                 # while it's current (not a full disable: resumes instantly on any other scene).
-                if (bi % 2 == 0 and self.current not in ("off", "strobe")
-                        and self.pulse_enabled and not lost):
+                if (bi % stride == 0 and self.current not in ("off", "strobe")
+                        and self.pulse_enabled and not unlocked):
                     self._fire_pulse_flash()
             time.sleep(0.02)
 
