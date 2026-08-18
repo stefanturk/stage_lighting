@@ -101,15 +101,21 @@ AUDIO_THRESH_RATIO_LOW = 1.1     # re-arm floor: must be well BELOW THRESH_RATIO
 AUDIO_NOISE_FLOOR = 40.0
 AUDIO_KICK_REFRACTORY_S = 0.16
 AUDIO_HIGH_REFRACTORY_S = 0.05   # high-band events (hats/ghost notes) can be 16ths
-AUDIO_PLL_LOCK_TOLERANCE = 0.15
+AUDIO_PLL_LOCK_TOLERANCE = 0.20      # was 0.15 — tuned against 3 real songs, not just synthetic
+                                      # drums: a touch more slack per onset keeps genuine beats
+                                      # from tripping the reject-rate counter at all
 AUDIO_PLL_PHASE_GAIN = 0.35
 AUDIO_PLL_PERIOD_GAIN = 0.15         # starting weight of the 1st accepted period estimate
 AUDIO_PLL_PERIOD_GAIN_MIN = 0.03     # floor once locked a while — still tracks real tempo drift
 AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N = 1.0 / AUDIO_PLL_PERIOD_GAIN - 1.0
 AUDIO_PLL_REJECT_WINDOW = 12         # attempts considered for the rolling reject rate
-AUDIO_PLL_REJECT_RATE_LIMIT = 0.4    # above this fraction, distrust the lock (not just a streak —
+AUDIO_PLL_REJECT_RATE_LIMIT = 0.55   # above this fraction, distrust the lock (not just a streak —
                                       # a bad grid rejects every OTHER correct beat, which never
-                                      # forms a long consecutive streak but is still clearly wrong)
+                                      # forms a long consecutive streak but is still clearly wrong).
+                                      # Real mixed audio (bass, other percussion bleeding into the
+                                      # kick band) throws more off-grid onsets than a clean drum
+                                      # loop without the lock actually being wrong, so 0.4 was
+                                      # re-bootstrapping far more than necessary on real material.
 AUDIO_PLL_REJECT_MIN_SAMPLES = 8     # don't judge the rate until the window has enough data
 AUDIO_PLL_BPM_MIN = 50.0
 AUDIO_PLL_BPM_MAX = 220.0

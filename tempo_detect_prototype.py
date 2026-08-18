@@ -37,12 +37,18 @@ NOISE_FLOOR = 40.0
 KICK_REFRACTORY_S = 0.16
 HIGH_REFRACTORY_S = 0.05  # high-band events (hats/ghost notes) can be 16ths
 
-PLL_REJECT_WINDOW = 12       # attempts considered for the rolling reject rate
-PLL_REJECT_RATE_LIMIT = 0.4  # above this fraction, distrust the lock (not just a streak —
-                              # a bad grid rejects every OTHER correct beat, which never
-                              # forms a long consecutive streak but is still clearly wrong)
-PLL_REJECT_MIN_SAMPLES = 8   # don't judge the rate until the window has enough data
-PLL_LOCK_TOLERANCE = 0.15
+PLL_REJECT_WINDOW = 12        # attempts considered for the rolling reject rate
+PLL_REJECT_RATE_LIMIT = 0.55  # above this fraction, distrust the lock (not just a streak —
+                               # a bad grid rejects every OTHER correct beat, which never
+                               # forms a long consecutive streak but is still clearly wrong).
+                               # Tuned against 3 real songs, not just synthetic drums: real
+                               # mixed audio (bass, other percussion bleeding into the kick
+                               # band) throws more off-grid onsets than a clean drum loop
+                               # without the lock actually being wrong, so 0.4 was
+                               # re-bootstrapping far more than necessary on real material.
+PLL_REJECT_MIN_SAMPLES = 8    # don't judge the rate until the window has enough data
+PLL_LOCK_TOLERANCE = 0.20     # was 0.15 — same real-song tuning; a touch more slack per onset
+                               # keeps genuine beats from tripping the reject-rate counter at all
 PLL_PHASE_GAIN = 0.35
 PLL_PERIOD_GAIN = 0.15       # starting weight of the 1st accepted period estimate
 PLL_PERIOD_GAIN_MIN = 0.03   # floor once locked a while — still tracks real tempo drift
