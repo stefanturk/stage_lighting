@@ -64,12 +64,14 @@ class TapTempo:
         self._taps.append(now)
         if len(self._taps) > self.MAX_TAPS:
             self._taps = self._taps[-self.MAX_TAPS:]
-        # Reset window if last 3 taps imply a BPM >20% faster than rolling avg (new tempo)
+        # Reset window if last 3 taps imply a BPM >20% faster than rolling avg (new tempo).
+        # Compared against tap_bpm, NOT bpm — bpm hides behind the audio override while Auto Tap
+        # is on, which would make this compare the operator's fingers to the audio's tempo.
         if len(self._taps) >= 4:
             recent_interval = (self._taps[-1] - self._taps[-3]) / 2
             if recent_interval > 0:
                 recent_bpm = 60.0 / recent_interval
-                if recent_bpm > self.bpm * 1.2:
+                if recent_bpm > (self.tap_bpm or self.DEFAULT_BPM) * 1.2:
                     self._taps = self._taps[-3:]
         return round(self.bpm, 1)
 
@@ -78,13 +80,24 @@ class TapTempo:
         return self._taps[0] if self._taps else time.time()
 
     @property
+    def tap_bpm(self):
+        """BPM from the tap window ALONE — what the operator's fingers actually asked for,
+        independent of any audio override. None until there are two taps to measure.
+
+        Callers that want "the tempo the rig is running on" want .bpm; callers acting ON a tap
+        want this. Reading .bpm there is a trap: while Auto Tap is driving, it returns the
+        AUDIO tempo, so a /tap handler using it feeds the detector back its own current estimate
+        and the tap silently does nothing at all."""
+        if len(self._taps) < 2:
+            return None
+        deltas = [self._taps[i] - self._taps[i - 1] for i in range(1, len(self._taps))]
+        return 60.0 / (sum(deltas) / len(deltas))
+
+    @property
     def bpm(self):
         if self._external_bpm is not None:
             return self._external_bpm
-        if len(self._taps) < 2:
-            return self.DEFAULT_BPM
-        deltas = [self._taps[i] - self._taps[i - 1] for i in range(1, len(self._taps))]
-        return 60.0 / (sum(deltas) / len(deltas))
+        return self.tap_bpm or self.DEFAULT_BPM
 
     @property
     def beat_seconds(self):
@@ -130,6 +143,15 @@ AUDIO_PLL_REJECT_RATE_LIMIT = 0.55   # above this fraction, distrust the lock (n
                                       # loop without the lock actually being wrong, so 0.4 was
                                       # re-bootstrapping far more than necessary on real material.
 AUDIO_PLL_REJECT_MIN_SAMPLES = 8     # don't judge the rate until the window has enough data
+AUDIO_PLL_TAP_BPM_MIN = 40.0     # a deliberate tap is allowed a WIDER range than the auto
+AUDIO_PLL_TAP_BPM_MAX = 300.0    # bootstrap's [PLL_BPM_MIN, PLL_BPM_MAX]: those bounds exist to
+                                 # reject nonsense the kick detector inferred on its own, and a
+                                 # human tap is not that. Without the wider range, double-time on
+                                 # anything above 110 BPM (256 on a 128 track) falls outside and
+                                 # the tap is silently ignored — which is exactly the halve/double
+                                 # control this is for. Period updates and quantum hints keep the
+                                 # narrow bounds, so a tap out there simply freezes the period at
+                                 # what was tapped and only the phase keeps tracking.
 AUDIO_PLL_OFFBEAT_TOL = 0.05     # how close (as a fraction of the PERIOD) a kick must land to the
                                  # half-beat to read as an off-beat hit rather than a rejection, on
                                  # a tap-seeded grid only — see _on_offbeat_grid. Deliberately much
@@ -437,7 +459,7 @@ class _BeatPLL:
         # beat, so t is a beat instant regardless of whether we can derive a period from it.
         self.phase = t
         self.last_accepted_t = t
-        if not bpm or not (AUDIO_PLL_BPM_MIN <= bpm <= AUDIO_PLL_BPM_MAX):
+        if not bpm or not (AUDIO_PLL_TAP_BPM_MIN <= bpm <= AUDIO_PLL_TAP_BPM_MAX):
             return False
         self.period = 60.0 / bpm
         self.locked = True
@@ -9313,17 +9335,21 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 })
             elif self.path == "/tap":
                 old_beat_s = tap.beat_seconds
-                bpm = tap.tap()
-                # Hand the tap to the audio PLL as an authoritative setpoint — a tap is the
-                # operator overruling the kick detector, including deliberately halving or
-                # doubling the tempo (see _BeatPLL.seed_from_tap). Done before the external-bpm
-                # push below so pll.bpm and the rig agree.
-                engine.audio_tempo.hint_from_tap(bpm, time.time())
-                if engine.tempo_source == "audio":
-                    # In audio mode the external bpm override is what the rig actually reads
-                    # (TapTempo.bpm), so the tap has to set it too — otherwise the tap would
-                    # visibly do nothing until the PLL's next confirmed kick overwrote it anyway.
-                    tap.set_external_bpm(bpm)
+                tap.tap()
+                # tap_bpm, not the value tap() returns: while Auto Tap is driving, .bpm IS the
+                # audio override, so acting on it would hand the detector back its own estimate
+                # and the tap would do nothing at all.
+                tapped = tap.tap_bpm
+                if tapped is not None:
+                    # Hand the tap to the audio PLL as an authoritative setpoint — a tap is the
+                    # operator overruling the kick detector, including deliberately halving or
+                    # doubling the tempo (see _BeatPLL.seed_from_tap).
+                    engine.audio_tempo.hint_from_tap(tapped, time.time())
+                    if engine.tempo_source == "audio":
+                        # The external override is what the rig actually reads, so the tap has to
+                        # set it too or nothing changes until the PLL's next confirmed kick.
+                        tap.set_external_bpm(round(tapped, 1))
+                bpm = round(tap.bpm, 1)
                 # Re-anchor the phase continuously onto the new tempo (see
                 # _rephase_on_tempo_change) instead of snapping to a fixed reference —
                 # keeps a running scene's swap cadence from freezing/resetting mid-tap.
