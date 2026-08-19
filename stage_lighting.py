@@ -97,6 +97,11 @@ class TapTempo:
 # Stdlib-only, O(1) per audio sample — the router's MT7621 MIPS CPU has no numpy/scipy/aubio.
 
 AUDIO_SAMPLE_RATE = 8000
+AUDIO_DECIMATED_RATE = 1000    # rate the onset/PLL chain actually runs at, after block-averaging
+                               # the captured stream down (see _capture_loop). The router can't
+                               # run that chain per-sample at the capture rate — measured at 0.23x
+                               # real time before this — and the kick band is under 150Hz, so
+                               # there's an order of magnitude of headroom here.
 AUDIO_KICK_LP_HZ = 150.0
 AUDIO_HIGH_HP_HZ = 150.0
 AUDIO_ENV_FAST_S = 0.008
@@ -125,6 +130,24 @@ AUDIO_PLL_REJECT_RATE_LIMIT = 0.55   # above this fraction, distrust the lock (n
                                       # loop without the lock actually being wrong, so 0.4 was
                                       # re-bootstrapping far more than necessary on real material.
 AUDIO_PLL_REJECT_MIN_SAMPLES = 8     # don't judge the rate until the window has enough data
+AUDIO_PLL_OFFBEAT_TOL = 0.05     # how close (as a fraction of the PERIOD) a kick must land to the
+                                 # half-beat to read as an off-beat hit rather than a rejection, on
+                                 # a tap-seeded grid only — see _on_offbeat_grid. Deliberately much
+                                 # tighter than PLL_LOCK_TOLERANCE: measured over a range of
+                                 # seed/real tempo pairs, this excuses ~100% of hits from a true
+                                 # half/double-time relationship and only ~10% from an unrelated
+                                 # tempo. Widening it (or adding a /4 subdivision) starts excusing
+                                 # enough of an unrelated tempo's kicks to keep a stale grid alive.
+AUDIO_PLL_REJECT_RATE_LIMIT_TAP = 0.50   # re-bootstrap threshold for a tap-seeded grid. LOWER than
+                                 # the auto limit, not higher: with the off-beat grace above, a
+                                 # correct half/double-time seed rejects almost nothing, while an
+                                 # unrelated tempo still rejects ~55% — so tightening the limit is
+                                 # what separates them, and a genuinely stale tap grid still gives
+                                 # way to the music instead of being protected forever.
+AUDIO_PLL_TAP_SEED_CONF = 0.5   # confidence a manual-tap seed starts at (see seed_from_tap) —
+                                # well clear of the low/mid tiers, but below AUDIO_CONF_HIGH so
+                                # the double-rate Beat Light still has to be earned by real kicks
+                                # agreeing with the tapped grid
 AUDIO_PLL_BPM_MIN = 50.0
 AUDIO_PLL_BPM_MAX = 220.0
 AUDIO_QUANTUM_MIN_S = 60.0 / 400.0 / 4
@@ -135,10 +158,20 @@ AUDIO_QUANTUM_BLEND = 0.08          # starting weight — early on, this is what
 AUDIO_QUANTUM_BLEND_MIN = 0.01      # floor once the kick-only lock has plenty of evidence
 AUDIO_QUANTUM_BLEND_VIRTUAL_N = 1.0 / AUDIO_QUANTUM_BLEND - 1.0
 AUDIO_LOCK_DROP_S = 4.0        # no confirmed kick this long -> report lock lost (still free-runs)
-AUDIO_NO_SIGNAL_S = 8.0        # no onset heard at all this long -> genuinely silent, not just unlocked
-AUDIO_CONF_HIGH = 0.7          # confidence at/above this -> Beat Light flashes every beat
-AUDIO_CONF_MID = 0.5           # at/above this (below HIGH) -> every other beat (the old default)
-AUDIO_CONF_LOW = 0.2           # at/above this (below MID) -> every 4th beat; below this -> no flash
+AUDIO_NO_SIGNAL_S = 8.0        # no sound at all this long -> genuinely silent, not just unlocked
+AUDIO_SOUND_FLOOR = 200        # raw |sample| above this = "something is playing" (of 32767). Only
+                               # clears no_signal — deliberately far below anything the onset
+                               # detectors would trigger on, since "I hear noise but can't find a
+                               # beat" must read as unlocked (purple), not silent (red).
+AUDIO_CLOCK_SLEW = 0.02        # per-chunk fraction of clock skew corrected (~1.6s time constant)
+AUDIO_CLOCK_RESYNC_S = 1.0     # skew beyond this is a real gap in the audio -> jump, don't slew
+AUDIO_CLOCK_LOG_S = 60.0       # AUDIO-CLOCK diag cadence (0 disables). Worth keeping on: a
+                               # realtime< 1.0x reading here is the single tell for "the detector
+                               # is only hearing part of the audio", which silently stretches
+                               # every timeout below and corrupts the tempo — see _capture_loop.
+AUDIO_CONF_HIGH = 0.6          # confidence at/above this -> Beat Light flashes twice as often
+AUDIO_CONF_MID = 0.4           # at/above this: "solid enough" for the auto song-change heuristic
+AUDIO_CONF_LOW = 0.1           # at/above this: worth showing a confidence tint in the UI at all
 AUDIO_CAPTURE_CHUNK = 256      # frames per /dev/dsp read
 AUDIO_DSP_DEVICE = "/dev/dsp"  # OSS-compat node created by kmod-usb-audio + snd_pcm_oss
 AUDIO_MIC_GAIN = 8             # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
@@ -274,6 +307,9 @@ class _BeatPLL:
         self.pending = []
         self.accept_count = 0
         self.outcomes = deque(maxlen=AUDIO_PLL_REJECT_WINDOW)
+        # True while the current lock came from a manual TAP rather than from bootstrapping on
+        # kicks — see seed_from_tap and the off-beat grace in update_kick.
+        self.tap_seeded = False
 
     @property
     def bpm(self):
@@ -327,6 +363,19 @@ class _BeatPLL:
         predicted = (t - self.phase) % self.period
         error = predicted if predicted < self.period / 2 else predicted - self.period
         if abs(error) > self.period * AUDIO_PLL_LOCK_TOLERANCE:
+            if self.tap_seeded and self._on_offbeat_grid(t):
+                # The operator tapped this grid deliberately, and this kick lands squarely on a
+                # subdivision of it — an off-beat hit, not evidence the grid is wrong. Ignore it
+                # entirely (no outcome recorded) instead of counting it as a rejection.
+                #
+                # Without this, tapping HALF-time can't stick: every other real kick lands on the
+                # half-beat, which reads as a reject, and a steady ~50% miss rate crosses
+                # AUDIO_PLL_REJECT_RATE_LIMIT as soon as the window holds an odd number of
+                # samples — the PLL then re-bootstraps straight back to the tempo the operator
+                # was overriding. Deliberately NOT applied to auto-bootstrapped locks, where a
+                # persistent half-miss really does mean the grid is wrong and re-bootstrapping is
+                # the correct response.
+                return False
             self.outcomes.append(False)
             # A wrong grid from a bad bootstrap doesn't necessarily reject every
             # beat — e.g. locking to 2/3 of the true period rejects every OTHER
@@ -334,10 +383,12 @@ class _BeatPLL:
             # long consecutive streak. Judge the ROLLING RATE, not a streak: once
             # enough of the recent window has been "syncopated", distrust the lock
             # and re-bootstrap fresh from recent onsets instead of staying stuck.
+            limit = (AUDIO_PLL_REJECT_RATE_LIMIT_TAP if self.tap_seeded
+                     else AUDIO_PLL_REJECT_RATE_LIMIT)
             if (len(self.outcomes) >= AUDIO_PLL_REJECT_MIN_SAMPLES
-                    and sum(1 for ok in self.outcomes if not ok) / len(self.outcomes)
-                    > AUDIO_PLL_REJECT_RATE_LIMIT):
+                    and sum(1 for ok in self.outcomes if not ok) / len(self.outcomes) > limit):
                 self.locked = False
+                self.tap_seeded = False   # this grid is being abandoned; so is its tap protection
                 self.pending = [t]
                 self.accept_count = 0
                 self.outcomes.clear()
@@ -362,6 +413,43 @@ class _BeatPLL:
         self.last_accepted_t = t
         return True
 
+    def _on_offbeat_grid(self, t):
+        """Does this kick land on the half-beat ('the and') rather than nowhere near the grid at
+        all? Used only to tell ordinary off-beat placement apart from a genuinely wrong grid —
+        see update_kick."""
+        sub = self.period / 2.0
+        off = (t - self.phase) % sub
+        return min(off, sub - off) <= self.period * AUDIO_PLL_OFFBEAT_TOL
+
+    def seed_from_tap(self, bpm, t):
+        """A human tap is worth more than any amount of onset evidence — adopt it outright as the
+        new setpoint rather than nudging toward it. Returns True if a full (period+phase) seed
+        happened, False if only the phase could be anchored.
+
+        Deliberately octave-honest: tapping half-time HALVES the tempo and tapping double-time
+        DOUBLES it, slowing or speeding every beat-driven animation to match, instead of being
+        "corrected" back to whatever the kick detector thinks the real tactus is. The tapped
+        octave then survives on its own — update_kick's modulo-grid error means kicks at twice
+        the seeded rate reject ~50% of the time (under AUDIO_PLL_REJECT_RATE_LIMIT, so no
+        re-bootstrap), kicks at half the rate all accept via n = round(delta/period), and
+        apply_quantum_hint snaps to the nearest quantum multiple, which is octave-agnostic."""
+        # Even a single tap with no interval behind it is a free phase anchor: people tap ON the
+        # beat, so t is a beat instant regardless of whether we can derive a period from it.
+        self.phase = t
+        self.last_accepted_t = t
+        if not bpm or not (AUDIO_PLL_BPM_MIN <= bpm <= AUDIO_PLL_BPM_MAX):
+            return False
+        self.period = 60.0 / bpm
+        self.locked = True
+        self.tap_seeded = True
+        self.pending = []
+        self.outcomes.clear()
+        # Don't reset accept_count to 0 — a tap IS evidence, and a confidence cliff on every tap
+        # would trip _auto_loop's song-change heuristic (AUTO_SONGCHANGE_DROP) and drop Beat
+        # Light's stride. Start at the tier the tap deserves and let real kicks build from there.
+        self.accept_count = int(AUDIO_PLL_CONF_FULL_N * AUDIO_PLL_TAP_SEED_CONF)
+        return True
+
     def apply_quantum_hint(self, quantum):
         if not self.locked or quantum is None:
             return
@@ -382,11 +470,16 @@ class _BeatPLL:
 
 
 class AudioTempoDetector:
-    """Background thread: captures mono audio via `arecord`, runs it through kick/high-band
-    onset detection and a phase-locked beat clock, and forwards grid-confirmed ticks into the
-    shared TapTempo/engine phase pipeline (tap.set_external_bpm + engine._rephase_on_tempo_change
-    — the same call the manual /tap endpoint makes) so every scene reading tap.beat_seconds needs
-    no changes. Only runs while engine.tempo_source == "audio" (see start()/stop())."""
+    """Background thread: captures mono audio from /dev/dsp, runs it through kick/high-band onset
+    detection and a phase-locked beat clock, and forwards grid-confirmed ticks into the shared
+    TapTempo/engine phase pipeline (tap.set_external_bpm + engine._rephase_on_tempo_change — the
+    same call the manual /tap endpoint makes) so every scene reading tap.beat_seconds needs no
+    changes.
+
+    Listening runs CONTINUOUSLY from startup, regardless of engine.tempo_source; only the output
+    is gated on tempo_source == "audio" (see _capture_loop). That way flipping Auto Tap on adopts
+    a lock the detector has already had for the whole song (adopt_now) instead of bootstrapping
+    from cold every time."""
 
     def __init__(self, tap, engine, device=None):
         self.tap = tap
@@ -395,16 +488,49 @@ class AudioTempoDetector:
         self._enabled = False
         self._thread = None
         self._proc = None
+        self._pll = None          # live _BeatPLL while capturing — see _capture_loop/hint_from_tap
+        self._tap_confirm_t = 0.0 # wall time of the last manual-tap seed — see hint_from_tap
         self.locked = False
-        self.no_signal = False    # no onset heard at all recently (genuine silence) — see AUDIO_NO_SIGNAL_S
+        self.no_signal = False    # nothing above AUDIO_SOUND_FLOOR recently (genuine silence)
         self.confidence = 0.0     # 0-1, mirrors pll.confidence — see _BeatPLL.confidence
 
     def start(self):
         if self._enabled:
             return
+        self.locked = False
+        self.no_signal = False
+        self.confidence = 0.0
         self._enabled = True
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def adopt_now(self):
+        """Push whatever the background listener is currently locked to straight into the rig's
+        tempo — called when Auto Tap is switched ON, so the BPM snaps immediately instead of
+        waiting for the next confirmed kick (which may be most of a bar away, or never if the
+        track is mid-breakdown). No-op if there's no lock to adopt."""
+        pll = self._pll
+        if pll is None or not pll.locked or not pll.bpm:
+            return
+        old_beat_s = self.tap.beat_seconds
+        self.tap.set_external_bpm(round(pll.bpm, 1))
+        self.engine._rephase_on_tempo_change(old_beat_s, self.tap.beat_seconds)
+
+    def hint_from_tap(self, bpm, t):
+        """A manual TAP while the listener is running: hand it to the PLL as an authoritative
+        setpoint (see _BeatPLL.seed_from_tap). Works in manual mode too — it primes the lock so
+        Auto Tap is already on the right tempo when it gets switched on."""
+        pll = self._pll
+        if pll is None:
+            return
+        if pll.seed_from_tap(bpm, t):
+            # A tap counts as a beat confirmation for the lock-drop timer too, otherwise the
+            # capture loop tears the fresh lock down on its very next chunk whenever the room is
+            # quiet (last_confirmed still sitting back before the silence started).
+            self._tap_confirm_t = t
+            self.locked = True
+            self.confidence = pll.confidence
+            _diag_record("AUDIO-SEED", f"tap seeded bpm={bpm:.1f}")
 
     def stop(self):
         self._enabled = False
@@ -460,7 +586,25 @@ class AudioTempoDetector:
         try:
             dsp.setfmt(ossaudiodev.AFMT_S16_LE)
             dsp.channels(1)
-            dsp.speed(AUDIO_SAMPLE_RATE)
+            # The rate the driver actually GRANTED, not the one we asked for. Feeding a wrong rate
+            # into the filters/clock scales every derived tempo and timeout by the same factor —
+            # the return value used to be discarded, which made a silent rate substitution
+            # indistinguishable from a working capture.
+            capture_rate = float(dsp.speed(AUDIO_SAMPLE_RATE)) or float(AUDIO_SAMPLE_RATE)
+            # Decimate before any of the DSP runs. The router's CPU cannot run this loop's
+            # per-sample filter/onset chain at the capture rate — measured live, it managed
+            # 0.23x real time, i.e. it was deriving the tempo from under a quarter of the audio
+            # and every seconds-scale timeout below stretched by ~4x (the "4s lock-drop takes 20s"
+            # report). Block-averaging N raw samples into one is both an anti-alias filter and an
+            # N-fold cost cut, and costs nothing musically: the kick band is under 150Hz, so
+            # AUDIO_DECIMATED_RATE has an order of magnitude of headroom over it. The high band
+            # drops from hi-hats to snare/clap territory, which only feeds _QuantumEstimator's
+            # octave cross-check — a fair trade for a detector that actually hears every beat.
+            decim = max(1, int(round(capture_rate / AUDIO_DECIMATED_RATE)))
+            rate = capture_rate / decim
+            if abs(capture_rate - AUDIO_SAMPLE_RATE) > 1:
+                _diag_record("AUDIO-RATE",
+                             f"asked {AUDIO_SAMPLE_RATE}Hz, granted {capture_rate:.0f}Hz")
             try:
                 mixer = ossaudiodev.openmixer()
                 mixer.set(ossaudiodev.SOUND_MIXER_MIC, (AUDIO_MIC_GAIN, AUDIO_MIC_GAIN))
@@ -468,18 +612,23 @@ class AudioTempoDetector:
             except OSError:
                 pass   # some dongles have no MIC mixer control — capture still works either way
 
-            kick_filt = _BandFilter(AUDIO_SAMPLE_RATE, "lp")
-            high_filt = _BandFilter(AUDIO_SAMPLE_RATE, "hp")
-            kick_onset = _OnsetDetector(AUDIO_SAMPLE_RATE, AUDIO_KICK_REFRACTORY_S)
-            high_onset = _OnsetDetector(AUDIO_SAMPLE_RATE, AUDIO_HIGH_REFRACTORY_S)
+            kick_filt = _BandFilter(rate, "lp")
+            high_filt = _BandFilter(rate, "hp")
+            kick_onset = _OnsetDetector(rate, AUDIO_KICK_REFRACTORY_S)
+            high_onset = _OnsetDetector(rate, AUDIO_HIGH_REFRACTORY_S)
             quantum_est = _QuantumEstimator()
             pll = _BeatPLL()
+            self._pll = pll
             t0 = time.time()
+            t_start = t0          # fixed; t0 itself gets slewed below, so it can't measure elapsed
             samples_seen = 0
             last_confirmed = t0
-            last_onset_t = t0
+            last_sound_t = t0
             last_quantum_apply = 0.0
+            last_clock_log = t0
+            cpu0 = time.process_time()
             chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
+            carry = array.array("h")   # raw samples left over from the last chunk's decimation
             while self._enabled:
                 # Poll with a timeout instead of a bare blocking read, so this loop notices
                 # _enabled going False (set by stop()) within half a second even during genuine
@@ -490,24 +639,65 @@ class AudioTempoDetector:
                 raw = dsp.read(chunk_bytes)
                 if not raw:
                     break   # device closed/unplugged
-                buf = array.array("h")
-                buf.frombytes(raw[: len(raw) - (len(raw) % 2)])
+                raw_buf = carry
+                raw_buf.frombytes(raw[: len(raw) - (len(raw) % 2)])
+                # Block-average down to `rate`. The slicing sum runs in C, so the raw-rate cost is
+                # one C-level pass instead of a Python-level iteration; only the decimated stream
+                # goes through the (expensive) per-sample filter/onset chain below. Whatever
+                # doesn't fill a whole block carries into the next chunk, so no sample is dropped
+                # or double-counted across the boundary.
+                usable = (len(raw_buf) // decim) * decim
+                if decim == 1:
+                    buf, carry = raw_buf, array.array("h")
+                else:
+                    buf = array.array("h", (sum(raw_buf[i:i + decim]) // decim
+                                            for i in range(0, usable, decim)))
+                    carry = raw_buf[usable:]
+                if not buf:
+                    continue
+
+                # Sample-counted time, slewed onto the wall clock. A pure sample counter (what
+                # this used to be) silently runs SLOW whenever the driver drops samples we never
+                # got, or the granted rate isn't the requested one — and every wall-clock-intended
+                # constant below (LOCK_DROP_S, NO_SIGNAL_S) then stretches by that same factor.
+                # That's the "4s lock-drop takes 20s" bug. Slewing keeps the clock strictly
+                # monotonic (so onset refractory/PLL phase math stays sane) while pinning its
+                # long-run RATE to real time; a skew too big to slew away is a genuine gap in the
+                # audio, so it's jumped rather than smeared over the next minute.
+                wall = time.time()
+                skew = wall - (t0 + samples_seen / rate)
+                if abs(skew) > AUDIO_CLOCK_RESYNC_S:
+                    t0 += skew
+                else:
+                    t0 += skew * AUDIO_CLOCK_SLEW
+
+                # "Do I hear anything at all" is a raw-level question, answered once per 32ms
+                # chunk — NOT the kick detector's job. Driving no_signal off kick onsets (as this
+                # used to) left the toggle red through any intro without strong sub-150Hz content,
+                # however loud the room was.
+                if buf and (max(buf) > AUDIO_SOUND_FLOOR or min(buf) < -AUDIO_SOUND_FLOOR):
+                    last_sound_t = t0 + (samples_seen + len(buf)) / rate
+                    if self.no_signal:
+                        self.no_signal = False
+
                 for s in buf:
-                    t = t0 + samples_seen / AUDIO_SAMPLE_RATE
+                    t = t0 + samples_seen / rate
                     samples_seen += 1
 
                     kv = kick_filt.process(s)
                     if kick_onset.process(kv, t):
-                        last_onset_t = t
-                        if self.no_signal:
-                            self.no_signal = False
                         confirmed = pll.update_kick(t)
                         self.confidence = pll.confidence
                         if confirmed:
                             last_confirmed = t
-                            old_beat_s = self.tap.beat_seconds
-                            self.tap.set_external_bpm(round(pll.bpm, 1))
-                            self.engine._rephase_on_tempo_change(old_beat_s, self.tap.beat_seconds)
+                            # Only DRIVE the rig's tempo while Auto Tap is the selected source —
+                            # the detector itself runs continuously (see start()/_run) so the lock
+                            # is already warm whenever the user flips the toggle on.
+                            if self.engine.tempo_source == "audio":
+                                old_beat_s = self.tap.beat_seconds
+                                self.tap.set_external_bpm(round(pll.bpm, 1))
+                                self.engine._rephase_on_tempo_change(old_beat_s,
+                                                                     self.tap.beat_seconds)
                             if not self.locked:
                                 self.locked = True
                                 _diag_record("AUDIO-LOCK", f"bpm={pll.bpm:.1f}")
@@ -516,22 +706,42 @@ class AudioTempoDetector:
                     if high_onset.process(hv, t):
                         quantum_est.add(t)
 
-                    if pll.locked and t - last_quantum_apply > 2.0:
-                        q = quantum_est.estimate()
-                        if q:
-                            pll.apply_quantum_hint(q)
-                        last_quantum_apply = t
+                # Per-chunk, not per-sample: these are all coarse (seconds-scale) timeouts, and at
+                # 8kHz the old per-sample versions ran ~8000x more often than they could ever
+                # change anything — pure CPU burn on a core that's also driving the lights.
+                t_now = t0 + samples_seen / rate
+                if pll.locked and t_now - last_quantum_apply > 2.0:
+                    q = quantum_est.estimate()
+                    if q:
+                        pll.apply_quantum_hint(q)
+                    last_quantum_apply = t_now
 
-                    if self.locked and t - last_confirmed > AUDIO_LOCK_DROP_S:
-                        self.locked = False
-                        self.confidence = 0.0
-                        _diag_record("AUDIO-DROP",
-                                      f"no confirmed kick for {AUDIO_LOCK_DROP_S:.0f}s")
+                if self._tap_confirm_t > last_confirmed:
+                    last_confirmed = self._tap_confirm_t   # a manual tap confirms the beat too
+                if self.locked and t_now - last_confirmed > AUDIO_LOCK_DROP_S:
+                    self.locked = False
+                    self.confidence = 0.0
+                    _diag_record("AUDIO-DROP", f"no confirmed kick for {AUDIO_LOCK_DROP_S:.0f}s")
 
-                    if not self.no_signal and t - last_onset_t > AUDIO_NO_SIGNAL_S:
-                        self.no_signal = True
-                        _diag_record("AUDIO-SILENCE", f"no onsets for {AUDIO_NO_SIGNAL_S:.0f}s")
+                if not self.no_signal and t_now - last_sound_t > AUDIO_NO_SIGNAL_S:
+                    self.no_signal = True
+                    _diag_record("AUDIO-SILENCE", f"no sound for {AUDIO_NO_SIGNAL_S:.0f}s")
+
+                if AUDIO_CLOCK_LOG_S and wall - last_clock_log >= AUDIO_CLOCK_LOG_S:
+                    span = wall - last_clock_log
+                    cpu1 = time.process_time()
+                    # realtime<1.0 means samples are arriving/being processed slower than real
+                    # time (driver overruns or a CPU-bound loop) — that shortfall is exactly what
+                    # the slew above absorbs. cpu% is the WHOLE process (3.6 has no thread_time),
+                    # so it includes the light-driver threads, not just this loop.
+                    _diag_record("AUDIO-CLOCK",
+                                 f"rate={rate:.0f} skew={skew:+.3f}s "
+                                 f"realtime={(samples_seen / rate) / max(1e-6, wall - t_start):.3f}x "
+                                 f"cpu={(cpu1 - cpu0) / span * 100:.0f}%")
+                    last_clock_log = wall
+                    cpu0 = cpu1
         finally:
+            self._pll = None
             self._proc = None
             try:
                 dsp.close()
@@ -4570,27 +4780,19 @@ class SceneEngine:
         threading.Thread(target=_release, daemon=True).start()
 
     def _pulse_stride(self, audio_active):
-        """How many beat-grid slots apart Beat Light flashes right now — scales with how
-        confident the PLL currently is (AudioTempoDetector.confidence, mirrored from
-        _BeatPLL.confidence): a solid, converged lock flashes every other beat (the max rate); a
-        fresh or shaky one (still bootstrapping, or chewing through a syncopated passage) backs
-        off to every 4th, then every 8th, and a near-worthless guess (< AUDIO_CONF_LOW) doesn't
-        flash at all rather than flash on noise. Manual tap (no confidence signal) and "audio but
-        not locked" both keep the long-standing every-4th default — the latter doesn't matter
-        since `unlocked` suppresses firing outright at the call site. 0 is the sentinel for
-        "don't flash this beat." Used both at the beat itself and a beat ahead of time (by "soft"
-        style's pre-rise, see _beat_pulse_loop) to decide whether a beat is going to fire at
-        all."""
-        if audio_active and self.audio_tempo.locked:
-            conf = self.audio_tempo.confidence
-            if conf >= AUDIO_CONF_HIGH:
-                return 2
-            elif conf >= AUDIO_CONF_MID:
-                return 4
-            elif conf >= AUDIO_CONF_LOW:
-                return 8
-            else:
-                return 0
+        """How many beat-grid slots apart Beat Light flashes right now. Every-4th is the floor and
+        the long-standing manual-tap default; a solid, converged Auto Tap lock (confidence at/above
+        AUDIO_CONF_HIGH) doubles that to every other beat. Confidence can only ever make Beat Light
+        MORE active, never less.
+
+        It used to back off to every 8th and then to 0 ("don't flash") as confidence fell, which
+        made Beat Light appear to break the instant Auto Tap locked: a freshly-locked _BeatPLL has
+        accept_count == 0, so its confidence is exactly 0.0 by construction and only climbs as
+        accepted kicks pile up — the lock itself dropped the stride straight from 4 to 0. Used both
+        at the beat itself and a beat ahead of time (by "soft" style's pre-rise, see
+        _beat_pulse_loop) to decide whether a beat is going to fire."""
+        if audio_active and self.audio_tempo.locked and self.audio_tempo.confidence >= AUDIO_CONF_HIGH:
+            return 2
         return 4
 
     def _beat_pulse_loop(self):
@@ -4618,18 +4820,17 @@ class SceneEngine:
                 ever_locked = False   # re-arm: switching back to audio later starts fresh
             elif self.audio_tempo.locked:
                 ever_locked = True
-            # Two independent tiers, driven by two different AudioTempoDetector signals:
-            # - unlocked: PLL isn't currently confirming kicks (ordinary syncopation, a fill, a
-            #   tempo change it's still catching up to). Just pause flashing — resumes on its own
-            #   the instant it relocks, no toggle change, Beat Light stays exactly as the user set it.
-            # - no_signal: no onsets heard at all in a while (audio_tempo.no_signal, a coarser and
-            #   slower timeout than plain lock loss — see AUDIO_NO_SIGNAL_S vs AUDIO_LOCK_DROP_S).
-            #   This is the genuine "nothing is playing" case, and is what drives the "On Silence"
-            #   Pulse fallback — an ordinary lock loss with the room still making noise should not
-            #   trigger it.
-            unlocked = audio_active and ever_locked and not self.audio_tempo.locked
-            no_signal = audio_active and ever_locked and self.audio_tempo.no_signal
-            if no_signal and self.silence_fallback_enabled:
+            # Only GENUINE silence (audio_tempo.no_signal — nothing above the noise floor for
+            # AUDIO_NO_SIGNAL_S) pauses Beat Light or triggers the "On Silence" Pulse fallback.
+            #
+            # An ordinary lock loss used to blank Beat Light too, which read as "Beat Light is
+            # broken" every time the PLL hit a fill or a syncopated passage: the beat grid keeps
+            # free-running perfectly well through those (that's the entire point of a PLL over a
+            # naive trigger), so there's nothing to gain by going dark for up to AUDIO_LOCK_DROP_S
+            # while it re-confirms. Flash on the free-running grid instead; if the music has
+            # actually stopped, `silent` catches it a few seconds later anyway.
+            silent = audio_active and ever_locked and self.audio_tempo.no_signal
+            if silent and self.silence_fallback_enabled:
                 self._enter_pulse_fallback()
             else:
                 self._exit_pulse_fallback()
@@ -4639,9 +4840,9 @@ class SceneEngine:
             # loop already polls at 0.02s resolution and has beat_s/bi in scope, so it just checks
             # how close the upcoming beat is (via _beat_frac, same phase reference as _beat_index)
             # and fires the rise early once it's within the window. Only arms for beats that will
-            # actually fire (same stride/enabled/unlocked/scene gating as the real fire below) so
+            # actually fire (same stride/enabled/silent/scene gating as the real fire below) so
             # a stride-skipped beat (lower confidence tiers) doesn't get a rise with no peak after it.
-            if (self.pulse_style == "soft" and self.pulse_enabled and not unlocked
+            if (self.pulse_style == "soft" and self.pulse_enabled and not silent
                     and self.current not in ("off", "strobe")):
                 next_bi = bi + 1
                 stride = self._pulse_stride(audio_active)
@@ -4659,7 +4860,7 @@ class SceneEngine:
                 # Strobe's own flash already conflicts visually with Beat Light's — skip firing
                 # while it's current (not a full disable: resumes instantly on any other scene).
                 should_fire = (stride and bi % stride == 0 and self.current not in ("off", "strobe")
-                               and self.pulse_enabled and not unlocked)
+                               and self.pulse_enabled and not silent)
                 if self.pulse_style == "reverse":
                     # Unlike every other style, "reverse"'s peak has to land exactly ON the beat,
                     # which means its build-up ramp needs virtually the WHOLE gap leading up to
@@ -4670,7 +4871,7 @@ class SceneEngine:
                     # Arm the build toward whichever beat fires NEXT (search forward past any
                     # stride-skipped beats — bounded, stride maxes out at 8) so a lower-confidence
                     # cadence still gets its peak on the right beat instead of a skipped one.
-                    if self.pulse_enabled and not unlocked and self.current not in ("off", "strobe"):
+                    if self.pulse_enabled and not silent and self.current not in ("off", "strobe"):
                         next_stride = self._pulse_stride(audio_active)
                         if next_stride:
                             nb = bi + 1
@@ -9113,6 +9314,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/tap":
                 old_beat_s = tap.beat_seconds
                 bpm = tap.tap()
+                # Hand the tap to the audio PLL as an authoritative setpoint — a tap is the
+                # operator overruling the kick detector, including deliberately halving or
+                # doubling the tempo (see _BeatPLL.seed_from_tap). Done before the external-bpm
+                # push below so pll.bpm and the rig agree.
+                engine.audio_tempo.hint_from_tap(bpm, time.time())
+                if engine.tempo_source == "audio":
+                    # In audio mode the external bpm override is what the rig actually reads
+                    # (TapTempo.bpm), so the tap has to set it too — otherwise the tap would
+                    # visibly do nothing until the PLL's next confirmed kick overwrote it anyway.
+                    tap.set_external_bpm(bpm)
                 # Re-anchor the phase continuously onto the new tempo (see
                 # _rephase_on_tempo_change) instead of snapping to a fixed reference —
                 # keeps a running scene's swap cadence from freezing/resetting mid-tap.
@@ -9125,11 +9336,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if mode not in ("manual", "audio"):
                     self.send_response(400); self.end_headers(); return
                 if mode != engine.tempo_source:
-                    if mode == "audio":
-                        engine.audio_tempo.start()
-                    else:
-                        engine.audio_tempo.stop()   # also clears tap's external-bpm override
+                    # The detector itself keeps listening either way (started once at boot) —
+                    # this only switches whether it DRIVES the tempo, so flipping Auto Tap on
+                    # adopts a lock it may have been holding for the whole song.
                     engine.tempo_source = mode
+                    if mode == "audio":
+                        engine.audio_tempo.adopt_now()
+                    else:
+                        tap.clear_external_bpm()
                     save_settings_keys(tempo_source=mode)
                 self._json({"tempo_source": engine.tempo_source,
                             "audio_lock": engine.audio_tempo.locked})
@@ -9553,12 +9767,14 @@ def main():
     except (TypeError, ValueError) as e:
         print(f"[settings] Ignoring malformed presets: {e}")
 
-    # Audio tempo mode is persisted (enabled/disabled only, never the BPM — see
-    # AudioTempoDetector) so the rig comes back up the way it was left. The detector polls for
-    # its USB dongle in the background, so this is safe even if it isn't plugged in yet.
+    # The listener runs from boot regardless of mode, so Auto Tap is already locked to whatever
+    # is playing by the time anyone flips it on (only the OUTPUT is gated on tempo_source — see
+    # AudioTempoDetector). It polls for its USB dongle in the background, so this is safe even if
+    # the dongle isn't plugged in yet. The mode itself is persisted (never the BPM, which always
+    # relocks live) so the rig comes back up the way it was left.
+    engine.audio_tempo.start()
     if str(settings.get("tempo_source", "manual")) == "audio":
         engine.tempo_source = "audio"
-        engine.audio_tempo.start()
         print("[audio-tempo] Restoring audio tempo mode (waiting for USB audio device)")
 
     if bool(settings.get("pulse_enabled", False)):

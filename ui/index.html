@@ -228,10 +228,11 @@
       cursor: pointer;
       -webkit-tap-highlight-color: transparent;
     }
+    /* Auto Tap is holding the tempo. TAP stays LIVE — tapping is how you overrule a bad lock, or
+       deliberately halve/double the tempo (the PLL adopts the tap as its new setpoint) — so this
+       is a "something else is driving this" hint only, never a disable. */
     #tap-btn.auto-locked {
-      opacity: 0.35;
-      cursor: not-allowed;
-      pointer-events: none;
+      opacity: 0.6;
     }
     .bpm-display {
       font-size: 11px;
@@ -244,8 +245,10 @@
       color: #999;
       margin-left: 2px;
     }
-    /* Audio tempo toggle: small, sits between the BPM readout and TAP. Grey = off, purple =
-       on but not locked yet, green = locked and driving the BPM, red = no signal at all. */
+    /* Audio tempo toggle: small, sits between the BPM readout and TAP. Grey = off, purple = on
+       but not locked yet, green = locked and driving the BPM, red = no signal at all. The
+       detector listens even while this is off, so a muted green knob on the grey track means
+       "already locked, flip me on". */
     .audio-tempo-block {
       display: flex;
       flex-direction: column;
@@ -289,6 +292,12 @@
     }
     .audio-tempo-block.locked .audio-tempo-toggle input:checked + .audio-tempo-slider::before {
       background: #44e07a;
+    }
+    /* Switched OFF but the background listener already has a lock — flipping this on will snap
+       straight to the live tempo rather than bootstrapping. Muted, since nothing is driving the
+       rig yet: just the knob, no track tint. */
+    .audio-tempo-block.locked .audio-tempo-toggle input:not(:checked) + .audio-tempo-slider::before {
+      background: #2a6a44;
     }
     /* No signal at all (not just unlocked) — distinct from purple "on, listening" so a dead mic
        input reads differently from a track that just hasn't given up a clean beat yet. */
@@ -2429,7 +2438,10 @@
     if (data.audio_lock !== undefined) {
       audioLocked = !!data.audio_lock;
       document.getElementById('audio-tempo-block')?.classList.toggle('locked', audioLocked);
-      document.getElementById('tap-btn')?.classList.toggle('auto-locked', audioLocked);
+      // The listener runs in the background even in manual mode, so a lock alone doesn't mean
+      // Auto Tap is driving anything — only dim TAP when it actually is.
+      document.getElementById('tap-btn')?.classList.toggle(
+        'auto-locked', audioLocked && tempoSource === 'audio');
       _updateBeatLightColor();
     }
     if (data.audio_confidence !== undefined && data.audio_confidence !== audioConfidence) {
@@ -2602,7 +2614,9 @@
   }
 
   async function tap() {
-    if (audioLocked) return;   // auto tap has a confirmed lock — manual taps would fight it
+    // Deliberately live even while auto tap is locked: the server seeds the PLL from the tap
+    // (see _BeatPLL.seed_from_tap), so tapping is how you re-aim a bad lock or pick a different
+    // octave — half-time to slow every animation down, double-time to speed it up.
     phaseOrigin = Date.now() / 1000; // snap beat phase to this tap immediately
     try {
       const data = await fetch('/tap', { method: 'POST' }).then(r => r.json());
@@ -2840,18 +2854,19 @@
   let tempoSource = 'manual';   // mirrors the server's tempo_source (synced in applyState)
   let audioLocked = false;      // mirrors the server's audio_lock — true greys out manual TAP
   let audioConfidence = 0;      // mirrors the server's audio_confidence (0-1, synced in applyState)
-  let audioNoSignal = false;    // mirrors the server's audio_no_signal — no onsets heard at all
+  let audioNoSignal = false;    // mirrors the server's audio_no_signal — genuine silence
 
   // Same tiers as AUDIO_CONF_LOW/AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in
   // sync if those change.
-  const AUDIO_CONF_LOW_JS = 0.2;
-  const AUDIO_CONF_MID_JS = 0.5;
-  const AUDIO_CONF_HIGH_JS = 0.7;
+  const AUDIO_CONF_LOW_JS = 0.1;
+  const AUDIO_CONF_MID_JS = 0.4;
+  const AUDIO_CONF_HIGH_JS = 0.6;
 
-  // Beat Light's knob color reflects how much the audio lock is trusted right now: red (shaky,
-  // flashing every 4th beat), yellow (normal, every other), green (converged, every beat).
-  // Below AUDIO_CONF_LOW it isn't flashing at all — same as being unlocked — so it stays the
-  // default purple "on" color rather than red, instead of implying a flash tier that isn't firing.
+  // Beat Light's knob color reflects how much the audio lock is trusted right now: red (shaky),
+  // yellow (decent), green (converged — and flashing twice as often, every other beat instead of
+  // every 4th; see _pulse_stride). It keeps flashing at all tiers, so this is a trust readout,
+  // not a "will it fire" one. Below AUDIO_CONF_LOW there's nothing meaningful to report yet, so
+  // it stays the default purple "on" color rather than red.
   function _updateBeatLightColor() {
     const pb = document.getElementById('pulse-block');
     if (!pb) return;
@@ -2864,11 +2879,10 @@
   function setTempoSource(on) {
     tempoSource = on ? 'audio' : 'manual';
     document.getElementById('audio-tempo-toggle').checked = on;
-    document.getElementById('audio-tempo-block')?.classList.remove('locked');
-    document.getElementById('audio-tempo-block')?.classList.remove('no-signal');
-    audioLocked = false;   // turning it off (or re-arming) always drops any prior lock immediately
-    audioNoSignal = false;
-    document.getElementById('tap-btn')?.classList.remove('auto-locked');
+    // Lock/no-signal state is NOT cleared here any more: the detector listens continuously
+    // whether or not Auto Tap is the selected source, so a lock it already holds survives the
+    // toggle (and gets adopted server-side the moment you switch on — see adopt_now).
+    document.getElementById('tap-btn')?.classList.toggle('auto-locked', on && audioLocked);
     // "On Silence" only means anything with Auto Tap driving tempo — grey it out otherwise.
     document.getElementById('silence-fallback-block')?.classList.toggle('disabled', !on);
     fetch('/tempo_source', {
