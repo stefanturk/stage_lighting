@@ -200,20 +200,68 @@ AUDIO_QUANTUM_WINDOW = 32
 AUDIO_QUANTUM_BLEND = 0.08          # starting weight — early on, this is what catches octave errors
 AUDIO_QUANTUM_BLEND_MIN = 0.01      # floor once the kick-only lock has plenty of evidence
 AUDIO_QUANTUM_BLEND_VIRTUAL_N = 1.0 / AUDIO_QUANTUM_BLEND - 1.0
-AUDIO_LOCK_DROP_S = 4.0        # no confirmed kick this long -> report lock lost (still free-runs)
-AUDIO_NO_SIGNAL_S = 8.0        # no sound at all this long -> genuinely silent, not just unlocked
-AUDIO_SOUND_FLOOR = 200        # raw |sample| above this = "something is playing" (of 32767). Only
-                               # clears no_signal — deliberately far below anything the onset
-                               # detectors would trigger on, since "I hear noise but can't find a
-                               # beat" must read as unlocked (purple), not silent (red).
+AUDIO_LOCK_DROP_BEATS = 6.0    # no confirmed kick for this many BEATS -> report lock lost (the grid
+AUDIO_LOCK_DROP_MIN_S = 2.0    # still free-runs). Beat-relative, because a flat wall-clock timeout
+AUDIO_LOCK_DROP_MAX_S = 4.0    # means wildly different things at 60 vs 180 BPM: the old flat 4.0s
+                               # was ~8.5 beats at 128 BPM, i.e. two whole bars of flashing on a
+                               # lock that had already died. Clamped at both ends so a very slow or
+                               # very fast tempo can't make the timeout absurd.
+AUDIO_NO_SIGNAL_S = 8.0        # no sound at all this long -> genuinely silent, not just unlocked.
+                               # Deliberately SLOW: this drives scene changes (the Auto Dim
+                               # fallback), which must not chatter. The fast "stop the beat light
+                               # now" trigger is AUDIO_AUDIBLE_HOLD_S below, not this.
+AUDIO_AUDIBLE_HOLD_S = 0.35    # nothing above the level gate for this long -> .audible goes False.
+                               # This is the dedicated "the music just stopped" trigger: Beat Light
+                               # goes dark within ~a third of a second of a track ending or being
+                               # paused, instead of riding the free-running grid for the seconds
+                               # that LOCK_DROP/NO_SIGNAL take. Long enough to sit through the gap
+                               # between two kicks at any tempo (a 220 BPM beat is 0.27s), short
+                               # enough that a human reads it as immediate.
+AUDIO_SOUND_FLOOR = 200        # raw |sample| above this = "something is playing" (of 32767). The
+                               # ABSOLUTE half of the level gate — deliberately far below anything
+                               # the onset detectors would trigger on, since "I hear noise but can't
+                               # find a beat" must read as unlocked (purple), not silent (red). Its
+                               # real job is the dead-mic/unplugged case; see AUDIO_SILENCE_REL for
+                               # the half that actually catches a stop in a loud room.
+AUDIO_SILENCE_REL = 0.06       # ...and the RELATIVE half: a chunk also has to clear this fraction
+                               # (~-24dB) of the recent music level to count as sound. A fixed
+                               # absolute floor cannot detect "the music stopped" at gig volume —
+                               # the room's own noise floor sits far above 200/32767 — while a floor
+                               # high enough for a loud room would call a quiet studio silent. Gating
+                               # on level RELATIVE to what has been playing makes the TIMING of
+                               # silence detection work at any volume, which is what actually matters
+                               # (see AUDIO_LOUD_DECAY_S).
+AUDIO_LOUD_DECAY_S = 6.0       # time constant of the "recent music level" envelope behind
+                               # AUDIO_SILENCE_REL. Rises instantly to any new peak (so a quiet intro
+                               # can't hold the gate low once the track kicks in) and decays this
+                               # slowly, so a genuine stop is measured against how loud things WERE,
+                               # not against the silence itself.
+AUDIO_SIGNAL_RECHECK_S = 30.0  # once no_signal has held this long, re-apply the mixer gain (and at
+                               # 2x this, reopen the device) once each, in case the dongle's gain
+                               # collapsed or the capture went deaf. See _capture_loop's self-heal.
+AUDIO_LEVEL_LOG_S = 20.0       # AUDIO-LEVEL diag cadence (0 disables). The only window into what
+                               # the mic is actually hearing — without it, "gain collapsed", "floor
+                               # too high" and "capture reading zeros" are indistinguishable.
+AUDIO_DIM_ENTER_S = 2.0        # no_signal must hold this long before Auto Dim parks on Pulse...
+AUDIO_DIM_EXIT_S = 1.0         # ...and sound must hold this long before it leaves. Debounce, so a
+                               # single chunk hovering at the gate can't drive a scene change.
 AUDIO_CLOCK_SLEW = 0.02        # per-chunk fraction of clock skew corrected (~1.6s time constant)
 AUDIO_CLOCK_RESYNC_S = 1.0     # skew beyond this is a real gap in the audio -> jump, don't slew
 AUDIO_CLOCK_LOG_S = 60.0       # AUDIO-CLOCK diag cadence (0 disables). Worth keeping on: a
                                # realtime< 1.0x reading here is the single tell for "the detector
                                # is only hearing part of the audio", which silently stretches
                                # every timeout below and corrupts the tempo — see _capture_loop.
-AUDIO_CONF_HIGH = 0.6          # confidence at/above this -> Beat Light flashes twice as often
+AUDIO_CONF_HIGH = 0.7          # confidence at/above this -> Beat Light flashes twice as often
+AUDIO_CONF_HIGH_DROP = 0.6     # ...and back to the slower cadence only below THIS. Hysteresis: one
+                               # bench track steadies at 0.71, right on the 0.7 boundary, so without
+                               # a gap the stride would visibly flicker between every-2nd and
+                               # every-4th beat for a whole song.
 AUDIO_CONF_MID = 0.4           # at/above this: "solid enough" for the auto song-change heuristic
+AUDIO_CONF_FLASH_MIN = 0.2     # below this: don't flash at ALL in Auto Tap mode. A lock whose
+                               # reported BPM is still wandering is a lock we shouldn't be lighting
+                               # beats on. Only safe since the confidence rewrite — under the old
+                               # accept-count metric a fresh lock was structurally 0.0, so any floor
+                               # here blanked Beat Light the instant Auto Tap went green.
 AUDIO_CONF_LOW = 0.1           # at/above this: worth showing a confidence tint in the UI at all
 AUDIO_CAPTURE_CHUNK = 256      # frames per /dev/dsp read
 AUDIO_DSP_DEVICE = "/dev/dsp"  # OSS-compat node created by kmod-usb-audio + snd_pcm_oss
@@ -580,7 +628,16 @@ class AudioTempoDetector:
         self._pll = None          # live _BeatPLL while capturing — see _capture_loop/hint_from_tap
         self._tap_confirm_t = 0.0 # wall time of the last manual-tap seed — see hint_from_tap
         self.locked = False
-        self.no_signal = False    # nothing above AUDIO_SOUND_FLOOR recently (genuine silence)
+        self.no_signal = False    # nothing above the level gate for AUDIO_NO_SIGNAL_S (SLOW —
+                                  # drives scene changes, so it must not chatter)
+        self.audible = False      # ...something above it within AUDIO_AUDIBLE_HOLD_S (FAST — this
+                                  # is what stops Beat Light the moment the music stops)
+        self.heard_sound_ever = False  # has the mic EVER cleared the gate since capture started?
+                                  # The honest "is this mic alive" test. Without it, a dead or
+                                  # unplugged dongle reports no_signal 8s after boot and would drag
+                                  # the rig into the Auto Dim fallback forever.
+        self.level = 0.0          # 0-1, most recent chunk peak — published in /state, so the mic
+                                  # level is visible without SSH
         self.confidence = 0.0     # 0-1, mirrors pll.confidence — see _BeatPLL.confidence
 
     def start(self):
@@ -588,6 +645,9 @@ class AudioTempoDetector:
             return
         self.locked = False
         self.no_signal = False
+        self.audible = False
+        self.heard_sound_ever = False
+        self.level = 0.0
         self.confidence = 0.0
         self._enabled = True
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -640,6 +700,9 @@ class AudioTempoDetector:
                 pass
         self.locked = False
         self.no_signal = False
+        self.audible = False
+        self.heard_sound_ever = False
+        self.level = 0.0
         self.confidence = 0.0
         self.tap.clear_external_bpm()
 
@@ -665,9 +728,39 @@ class AudioTempoDetector:
                 self.locked = False
                 _diag_record("AUDIO-DROP", "capture stopped")
             self.no_signal = False
+            self.audible = False
+            self.heard_sound_ever = False
+            self.level = 0.0
             self.confidence = 0.0
             if self._enabled:
                 time.sleep(3)   # dongle may have been unplugged/replugged — keep retrying
+
+    def _apply_mixer_gain(self):
+        """Set the dongle's OSS MIC gain to AUDIO_MIC_GAIN and return what the mixer reports back,
+        or None if this dongle has no MIC control. The read-back is the point: it's the difference
+        between "we asked for gain 8" and "the hardware is actually at gain 8", which is one of the
+        few things that can silently turn a working capture deaf. Also used by the self-heal path
+        in _capture_loop after a long silence."""
+        try:
+            mixer = ossaudiodev.openmixer()
+            try:
+                mixer.set(ossaudiodev.SOUND_MIXER_MIC, (AUDIO_MIC_GAIN, AUDIO_MIC_GAIN))
+                return mixer.get(ossaudiodev.SOUND_MIXER_MIC)[0]
+            finally:
+                mixer.close()
+        except OSError:
+            return None   # some dongles have no MIC mixer control — capture still works either way
+
+    def _mixer_gain_readback(self):
+        """What the mixer currently reports for MIC gain, without changing it. For AUDIO-LEVEL."""
+        try:
+            mixer = ossaudiodev.openmixer()
+            try:
+                return mixer.get(ossaudiodev.SOUND_MIXER_MIC)[0]
+            finally:
+                mixer.close()
+        except OSError:
+            return None
 
     def _capture_loop(self, device):
         dsp = ossaudiodev.open(device, "r")
@@ -694,12 +787,7 @@ class AudioTempoDetector:
             if abs(capture_rate - AUDIO_SAMPLE_RATE) > 1:
                 _diag_record("AUDIO-RATE",
                              f"asked {AUDIO_SAMPLE_RATE}Hz, granted {capture_rate:.0f}Hz")
-            try:
-                mixer = ossaudiodev.openmixer()
-                mixer.set(ossaudiodev.SOUND_MIXER_MIC, (AUDIO_MIC_GAIN, AUDIO_MIC_GAIN))
-                mixer.close()
-            except OSError:
-                pass   # some dongles have no MIC mixer control — capture still works either way
+            self._apply_mixer_gain()
 
             kick_filt = _BandFilter(rate, "lp")
             high_filt = _BandFilter(rate, "hp")
@@ -715,6 +803,19 @@ class AudioTempoDetector:
             last_sound_t = t0
             last_quantum_apply = 0.0
             last_clock_log = t0
+            last_level_log = t0
+            # Rolling "how loud has the music been" envelope, in raw sample units. Jumps straight to
+            # any new peak and decays with AUDIO_LOUD_DECAY_S; the relative half of the level gate
+            # is measured against it. Starts at 0 so the gate is purely absolute until the mic has
+            # actually heard something.
+            loud_ema = 0.0
+            # AUDIO-LEVEL accumulators, reset each log window.
+            lvl_peak = lvl_sum = lvl_sumsq = 0.0
+            lvl_chunks = lvl_above = lvl_clipped = 0
+            # Bounded self-heal for a capture that has gone deaf (see AUDIO_SIGNAL_RECHECK_S): each
+            # step fires at most once per silence, and both are logged so the log says which worked.
+            healed_gain = healed_reopen = False
+            silence_started = None
             cpu0 = time.process_time()
             chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
             carry = array.array("h")   # raw samples left over from the last chunk's decimation
@@ -764,8 +865,28 @@ class AudioTempoDetector:
                 # chunk — NOT the kick detector's job. Driving no_signal off kick onsets (as this
                 # used to) left the toggle red through any intro without strong sub-150Hz content,
                 # however loud the room was.
-                if buf and (max(buf) > AUDIO_SOUND_FLOOR or min(buf) < -AUDIO_SOUND_FLOOR):
+                #
+                # The gate is absolute OR relative, whichever is higher. AUDIO_SOUND_FLOOR alone
+                # answers "is the mic alive"; it cannot answer "did the music stop", because at gig
+                # volume the room's own noise floor sits far above it and the gate never closes.
+                # AUDIO_SILENCE_REL measures against how loud things have actually BEEN, so the
+                # timing of a stop is right at any absolute level — which is what matters, since
+                # studio and live volumes differ by more than any fixed floor could span.
+                chunk_dt = len(buf) / rate
+                peak = max(max(buf), -min(buf)) if buf else 0
+                loud_ema = max(float(peak), loud_ema * (1.0 - chunk_dt / AUDIO_LOUD_DECAY_S))
+                gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
+                self.level = peak / 32767.0
+                lvl_chunks += 1
+                lvl_peak = max(lvl_peak, float(peak))
+                lvl_sum += peak
+                lvl_sumsq += float(peak) * peak
+                if peak > 32000:
+                    lvl_clipped += 1
+                if peak > gate:
+                    lvl_above += 1
                     last_sound_t = t0 + (samples_seen + len(buf)) / rate
+                    self.heard_sound_ever = True
                     if self.no_signal:
                         self.no_signal = False
 
@@ -807,10 +928,24 @@ class AudioTempoDetector:
 
                 if self._tap_confirm_t > last_confirmed:
                     last_confirmed = self._tap_confirm_t   # a manual tap confirms the beat too
-                if self.locked and t_now - last_confirmed > AUDIO_LOCK_DROP_S:
+                # Beat-relative, not wall-clock: AUDIO_LOCK_DROP_BEATS of missed beats means the
+                # same musical thing at every tempo, where a flat timeout does not.
+                drop_after = min(AUDIO_LOCK_DROP_MAX_S,
+                                 max(AUDIO_LOCK_DROP_MIN_S,
+                                     AUDIO_LOCK_DROP_BEATS * (pll.period or 0.5)))
+                if self.locked and t_now - last_confirmed > drop_after:
                     self.locked = False
                     self.confidence = 0.0
-                    _diag_record("AUDIO-DROP", f"no confirmed kick for {AUDIO_LOCK_DROP_S:.0f}s")
+                    _diag_record("AUDIO-DROP", f"no confirmed kick for {drop_after:.1f}s "
+                                               f"({AUDIO_LOCK_DROP_BEATS:.0f} beats)")
+
+                # The FAST silence trigger. Independent of no_signal (8s, drives scene changes) and
+                # of the lock drop (a few beats, and a lock legitimately free-runs through fills) —
+                # this one exists purely so Beat Light stops within a third of a second of the music
+                # stopping, which no timeout on the musical timescale can do.
+                audible = t_now - last_sound_t < AUDIO_AUDIBLE_HOLD_S
+                if audible != self.audible:
+                    self.audible = audible
 
                 # Refresh the published confidence every chunk, not only on a kick onset. The
                 # onset branch alone left it frozen at whatever the last kick happened to leave
@@ -822,7 +957,45 @@ class AudioTempoDetector:
 
                 if not self.no_signal and t_now - last_sound_t > AUDIO_NO_SIGNAL_S:
                     self.no_signal = True
-                    _diag_record("AUDIO-SILENCE", f"no sound for {AUDIO_NO_SIGNAL_S:.0f}s")
+                    _diag_record("AUDIO-SILENCE",
+                                 f"no sound for {AUDIO_NO_SIGNAL_S:.0f}s (gate={gate:.0f} "
+                                 f"peak={peak} loud_ema={loud_ema:.0f})")
+
+                # Bounded self-heal for a capture that has gone deaf. A dongle whose mixer gain has
+                # collapsed, or a capture stream that is alive but delivering zeros, is
+                # indistinguishable from a genuinely quiet room from the outside — so try the two
+                # cheap recoveries once each, log both, and let the log say which one worked. Both
+                # re-arm as soon as any sound is heard.
+                if self.no_signal:
+                    if silence_started is None:
+                        silence_started = t_now
+                    quiet_for = t_now - silence_started
+                    if not healed_gain and quiet_for > AUDIO_SIGNAL_RECHECK_S:
+                        healed_gain = True
+                        _diag_record("AUDIO-HEAL", f"silent {quiet_for:.0f}s, re-applying mixer "
+                                                   f"gain -> {self._apply_mixer_gain()}")
+                    elif not healed_reopen and quiet_for > 2 * AUDIO_SIGNAL_RECHECK_S:
+                        healed_reopen = True
+                        _diag_record("AUDIO-HEAL", f"silent {quiet_for:.0f}s, reopening {device}")
+                        break   # _run reopens the device on the next pass
+                else:
+                    silence_started = None
+                    healed_gain = healed_reopen = False
+
+                if AUDIO_LEVEL_LOG_S and wall - last_level_log >= AUDIO_LEVEL_LOG_S and lvl_chunks:
+                    # The only window into what the mic is actually hearing. peak/mean/rms are raw
+                    # sample units out of 32767; above% is the fraction of chunks that cleared the
+                    # gate, i.e. how much of the window counted as "sound" at all.
+                    _diag_record("AUDIO-LEVEL",
+                                 f"peak={lvl_peak:.0f} mean={lvl_sum / lvl_chunks:.0f} "
+                                 f"rms={(lvl_sumsq / lvl_chunks) ** 0.5:.0f} "
+                                 f"above={100.0 * lvl_above / lvl_chunks:.0f}% "
+                                 f"gate={gate:.0f} clip={lvl_clipped} "
+                                 f"mic_gain={self._mixer_gain_readback()} "
+                                 f"no_signal={self.no_signal}")
+                    last_level_log = wall
+                    lvl_peak = lvl_sum = lvl_sumsq = 0.0
+                    lvl_chunks = lvl_above = lvl_clipped = 0
 
                 if AUDIO_CLOCK_LOG_S and wall - last_clock_log >= AUDIO_CLOCK_LOG_S:
                     span = wall - last_clock_log
@@ -2760,13 +2933,21 @@ class SceneEngine:
         # _pulse_gen the same way — see _fire_pulse_reverse_build/_fire_pulse_reverse_release.
         self._pulse_reverse_build_gen = 0
         self._pulse_reverse_build_bi = None
-        self._pulse_fallback_scene = None   # scene to restore once the beat locks again — see
+        self._pulse_fallback_scene = None   # scene to restore once sound comes back — see
                                              # _enter_pulse_fallback/_exit_pulse_fallback
-        # "On Silence": when Auto Tap goes genuinely quiet (no onsets at all — audio_tempo.no_signal,
-        # a coarser/slower signal than plain lock loss) after having ACTUALLY locked at least once
-        # (not just "hasn't locked yet" — see the ever_locked guard in _beat_pulse_loop), fall back
-        # to the Pulse scene until a new tempo locks in. Independent of Beat Light; meaningless (and
-        # left off) outside audio tempo mode.
+        # Whether the rig is CURRENTLY parked in the Auto Dim fallback. Tracked as an explicit flag
+        # rather than inferred from `self.current == "pulse"`, because with beat_sync on
+        # request_scene defers via a threading.Timer to the next measure — so an exit could observe
+        # a scene the enter hadn't applied yet and strand the rig in Pulse permanently.
+        self._pulse_fallback_active = False
+        # Stride tier hysteresis for Beat Light — see _pulse_stride.
+        self._pulse_fast_tier = False
+        # "On Silence": when the room goes genuinely quiet (nothing above the level gate for
+        # AUDIO_NO_SIGNAL_S, a coarser/slower signal than plain lock loss) on a mic that has
+        # actually heard something at some point (audio_tempo.heard_sound_ever — the honest "this
+        # mic is alive" test), fall back to the Pulse scene until sound returns. Independent of
+        # Beat Light, and of the tempo source: the detector listens continuously, so "the room went
+        # quiet" is one rule in both manual and Auto Tap mode.
         self.silence_fallback_enabled = False
         # Beat/silence watcher runs for the server's whole lifetime (not just while Beat Light is
         # on) — it's what lets Beat Light pause flashing on an ordinary lock loss (and resume on its
@@ -4595,30 +4776,43 @@ class SceneEngine:
             self._pulse_q_stop.wait(nap)
 
     def _enter_pulse_fallback(self):
-        """Genuine silence (no onsets at all — audio_tempo.no_signal) after Auto Tap had actually
-        locked: park the stage on the ambient 'pulse' scene instead of continuing to show a
-        stale/frozen tempo. Independent of Beat Light. No-op if already in fallback, or if
-        there's nothing meaningful to fall back from (off/already pulse)."""
-        if self._pulse_fallback_scene is not None:
+        """Genuine silence (nothing above the level gate for AUDIO_NO_SIGNAL_S, on a mic that has
+        heard something at some point): park the stage on the ambient 'pulse' scene instead of
+        continuing to show a stale/frozen tempo. Independent of Beat Light. No-op if already in
+        fallback, or if there's nothing meaningful to fall back from (off/already pulse)."""
+        if self._pulse_fallback_active:
             return
         if self.current in ("off", "pulse"):
             return
         self._pulse_fallback_scene = self.current
+        self._pulse_fallback_active = True
         self.request_scene("pulse")
 
-    def _exit_pulse_fallback(self):
-        """Beat locked again (or Beat Light/Auto Tap turned off): leave the Pulse fallback —
-        but only if the user hasn't since picked something else (self.current would no longer be
-        'pulse' in that case). Switches to a DIFFERENT scene than the one that was showing before
-        the silence, not back to the identical scene, so a relock doesn't feel like nothing
-        happened."""
-        if self._pulse_fallback_scene is None:
+    def _exit_pulse_fallback(self, resumed=False):
+        """Leave the Auto Dim fallback. The two ways out are deliberately NOT the same:
+
+          resumed=True  — the music came back. Switch to a DIFFERENT scene than the one showing
+                          before the silence, so a relock feels like something happened.
+          resumed=False — nothing musical happened; the user turned Auto Tap or Auto Dim off, or
+                          the detector stopped. Restore exactly the scene that was showing before
+                          the dim. Randomising here was the "turning Auto Tap off takes me to a
+                          different scene" bug: `silent` includes the mode, so flipping the toggle
+                          made it false and ran the came-back path.
+
+        Either way, only if the user hasn't since picked something else — self.current would no
+        longer be 'pulse' in that case, so leave their choice alone."""
+        if not self._pulse_fallback_active:
             return
         restore = self._pulse_fallback_scene
         self._pulse_fallback_scene = None
-        if self.current == "pulse":
+        self._pulse_fallback_active = False
+        if self.current != "pulse" or not restore:
+            return
+        if resumed:
             candidates = [s for s in self.AUTO_SCENES if s != restore] or [restore]
             self.request_scene(random.choice(candidates))
+        else:
+            self.request_scene(restore)
 
     def _fire_pulse_flash(self, bi=None):
         # Covers "hard"/"medium"/"soft" — "reverse" is handled entirely separately
@@ -4876,29 +5070,31 @@ class SceneEngine:
                 self.real.pulse_reassert(final=True)
         threading.Thread(target=_release, daemon=True).start()
 
-    def _pulse_stride(self, audio_active, ever_locked=True):
+    def _pulse_stride(self, audio_active):
         """How many beat-grid slots apart Beat Light flashes right now, or 0 for "don't flash".
         Every-4th is the floor and the long-standing manual-tap default; a solid, converged Auto
         Tap lock (confidence at/above AUDIO_CONF_HIGH) doubles that to every other beat. Used both
         at the beat itself and a beat ahead of time (by "soft" style's pre-rise, see
         _beat_pulse_loop) to decide whether a beat is going to fire.
 
-        The ONE case that doesn't flash is Auto Tap that has never found a beat: the rig's bpm is
-        then whatever manual/default value was sitting there, which bears no relation to what's
-        playing, so flashing on it is flashing off-beat with false confidence. Everything else —
-        including a fresh lock, a low-confidence lock, and a lock that has since dropped — keeps
-        flashing on the free-running grid, which is the whole point of a PLL.
+        Auto Tap is held to a deliberately conservative standard: flash only while the PLL HOLDS a
+        lock, something is currently audible, and the reported tempo is stable enough to believe
+        (AUDIO_CONF_FLASH_MIN). Flashing on a beat grid that is merely free-running is flashing
+        with false confidence — and `audible` in particular is what makes the flashing stop within
+        a third of a second of the music stopping, rather than riding the grid through the seconds
+        a lock drop takes. Manual tap mode is unaffected: a hand-tapped tempo is authoritative by
+        definition, and always flashes every 4th beat.
 
-        Note this is deliberately NOT gated on confidence being high: a freshly-locked _BeatPLL
-        has an empty bpm window, so its confidence is exactly 0.0 by construction until enough
-        kicks have agreed with the new grid to judge it. A confidence floor here is what made Beat
-        Light appear to break the instant Auto Tap went green. `ever_locked` is the right test for
-        "is there a real tempo to flash on"; confidence answers the different question of how
-        solid that tempo is, which only ever earns the FASTER cadence."""
-        if audio_active and not ever_locked:
-            return 0
-        if audio_active and self.audio_tempo.locked and self.audio_tempo.confidence >= AUDIO_CONF_HIGH:
-            return 2
+        The fast tier gets hysteresis (AUDIO_CONF_HIGH vs AUDIO_CONF_HIGH_DROP) because real tracks
+        sit right on the threshold, and a stride oscillating between 2 and 4 is visible."""
+        if audio_active:
+            at = self.audio_tempo
+            if not (at.locked and at.audible and at.confidence >= AUDIO_CONF_FLASH_MIN):
+                self._pulse_fast_tier = False
+                return 0
+            thresh = AUDIO_CONF_HIGH_DROP if self._pulse_fast_tier else AUDIO_CONF_HIGH
+            self._pulse_fast_tier = at.confidence >= thresh
+            return 2 if self._pulse_fast_tier else 4
         return 4
 
     def _beat_pulse_loop(self):
@@ -4906,12 +5102,11 @@ class SceneEngine:
         pulse_enabled — it has to keep watching for a relock (to resume flashing) and for real
         silence (to enter/exit the Pulse fallback) at all times, not just while Beat Light is on."""
         last_beat = None
-        # Tracks whether Auto Tap has actually confirmed a lock at least once since tempo_source
-        # last became "audio" — distinguishes "beat lost" (was locked, now isn't: song ended, mic
-        # went quiet) from "never locked" (no mic, or Auto Tap just switched on, bpm sitting on
-        # its manual/default fallback). Only the former should pause/react to anything —
-        # never-locked is a normal, steady state, not a loss worth reacting to.
-        ever_locked = False
+        # Debounce edges for the Auto Dim state machine below. no_signal already has an 8s timer
+        # behind it, but it is a per-chunk boolean with no hysteresis, so audio hovering at the
+        # level gate can toggle it — and every false edge used to be a scene change.
+        quiet_since = None
+        loud_since = None
         # Upcoming beat index "soft" style's pre-rise has already fired for — armed once per
         # beat so a few poll ticks landing inside the rise window don't restart it.
         soft_rise_armed_bi = None
@@ -4922,24 +5117,34 @@ class SceneEngine:
             beat_s = max(0.05, self.tap.beat_seconds)
             bi = self._beat_index(beat_s)
             audio_active = self.tempo_source == "audio"
-            if not audio_active:
-                ever_locked = False   # re-arm: switching back to audio later starts fresh
-            elif self.audio_tempo.locked:
-                ever_locked = True
-            # Only GENUINE silence (audio_tempo.no_signal — nothing above the noise floor for
-            # AUDIO_NO_SIGNAL_S) pauses Beat Light or triggers the "On Silence" Pulse fallback.
+            # Auto Dim, as one explicit debounced state machine.
             #
-            # An ordinary lock loss used to blank Beat Light too, which read as "Beat Light is
-            # broken" every time the PLL hit a fill or a syncopated passage: the beat grid keeps
-            # free-running perfectly well through those (that's the entire point of a PLL over a
-            # naive trigger), so there's nothing to gain by going dark for up to AUDIO_LOCK_DROP_S
-            # while it re-confirms. Flash on the free-running grid instead; if the music has
-            # actually stopped, `silent` catches it a few seconds later anyway.
-            silent = audio_active and ever_locked and self.audio_tempo.no_signal
-            if silent and self.silence_fallback_enabled:
+            # The question it answers is "has the room gone quiet", and nothing else. It used to
+            # additionally require Auto Tap to be the tempo source AND to have locked a beat at
+            # some point since — so turning Auto Tap on during a quiet moment, or playing something
+            # the PLL never locked to, meant silence never dimmed anything. The detector listens
+            # continuously regardless of tempo_source, so the honest gate is heard_sound_ever ("is
+            # this mic alive at all"), which is what the lock requirement was really standing in
+            # for: without it, an unplugged dongle reports no_signal 8s after boot and parks the
+            # rig in Pulse forever.
+            #
+            # Note this is about SCENES and stays deliberately slow. Beat Light's own reaction to
+            # silence is separate and fast — see audio_tempo.audible in _pulse_stride.
+            now = time.time()
+            at = self.audio_tempo
+            quiet = at.heard_sound_ever and at.no_signal
+            quiet_since = (quiet_since or now) if quiet else None
+            loud_since = None if quiet else (loud_since or now)
+            if (self.silence_fallback_enabled and quiet_since is not None
+                    and now - quiet_since >= AUDIO_DIM_ENTER_S):
                 self._enter_pulse_fallback()
-            else:
-                self._exit_pulse_fallback()
+            elif loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S:
+                self._exit_pulse_fallback(resumed=True)   # the music genuinely came back
+            elif not self.silence_fallback_enabled:
+                self._exit_pulse_fallback(resumed=False)  # feature switched off — restore, no jump
+            # `silent` gates Beat Light's scene-level pausing only; the per-beat decision is
+            # _pulse_stride's, which is stricter still.
+            silent = self._pulse_fallback_active
 
             # "soft" style's pre-rise has to start BEFORE the beat lands (see PULSE_SOFT_RISE_S),
             # so it can't be scheduled from _fire_pulse_flash (which only runs AT the beat) — this
@@ -4951,7 +5156,7 @@ class SceneEngine:
             if (self.pulse_style == "soft" and self.pulse_enabled and not silent
                     and self.current not in ("off", "strobe")):
                 next_bi = bi + 1
-                stride = self._pulse_stride(audio_active, ever_locked)
+                stride = self._pulse_stride(audio_active)
                 if stride and next_bi % stride == 0 and next_bi != soft_rise_armed_bi:
                     time_to_next = (1.0 - self._beat_frac(beat_s)) * beat_s
                     if time_to_next <= self.PULSE_SOFT_RISE_S:
@@ -4960,7 +5165,7 @@ class SceneEngine:
 
             if bi != last_beat:
                 last_beat = bi
-                stride = self._pulse_stride(audio_active, ever_locked)
+                stride = self._pulse_stride(audio_active)
                 # bi is the absolute beat-grid index, so this stays in sync with the grid
                 # regardless of when Beat Light was toggled on/off or the stride changed.
                 # Strobe's own flash already conflicts visually with Beat Light's — skip firing
@@ -4978,7 +5183,7 @@ class SceneEngine:
                     # stride-skipped beats — bounded, stride maxes out at 8) so a lower-confidence
                     # cadence still gets its peak on the right beat instead of a skipped one.
                     if self.pulse_enabled and not silent and self.current not in ("off", "strobe"):
-                        next_stride = self._pulse_stride(audio_active, ever_locked)
+                        next_stride = self._pulse_stride(audio_active)
                         if next_stride:
                             nb = bi + 1
                             while nb % next_stride != 0:
@@ -9298,10 +9503,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "audio_lock": engine.audio_tempo.locked,
                     "audio_confidence": round(engine.audio_tempo.confidence, 3),
                     "audio_no_signal": engine.audio_tempo.no_signal,
+                    "audio_audible": engine.audio_tempo.audible,
+                    "audio_level": round(engine.audio_tempo.level, 4),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
                     "silence_fallback_enabled": engine.silence_fallback_enabled,
-                    "silence_active": engine._pulse_fallback_scene is not None,
+                    "silence_active": engine._pulse_fallback_active,
                     "lights": engine.virtual.state(),
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
                     "speeds": engine.scene_speeds,
