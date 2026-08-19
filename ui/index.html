@@ -682,8 +682,6 @@
       align-items: center;
       gap: 2px;
       flex-shrink: 0;
-      align-self: center;
-      margin-top: 10px;
     }
     .auto-toggle {
       position: relative;
@@ -725,8 +723,11 @@
     .scenes {
       display: grid;
       grid-template-columns: repeat(4, 90px);
-      /* rows: header, 4 btns, header, 4 btns, header, 4 btns, tiny-header, 4 btns */
-      grid-template-rows: 18px 90px 18px 90px 18px 90px 18px 90px;
+      /* rows: header, 4 btns, header, 4 btns, header, 4 btns, tiny-header, 4 btns
+         Buttons are deliberately RECTANGLES (90 wide x 72 tall, 80% of the old square) —
+         there are enough scenes now that square tiles no longer fit the screen, and the
+         icon+label stack needs the width far more than it needs the height. */
+      grid-template-rows: 18px 72px 18px 72px 18px 72px 18px 72px;
       gap: 6px;
     }
 
@@ -821,6 +822,15 @@
     .s-off      { background: #0c0c0c; border-color: #181818; color: #666; }
 
     /* ── Map / Signals buttons ── */
+    /* Map and SNR side by side, with the Auto Scene toggle stacked underneath — the scene
+       grid it used to sit below has grown enough rows that there's no longer room there. */
+    .map-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
     .map-group {
       display: flex;
       gap: 8px;
@@ -1477,10 +1487,11 @@
       .right-col { gap: 2px; }
       .divider { margin: 0; }
 
-      /* Scene grid: shorter rows, ~9% narrower columns (82px vs 90px) */
+      /* Scene grid: shorter rows, ~9% narrower columns (82px vs 90px). Same 80% row height
+         as the full-size grid above — rectangles, not squares. */
       .scenes {
         grid-template-columns: repeat(4, 82px);
-        grid-template-rows: 9px 46px 9px 46px 9px 46px 9px 46px;
+        grid-template-rows: 9px 37px 9px 37px 9px 37px 9px 37px;
       }
       .sb { padding: 3px 2px; font-size: 7px; gap: 2px; }
       .sb .icon { font-size: 10px; }
@@ -1555,13 +1566,6 @@
   <!-- Left column: scene grid -->
   <div class="left-col">
     <div class="scenes" id="scenes"></div>
-    <div class="auto-block">
-      <label class="auto-toggle">
-        <input type="checkbox" id="auto-toggle" onchange="setAutoMode(this.checked)">
-        <span class="auto-slider"></span>
-      </label>
-      <div class="auto-label">auto scene</div>
-    </div>
   </div>
 
   <!-- Right column: controls -->
@@ -1623,17 +1627,26 @@
 
     <!-- Tap tempo + Map / Signals buttons -->
     <div class="top-bar">
-      <div class="map-group">
-        <button id="map-btn" class="map-btn"
-                onmousedown="mapHoldStart(event)" onmouseup="mapHoldEnd(event)"
-                ontouchstart="mapHoldStart(event)" ontouchend="mapHoldEnd(event)"
-                ontouchcancel="mapHoldEnd(event)">
-          Map
-          <div class="map-btn-fill" id="map-btn-fill"></div>
-        </button>
-        <button id="signals-btn" class="map-btn signals-btn" onclick="openSignalModal()">
-          SNR
-        </button>
+      <div class="map-col">
+        <div class="map-group">
+          <button id="map-btn" class="map-btn"
+                  onmousedown="mapHoldStart(event)" onmouseup="mapHoldEnd(event)"
+                  ontouchstart="mapHoldStart(event)" ontouchend="mapHoldEnd(event)"
+                  ontouchcancel="mapHoldEnd(event)">
+            Map
+            <div class="map-btn-fill" id="map-btn-fill"></div>
+          </button>
+          <button id="signals-btn" class="map-btn signals-btn" onclick="openSignalModal()">
+            SNR
+          </button>
+        </div>
+        <div class="auto-block">
+          <label class="auto-toggle">
+            <input type="checkbox" id="auto-toggle" onchange="setAutoMode(this.checked)">
+            <span class="auto-slider"></span>
+          </label>
+          <div class="auto-label">auto scene</div>
+        </div>
       </div>
       <div class="tap-block">
         <div class="silence-fallback-block disabled" id="silence-fallback-block" title="When Auto Tap loses the beat, fall back to the Pulse scene until a new tempo locks in">
