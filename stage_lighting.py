@@ -39,11 +39,51 @@ from pathlib import Path
 
 class TapTempo:
     DEFAULT_BPM = 100.0
-    MAX_TAPS = 10
+    # 32, not 10. The window is the evidence: with a proper fit (see _fit) accuracy keeps
+    # improving for as long as the operator keeps tapping, and a 10-tap cap threw that away —
+    # measured, the old estimator stopped improving at 10 taps and then WORSENED as the sliding
+    # window re-rolled its two endpoints (0.60 -> 0.66 BPM rms at 100 BPM). 32 taps is ~19s at
+    # 100 BPM, and RESET_AFTER still ends the window whenever the operator stops.
+    MAX_TAPS = 32
     RESET_AFTER = 4.0
+    # Don't act on two taps. One interval is a 6 BPM rms estimate (worst case 23 BPM out at
+    # 100 BPM) — handing that to the rig and to the PLL is the single most visible source of
+    # "the tempo jumped when I tapped". Three taps is 2.9 rms, four is 2.0, and every tap after
+    # that tightens it, so waiting one extra tap costs a moment and buys the whole difference.
+    MIN_TAPS = 3
+    # Don't let the outlier gate run off a fit that hasn't earned it. A 3-tap window carries ~5%
+    # period error, and gating later taps against it with a +-0.22-beat window goes wrong in both
+    # directions: it rounds beat indices to the wrong integer (which corrupts the window
+    # permanently), or it rejects good taps wholesale (which keeps the window small and the fit
+    # bad — a self-sustaining trap). Below this many taps, take the operator at their word and
+    # assume consecutive beats; the fit is accurate enough to police itself from here up.
+    GATE_MIN_TAPS = 6
+    # How far off the fitted grid a new tap has to land to mean "different tempo" rather than
+    # "jitter on this one", as a fraction of a beat. Beyond this we restart the window instead
+    # of averaging two tempos into a number that is neither. 0.22 because the interesting change
+    # to catch — 100 -> 140 BPM — only moves a SINGLE interval by 0.29 of a beat, so a looser
+    # threshold silently absorbs a real tempo change into the old grid; against finger jitter
+    # (sigma*sqrt(2) ~= 35ms, i.e. 0.06 of a beat) it still sits well over 3 sigma, and the
+    # two-consecutive rule below covers the rest.
+    OUTLIER_FRACTION = 0.22
+    OUTLIER_RUN = 3            # off-grid taps that must agree with each other to mean "new tempo"
+    OUTLIER_AGREE = 0.07       # how closely those taps' own intervals must match, relative.
+                               # Measured over 24-tap runs: loosening to 0.12 lets three
+                               # merely jittery taps pass as a tempo change and throw away
+                               # a converged window (worst-case error 12.5 BPM vs 2.1).
+                               # Demanding a 4th agreeing tap instead stops REAL changes
+                               # being detected at all, so the run stays at 3 and the
+                               # agreement test does the work.
+    OUTLIER_DISTINCT = 0.08    # ...and how far the new tempo must sit from the current one
+    STALL_REJECTS = 5          # consecutive rejections that mean the fit itself is wrong
 
     def __init__(self):
         self._taps = []
+        self._outliers = []         # off-grid taps held back until they agree on a new tempo
+        self._rejects = 0           # consecutive rejections, to break a frozen-window deadlock
+        self._committed_bpm = None  # last bpm a full window ever produced. Holds the rig steady
+                                    # through the first taps of a NEW window, so restarting a tap
+                                    # sequence never snaps the tempo to DEFAULT_BPM on the way.
         self._external_bpm = None   # set by AudioTempoDetector while tempo_source == "audio";
                                      # overrides tap-derived bpm without touching _taps, so
                                      # switching back to manual resumes exactly where taps left off
@@ -57,27 +97,145 @@ class TapTempo:
         """Return to tap-derived bpm — called when audio mode is disabled."""
         self._external_bpm = None
 
+    @staticmethod
+    def _fit(taps):
+        """Least-squares fit of (beat_index, time) pairs onto a grid t = a + b*k. Returns (a, b).
+
+        The old estimator averaged CONSECUTIVE DELTAS, and that sum telescopes:
+        sum(t[i]-t[i-1]) is just t[-1]-t[0], so the mean was (last - first)/(n-1) and every
+        tap in between contributed exactly nothing. Tapping longer never converged — it just
+        re-rolled the two noisiest samples available. A real fit uses all n taps, and its error
+        falls off like n^-1.5 instead of n^-1 (measured: 3x better by 16 taps, and still
+        improving where the old one had flat-lined).
+
+        Beat indices are CARRIED with each tap (assigned once, when the tap is accepted) rather
+        than re-derived here from a median interval. Re-deriving them is unsound as soon as the
+        window has holes — a skipped tap, or one dropped as a slip — because the median interval
+        then lands on two beats and every index halves, i.e. the fit reports half tempo. That
+        octave error showed up as 49 BPM readings on a 100 BPM tap sequence."""
+        n = len(taps)
+        if n < 2:
+            return None
+        mk = sum(k for k, _ in taps) / n
+        mt = sum(t for _, t in taps) / n
+        denom = sum((k - mk) ** 2 for k, _ in taps)
+        if denom <= 0:
+            return None
+        b = sum((k - mk) * (t - mt) for k, t in taps) / denom
+        if b <= 0:
+            return None
+        return mt - b * mk, b
+
+    @classmethod
+    def _tempo_change(cls, taps, current_period):
+        """Do these off-grid taps agree with each other on a single new, plausible tempo?"""
+        if len(taps) < cls.OUTLIER_RUN:
+            return False
+        d = [taps[i] - taps[i - 1] for i in range(1, len(taps))]
+        mean = sum(d) / len(d)
+        if mean <= 0 or not (AUDIO_PLL_BPM_MIN <= 60.0 / mean <= AUDIO_PLL_BPM_MAX):
+            return False
+        if (max(d) - min(d)) / mean > cls.OUTLIER_AGREE:
+            return False
+        # And it has to actually be a DIFFERENT tempo. Without this, a run of jittery taps that
+        # happen to agree with each other rebuilds the window onto essentially the current tempo
+        # — throwing away a converged fit to replace it with a 3-tap one, which showed up as rare
+        # 30+ BPM excursions at high tap jitter.
+        return abs(mean - current_period) / current_period > cls.OUTLIER_DISTINCT
+
+    def _window_bpm(self):
+        """BPM from the current window, or None if it can't yet be trusted."""
+        if len(self._taps) < self.MIN_TAPS:
+            return None
+        fit = self._fit(self._taps)
+        if not fit:
+            return None
+        bpm = 60.0 / fit[1]
+        return bpm if AUDIO_PLL_BPM_MIN <= bpm <= AUDIO_PLL_BPM_MAX else None
+
     def tap(self):
         now = time.time()
-        if self._taps and now - self._taps[-1] > self.RESET_AFTER:
+        step = 1                       # beats between the previous accepted tap and this one
+        # Everything below is judged against the last tap SEEN, held-back outliers included. Using
+        # the last ACCEPTED tap instead lets the reference stand still while taps are held back, so
+        # the gap keeps growing until it happens to land near a multiple of the old period — at
+        # which point a genuine tempo change reads as on-grid and is silently absorbed. That is
+        # exactly how a 100 -> 140 change came out as 98.3.
+        if ((self._outliers and now - self._outliers[-1] > self.RESET_AFTER)
+                or (self._taps and not self._outliers
+                    and now - self._taps[-1][1] > self.RESET_AFTER)):
             self._taps = []
-        self._taps.append(now)
+            self._outliers = []
+            self._rejects = 0
+        elif len(self._taps) >= self.GATE_MIN_TAPS:
+            # Judge the new tap against the grid the window actually fits, not against a ratio of
+            # two recent intervals. The old test (last-3 implying >20% FASTER) was one-sided — it
+            # could not see the operator slowing down at all — and it fired on ordinary finger
+            # jitter, truncating a good window to 3 taps and throwing away hard-won accuracy.
+            #
+            # Measure the residual against the PREVIOUS TAP, not by extrapolating from the
+            # window's first tap: extrapolating multiplies the fit's own period error by the beat
+            # index, so an early (still-inaccurate) window manufactures outliers, which reset the
+            # window, which keeps it inaccurate. That cycle fired 16 times per 200 runs at
+            # 140 BPM and was the whole reason accuracy stopped improving with more taps.
+            fit = self._fit(self._taps)
+            if fit:
+                b = fit[1]
+                # A run of held-back taps that agree on a new tempo wins outright, and is checked
+                # BEFORE the on-grid test. Otherwise a tap can pass the on-grid test by landing
+                # near a multiple of the OLD period, and a genuine tempo change gets absorbed.
+                cand = (self._outliers + [now])[-self.OUTLIER_RUN:]
+                if self._tempo_change(cand, b):
+                    self._taps = [(i, t) for i, t in enumerate(cand)]
+                    self._outliers = []
+                    self._rejects = 0
+                    return round(self.bpm, 1)
+                # Otherwise judge this tap against the grid it would actually JOIN — the accepted
+                # window's — using the same gap for the verdict and for the beat index. Judging
+                # the verdict against a held-back tap instead let a tap that was off the accepted
+                # grid be accepted onto it anyway, with a rounded index that came out one beat
+                # wrong; a single wrong index corrupts the fit permanently (observed: a 100 BPM
+                # sequence reading 124 after one tap landed on index 6 instead of 5).
+                gap = now - self._taps[-1][1]
+                step = max(1, round(gap / b))
+                resid = gap - step * b
+                if abs(resid) > self.OUTLIER_FRACTION * b:
+                    # What separates "the operator slipped" from "the operator changed tempo" is
+                    # NOT how far off one tap landed — a big residual is ambiguous and a threshold
+                    # tuned to catch 100->140 (0.29 of a beat) inevitably also catches ordinary
+                    # jitter. What separates them is whether the off-grid taps AGREE WITH EACH
+                    # OTHER at some new period. Slips scatter; a tempo change is self-consistent.
+                    # So collect off-grid taps and only rebuild once enough of them describe one
+                    # coherent new tempo; anything else is noise and gets dropped.
+                    self._outliers.append(now)
+                    if len(self._outliers) > self.OUTLIER_RUN:
+                        self._outliers.pop(0)
+                    self._rejects += 1
+                    # Anti-deadlock, and it is not optional. A fit that is only slightly wrong
+                    # puts every honest tap a hair outside the gate, yet the true tempo is too
+                    # CLOSE to the wrong one to pass the distinctness test above — so taps are
+                    # rejected forever and the window can never correct itself. Observed: a
+                    # 140 BPM sequence frozen at 143.6 for every one of 24 taps. Sustained
+                    # rejection is itself the proof the grid is wrong, whatever the residuals
+                    # say, so rebuild from the taps we have been throwing away.
+                    if self._rejects >= self.STALL_REJECTS and len(self._outliers) >= 2:
+                        self._taps = [(i, t) for i, t in enumerate(self._outliers)]
+                        self._outliers = []
+                        self._rejects = 0
+                    return round(self.bpm, 1)
+                self._outliers = []
+                self._rejects = 0
+        self._taps.append(((self._taps[-1][0] + step) if self._taps else 0, now))
         if len(self._taps) > self.MAX_TAPS:
             self._taps = self._taps[-self.MAX_TAPS:]
-        # Reset window if last 3 taps imply a BPM >20% faster than rolling avg (new tempo).
-        # Compared against tap_bpm, NOT bpm — bpm hides behind the audio override while Auto Tap
-        # is on, which would make this compare the operator's fingers to the audio's tempo.
-        if len(self._taps) >= 4:
-            recent_interval = (self._taps[-1] - self._taps[-3]) / 2
-            if recent_interval > 0:
-                recent_bpm = 60.0 / recent_interval
-                if recent_bpm > (self.tap_bpm or self.DEFAULT_BPM) * 1.2:
-                    self._taps = self._taps[-3:]
+        bpm = self._window_bpm()
+        if bpm is not None:
+            self._committed_bpm = bpm
         return round(self.bpm, 1)
 
     @property
     def first_tap(self):
-        return self._taps[0] if self._taps else time.time()
+        return self._taps[0][1] if self._taps else time.time()
 
     @property
     def tap_bpm(self):
@@ -87,17 +245,19 @@ class TapTempo:
         Callers that want "the tempo the rig is running on" want .bpm; callers acting ON a tap
         want this. Reading .bpm there is a trap: while Auto Tap is driving, it returns the
         AUDIO tempo, so a /tap handler using it feeds the detector back its own current estimate
-        and the tap silently does nothing at all."""
-        if len(self._taps) < 2:
-            return None
-        deltas = [self._taps[i] - self._taps[i - 1] for i in range(1, len(self._taps))]
-        return 60.0 / (sum(deltas) / len(deltas))
+        and the tap silently does nothing at all.
+
+        None until MIN_TAPS taps: callers act on this, and acting on a two-tap estimate is how
+        a tapped tempo used to lurch to a wrong value before settling."""
+        return self._window_bpm()
 
     @property
     def bpm(self):
         if self._external_bpm is not None:
             return self._external_bpm
-        return self.tap_bpm or self.DEFAULT_BPM
+        # _committed_bpm before DEFAULT_BPM: while a new tap window is still filling, the right
+        # tempo to run on is the last one the operator established — not 100.
+        return self._window_bpm() or self._committed_bpm or self.DEFAULT_BPM
 
     @property
     def beat_seconds(self):
@@ -181,6 +341,13 @@ AUDIO_PLL_OFFBEAT_TOL = 0.05     # how close (as a fraction of the PERIOD) a kic
                                  # half/double-time relationship and only ~10% from an unrelated
                                  # tempo. Widening it (or adding a /4 subdivision) starts excusing
                                  # enough of an unrelated tempo's kicks to keep a stale grid alive.
+AUDIO_PLL_OCTAVE_MIN_SAMPLES = 4     # rejections needed before calling a pattern an octave error
+AUDIO_PLL_OCTAVE_FRACTION = 0.7      # ...and the fraction of them that must be on the half-beat
+AUDIO_PLL_INERTIA_KICKS = 16         # accepted kicks before a grid earns full inertia (~8s)
+AUDIO_PLL_REJECT_CONF_SCALE = 0.8    # how much of the gap to 100% rejection a fully-confident
+                                     # grid earns before it may be abandoned. 0.8 turns the 0.55
+                                     # base limit into 0.91 at confidence 1.0 — a settled tempo
+                                     # survives a bad passage, a song change still overrides it.
 AUDIO_PLL_REJECT_RATE_LIMIT_TAP = 0.50   # re-bootstrap threshold for a tap-seeded grid. LOWER than
                                  # the auto limit, not higher: with the off-beat grace above, a
                                  # correct half/double-time seed rejects almost nothing, while an
@@ -191,6 +358,30 @@ AUDIO_PLL_TAP_SEED_CONF = 0.5   # confidence a manual-tap seed starts at (see se
                                 # well clear of the low/mid tiers, but below AUDIO_CONF_HIGH so
                                 # the double-rate Beat Light still has to be earned by real kicks
                                 # agreeing with the tapped grid
+# Bootstrap: how many onsets to gather before proposing a period, and how the candidates are
+# scored. MIN=8 costs ~3.5s at a typical onset rate before the first lock, and buys a window big
+# enough that a wrong candidate cannot explain it by luck; the old 4-onset median could be
+# satisfied by any two coincidental gaps.
+AUDIO_PLL_BOOTSTRAP_MIN = 8
+AUDIO_PLL_BOOTSTRAP_MAX = 16       # keep at most this many onsets in the bootstrap window
+# The second (snare/clap) band costs 826ns per decimated sample against the kick band's 1071ns —
+# 45% of the whole per-sample DSP budget — and it feeds nothing but _QuantumEstimator's octave
+# cross-check. Measured on the router, the capture loop was running at 0.63-0.72x REAL TIME under
+# playback+lighting load, with the clock forced to jump 7-10 times a minute; every one of those
+# jumps is a phase discontinuity in the beat grid, which no amount of PLL tuning can survive.
+# Dropping this band buys ~1.8x and puts the loop back above real time. It costs ~0.4 percentage
+# points of offline tempo accuracy (0.48% -> 0.86% mean), which is a trade worth making: a grid
+# built on a timebase that jumps is worth nothing at all. Re-enable once the loop has headroom.
+AUDIO_HIGH_BAND = False
+AUDIO_PLL_BOOTSTRAP_TOL_S = 0.05   # how near a grid line an onset must land to count, in SECONDS
+                                   # (absolute on purpose — see _bootstrap: a period-relative
+                                   # window silently rewards half tempo)
+AUDIO_PLL_BOOTSTRAP_MIN_SCORE = 0.15   # ABOVE CHANCE, per onset, for a candidate to be trusted.
+                                   # Swept against the ROUTER'S OWN CAPTURE as well as the clean
+                                   # test files, because they disagree sharply: real wire audio
+                                   # puts only ~24% of onsets on the true grid, and thresholds
+                                   # that looked fine on files never locked at all off the mic.
+AUDIO_PLL_BOOTSTRAP_CONTINUITY = 1.15  # bonus for re-locking onto the period we just lost
 AUDIO_PLL_BPM_MIN = 50.0
 AUDIO_PLL_BPM_MAX = 220.0
 AUDIO_QUANTUM_MIN_S = 60.0 / 400.0 / 4
@@ -206,7 +397,12 @@ AUDIO_LOCK_DROP_MAX_S = 4.0    # means wildly different things at 60 vs 180 BPM:
                                # was ~8.5 beats at 128 BPM, i.e. two whole bars of flashing on a
                                # lock that had already died. Clamped at both ends so a very slow or
                                # very fast tempo can't make the timeout absurd.
-AUDIO_NO_SIGNAL_S = 8.0        # no sound at all this long -> genuinely silent, not just unlocked.
+AUDIO_NO_SIGNAL_BEATS = 8.0    # no sound for this many beats -> genuinely silent, not just
+AUDIO_NO_SIGNAL_MIN_S = 4.0    # unlocked. Clamped: never faster than MIN (so a gap between
+AUDIO_NO_SIGNAL_MAX_S = 8.0    # songs is not mistaken for the end of the night), never slower
+                               # than MAX. Was a flat 8s, which left 'the music stopped' as
+                               # three separate events seconds apart.
+AUDIO_NO_SIGNAL_S = 8.0        # (retained: still the reference for AUDIO_SIGNAL_RECHECK_S)
                                # Deliberately SLOW: this drives scene changes (the Auto Dim
                                # fallback), which must not chatter. The fast "stop the beat light
                                # now" trigger is AUDIO_AUDIBLE_HOLD_S below, not this.
@@ -404,6 +600,9 @@ class _BeatPLL:
         self.pending = []
         self.accept_count = 0
         self.outcomes = deque(maxlen=AUDIO_PLL_REJECT_WINDOW)
+        self.grid_kicks = 0       # kicks THIS grid has accepted — the evidence behind its inertia
+        # Were the recent REJECTIONS on the half-beat? Systematically yes = wrong octave.
+        self.offbeat_rejects = deque(maxlen=AUDIO_PLL_REJECT_WINDOW)
         # Recent REPORTED bpm, one entry per accepted kick — the whole basis of .confidence.
         # Survives a re-bootstrap on purpose; see the confidence docstring.
         self.bpm_hist = deque(maxlen=AUDIO_PLL_CONF_WINDOW)
@@ -462,33 +661,90 @@ class _BeatPLL:
         return sufficiency * stability
 
     def _bootstrap(self, t):
+        """Choose the period that best EXPLAINS the recent onsets, not the median gap between them.
+
+        The median of 4 inter-onset intervals is only meaningful if most onsets are beats. Off the
+        wire they are not: measured on this rig, ~35% of intervals land on the true grid and the
+        rest are syncopation, bleed and noise. A median over that is close to arbitrary, which is
+        why the log filled with bootstraps at 56, 122, 105, 92, 128, 114 BPM on a beat that never
+        changed tempo — and every one of them was then rejected and re-bootstrapped seconds later.
+
+        Instead: propose candidate periods from the intervals themselves (and their subdivisions
+        and multiples, so half-time kick patterns and double-time hats both reach the tactus), and
+        score each by how much of the whole window it explains — an interval counts if it sits
+        near an INTEGER multiple of the candidate, weighted by how near. That is a small
+        autocorrelation, and it survives a majority of off-grid onsets because the wrong candidates
+        explain nothing consistently while the right one explains every real beat in the window."""
         self.pending.append(t)
-        if len(self.pending) < 4:
+        if len(self.pending) > AUDIO_PLL_BOOTSTRAP_MAX:
+            self.pending.pop(0)
+        if len(self.pending) < AUDIO_PLL_BOOTSTRAP_MIN:
             return
-        iois = sorted(b - a for a, b in zip(self.pending, self.pending[1:]))
-        median = iois[len(iois) // 2]
-        period, bpm = median, (60.0 / median if median > 0 else 0)
-        if bpm and bpm < AUDIO_PLL_BPM_MIN:
-            # A kick pattern that only hits every 2nd/3rd/4th beat (half-time,
-            # "four on the floor but every other bar", etc.) has a kick-to-kick
-            # median below any plausible tactus — without this, a bootstrap window
-            # that happens to sample pure kicks (no other band's bleed-through
-            # onset to shorten the median by luck) rejects forever and never
-            # locks, since nothing here ever re-examines subdivisions of the
-            # median itself, only the raw value.
-            for d in (2, 3, 4):
-                cand_period = median / d
-                cand_bpm = 60.0 / cand_period
-                if AUDIO_PLL_BPM_MIN <= cand_bpm <= AUDIO_PLL_BPM_MAX:
-                    period, bpm = cand_period, cand_bpm
-                    break
-        if AUDIO_PLL_BPM_MIN <= bpm <= AUDIO_PLL_BPM_MAX:
-            self.period = period
-            self.phase = self.pending[-1]
+        iois = [b - a for a, b in zip(self.pending, self.pending[1:])]
+
+        cands = []
+        for d in iois:
+            for f in (1.0, 0.5, 1.0 / 3.0, 0.25, 2.0, 3.0):
+                p = d * f
+                if p > 0 and AUDIO_PLL_BPM_MIN <= 60.0 / p <= AUDIO_PLL_BPM_MAX:
+                    cands.append((p, 1.0))
+        # The period we were already running carries a bonus. Re-locking onto the tempo we just
+        # lost is nearly always right — a lock drop means "stopped hearing beats", not "the song
+        # changed key" — and it is what stops the reported BPM jumping every time a fill or a
+        # quiet bar knocks the lock out. A real tempo change still wins by explaining more.
+        if self.period and AUDIO_PLL_BPM_MIN <= 60.0 / self.period <= AUDIO_PLL_BPM_MAX:
+            cands.append((self.period, AUDIO_PLL_BOOTSTRAP_CONTINUITY))
+
+        # Score by how many ONSETS sit on the candidate's grid, not by how many consecutive
+        # INTERVALS are integer multiples of it. The interval test looks equivalent and isn't:
+        # material that plays eighth notes gives consecutive gaps of half a beat and one and a
+        # half beats, neither of them an integer multiple, so the true tempo scores near zero and
+        # never locks (measured on the 177.6 BPM test beat: 0.35 against a threshold of 3.15).
+        # Onsets landing on a grid is the question actually being asked, and subdivisions simply
+        # fail to score instead of poisoning the answer.
+        #
+        # The grid's offset comes from the circular mean of the onsets modulo the candidate — the
+        # phase that best centres them — so each candidate is judged at its own best alignment
+        # rather than against an arbitrary starting onset.
+        best, best_score = None, 0.0
+        for p, bonus in cands:
+            sin_sum = cos_sum = 0.0
+            for ot in self.pending:
+                ang = 2.0 * math.pi * (ot / p)
+                sin_sum += math.sin(ang)
+                cos_sum += math.cos(ang)
+            offset = math.atan2(sin_sum, cos_sum) / (2.0 * math.pi) * p
+            score = 0.0
+            for ot in self.pending:
+                d = (ot - offset) % p
+                err = min(d, p - d)
+                if err <= AUDIO_PLL_BOOTSTRAP_TOL_S:
+                    score += 1.0 - err / AUDIO_PLL_BOOTSTRAP_TOL_S
+            # Two opposite biases have to be cancelled or the winner is decided by arithmetic
+            # rather than by the music. (1) A tolerance expressed as a FRACTION of the candidate
+            # period gives a half-tempo grid twice the absolute catching window, so it scores
+            # higher for free — that alone locked a 118.8 BPM track at 62.3. Hence an absolute
+            # window. (2) With an absolute window, a SHORTER period has more grid lines, so it
+            # catches more onsets by luck — the mirror-image bias toward double tempo. Subtracting
+            # the score a random onset train would earn on this candidate (w/p per onset) removes
+            # exactly that, leaving how well the grid explains the music beyond chance.
+            score = (score - len(self.pending) * (AUDIO_PLL_BOOTSTRAP_TOL_S / p)) * bonus
+            if score > best_score:
+                best, best_score, best_offset = p, score, offset
+
+        if best and best_score >= AUDIO_PLL_BOOTSTRAP_MIN_SCORE * len(self.pending):
+            self.period = best
+            # Anchor the phase to a grid point NEAR the most recent onset, not to the raw offset
+            # (which sits near t=0). update_kick measures (t - phase) % period, so a phase left
+            # hundreds of periods behind gives every later period refinement that many times the
+            # leverage: a 0.45ms period nudge moved the predicted grid by 99ms — a fifth of a beat
+            # — and every following kick fell outside tolerance until the grid was thrown away.
+            # Same trap as fitting a tap window from a distant origin; keep the origin close.
+            self.phase = best_offset + round((self.pending[-1] - best_offset) / best) * best
             self.last_accepted_t = self.pending[-1]
             self.locked = True
-        elif len(self.pending) > 8:
-            self.pending.pop(0)
+            self.outcomes.clear()
+            self.grid_kicks = 0
 
     def update_kick(self, t):
         if not self.locked:
@@ -510,7 +766,9 @@ class _BeatPLL:
                 # persistent half-miss really does mean the grid is wrong and re-bootstrapping is
                 # the correct response.
                 return False
+            offbeat = self._on_offbeat_grid(t)
             self.outcomes.append(False)
+            self.offbeat_rejects.append(offbeat)
             # A wrong grid from a bad bootstrap doesn't necessarily reject every
             # beat — e.g. locking to 2/3 of the true period rejects every OTHER
             # correct beat forever (a stable 50% miss rate), which never forms a
@@ -519,15 +777,46 @@ class _BeatPLL:
             # and re-bootstrap fresh from recent onsets instead of staying stuck.
             limit = (AUDIO_PLL_REJECT_RATE_LIMIT_TAP if self.tap_seeded
                      else AUDIO_PLL_REJECT_RATE_LIMIT)
+            # Confidence buys inertia. Until now this decision ignored confidence entirely, so a
+            # grid that had been reporting the same tempo for half a minute was abandoned on
+            # exactly the same evidence as one born four seconds ago — which is precisely the
+            # "it suddenly decided 100 BPM was really 77" complaint. The bar to abandon a grid now
+            # rises with how well that grid has been working: at confidence 0 nothing changes
+            # (an unproven grid must still turn on a dime), while a settled one needs the recent
+            # window to be almost entirely rejections before it is given up.
+            #
+            # This cannot wedge a genuinely wrong grid: a real song change rejects ~100% of kicks,
+            # which clears the bar at any confidence. And confidence itself decays as soon as the
+            # reported tempo starts moving, so a grid that is drifting loses its own protection.
+            # Inertia must be EARNED, and confidence alone does not prove it was: seed_from_tap
+            # prefills the bpm window, so a tapped tempo starts out looking confident before a
+            # single kick has agreed with it. Gating on kicks this grid has actually accepted
+            # keeps a WRONG tap yielding to the real tempo (the stale-tap-seed cases) while a grid
+            # that has genuinely been working still gets its protection.
+            # ...but NOT when the rejections are systematically on the half-beat. That pattern
+            # means the grid is at the wrong OCTAVE — locked to half or double the real tempo —
+            # and a wrong octave is precisely the grid that must stay easy to abandon. Protecting
+            # it would freeze the detector at 59 BPM on a 119 BPM track, which is one of the
+            # wrong tempos this rig actually lands on. Noise scatters; an octave error does not.
+            systematic_octave = (len(self.offbeat_rejects) >= AUDIO_PLL_OCTAVE_MIN_SAMPLES
+                                 and sum(self.offbeat_rejects)
+                                 >= AUDIO_PLL_OCTAVE_FRACTION * len(self.offbeat_rejects))
+            if not systematic_octave:
+                earned = min(1.0, self.grid_kicks / AUDIO_PLL_INERTIA_KICKS)
+                limit += ((1.0 - limit) * min(1.0, self.confidence) * earned
+                          * AUDIO_PLL_REJECT_CONF_SCALE)
             if (len(self.outcomes) >= AUDIO_PLL_REJECT_MIN_SAMPLES
                     and sum(1 for ok in self.outcomes if not ok) / len(self.outcomes) > limit):
                 self.locked = False
                 self.tap_seeded = False   # this grid is being abandoned; so is its tap protection
                 self.pending = [t]
                 self.accept_count = 0
+                self.grid_kicks = 0
                 self.outcomes.clear()
+                self.offbeat_rejects.clear()
             return False
         self.outcomes.append(True)
+        self.grid_kicks += 1
         self.phase += AUDIO_PLL_PHASE_GAIN * error
         if self.last_accepted_t is not None:
             delta = t - self.last_accepted_t
@@ -577,6 +866,9 @@ class _BeatPLL:
         self.period = 60.0 / bpm
         self.locked = True
         self.tap_seeded = True
+        # A tap asserts a tempo; it has not yet been confirmed by a single kick. Reset the
+        # earned-evidence counter so the new grid must prove itself before it gets inertia.
+        self.grid_kicks = 0
         self.pending = []
         self.outcomes.clear()
         # Don't reset accept_count to 0 — a tap IS evidence, and restarting the period-gain
@@ -823,6 +1115,15 @@ class AudioTempoDetector:
             healed_gain = healed_reopen = False
             silence_started = None
             cpu0 = time.process_time()
+            # Per-window clock health. The cumulative realtime figure below averages away exactly
+            # the thing that hurts: a BURST of dropped samples splices the stream, and because
+            # onset times are sample-counted (t = t0 + samples_seen/rate) that splice is a phase
+            # jump in the beat grid, not just a lost beat. Cumulative 0.94x can't tell a steady
+            # 6% shortfall (harmless — the slew turns it into a smooth rate correction) from
+            # 6% arriving as one gap a minute (ruinous). These three say which.
+            clock_samples0 = 0
+            clock_skew_max = 0.0
+            clock_resyncs = 0
             chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
             carry = array.array("h")   # raw samples left over from the last chunk's decimation
             while self._enabled:
@@ -864,8 +1165,10 @@ class AudioTempoDetector:
                 skew = wall - (t0 + samples_seen / rate)
                 if abs(skew) > AUDIO_CLOCK_RESYNC_S:
                     t0 += skew
+                    clock_resyncs += 1
                 else:
                     t0 += skew * AUDIO_CLOCK_SLEW
+                clock_skew_max = max(clock_skew_max, abs(skew))
 
                 # "Do I hear anything at all" is a raw-level question, answered once per 32ms
                 # chunk — NOT the kick detector's job. Driving no_signal off kick onsets (as this
@@ -918,15 +1221,16 @@ class AudioTempoDetector:
                                 self.locked = True
                                 _diag_record("AUDIO-LOCK", f"bpm={pll.bpm:.1f}")
 
-                    hv = high_filt.process(s)
-                    if high_onset.process(hv, t):
-                        quantum_est.add(t)
+                    if AUDIO_HIGH_BAND:
+                        hv = high_filt.process(s)
+                        if high_onset.process(hv, t):
+                            quantum_est.add(t)
 
                 # Per-chunk, not per-sample: these are all coarse (seconds-scale) timeouts, and at
                 # 8kHz the old per-sample versions ran ~8000x more often than they could ever
                 # change anything — pure CPU burn on a core that's also driving the lights.
                 t_now = t0 + samples_seen / rate
-                if pll.locked and t_now - last_quantum_apply > 2.0:
+                if AUDIO_HIGH_BAND and pll.locked and t_now - last_quantum_apply > 2.0:
                     q = quantum_est.estimate()
                     if q:
                         pll.apply_quantum_hint(q)
@@ -964,10 +1268,18 @@ class AudioTempoDetector:
                 # this is free.
                 self.confidence = pll.confidence if self.locked else 0.0
 
-                if not self.no_signal and t_now - last_sound_t > AUDIO_NO_SIGNAL_S:
+                # Beat-relative, like the lock drop and the audible hold, so "the music stopped"
+                # is ONE event rather than three scattered across ten seconds: at 120 BPM this
+                # lands at ~4s, just after Beat Light goes dark (~2s) and the lock drops (~3s),
+                # instead of trailing them by five. Floored so a gap between songs still can't
+                # trigger Auto Dim, which only acts after a further AUDIO_DIM_ENTER_S.
+                quiet_after = min(AUDIO_NO_SIGNAL_MAX_S,
+                                  max(AUDIO_NO_SIGNAL_MIN_S,
+                                      AUDIO_NO_SIGNAL_BEATS * (pll.period or 0.5)))
+                if not self.no_signal and t_now - last_sound_t > quiet_after:
                     self.no_signal = True
                     _diag_record("AUDIO-SILENCE",
-                                 f"no sound for {AUDIO_NO_SIGNAL_S:.0f}s (gate={gate:.0f} "
+                                 f"no sound for {quiet_after:.1f}s (gate={gate:.0f} "
                                  f"peak={peak} loud_ema={loud_ema:.0f})")
 
                 # Bounded self-heal for a capture that has gone deaf. A dongle whose mixer gain has
@@ -1016,9 +1328,14 @@ class AudioTempoDetector:
                     _diag_record("AUDIO-CLOCK",
                                  f"rate={rate:.0f} skew={skew:+.3f}s "
                                  f"realtime={(samples_seen / rate) / max(1e-6, wall - t_start):.3f}x "
+                                 f"win={((samples_seen - clock_samples0) / rate) / span:.3f}x "
+                                 f"skewmax={clock_skew_max:.3f}s resync={clock_resyncs} "
                                  f"cpu={(cpu1 - cpu0) / span * 100:.0f}%")
                     last_clock_log = wall
                     cpu0 = cpu1
+                    clock_samples0 = samples_seen
+                    clock_skew_max = 0.0
+                    clock_resyncs = 0
         finally:
             self._pll = None
             self._proc = None
@@ -2692,6 +3009,7 @@ class SceneEngine:
         # so tapping still feels live (a constant offset, no per-tap glitch).
         self.beat_latency = 0.10
         self.pending_scene = None
+        self.pending_reason = "?"   # provenance tag carried to the beat-synced switch
         self._switch_timer = None
         self.drift_amount = 0.5
         self._drift_anchor_h = 0.0
@@ -4795,7 +5113,7 @@ class SceneEngine:
             return
         self._pulse_fallback_scene = self.current
         self._pulse_fallback_active = True
-        self.request_scene("pulse")
+        self.request_scene("pulse", reason="dim-enter")
 
     def _exit_pulse_fallback(self, resumed=False):
         """Leave the Auto Dim fallback. The two ways out are deliberately NOT the same:
@@ -4819,9 +5137,9 @@ class SceneEngine:
             return
         if resumed:
             candidates = [s for s in self.AUTO_SCENES if s != restore] or [restore]
-            self.request_scene(random.choice(candidates))
+            self.request_scene(random.choice(candidates), reason="dim-exit-resumed")
         else:
-            self.request_scene(restore)
+            self.request_scene(restore, reason="dim-exit-restore")
 
     def _fire_pulse_flash(self, bi=None):
         # Covers "hard"/"medium"/"soft" — "reverse" is handled entirely separately
@@ -5205,11 +5523,18 @@ class SceneEngine:
                     self._fire_pulse_flash(bi if self.pulse_style == "soft" else None)
             time.sleep(0.02)
 
-    def set_scene(self, name, instant=False):
+    def set_scene(self, name, instant=False, reason="?"):
         with self._scene_lock:
-            self._set_scene_locked(name, instant=instant)
+            self._set_scene_locked(name, instant=instant, reason=reason)
 
-    def _set_scene_locked(self, name, instant=False):
+    def _set_scene_locked(self, name, instant=False, reason="?"):
+        # Provenance: every scene change is attributable. Without this, a scene that changes on
+        # its own is indistinguishable in the log from one the operator pressed — and the whole
+        # class of "why did it jump?" bugs (Auto Dim, the auto-cycler, a stall restart) can only
+        # be told apart by WHO called. Cheap: one line per change, and scene changes are rare.
+        if name != self.current:
+            _diag_record("SCENE", f"{self.current} -> {name} ({reason})"
+                                  + (" instant" if instant else ""))
         # Live crossfade rollout: switching into a SCENE_ENTRY scene (not instant, >1 slot —
         # same eligibility as the reveal gate below) keeps the CURRENT thread alive as the
         # "outgoing" generation instead of hard-killing it, so it keeps animating whatever
@@ -5701,16 +6026,17 @@ class SceneEngine:
         elif name == "strobe":
             self._start(self._strobe_loop)
 
-    def request_scene(self, name, instant=False):
+    def request_scene(self, name, instant=False, reason="?"):
         # A hold/preview (instant) snaps immediately with no roll-out and ignores beat-sync
         # quantization — the preview must appear the instant you press and vanish the instant
         # you let go, not on the next measure boundary.
         if instant or not self.beat_sync:
-            self.set_scene(name, instant=instant)
+            self.set_scene(name, instant=instant, reason=reason)
             return
         if self._switch_timer:
             self._switch_timer.cancel()
         self.pending_scene = name
+        self.pending_reason = reason
         measure_s = self.tap.beat_seconds * 4
         elapsed = time.time() - self.phase_origin
         wait = measure_s - (elapsed % measure_s)
@@ -5720,7 +6046,7 @@ class SceneEngine:
 
     def _apply_pending(self):
         if self.pending_scene:
-            self.set_scene(self.pending_scene)
+            self.set_scene(self.pending_scene, reason=getattr(self, "pending_reason", "?"))
             self.pending_scene = None
 
     # ── Auto mode (server-side shared cycler) ──────────────────────────────
@@ -5776,7 +6102,7 @@ class SceneEngine:
         self._auto_scene_history.append(name)
         if len(self._auto_scene_history) > 3:
             self._auto_scene_history.pop(0)
-        self.request_scene(name)
+        self.request_scene(name, reason="auto")
 
     def _auto_loop(self):
         """Single server-side auto-cycler. Runs for the engine's whole life; gated on
@@ -8935,7 +9261,7 @@ class SceneEngine:
                 self.real = GoveeDriver(self.light_map)
                 self.virtual.resize(len(self.light_map))
             self._resolve_seg_counts()
-            self.set_scene("off")
+            self.set_scene("off", reason="map-undo")
             return
         disc_idx, stage_idx = self._mapping_assignments.pop()
         # If the undone device was placed per-segment, clear ALL its segment cells and re-place it
@@ -8986,7 +9312,7 @@ class SceneEngine:
         self._resolve_seg_counts()
         self.requires_remap = False
         self._simulated = False
-        self.set_scene("off")
+        self.set_scene("off", reason="map-reset")
 
     def rescan_mapping(self):
         """Re-run light discovery while staying in mapping mode."""
@@ -9053,7 +9379,7 @@ class SceneEngine:
         self._stall_count += 1
         self._last_stall = time.strftime("%Y-%m-%d %H:%M:%S")
         _crash_log(f"SCENE-STALL scene={self.current} no frame for {age:.1f}s — auto-restarting")
-        threading.Thread(target=lambda: self.set_scene(self.current), daemon=True).start()
+        threading.Thread(target=lambda: self.set_scene(self.current, reason="stall-restart"), daemon=True).start()
 
     def start_health_monitor(self):
         """Background loop that keeps offline_indices and lan_off fresh during normal
@@ -9376,7 +9702,7 @@ class SceneEngine:
 
         # Go straight to Pulse on a fresh map (no disco intro), starting on red.
         self._update_staged_color(255, 0, 0)
-        self.set_scene("pulse")
+        self.set_scene("pulse", reason="map-done")
 
     def simulate_mapping(self, grid_size, disabled_positions):
         """Set up a virtual stage grid with no real lights — session only, not saved."""
@@ -9408,7 +9734,7 @@ class SceneEngine:
 
         # Go straight to Pulse on a fresh map (no disco intro), starting on red.
         self._update_staged_color(255, 0, 0)
-        self.set_scene("pulse")
+        self.set_scene("pulse", reason="map-done")
 
 
 # ── HTTP Server ───────────────────────────────────────────────────────────────
@@ -9626,7 +9952,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # Hitting Off means "stop" — cancel auto so it doesn't cycle back on.
                 if name == "off":
                     engine.set_auto(False)
-                engine.request_scene(name, instant=instant)
+                engine.request_scene(name, instant=instant,
+                                     reason="preview" if instant else "user")
                 self._json({
                     "scene": name if engine.beat_sync else engine.current,
                     "bpm": round(tap.bpm, 1),
@@ -9899,7 +10226,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 engine._mapping_active = True
                 engine._mapping_touched_lights = True   # the identify chase is about to start for real
                 def _start_assign():
-                    engine.set_scene("off")
+                    engine.set_scene("off", reason="map-identify")
                     time.sleep(0.1)
                     engine._light_mapping_bulb(0)
                 threading.Thread(target=_start_assign, daemon=True).start()
@@ -10156,7 +10483,7 @@ def main():
             if _attempt_connect():
                 # Boot straight into Disco and stay there (also overrides the Govee firmware
                 # power-on BRIGHT WHITE default on the newly-connected real bulbs).
-                engine.set_scene("disco")
+                engine.set_scene("disco", reason="boot")
                 return
 
             # No bulbs at boot. Do NOT give up to a permanent sim mode — after a
@@ -10184,7 +10511,8 @@ def main():
                             # Push a frame to the now-real bulbs so they don't sit at the
                             # Govee firmware power-on BRIGHT WHITE. Resume the operator's
                             # scene, or fall back to Disco if still idle.
-                            engine.set_scene(engine.current if engine.current and engine.current != "off" else "disco")
+                            engine.set_scene(engine.current if engine.current and engine.current != "off" else "disco",
+                                             reason="discovery-resume")
                             return
                     except Exception as e:
                         _crash_log(f"discovery retry error (continuing): {e!r}")

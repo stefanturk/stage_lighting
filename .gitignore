@@ -5,3 +5,10 @@ __pycache__/
 crash.log
 bulb_diag.log
 settings.json
+
+# Test audio: 120MB of known-BPM beats/songs used by the tempo benches. Kept out of the repo
+# deliberately — the benches locate them by filename in the repo root.
+*.wav
+*.mp3
+# Run artifacts from scratchpad/rig_loop_test.py
+scratchpad/loop_results_*.json
