@@ -20,3 +20,4 @@ scratchpad/cache/
 scratchpad/plots/*
 !scratchpad/plots/final/
 !scratchpad/plots/before_after.png
+report.html
