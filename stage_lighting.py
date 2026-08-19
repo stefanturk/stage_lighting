@@ -131,9 +131,30 @@ AUDIO_PLL_PHASE_GAIN = 0.35
 AUDIO_PLL_PERIOD_GAIN = 0.15         # starting weight of the 1st accepted period estimate
 AUDIO_PLL_PERIOD_GAIN_MIN = 0.03     # floor once locked a while — still tracks real tempo drift
 AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N = 1.0 / AUDIO_PLL_PERIOD_GAIN - 1.0
-AUDIO_PLL_CONF_FULL_N = 1.0 / AUDIO_PLL_PERIOD_GAIN_MIN - AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N
+AUDIO_PLL_GAIN_FULL_N = 1.0 / AUDIO_PLL_PERIOD_GAIN_MIN - AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N
                                       # accept_count at which the period gain schedule above
-                                      # bottoms out — reused as "fully converged" for confidence
+                                      # bottoms out. This is a question about how fast to chase
+                                      # tempo DRIFT, and nothing else — confidence used to reuse
+                                      # it as "fully converged", which is why it needed ~28
+                                      # accepted kicks to mean anything. See _BeatPLL.confidence.
+AUDIO_PLL_CONF_WINDOW = 10       # accepted kicks of reported-BPM history behind the confidence
+                                 # stability term. Roughly 5s of music at a typical accept rate:
+                                 # long enough that onset jitter averages out, short enough that
+                                 # confidence reacts within a phrase when the grid starts moving.
+AUDIO_PLL_CONF_SPREAD_FULL = 0.10  # relative BPM spread (max-min over mean) across that window at
+                                 # which the stability term hits 0. Swept over the repo's five
+                                 # known-BPM WAVs (scratchpad/tempo_conf_bench.py): at this pair
+                                 # of values the three files the detector genuinely nails settle
+                                 # around 0.85 and clear AUDIO_CONF_HIGH within ~7s of locking,
+                                 # while the two it does NOT (one hunting between octaves, one
+                                 # re-bootstrapping five times in 40s) never exceed 0.23 — under
+                                 # AUDIO_CONF_MID, so a bad grid neither earns the faster Beat
+                                 # Light nor arms the auto song-change heuristic. Looser than it
+                                 # sounds by design: it is a LINEAR ramp, so an ordinary ~3%
+                                 # working wobble still costs ~30% of the score. Widening it
+                                 # further buys a second or two of lock time but starts eroding
+                                 # that margin; a shorter window than 10 erodes it much faster
+                                 # (a bad grid can look still for 8 kicks, not for 10).
 AUDIO_PLL_REJECT_WINDOW = 12         # attempts considered for the rolling reject rate
 AUDIO_PLL_REJECT_RATE_LIMIT = 0.55   # above this fraction, distrust the lock (not just a streak —
                                       # a bad grid rejects every OTHER correct beat, which never
@@ -329,6 +350,9 @@ class _BeatPLL:
         self.pending = []
         self.accept_count = 0
         self.outcomes = deque(maxlen=AUDIO_PLL_REJECT_WINDOW)
+        # Recent REPORTED bpm, one entry per accepted kick — the whole basis of .confidence.
+        # Survives a re-bootstrap on purpose; see the confidence docstring.
+        self.bpm_hist = deque(maxlen=AUDIO_PLL_CONF_WINDOW)
         # True while the current lock came from a manual TAP rather than from bootstrapping on
         # kicks — see seed_from_tap and the off-beat grace in update_kick.
         self.tap_seeded = False
@@ -339,15 +363,49 @@ class _BeatPLL:
 
     @property
     def confidence(self):
-        """0-1: how much to trust the current bpm. Converged (accept_count vs. the same
-        schedule the period gain bottoms out on) times recent accept rate (outcomes window) —
-        so a lock that's freshly bootstrapped, or currently chewing through a syncopated
-        passage, reads as low confidence even though .locked is still True."""
-        if not self.locked:
+        """0-1: how much to trust the current bpm. Two terms, both about the REPORTED TEMPO
+        rather than about the PLL's internal churn:
+
+          sufficiency — has the recent-bpm window filled up yet (AUDIO_PLL_CONF_WINDOW accepted
+                        kicks)? A grid nobody has tested yet isn't trusted, however plausible.
+          stability   — how far has the reported bpm moved across that window, relative to
+                        AUDIO_PLL_CONF_SPREAD_FULL? A tempo that has sat still for the last ~5s
+                        is known; one still hunting between octaves is not.
+
+        This deliberately does NOT multiply in the recent accept rate any more, and does not
+        count accepted kicks against the period-gain schedule's AUDIO_PLL_GAIN_FULL_N (~28). Both
+        were measuring the wrong thing, and measurably so — on the repo's five known-BPM WAVs the
+        old formula left three of them NEVER reaching AUDIO_CONF_MID, and dipped hard enough
+        mid-track to trip _auto_loop's song-change threshold on songs that never changed, all
+        while the reported bpm sat within ~3% of truth the whole time. Rejected onsets are mostly
+        bass bleed and syncopation, not evidence the tempo is wrong: the detector fires on plenty
+        of things that aren't beats, and a healthy lock on real material accepts only ~55-75% of
+        them. Since a genuinely bad grid is already torn down by the reject-rate re-bootstrap in
+        update_kick, using that same rate again here as a linear multiplier just capped good locks
+        below the tiers they should have cleared.
+
+        Note the bpm window is deliberately NOT cleared when update_kick re-bootstraps. It tracks
+        the OUTPUT, not the identity of the grid producing it — so re-bootstrapping onto the same
+        tempo (common, and harmless) keeps the window tight and confidence high, while landing
+        somewhere new widens it and drops confidence, which is exactly the distinction worth
+        reporting.
+
+        Deliberately not gated on self.locked either. A re-bootstrap is a statement about the
+        GRID, and on real material it fires fairly often on grids that were producing the right
+        answer — it then re-locks to the same tempo a second later. Zeroing confidence for that
+        gap put a full-depth notch in an otherwise flat trace, which is more than
+        AUTO_SONGCHANGE_DROP and so forced a scene change on a song that never changed. Riding
+        through on the retained window reports the truth instead: same tempo back, window still
+        tight, nothing happened. Genuine silence is still covered — AudioTempoDetector zeroes its
+        published confidence when its own lock drops after AUDIO_LOCK_DROP_S with no kick."""
+        if len(self.bpm_hist) < 2:
             return 0.0
-        convergence = min(1.0, self.accept_count / AUDIO_PLL_CONF_FULL_N)
-        recent_accept_rate = sum(self.outcomes) / len(self.outcomes) if self.outcomes else 1.0
-        return convergence * recent_accept_rate
+        sufficiency = min(1.0, len(self.bpm_hist) / AUDIO_PLL_CONF_WINDOW)
+        lo, hi = min(self.bpm_hist), max(self.bpm_hist)
+        mean = sum(self.bpm_hist) / len(self.bpm_hist)
+        spread = (hi - lo) / mean if mean else 1.0
+        stability = max(0.0, 1.0 - spread / AUDIO_PLL_CONF_SPREAD_FULL)
+        return sufficiency * stability
 
     def _bootstrap(self, t):
         self.pending.append(t)
@@ -433,6 +491,7 @@ class _BeatPLL:
                            1.0 / (AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N + self.accept_count))
                 self.period += gain * (period_est - self.period)
         self.last_accepted_t = t
+        self.bpm_hist.append(60.0 / self.period)
         return True
 
     def _on_offbeat_grid(self, t):
@@ -466,10 +525,18 @@ class _BeatPLL:
         self.tap_seeded = True
         self.pending = []
         self.outcomes.clear()
-        # Don't reset accept_count to 0 — a tap IS evidence, and a confidence cliff on every tap
-        # would trip _auto_loop's song-change heuristic (AUTO_SONGCHANGE_DROP) and drop Beat
-        # Light's stride. Start at the tier the tap deserves and let real kicks build from there.
-        self.accept_count = int(AUDIO_PLL_CONF_FULL_N * AUDIO_PLL_TAP_SEED_CONF)
+        # Don't reset accept_count to 0 — a tap IS evidence, and restarting the period-gain
+        # schedule from scratch would let the next few kicks drag the tapped period straight off
+        # the octave the operator just asked for.
+        self.accept_count = int(AUDIO_PLL_GAIN_FULL_N * AUDIO_PLL_TAP_SEED_CONF)
+        # Same idea for confidence: fill the bpm window with the tapped tempo so the seed starts
+        # at AUDIO_PLL_TAP_SEED_CONF (zero spread, partial window) instead of cratering to 0 on
+        # every tap — which would trip _auto_loop's song-change heuristic (AUTO_SONGCHANGE_DROP).
+        # Partial, not full: a tap is a claim, and the remaining slots have to be earned by real
+        # kicks agreeing with it before confidence can reach AUDIO_CONF_HIGH.
+        self.bpm_hist.clear()
+        for _ in range(max(2, int(AUDIO_PLL_CONF_WINDOW * AUDIO_PLL_TAP_SEED_CONF))):
+            self.bpm_hist.append(bpm)
         return True
 
     def apply_quantum_hint(self, quantum):
@@ -4823,10 +4890,11 @@ class SceneEngine:
         flashing on the free-running grid, which is the whole point of a PLL.
 
         Note this is deliberately NOT gated on confidence being high: a freshly-locked _BeatPLL
-        has accept_count == 0, so its confidence is exactly 0.0 by construction and only climbs as
-        accepted kicks pile up. A confidence floor here is what made Beat Light appear to break the
-        instant Auto Tap went green. `ever_locked` is the honest test for "do we know the tempo";
-        confidence is a much slower measure of "how long have we known it"."""
+        has an empty bpm window, so its confidence is exactly 0.0 by construction until enough
+        kicks have agreed with the new grid to judge it. A confidence floor here is what made Beat
+        Light appear to break the instant Auto Tap went green. `ever_locked` is the right test for
+        "is there a real tempo to flash on"; confidence answers the different question of how
+        solid that tempo is, which only ever earns the FASTER cadence."""
         if audio_active and not ever_locked:
             return 0
         if audio_active and self.audio_tempo.locked and self.audio_tempo.confidence >= AUDIO_CONF_HIGH:
