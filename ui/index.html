@@ -307,6 +307,20 @@
     .audio-tempo-block.no-signal .audio-tempo-toggle input:checked + .audio-tempo-slider::before {
       background: #e0444a;
     }
+    /* Live PLL confidence, right under the toggle. Worth the pixels: confidence is what decides
+       the Beat Light flash rate and the auto song-change trigger, and it is NOT the same thing as
+       the green/purple lock state — a lock can sit at 5% for several seconds before it converges.
+       Coloured on the same AUDIO_CONF_MID/HIGH tiers as everything else. */
+    .audio-tempo-conf {
+      font-size: 7px;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      color: #555;
+      white-space: nowrap;
+    }
+    .audio-tempo-conf.conf-red { color: #e0444a; }
+    .audio-tempo-conf.conf-yellow { color: #e0c044; }
+    .audio-tempo-conf.conf-green { color: #44e07a; }
     .audio-tempo-label {
       font-size: 6px;
       letter-spacing: 1px;
@@ -1636,6 +1650,7 @@
             <span class="audio-tempo-slider"></span>
           </label>
           <div class="audio-tempo-label" id="audio-tempo-label">auto tap</div>
+          <div class="audio-tempo-conf" id="audio-tempo-conf">--</div>
         </div>
         <button id="tap-btn" onclick="tap()">TAP</button>
       </div>
@@ -2874,6 +2889,20 @@
     pb.classList.toggle('conf-red', active && audioConfidence < AUDIO_CONF_MID_JS);
     pb.classList.toggle('conf-yellow', active && audioConfidence >= AUDIO_CONF_MID_JS && audioConfidence < AUDIO_CONF_HIGH_JS);
     pb.classList.toggle('conf-green', active && audioConfidence >= AUDIO_CONF_HIGH_JS);
+    _updateAudioConfReadout();
+  }
+
+  // The number under the toggle. Shows the raw confidence percentage whenever the detector holds
+  // a lock — in MANUAL mode too, since the listener runs continuously and it's useful to see how
+  // solid the lock is before deciding to flip Auto Tap on. "--" means no lock to report on.
+  function _updateAudioConfReadout() {
+    const el = document.getElementById('audio-tempo-conf');
+    if (!el) return;
+    const c = audioConfidence;
+    el.textContent = audioLocked ? Math.round(c * 100) + '%' : '--';
+    el.classList.toggle('conf-red', audioLocked && c < AUDIO_CONF_MID_JS);
+    el.classList.toggle('conf-yellow', audioLocked && c >= AUDIO_CONF_MID_JS && c < AUDIO_CONF_HIGH_JS);
+    el.classList.toggle('conf-green', audioLocked && c >= AUDIO_CONF_HIGH_JS);
   }
 
   function setTempoSource(on) {

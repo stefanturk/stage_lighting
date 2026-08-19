@@ -745,6 +745,14 @@ class AudioTempoDetector:
                     self.confidence = 0.0
                     _diag_record("AUDIO-DROP", f"no confirmed kick for {AUDIO_LOCK_DROP_S:.0f}s")
 
+                # Refresh the published confidence every chunk, not only on a kick onset. The
+                # onset branch alone left it frozen at whatever the last kick happened to leave
+                # — through fills, through quiet passages, and through the whole
+                # AUDIO_LOCK_DROP_S window — so the UI reading was stale exactly when it was
+                # most interesting. pll.confidence is two arithmetic ops; at one chunk (32ms)
+                # this is free.
+                self.confidence = pll.confidence if self.locked else 0.0
+
                 if not self.no_signal and t_now - last_sound_t > AUDIO_NO_SIGNAL_S:
                     self.no_signal = True
                     _diag_record("AUDIO-SILENCE", f"no sound for {AUDIO_NO_SIGNAL_S:.0f}s")
@@ -4801,18 +4809,26 @@ class SceneEngine:
                 self.real.pulse_reassert(final=True)
         threading.Thread(target=_release, daemon=True).start()
 
-    def _pulse_stride(self, audio_active):
-        """How many beat-grid slots apart Beat Light flashes right now. Every-4th is the floor and
-        the long-standing manual-tap default; a solid, converged Auto Tap lock (confidence at/above
-        AUDIO_CONF_HIGH) doubles that to every other beat. Confidence can only ever make Beat Light
-        MORE active, never less.
-
-        It used to back off to every 8th and then to 0 ("don't flash") as confidence fell, which
-        made Beat Light appear to break the instant Auto Tap locked: a freshly-locked _BeatPLL has
-        accept_count == 0, so its confidence is exactly 0.0 by construction and only climbs as
-        accepted kicks pile up — the lock itself dropped the stride straight from 4 to 0. Used both
+    def _pulse_stride(self, audio_active, ever_locked=True):
+        """How many beat-grid slots apart Beat Light flashes right now, or 0 for "don't flash".
+        Every-4th is the floor and the long-standing manual-tap default; a solid, converged Auto
+        Tap lock (confidence at/above AUDIO_CONF_HIGH) doubles that to every other beat. Used both
         at the beat itself and a beat ahead of time (by "soft" style's pre-rise, see
-        _beat_pulse_loop) to decide whether a beat is going to fire."""
+        _beat_pulse_loop) to decide whether a beat is going to fire.
+
+        The ONE case that doesn't flash is Auto Tap that has never found a beat: the rig's bpm is
+        then whatever manual/default value was sitting there, which bears no relation to what's
+        playing, so flashing on it is flashing off-beat with false confidence. Everything else —
+        including a fresh lock, a low-confidence lock, and a lock that has since dropped — keeps
+        flashing on the free-running grid, which is the whole point of a PLL.
+
+        Note this is deliberately NOT gated on confidence being high: a freshly-locked _BeatPLL
+        has accept_count == 0, so its confidence is exactly 0.0 by construction and only climbs as
+        accepted kicks pile up. A confidence floor here is what made Beat Light appear to break the
+        instant Auto Tap went green. `ever_locked` is the honest test for "do we know the tempo";
+        confidence is a much slower measure of "how long have we known it"."""
+        if audio_active and not ever_locked:
+            return 0
         if audio_active and self.audio_tempo.locked and self.audio_tempo.confidence >= AUDIO_CONF_HIGH:
             return 2
         return 4
@@ -4867,7 +4883,7 @@ class SceneEngine:
             if (self.pulse_style == "soft" and self.pulse_enabled and not silent
                     and self.current not in ("off", "strobe")):
                 next_bi = bi + 1
-                stride = self._pulse_stride(audio_active)
+                stride = self._pulse_stride(audio_active, ever_locked)
                 if stride and next_bi % stride == 0 and next_bi != soft_rise_armed_bi:
                     time_to_next = (1.0 - self._beat_frac(beat_s)) * beat_s
                     if time_to_next <= self.PULSE_SOFT_RISE_S:
@@ -4876,7 +4892,7 @@ class SceneEngine:
 
             if bi != last_beat:
                 last_beat = bi
-                stride = self._pulse_stride(audio_active)
+                stride = self._pulse_stride(audio_active, ever_locked)
                 # bi is the absolute beat-grid index, so this stays in sync with the grid
                 # regardless of when Beat Light was toggled on/off or the stride changed.
                 # Strobe's own flash already conflicts visually with Beat Light's — skip firing
@@ -4894,7 +4910,7 @@ class SceneEngine:
                     # stride-skipped beats — bounded, stride maxes out at 8) so a lower-confidence
                     # cadence still gets its peak on the right beat instead of a skipped one.
                     if self.pulse_enabled and not silent and self.current not in ("off", "strobe"):
-                        next_stride = self._pulse_stride(audio_active)
+                        next_stride = self._pulse_stride(audio_active, ever_locked)
                         if next_stride:
                             nb = bi + 1
                             while nb % next_stride != 0:
