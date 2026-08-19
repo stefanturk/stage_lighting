@@ -8,6 +8,7 @@ Real bulbs:          python3 stage_lighting.py --bulbs 192.168.68.62,192.168.68.
 
 import argparse
 import array
+import audioop
 import base64
 import colorsys
 import json
@@ -528,6 +529,60 @@ AUDIO_CLOCK_LOG_S = 60.0       # AUDIO-CLOCK diag cadence (0 disables). Worth ke
                                # realtime< 1.0x reading here is the single tell for "the detector
                                # is only hearing part of the audio", which silently stretches
                                # every timeout below and corrupts the tempo — see _capture_loop.
+# ── Snare pattern (Beat Light fires on the snare, at the snare's own rate) ────────────────
+# The kick band answers "where is the beat"; none of it answers "which beat is the interesting
+# one". The snare does, and the 150-500Hz band that used to be called the snare band cannot see
+# it: measured through this exact capture path, that band is 0.58x on a snare versus a kick, i.e.
+# it is a quieter kick detector. The information lives above 500Hz, which the 8:1 decimation
+# destroys before any Python touches the stream.
+#
+# The way back to it is that the first difference of the RAW 8kHz samples is a +6dB/octave
+# high-pass, and audioop computes it entirely in C: two calls per chunk plus one peak per bin.
+# Measured on the router, interleaved min-of-9 against the decimation alone: +10.1 ms per second
+# of audio, inside the 15 ms/s budget. (The per-8-sample max/min alternative costs +82.7 ms/s and
+# scores no better.) On the synthetic it is 14x snare-dominant where the shipping band is 0.67x.
+#
+# Verified against the real dongle, not just the simulation — the band this depends on is exactly
+# where a resampler and a microphone differ most, so the usual "the file matches the wire"
+# assumption from the tempo work does not carry over. Same passage, wire vs file: per-beat snare
+# strength correlates 0.70 (the kick band itself manages only 0.75 through the same acoustic
+# path), and both settle on the same period and slot.
+AUDIO_SNARE_ENABLED = True     # kill switch. The snare work is the only thing in this loop that
+                               # was added after real time was won back, so it stays switchable:
+                               # A/B-ing it on the same box under the same audio is the only
+                               # honest way to attribute a change in the AUDIO-CLOCK figure.
+AUDIO_SNARE_DECAY = 0.99       # per-beat decay of the slot accumulator — ~50 beats of memory
+AUDIO_SNARE_AGREE = 12         # consecutive agreeing estimates before the reported period or
+                               # slot changes — about five seconds at 140 BPM. Same idea, and the
+                               # same reason, as AUDIO_TEMPO_ADOPT_AGREE: a pattern that is right
+                               # 90% of the time but visibly changes its mind is worse in the room
+                               # than a slightly duller one that holds.
+                               #
+                               # Set from the RIG, not from the files. On file audio 4 was enough
+                               # (flips already under 0.5/min); played through a speaker into the
+                               # dongle the contrast falls to 1.2-1.4, close enough to the
+                               # thresholds below that the answer hunted — three changes in the
+                               # first minute. 12 costs one point of full-mix accuracy offline
+                               # (77% -> 76%, still over the bar) and triples how long a new
+                               # answer must persist before the light acts on it.
+AUDIO_SNARE_FLOOR = 1.10       # accent ratio below which there is no pattern worth reporting.
+                               # Then Beat Light falls back to its ordinary stride: declining is
+                               # better than a confident wrong slot.
+AUDIO_SNARE_SPLIT = 1.35       # a period may only DOUBLE if the beats it drops are this much
+                               # weaker than the ones it keeps. A longer period always fits at
+                               # least as well, so it has to earn the subdivision — same trap as
+                               # the tempo octave, same shape of fix.
+AUDIO_SNARE_MAX_N = 8          # longest reportable period, in beats
+AUDIO_SNARE_MIN_BEATS = 16     # beats of accumulation before any pattern is reported
+AUDIO_SNARE_WIN_S = 0.070      # +/- window around a beat the snare peak is taken from
+AUDIO_SNARE_HOLD_S = 2.0       # snare bins kept, must comfortably exceed AUDIO_SNARE_WIN_S
+# Grid phase alignment. _BeatPLL.phase never used to leave the PLL — only the tempo crossed into
+# the engine — so Beat Light flashed at the right BPM with an arbitrary offset that never
+# converged. These bound how eagerly that offset is corrected: a grid that jitters every beat is
+# worse than one that is quietly wrong.
+AUDIO_ALIGN_MIN_ERR_S = 0.015  # ignore residuals under this — below the room's own latency spread
+AUDIO_ALIGN_INTERVAL_S = 3.0   # at most one correction this often
+
 AUDIO_CONF_HIGH = 0.7          # confidence at/above this -> Beat Light flashes twice as often
 AUDIO_CONF_HIGH_DROP = 0.6     # ...and back to the slower cadence only below THIS. Hysteresis: one
                                # bench track steadies at 0.71, right on the 0.7 boundary, so without
@@ -841,6 +896,106 @@ class _TempoEstimator:
             if e > best_e:
                 best_ph, best_e = ph, e
         return best_ph, best_e
+
+
+class _SnarePattern:
+    """How often the snare is REALLY hit, and on which beat — from the rig's own 8kHz stream.
+
+    Not "assume the backbeat". A loop whose snare lands once every four beats should light once
+    every four beats, and one with a snare on every beat should say so rather than invent a
+    pattern. So this reports a PERIOD as well as a slot, and is allowed to report neither.
+
+    Every candidate period divides 8, so one decaying accumulator per residue mod 8 serves all of
+    them: the mean for (period N, slot k) is the average of the residues congruent to k mod N.
+    Eight floats and one multiply-add per beat is the entire running cost.
+
+    Two things that look like details and are not:
+
+      * The period is found by DOUBLING, and each doubling is judged on the beats it DROPS. Going
+        from N to 2N keeps one of {k, k+N} and discards the other, so the honest question is
+        whether the discarded half is actually weaker — asked directly, of those two sets.
+        Comparing the two periods' overall contrasts cannot work, because a longer period always
+        fits at least as well. This is the tempo octave problem wearing a different hat.
+      * The slot is anchored in ABSOLUTE TIME, not in a beat index. The PLL regrids, and every
+        regrid rotates which beat is called zero; a slot named against a rotating index is not a
+        slot. `rotate` below is how a regrid is absorbed without throwing the accumulation away.
+    """
+
+    def __init__(self):
+        self.acc = [0.0] * 8
+        self.wt = [0.0] * 8
+        self.beats = 0
+        self.period = 1        # beats between flashes, 1 = "no pattern, every beat"
+        self.slot = 0          # which residue mod `period` carries the snare
+        self.contrast = 1.0    # how much louder that slot is than the rest
+        self.anchor_t = None   # absolute time of the most recent beat ON the reported slot
+        self._cand = None
+        self._cand_hits = 0
+
+    def reset(self):
+        self.__init__()
+
+    def rotate(self, beats):
+        """The grid moved by `beats` whole beats: carry the accumulation across rather than lose
+        ~50 beats of evidence every time the PLL re-anchors its phase."""
+        r = int(beats) % 8
+        if r:
+            self.acc = self.acc[r:] + self.acc[:r]
+            self.wt = self.wt[r:] + self.wt[:r]
+
+    def update(self, beat_index, strength, t):
+        j = beat_index % 8
+        for i in range(8):
+            self.acc[i] *= AUDIO_SNARE_DECAY
+            self.wt[i] *= AUDIO_SNARE_DECAY
+        self.acc[j] += strength
+        self.wt[j] += 1.0
+        self.beats += 1
+        if beat_index % max(1, self.period) == self.slot:
+            self.anchor_t = t
+        if self.beats < AUDIO_SNARE_MIN_BEATS:
+            return
+        means = [self.acc[i] / self.wt[i] if self.wt[i] > 0 else 0.0 for i in range(8)]
+        N, k, c = self._decide(means)
+        if (N, k) == (self.period, self.slot):
+            self._cand = None
+            self._cand_hits = 0
+            self.contrast = c
+        elif (N, k) == self._cand:
+            self._cand_hits += 1
+            if self._cand_hits >= AUDIO_SNARE_AGREE:
+                self.period, self.slot, self.contrast = N, k, c
+                self._cand = None
+                self._cand_hits = 0
+        else:
+            self._cand = (N, k)
+            self._cand_hits = 1
+
+    @staticmethod
+    def _decide(means):
+        """means[] indexed by residue mod 8 -> (period, slot, contrast)."""
+        def mean_of(N, k):
+            v = [means[i] for i in range(8) if i % N == k]
+            return sum(v) / len(v) if v else 0.0
+
+        a, b = mean_of(2, 0), mean_of(2, 1)
+        hi = 0 if a >= b else 1
+        top, bot = max(a, b), min(a, b)
+        if bot <= 0 or top / bot < AUDIO_SNARE_FLOOR:
+            return 1, 0, 1.0
+        N, k, contrast = 2, hi, top / bot
+        while N * 2 <= AUDIO_SNARE_MAX_N:
+            m0, m1 = mean_of(N * 2, k), mean_of(N * 2, k + N)
+            keep = k if m0 >= m1 else k + N
+            kv, dv = max(m0, m1), min(m0, m1)
+            if dv <= 0 or kv / dv < AUDIO_SNARE_SPLIT:
+                break
+            N, k = N * 2, keep
+            rest = [mean_of(N, j) for j in range(N) if j != k]
+            r = sum(rest) / len(rest) if rest else 0.0
+            if r > 0:
+                contrast = kv / r
+        return N, k, contrast
 
 
 class _BeatPLL:
@@ -1338,6 +1493,24 @@ class AudioTempoDetector:
         self.level = 0.0          # 0-1, most recent chunk peak — published in /state, so the mic
                                   # level is visible without SSH
         self.confidence = 0.0     # 0-1, mirrors pll.confidence — see _BeatPLL.confidence
+        self._snare = None        # live _SnarePattern while capturing
+
+    @property
+    def snare_period(self):
+        """Beats between snare hits, 1 when there is no pattern worth reporting."""
+        sn = self._snare
+        return sn.period if (sn and self.locked) else 1
+
+    @property
+    def snare_anchor_t(self):
+        """Absolute time of the most recent beat that carried the snare, or None."""
+        sn = self._snare
+        return sn.anchor_t if (sn and self.locked) else None
+
+    @property
+    def snare_contrast(self):
+        sn = self._snare
+        return sn.contrast if (sn and self.locked) else 1.0
 
     def start(self):
         if self._enabled:
@@ -1529,6 +1702,23 @@ class AudioTempoDetector:
             clock_resyncs = 0
             chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
             carry = array.array("h")   # raw samples left over from the last chunk's decimation
+            # Snare signal (see _SnarePattern). `snare_bins` holds (bin_end_time, value) at the
+            # raw rate / snare_raw_per_bin; `snare_last` is the LAST raw sample of the previous
+            # chunk, so the first difference is continuous across the chunk boundary rather than
+            # inventing a step there.
+            snare = _SnarePattern()
+            self._snare = snare
+            snare_bins = deque()
+            snare_last = b"\x00\x00"
+            # Derived from the integer divisor actually used, never from the nominal constant:
+            # 1000/64 rounds to 16, so the real bin rate is 62.5 Hz. Indexing beats at 64 walks
+            # the measurement window clean off the hit within ~15 beats, and that single mistake
+            # produced four wrong conclusions before it was found.
+            snare_per_bin = max(1, int(round(rate / AUDIO_ODF_RATE)))
+            snare_raw_per_bin = snare_per_bin * decim
+            snare_next_beat = None     # next grid time a snare strength is due at
+            snare_beat_i = 0           # our own beat counter — see _SnarePattern.rotate
+            snare_grid = None          # (phase, period) the counter was built against
             while self._enabled:
                 # Poll with a timeout instead of a bare blocking read, so this loop notices
                 # _enabled going False (set by stop()) within half a second even during genuine
@@ -1555,6 +1745,33 @@ class AudioTempoDetector:
                     carry = raw_buf[usable:]
                 if not buf:
                     continue
+
+                # High-frequency summary of the band the decimation throws away, computed only
+                # with audioop so nothing here is a per-sample Python cost: first difference of
+                # the RAW samples (a +6dB/octave high-pass at 8kHz, which is what separates a
+                # snare's crack from a kick), then one PEAK per bin. Measured on the router at
+                # +10.1 ms per second of audio.
+                #
+                # Peak rather than rms: same cost, same signal, and it is the difference between
+                # clearing the target on the full mix and missing it. Scored against the
+                # reference labeller, rms gives 92/100/92% on pattern and 92/85/71% on landing
+                # the flash on accented snares — that 71% is under the 75% bar. The peak gives
+                # 94/92/96% and 92/88/77%. A snare is a transient; its peak says more about it
+                # than its energy over 16ms does, and in a mix the energy is what the other
+                # instruments contribute to.
+                if AUDIO_SNARE_ENABLED:
+                    rb = raw_buf.tobytes()
+                    dbytes = audioop.add(rb, audioop.mul(snare_last + rb[:-2], 2, -1.0), 2)
+                    snare_last = rb[-2:] if rb else snare_last
+                    step = snare_raw_per_bin * 2
+                    for bi0 in range(0, len(dbytes) - step + 1, step):
+                        t_bin = t0 + (samples_seen
+                                      + (bi0 // 2 + snare_raw_per_bin) / decim) / rate
+                        snare_bins.append(
+                            (t_bin, float(audioop.max(dbytes[bi0:bi0 + step], 2))))
+                    cutoff = t0 + samples_seen / rate - AUDIO_SNARE_HOLD_S
+                    while snare_bins and snare_bins[0][0] < cutoff:
+                        snare_bins.popleft()
 
                 # Sample-counted time, slewed onto the wall clock. A pure sample counter (what
                 # this used to be) silently runs SLOW whenever the driver drops samples we never
@@ -1637,6 +1854,49 @@ class AudioTempoDetector:
                 # 8kHz the old per-sample versions ran ~8000x more often than they could ever
                 # change anything — pure CPU burn on a core that's also driving the lights.
                 t_now = t0 + samples_seen / rate
+
+                # ── Snare pattern, once per beat of the PLL's grid ──────────────────────────
+                # Driven off the grid rather than off onsets: the question is "how strong is the
+                # snare ON this beat", which needs a value for every beat, including the ones the
+                # snare skips. A beat is only scored once the bins covering its window have
+                # arrived, so a hit landing slightly late is still caught.
+                if (AUDIO_SNARE_ENABLED and pll.locked and pll.period
+                        and pll.phase is not None):
+                    if snare_grid != (pll.phase, pll.period):
+                        if snare_next_beat is None:
+                            snare_next_beat = pll.phase + math.ceil(
+                                (t_now - pll.phase) / pll.period) * pll.period
+                        else:
+                            # The PLL re-anchored. Keep the accumulated evidence and rotate it by
+                            # however many whole beats the grid moved — throwing away ~50 beats of
+                            # history on every re-anchor would mean never settling on anything.
+                            shifted = pll.phase + round(
+                                (snare_next_beat - pll.phase) / pll.period) * pll.period
+                            moved = round((shifted - snare_next_beat) / pll.period)
+                            if moved:
+                                snare.rotate(-moved)
+                            snare_next_beat = shifted
+                            if snare_next_beat < t_now:
+                                snare_next_beat += pll.period * math.ceil(
+                                    (t_now - snare_next_beat) / pll.period)
+                        snare_grid = (pll.phase, pll.period)
+                    while (snare_next_beat is not None
+                           and snare_bins and snare_bins[-1][0] >= snare_next_beat + AUDIO_SNARE_WIN_S):
+                        bt = snare_next_beat
+                        vals = [v for (tb, v) in snare_bins if abs(tb - bt) <= AUDIO_SNARE_WIN_S]
+                        if vals:
+                            snare.update(snare_beat_i, max(vals), bt)
+                        snare_beat_i += 1
+                        snare_next_beat += pll.period
+                    # Hand the engine an absolute time known to sit on the reported slot, so the
+                    # beat GRID can be aligned to the drums rather than to whenever capture began.
+                    if snare.anchor_t is not None and self.engine.tempo_source == "audio":
+                        self.engine._align_to_audio_beat(snare.anchor_t, pll.period,
+                                                         pll.confidence)
+                elif snare_grid is not None:
+                    snare_grid = None
+                    snare_next_beat = None
+
                 # The autocorrelation is the one genuinely expensive thing in this loop, so it runs
                 # on a timer rather than per chunk — often while hunting for a tempo, rarely once
                 # locked, where it is only watching for an octave error.
@@ -1697,6 +1957,12 @@ class AudioTempoDetector:
                 if self.locked and t_now - last_confirmed > drop_after:
                     self.locked = False
                     self.confidence = 0.0
+                    # The pattern belonged to whatever was playing. Keeping it across a lock drop
+                    # would carry one song's backbeat into the next one's intro, which is exactly
+                    # the sort of confidently-wrong behaviour the floor exists to prevent.
+                    snare.reset()
+                    snare_grid = None
+                    snare_next_beat = None
                     _diag_record("AUDIO-DROP", f"no confirmed kick for {drop_after:.1f}s "
                                                f"({drop_beats:.0f} beats)")
 
@@ -3453,6 +3719,7 @@ class SceneEngine:
         self._bri_thread = None
         self.beat_sync = False
         self.phase_origin = time.time()
+        self._last_align_t = 0.0   # rate limit for _align_to_audio_beat
         # Output-latency compensation. The Govee bulbs physically change ~this long AFTER we
         # send a frame, so beat-aligned scenes fire each beat's frame this much EARLY so the
         # visible change lands ON the beat (not ~100ms late). Tunable via settings.json
@@ -5337,6 +5604,48 @@ class SceneEngine:
             if i not in covered:
                 self._set_light(i, 0, 0, 0, False)
 
+    def _align_to_audio_beat(self, anchor_t, period_s, confidence):
+        """Slide the engine's beat grid onto a beat the drums actually played.
+
+        Until this existed, `_BeatPLL.phase` never left the PLL — only the TEMPO crossed into the
+        engine (set_external_bpm + _rephase_on_tempo_change), and _rephase_on_tempo_change
+        deliberately preserves grid continuity rather than snapping to a drum hit. So Beat Light
+        ran at exactly the right BPM with an arbitrary offset that never converged: it could flash
+        precisely between the beats for a whole song and nothing in the system would notice.
+        Choosing WHICH beat to flash on is meaningless until this is fixed.
+
+        Deliberately reluctant. `phase_origin` is shared by every beat-locked scene and by the
+        auto-cycler, whose triggers are beat-index thresholds — so moving it moves `bi`, and a
+        backward shift can re-fire a scene change while a forward shift can skip one. Hence: only
+        while the lock is worth believing, never more than half a beat (always to the NEAREST
+        alignment), never for a residual smaller than the room's own latency spread, at most once
+        every AUDIO_ALIGN_INTERVAL_S, and the cycler's pending beat targets are moved by the same
+        delta so it neither fires a burst nor skips a turn.
+        """
+        if not anchor_t or period_s <= 0 or confidence < AUDIO_CONF_MID:
+            return
+        now = time.time()
+        if now - self._last_align_t < AUDIO_ALIGN_INTERVAL_S:
+            return
+        beat_s = max(0.05, self.tap.beat_seconds)
+        # Where the engine thinks the beat containing anchor_t started, minus where the drums say
+        # it did. beat_latency is already baked into the grid's reference (see _beat_index), so
+        # this must use the same reference or the correction would double-count it.
+        ref = self.phase_origin - self.beat_latency
+        err = (anchor_t - ref) % beat_s
+        if err > beat_s / 2:
+            err -= beat_s          # nearest alignment: never move more than half a beat
+        if abs(err) < AUDIO_ALIGN_MIN_ERR_S:
+            self._last_align_t = now
+            return
+        old_bi = self._beat_index(beat_s)
+        self.phase_origin += err
+        self._last_align_t = now
+        delta = self._beat_index(beat_s) - old_bi
+        if delta:
+            self._auto_next_color_beat += delta
+            self._auto_next_scene_beat += delta
+
     def _rephase_on_tempo_change(self, old_beat_s, new_beat_s):
         """Re-anchor phase_origin so the beat GRID stays continuous across a tempo change —
         only the rate at which future beats accrue changes, the current beat position doesn't
@@ -5870,10 +6179,36 @@ class SceneEngine:
             if not (at.locked and at.audible and at.confidence >= AUDIO_CONF_FLASH_MIN):
                 self._pulse_fast_tier = False
                 return 0
+            # If the drums have a pattern, that IS the stride — a loop whose snare lands once
+            # every four beats flashes once every four beats, with no constant to choose. The
+            # confidence tiers below stay as the fallback for when there is no pattern to find
+            # (_SnarePattern reports period 1 then, which is exactly "no opinion").
+            sp = at.snare_period
+            if sp > 1:
+                self._pulse_fast_tier = at.confidence >= AUDIO_CONF_HIGH_DROP
+                return sp
             thresh = AUDIO_CONF_HIGH_DROP if self._pulse_fast_tier else AUDIO_CONF_HIGH
             self._pulse_fast_tier = at.confidence >= thresh
             return 2 if self._pulse_fast_tier else 4
         return 4
+
+    def _pulse_phase(self, stride):
+        """Which residue of the beat index Beat Light fires on.
+
+        Aligning the grid (see _align_to_audio_beat) puts beat BOUNDARIES on the drums, which is
+        alignment modulo one beat — it cannot say which of the next `stride` beats carries the
+        snare. That is this: the detector reports an absolute time known to sit on the snare, and
+        its beat index modulo the stride is the residue to fire on. Zero (today's behaviour) when
+        there is nothing to go on, so manual tap and an unlocked detector are unchanged.
+        """
+        if stride <= 1 or self.tempo_source != "audio":
+            return 0
+        anchor = self.audio_tempo.snare_anchor_t
+        if not anchor:
+            return 0
+        beat_s = max(0.05, self.tap.beat_seconds)
+        ref = self.phase_origin - self.beat_latency
+        return int(math.floor((anchor - ref) / beat_s)) % stride
 
     def _beat_pulse_loop(self):
         """Runs for the server's whole lifetime (started once in __init__), independent of
@@ -5935,7 +6270,8 @@ class SceneEngine:
                     and self.current not in ("off", "strobe")):
                 next_bi = bi + 1
                 stride = self._pulse_stride(audio_active)
-                if stride and next_bi % stride == 0 and next_bi != soft_rise_armed_bi:
+                if (stride and next_bi % stride == self._pulse_phase(stride)
+                        and next_bi != soft_rise_armed_bi):
                     time_to_next = (1.0 - self._beat_frac(beat_s)) * beat_s
                     if time_to_next <= self.PULSE_SOFT_RISE_S:
                         soft_rise_armed_bi = next_bi
@@ -5948,7 +6284,8 @@ class SceneEngine:
                 # regardless of when Beat Light was toggled on/off or the stride changed.
                 # Strobe's own flash already conflicts visually with Beat Light's — skip firing
                 # while it's current (not a full disable: resumes instantly on any other scene).
-                should_fire = (stride and bi % stride == 0 and self.current not in ("off", "strobe")
+                should_fire = (stride and bi % stride == self._pulse_phase(stride)
+                               and self.current not in ("off", "strobe")
                                and self.pulse_enabled and not silent)
                 if self.pulse_style == "reverse":
                     # Unlike every other style, "reverse"'s peak has to land exactly ON the beat,
@@ -5964,7 +6301,7 @@ class SceneEngine:
                         next_stride = self._pulse_stride(audio_active)
                         if next_stride:
                             nb = bi + 1
-                            while nb % next_stride != 0:
+                            while nb % next_stride != self._pulse_phase(next_stride):
                                 nb += 1
                             if nb != reverse_build_armed_bi:
                                 reverse_build_armed_bi = nb
@@ -6567,9 +6904,28 @@ class SceneEngine:
             try:
                 if self.auto_on:
                     bi = self._beat_index(max(0.05, self.tap.beat_seconds))
+                    # Auto Dim has parked the stage on 'pulse' because the room went quiet.
+                    # Auto Scene must not fight it: rotating here switches away from Pulse, which
+                    # both undoes the dim visually AND corrupts the restore (_exit_pulse_fallback
+                    # bails on `self.current != "pulse"` but has already cleared the flag, so the
+                    # pre-silence scene is never restored). Keep the beat targets rolling forward
+                    # while parked so the rotation resumes with a FULL interval instead of firing
+                    # a burst of catch-up changes the moment the music comes back.
+                    parked = self._pulse_fallback_active
+                    if parked:
+                        self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
+                        self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
                     if self.tempo_source == "audio":
                         conf = self.audio_tempo.confidence
+                        # `audible` as well as `parked`: a song ENDING is a confidence drop, and
+                        # Auto Dim needs a few seconds to notice the room went quiet, so between
+                        # the two the short-circuit used to fire one last random scene change
+                        # ~3s before the dim parked on Pulse. The level gate answers "is anything
+                        # playing" in 32ms, which is the right authority for "was that a song
+                        # change or the end of the set".
                         if (self._auto_songchange_armed
+                                and not parked
+                                and self.audio_tempo.audible
                                 and self._auto_conf_ema >= AUDIO_CONF_MID
                                 and (self._auto_conf_ema - conf) >= self.AUTO_SONGCHANGE_DROP):
                             # Sudden confidence drop below the recent baseline: treat as a
@@ -10295,6 +10651,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "pulse_style": engine.pulse_style,
                     "silence_fallback_enabled": engine.silence_fallback_enabled,
                     "silence_active": engine._pulse_fallback_active,
+                    "snare_period": engine.audio_tempo.snare_period,
+                    "snare_contrast": round(engine.audio_tempo.snare_contrast, 2),
                     "lights": engine.virtual.state(),
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
                     "speeds": engine.scene_speeds,
