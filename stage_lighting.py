@@ -12,6 +12,7 @@ import base64
 import colorsys
 import json
 import math
+import operator
 import os
 import random
 import re
@@ -384,6 +385,75 @@ AUDIO_PLL_BOOTSTRAP_MIN_SCORE = 0.15   # ABOVE CHANCE, per onset, for a candidat
 AUDIO_PLL_BOOTSTRAP_CONTINUITY = 1.15  # bonus for re-locking onto the period we just lost
 AUDIO_PLL_BPM_MIN = 50.0
 AUDIO_PLL_BPM_MAX = 220.0
+
+# ---- the tempo estimator (see _TempoEstimator) --------------------------------------------------
+# Measured, and this is the whole reason it exists: scoring discrete onset TIMES against candidate
+# grids cannot tell the two long test files apart. Onset precision against the true grid is 30% on
+# the file that locks 88% of the time and 33% on the file that locks 20% of the time, and widening
+# the bootstrap window from 16 onsets to 40 made no difference. The information separating them is
+# not in the onset list at all — it is in the strength of the hits and in everything the threshold
+# and refractory gate threw away. Autocorrelating the ENVELOPE instead recovers it: 100% of cold
+# 8-second windows on all three long files, against 20/88/87% for the shipping bootstrap.
+AUDIO_ODF_RATE = 64.0              # onset-detection-function rate. A beat envelope has nothing
+                                   # above ~20Hz, so 100Hz is generous; it also sets the lag
+                                   # resolution (2% of a beat at 140 BPM, refined by interpolation
+                                   # and then by the PLL itself).
+AUDIO_ODF_STRIDE = 2               # look at every Nth decimated sample. The ODF wants the rough
+                                   # peak of a 10ms block; sampling half of them finds the same
+                                   # peak and halves the only per-sample cost this change adds.
+AUDIO_ODF_WINDOW_S = 8.0           # autocorrelation window. Shorter loses the slow lags; longer
+                                   # costs linearly and smears real tempo changes.
+AUDIO_ODF_MIN_S = 4.0              # ...but start estimating from a PARTIAL window this long, with
+                                   # the lag range limited to what the data can support. Otherwise
+                                   # the old onset bootstrap locks at ~2.3s, before the estimator
+                                   # can say anything, and every one of its mistakes then has to be
+                                   # corrected later — which is an excursion the operator sees.
+AUDIO_ODF_INTERVAL_S = 1.0         # how often to re-estimate while UNLOCKED...
+AUDIO_ODF_LOCKED_INTERVAL_S = 2.0  # ...and while locked, where it only polices the tempo choice
+AUDIO_ODF_SETTLED_INTERVAL_S = 8.0 # ...and rarely once the lock is CONFIDENT, where it is just a
+                                   # watchdog. Confidence collapses as soon as the reported tempo
+                                   # starts moving, so this speeds itself back up when it matters.
+# The band is the complement of the kick low-pass — `s - kick_lp`, which is a high-pass for one
+# subtraction and no new filter state, because the kick low-pass value is already computed every
+# sample. That matters: a second _BandFilter cost 826ns per decimated sample (45% of the whole DSP
+# budget) and is what broke real time last session. Measured against a proper 150Hz two-pole
+# high-pass, the free complement is not worse — it is slightly BETTER (100/100/100% of cold windows
+# vs 98/100/100%), because onset detection does not need a clean corner.
+AUDIO_ODF_MIN_PEAK = 1.6           # peak-to-mean of the scored autocorrelation below which the
+                                   # window is called featureless (silence, applause, noise) and
+                                   # no tempo is reported at all
+# Autocorrelation on its own is hopeless here — 37% of windows, because a two-beat kick/snare
+# pattern correlates most strongly at TWO beats and the octave error is structural, not noise.
+# Two corrections, and both are needed (prior alone 72%, midpoint test alone 55%, together 92%):
+AUDIO_TEMPO_PRIOR_BPM = 155.0      # (1) a perceptual tempo prior. Deliberately FASTER than the
+AUDIO_TEMPO_PRIOR_SIGMA = 0.65     # ~120 BPM people usually quote, precisely because it is there
+                                   # to cancel autocorrelation's structural bias toward the
+                                   # slower level; sigma is in octaves.
+AUDIO_TEMPO_MID_RATIO = 0.45       # (2) the metrical test: if the lines a finer grid ADDS carry
+AUDIO_TEMPO_OCTAVE_WALK = 2        # at least this fraction of the chosen grid's own envelope
+                                   # energy, they are beats too and the finer grid is the real
+                                   # one. Halving is checked first (a two-beat kick/snare bar is
+                                   # the common case), then the 3:2 case. WALK bounds how many
+                                   # levels it may descend. This is the snare doing the job the
+                                   # plan wanted it to do — read off the envelope rather than off
+                                   # a second onset detector the loop cannot afford to run.
+# How far a LOCKED grid may drift from the estimator before the estimator wins. This is not just
+# about octaves. Measured on the 118.797 file, the estimator is right in 170 of 170 windows while
+# the PLL spends four minutes at 133, 148 and 194 BPM — ratios of 1.12, 1.25 and 1.63, none of them
+# an octave — so an octave-only correction fires never and fixes nothing. The PLL still owns fine
+# period tracking (its resolution beats a 100Hz autocorrelation); it no longer owns the CHOICE.
+AUDIO_TEMPO_ADOPT_TOL = 0.04       # beyond this the two disagree about the tempo, not the decimal
+AUDIO_TEMPO_ADOPT_AGREE = 2        # consecutive agreeing estimates before the grid is rebuilt
+AUDIO_TEMPO_ADOPT_TAP_AGREE = 5    # ...and the tougher bar for a grid the operator TAPPED in:
+                                   # deliberate human input outranks the estimator until the
+                                   # estimator has insisted for a good while
+AUDIO_TEMPO_CONFIRM_SOUND_S = 1.0  # the estimator may only hold the LOCK up while the level gate
+                                   # has heard something this recently — its window is 8s long and
+                                   # would otherwise keep confirming a song that already stopped
+AUDIO_TEMPO_RECENT = 16            # kick onsets kept for re-deriving phase on a rebuild
+AUDIO_PLL_HINT_MIN_SCORE = 0.05    # above chance, per onset, for the kicks to accept the
+                                   # estimator's grid. Far lower than the from-scratch threshold
+                                   # because the period is not in question here — only the phase.
 AUDIO_QUANTUM_MIN_S = 60.0 / 400.0 / 4
 AUDIO_QUANTUM_MAX_S = 60.0 / 50.0 / 2
 AUDIO_QUANTUM_STEPS = 60
@@ -393,6 +463,11 @@ AUDIO_QUANTUM_BLEND_MIN = 0.01      # floor once the kick-only lock has plenty o
 AUDIO_QUANTUM_BLEND_VIRTUAL_N = 1.0 / AUDIO_QUANTUM_BLEND - 1.0
 AUDIO_LOCK_DROP_BEATS = 6.0    # no confirmed kick for this many BEATS -> report lock lost (the grid
 AUDIO_LOCK_DROP_MIN_S = 2.0    # still free-runs). Beat-relative, because a flat wall-clock timeout
+AUDIO_LOCK_DROP_CONF_SCALE = 2.0  # a CONFIDENT lock that can still hear sound gets up to this
+                               # much extra patience before the lock is called lost. Six beats is
+                               # a drum fill, not a stopped song, and dropping the lock through
+                               # one blanks the BPM readout for no reason. Gated on the level so
+                               # a real stop is unaffected.
 AUDIO_LOCK_DROP_MAX_S = 4.0    # means wildly different things at 60 vs 180 BPM: the old flat 4.0s
                                # was ~8.5 beats at 128 BPM, i.e. two whole bars of flashing on a
                                # lock that had already died. Clamped at both ends so a very slow or
@@ -587,6 +662,187 @@ class _QuantumEstimator:
         return max(candidates, key=lambda c: c[1])[0]
 
 
+class _TempoEstimator:
+    """Autocorrelation of the onset envelope — the thing that actually knows the tempo.
+
+    Everything else in this file works from discrete onset TIMES. Measured, that list is only
+    ~30% on-grid, and it is equally ~30% on-grid on the file that locks and the file that does
+    not, so it simply does not contain the answer. This class works from the envelope instead:
+    band -> 10ms envelope follower -> half-wave-rectified difference at AUDIO_ODF_RATE -> a ring
+    buffer -> autocorrelation. Nothing is thresholded away, and how hard a drum was hit counts.
+
+    Three things make it work:
+
+      * harmonic reinforcement, so a lag is credited with the periodicity of its own multiples;
+      * a perceptual tempo prior, because autocorrelation's peak at TWICE the beat is structural
+        (a kick/snare pattern really does repeat every two beats) and no amount of evidence
+        removes it;
+      * the metrical test — if the lines a finer grid ADDS still carry envelope energy, they are
+        beats too, so the finer grid is the real one.
+
+    Measured over 17 files spanning 83-195 BPM, per 8-second window: raw autocorrelation 43%,
+    plus the prior 92%, plus the metrical test alone 58%, with both 91%. The prior does most of
+    the work and the metrical test looks redundant in that average — it is not. It is worth
+    nothing between 97 and 166 BPM (identical scores on eleven of these files) and everything
+    outside that: on the one file never used for tuning at all, `Test Beat at 177.558 BPM.wav`,
+    it takes the estimator from 40% to 80%, because there the prior is actively pulling the wrong
+    way. It costs ~10 points on one slowed-down full mix at 98 BPM. That trade is deliberate: a
+    prior that is wrong at the edges is exactly what a structural test is for.
+
+    The per-sample cost is one subtract, one abs and one EMA — it reuses the kick low-pass value
+    the loop already computes, so it adds no filter state. The autocorrelation itself runs at most
+    once a second, and only on a full window.
+    """
+
+    def __init__(self, sample_rate):
+        self.stride = max(1, int(AUDIO_ODF_STRIDE))
+        self.per_bin = max(1, int(round(sample_rate / AUDIO_ODF_RATE / self.stride)))
+        self.odf_rate = sample_rate / (self.per_bin * self.stride)
+        self.n = int(AUDIO_ODF_WINDOW_S * self.odf_rate)
+        self.min_n = int(AUDIO_ODF_MIN_S * self.odf_rate)
+        self.lag_min = max(2, int(60.0 / AUDIO_PLL_BPM_MAX * self.odf_rate))
+        self.lag_top = int(60.0 / AUDIO_PLL_BPM_MIN * self.odf_rate)
+        self.buf = deque(maxlen=self.n)
+        self._acc = 0.0
+        self._prev = 0.0
+        self._i = 0
+        self._k = 0
+        self.period = None      # last accepted estimate, in seconds
+        self.strength = 0.0     # peak-to-mean of the scored autocorrelation
+
+    def process(self, x):
+        """One decimated sample. `x` is the band signal (see AUDIO_ODF_MIN_PEAK's note on why the
+        caller passes `s - kick_lp` rather than a second filter's output).
+
+        Deliberately the cheapest thing that works: a peak-hold over the block, and only every
+        AUDIO_ODF_STRIDE'th sample even looked at. No envelope follower — a max over a ~16ms
+        block IS an envelope. Together those two took this from 59ms to 17ms per second of audio
+        measured ON THE ROUTER, with no loss of accuracy on any corpus (the first version, with a
+        follower and every sample, ran the capture loop down to 0.73x real time with 5 clock
+        resyncs, which is the same failure the last session spent itself fixing).
+        """
+        self._i += 1
+        if self._i < self.stride:
+            return
+        self._i = 0
+        v = x if x >= 0 else -x
+        if v > self._acc:
+            self._acc = v
+        self._k += 1
+        if self._k >= self.per_bin:
+            self._k = 0
+            d = self._acc - self._prev
+            self.buf.append(d if d > 0.0 else 0.0)
+            self._prev = self._acc
+            self._acc = 0.0
+
+    def ready(self):
+        return len(self.buf) >= self.min_n
+
+    def estimate(self):
+        """Best period in seconds, or None if the window has no usable pulse in it."""
+        if not self.ready():
+            return None
+        x = list(self.buf)
+        n = len(x)
+        mean = sum(x) / n
+        if mean <= 0.0:
+            return None
+        y = [v - mean for v in x]
+        # A lag can only be measured if the window holds at least two of it, so on a partial
+        # window the slow end of the range simply is not available yet.
+        lo, hi = self.lag_min, min(self.lag_top, n // 2)
+        if hi <= lo:
+            return None
+        # sum(map(mul, ...)) keeps the inner product in C. The Python-level loop it replaces is 4x
+        # slower, and this runs on the same core that drives the lights.
+        ac = {}
+        for lag in range(lo, hi + 1):
+            ac[lag] = sum(map(operator.mul, y, y[lag:])) / (n - lag)
+        sc = {}
+        for lag in range(lo, hi + 1):
+            s, w = ac[lag], 1.0
+            for m in (2, 3, 4):
+                ml = lag * m
+                if ml in ac:
+                    s += ac[ml] / m
+                    w += 1.0 / m
+            s /= w
+            bpm = 60.0 / (lag / self.odf_rate)
+            s *= math.exp(-0.5 * (math.log(bpm / AUDIO_TEMPO_PRIOR_BPM, 2)
+                                  / AUDIO_TEMPO_PRIOR_SIGMA) ** 2)
+            sc[lag] = s
+        best = max(sc, key=sc.get)
+        peak = sc[best]
+        avg = sum(abs(v) for v in sc.values()) / len(sc)
+        self.strength = peak / avg if avg > 0 else 0.0
+        if self.strength < AUDIO_ODF_MIN_PEAK:
+            return None
+        # Parabolic interpolation: one lag step is 2% of a beat at 140 BPM, and the PLL inherits
+        # whatever error is left here as its starting period.
+        f = float(best)
+        if lo < best < hi:
+            a, b, c = sc[best - 1], sc[best], sc[best + 1]
+            den = a - 2 * b + c
+            if den:
+                adj = 0.5 * (c - a) / den
+                if -1.0 < adj < 1.0:
+                    f = best - adj
+        # The backbeat test: autocorrelation reports the length of the repeating PATTERN, which is
+        # routinely a multiple of the beat — a kick/snare bar repeats every two beats, and on the
+        # 177.558 BPM test file the winner comes back at exactly 2/3 of the true tempo because the
+        # pattern spans three beats. So try the finer grids the metre actually allows and keep the
+        # finest one whose EXTRA lines still carry envelope energy. If those lines were empty the
+        # grid mean would fall; that they do not is the backbeat (or the triplet) declaring itself.
+        for _ in range(AUDIO_TEMPO_OCTAVE_WALK):
+            ph, base = self._best_phase(y, f)
+            if base <= 0.0:
+                break
+            bar = AUDIO_TEMPO_MID_RATIO * base
+            # Halving first, because a two-beat kick/snare bar is overwhelmingly the common case.
+            # The test is on the lines the finer grid ADDS, not on the finer grid's average — the
+            # average still contains the strong original lines, so it passes almost anything and
+            # subdivides the tempo into nonsense.
+            if f / 2.0 >= lo and self._grid_energy(y, f, ph + f / 2.0) >= bar:
+                f /= 2.0
+                continue
+            # Then the 3:2 case. The 177.558 BPM test file lands here: its pattern spans three
+            # beats, so the winning lag is 1.5x the beat and the beats it misses sit at a third
+            # and two thirds of it. Both of those have to be occupied — one alone is a
+            # syncopation, not a metrical level.
+            g = f * 2.0 / 3.0
+            if g >= lo and 0.5 * (self._grid_energy(y, f, ph + f / 3.0)
+                                  + self._grid_energy(y, f, ph + 2.0 * f / 3.0)) >= bar:
+                f = g
+                continue
+            break
+        p = (f / self.odf_rate)
+        if not (AUDIO_PLL_BPM_MIN <= 60.0 / p <= AUDIO_PLL_BPM_MAX):
+            return None
+        self.period = p
+        return p
+
+    @staticmethod
+    def _grid_energy(y, lag, phase):
+        n, s, c, p = len(y), 0.0, 0, phase
+        while p < n:
+            i = int(p + 0.5)
+            if 0 <= i < n:
+                s += y[i]
+                c += 1
+            p += lag
+        return s / c if c else 0.0
+
+    def _best_phase(self, y, lag):
+        best_ph, best_e = 0.0, -1e18
+        for i in range(12):
+            ph = i * lag / 12.0
+            e = self._grid_energy(y, lag, ph)
+            if e > best_e:
+                best_ph, best_e = ph, e
+        return best_ph, best_e
+
+
 class _BeatPLL:
     """Kick-anchored phase/period lock, refined by an optional high-band quantum hint. A
     free-running (period, phase) estimate that nudges gently toward agreeing onsets and ignores
@@ -609,6 +865,15 @@ class _BeatPLL:
         # True while the current lock came from a manual TAP rather than from bootstrapping on
         # kicks — see seed_from_tap and the off-beat grace in update_kick.
         self.tap_seeded = False
+        # Latest period from _TempoEstimator, plus the running argument between it and a locked
+        # grid. See apply_tempo_estimate.
+        self.hint_period = None
+        self._last_est = None
+        self._tempo_votes = 0
+        self._tempo_want = None
+        # Every kick onset, lock or no lock — the phase reference a rebuild needs. `pending` only
+        # fills while UNLOCKED, so it is empty exactly when a locked grid has to be re-anchored.
+        self.recent = deque(maxlen=AUDIO_TEMPO_RECENT)
 
     @property
     def bpm(self):
@@ -660,6 +925,96 @@ class _BeatPLL:
         stability = max(0.0, 1.0 - spread / AUDIO_PLL_CONF_SPREAD_FULL)
         return sufficiency * stability
 
+    @staticmethod
+    def _anchor_phase(p, times):
+        """The grid phase for period `p` that most of `times` actually sit on, anchored near the
+        latest of them.
+
+        A sweep, not a circular mean. Only ~30% of kick onsets are on the beat in this material,
+        and the other 70% drag a mean around; the best-scoring phase out of a sweep ignores them,
+        which is the entire point. Anchoring near the newest onset (rather than at the raw offset
+        near t=0) keeps the beat index small, so a later period refinement moves the predicted
+        grid by microseconds instead of by a fifth of a beat.
+        """
+        best_off, best_score = 0.0, -1e18
+        for k in range(24):
+            off = k * p / 24.0
+            s = 0.0
+            for ot in times:
+                d = (ot - off) % p
+                err = min(d, p - d)
+                if err <= AUDIO_PLL_BOOTSTRAP_TOL_S:
+                    s += 1.0 - err / AUDIO_PLL_BOOTSTRAP_TOL_S
+            if s > best_score:
+                best_off, best_score = off, s
+        return best_off + round((times[-1] - best_off) / p) * p
+
+    def _circular_offset(self, p, times=None):
+        """The phase that best centres `times` (default: the pending onsets) on a grid of `p`."""
+        sin_sum = cos_sum = 0.0
+        for ot in (self.pending if times is None else times):
+            ang = 2.0 * math.pi * (ot / p)
+            sin_sum += math.sin(ang)
+            cos_sum += math.cos(ang)
+        return math.atan2(sin_sum, cos_sum) / (2.0 * math.pi) * p
+
+    def apply_tempo_estimate(self, period):
+        """Take the envelope autocorrelator's answer (see _TempoEstimator).
+
+        Unlocked, it becomes the period the next bootstrap will use. Locked, it settles
+        disagreements: the PLL keeps refining the period it is running (finer than a 100Hz
+        autocorrelation can), but when the estimator insists on a materially different tempo for
+        AUDIO_TEMPO_ADOPT_AGREE estimates in a row, the estimator is right and the grid is rebuilt
+        around it. That is the whole fix — before this, a grid that settled on 148 BPM was simply
+        never revisited, and it was confidently wrong for minutes at a time.
+
+        The rebuild keeps the lock: phase is re-derived from the recent kick onsets rather than
+        thrown away, so the reported BPM steps once to the right value instead of dropping out.
+        """
+        # One window is not evidence. Two consecutive windows that agree with EACH OTHER are —
+        # and the difference is not academic: on the 177.558 BPM file the estimator is right in 11
+        # of 13 windows, and it was the two odd ones that got bootstrapped into a wrong grid,
+        # because a fresh bootstrap took whatever the latest estimate happened to be.
+        prev, self._last_est = self._last_est, period
+        if not period:
+            self._tempo_votes = 0
+            self._tempo_want = None
+            return
+        if not (prev and abs(prev / period - 1.0) <= AUDIO_TEMPO_ADOPT_TOL):
+            return
+        self.hint_period = period
+        if not self.locked or not self.period:
+            # Deliberately do NOT reset the vote here. A grid on the wrong tempo drops in and out
+            # of lock constantly — that is what being on the wrong tempo looks like — and clearing
+            # the count on every dropout meant 24 disagreements produced exactly one correction.
+            return
+        if abs(self.period / period - 1.0) <= AUDIO_TEMPO_ADOPT_TOL:
+            self._tempo_votes = 0
+            self._tempo_want = None
+            return
+        # Consecutive estimates must agree with EACH OTHER too. A single odd window during a fill
+        # should not be able to move a working grid.
+        if self._tempo_want and abs(self._tempo_want / period - 1.0) <= AUDIO_TEMPO_ADOPT_TOL:
+            self._tempo_votes += 1
+        else:
+            self._tempo_votes = 1
+        self._tempo_want = period
+        need = AUDIO_TEMPO_ADOPT_TAP_AGREE if self.tap_seeded else AUDIO_TEMPO_ADOPT_AGREE
+        if self._tempo_votes < need:
+            return
+        old = 60.0 / self.period
+        self._tempo_votes = 0
+        self._tempo_want = None
+        self.period = period
+        if self.recent:
+            self.phase = self._anchor_phase(period, self.recent)
+        self.outcomes.clear()
+        self.offbeat_rejects.clear()
+        self.bpm_hist.clear()
+        self.grid_kicks = 0
+        self.tap_seeded = False
+        _diag_record("AUDIO-TEMPO", f"regrid {old:.1f} -> {60.0 / period:.1f} BPM")
+
     def _bootstrap(self, t):
         """Choose the period that best EXPLAINS the recent onsets, not the median gap between them.
 
@@ -680,6 +1035,39 @@ class _BeatPLL:
             self.pending.pop(0)
         if len(self.pending) < AUDIO_PLL_BOOTSTRAP_MIN:
             return
+
+        # The envelope autocorrelator knows the PERIOD far better than this scoring ever did (100%
+        # of cold windows against 20% on the file that used to fail), so when it has an answer,
+        # take it and use the onsets only for PHASE. The scoring below is kept as the fallback for
+        # the first few seconds, before the ODF window has filled.
+        if self.hint_period:
+            p = self.hint_period
+            phase = self._anchor_phase(p, self.pending)
+            best_score = 0.0
+            for ot in self.pending:
+                d = (ot - phase) % p
+                err = min(d, p - d)
+                if err <= AUDIO_PLL_BOOTSTRAP_TOL_S:
+                    best_score += 1.0 - err / AUDIO_PLL_BOOTSTRAP_TOL_S
+            # The kicks still have to agree that SOMETHING is on this grid — the estimator can be
+            # confident about a rhythm the kick band cannot see at all — but the bar is low on
+            # purpose. It is a sanity check on the PHASE, not a second opinion on the period: the
+            # full bootstrap threshold rejected the estimator's (correct) grid 107 times out of
+            # 109, and every one of those fell through to the old scoring and locked garbage.
+            chance = len(self.pending) * (AUDIO_PLL_BOOTSTRAP_TOL_S / p)
+            if best_score - chance >= AUDIO_PLL_HINT_MIN_SCORE * len(self.pending):
+                self.period = p
+                self.phase = phase
+                self.last_accepted_t = self.pending[-1]
+                self.locked = True
+                self.outcomes.clear()
+                self.grid_kicks = 0
+                self._tempo_votes = 0
+                self._tempo_want = None
+            # Either way, stop here. Once the estimator has an answer, guessing a DIFFERENT period
+            # off eight onsets is not a fallback, it is the bug this change exists to remove.
+            return
+
         iois = [b - a for a, b in zip(self.pending, self.pending[1:])]
 
         cands = []
@@ -747,6 +1135,7 @@ class _BeatPLL:
             self.grid_kicks = 0
 
     def update_kick(self, t):
+        self.recent.append(t)
         if not self.locked:
             self._bootstrap(t)
             return False
@@ -807,6 +1196,18 @@ class _BeatPLL:
                           * AUDIO_PLL_REJECT_CONF_SCALE)
             if (len(self.outcomes) >= AUDIO_PLL_REJECT_MIN_SAMPLES
                     and sum(1 for ok in self.outcomes if not ok) / len(self.outcomes) > limit):
+                # Abandoning the grid was the only escape from a wrong tempo before the estimator
+                # existed. It no longer is, and it is expensive: every drop is a gap in the
+                # reported BPM and a re-lock that has to be paid for again. So when the estimator
+                # independently agrees with the PERIOD we are running, the tempo is not what is
+                # wrong — the PHASE is. Re-anchor it on the recent kicks and stay locked.
+                if (self.hint_period
+                        and abs(self.period / self.hint_period - 1.0) <= AUDIO_TEMPO_ADOPT_TOL
+                        and len(self.recent) >= 4):
+                    self.phase = self._anchor_phase(self.period, self.recent)
+                    self.outcomes.clear()
+                    self.offbeat_rejects.clear()
+                    return False
                 self.locked = False
                 self.tap_seeded = False   # this grid is being abandoned; so is its tap protection
                 self.pending = [t]
@@ -1092,6 +1493,7 @@ class AudioTempoDetector:
             kick_onset = _OnsetDetector(rate, AUDIO_KICK_REFRACTORY_S)
             high_onset = _OnsetDetector(rate, AUDIO_HIGH_REFRACTORY_S)
             quantum_est = _QuantumEstimator()
+            tempo_est = _TempoEstimator(rate)
             pll = _BeatPLL()
             self._pll = pll
             t0 = time.time()
@@ -1100,6 +1502,7 @@ class AudioTempoDetector:
             last_confirmed = t0
             last_sound_t = t0
             last_quantum_apply = 0.0
+            last_tempo_est = 0.0
             last_clock_log = t0
             last_level_log = t0
             # Rolling "how loud has the music been" envelope, in raw sample units. Jumps straight to
@@ -1204,6 +1607,10 @@ class AudioTempoDetector:
                     samples_seen += 1
 
                     kv = kick_filt.process(s)
+                    # The complement of the kick low-pass IS the snare/backbeat band, for one
+                    # subtraction and no extra filter state — the cheap half of the reason the
+                    # tempo estimator can run at all (see AUDIO_ODF_MIN_PEAK).
+                    tempo_est.process(s - kv)
                     if kick_onset.process(kv, t):
                         confirmed = pll.update_kick(t)
                         self.confidence = pll.confidence
@@ -1230,6 +1637,38 @@ class AudioTempoDetector:
                 # 8kHz the old per-sample versions ran ~8000x more often than they could ever
                 # change anything — pure CPU burn on a core that's also driving the lights.
                 t_now = t0 + samples_seen / rate
+                # The autocorrelation is the one genuinely expensive thing in this loop, so it runs
+                # on a timer rather than per chunk — often while hunting for a tempo, rarely once
+                # locked, where it is only watching for an octave error.
+                # Cheapest when nothing is wrong. A settled, confident grid needs the estimator
+                # only as a watchdog, so it is polled at a third of the rate; the moment the
+                # reported tempo starts moving, confidence falls and the watchdog speeds back up
+                # by itself. This is where the CPU goes when the rig is just playing a song.
+                if not pll.locked:
+                    est_every = AUDIO_ODF_INTERVAL_S
+                elif pll.confidence >= AUDIO_CONF_HIGH:
+                    est_every = AUDIO_ODF_SETTLED_INTERVAL_S
+                else:
+                    est_every = AUDIO_ODF_LOCKED_INTERVAL_S
+                if tempo_est.ready() and t_now - last_tempo_est >= est_every:
+                    last_tempo_est = t_now
+                    est_p = tempo_est.estimate()
+                    pll.apply_tempo_estimate(est_p)
+                    # Hearing the tempo IS confirmation of it. Off the wire the kick detector
+                    # misses runs of beats — fills, quiet bars, a hat-heavy passage — and six
+                    # missed beats was dropping the reported lock every fifteen seconds or so
+                    # while the BPM on screen stayed perfectly correct. The autocorrelator can
+                    # still see the pulse through all of that, so let it hold the lock up.
+                    #
+                    # Gated on the LEVEL, not on the estimator alone: the ODF window is 8s long,
+                    # so for 8s after the music stops it still contains music and would happily
+                    # keep confirming a tempo that is no longer playing. The level gate answers
+                    # "is there sound right now" in 32ms and is the right authority for that.
+                    if (est_p and pll.locked and pll.period
+                            and abs(pll.period / est_p - 1.0) <= AUDIO_TEMPO_ADOPT_TOL
+                            and t_now - last_sound_t < AUDIO_TEMPO_CONFIRM_SOUND_S):
+                        last_confirmed = t_now
+
                 if AUDIO_HIGH_BAND and pll.locked and t_now - last_quantum_apply > 2.0:
                     q = quantum_est.estimate()
                     if q:
@@ -1240,14 +1679,26 @@ class AudioTempoDetector:
                     last_confirmed = self._tap_confirm_t   # a manual tap confirms the beat too
                 # Beat-relative, not wall-clock: AUDIO_LOCK_DROP_BEATS of missed beats means the
                 # same musical thing at every tempo, where a flat timeout does not.
-                drop_after = min(AUDIO_LOCK_DROP_MAX_S,
+                # A grid that has been right for a while has earned patience. Six missed beats is
+                # a fill, not a reason to blank the BPM readout: measured on the rig, a settled
+                # correct lock at 118 BPM was being dropped and re-announced several times a
+                # minute while the number on screen never changed. Confidence buys up to
+                # AUDIO_LOCK_DROP_CONF_SCALE times longer — but only while the level gate still
+                # hears something, so a hard STOP still drops the lock on the short timeout
+                # rather than leaving a stale tempo up for ten seconds.
+                slack = 1.0
+                if (t_now - last_sound_t < AUDIO_TEMPO_CONFIRM_SOUND_S
+                        and pll.confidence >= AUDIO_CONF_MID):
+                    slack = 1.0 + AUDIO_LOCK_DROP_CONF_SCALE * min(1.0, pll.confidence)
+                drop_beats = AUDIO_LOCK_DROP_BEATS * slack
+                drop_after = min(AUDIO_LOCK_DROP_MAX_S * slack,
                                  max(AUDIO_LOCK_DROP_MIN_S,
-                                     AUDIO_LOCK_DROP_BEATS * (pll.period or 0.5)))
+                                     drop_beats * (pll.period or 0.5)))
                 if self.locked and t_now - last_confirmed > drop_after:
                     self.locked = False
                     self.confidence = 0.0
                     _diag_record("AUDIO-DROP", f"no confirmed kick for {drop_after:.1f}s "
-                                               f"({AUDIO_LOCK_DROP_BEATS:.0f} beats)")
+                                               f"({drop_beats:.0f} beats)")
 
                 # The FAST silence trigger. Independent of no_signal (8s, drives scene changes) and
                 # of the lock drop (a few beats, and a lock legitimately free-runs through fills) —

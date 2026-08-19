@@ -12,3 +12,11 @@ settings.json
 *.mp3
 # Run artifacts from scratchpad/rig_loop_test.py
 scratchpad/loop_results_*.json
+# Decoded/decimated audio cached by scratchpad/tempo_lab.py — regenerated on demand from the
+# test files above, and just as large as they are.
+scratchpad/cache/
+# Intermediate plot labels. The two that document a change (plots/final, plots/before_after.png)
+# are committed; everything else is regenerable with `tempo_plot.py --out scratchpad/plots/<label>`.
+scratchpad/plots/*
+!scratchpad/plots/final/
+!scratchpad/plots/before_after.png
