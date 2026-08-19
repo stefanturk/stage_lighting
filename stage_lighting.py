@@ -15,6 +15,7 @@ import math
 import os
 import random
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -25,6 +26,10 @@ try:
     import webbrowser
 except ImportError:
     webbrowser = None
+try:
+    import ossaudiodev   # Linux-only stdlib OSS capture — the router's vendor package feed has
+except ImportError:      # no arecord/alsa-utils build for its target, so audio capture goes
+    ossaudiodev = None   # straight through /dev/dsp instead of shelling out. Absent on macOS.
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -134,7 +139,13 @@ AUDIO_NO_SIGNAL_S = 8.0        # no onset heard at all this long -> genuinely si
 AUDIO_CONF_HIGH = 0.7          # confidence at/above this -> Beat Light flashes every beat
 AUDIO_CONF_MID = 0.5           # at/above this (below HIGH) -> every other beat (the old default)
 AUDIO_CONF_LOW = 0.2           # at/above this (below MID) -> every 4th beat; below this -> no flash
-AUDIO_CAPTURE_CHUNK = 256      # frames per arecord read
+AUDIO_CAPTURE_CHUNK = 256      # frames per /dev/dsp read
+AUDIO_DSP_DEVICE = "/dev/dsp"  # OSS-compat node created by kmod-usb-audio + snd_pcm_oss
+AUDIO_MIC_GAIN = 8             # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
+                                # against a line-level aux source on the Sabrent adapter: the
+                                # OSS default (0, i.e. muted) hears nothing, and typical "loud mic"
+                                # gains like 90 clip a line-level signal solid at full-scale. 8
+                                # gave a clean ~3.5k-14.5k peak swing (of 32767) with zero clipping.
 
 
 class _OnePole:
@@ -397,10 +408,19 @@ class AudioTempoDetector:
 
     def stop(self):
         self._enabled = False
-        proc = self._proc
-        if proc is not None:
+        thread = self._thread
+        if thread is not None:
+            # Wait for the capture loop's select-timeout poll (see _capture_loop) to notice
+            # _enabled=False and release /dev/dsp itself. Closing the device from here instead
+            # doesn't reliably unblock a concurrent blocking read() in the capture thread, and
+            # OSS capture devices are exclusive-open — a start() right after this would race a
+            # still-live old thread for the device and silently fail to capture (the bug this
+            # replaced: toggling audio tempo off then back on left it dead until a full restart).
+            thread.join(timeout=2.0)
+        dsp = self._proc
+        if dsp is not None:
             try:
-                proc.terminate()
+                dsp.close()
             except OSError:
                 pass
         self.locked = False
@@ -409,17 +429,12 @@ class AudioTempoDetector:
         self.tap.clear_external_bpm()
 
     def _find_device(self):
-        """Auto-detect the USB audio dongle's ALSA device from `arecord -l` (no config needed
-        when it's the only USB audio device present — the common case for this rig)."""
-        if self.device:
-            return self.device
-        try:
-            out = subprocess.run(["arecord", "-l"], capture_output=True, text=True,
-                                  timeout=3).stdout
-        except (OSError, subprocess.TimeoutExpired):
+        """Detect whether the USB audio dongle's OSS-compat /dev/dsp node is present (created by
+        kmod-usb-audio + snd_pcm_oss once the dongle is plugged in)."""
+        if ossaudiodev is None:
             return None
-        m = re.search(r"card (\d+):.*USB Audio", out) or re.search(r"card (\d+):", out)
-        return f"plughw:{m.group(1)},0" if m else None
+        device = self.device or AUDIO_DSP_DEVICE
+        return device if os.path.exists(device) else None
 
     def _run(self):
         while self._enabled:
@@ -440,12 +455,19 @@ class AudioTempoDetector:
                 time.sleep(3)   # dongle may have been unplugged/replugged — keep retrying
 
     def _capture_loop(self, device):
-        proc = subprocess.Popen(
-            ["arecord", "-D", device, "-f", "S16_LE", "-r", str(AUDIO_SAMPLE_RATE),
-             "-c", "1", "-t", "raw"],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self._proc = proc
+        dsp = ossaudiodev.open(device, "r")
+        self._proc = dsp
         try:
+            dsp.setfmt(ossaudiodev.AFMT_S16_LE)
+            dsp.channels(1)
+            dsp.speed(AUDIO_SAMPLE_RATE)
+            try:
+                mixer = ossaudiodev.openmixer()
+                mixer.set(ossaudiodev.SOUND_MIXER_MIC, (AUDIO_MIC_GAIN, AUDIO_MIC_GAIN))
+                mixer.close()
+            except OSError:
+                pass   # some dongles have no MIC mixer control — capture still works either way
+
             kick_filt = _BandFilter(AUDIO_SAMPLE_RATE, "lp")
             high_filt = _BandFilter(AUDIO_SAMPLE_RATE, "hp")
             kick_onset = _OnsetDetector(AUDIO_SAMPLE_RATE, AUDIO_KICK_REFRACTORY_S)
@@ -459,9 +481,15 @@ class AudioTempoDetector:
             last_quantum_apply = 0.0
             chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
             while self._enabled:
-                raw = proc.stdout.read(chunk_bytes)
+                # Poll with a timeout instead of a bare blocking read, so this loop notices
+                # _enabled going False (set by stop()) within half a second even during genuine
+                # silence, rather than sitting in read() until the next sample arrives.
+                ready, _, _ = select.select([dsp], [], [], 0.5)
+                if not ready:
+                    continue
+                raw = dsp.read(chunk_bytes)
                 if not raw:
-                    break   # arecord exited (device unplugged / error)
+                    break   # device closed/unplugged
                 buf = array.array("h")
                 buf.frombytes(raw[: len(raw) - (len(raw) % 2)])
                 for s in buf:
@@ -506,8 +534,7 @@ class AudioTempoDetector:
         finally:
             self._proc = None
             try:
-                proc.terminate()
-                proc.wait(timeout=2)
+                dsp.close()
             except Exception:
                 pass
 
@@ -8963,6 +8990,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "tempo_source": engine.tempo_source,
                     "audio_lock": engine.audio_tempo.locked,
                     "audio_confidence": round(engine.audio_tempo.confidence, 3),
+                    "audio_no_signal": engine.audio_tempo.no_signal,
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
                     "silence_fallback_enabled": engine.silence_fallback_enabled,

@@ -244,8 +244,8 @@
       color: #999;
       margin-left: 2px;
     }
-    /* Audio tempo toggle: small, sits between the BPM readout and TAP. Grey = off, amber
-       (pulsing) = on but not locked yet, green = locked and driving the BPM. */
+    /* Audio tempo toggle: small, sits between the BPM readout and TAP. Grey = off, purple =
+       on but not locked yet, green = locked and driving the BPM, red = no signal at all. */
     .audio-tempo-block {
       display: flex;
       flex-direction: column;
@@ -289,6 +289,14 @@
     }
     .audio-tempo-block.locked .audio-tempo-toggle input:checked + .audio-tempo-slider::before {
       background: #44e07a;
+    }
+    /* No signal at all (not just unlocked) — distinct from purple "on, listening" so a dead mic
+       input reads differently from a track that just hasn't given up a clean beat yet. */
+    .audio-tempo-block.no-signal .audio-tempo-toggle input:checked + .audio-tempo-slider {
+      background: #3a1a1a; border-color: #8a2a2a;
+    }
+    .audio-tempo-block.no-signal .audio-tempo-toggle input:checked + .audio-tempo-slider::before {
+      background: #e0444a;
     }
     .audio-tempo-label {
       font-size: 6px;
@@ -2428,6 +2436,10 @@
       audioConfidence = data.audio_confidence;
       _updateBeatLightColor();
     }
+    if (data.audio_no_signal !== undefined) {
+      audioNoSignal = !!data.audio_no_signal;
+      document.getElementById('audio-tempo-block')?.classList.toggle('no-signal', audioNoSignal);
+    }
     if (data.pulse_enabled !== undefined && data.pulse_enabled !== pulseEnabled) {
       pulseEnabled = data.pulse_enabled;
       const p = document.getElementById('pulse-toggle');
@@ -2828,6 +2840,7 @@
   let tempoSource = 'manual';   // mirrors the server's tempo_source (synced in applyState)
   let audioLocked = false;      // mirrors the server's audio_lock — true greys out manual TAP
   let audioConfidence = 0;      // mirrors the server's audio_confidence (0-1, synced in applyState)
+  let audioNoSignal = false;    // mirrors the server's audio_no_signal — no onsets heard at all
 
   // Same tiers as AUDIO_CONF_LOW/AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in
   // sync if those change.
@@ -2852,7 +2865,9 @@
     tempoSource = on ? 'audio' : 'manual';
     document.getElementById('audio-tempo-toggle').checked = on;
     document.getElementById('audio-tempo-block')?.classList.remove('locked');
+    document.getElementById('audio-tempo-block')?.classList.remove('no-signal');
     audioLocked = false;   // turning it off (or re-arming) always drops any prior lock immediately
+    audioNoSignal = false;
     document.getElementById('tap-btn')?.classList.remove('auto-locked');
     // "On Silence" only means anything with Auto Tap driving tempo — grey it out otherwise.
     document.getElementById('silence-fallback-block')?.classList.toggle('disabled', !on);
