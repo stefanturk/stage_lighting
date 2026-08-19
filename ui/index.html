@@ -50,10 +50,12 @@
       touch-action: pan-x pan-y;
     }
 
-    /* ── Top bar: Map left, Tap right ── */
+    /* ── Bottom bar: Map/SNR/Auto Scene left, Tap group right ── */
     .top-bar {
       display: flex;
-      align-items: flex-start;
+      /* Centred, not top-aligned: the left group is two rows tall now that Auto Scene sits under
+         Map/SNR, and top-aligning left the toggle dangling below an otherwise single-row bar. */
+      align-items: center;
       justify-content: space-between;
       gap: 12px;
       width: 100%;
@@ -799,8 +801,16 @@
     .sb-pair.col { flex-direction: column; }
     .sb-pair:has(.sb.active) { border-color: #fff; box-shadow: 0 0 0 3px #fff, 0 0 18px 5px rgba(255,255,255,0.75); }
     .sb-pair .sb { border-radius: 0; border: none; flex: 1; min-width: 0; }
-    .sb-pair.col .sb { padding: 4px 4px; gap: 2px; }
-    .sb-pair.col .mini-stage { margin-bottom: 1px; transform: scale(0.85); transform-origin: center top; }
+    .sb-pair.col .sb { padding: 2px 4px; gap: 1px; }
+    /* Stacked pairs get ~32px per half (a 72px cell minus borders/gap), so the diagram has to
+       shrink for REAL — the scale() transform this used to use shrinks the pixels but not the
+       layout box, which left the content 6px taller than its half and clipped the lower label. */
+    .sb-pair.col .mini-stage { margin-bottom: 1px; gap: 1px; }
+    .sb-pair.col .md { width: 5px; height: 5px; }
+    .sb-pair.col .mini-row { gap: 2px; }
+    /* Two-word labels ("Center Front") wrapped to a second line and got clipped by the half-cell.
+       Tighter tracking keeps the longest of them on one line inside a 82px column. */
+    .sb-pair.col .sb > span:not(.icon) { font-size: 7px; letter-spacing: 0.8px; white-space: nowrap; }
     .s-split    { background: linear-gradient(90deg, #131b30 50%, #8a7038 50%); border-color: #1a1a1a; color: #aaa; }
     .s-rainbow  { background: linear-gradient(135deg, #ff0000 0%, #ffaa00 25%, #00ff00 50%, #00ccff 75%, #cc00ff 100%); color: #ddd; text-shadow: 0 0 4px #000; }
     .s-checkers { background: linear-gradient(135deg, #8a8a8a 50%, #4a2020 50%); color: #bbb; }
@@ -828,7 +838,7 @@
       display: flex;
       flex-direction: column;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       flex-shrink: 0;
     }
     .map-group {

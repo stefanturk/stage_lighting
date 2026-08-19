@@ -210,13 +210,19 @@ AUDIO_NO_SIGNAL_S = 8.0        # no sound at all this long -> genuinely silent, 
                                # Deliberately SLOW: this drives scene changes (the Auto Dim
                                # fallback), which must not chatter. The fast "stop the beat light
                                # now" trigger is AUDIO_AUDIBLE_HOLD_S below, not this.
-AUDIO_AUDIBLE_HOLD_S = 0.35    # nothing above the level gate for this long -> .audible goes False.
-                               # This is the dedicated "the music just stopped" trigger: Beat Light
-                               # goes dark within ~a third of a second of a track ending or being
-                               # paused, instead of riding the free-running grid for the seconds
-                               # that LOCK_DROP/NO_SIGNAL take. Long enough to sit through the gap
-                               # between two kicks at any tempo (a 220 BPM beat is 0.27s), short
-                               # enough that a human reads it as immediate.
+AUDIO_AUDIBLE_HOLD_S = 0.35    # nothing above the level gate for at least this long -> .audible
+AUDIO_AUDIBLE_HOLD_BEATS = 2.0 # goes False. The dedicated "the music just stopped" trigger: Beat
+AUDIO_AUDIBLE_HOLD_MAX_S = 2.0 # Light goes dark in well under a second instead of riding the
+                               # free-running grid for the seconds LOCK_DROP/NO_SIGNAL take.
+                               #
+                               # Beat-relative, for the same reason the lock drop is — but here the
+                               # reason is sharper. The input may well be an isolated kick+snare
+                               # send off a mixer, which is MOSTLY SILENCE by construction: the
+                               # level collapses between hits, and a half-time backbeat at 80 BPM
+                               # puts them 1.5s apart. A flat sub-second hold strobes Beat Light on
+                               # and off between drum hits on exactly the cleanest signal we can be
+                               # given. Two beats sits through any normal gap; the MAX clamp keeps
+                               # a very slow tempo from making "immediate" mean two seconds.
 AUDIO_SOUND_FLOOR = 200        # raw |sample| above this = "something is playing" (of 32767). The
                                # ABSOLUTE half of the level gate — deliberately far below anything
                                # the onset detectors would trigger on, since "I hear noise but can't
@@ -943,7 +949,10 @@ class AudioTempoDetector:
                 # of the lock drop (a few beats, and a lock legitimately free-runs through fills) —
                 # this one exists purely so Beat Light stops within a third of a second of the music
                 # stopping, which no timeout on the musical timescale can do.
-                audible = t_now - last_sound_t < AUDIO_AUDIBLE_HOLD_S
+                hold = min(AUDIO_AUDIBLE_HOLD_MAX_S,
+                           max(AUDIO_AUDIBLE_HOLD_S,
+                               AUDIO_AUDIBLE_HOLD_BEATS * (pll.period or 0.5)))
+                audible = t_now - last_sound_t < hold
                 if audible != self.audible:
                     self.audible = audible
 
