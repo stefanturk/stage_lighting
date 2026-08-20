@@ -23,6 +23,7 @@ import socket
 import subprocess
 import sys
 import threading
+import traceback
 import time
 try:
     import webbrowser
@@ -5883,6 +5884,9 @@ class SceneEngine:
     # "Hard" mode: no decay ramp at all, just the old uncapped scale-to-255 peak held briefly then
     # released. 40ms is long enough for the UDP packet to land and the bulb to visibly register
     # full brightness, short enough to still read as an instant strobe rather than a held flash.
+    # How old the snare anchor may be and still be used to choose which beat to flash on. Beyond
+    # this the grid it was measured against has probably been re-based (see _pulse_phase).
+    PULSE_ANCHOR_MAX_AGE_S = 4.0
     PULSE_HARD_HOLD_S = 0.04
     # Bulbs need markedly longer than strips: a bulb only visibly reaches a value if it's HELD
     # there a while, so the strip-length hold reads weak on them. 5x, clamped per beat to
@@ -6353,11 +6357,33 @@ class SceneEngine:
         """
         if stride <= 1 or self.tempo_source != "audio":
             return 0
+        # No pattern, no slot. _SnarePattern reports period 1 for "no opinion", and in that case
+        # the stride came from the confidence tiers, not from the drums — so there is no snare slot
+        # to honour and the residue must be 0 (today's behaviour, flash on the plain beat).
+        # Reading the anchor anyway returns a residue derived from a beat the detector never
+        # claimed was a snare, and `bi % stride` then waits for a beat that need never come round.
+        if self.audio_tempo.snare_period <= 1:
+            return 0
         anchor = self.audio_tempo.snare_anchor_t
         if not anchor:
             return 0
         beat_s = max(0.05, self.tap.beat_seconds)
         ref = self.phase_origin - self.beat_latency
+        # The residue is only meaningful if `ref` is the SAME grid the anchor was measured
+        # against. phase_origin is re-based whenever the tempo moves (measured live: jumps of
+        # +19.4s, +6.0s and -103.8s inside a single minute while the PLL was settling), and an
+        # anchor timed against the old origin produces a residue against the new one that is
+        # essentially arbitrary and different every beat. `bi % stride == phase` then has no
+        # reason to ever come true — which is exactly what happened: Beat Light stopped firing
+        # entirely, not rarely, from the commit that introduced this.
+        #
+        # So the anchor has to be RECENT relative to the grid it is being read against. Stale, and
+        # we fall back to residue 0 — today's behaviour, the light on the plain beat — because a
+        # Beat Light that flashes on the wrong beat is a bad night and one that never flashes at
+        # all is a broken feature.
+        age = time.time() - anchor
+        if not (-beat_s <= age <= self.PULSE_ANCHOR_MAX_AGE_S):
+            return 0
         return int(math.floor((anchor - ref) / beat_s)) % stride
 
     def _beat_pulse_loop(self):
@@ -6376,7 +6402,15 @@ class SceneEngine:
         # Beat index "reverse" style's build-up is currently aimed at — armed once per beat, same
         # idea as soft_rise_armed_bi.
         reverse_build_armed_bi = None
+        # This loop drives BOTH Beat Light and Auto Dim. It is a daemon thread started once for the
+        # server's lifetime, so ONE unhandled exception silently ends both features for good — and
+        # /state keeps reporting pulse_enabled, lock and confidence as if all were well, because
+        # those are written by other threads. That is exactly how this hid: Beat Light never fired
+        # a single time and Auto Dim never parked the stage, with every gate in /state healthy.
+        # A crash here must be loud and must not be fatal.
+        fail_logged = False
         while True:
+          try:
             beat_s = max(0.05, self.tap.beat_seconds)
             bi = self._beat_index(beat_s)
             audio_active = self.tempo_source == "audio"
@@ -6446,7 +6480,7 @@ class SceneEngine:
                 if should_fire:
                     _diag_record("PULSE", f"bi={bi} stride={stride} "
                                           f"phase={self._pulse_phase(stride)} "
-                                          f"style={self.pulse_style} bpm={self.bpm:.2f}",
+                                          f"style={self.pulse_style} beat_s={beat_s:.3f}",
                                  data={"bi": bi, "stride": stride,
                                        "phase": self._pulse_phase(stride)},
                                  to_disk=False)
@@ -6473,6 +6507,12 @@ class SceneEngine:
                 elif should_fire:
                     self._fire_pulse_flash(bi if self.pulse_style == "soft" else None)
             time.sleep(0.02)
+          except Exception as e:
+            if not fail_logged:
+                fail_logged = True
+                _diag_record("PULSE-ERR", f"{type(e).__name__}: {e} | "
+                                          + traceback.format_exc().replace(chr(10), " ~ ")[-700:])
+            time.sleep(0.2)
 
     def set_scene(self, name, instant=False, reason="?"):
         with self._scene_lock:
