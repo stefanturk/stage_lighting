@@ -496,7 +496,7 @@ AUDIO_AUDIBLE_HOLD_MAX_S = 2.0 # Light goes dark in well under a second instead 
                                # and off between drum hits on exactly the cleanest signal we can be
                                # given. Two beats sits through any normal gap; the MAX clamp keeps
                                # a very slow tempo from making "immediate" mean two seconds.
-AUDIO_SOUND_FLOOR = 2000       # raw |sample| above this = "something is playing" (of 32767). The
+AUDIO_SOUND_FLOOR = 5000       # raw |sample| above this = "something is playing" (of 32767). The
                                # ABSOLUTE half of the level gate — its real job is the
                                # dead-mic/unplugged case; see AUDIO_SILENCE_REL for the half that
                                # actually catches a stop in a loud room.
@@ -510,16 +510,28 @@ AUDIO_SOUND_FLOOR = 2000       # raw |sample| above this = "something is playing
                                #
                                # Four orders of magnitude apart, so the old 200 was not "low", it
                                # was inside the noise: sticks on a rim, a chair, a hand on a head
-                               # all land at 160-320 and flipped the toggle red->purple. 2000 sits
-                               # 3x above the loudest stray (a cymbal decay tail) and 7x below the
-                               # median hit.
+                               # all land at 160-320 and flipped the toggle red->purple.
                                #
-                               # The one measurement NOT covered: deliberately soft playing peaked
-                               # at ~2400 in an earlier 20s take, which is right on top of this. If
-                               # brushes/ghost notes ever read as silence, that is this constant,
-                               # and the fix is a quiet-playing capture to set it from rather than
-                               # a guess. Note "unlocked" still reads purple, not red, for anything
-                               # above the gate the PLL can't find a beat in.
+                               # Set at 5000 rather than the 2000 the numbers above alone would
+                               # suggest, because the gate only has to be cleared ONCE to call the
+                               # room live, and a stage carrying bass and the rest of a band is far
+                               # louder than the solo kit measured here. Deliberately soft solo
+                               # playing was captured separately at peak 5100-13400, p50 ~5300 —
+                               # i.e. this floor sits right at the MEDIAN of soft solo drumming.
+                               # It still clears, because no_signal needs ~8 consecutive beats
+                               # with nothing above the gate and the peaks stay well over it, but
+                               # the margin is thin and deliberately so.
+                               #
+                               # WHAT TO WATCH, since this is the sharp edge: the gate is
+                               # max(this, loud_ema * AUDIO_SILENCE_REL), so at gig volume the
+                               # relative half computes to ~800 and THIS constant is what is
+                               # actually in force. A genuinely quiet passage mid-song — a
+                               # breakdown, an intro — is therefore the failure case: hold it
+                               # under 5000 for eight beats and Auto Dim will park the stage on
+                               # Pulse mid-song. If that ever happens, this constant is the cause
+                               # and 2000 is the measured fallback. Note "unlocked" still reads
+                               # purple, not red, for anything above the gate the PLL can't find a
+                               # beat in.
 AUDIO_SILENCE_REL = 0.06       # ...and the RELATIVE half: a chunk also has to clear this fraction
                                # (~-24dB) of the recent music level to count as sound. A fixed
                                # absolute floor cannot detect "the music stopped" at gig volume —
@@ -4167,6 +4179,14 @@ class SceneEngine:
         self._pulse_fallback_active = False
         # Stride tier hysteresis for Beat Light — see _pulse_stride.
         self._pulse_fast_tier = False
+        # Whether Beat Light would flash AT ALL right now, and a monotonic count of flashes that
+        # have actually happened. Both are published in /state: the UI cannot re-derive either one,
+        # because the stride/phase decision lives here (see _pulse_stride, _pulse_phase) and
+        # depends on lock, audibility, confidence, the snare period, the current scene and Auto
+        # Dim. A browser animating its own guess of the beat grid would drift away from what the
+        # lamps are really doing, which is exactly the thing worth being able to see.
+        self._pulse_firing = False
+        self._pulse_fire_seq = 0
         # "On Silence": when the room goes genuinely quiet (nothing above the level gate for
         # AUDIO_NO_SIGNAL_S, a coarser/slower signal than plain lock loss) on a mic that has
         # actually heard something at some point (audio_tempo.heard_sound_ever — the honest "this
@@ -6523,13 +6543,23 @@ class SceneEngine:
             if bi != last_beat:
                 last_beat = bi
                 stride = self._pulse_stride(audio_active)
-                # bi is the absolute beat-grid index, so this stays in sync with the grid
-                # regardless of when Beat Light was toggled on/off or the stride changed.
+                # Split into "is Beat Light live at all" and "is THIS the beat". The first half is
+                # what the toggle reports (see _pulse_firing above): the whole gate minus the
+                # per-beat phase test. bi is the absolute beat-grid index, so this stays in sync
+                # with the grid regardless of when Beat Light was toggled on/off or the stride
+                # changed. Evaluated once per beat, so `firing` can be at most one beat stale; bi
+                # keeps advancing on the free-running grid even in silence, so it always catches up
+                # rather than latching. `firing` is tested FIRST so a 0 stride short-circuits
+                # before `bi % stride` can divide by zero.
+                #
                 # Strobe's own flash already conflicts visually with Beat Light's — skip firing
                 # while it's current (not a full disable: resumes instantly on any other scene).
-                should_fire = (stride and bi % stride == self._pulse_phase(stride)
-                               and self.current not in ("off", "strobe")
-                               and self.pulse_enabled and not silent)
+                firing = (bool(stride) and self.pulse_enabled and not silent
+                          and self.current not in ("off", "strobe"))
+                self._pulse_firing = firing
+                should_fire = firing and bi % stride == self._pulse_phase(stride)
+                if should_fire:
+                    self._pulse_fire_seq += 1
                 # When the light ACTUALLY fires, stamped on the same clock the audio is. This is
                 # the only measurement that can tell "the detector found the right snare" from
                 # "the light landed on it" — the two are different claims and only the second one
@@ -10915,6 +10945,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "audio_level": round(engine.audio_tempo.level, 4),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
+                    # On but NOT flashing is a real, common state (no lock, nothing audible,
+                    # confidence under AUDIO_CONF_FLASH_MIN, Auto Dim parked, scene is off/strobe)
+                    # and it used to be indistinguishable in the UI from on-and-flashing. The
+                    # counter ticks once per actual flash, so the toggle can blink in step with the
+                    # lamps instead of with a guess at the grid.
+                    "pulse_firing": engine._pulse_firing,
+                    "pulse_fire_seq": engine._pulse_fire_seq,
                     "silence_fallback_enabled": engine.silence_fallback_enabled,
                     "silence_active": engine._pulse_fallback_active,
                     "snare_period": engine.audio_tempo.snare_period,
