@@ -361,6 +361,31 @@ AUDIO_PLL_TAP_SEED_CONF = 0.5   # confidence a manual-tap seed starts at (see se
                                 # well clear of the low/mid tiers, but below AUDIO_CONF_HIGH so
                                 # the double-rate Beat Light still has to be earned by real kicks
                                 # agreeing with the tapped grid
+AUDIO_PLL_TAP_OCTAVE_TOL = 0.12  # how near an exact power of two a candidate tempo must sit before
+                                # a manual tap is allowed to fold it. The point of tapping is to
+                                # hand the rig the OCTAVE it cannot work out for itself, so while
+                                # a tap is in force a candidate that is 2x or 0.5x the tapped
+                                # tempo is adopted at the TAPPED octave (see
+                                # _BeatPLL._fold_to_tap_octave) rather than rejected: an estimator
+                                # insisting on 164 against a tapped 82 gets adopted AS 82, so its
+                                # finer tempo tracking is kept and only the octave jump is
+                                # forbidden. Rejecting instead would freeze the tempo, trading an
+                                # octave error for a slow-motion phase error as the drummer drifts.
+                                #
+                                # Deliberately NOT a wide "stay near the tapped tempo" band. A
+                                # sqrt(2) band would fold anything up to 41% away and so would
+                                # pin the rig to the old tempo through a whole next song — it
+                                # breaks the stale-tap-yields-to-the-music cases in
+                                # tempo_pll_tests.py, which are real (tap 90, band actually
+                                # playing 143). Only near-exact octave relationships are folded,
+                                # because that is the specific error a human tap is qualified to
+                                # settle. 0.12 is loose for what it has to catch — the estimator's
+                                # octave errors are structurally exact 2x, not approximate — and
+                                # tight enough that the nearest real case (140 tapped against 88
+                                # playing, a ratio of 1.59) is 20% off an octave and passes
+                                # through untouched.
+AUDIO_PLL_TAP_OCTAVE_MAX = 2     # largest fold, in octaves. Beyond 4x/0.25x a disagreement is not
+                                # an octave error, it is a different piece of music.
 # Bootstrap: how many onsets to gather before proposing a period, and how the candidates are
 # scored. MIN=8 costs ~3.5s at a typical onset rate before the first lock, and buys a window big
 # enough that a wrong candidate cannot explain it by luck; the old 4-onset median could be
@@ -1074,6 +1099,11 @@ class _BeatPLL:
         # True while the current lock came from a manual TAP rather than from bootstrapping on
         # kicks — see seed_from_tap and the off-beat grace in update_kick.
         self.tap_seeded = False
+        # The period the operator actually tapped, kept as the FIXED anchor of the octave lock for
+        # as long as tap_seeded holds. Deliberately not re-centred on each adopted tempo: fine
+        # tempo drift is adopted freely, so re-centring would let the anchor walk with it and a
+        # genuine 2x would eventually stop looking like one — the exact thing this exists to catch.
+        self.tap_period = None
         # Latest period from _TempoEstimator, plus the running argument between it and a locked
         # grid. See apply_tempo_estimate.
         self.hint_period = None
@@ -1167,6 +1197,34 @@ class _BeatPLL:
             cos_sum += math.cos(ang)
         return math.atan2(sin_sum, cos_sum) / (2.0 * math.pi) * p
 
+    def _fold_to_tap_octave(self, period):
+        """Map `period` back to the octave the operator tapped, when — and only when — it sits
+        near an exact power of two away from it.
+
+        A no-op unless a tap is currently in force. See AUDIO_PLL_TAP_OCTAVE_TOL for why this
+        folds rather than rejects, and why the test is "near an octave" rather than "near the
+        tapped tempo"."""
+        if not (self.tap_seeded and self.tap_period and period):
+            return period
+        ratio = period / self.tap_period
+        k = round(math.log2(ratio))
+        if k == 0 or abs(k) > AUDIO_PLL_TAP_OCTAVE_MAX:
+            return period
+        # Is it really an octave, or just a tempo that happens to be a long way off? Judged on how
+        # near ratio sits to 2**k, so an unrelated tempo falls through untouched and the tap is
+        # still allowed to go stale against genuinely different music.
+        if abs(ratio / (2.0 ** k) - 1.0) > AUDIO_PLL_TAP_OCTAVE_TOL:
+            return period
+        return period / (2.0 ** k)
+
+    def release_tap_octave(self, why):
+        """Drop the octave lock. Called when the room goes properly silent — the operator's tap
+        described the song that just ended, and the next one may be in any octave."""
+        if self.tap_seeded or self.tap_period:
+            self.tap_seeded = False
+            self.tap_period = None
+            _diag_record("AUDIO-TAP", f"octave lock released ({why})")
+
     def apply_tempo_estimate(self, period):
         """Take the envelope autocorrelator's answer (see _TempoEstimator).
 
@@ -1191,6 +1249,10 @@ class _BeatPLL:
             return
         if not (prev and abs(prev / period - 1.0) <= AUDIO_TEMPO_ADOPT_TOL):
             return
+        # Fold BEFORE hint_period is stored, so every consumer of the estimator's answer — the
+        # adoption vote below, _bootstrap's hint path, and the phase-not-tempo re-anchor in
+        # update_kick — sees one already-in-octave number rather than each having to fold its own.
+        period = self._fold_to_tap_octave(period)
         self.hint_period = period
         if not self.locked or not self.period:
             # Deliberately do NOT reset the vote here. A grid on the wrong tempo drops in and out
@@ -1221,7 +1283,10 @@ class _BeatPLL:
         self.offbeat_rejects.clear()
         self.bpm_hist.clear()
         self.grid_kicks = 0
-        self.tap_seeded = False
+        # tap_seeded deliberately SURVIVES. `period` was folded into the tapped octave on the way
+        # in, so this regrid is a refinement within the octave the operator asked for, not a
+        # departure from it — and clearing the flag here is what used to make a tap a one-shot
+        # hint: the first regrid spent the protection and every later doubling was unopposed.
         _diag_record("AUDIO-TEMPO", f"regrid {old:.1f} -> {60.0 / period:.1f} BPM")
 
     def _bootstrap(self, t):
@@ -1250,7 +1315,9 @@ class _BeatPLL:
         # take it and use the onsets only for PHASE. The scoring below is kept as the fallback for
         # the first few seconds, before the ODF window has filled.
         if self.hint_period:
-            p = self.hint_period
+            # Folded defensively: apply_tempo_estimate already folds what it stores, but a hint
+            # banked BEFORE the tap would otherwise re-lock the old octave.
+            p = self._fold_to_tap_octave(self.hint_period)
             phase = self._anchor_phase(p, self.pending)
             best_score = 0.0
             for ot in self.pending:
@@ -1330,6 +1397,10 @@ class _BeatPLL:
                 best, best_score, best_offset = p, score, offset
 
         if best and best_score >= AUDIO_PLL_BOOTSTRAP_MIN_SCORE * len(self.pending):
+            # best_offset is a grid point of `best`; folding by a factor of two keeps it one
+            # (doubling selects a subset of the same lines, halving interleaves extra ones), so
+            # the phase anchoring below stays valid without re-deriving the offset.
+            best = self._fold_to_tap_octave(best)
             self.period = best
             # Anchor the phase to a grid point NEAR the most recent onset, not to the raw offset
             # (which sits near t=0). update_kick measures (t - phase) % period, so a phase left
@@ -1418,7 +1489,10 @@ class _BeatPLL:
                     self.offbeat_rejects.clear()
                     return False
                 self.locked = False
-                self.tap_seeded = False   # this grid is being abandoned; so is its tap protection
+                # The GRID is being abandoned; the tapped OCTAVE is not. _bootstrap folds whatever
+                # it settles on, so the re-lock lands back in the octave the operator asked for
+                # rather than on the half-time reading that caused this abandon in the first place
+                # — which is precisely the case a human tap exists to settle.
                 self.pending = [t]
                 self.accept_count = 0
                 self.grid_kicks = 0
@@ -1476,6 +1550,7 @@ class _BeatPLL:
         self.period = 60.0 / bpm
         self.locked = True
         self.tap_seeded = True
+        self.tap_period = self.period
         # A tap asserts a tempo; it has not yet been confirmed by a single kick. Reset the
         # earned-evidence counter so the new grid must prove itself before it gets inertia.
         self.grid_kicks = 0
@@ -2164,6 +2239,12 @@ class AudioTempoDetector:
                                       AUDIO_NO_SIGNAL_BEATS * (pll.period or 0.5)))
                 if not self.no_signal and t_now - last_sound_t > quiet_after:
                     self.no_signal = True
+                    # The one release condition for the tap octave lock, alongside a fresh tap.
+                    # "Until the next tap or complete silence" is the operator-facing rule, and
+                    # this flag is the rig's existing definition of the room having actually
+                    # stopped — the same one Auto Dim rides on. A lock drop or a quiet fill
+                    # deliberately does NOT release it; those are the moments the lock is for.
+                    pll.release_tap_octave("silence")
                     _diag_record("AUDIO-SILENCE",
                                  f"no sound for {quiet_after:.1f}s (gate={gate:.0f} "
                                  f"peak={peak} loud_ema={loud_ema:.0f})")
