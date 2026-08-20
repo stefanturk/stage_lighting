@@ -576,9 +576,31 @@ AUDIO_SIGNAL_RECHECK_S = 30.0  # once no_signal has held this long, re-apply the
 AUDIO_LEVEL_LOG_S = 20.0       # AUDIO-LEVEL diag cadence (0 disables). The only window into what
                                # the mic is actually hearing — without it, "gain collapsed", "floor
                                # too high" and "capture reading zeros" are indistinguishable.
-AUDIO_DIM_ENTER_S = 2.0        # no_signal must hold this long before Auto Dim parks on Pulse...
-AUDIO_DIM_EXIT_S = 1.0         # ...and sound must hold this long before it leaves. Debounce, so a
-                               # single chunk hovering at the gate can't drive a scene change.
+# Auto Dim's own silence clock. It used to ride `no_signal` (4-8s) plus a 2s debounce, so the
+# stage took 6-10s to park on Pulse — long enough that the dim trailed the end of a song instead of
+# marking it, and far too slow to catch a mid-song break at all. `no_signal` has four other
+# consumers (the tap-octave release, the capture self-heal, /state, the UI toggle colour) and is
+# deliberately slow for them, so Auto Dim reads the raw number instead: AudioTempoDetector.silent_for,
+# seconds since anything last cleared the level gate.
+#
+# TWO thresholds, not one, with a dead band between them. The state machine in _beat_pulse_loop has
+# THREE states on purpose — "not quiet" is NOT the same claim as "sound came back", and conflating
+# them made the rig light itself up in a dead room every 60s when the capture self-heal reset
+# heard_sound_ever. Each timer advances only on positive evidence of its OWN state; in the band
+# between these two, both hold where they are.
+AUDIO_DIM_QUIET_S = 0.6        # silence at least this long is positive evidence of QUIET...
+AUDIO_DIM_SOUND_S = 0.25       # ...and silence shorter than this is positive evidence of SOUND.
+AUDIO_DIM_ENTER_S = 0.9        # quiet must then hold this long before Auto Dim parks on Pulse
+                               # (~1.5s door to door)...
+AUDIO_DIM_EXIT_S = 0.4         # ...and sound must hold this long before it leaves (~0.65s).
+                               # Debounce, so a single chunk hovering at the gate can't drive a
+                               # scene change.
+                               #
+                               # At 1.5s a one-bar stop-hit at 120 BPM (2.0s) WILL dip the stage to
+                               # Pulse and back. That is intended — coming down to Pulse for a
+                               # break and jumping to a new scene on the way out is the effect
+                               # being bought here — but it is the sharp edge, and ENTER_S is the
+                               # single knob if the room says otherwise.
 AUDIO_CLOCK_SLEW = 0.02        # per-chunk fraction of clock skew corrected (~1.6s time constant)
 AUDIO_CLOCK_RESYNC_S = 1.0     # skew beyond this is a real gap in the audio -> jump, don't slew
 AUDIO_CLOCK_LOG_S = 60.0       # AUDIO-CLOCK diag cadence (0 disables). Worth keeping on: a
@@ -639,17 +661,40 @@ AUDIO_SNARE_HOLD_S = 2.0       # snare bins kept, must comfortably exceed AUDIO_
 AUDIO_ALIGN_MIN_ERR_S = 0.015  # ignore residuals under this — below the room's own latency spread
 AUDIO_ALIGN_INTERVAL_S = 3.0   # at most one correction this often
 
-AUDIO_CONF_HIGH = 0.7          # confidence at/above this -> Beat Light flashes twice as often
-AUDIO_CONF_HIGH_DROP = 0.6     # ...and back to the slower cadence only below THIS. Hysteresis: one
-                               # bench track steadies at 0.71, right on the 0.7 boundary, so without
-                               # a gap the stride would visibly flicker between every-2nd and
-                               # every-4th beat for a whole song.
+AUDIO_CONF_HIGH = 0.8          # confidence at/above this -> Beat Light flashes twice as often
+AUDIO_CONF_HIGH_DROP = 0.7     # ...and back to the slower cadence only below THIS. Hysteresis: one
+                               # bench track steadies at 0.71, right on the old 0.7 boundary, so
+                               # without a gap the stride would visibly flicker between every-2nd
+                               # and every-4th beat for a whole song.
+                               #
+                               # Raised from 0.7/0.6 when AUDIO_CONF_FLASH_MIN went to 0.6. These
+                               # tiers are the FALLBACK stride, used only when the snare reports no
+                               # pattern — and on the live kit that is 100% of the time, so this is
+                               # what actually runs. With the floor at 0.6 and the drop also at
+                               # 0.6, the every-4th tier was reachable only in [0.6, 0.7) before
+                               # the fast tier first latched, after which it was every-2nd until
+                               # flashing stopped outright: a two-tier design collapsed to one.
+                               # 0.8/0.7 puts a real band back above the floor.
 AUDIO_CONF_MID = 0.4           # at/above this: "solid enough" for the auto song-change heuristic
-AUDIO_CONF_FLASH_MIN = 0.2     # below this: don't flash at ALL in Auto Tap mode. A lock whose
-                               # reported BPM is still wandering is a lock we shouldn't be lighting
+AUDIO_CONF_FLASH_MIN = 0.6     # below this: don't flash at ALL in Auto Tap mode. A lock whose
+AUDIO_CONF_FLASH_DROP = 0.5    # reported BPM is still wandering is a lock we shouldn't be lighting
                                # beats on. Only safe since the confidence rewrite — under the old
                                # accept-count metric a fresh lock was structurally 0.0, so any floor
                                # here blanked Beat Light the instant Auto Tap went green.
+                               #
+                               # Deliberately ABOVE AUDIO_PLL_TAP_SEED_CONF (0.5): tapping the
+                               # tempo hands the rig an octave, it does not prove the grid is
+                               # right, so a bare tap is not by itself enough to start lighting
+                               # beats — real kicks have to confirm it first. Raised from 0.2,
+                               # which flashed on locks whose BPM was still hunting.
+                               #
+                               # DROP is the release half, same hysteresis shape as HIGH/HIGH_DROP
+                               # above: 0.6 to START flashing, keeps flashing until below 0.5.
+                               # Without the gap the flashing chatters on and off for tracks that
+                               # settle near the threshold; with it, a tap landing mid-song
+                               # sustains the flashing instead of killing it. And since the flash
+                               # DEPTH is the confidence itself (see _pulse_depth), a lock decaying
+                               # through this band fades out rather than cutting off.
 AUDIO_CONF_LOW = 0.1           # at/above this: worth showing a confidence tint in the UI at all
 AUDIO_CAPTURE_CHUNK = 256      # frames per /dev/dsp read
 AUDIO_CAPTURE_LAG_S = 0.20     # how far behind the room the capture may fall before samples are
@@ -1615,6 +1660,14 @@ class AudioTempoDetector:
                                   # drives scene changes, so it must not chatter)
         self.audible = False      # ...something above it within AUDIO_AUDIBLE_HOLD_S (FAST — this
                                   # is what stops Beat Light the moment the music stops)
+        self.silent_for = 0.0     # ...and the raw number behind both: seconds since anything last
+                                  # cleared the level gate. Published so a consumer can pick its own
+                                  # threshold instead of inheriting one of the two above — Auto Dim
+                                  # is the one that does (AUDIO_DIM_QUIET_S/_SOUND_S), because it
+                                  # wants ~1.5s where no_signal is deliberately 4-8s. Zero, not
+                                  # infinity, on a fresh start: a detector that has heard nothing
+                                  # YET is covered by heard_sound_ever, and starting this high
+                                  # would park a just-booted rig in the dim.
         self.heard_sound_ever = False  # has the mic EVER cleared the gate since capture started?
                                   # The honest "is this mic alive" test. Without it, a dead or
                                   # unplugged dongle reports no_signal 8s after boot and would drag
@@ -1654,6 +1707,7 @@ class AudioTempoDetector:
         self.locked = False
         self.no_signal = False
         self.audible = False
+        self.silent_for = 0.0
         self.heard_sound_ever = False
         self.level = 0.0
         self.confidence = 0.0
@@ -1709,6 +1763,7 @@ class AudioTempoDetector:
         self.locked = False
         self.no_signal = False
         self.audible = False
+        self.silent_for = 0.0
         self.heard_sound_ever = False
         self.level = 0.0
         self.confidence = 0.0
@@ -1737,6 +1792,7 @@ class AudioTempoDetector:
                 _diag_record("AUDIO-DROP", "capture stopped")
             self.no_signal = False
             self.audible = False
+            self.silent_for = 0.0
             self.heard_sound_ever = False
             self.level = 0.0
             self.confidence = 0.0
@@ -2220,6 +2276,12 @@ class AudioTempoDetector:
                 audible = t_now - last_sound_t < hold
                 if audible != self.audible:
                     self.audible = audible
+                # The raw number the two booleans are thresholds of. Auto Dim reads this rather
+                # than either of them — it wants its own ~1.5s answer, where `audible` is 0.35-2s
+                # (Beat Light) and `no_signal` is 4-8s (the tap-octave release, the self-heal).
+                # Written unconditionally: unlike the flags there is no edge to debounce, and a
+                # stale value here is what a consumer polling at 20 Hz would trip over.
+                self.silent_for = t_now - last_sound_t
 
                 # Refresh the published confidence every chunk, not only on a kick onset. The
                 # onset branch alone left it frozen at whatever the last kick happened to leave
@@ -3909,11 +3971,17 @@ class SceneEngine:
     # freezing them; each slot then blends from the outgoing scene's live color to the
     # incoming scene's color over BLEND_S right as the reveal front reaches it.
     # How long the stage takes to melt into Pulse, in beats. Pulse is where Auto Dim parks when the
-    # room goes quiet, so this fade is the visual for "the music stopped" — at the old 2.0 beats
-    # (~1.2s at 100 BPM) it read as a cut rather than a settle. Both halves of the entry read this
-    # ONE constant (the blocking bulb crossfade and the companion strip fade in _pulse_loop); they
-    # must stay equal or the strips arrive somewhere the bulbs have not reached yet.
-    PULSE_ENTRY_BEATS = 6.0
+    # room goes quiet, so this fade is the visual for "the music stopped" — at the original 2.0
+    # beats (~1.2s at 100 BPM) it read as a cut rather than a settle. Both halves of the entry read
+    # this ONE constant (the blocking bulb crossfade and the companion strip fade in _pulse_loop);
+    # they must stay equal or the strips arrive somewhere the bulbs have not reached yet.
+    #
+    # Tied to the Auto Dim timing, and cut from 6.0 when that went to ~1.5s: _crossfade_in BLOCKS,
+    # so at 6 beats (~3s at 120 BPM) the fade was twice the dim it was supposed to be illustrating
+    # and became the dominant delay. It also made the point of the faster dim unreachable — coming
+    # down to Pulse for a break and jumping to a new scene on the way out cannot happen inside a 3s
+    # melt. If this is raised again, raise AUDIO_DIM_ENTER_S with it.
+    PULSE_ENTRY_BEATS = 3.0
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
     OUTGOING_MAX_S = 3.0    # safety cap — the outgoing thread never outlives this either way
     # Sawtooth brightness envelope: on these mostly-one-color scenes, each light/segment snaps to
@@ -3929,6 +3997,19 @@ class SceneEngine:
     AUTO_SCENE_BEATS = 64    # change scene every N beats
     AUTO_SONGCHANGE_DROP = 0.35        # confidence must fall this far below its recent baseline to count as "sudden"
     AUTO_SONGCHANGE_EMA_ALPHA = 0.15   # smoothing factor per _auto_loop tick (~0.05s) for the baseline
+    # Auto Scene changes on the RE-LOCK, not on the unlock. Losing the beat is not a musical event
+    # worth a new scene — it is usually a fill, a breakdown or applause, and changing there jumps
+    # the stage at the least interesting moment while Beat Light has already gone dark. The beat
+    # coming BACK is the event: the scene holds through the chaos and lands on the downbeat that
+    # ends it.
+    AUTO_RELOCK_MIN_UNLOCK_S = 2.0     # the lock must have been gone this long first — a flapping
+                                       # lock re-acquiring half a second later is not a new section
+    AUTO_RELOCK_COOLDOWN_S = 10.0      # ...and no scene change in this window. Load-bearing, not
+                                       # decoration: _exit_pulse_fallback(resumed=True) already
+                                       # picks a scene when the music returns and a re-lock follows
+                                       # a second or two later, so without this every resume is two
+                                       # scene changes back to back — and the faster Auto Dim makes
+                                       # that the common path rather than a rare one.
 
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
         self.virtual = virtual
@@ -4060,6 +4141,12 @@ class SceneEngine:
         # scheduled beat-count checkpoint. See _auto_loop. Disarmed while confidence stays low
         # through a transition so it fires once, not repeatedly.
         self._auto_conf_ema = 0.0
+        # Lock-edge tracking for the re-lock scene change (see _auto_loop and
+        # AUTO_RELOCK_MIN_UNLOCK_S). _auto_last_scene_t is stamped by every auto scene change,
+        # including the one _exit_pulse_fallback makes on resume, so the cooldown covers both.
+        self._auto_prev_locked = False
+        self._auto_unlock_t = None
+        self._auto_last_scene_t = 0.0
         self._auto_songchange_armed = True
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
         self._auto_thread.start()
@@ -4260,6 +4347,10 @@ class SceneEngine:
         self._pulse_fallback_active = False
         # Stride tier hysteresis for Beat Light — see _pulse_stride.
         self._pulse_fast_tier = False
+        # ...and the same for the flash floor itself (AUDIO_CONF_FLASH_MIN/_FLASH_DROP): whether
+        # Beat Light is currently in its "flashing" state, so the decision to STOP needs a lower
+        # confidence than the decision to START.
+        self._pulse_flash_on = False
         # Whether Beat Light would flash AT ALL right now, and a monotonic count of flashes that
         # have actually happened. Both are published in /state: the UI cannot re-derive either one,
         # because the stride/phase decision lives here (see _pulse_stride, _pulse_phase) and
@@ -6187,9 +6278,39 @@ class SceneEngine:
             if self.auto_on:
                 self._auto_pick_color()
             candidates = [s for s in self.AUTO_SCENES if s != restore] or [restore]
+            # This IS an auto scene change as far as the cooldown is concerned — the re-lock that
+            # follows a resume by a second or two must not fire a second one on top of it.
+            self._auto_last_scene_t = time.time()
             self.request_scene(random.choice(candidates), reason="dim-exit-resumed")
         else:
             self.request_scene(restore, reason="dim-exit-restore")
+
+    def _pulse_depth(self):
+        """How far toward the flash peak this beat is allowed to travel, 0-1 — the confidence
+        itself, with no scaling constant in between.
+
+        The blend axis every style already ramps along runs 0.0 (full peak, every lit pixel snapped
+        toward full brightness by _pulse_peak) to 1.0 (the scene's true colour, no flash). Depth `d`
+        rescales that axis: a ramp value `b` becomes `1.0 - d * (1.0 - b)`. That is a LINEAR remap
+        of the axis, not a change to any curve, so medium's squared ease-out, soft's 0.55 exponent
+        and reverse's ease-in all keep their exact shape — the envelope is simply compressed toward
+        the true colour. `b == 1.0` maps to 1.0 under any depth, so every flash still lands back on
+        the scene's true colour and nothing can be left stranded part-lit.
+
+        Why confidence directly, rather than a floor plus a ramp: AUDIO_CONF_FLASH_MIN (0.6) is
+        already the floor on flashing at all, so in practice this only ever ranges 0.6 -> 1.0, and a
+        separate depth-minimum constant would be a second knob describing the same edge. Confidence
+        0.6 flashes at 60% (peak blend 0.40); 0.99 flashes at 99% (peak blend 0.01).
+
+        The point is that a shaky lock should look TENTATIVE rather than wrong: if the grid is
+        slightly off, a shallow flash on the wrong beat is a far smaller mistake than a full-depth
+        one. Timing is untouched — same beats, same length, same curve, less amplitude.
+
+        Manual tap is always 1.0: a hand-tapped tempo is authoritative by definition, the same
+        principle _pulse_stride applies to the stride."""
+        if self.tempo_source != "audio":
+            return 1.0
+        return max(0.0, min(1.0, self.audio_tempo.confidence))
 
     def _fire_pulse_flash(self, bi=None):
         # Covers "hard"/"medium"/"soft" — "reverse" is handled entirely separately
@@ -6234,7 +6355,9 @@ class SceneEngine:
             # instant hit, and 2 full bursts per beat is the load hard mode has always produced
             # and the hardware demonstrably tolerates.
             self._set_pulse_cap(None)
-            self._set_pulse_blend(0.0, force=True)
+            # Confidence-scaled peak (see _pulse_depth). The cap stays None — a shallow flash still
+            # travels toward the same UNCAPPED peak, it just doesn't go all the way there.
+            self._set_pulse_blend(1.0 - self._pulse_depth(), force=True)
             if self.real is not None:
                 self.real.pulse_reassert(final=True)
             time.sleep(self.PULSE_HARD_HOLD_S)
@@ -6264,7 +6387,8 @@ class SceneEngine:
         # Step count adapts so spacing stays ≥ PULSE_STEP_MIN_S (clears the bulbs' rate cap),
         # capped at PULSE_DECAY_STEPS so slower tempos keep the original granularity.
         n = max(4, min(self.PULSE_DECAY_STEPS, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
-        ramp = [(decay_s * i / (n - 1), 1.0 - (1.0 - i / (n - 1)) ** 2) for i in range(n)]
+        d = self._pulse_depth()   # once per beat, never per step — see _pulse_depth
+        ramp = [(decay_s * i / (n - 1), 1.0 - d * (1.0 - i / (n - 1)) ** 2) for i in range(n)]
 
         def _ramp():
             t0 = time.time()
@@ -6306,8 +6430,9 @@ class SceneEngine:
         self._pulse_soft_rise_bi = bi
 
         n = 4
+        d = self._pulse_depth()
         ramp = [(time_to_next * i / (n - 1),
-                 1.0 - (1.0 - self.PULSE_SOFT_RISE_TARGET) * (i / (n - 1))) for i in range(n)]
+                 1.0 - d * (1.0 - self.PULSE_SOFT_RISE_TARGET) * (i / (n - 1))) for i in range(n)]
 
         def _ramp():
             t0 = time.time()
@@ -6340,8 +6465,9 @@ class SceneEngine:
         beat_s = max(0.05, self.tap.beat_seconds)
         decay_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_SOFT_DECAY_FRACTION)
         n = max(4, min(self.PULSE_DECAY_STEPS, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
+        d = self._pulse_depth()
         ramp = [(decay_s * i / (n - 1),
-                 1.0 - (1.0 - i / (n - 1)) ** self.PULSE_SOFT_DECAY_EXPONENT) for i in range(n)]
+                 1.0 - d * (1.0 - i / (n - 1)) ** self.PULSE_SOFT_DECAY_EXPONENT) for i in range(n)]
 
         def _ramp():
             t0 = time.time()
@@ -6385,8 +6511,9 @@ class SceneEngine:
 
         rise_s = max(self.PULSE_DECAY_MIN_S, time_to_next * self.PULSE_REVERSE_RISE_FRACTION)
         n = max(4, min(self.PULSE_DECAY_STEPS, int(rise_s / self.PULSE_STEP_MIN_S) + 1))
+        d = self._pulse_depth()
         ramp = [(rise_s * i / (n - 1),
-                 1.0 - (i / (n - 1)) ** self.PULSE_REVERSE_RISE_EXPONENT) for i in range(n)]
+                 1.0 - d * (i / (n - 1)) ** self.PULSE_REVERSE_RISE_EXPONENT) for i in range(n)]
 
         def _ramp():
             t0 = time.time()
@@ -6406,7 +6533,7 @@ class SceneEngine:
                     return
                 if my_gen != self._pulse_gen:
                     return
-                final = k == n - 1   # last step reaches blend=0.0 (peak) and forces it onto the wire
+                final = k == n - 1   # last step reaches the peak (blend 1.0-d) and forces it out
                 self._set_pulse_blend(blend, force=final)
                 if self.real is not None:
                     self.real.pulse_reassert(final=final)
@@ -6414,8 +6541,9 @@ class SceneEngine:
 
     def _fire_pulse_reverse_release(self, bi):
         """Release half of "reverse" style, called AT beat `bi` from _beat_pulse_loop. If the
-        build (above) reached peak in time for this exact beat, blend is already sitting at 0.0
-        (forced) — this just snaps it back to true color near-instantly, hard mode's exact
+        build (above) reached peak in time for this exact beat, blend is already sitting at the
+        build's peak (1.0 - _pulse_depth(), forced) — this just snaps it back to true color
+        near-instantly, hard mode's exact
         release mechanics ("virtually no tail" is exactly what that already does). Reuses the
         build's own _pulse_gen token (rather than bumping a fresh one) so a build still finishing
         its last step or two isn't cut off out from under itself.
@@ -6463,12 +6591,18 @@ class SceneEngine:
         definition, and always flashes every 4th beat.
 
         The fast tier gets hysteresis (AUDIO_CONF_HIGH vs AUDIO_CONF_HIGH_DROP) because real tracks
-        sit right on the threshold, and a stride oscillating between 2 and 4 is visible."""
+        sit right on the threshold, and a stride oscillating between 2 and 4 is visible. The FLOOR
+        gets it too, for the same reason and more so: at AUDIO_CONF_FLASH_MIN the alternative to
+        flashing is not flashing, so chatter there is a light switching on and off rather than a
+        cadence changing."""
         if audio_active:
             at = self.audio_tempo
-            if not (at.locked and at.audible and at.confidence >= AUDIO_CONF_FLASH_MIN):
+            floor = AUDIO_CONF_FLASH_DROP if self._pulse_flash_on else AUDIO_CONF_FLASH_MIN
+            if not (at.locked and at.audible and at.confidence >= floor):
                 self._pulse_fast_tier = False
+                self._pulse_flash_on = False
                 return 0
+            self._pulse_flash_on = True
             # If the drums have a pattern, that IS the stride — a loop whose snare lands once
             # every four beats flashes once every four beats, with no constant to choose. The
             # confidence tiers below stay as the fallback for when there is no pattern to find
@@ -6480,6 +6614,11 @@ class SceneEngine:
             thresh = AUDIO_CONF_HIGH_DROP if self._pulse_fast_tier else AUDIO_CONF_HIGH
             self._pulse_fast_tier = at.confidence >= thresh
             return 2 if self._pulse_fast_tier else 4
+        # Manual tap: always flashes, and clears the hysteresis latch on the way past. The latch
+        # means "already flashing, so use the lower release threshold", which is a claim about the
+        # AUDIO path only — leaving it set would let a round trip through manual mode hand Auto Tap
+        # the release threshold as its start threshold.
+        self._pulse_flash_on = False
         return 4
 
     def _pulse_phase(self, stride):
@@ -6586,8 +6725,15 @@ class SceneEngine:
             # both timers where they are. Holding is the right answer, not a default to either
             # side: a restart is not news about the room, so whatever was true before it stays
             # true until the mic actually reports something.
-            quiet = at.heard_sound_ever and at.no_signal
-            sound = at.heard_sound_ever and not at.no_signal
+            #
+            # The evidence is at.silent_for, NOT at.no_signal: no_signal is deliberately slow (4-8s)
+            # for its other consumers, and riding it put Auto Dim 6-10s behind the music. Reading
+            # the raw number lets this pick its own pair of thresholds with a dead band between
+            # them, which is also what keeps the three states above genuinely three — in the band
+            # neither `quiet` nor `sound` is true and both timers hold, exactly as they must when
+            # the detector has restarted and knows nothing.
+            quiet = at.heard_sound_ever and at.silent_for >= AUDIO_DIM_QUIET_S
+            sound = at.heard_sound_ever and at.silent_for < AUDIO_DIM_SOUND_S
             if quiet:
                 quiet_since, loud_since = (quiet_since or now), None
             elif sound:
@@ -7226,6 +7372,10 @@ class SceneEngine:
             # of carrying a stale baseline/arm state into the new session.
             self._auto_conf_ema = 0.0
             self._auto_songchange_armed = True
+            # Same for the lock-edge state, for the same reason: a re-enable must not read a
+            # months-old unlock as "the lock just came back" and fire a scene change instantly.
+            self._auto_prev_locked = False
+            self._auto_unlock_t = None
         self.auto_on = on
 
     def note_user_activity(self):
@@ -7263,6 +7413,9 @@ class SceneEngine:
         self._auto_scene_history.append(name)
         if len(self._auto_scene_history) > 3:
             self._auto_scene_history.pop(0)
+        # Feeds AUTO_RELOCK_COOLDOWN_S. Stamped here rather than in request_scene so a manual
+        # scene pick doesn't suppress the next re-lock change.
+        self._auto_last_scene_t = time.time()
         self.request_scene(name, reason="auto")
 
     def _auto_loop(self):
@@ -7290,14 +7443,38 @@ class SceneEngine:
                         self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
                     if self.tempo_source == "audio":
                         conf = self.audio_tempo.confidence
+                        now = time.time()
+                        # New scene on the RE-LOCK, never on the unlock. See
+                        # AUTO_RELOCK_MIN_UNLOCK_S for why that edge and not the other one.
+                        locked = self.audio_tempo.locked
+                        if locked and not self._auto_prev_locked:
+                            if (self._auto_unlock_t
+                                    and now - self._auto_unlock_t >= self.AUTO_RELOCK_MIN_UNLOCK_S
+                                    and not parked
+                                    and now - self._auto_last_scene_t >= self.AUTO_RELOCK_COOLDOWN_S):
+                                self._auto_pick_scene()
+                                self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
+                                self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
+                            self._auto_unlock_t = None
+                        elif not locked and self._auto_prev_locked:
+                            self._auto_unlock_t = now
+                        self._auto_prev_locked = locked
                         # `audible` as well as `parked`: a song ENDING is a confidence drop, and
                         # Auto Dim needs a few seconds to notice the room went quiet, so between
                         # the two the short-circuit used to fire one last random scene change
                         # ~3s before the dim parked on Pulse. The level gate answers "is anything
                         # playing" in 32ms, which is the right authority for "was that a song
                         # change or the end of the set".
+                        # `locked` as well: _capture_loop ZEROES confidence when the lock drops
+                        # (see the AUDIO-DROP branch), so an unlock is structurally a full-depth
+                        # confidence drop and this fired on every one of them — which is what made
+                        # Auto Scene jump at the worst moment, mid-fill, right as Beat Light went
+                        # dark. The drop is only news while the beat is still being tracked: that
+                        # is a song changing under a held grid. Losing the grid is the re-lock
+                        # branch's business, above.
                         if (self._auto_songchange_armed
                                 and not parked
+                                and locked
                                 and self.audio_tempo.audible
                                 and self._auto_conf_ema >= AUDIO_CONF_MID
                                 and (self._auto_conf_ema - conf) >= self.AUTO_SONGCHANGE_DROP):
@@ -11023,6 +11200,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "audio_confidence": round(engine.audio_tempo.confidence, 3),
                     "audio_no_signal": engine.audio_tempo.no_signal,
                     "audio_audible": engine.audio_tempo.audible,
+                    # Seconds since the gate last saw anything — the number Auto Dim thresholds
+                    # (AUDIO_DIM_QUIET_S/_SOUND_S). Published so a dim that fires too eagerly or
+                    # too late can be diagnosed from rig_watch rather than by guessing which of
+                    # the three silence clocks was responsible.
+                    "audio_silent_for": round(engine.audio_tempo.silent_for, 2),
                     "audio_level": round(engine.audio_tempo.level, 4),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,

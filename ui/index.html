@@ -2928,10 +2928,12 @@
   let audioNoSignal = false;    // mirrors the server's audio_no_signal — genuine silence
 
   // Same tiers as AUDIO_CONF_LOW/AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in
-  // sync if those change.
+  // sync if those change. HIGH in particular is a CLAIM, not a decoration: green means "flashing
+  // twice as often", which is _pulse_stride's fast tier, so a copy that lags the server turns the
+  // colour into a lie about what the lamps are doing.
   const AUDIO_CONF_LOW_JS = 0.1;
   const AUDIO_CONF_MID_JS = 0.4;
-  const AUDIO_CONF_HIGH_JS = 0.7;
+  const AUDIO_CONF_HIGH_JS = 0.8;
 
   // Beat Light's knob, in one convention:
   //
