@@ -596,6 +596,29 @@ AUDIO_CONF_FLASH_MIN = 0.2     # below this: don't flash at ALL in Auto Tap mode
                                # here blanked Beat Light the instant Auto Tap went green.
 AUDIO_CONF_LOW = 0.1           # at/above this: worth showing a confidence tint in the UI at all
 AUDIO_CAPTURE_CHUNK = 256      # frames per /dev/dsp read
+AUDIO_CAPTURE_LAG_S = 0.20     # how far behind the room the capture may fall before samples are
+                               # discarded rather than processed — a FLOOR, not the whole answer.
+                               # The real threshold is this or twice the device's fragment,
+                               # whichever is larger; see AUDIO_CAPTURE_LEARN_ITERS.
+                               #
+                               # This constant alone was the first version of the drain and it was
+                               # wrong: /dev/dsp here hands out one 8192-byte fragment at a time,
+                               # i.e. 16 of our 512-byte chunks, 0.5s of audio, all at once. A
+                               # 0.20s tolerance is SMALLER than one fragment, so every ordinary
+                               # delivery looked like a 0.32s backlog and 10 of every 16 chunks of
+                               # perfectly good audio were discarded — 38s dropped per minute, at a
+                               # dead-steady rate, while the clock line read a healthy
+                               # realtime=0.997x resync=0. Regular is the tell: real lateness is
+                               # bursty, a fixed quantum is the hardware talking.
+AUDIO_CAPTURE_LEARN_ITERS = 60     # iterations spent measuring the device's delivery granule
+                               # before any dropping is allowed. Python's ossaudiodev exposes no
+                               # setfragment and bufsize() raises EINVAL on this driver, so the
+                               # fragment cannot be asked for — only observed.
+AUDIO_CAPTURE_LEARN_MAX_S = 1.0    # clamp on what a granule may be learned to BE, so a genuine
+                               # backlog during the learn window cannot teach a useless threshold
+AUDIO_CAPTURE_DRAIN_MAX_S = 15.0   # ceiling on how much backlog one iteration will even look at,
+                               # so a wedged device cannot spin this loop instead of driving lights
+AUDIO_CAPTURE_LAG_LOG_S = 5.0  # min gap between AUDIO-LAG records, so a bad patch logs once
 AUDIO_DSP_DEVICE = "/dev/dsp"  # OSS-compat node created by kmod-usb-audio + snd_pcm_oss
 AUDIO_MIC_GAIN = 8             # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
                                 # against a line-level aux source on the Sabrent adapter: the
@@ -1494,6 +1517,7 @@ class AudioTempoDetector:
                                   # level is visible without SSH
         self.confidence = 0.0     # 0-1, mirrors pll.confidence — see _BeatPLL.confidence
         self._snare = None        # live _SnarePattern while capturing
+        self._lag_max_chunks = None   # learned capture-backlog threshold; see _capture_loop
 
     @property
     def snare_period(self):
@@ -1511,6 +1535,12 @@ class AudioTempoDetector:
     def snare_contrast(self):
         sn = self._snare
         return sn.contrast if (sn and self.locked) else 1.0
+
+    @property
+    def snare_slot(self):
+        """Which residue mod `snare_period` carries the snare, or None when there is no pattern."""
+        sn = self._snare
+        return sn.slot if (sn and self.locked and sn.period > 1) else None
 
     def start(self):
         if self._enabled:
@@ -1701,6 +1731,30 @@ class AudioTempoDetector:
             clock_skew_max = 0.0
             clock_resyncs = 0
             chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
+            # Backlog thresholds in CHUNKS, derived from the rate the driver actually granted and
+            # the chunk size actually read — never from the nominal constants, which is the same
+            # discipline the snare bin rate needs and for the same reason.
+            chunk_s = AUDIO_CAPTURE_CHUNK / capture_rate
+            drain_max_chunks = max(2, int(AUDIO_CAPTURE_DRAIN_MAX_S / chunk_s))
+            # The device delivers in fragments, not in the chunk size we ask for, and the fragment
+            # cannot be queried on this driver — so watch how much actually turns up at once and
+            # only call something a backlog when it exceeds twice that. Until the granule is
+            # learned, `lag_max_chunks` is None and NOTHING is dropped: an unmeasured threshold
+            # dropping real audio is worse than a few seconds of lag at startup.
+            # Learned ONCE per process, not per _capture_loop call. The device reopens after 60s
+            # of declared silence (AUDIO-HEAL), which re-enters this function — and re-learning
+            # each time meant the counter reset every ~60s while the loop needed longer than that
+            # to finish, so on an idle rig the granule was never learned at all and nothing was
+            # ever dropped. The fragment is a property of the dongle and the driver; it does not
+            # change when the file descriptor does.
+            learn_cap = max(2, int(AUDIO_CAPTURE_LEARN_MAX_S / chunk_s))
+            lag_max_chunks = self._lag_max_chunks
+            learn_iters = 0 if lag_max_chunks else AUDIO_CAPTURE_LEARN_ITERS
+            learn_bursts = []
+            learn_burst = 1
+            lag_dropped_s = 0.0
+            lag_events = 0
+            lag_logged_t = 0.0
             carry = array.array("h")   # raw samples left over from the last chunk's decimation
             # Snare signal (see _SnarePattern). `snare_bins` holds (bin_end_time, value) at the
             # raw rate / snare_raw_per_bin; `snare_last` is the LAST raw sample of the previous
@@ -1729,6 +1783,90 @@ class AudioTempoDetector:
                 raw = dsp.read(chunk_bytes)
                 if not raw:
                     break   # device closed/unplugged
+
+                # ---- catch up with the room -------------------------------------------------
+                # /dev/dsp buffers whatever this loop was too slow to collect, and until this
+                # existed NOTHING ever emptied it. The clock correction below moves t0 to match
+                # the sample count, which RELABELS a backlog as "now" rather than discarding it,
+                # and the only true flush is the device reopen after 60s of declared silence — so
+                # at a gig the lag accumulated while music played and never cleared between songs.
+                # Measured with rig_lag_probe.py (steady noise, half-plateau crossing): 1.5s behind
+                # after a 5s burst, 7.4s after 14s, 7.9s after 40s. It scales with playback
+                # duration, which no threshold or hold constant in the detector can produce.
+                #
+                # A chunk ALREADY waiting when we finish the previous one is a chunk we are late
+                # for. Collect every one of them. While the total is inside AUDIO_CAPTURE_LAG_S it
+                # is simply appended, which is lossless and splice-free — the samples are
+                # contiguous, so one long read is exactly equivalent to several short ones — and
+                # costs only the DSP work we already owed. That covers ordinary jitter (a scene
+                # change, a Govee flush) without dropping a sample.
+                #
+                # Past that we are not going to catch up by working harder, because working is
+                # what put us behind. The OLDEST audio goes, `samples_seen` advances by what went
+                # so the clock stays honest, and `carry`/`snare_last` are cleared: both exist to
+                # make the stream continuous across a chunk boundary, and after a drop there is a
+                # real discontinuity there. Keeping them would splice stale samples onto fresh
+                # ones and hand the snare's first-difference a step edge that never happened.
+                pending = [raw]
+                while len(pending) < drain_max_chunks:
+                    more, _, _ = select.select([dsp], [], [], 0.0)
+                    if not more:
+                        break
+                    nxt = dsp.read(chunk_bytes)
+                    if not nxt:
+                        break
+                    pending.append(nxt)
+                if learn_iters > 0:
+                    # Learning: measure, never drop. One fragment arriving intact is the common
+                    # case and must not be mistaken for lateness.
+                    #
+                    # A LOW PERCENTILE, not the max and not the median. What we want is the
+                    # device's delivery granule, and the only thing that separates it from
+                    # backlog is that backlog is never NEGATIVE: bursts are one fragment when the
+                    # loop is keeping up and two or more when it is not, so the small end of the
+                    # distribution is the hardware and the large end is load. Measured directly
+                    # on this dongle with nothing else running (no filter, no onset detector, no
+                    # lighting engine, so a burst can only be the device): 16 chunks = 0.512s,
+                    # 97% of bursts, every 513ms.
+                    #
+                    # The max taught 0.99s against a true 0.51s — the startup backlog. The median
+                    # taught 0.51s at idle but 0.99s again when it re-learned after a device
+                    # reopen while the rig was under polling load. The 20th percentile is below
+                    # anything load can add and still well above noise.
+                    learn_bursts.append(min(len(pending), learn_cap))
+                    learn_iters -= 1
+                    if learn_iters == 0:
+                        learn_bursts.sort()
+                        learn_burst = learn_bursts[len(learn_bursts) // 5]
+                        # TWO granules, not one and a half. At 1.5x (0.77s here) the loop trips
+                        # the threshold under ordinary polling load and sheds ~16% of the audio;
+                        # at 2x it sheds nothing measurable and the lag is still flat, and for a
+                        # beat detector continuous audio is worth more than the last 0.25s of
+                        # latency. Anything that actually matters — a real stall, a device that
+                        # stops being serviced — is seconds, not fractions of a granule.
+                        lag_max_chunks = max(int(AUDIO_CAPTURE_LAG_S / chunk_s),
+                                             2 * learn_burst)
+                        self._lag_max_chunks = lag_max_chunks
+                        _diag_record("AUDIO-LAG",
+                                     f"granule {learn_burst * chunk_s:.3f}s "
+                                     f"({learn_burst} chunks, p20 of {len(learn_bursts)}); "
+                                     f"dropping past {lag_max_chunks * chunk_s:.2f}s")
+                elif len(pending) > lag_max_chunks:
+                    gone_frames = sum(len(g) for g in pending[:-lag_max_chunks]) // 2
+                    pending = pending[-lag_max_chunks:]
+                    samples_seen += gone_frames // decim
+                    carry = array.array("h")
+                    snare_last = b"\x00\x00"
+                    lag_dropped_s += gone_frames / capture_rate
+                    lag_events += 1
+                    if time.time() - lag_logged_t > AUDIO_CAPTURE_LAG_LOG_S:
+                        lag_logged_t = time.time()
+                        _diag_record("AUDIO-LAG",
+                                     f"behind the room, dropped {gone_frames / capture_rate:.2f}s "
+                                     f"({lag_dropped_s:.1f}s total over {lag_events} events)")
+                raw = b"".join(pending) if len(pending) > 1 else pending[0]
+                # -----------------------------------------------------------------------------
+
                 raw_buf = carry
                 raw_buf.frombytes(raw[: len(raw) - (len(raw) % 2)])
                 # Block-average down to `rate`. The slicing sum runs in C, so the raw-rate cost is
@@ -2047,12 +2185,18 @@ class AudioTempoDetector:
                                  f"realtime={(samples_seen / rate) / max(1e-6, wall - t_start):.3f}x "
                                  f"win={((samples_seen - clock_samples0) / rate) / span:.3f}x "
                                  f"skewmax={clock_skew_max:.3f}s resync={clock_resyncs} "
+                                 f"lag={lag_dropped_s:.2f}s/{lag_events} "
                                  f"cpu={(cpu1 - cpu0) / span * 100:.0f}%")
                     last_clock_log = wall
                     cpu0 = cpu1
                     clock_samples0 = samples_seen
                     clock_skew_max = 0.0
                     clock_resyncs = 0
+                    # Per-window like the rest of this line: "did we fall behind during THIS
+                    # minute" is the actionable question. A cumulative total would average away a
+                    # bad patch exactly the way `realtime=` averaged away the backlog itself.
+                    lag_dropped_s = 0.0
+                    lag_events = 0
         finally:
             self._pll = None
             self._proc = None
@@ -2562,13 +2706,19 @@ def _diag_write(line):
     except OSError:
         pass
 
-def _diag_record(kind, text, data=None):
+def _diag_record(kind, text, data=None, to_disk=True):
     """Push a structured entry to the /diag ring AND the on-disk log (durable backup
-    that survives a restart / an offline period — no internet needed to write it)."""
+    that survives a restart / an offline period — no internet needed to write it).
+
+    `to_disk=False` keeps it in the ring only. For anything that fires per BEAT — the router's
+    storage is flash, and an open/append/close at 1-2 Hz all night is both a real cost on a MIPS
+    core and avoidable wear. Ring-only records are still served by GET /diag (JSON); they just
+    don't survive a restart, which is the correct trade for a trace you collect during a run."""
     ts = time.time()
     with _DIAG_LOCK:
         _DIAG_RING.append({"ts": ts, "kind": kind, "text": text, "data": data or {}})
-    _diag_write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} {kind} {text}")
+    if to_disk:
+        _diag_write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} {kind} {text}")
 
 def _diag_bulb_trend(ip, n=8):
     """Compact 'last n samples' trend for one bulb pulled from the ring: SNR history
@@ -6287,6 +6437,19 @@ class SceneEngine:
                 should_fire = (stride and bi % stride == self._pulse_phase(stride)
                                and self.current not in ("off", "strobe")
                                and self.pulse_enabled and not silent)
+                # When the light ACTUALLY fires, stamped on the same clock the audio is. This is
+                # the only measurement that can tell "the detector found the right snare" from
+                # "the light landed on it" — the two are different claims and only the second one
+                # is what the room sees. Scored offline against snare_ref.py's labels; without it
+                # this feature can only be graded on how it looks, which is how this project
+                # previously shipped a detector that scored 20% on its main test file.
+                if should_fire:
+                    _diag_record("PULSE", f"bi={bi} stride={stride} "
+                                          f"phase={self._pulse_phase(stride)} "
+                                          f"style={self.pulse_style} bpm={self.bpm:.2f}",
+                                 data={"bi": bi, "stride": stride,
+                                       "phase": self._pulse_phase(stride)},
+                                 to_disk=False)
                 if self.pulse_style == "reverse":
                     # Unlike every other style, "reverse"'s peak has to land exactly ON the beat,
                     # which means its build-up ramp needs virtually the WHOLE gap leading up to
@@ -10653,6 +10816,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "silence_active": engine._pulse_fallback_active,
                     "snare_period": engine.audio_tempo.snare_period,
                     "snare_contrast": round(engine.audio_tempo.snare_contrast, 2),
+                    # The slot is the half of the answer the period cannot give: "every 2 beats" is
+                    # only right if it is also the RIGHT 2. Published so the rig harness can score
+                    # which beat the pattern claims, and the anchor so a flash time can be checked
+                    # against it without guessing at the grid.
+                    "snare_slot": engine.audio_tempo.snare_slot,
+                    "snare_anchor_t": engine.audio_tempo.snare_anchor_t,
                     "lights": engine.virtual.state(),
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
                     "speeds": engine.scene_speeds,
