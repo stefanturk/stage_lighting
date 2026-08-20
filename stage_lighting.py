@@ -3865,10 +3865,10 @@ class SceneEngine:
     # them — bump their drift rate specifically instead of touching the shared base rate.
     # (Was 8x/16x — dialed back down 16x from there per feedback that it was too fast, especially
     # now that Everywhere locks each side's color at flash-time instead of tracking live drift.)
-    DRIFT_RATE_SCENE_MULT = {"all": 2.0, "white": 2.0, "everywhere": 8.0}
+    DRIFT_RATE_SCENE_MULT = {"all": 2.0, "everywhereallatonce": 8.0}
     # Everywhere's speed slider controls how often the lit location switches (SPEED_EVERYWHERE)
     # — color drift rate is pinned to Ultra always, independent of that slider.
-    DRIFT_SPEED_PIN = {"everywhere": 3}
+    DRIFT_SPEED_PIN = {"everywhereallatonce": 3}
     # Global brightness window (min/max), applied as a final value-remap at the output choke
     # points so it caps/floors EVERY scene without rewriting their render loops. BRI_REF_MIN is
     # the authored baseline floor the scenes were tuned in AND the hard bottom of the live window:
@@ -3876,7 +3876,7 @@ class SceneEngine:
     # 0 yields a 5% floor (NOT black) and the slider physically can't author lows below 5%. min
     # thumb 1 → 100%, max thumb 1 → 100% (the ceiling). The default window (min=0, max=1) is the
     # identity [0.05→1.0] — today's look unchanged. Scenes that need true black do it via on=False
-    # cells (strobe off-beats, location inactive zones, off/blackout), which bypass the remap.
+    # cells (strobe off-beats, location inactive zones, the off scene), which bypass the remap.
     BRI_REF_MIN = 0.05
     # Strips live OFF-stage and author 0..1 directly (NO BRI_REF_MIN crush — a strip scene's dim end IS 0):
     # a lit strip pixel floors at STRIP_REF_MIN (1%, vs the bulbs' 5%) and the min-brightness knob
@@ -3952,17 +3952,13 @@ class SceneEngine:
     # another scene is picked. Note this means turning Auto Scene on while sitting on Off does
     # nothing at all — that is the intent, not a bug.
     #
-    # "all" AND "white" because they are the SAME scene: the UI's "All" button sends the id
-    # `white` (there is no `all` button — see SCENES in ui/index.html), and `all` is the legacy
-    # name that shares the dispatch branch. Listing only one of them would leave the button the
-    # operator actually presses uncovered.
-    MANUAL_HOLD_SCENES = {"off", "all", "white"}
+    MANUAL_HOLD_SCENES = {"off", "all"}
     # ...and what Beat Light additionally skips. Strobe is here for a different reason — its own
     # flash conflicts visually with Beat Light's — and is NOT a manual hold: the auto-cycler may
     # still rotate away from it.
     PULSE_MUTE_SCENES = MANUAL_HOLD_SCENES | {"strobe"}
-    SLEW_SCENES = {"all", "white", "front", "back", "left", "right",
-                   "center", "mid", "checkers", "everywhere"}
+    SLEW_SCENES = {"all", "front", "back", "left", "right",
+                   "center", "centerfront", "checkers", "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
     # Scene ENTRY is smoothed separately from steady state: for the first window after ANY scene
     # switch (including Off — fade to black, not a snap) the flush loop eases each strip from
@@ -4549,7 +4545,7 @@ class SceneEngine:
             for i in bulb_idx:
                 self._set_light(i, *target[i])
 
-    LOCATION_SCENES = frozenset({'front', 'back', 'left', 'right', 'center', 'mid'})
+    LOCATION_SCENES = frozenset({'front', 'back', 'left', 'right', 'center', 'centerfront'})
 
     def _apply_drift_to_scene(self, from_color_change=False):
         # Location scenes: push the SAME flat frame the maintenance loop paints, over the
@@ -4568,9 +4564,9 @@ class SceneEngine:
         if self.current in self.LOCATION_SCENES:
             if self._active_indices:
                 self._set_indices(self._active_indices, *self.live_color)
-        elif self.current in ('all', 'white'):
+        elif self.current == 'all':
             self._set_all(*self.live_color)
-        # blackout / ocean / other animated scenes read live_color dynamically — no push needed
+        # rainbow / ocean / other animated scenes read live_color dynamically — no push needed
 
     def _rollout_step(self):
         """Half-beat step time for breathing/sequence entry cascades, scaled by the current
@@ -6923,7 +6919,7 @@ class SceneEngine:
         self._strip_seg_outgoing = set()
         self._instant = instant   # hold/preview → scenes skip their entry roll-out
         self.current = name
-        if name in ("off", "blackout") and self.pulse_enabled:
+        if name == "off" and self.pulse_enabled:
             # Off means "lights out" — Beat Light flashing on top of a dark stage makes no sense,
             # so switching to Off also turns it off (toggle flips off in the UI, like the
             # auto-disable-on-lock-loss path). Blackout is the same "lights out" state (used by
@@ -6976,13 +6972,14 @@ class SceneEngine:
             self._stop_drift()
 
         # ── Static scenes ──────────────────────────────────────────────────
-        if name in ("off", "blackout"):
-            # "blackout" was previously undispatched — set_scene("blackout") (used by the
-            # startup-disco finisher, ~64 beats after every deploy) set self.current with no
-            # matching branch below, so nothing repainted and the stage froze on disco's very
-            # last frame forever (colorful, not dark) instead of actually going dark.
+        if name == "off":
+            # Every scene name MUST have a branch here. The old "blackout" alias had none, so
+            # set_scene("blackout") set self.current, nothing repainted, and the stage froze on
+            # the previous scene's last frame (colorful, not dark) instead of going dark. The
+            # alias is gone now — one name per scene — but the hazard is structural, so a name
+            # added above without a branch here fails the same silent way.
             self._set_all_reliable(0, 0, 0, on=False)
-        elif name in ("all", "white"):
+        elif name == "all":
             self._set_all_reliable(r, g, b)
             def _all_thread():
                 while not self._stop.is_set() and self._is_current():
@@ -7092,13 +7089,13 @@ class SceneEngine:
                         return
                     self._repaint_or_sweep(center, lambda: self._set_indices(center, *self.live_color))
             self._start(_center_thread)
-        elif name == "mid":
+        elif name == "centerfront":
             def _mid_thread():
                 self._stop_drift()   # cascade owns the zone; drift would snap it all on at once
                 mid = self._mid()
                 self._active_indices = mid
                 r2, g2, b2 = self.staged_color
-                spd = self.scene_speeds.get('mid', 2)
+                spd = self.scene_speeds.get('centerfront', 2)
                 lo, hi = 0, len(mid) - 1
                 outside_in = []
                 while lo <= hi:
@@ -7116,7 +7113,7 @@ class SceneEngine:
                         return
                     self._repaint_or_sweep(mid, lambda: self._set_indices(mid, *self.live_color))
             self._start(_mid_thread)
-        elif name == "everywhere":
+        elif name == "everywhereallatonce":
             EVERYWHERE_FLASH_S = 0.2   # each switch snaps to a full-bright highlight, then eases to the live color
             def _everywhere_thread():
                 if self._back():
@@ -7167,7 +7164,7 @@ class SceneEngine:
                             self._set_cell(i, dr, dg, db, bool(dr or dg or db), force=True)
 
                 while not self._stop.is_set() and self._is_current():
-                    spd = self.scene_speeds.get('everywhere', 2)
+                    spd = self.scene_speeds.get('everywhereallatonce', 2)
                     deadline = time.time() + self.tap.beat_seconds * self.SPEED_EVERYWHERE[spd]
 
                     # Hold current location at the color captured when it flashed on (rv, gv, bv,
@@ -7644,7 +7641,7 @@ class SceneEngine:
         now = time.monotonic()
         from_color = self._highlight_color(*self.live_color)[:3]
         self._highlight_fade[idx] = {'mode': 'out', 't0': now, 'from': from_color, 'dur': self.TAP_FADE_S}
-        off_scene = self.current in ('off', 'blackout')
+        off_scene = self.current == 'off'
 
         def _pump(idx=idx, off_scene=off_scene, t0=now):
             t_end = t0 + self.TAP_FADE_S
@@ -7672,7 +7669,7 @@ class SceneEngine:
         now = time.monotonic()
         from_color = self._highlight_color(*self.live_color)[:3]
         self._highlight_fade[key] = {'mode': 'out', 't0': now, 'from': from_color, 'dur': self.TAP_FADE_S}
-        off_scene = self.current in ('off', 'blackout')
+        off_scene = self.current == 'off'
         slots = self._dev_slot_list(dev)
         k = seg - 1
         if k < 0 or k >= len(slots):
@@ -7700,7 +7697,7 @@ class SceneEngine:
         every other scene. Shared by _tapchase_loop (how often a comet launches) and _tapchase_step
         (how fast an already-launched comet actually travels down a strip) so both scale together —
         otherwise a faster tap rate just stacks MORE simultaneous comets at the same crawl speed."""
-        if self.current not in ('off', 'blackout'):
+        if self.current != 'off':
             return 1.0
         speed = max(0, min(3, self.scene_speeds.get('off', 2)))
         return self.SPEED_OFF_TAPCHASE[speed]
@@ -7854,7 +7851,7 @@ class SceneEngine:
         read brighter than bulbs at the same low level; full brightness still reaches 100% at
         max thumb 1 (eff_max = bri_max, decoupled from the floor). Genuine gaps stay black below.
 
-        The explicit off/blackout SCENES bypass this and stay truly dark (a deliberate
+        The explicit off SCENE bypasses this and stays truly dark (a deliberate
         go-dark command), and any cell a scene turns OFF (on=False) stays truly dark too —
         the floor only lifts dim *lit* pixels, never gaps. The two thumbs (0..1) are remapped
         into the [BRI_REF_MIN..1] band first, so the WHOLE controllable window lives in
@@ -7863,7 +7860,7 @@ class SceneEngine:
         "every scene except strobe/off keeps a 5% floor" with no per-scene code — strobe's
         off-beats and Off go dark via on=False above. At the default window (min=0, max=1)
         this is the identity [0.05→1.0] — today's look is unchanged until the knob moves."""
-        if self.current in ('off', 'blackout'):
+        if self.current == 'off':
             return r, g, b, on
         # A cell the scene explicitly turned OFF stays truly dark — this is what lets strobe
         # off-beats and chase gaps go fully black no matter where the min thumb sits. (Location
@@ -8026,8 +8023,8 @@ class SceneEngine:
         for i in bulb_added:
             self._set_light(i, *self.live_color, force=True)
         # Released: restore the scene's resting state. On a static dark scene that means OFF — so
-        # letting go of a bulb in 'off'/'blackout' turns it back off, not on.
-        if self.current in ('off', 'blackout'):
+        # letting go of a bulb in 'off' turns it back off, not on.
+        if self.current == 'off':
             for i in bulb_removed:
                 self._set_light_reliable(i, 0, 0, 0, on=False)
         else:
@@ -8036,7 +8033,7 @@ class SceneEngine:
         # Pump extra frames through the fade window so a STATIC scene (no natural per-tick repaint)
         # still eases in/out. Time-based blend → re-pushing is idempotent for a given instant.
         if bulb_added or bulb_removed:
-            off_scene = self.current in ('off', 'blackout')
+            off_scene = self.current == 'off'
 
             def _pump(added=bulb_added, removed=bulb_removed, off_scene=off_scene):
                 t_end = time.monotonic() + self.HIGHLIGHT_FADE_S
@@ -8086,13 +8083,13 @@ class SceneEngine:
     def _push_seg_hold(self, dev, seg, boost):
         """Force-write one held/released per-segment segment now (static scenes don't repaint). The
         boost/restore decision lives in _set_slot via self._highlight_segs (already updated by the
-        caller); here we just push a frame. Off/blackout restore → dark, else the scene color."""
+        caller); here we just push a frame. Off restores → dark, else the scene color."""
         slots = self._dev_slot_list(dev)
         k = seg - 1
         if k < 0 or k >= len(slots):
             return
         slot = slots[k]
-        if not boost and self.current in ('off', 'blackout'):
+        if not boost and self.current == 'off':
             raw = (0, 0, 0, False)
         else:
             raw = self._strip_raw_buf.get(slot)
@@ -8149,8 +8146,8 @@ class SceneEngine:
 
     def _roll_restore(self, dev):
         """Repaint a strip once with the scene's resting colors after its rollout finishes (the
-        _strip_roll entry is already gone, so _set_slot renders normally). Off/blackout → dark."""
-        off = self.current in ('off', 'blackout')
+        _strip_roll entry is already gone, so _set_slot renders normally). Off → dark."""
+        off = self.current == 'off'
         for slot in self._dev_slot_list(dev):
             if off:
                 raw = (0, 0, 0, False)
@@ -10788,9 +10785,9 @@ class SceneEngine:
         to the bulbs for STALL_S, its loop is dead or wedged — the bulbs sit on an old
         color while the UI keeps animating client-side. Respawn the current scene so
         the operator never has to manually re-command it. Cooldown prevents thrash."""
-        # 'off' and 'blackout' are static by design — they paint once and run no frame
+        # 'off' is static by design — it paints once and runs no frame
         # loop, so a growing frame-age is expected, not a stall. Skip them.
-        if (self.current in ('off', 'blackout') or self._simulated or self._mapping_active
+        if (self.current == 'off' or self._simulated or self._mapping_active
                 or not self.light_map or not self.real):
             return
         age = time.monotonic() - self._last_frame_t
@@ -11829,8 +11826,17 @@ def main():
         # Back-compat: the scene formerly called "alternate" is now "checkers" — remap any
         # persisted per-scene speed/drift so a router settings.json written before the rename
         # still applies its tuned values to the renamed scene.
+        # Scene ids that have been renamed. Persisted per-scene speed/drift is keyed by id, so
+        # without this a rename silently resets the operator's saved settings for that scene to
+        # the defaults — the change looks cosmetic and quietly loses tuning.
+        _SCENE_RENAMES = {"alternate": "checkers",     # pre-4-way-style
+                          "mid": "centerfront",        # id now matches the "Center Front" button
+                          "everywhere": "everywhereallatonce",
+                          "white": "all",              # the "All" button; `all` is now the only id
+                          "blackout": "off"}           # alias removed
+
         def _mig_scene(k):
-            return "checkers" if k == "alternate" else k
+            return _SCENE_RENAMES.get(k, k)
         engine.scene_speeds.update(
             {_mig_scene(k): int(v) for k, v in settings.get("scene_speeds", {}).items()})
         engine.scene_drifts.update(

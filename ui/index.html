@@ -799,7 +799,7 @@
     /* Selected scene: same white glowing ring as a held light bulb (.light.held-highlight). */
     .sb.active { opacity: 1; border-color: #fff; box-shadow: 0 0 0 3px #fff, 0 0 18px 5px rgba(255,255,255,0.75); }
     /* White-background scenes (All, Strobe): red ring so it reads against the bright button. */
-    .sb.active.s-white, .sb.active.s-strobe { border-color: #e02020; box-shadow: 0 0 0 3px #e02020, 0 0 18px 5px rgba(224,32,32,0.75); }
+    .sb.active.s-all, .sb.active.s-strobe { border-color: #e02020; box-shadow: 0 0 0 3px #e02020, 0 0 18px 5px rgba(224,32,32,0.75); }
     .sb.holding { border-color: rgba(255,255,255,0.15); border-style: dashed; }
 
     /* Mini light diagrams (location scenes) */
@@ -810,7 +810,7 @@
     .md.off  { background: #181818; border: 1px solid #222; }
 
     /* Scene appearances */
-    .s-front, .s-back, .s-center, .s-mid, .s-left, .s-right, .s-everywhere { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
+    .s-front, .s-back, .s-center, .s-centerfront, .s-left, .s-right, .s-everywhereallatonce { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
 
     /* Split pair button — two halves share one grid cell */
     .sb-pair {
@@ -853,7 +853,7 @@
     .s-subdivide{ background: radial-gradient(circle at 25% 30%, #ffcf5c 0%, transparent 30%), radial-gradient(circle at 75% 35%, #ff8a3c 0%, transparent 32%), radial-gradient(circle at 50% 75%, #7a4a1a 0%, transparent 40%), #1a1008; color: #ffd28a; }
     .s-heartbeat{ background: radial-gradient(circle at 50% 42%, #ff2d5e 0%, #6a0022 55%, #180007 100%); color: #ffb3c6; }
     .s-strobe   { background: #f0f0f0; color: #bbb; text-shadow: 0 0 3px #000; }
-    .s-white    { background: #ffffff; color: #999; text-shadow: 0 0 4px #000; box-shadow: 0 0 18px 4px rgba(255,255,255,0.55); }
+    .s-all      { background: #ffffff; color: #999; text-shadow: 0 0 4px #000; box-shadow: 0 0 18px 4px rgba(255,255,255,0.55); }
     .s-off      { background: #0c0c0c; border-color: #181818; color: #666; }
 
     /* ── Map / Signals buttons ── */
@@ -1776,10 +1776,10 @@
     },
     { pair: [
         { id: 'center', cls: 's-center', label: 'Center',    diagram: [[0,1,1,0],[0,1,1,0]] },
-        { id: 'mid',    cls: 's-mid',    label: 'Center Front', diagram: [[0,0,0,0],[0,1,1,0]] },
+        { id: 'centerfront', cls: 's-centerfront', label: 'Center Front', diagram: [[0,0,0,0],[0,1,1,0]] },
       ], col: true
     },
-    { id: 'everywhere', cls: 's-everywhere', label: 'Everywhere all at once', icon: '✦' },
+    { id: 'everywhereallatonce', cls: 's-everywhereallatonce', label: 'Everywhere all at once', icon: '✦' },
     { section: 'Solid' },
     { id: 'rainbow',   cls: 's-rainbow',  label: 'Rainbow',    icon: '◑' },
     { id: 'ocean', cls: 's-ocean',label: 'Ocean',      icon: '🌊' },
@@ -1796,7 +1796,7 @@
     { id: 'subdivide', cls: 's-subdivide',label: 'Subdivide',  icon: '▦' },
     { id: 'heartbeat', cls: 's-heartbeat',label: 'Heartbeat',  icon: '❤' },
     { section: 'Dynamic' },
-    { id: 'white',     cls: 's-white',    label: 'All',        icon: '☀' },
+    { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
     { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
     { id: 'pulse',     cls: 's-pulse',    label: 'Pulse',      icon: '◉' },
     { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
