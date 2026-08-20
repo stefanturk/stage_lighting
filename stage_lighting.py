@@ -3946,6 +3946,24 @@ class SceneEngine:
     # looks (a solid flood, the checkers 2-beat swap, a location zone, everywhere). off/strobe stay
     # sharp (the hard cut IS the effect) and the animated scenes (split/rainbow/chase/…) already
     # smooth themselves, so they snap (slew 0). See _slew_toward / _set_scene_locked.
+    # Every scene name _set_scene_locked can actually paint. A name outside this set used to be
+    # accepted anyway: set_scene stored it in self.current, no dispatch branch matched, nothing
+    # repainted, and the stage froze on the previous scene's last frame — lit, colourful, and
+    # completely unresponsive. That is what the old "blackout" alias did, and removing the aliases
+    # made it reachable from any stale bookmark or shortcut still sending /scene/white, so the
+    # names are now checked instead of trusted.
+    #
+    # KEEP IN SYNC with the dispatch chain in _set_scene_locked. scratchpad/scene_name_tests.py
+    # cross-checks this set against both the dispatch source and the UI's SCENES list, so drift is
+    # caught offline rather than on stage.
+    SCENE_NAMES = frozenset({
+        "off", "all", "strobe", "pulse",
+        "front", "back", "left", "right", "center", "centerfront", "everywhereallatonce",
+        "rainbow", "ocean", "split", "checkers",
+        "sparkle", "chase", "fireworks", "disco",
+        "aurora", "mirror", "subdivide", "heartbeat",
+        "shift",          # engine-only: no UI button
+    })
     # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
     # park over them: picking one of these is an explicit statement that the rig should stop
     # deciding things, so Auto Scene, Auto Colour, Auto Dim and Beat Light all stand down until
@@ -6887,6 +6905,12 @@ class SceneEngine:
             self._set_scene_locked(name, instant=instant, reason=reason)
 
     def _set_scene_locked(self, name, instant=False, reason="?"):
+        # Refuse rather than freeze. Every caller funnels through here, so this catches an HTTP
+        # request, a typo in AUTO_SCENES and a stale persisted name alike — and leaves the stage
+        # on whatever it was already showing, which is always a better outcome than a dead scene.
+        if name not in self.SCENE_NAMES:
+            _diag_record("SCENE", f"refused unknown scene {name!r} ({reason})")
+            return
         # Provenance: every scene change is attributable. Without this, a scene that changes on
         # its own is indistinguishable in the log from one the operator pressed — and the whole
         # class of "why did it jump?" bugs (Auto Dim, the auto-cycler, a stall restart) can only
@@ -11390,6 +11414,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 rest = self.path[len("/scene/"):]
                 name, _, query = rest.partition("?")
                 instant = "instant=1" in query   # hold/preview → snap, no roll-out, no beat-sync wait
+                # Answer honestly instead of accepting it and doing nothing. The engine refuses an
+                # unknown name too (see _set_scene_locked), but a 200 for a scene that will never
+                # appear is how a stale client stays broken quietly.
+                if name not in SceneEngine.SCENE_NAMES:
+                    self.send_response(400); self.end_headers(); return
                 # Hitting Off means "stop" — cancel auto so it doesn't cycle back on.
                 if name == "off":
                     engine.set_auto(False)
