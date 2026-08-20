@@ -588,13 +588,28 @@ AUDIO_LEVEL_LOG_S = 20.0       # AUDIO-LEVEL diag cadence (0 disables). The only
 # them made the rig light itself up in a dead room every 60s when the capture self-heal reset
 # heard_sound_ever. Each timer advances only on positive evidence of its OWN state; in the band
 # between these two, both hold where they are.
-AUDIO_DIM_QUIET_S = 0.6        # silence at least this long is positive evidence of QUIET...
+AUDIO_DIM_QUIET_S = 1.5        # silence at least this long is positive evidence of QUIET...
 AUDIO_DIM_SOUND_S = 0.25       # ...and silence shorter than this is positive evidence of SOUND.
-AUDIO_DIM_ENTER_S = 0.9        # quiet must then hold this long before Auto Dim parks on Pulse
-                               # (~1.5s door to door)...
+AUDIO_DIM_ENTER_S = 2.0        # quiet must then hold this long before Auto Dim parks on Pulse
+                               # (~3.5s door to door). Raised from 0.6/0.9 (~1.5s door to door):
+                               # measured live against a real drummer, a breath before a fill or a
+                               # softer passage routinely ran longer than that and parked the stage
+                               # mid-song every few seconds. This is tuned for "the room went
+                               # quiet", not for a continuous track's rests — see also
+                               # AUDIO_DIM_REENTER_COOLDOWN_S below, which is what actually stops
+                               # the repeat flapping once a false entry does happen.
 AUDIO_DIM_EXIT_S = 0.4         # ...and sound must hold this long before it leaves (~0.65s).
                                # Debounce, so a single chunk hovering at the gate can't drive a
                                # scene change.
+AUDIO_DIM_REENTER_COOLDOWN_S = 4.0  # after a resume (see _exit_pulse_fallback(resumed=True)), a
+                               # new quiet spell is ignored for this long. Without it, the ENTER_S/
+                               # EXIT_S pair above only debounces which way an edge reads — nothing
+                               # stops the whole quiet->resume cycle from repeating every few
+                               # seconds against natural gaps in live playing, and each repeat is a
+                               # real full-rig repaint (new scene, new per-light animation thread)
+                               # competing for the same CPU/GIL the audio capture thread needs to
+                               # stay real-time. Same idea as AUTO_RELOCK_COOLDOWN_S below, for the
+                               # same reason.
                                #
                                # At 1.5s a one-bar stop-hit at 120 BPM (2.0s) WILL dip the stage to
                                # Pulse and back. That is intended — coming down to Pulse for a
@@ -4374,6 +4389,8 @@ class SceneEngine:
         # request_scene defers via a threading.Timer to the next measure — so an exit could observe
         # a scene the enter hadn't applied yet and strand the rig in Pulse permanently.
         self._pulse_fallback_active = False
+        self._dim_resumed_t = 0.0           # stamped by _exit_pulse_fallback(resumed=True) — see
+                                             # AUDIO_DIM_REENTER_COOLDOWN_S
         # Stride tier hysteresis for Beat Light — see _pulse_stride.
         self._pulse_fast_tier = False
         # ...and the same for the flash floor itself (AUDIO_CONF_FLASH_MIN/_FLASH_DROP): whether
@@ -6332,6 +6349,9 @@ class SceneEngine:
             if not resumed or not self.auto_on:
                 return
         if resumed:
+            # Arms AUDIO_DIM_REENTER_COOLDOWN_S — a quiet spell reappearing right after a resume
+            # (a live drummer's next natural gap) must not immediately park the stage again.
+            self._dim_resumed_t = time.time()
             # A new SCENE was already the point of the resumed path; a new COLOUR is the other half
             # of "something happened". Gated on auto_on because that is the toggle by which the
             # operator has said they want the rig choosing colours for them — with it off, the
@@ -6809,7 +6829,8 @@ class SceneEngine:
             # un-park branch still runs.
             if ((self.silence_fallback_enabled or self.current == "pulse")
                     and quiet_since is not None
-                    and now - quiet_since >= AUDIO_DIM_ENTER_S):
+                    and now - quiet_since >= AUDIO_DIM_ENTER_S
+                    and now - self._dim_resumed_t >= AUDIO_DIM_REENTER_COOLDOWN_S):
                 self._enter_pulse_fallback()
             elif loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S:
                 self._exit_pulse_fallback(resumed=True)   # the music genuinely came back
@@ -11184,8 +11205,15 @@ class SceneEngine:
 
 # ── HTTP Server ───────────────────────────────────────────────────────────────
 
+STATE_CACHE_S = 0.1   # cap /state's recomputation rate to ~10Hz. The iPad polls at ~30Hz, and the
+                       # UI is a reference display allowed to lag — the real lights are not. This
+                       # protects the audio capture thread's CPU/GIL budget from a handler that
+                       # rebuilds a full per-light state dict (several O(lights) passes) on every
+                       # single one of those 30 requests/sec.
+
 def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     ui_file = Path(__file__).parent / "ui" / "index.html"
+    _state_cache = {"t": 0.0, "body": None}
 
     class Handler(BaseHTTPRequestHandler):
         # Bound every blocking socket op (header readline + body rfile.read).
@@ -11273,10 +11301,15 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                 "light_map": engine.light_map,
                                 "events": events, "entries": entries})
             elif self.path == "/state":
+                _now_c = time.monotonic()
+                if (_state_cache["body"] is not None
+                        and _now_c - _state_cache["t"] < STATE_CACHE_S):
+                    self._json_bytes(_state_cache["body"])
+                    return
                 sc = engine.staged_color
                 _seg_cells = engine._segment_occupied_cells()
                 _seg_lights = engine._segment_lights_state()
-                self._json({
+                _state_body = json.dumps({
                     "scene": engine.current,
                     "bpm": round(tap.bpm, 1),
                     "tempo_source": engine.tempo_source,
@@ -11397,7 +11430,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                        and engine._mapping_current_sku() in engine._per_segment_skus,
                         "seg_index": engine._mapping_current_seg,
                     },
-                })
+                }).encode()
+                _state_cache["t"] = _now_c
+                _state_cache["body"] = _state_body
+                self._json_bytes(_state_body)
             else:
                 self.send_response(404); self.end_headers()
 
@@ -11738,7 +11774,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self.send_response(404); self.end_headers()
 
         def _json(self, data):
-            body = json.dumps(data).encode()
+            self._json_bytes(json.dumps(data).encode())
+
+        def _json_bytes(self, body):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", len(body))
