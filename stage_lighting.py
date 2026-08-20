@@ -496,12 +496,30 @@ AUDIO_AUDIBLE_HOLD_MAX_S = 2.0 # Light goes dark in well under a second instead 
                                # and off between drum hits on exactly the cleanest signal we can be
                                # given. Two beats sits through any normal gap; the MAX clamp keeps
                                # a very slow tempo from making "immediate" mean two seconds.
-AUDIO_SOUND_FLOOR = 200        # raw |sample| above this = "something is playing" (of 32767). The
-                               # ABSOLUTE half of the level gate — deliberately far below anything
-                               # the onset detectors would trigger on, since "I hear noise but can't
-                               # find a beat" must read as unlocked (purple), not silent (red). Its
-                               # real job is the dead-mic/unplugged case; see AUDIO_SILENCE_REL for
-                               # the half that actually catches a stop in a loud room.
+AUDIO_SOUND_FLOOR = 2000       # raw |sample| above this = "something is playing" (of 32767). The
+                               # ABSOLUTE half of the level gate — its real job is the
+                               # dead-mic/unplugged case; see AUDIO_SILENCE_REL for the half that
+                               # actually catches a stop in a loud room.
+                               #
+                               # Measured on the rig against a REAL kit (scratchpad/rig_watch.py,
+                               # 2026-08-19, ~190s of a drummer alternating playing and stopping),
+                               # in these units, per 32ms chunk:
+                               #
+                               #   quiet room, drummer seated   p50 3   p99 89   max 675
+                               #   playing                      p50 13700        max 14958
+                               #
+                               # Four orders of magnitude apart, so the old 200 was not "low", it
+                               # was inside the noise: sticks on a rim, a chair, a hand on a head
+                               # all land at 160-320 and flipped the toggle red->purple. 2000 sits
+                               # 3x above the loudest stray (a cymbal decay tail) and 7x below the
+                               # median hit.
+                               #
+                               # The one measurement NOT covered: deliberately soft playing peaked
+                               # at ~2400 in an earlier 20s take, which is right on top of this. If
+                               # brushes/ghost notes ever read as silence, that is this constant,
+                               # and the fix is a quiet-playing capture to set it from rather than
+                               # a guess. Note "unlocked" still reads purple, not red, for anything
+                               # above the gate the PLL can't find a beat in.
 AUDIO_SILENCE_REL = 0.06       # ...and the RELATIVE half: a chunk also has to clear this fraction
                                # (~-24dB) of the recent music level to count as sound. A fixed
                                # absolute floor cannot detect "the music stopped" at gig volume —
@@ -3761,8 +3779,13 @@ class SceneEngine:
     # browser ran its own auto timer, so a backgrounded/forgotten tab kept firing scene
     # changes nobody could see = "phantom" changes.) Lists mirror the UI's AUTO_SCENES
     # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
+    # All 12 of the UI's non-Location, non-Dynamic scenes: the Solid, Crazier and Coordinated
+    # sections. Coordinated was added to the UI without being added here, so auto rotation (and the
+    # scene _exit_pulse_fallback picks on resume, which draws from this same list) had been
+    # choosing from 8 of 12 and never showed aurora/mirror/subdivide/heartbeat on its own.
     AUTO_SCENES = ["rainbow", "ocean", "split", "checkers",
-                   "sparkle", "chase", "fireworks", "disco"]
+                   "sparkle", "chase", "fireworks", "disco",
+                   "aurora", "mirror", "subdivide", "heartbeat"]
 
     # Scenes whose STRIPS ease (soft ~0.5s fade) instead of hard-cutting — the abrupt all-at-once
     # looks (a solid flood, the checkers 2-beat swap, a location zone, everywhere). off/strobe stay
@@ -3792,6 +3815,12 @@ class SceneEngine:
     # outgoing scene's thread alive so it keeps animating not-yet-revealed slots instead of
     # freezing them; each slot then blends from the outgoing scene's live color to the
     # incoming scene's color over BLEND_S right as the reveal front reaches it.
+    # How long the stage takes to melt into Pulse, in beats. Pulse is where Auto Dim parks when the
+    # room goes quiet, so this fade is the visual for "the music stopped" — at the old 2.0 beats
+    # (~1.2s at 100 BPM) it read as a cut rather than a settle. Both halves of the entry read this
+    # ONE constant (the blocking bulb crossfade and the companion strip fade in _pulse_loop); they
+    # must stay equal or the strips arrive somewhere the bulbs have not reached yet.
+    PULSE_ENTRY_BEATS = 6.0
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
     OUTGOING_MAX_S = 3.0    # safety cap — the outgoing thread never outlives this either way
     # Sawtooth brightness envelope: on these mostly-one-color scenes, each light/segment snaps to
@@ -6050,6 +6079,12 @@ class SceneEngine:
         if self.current != "pulse" or not restore:
             return
         if resumed:
+            # A new SCENE was already the point of the resumed path; a new COLOUR is the other half
+            # of "something happened". Gated on auto_on because that is the toggle by which the
+            # operator has said they want the rig choosing colours for them — with it off, the
+            # staged colour is the operator's pick and this must not overwrite it.
+            if self.auto_on:
+                self._auto_pick_color()
             candidates = [s for s in self.AUTO_SCENES if s != restore] or [restore]
             self.request_scene(random.choice(candidates), reason="dim-exit-resumed")
         else:
@@ -6429,9 +6464,33 @@ class SceneEngine:
             # silence is separate and fast — see audio_tempo.audible in _pulse_stride.
             now = time.time()
             at = self.audio_tempo
+            # THREE states, not two. "Not quiet" is NOT the same claim as "sound came back", and
+            # conflating them made the rig light itself up in a dead room every 60 seconds:
+            #
+            #   21:59:25  SCENE      chase -> pulse (dim-enter)          <- correct, room went quiet
+            #   22:00:23  AUDIO-HEAL silent 60s, reopening /dev/dsp
+            #   22:00:24  SCENE      pulse -> disco (dim-exit-resumed)   <- 1s later, still silent
+            #
+            # The capture self-heal (see _capture_loop's AUDIO-HEAL block) reopens the device after
+            # 60s of silence, which returns through _run and resets heard_sound_ever — correct on
+            # its own terms, since that flag means "cleared the gate SINCE CAPTURE STARTED" and
+            # capture just restarted. But the old `loud_since = None if quiet else (loud_since or
+            # now)` treated the resulting not-quiet as positive evidence of sound, so one second
+            # later the resumed path fired and jumped to a random scene. That jump ignores
+            # auto_on, so it looked exactly like Auto Scene running with Auto Scene switched off,
+            # and it repeated every 60s for as long as the room stayed silent.
+            #
+            # So each timer now advances only on POSITIVE evidence of its own state, and the
+            # detector-knows-nothing case (any restart: heal, dongle replug, capture error) holds
+            # both timers where they are. Holding is the right answer, not a default to either
+            # side: a restart is not news about the room, so whatever was true before it stays
+            # true until the mic actually reports something.
             quiet = at.heard_sound_ever and at.no_signal
-            quiet_since = (quiet_since or now) if quiet else None
-            loud_since = None if quiet else (loud_since or now)
+            sound = at.heard_sound_ever and not at.no_signal
+            if quiet:
+                quiet_since, loud_since = (quiet_since or now), None
+            elif sound:
+                quiet_since, loud_since = None, (loud_since or now)
             if (self.silence_fallback_enabled and quiet_since is not None
                     and now - quiet_since >= AUDIO_DIM_ENTER_S):
                 self._enter_pulse_fallback()
@@ -8353,7 +8412,8 @@ class SceneEngine:
         # toward the same target over the same window, concurrently with the blocking bulb fade.
         rv0, gv0, bv0 = self.live_color
         target = [(max(1, int(rv0 * MAX_V)), max(1, int(gv0 * MAX_V)), max(1, int(bv0 * MAX_V)))] * n
-        entry_dur = 0.0 if self._instant else max(0.25, 2.0 * self.tap.beat_seconds)
+        entry_dur = (0.0 if self._instant
+                     else max(0.75, self.PULSE_ENTRY_BEATS * self.tap.beat_seconds))
         if entry_dur > 0 and self._strip_indices:
             strip_prev = {i: self._strip_raw_buf.get(self._dev_anchor.get(i, i), (0, 0, 0, False))[:3]
                           for i in self._strip_indices}
@@ -8370,7 +8430,10 @@ class SceneEngine:
                     time.sleep(0.03)
 
             threading.Thread(target=_strip_entry_fade, daemon=True).start()
-        self._crossfade_in(target)
+        # _crossfade_in BLOCKS for the whole window, so this is also how long the pulse thread
+        # takes to reach its steady loop — it bails on _stop / scene supersession, so an impatient
+        # scene change still cuts straight through.
+        self._crossfade_in(target, beats=self.PULSE_ENTRY_BEATS)
         if self._stop.is_set():
             return
         prev_t = time.time()   # restart the clock after the fade so phase advances from 0 cleanly

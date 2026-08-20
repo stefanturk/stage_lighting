@@ -725,11 +725,17 @@
     .scenes {
       display: grid;
       grid-template-columns: repeat(4, 90px);
-      /* rows: header, 4 btns, header, 4 btns, header, 4 btns, tiny-header, 4 btns
+      /* One (header, buttons) pair per section, and SCENES in the script below declares five of
+         them — Location, Solid, Crazier, Coordinated, Dynamic. The list used to name four pairs
+         and stop, so when Coordinated was added the last two tracks fell through to implicit
+         auto-sizing and the Dynamic row (All/Strobe/Pulse/Off) shrank to fit its content while
+         every row above it stayed 72px. repeat() ties the count to the sections; grid-auto-rows
+         is the backstop so the NEXT section added is merely wrong-by-default rather than short.
          Buttons are deliberately RECTANGLES (90 wide x 72 tall, 80% of the old square) —
          there are enough scenes now that square tiles no longer fit the screen, and the
          icon+label stack needs the width far more than it needs the height. */
-      grid-template-rows: 18px 72px 18px 72px 18px 72px 18px 72px;
+      grid-template-rows: repeat(5, 18px 72px);
+      grid-auto-rows: 72px;
       gap: 6px;
     }
 
@@ -1498,10 +1504,12 @@
       .divider { margin: 0; }
 
       /* Scene grid: shorter rows, ~9% narrower columns (82px vs 90px). Same 80% row height
-         as the full-size grid above — rectangles, not squares. */
+         as the full-size grid above — rectangles, not squares. Five section pairs, same as the
+         full-size grid; see the note there. */
       .scenes {
         grid-template-columns: repeat(4, 82px);
-        grid-template-rows: 9px 37px 9px 37px 9px 37px 9px 37px;
+        grid-template-rows: repeat(5, 9px 37px);
+        grid-auto-rows: 37px;
       }
       .sb { padding: 3px 2px; font-size: 7px; gap: 2px; }
       .sb .icon { font-size: 10px; }
