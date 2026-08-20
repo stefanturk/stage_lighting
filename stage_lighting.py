@@ -3946,6 +3946,21 @@ class SceneEngine:
     # looks (a solid flood, the checkers 2-beat swap, a location zone, everywhere). off/strobe stay
     # sharp (the hard cut IS the effect) and the animated scenes (split/rainbow/chase/…) already
     # smooth themselves, so they snap (slew 0). See _slew_toward / _set_scene_locked.
+    # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
+    # park over them: picking one of these is an explicit statement that the rig should stop
+    # deciding things, so Auto Scene, Auto Colour, Auto Dim and Beat Light all stand down until
+    # another scene is picked. Note this means turning Auto Scene on while sitting on Off does
+    # nothing at all — that is the intent, not a bug.
+    #
+    # "all" AND "white" because they are the SAME scene: the UI's "All" button sends the id
+    # `white` (there is no `all` button — see SCENES in ui/index.html), and `all` is the legacy
+    # name that shares the dispatch branch. Listing only one of them would leave the button the
+    # operator actually presses uncovered.
+    MANUAL_HOLD_SCENES = {"off", "all", "white"}
+    # ...and what Beat Light additionally skips. Strobe is here for a different reason — its own
+    # flash conflicts visually with Beat Light's — and is NOT a manual hold: the auto-cycler may
+    # still rotate away from it.
+    PULSE_MUTE_SCENES = MANUAL_HOLD_SCENES | {"strobe"}
     SLEW_SCENES = {"all", "white", "front", "back", "left", "right",
                    "center", "mid", "checkers", "everywhere"}
     STRIP_SLEW_S = 0.5
@@ -6238,13 +6253,34 @@ class SceneEngine:
             self._pulse_q_stop.wait(nap)
 
     def _enter_pulse_fallback(self):
-        """Genuine silence (nothing above the level gate for AUDIO_NO_SIGNAL_S, on a mic that has
-        heard something at some point): park the stage on the ambient 'pulse' scene instead of
-        continuing to show a stale/frozen tempo. Independent of Beat Light. No-op if already in
-        fallback, or if there's nothing meaningful to fall back from (off/already pulse)."""
+        """Genuine silence (nothing above the level gate, on a mic that has heard something at some
+        point): park the stage on the ambient 'pulse' scene instead of continuing to show a
+        stale/frozen tempo. Independent of Beat Light. No-op if already in fallback.
+
+        Two scenes are special:
+
+          MANUAL_HOLD_SCENES — never parked over. The operator pinned the stage there.
+
+          pulse — the operator may have picked it themselves, in which case there is no scene to
+            park over and nothing to restore. It still ARMS the fallback (gated on auto_on, the
+            toggle by which the operator has asked the rig to choose scenes), so that the room
+            coming back lifts them out of it into a real scene. Without this, choosing Pulse in a
+            quiet room was a one-way door: the enter bailed on "already pulse", so the exit never
+            had an armed state to act on and the stage sat on Pulse through the whole set.
+            Deliberately only reachable through SILENCE — picking Pulse while music is playing
+            never arms, so it stays exactly where it was put."""
         if self._pulse_fallback_active:
             return
-        if self.current in ("off", "pulse"):
+        if self.current in self.MANUAL_HOLD_SCENES:
+            return
+        if self.current == "pulse":
+            if not self.auto_on:
+                return
+            # No restore target: there was no scene here before, so the exit takes its
+            # resumed path from the full rotation instead of excluding one.
+            self._pulse_fallback_scene = None
+            self._pulse_fallback_active = True
+            _diag_record("SCENE", "pulse armed for dim-exit (operator's own Pulse)")
             return
         self._pulse_fallback_scene = self.current
         self._pulse_fallback_active = True
@@ -6262,14 +6298,25 @@ class SceneEngine:
                           made it false and ran the came-back path.
 
         Either way, only if the user hasn't since picked something else — self.current would no
-        longer be 'pulse' in that case, so leave their choice alone."""
+        longer be 'pulse' in that case, so leave their choice alone. That check also covers the
+        operator pressing Off while the rig is parked: Off is a manual hold, so nothing lifts it.
+
+        `restore` is None when the operator parked on Pulse themselves (see _enter_pulse_fallback).
+        The resumed path does not need one — it picks from the whole rotation — but the restore
+        path has nowhere to go, so it leaves them on the Pulse they chose."""
         if not self._pulse_fallback_active:
             return
         restore = self._pulse_fallback_scene
         self._pulse_fallback_scene = None
         self._pulse_fallback_active = False
-        if self.current != "pulse" or not restore:
+        if self.current != "pulse":
             return
+        if not restore:
+            # The operator's own Pulse (see _enter_pulse_fallback). There is nothing to restore,
+            # and the wake-up is Auto Scene's to make — re-checked here, not just at arming time,
+            # so switching Auto Scene off during the silence leaves them on the Pulse they picked.
+            if not resumed or not self.auto_on:
+                return
         if resumed:
             # A new SCENE was already the point of the resumed path; a new COLOUR is the other half
             # of "something happened". Gated on auto_on because that is the toggle by which the
@@ -6666,9 +6713,11 @@ class SceneEngine:
         pulse_enabled — it has to keep watching for a relock (to resume flashing) and for real
         silence (to enter/exit the Pulse fallback) at all times, not just while Beat Light is on."""
         last_beat = None
-        # Debounce edges for the Auto Dim state machine below. no_signal already has an 8s timer
-        # behind it, but it is a per-chunk boolean with no hysteresis, so audio hovering at the
-        # level gate can toggle it — and every false edge used to be a scene change.
+        # Debounce edges for the Auto Dim state machine below. Its evidence (at.silent_for against
+        # AUDIO_DIM_QUIET_S/_SOUND_S) is recomputed per chunk with no hysteresis of its own, so
+        # audio hovering at the level gate can toggle it — and every false edge is a scene change.
+        # Note the machine deliberately does NOT consult tempo_source: the detector listens from
+        # boot whether or not Auto Tap is driving the tempo, so Auto Dim works with Auto Tap off.
         quiet_since = None
         loud_since = None
         # Upcoming beat index "soft" style's pre-rise has already fired for — armed once per
@@ -6738,7 +6787,14 @@ class SceneEngine:
                 quiet_since, loud_since = (quiet_since or now), None
             elif sound:
                 quiet_since, loud_since = None, (loud_since or now)
-            if (self.silence_fallback_enabled and quiet_since is not None
+            # `or self.current == "pulse"`: arming the operator's OWN Pulse for a wake-up is a
+            # scene choice, not a dim, so it is gated on Auto Scene (checked inside
+            # _enter_pulse_fallback) rather than on Auto Dim. Folded into this condition rather
+            # than added as a fourth branch so the disable path below keeps working — with Auto
+            # Dim switched off mid-silence on any OTHER scene this is still False, and the
+            # un-park branch still runs.
+            if ((self.silence_fallback_enabled or self.current == "pulse")
+                    and quiet_since is not None
                     and now - quiet_since >= AUDIO_DIM_ENTER_S):
                 self._enter_pulse_fallback()
             elif loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S:
@@ -6757,7 +6813,7 @@ class SceneEngine:
             # actually fire (same stride/enabled/silent/scene gating as the real fire below) so
             # a stride-skipped beat (lower confidence tiers) doesn't get a rise with no peak after it.
             if (self.pulse_style == "soft" and self.pulse_enabled and not silent
-                    and self.current not in ("off", "strobe")):
+                    and self.current not in self.PULSE_MUTE_SCENES):
                 next_bi = bi + 1
                 stride = self._pulse_stride(audio_active)
                 if (stride and next_bi % stride == self._pulse_phase(stride)
@@ -6782,7 +6838,7 @@ class SceneEngine:
                 # Strobe's own flash already conflicts visually with Beat Light's — skip firing
                 # while it's current (not a full disable: resumes instantly on any other scene).
                 firing = (bool(stride) and self.pulse_enabled and not silent
-                          and self.current not in ("off", "strobe"))
+                          and self.current not in self.PULSE_MUTE_SCENES)
                 self._pulse_firing = firing
                 should_fire = firing and bi % stride == self._pulse_phase(stride)
                 if should_fire:
@@ -6810,7 +6866,7 @@ class SceneEngine:
                     # Arm the build toward whichever beat fires NEXT (search forward past any
                     # stride-skipped beats — bounded, stride maxes out at 8) so a lower-confidence
                     # cadence still gets its peak on the right beat instead of a skipped one.
-                    if self.pulse_enabled and not silent and self.current not in ("off", "strobe"):
+                    if self.pulse_enabled and not silent and self.current not in self.PULSE_MUTE_SCENES:
                         next_stride = self._pulse_stride(audio_active)
                         if next_stride:
                             nb = bi + 1
@@ -7437,8 +7493,15 @@ class SceneEngine:
                     # pre-silence scene is never restored). Keep the beat targets rolling forward
                     # while parked so the rotation resumes with a FULL interval instead of firing
                     # a burst of catch-up changes the moment the music comes back.
+                    #
+                    # A MANUAL HOLD (Off / All) stands the whole cycler down the same way, and for
+                    # a stronger reason: the operator pinned the stage there by hand, so neither a
+                    # scene nor a COLOUR change may fire. Rolling the targets forward rather than
+                    # just skipping the checks means leaving the hold resumes with a full interval
+                    # instead of a burst of catch-up changes.
                     parked = self._pulse_fallback_active
-                    if parked:
+                    held = self.current in self.MANUAL_HOLD_SCENES
+                    if parked or held:
                         self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
                         self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
                     if self.tempo_source == "audio":
@@ -7450,7 +7513,7 @@ class SceneEngine:
                         if locked and not self._auto_prev_locked:
                             if (self._auto_unlock_t
                                     and now - self._auto_unlock_t >= self.AUTO_RELOCK_MIN_UNLOCK_S
-                                    and not parked
+                                    and not parked and not held
                                     and now - self._auto_last_scene_t >= self.AUTO_RELOCK_COOLDOWN_S):
                                 self._auto_pick_scene()
                                 self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
@@ -7473,7 +7536,7 @@ class SceneEngine:
                         # is a song changing under a held grid. Losing the grid is the re-lock
                         # branch's business, above.
                         if (self._auto_songchange_armed
-                                and not parked
+                                and not parked and not held
                                 and locked
                                 and self.audio_tempo.audible
                                 and self._auto_conf_ema >= AUDIO_CONF_MID
