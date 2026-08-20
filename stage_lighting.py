@@ -1758,6 +1758,37 @@ class AudioTempoDetector:
             self.confidence = pll.confidence
             _diag_record("AUDIO-SEED", f"tap seeded bpm={bpm:.1f}")
 
+    def reset_on_silence(self, why="dim-enter"):
+        """Called the moment Auto Dim genuinely parks the stage (SceneEngine._enter_pulse_fallback)
+        — the room has, by that already-tuned judgment, actually gone quiet, not just paused
+        between hits.
+
+        Without this, the room going quiet DIDN'T stop the detector trusting its old read: `locked`
+        and `confidence` only zero out after AUDIO_LOCK_DROP_S (up to ~12s at high confidence, via
+        AUDIO_LOCK_DROP_CONF_SCALE) — several times slower than Auto Dim's own ~3.5s door-to-door
+        silence judgment — and even then, `_BeatPLL.bpm_hist` (the whole basis of `.confidence`,
+        see its docstring) is deliberately NOT cleared on an ordinary re-bootstrap, so a kick or two
+        after the room comes back can snap confidence straight back to whatever it was before the
+        gap, on whatever grid — right or an octave off — that was last playing. Measured live:
+        after a real stop, the very next lock reported high confidence within a couple of seconds,
+        and twice re-locked onto double the true tempo right after.
+
+        This does not touch `pll.period`/`.phase` — the free-running grid stays as a reasonable
+        starting guess for what's about to resume (per _BeatPLL's own docstring, it's built to
+        persist gently rather than reset on every hit) — but it has to EARN its confidence back
+        through fresh bpm_hist evidence instead of inheriting trust from before the gap, and the
+        tap octave anchor is released exactly as it already is on the slower no_signal path (the
+        operator's tap described the song that just ended)."""
+        self.locked = False
+        self.confidence = 0.0
+        pll = self._pll
+        if pll is not None:
+            pll.bpm_hist.clear()
+            pll.release_tap_octave(why)
+        snare = self._snare
+        if snare is not None:
+            snare.reset()
+
     def stop(self):
         self._enabled = False
         thread = self._thread
@@ -3861,10 +3892,7 @@ class SceneEngine:
     SPEED_MIRROR = [50.0, 32.0, 20.0, 12.0]
     # Subdivide: multiplier on each zone's beat-subdivision stride (bigger = slower/rarer
     # flashes everywhere at once, same "beats per step" convention as SPEED_CHASE).
-    SPEED_SUBDIVIDE = [2.0, 1.6, 1.2, 0.8]
-    # Heartbeat: decay time (seconds) of the once-per-bar cluster flash — slow→ultra shortens
-    # it from a lingering thump to a snappy hit.
-    SPEED_HEARTBEAT = [0.9, 0.6, 0.4, 0.25]
+    SPEED_SUBDIVIDE = [32.0, 25.6, 19.2, 12.8]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
     # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
     # DRIFT_SPEED_MULT[speed] (ultra = 4x slow). Drift AMOUNT sets only how FAR the hue wanders
@@ -3998,7 +4026,7 @@ class SceneEngine:
     # whatever is physically on its LEDs toward the new scene, then the per-scene steady-state slew
     # above takes over (0 again for sawtooth/animated scenes, so their sharpness returns).
     # Hold/preview (_instant) still snaps.
-    STRIP_ENTRY_FADE_S = 0.5
+    STRIP_ENTRY_FADE_S = 2.0
     # How a scene ENTERS (its spatial rollout), independent of the previous scene. The location
     # scenes, checkers and split run their own author-side cascades ("author" — not listed); every
     # unlisted scene enters by plain fade (bulb hardware fade + the strip entry window above). The
@@ -4009,7 +4037,9 @@ class SceneEngine:
     #   bloom    — center-out reveal (Euclidean from the grid center, like the fireworks blast)
     #   converge — from the SIDES in (left/right edges first, center last) — reverse bloom
     SCENE_ENTRY = {"disco": "dissolve", "fireworks": "bloom",
-                   "ocean": "bloom", "sparkle": "bloom"}
+                   "ocean": "bloom", "sparkle": "bloom",
+                   "mirror": "converge", "subdivide": "converge",
+                   "heartbeat": "bloom"}
     # Live crossfade rollout (soft handoff): switching INTO a SCENE_ENTRY scene keeps the
     # outgoing scene's thread alive so it keeps animating not-yet-revealed slots instead of
     # freezing them; each slot then blends from the outgoing scene's live color to the
@@ -5662,6 +5692,15 @@ class SceneEngine:
         center = (row_len - 1) / 2.0
         return min(1.0, abs(si - center) / center)
 
+    def _row_depth_weight(self, ri, n_rows):
+        """0.0 at the middle row (by depth/index), 1.0 at the front-most/back-most row —
+        same shape as _row_edge_weight but along the row axis (depth) instead of the
+        within-row axis (left/right). Used by Subdivide's front/back-vs-center split."""
+        if n_rows <= 1:
+            return 0.0
+        center = (n_rows - 1) / 2.0
+        return min(1.0, abs(ri - center) / center)
+
     def _strip_arrow(self, idx):
         """A strip's extension axis + direction — PURELY positional, independent of the flip toggle.
         Edge column → horizontal outward (col 0 → -1 left, last col → +1 right); interior column →
@@ -6302,6 +6341,13 @@ class SceneEngine:
             never arms, so it stays exactly where it was put."""
         if self._pulse_fallback_active:
             return
+        # The room genuinely went quiet by Auto Dim's own (already-tuned) judgment — reset the
+        # tempo detector's confidence/lock/octave-anchor now rather than let it keep trusting
+        # whatever it last had, however stale, until its own much slower timers catch up. See
+        # AudioTempoDetector.reset_on_silence. Unconditional on scene, unlike the rest of this
+        # method below — the audio-side reset should happen whether or not the stage visually
+        # parks (a manual-hold scene or the operator's own Pulse still means the room went quiet).
+        self.audio_tempo.reset_on_silence("dim-enter")
         if self.current in self.MANUAL_HOLD_SCENES:
             return
         if self.current == "pulse":
@@ -9713,28 +9759,46 @@ class SceneEngine:
         return f * f * (3 - 2 * f)
 
     def _aurora_loop(self, r, g, b):
-        """Each live slot lives its OWN slow color life, independent of every other slot: it
-        rests on a hue for a long random dwell (its 'sticking around' time — 8-18s at Medium),
-        then eases over several seconds to a freshly-picked resting hue somewhere else in the
-        band around live_color, plus a small continuous brightness wobble so it never looks
-        static even mid-dwell. No two lights are ever on the same schedule, and — unlike
-        Mirror's shared traveling ring — there's no shape linking them at all: pure
-        independent ambient drift, the calmest and slowest-changing of the four."""
+        """Each live slot lives its own color life on its own dwell/glide schedule (its
+        'sticking around' time — 2-4.5s at Medium, 4x faster than the old version), plus a
+        small continuous brightness wobble so it never looks static even mid-dwell. Unlike
+        the old fully-independent-noise
+        version, a slot's resting hue isn't picked at random — it's sampled from a single
+        smooth hue field that varies with each slot's x-position on stage (a slow-moving low-
+        frequency wave, shared by every slot), so neighboring slots always land close to each
+        other while the whole stage's hue range still spreads as far as Color Drift allows —
+        unlike Mirror's shared traveling ring, there's no beat/ripple shape here, just a slow
+        ambient field."""
         live = self._live_slot_list()
         if not live:
             return
-        AURORA_HUE_SPAN = 0.18     # how far a resting hue can wander from live_color's hue
+        AURORA_HUE_SPAN = 0.18     # ceiling on how far a resting hue can wander from live_color's hue
         AURORA_VAL_SPAN = 0.12
-        GLIDE_S = (3.0, 6.0)       # time spent easing between two resting hues
-        DWELL_S = (8.0, 18.0)      # time held at a resting hue before picking the next
+        GLIDE_S = (0.75, 1.5)      # time spent easing between two resting hues (4x the old pace)
+        DWELL_S = (2.0, 4.5)       # time held at a resting hue before picking the next (4x the old pace)
+        FIELD_CYCLES = 1.5         # how many hue-field wave cycles span the stage's x-extent
+        FIELD_RATE = 0.03          # field phase advance per second at Medium speed (scales with time_k)
+        FIELD_JITTER = 0.15        # per-slot jitter as a fraction of the field's current span — keeps
+                                    # neighbors close without making every slot perfectly identical
 
-        def pick_ofs():
-            return random.uniform(-AURORA_HUE_SPAN, AURORA_HUE_SPAN)
+        xs = [self._cell_slot(slot)[0] for slot in live]
+        x_min, x_max = min(xs), max(xs)
+        x_span = max(1e-6, x_max - x_min)
+        x_norm = {slot: (self._cell_slot(slot)[0] - x_min) / x_span for slot in live}
+
+        def field_span():
+            return 0.02 + self.drift_amount * (AURORA_HUE_SPAN - 0.02)
+
+        def pick_ofs(slot, t, time_k):
+            span = field_span()
+            field = math.sin(2 * math.pi * (x_norm[slot] * FIELD_CYCLES + t * FIELD_RATE * time_k))
+            jitter = random.uniform(-FIELD_JITTER, FIELD_JITTER)
+            return (field * 0.5 + jitter) * span
 
         now0 = time.time()
         state = {}
         for slot in live:
-            ofs = pick_ofs()
+            ofs = pick_ofs(slot, now0, 1.0)
             state[slot] = {"from": ofs, "to": ofs, "glide_start": now0, "glide_dur": 1.0,
                             "next_pick_at": now0 + random.uniform(*DWELL_S),
                             "val_phase": random.uniform(0, 2 * math.pi),
@@ -9750,7 +9814,7 @@ class SceneEngine:
                 st = state[slot]
                 if now >= st["next_pick_at"]:
                     st["from"] = st["to"]   # prior glide has always finished by next_pick_at
-                    st["to"] = pick_ofs()
+                    st["to"] = pick_ofs(slot, now, time_k)
                     st["glide_start"] = now
                     st["glide_dur"] = random.uniform(*GLIDE_S) / time_k
                     st["next_pick_at"] = now + st["glide_dur"] + random.uniform(*DWELL_S) / time_k
@@ -9783,7 +9847,6 @@ class SceneEngine:
                 row_cells.append((ri / n_rows, cells))
         if not row_cells:
             return
-        RING_HUE_SPAN  = 0.08    # +/- hue tint as a ring itself passes (a flash tint, not the main color motion)
         RING_VAL_SPAN  = 0.35    # +/- value swing — rings read as brightness pulses more than hue
         RING_SPAN_D    = 1.4     # how many rings fit across [0,1] distance at once (visual density)
         ANCHOR_HUE_RATE = 0.045  # hue units the BASE color rotates per full ripple cycle — successive
@@ -9796,110 +9859,149 @@ class SceneEngine:
             rv, gv, bv = self.live_color
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             h_anchor = (h + t * ANCHOR_HUE_RATE) % 1.0
+            # Ring tint spread scales with Color Drift: near-invisible at drift 0 (whole stage
+            # reads as one color), up to a full 0.5 (exact complementary hue) at drift 1.0.
+            ring_hue_span = 0.02 + self.drift_amount * 0.48
             for row_phase, cells in row_cells:
                 for slot, d in cells:
                     ring = 0.5 + 0.5 * math.cos(2 * math.pi * (t - d * RING_SPAN_D - row_phase))
-                    hh = (h_anchor + RING_HUE_SPAN * (ring - 0.5)) % 1.0
+                    hh = (h_anchor + ring_hue_span * (ring - 0.5)) % 1.0
                     vv = max(0.05, min(1.0, v * (1.0 - RING_VAL_SPAN * 0.5 + RING_VAL_SPAN * ring)))
                     rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
                     self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
             self._stop.wait(self._frame_dt())
 
     def _subdivide_loop(self, r, g, b):
-        """Beat-subdivision by edge distance: center fixtures fire rarely with a long,
-        lingering decay ('kick drum'), warm and desaturated toward white; edge fixtures fire
-        often with a short, snappy decay ('hihat'), crisp and hue-shifted toward an accent
-        color — smoothly lerped across _row_edge_weight, not a hard 3-way split, so the color
-        AND the timing both read as "center vs. edges." Each slot fires independently on its
-        own beat-quantized boundary (its own stride in beats), painted from a small local
-        dict of active flashes (see _flash_decay) rather than the global Beat Light blend."""
+        """A combo of the old per-row beat-subdivision idea with `shift`'s diagonal sliding
+        stripe (the engine-only scene with no button — see coordinated-scenes-rework): the
+        whole grid rides `shift`'s proven diagonal bright/dim band, but instead of a strict
+        1:1 checker alternation it's a 2-bright/1-dim repeating diagonal (mod 3, not mod 2) so
+        the bands come out uneven — some read a cell wider than others — rather than a
+        mechanically even stripe. Instead of snapping between phases each beat (harsh, like
+        Checkers), every cell CROSSFADES continuously from its current phase to its next one
+        across the full beat-step interval — so the "sliding" band reads as a smooth wave, not
+        a flicker. Speed controls how fast
+        that crossfade runs, since the crossfade's own duration IS the beat-step interval
+        (same SPEED_SUBDIVIDE/_speed_tier scaling as before). Depth (front/back) position
+        modulates the band's BRIGHTNESS and, rarely, its color: center rows' dim phase stays
+        fairly bright (the steady baseline), the two outermost rows' dim phase goes much
+        darker, and their bright phase occasionally (paced by Speed) pops to a sharply
+        different accent hue instead of the base color."""
         live = set(self._live_slot_list())
         rows = self._rows_slots()
-        weights = {}
-        for row in rows:
-            n = len(row)
-            for si, slot in enumerate(row):
-                if slot in live:
-                    weights[slot] = self._row_edge_weight(si, n)
-        if not weights:
+        n_rows = len(rows)
+        C = max((len(row) for row in rows), default=0)
+        if not rows or C == 0:
             return
+        row_weight = {ri: self._row_depth_weight(ri, n_rows) for ri in range(n_rows)}
 
-        CENTER_STRIDE_BEATS, EDGE_STRIDE_BEATS = 2.0, 0.5
-        CENTER_DECAY_S, EDGE_DECAY_S = 0.9, 0.25
-        CENTER_FLOOR, EDGE_FLOOR = 0.12, 0.35
-        CENTER_HUE_OFS, EDGE_HUE_OFS = 0.0, 0.09       # edges tint toward an accent hue
-        CENTER_SAT_MULT, EDGE_SAT_MULT = 0.55, 1.05    # center desaturates toward white, edges pop
+        CENTER_DIM_FRAC, EDGE_DIM_FRAC = 0.55, 0.12    # dim-phase brightness by depth weight
+        EDGE_HUE_OFS_MAX = 0.45                        # outside rows' occasional accent hue
+        EDGE_EVERY_NTH = {0: 6, 1: 4, 2: 3, 3: 2}       # outside accent cadence (steps), by speed
+        DIM_HUE_OFS_MAX = 0.5                          # dim phase's own slow drift ceiling — halfway
+                                                         # around the wheel (opposite hue) at max drift
+        DIM_HUE_RATE = 0.15                             # rad/s of the dim phase's drift oscillation
 
-        last_bi = {}
-        active = {}   # slot -> (fire_time, decay_s)
+        def smoothstep(x):
+            return x * x * (3 - 2 * x)
+
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('subdivide', 1)
             beat_mult = self.SPEED_SUBDIVIDE[speed]
+            edge_every_nth = EDGE_EVERY_NTH.get(speed, 3)
             beat_s = max(0.05, self.tap.beat_seconds)
-            now = time.monotonic()
+            period = max(0.03, beat_s * beat_mult / self._speed_tier(C))
+
             rv, gv, bv = self.live_color
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+            edge_hue_ofs = 0.05 + self.drift_amount * (EDGE_HUE_OFS_MAX - 0.05)
+            # The dim phase drifts its own hue slowly back and forth, scaled by Color Drift —
+            # 0 at drift 0 (dim segments stay in the base hue), up to a full 0.5 swing (the
+            # exact opposite hue) at drift 1.0.
+            dim_hue_ofs = (self.drift_amount * DIM_HUE_OFS_MAX
+                           * (0.5 + 0.5 * math.sin(time.time() * DIM_HUE_RATE)))
 
-            for slot, w in weights.items():
-                stride_beats = CENTER_STRIDE_BEATS + (EDGE_STRIDE_BEATS - CENTER_STRIDE_BEATS) * w
-                bi = self._beat_index(beat_s * stride_beats * beat_mult)
-                if last_bi.get(slot) != bi:
-                    last_bi[slot] = bi
-                    decay_s = CENTER_DECAY_S + (EDGE_DECAY_S - CENTER_DECAY_S) * w
-                    active[slot] = (now, decay_s)
+            step_i = self._beat_index(period)
+            mix = smoothstep(self._beat_frac(period))
 
-            for slot, w in weights.items():
-                hh = (h + (CENTER_HUE_OFS + (EDGE_HUE_OFS - CENTER_HUE_OFS) * w)) % 1.0
-                ss = min(1.0, s * (CENTER_SAT_MULT + (EDGE_SAT_MULT - CENTER_SAT_MULT) * w))
-                floor_frac = CENTER_FLOOR + (EDGE_FLOOR - CENTER_FLOOR) * w
-                entry = active.get(slot)
-                f = 0.0 if entry is None else self._flash_decay(now - entry[0], entry[1])
-                if f <= 0.0:
-                    active.pop(slot, None)
-                vv = max(0.03, min(1.0, v * floor_frac + (v - v * floor_frac) * f))
-                rr, gg, bb = colorsys.hsv_to_rgb(hh, ss, vv)
-                self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
+            def cell_rgb(bright, w, si):
+                if bright:
+                    accent = w > 0.5 and si % edge_every_nth == 0
+                    hh = (h + edge_hue_ofs) % 1.0 if accent else h % 1.0
+                    vv = v
+                else:
+                    dim_frac = CENTER_DIM_FRAC + (EDGE_DIM_FRAC - CENTER_DIM_FRAC) * w
+                    hh = (h + dim_hue_ofs) % 1.0
+                    vv = max(0.03, v * dim_frac)
+                return colorsys.hsv_to_rgb(hh, s, vv)
+
+            for ci in range(C):
+                for ri, row in enumerate(rows):
+                    if ci >= len(row):
+                        continue
+                    slot = row[ci]
+                    if slot not in live:
+                        continue
+                    w = row_weight[ri]
+                    # 2-bright/1-dim repeating diagonal (not a strict 1/1 alternation) — bands
+                    # come out uneven, some a cell wider than others, less mechanically regular.
+                    p_now = (ci + ri + step_i) % 3
+                    p_next = (ci + ri + step_i + 1) % 3
+                    bright_now = p_now != 2
+                    bright_next = p_next != 2
+                    r0, g0, b0 = cell_rgb(bright_now, w, step_i)
+                    r1, g1, b1 = cell_rgb(bright_next, w, step_i + 1)
+                    rr = r0 + (r1 - r0) * mix
+                    gg = g0 + (g1 - g0) * mix
+                    bb = b0 + (b1 - b0) * mix
+                    self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
+
             self._stop.wait(self._frame_dt())
 
     def _heartbeat_loop(self, r, g, b):
-        """A small (3-5 fixture) cluster flashes together once per bar (4 beats), then a
-        fresh cluster AND a freshly-rolled accent hue are picked for the next bar — so each
-        heartbeat is visibly a different color from the last, not just a different location.
-        The accent sticks for exactly that bar (however long the tempo makes 4 beats) before
-        the next bar rolls a new one. Everything else sits at a low, static floor in the
-        TRUE picked color, so the rotating cluster's color swap reads clearly against a
-        steady background. Uses the same per-slot decaying-flash bookkeeping as Subdivide
-        (_flash_decay), with no edge-weighting — the cluster is picked uniformly at random."""
+        """A cluster of roughly a third of the live fixtures flashes together on a Speed-set
+        cadence — Slow once every 4 beats, Medium every 2, Fast every beat, Ultra twice a beat
+        — in the exact complementary hue of the resting floor color, so the flash always reads
+        as "the opposite of what's currently showing," not a randomly rolled accent. The fade
+        back to floor scales with that same cadence (HEARTBEAT_DECAY_FRACTION of the interval
+        between flashes), so it never overlaps the next flash regardless of Speed. Everything
+        not in the current cluster sits at a floor color that itself breathes — a single shared
+        slow brightness oscillation, not a static wash — so the resting stage still reads as
+        alive. Uses the same per-slot decaying-flash bookkeeping as Subdivide (_flash_decay),
+        with no edge-weighting — the cluster is picked uniformly at random."""
         live = self._live_slot_list()
         if not live:
             return
-        BEATS_PER_BAR = 4
-        FLOOR_FRAC = 0.14
-        HEARTBEAT_HUE_SPAN = 0.30   # how far a bar's accent hue can roll from live_color's hue
+        CLUSTER_FRACTION = 0.35
+        FLOOR_FRAC_MIN, FLOOR_FRAC_MAX = 0.15, 0.35
+        FLOOR_BREATHE_S = 4.0       # shared floor brightness cycle, independent of beat/speed
+        HEARTBEAT_DECAY_FRACTION = 0.92   # of the flash interval — same margin as medium Beat Light pulse
+        HEARTBEAT_STRIDE_BEATS = [4.0, 2.0, 1.0, 0.5]   # Slow/Med/Fast/Ultra: beats per flash
         active = {}   # slot -> fire_time
-        cur_bar = -1
+        cur_bi = -1
         cur_cluster = []
-        bar_hue_ofs = 0.0
+        t0 = time.monotonic()
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('heartbeat', 1)
-            decay_s = self.SPEED_HEARTBEAT[speed]
             beat_s = max(0.05, self.tap.beat_seconds)
-            bi = self._beat_index(beat_s)
-            bar = bi // BEATS_PER_BAR
+            stride_s = beat_s * HEARTBEAT_STRIDE_BEATS[speed]
+            decay_s = max(0.05, stride_s * HEARTBEAT_DECAY_FRACTION)
+            bi = self._beat_index(stride_s)
             now = time.monotonic()
-            if bar != cur_bar:
-                cur_bar = bar
-                k = min(len(live), random.randint(3, 5))
-                cur_cluster = random.sample(live, k)
-                bar_hue_ofs = random.uniform(-HEARTBEAT_HUE_SPAN, HEARTBEAT_HUE_SPAN)
+            if bi != cur_bi:
+                cur_bi = bi
+                k = max(1, round(len(live) * CLUSTER_FRACTION))
+                cur_cluster = random.sample(live, min(len(live), k))
                 for slot in cur_cluster:
                     active[slot] = now
 
             rv, gv, bv = self.live_color
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
-            floor_col = colorsys.hsv_to_rgb(h, s, v * FLOOR_FRAC)
+            breathe = 0.5 + 0.5 * math.sin(2 * math.pi * (now - t0) / FLOOR_BREATHE_S)
+            floor_frac = FLOOR_FRAC_MIN + (FLOOR_FRAC_MAX - FLOOR_FRAC_MIN) * breathe
+            floor_col = colorsys.hsv_to_rgb(h, s, v * floor_frac)
             floor_col = (floor_col[0] * 255, floor_col[1] * 255, floor_col[2] * 255)
-            accent_col = colorsys.hsv_to_rgb((h + bar_hue_ofs) % 1.0, s, v)
+            accent_col = colorsys.hsv_to_rgb((h + 0.5) % 1.0, s, v)
             accent_col = (accent_col[0] * 255, accent_col[1] * 255, accent_col[2] * 255)
 
             cluster_set = set(cur_cluster)
