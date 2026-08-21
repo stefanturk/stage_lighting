@@ -616,8 +616,20 @@ AUDIO_DIM_REENTER_COOLDOWN_S = 4.0  # after a resume (see _exit_pulse_fallback(r
                                # break and jumping to a new scene on the way out is the effect
                                # being bought here — but it is the sharp edge, and ENTER_S is the
                                # single knob if the room says otherwise.
-AUDIO_CLOCK_SLEW = 0.02        # per-chunk fraction of clock skew corrected (~1.6s time constant)
-AUDIO_CLOCK_RESYNC_S = 1.0     # skew beyond this is a real gap in the audio -> jump, don't slew
+AUDIO_CLOCK_SLEW = 0.3         # fraction of the envelope corrected PER SECOND of wall time (the
+                               # correction is dt-scaled at the point of use). Per-second, not
+                               # per-read: reads arrive per 0.5s device fragment (fewer when a
+                               # backlog is drained in one gulp), and a per-read gain left a
+                               # standing error of drift/(gain*reads_per_s) — measured live as the
+                               # clock sitting a steady ~0.35s late (dongle under-delivers ~1.3%,
+                               # 0.013/(0.02*2) = 0.33s). dt-scaling makes the equilibrium
+                               # drift/0.3 = ~45ms at any read cadence.
+AUDIO_CLOCK_LEAK = 0.03        # s/s upward creep of the skew's lower envelope. Must exceed the
+                               # worst genuine clock drift (measured ~1.3% = 0.013 s/s) so a real
+                               # rate shortfall is still followed, while staying far below the
+                               # starvation spikes (0.3-2s in well under a second) it exists to
+                               # ignore — a 10s GIL convoy can only lift the floor by 0.3s.
+AUDIO_CLOCK_RESYNC_S = 1.0     # envelope shift beyond this is a real gap in the audio -> jump, don't slew
 AUDIO_CLOCK_LOG_S = 60.0       # AUDIO-CLOCK diag cadence (0 disables). Worth keeping on: a
                                # realtime< 1.0x reading here is the single tell for "the detector
                                # is only hearing part of the audio", which silently stretches
@@ -1909,6 +1921,9 @@ class AudioTempoDetector:
             self._pll = pll
             t0 = time.time()
             t_start = t0          # fixed; t0 itself gets slewed below, so it can't measure elapsed
+            skew_lo = None        # leaky-min envelope of the clock skew — see the slew block below
+            skew_lo_wall = t0
+            last_slew_wall = t0
             samples_seen = 0
             last_confirmed = t0
             last_sound_t = t0
@@ -2046,14 +2061,18 @@ class AudioTempoDetector:
                     if learn_iters == 0:
                         learn_bursts.sort()
                         learn_burst = learn_bursts[len(learn_bursts) // 5]
-                        # TWO granules, not one and a half. At 1.5x (0.77s here) the loop trips
-                        # the threshold under ordinary polling load and sheds ~16% of the audio;
-                        # at 2x it sheds nothing measurable and the lag is still flat, and for a
-                        # beat detector continuous audio is worth more than the last 0.25s of
-                        # latency. Anything that actually matters — a real stall, a device that
-                        # stops being serviced — is seconds, not fractions of a granule.
+                        # SIX granules. 2x was chosen when it "shed nothing measurable", but
+                        # measured again 2026-08-20 under an ordinary disco at 40fps the backlog
+                        # sat pinned AT the 2-granule ceiling and shed ~0.5s of audio per 75s —
+                        # every shed being beats the detector never hears. Since onset times are
+                        # sample-counted and the clock now slews on the skew's lower envelope,
+                        # a deep backlog costs only correction latency (the PLL learns about a
+                        # beat a few seconds late), not timestamp accuracy — so continuous audio
+                        # wins: live drumming with the lights + UI busy (2026-08-20) still shed
+                        # ~1s/min at a 4-granule ceiling, with scheduling gaps of 2-3s.
+                        # and the ceiling moves out to where only a real stall can hit it.
                         lag_max_chunks = max(int(AUDIO_CAPTURE_LAG_S / chunk_s),
-                                             2 * learn_burst)
+                                             6 * learn_burst)
                         self._lag_max_chunks = lag_max_chunks
                         _diag_record("AUDIO-LAG",
                                      f"granule {learn_burst * chunk_s:.3f}s "
@@ -2072,6 +2091,8 @@ class AudioTempoDetector:
                         _diag_record("AUDIO-LAG",
                                      f"behind the room, dropped {gone_frames / capture_rate:.2f}s "
                                      f"({lag_dropped_s:.1f}s total over {lag_events} events)")
+                self.backlog_s = len(pending) * chunk_s   # /state: how far behind this read found us
+                self.shed_s = lag_dropped_s               # /state: total audio dropped to catch up
                 raw = b"".join(pending) if len(pending) > 1 else pending[0]
                 # -----------------------------------------------------------------------------
 
@@ -2128,13 +2149,44 @@ class AudioTempoDetector:
                 # long-run RATE to real time; a skew too big to slew away is a genuine gap in the
                 # audio, so it's jumped rather than smeared over the next minute.
                 wall = time.time()
-                skew = wall - (t0 + samples_seen / rate)
-                if abs(skew) > AUDIO_CLOCK_RESYNC_S:
-                    t0 += skew
+                # Measured at the END of the just-read burst, not the start: samples_seen hasn't
+                # counted this buf yet, so the old form read (true offset + the whole burst's
+                # duration) — and the device delivers in 0.5s fragments, so even a promptly
+                # serviced read measured +0.5s and the slew equilibrated the clock a full
+                # fragment late (worse under load, where a drained backlog is multiple seconds
+                # of burst). Anchored at the end of the burst, a prompt read measures only the
+                # fragment-complete -> processed delay: milliseconds, at any backlog depth.
+                skew = wall - (t0 + (samples_seen + len(buf)) / rate)
+                # Correct toward the LOWER ENVELOPE of the skew, not the instantaneous value.
+                # The instantaneous skew is (true clock offset) + (capture-servicing backlog),
+                # and the backlog term is strictly one-sided: a starved reader only ever makes
+                # skew MORE positive, by 0.3-1s whenever the render/HTTP threads hold the GIL
+                # (measured live 2026-08-20: skew p50 +0.39s under an ordinary disco at 40fps,
+                # ~0.00s with the stage idle — and every excursion past 1s was a resync, i.e. a
+                # full-second jump in every subsequent onset timestamp and therefore in the beat
+                # grid the lights fire on). Onsets are sample-counted, so backlog does NOT make
+                # their timestamps wrong — only this slew ever let it corrupt t0. The leaky min
+                # rides the bottom of the skew (true offset, visible every time the reader gets
+                # one prompt wakeup) and creeps up at AUDIO_CLOCK_LEAK so a genuine rate
+                # shortfall — the thing the slew exists for — is still followed and absorbed.
+                if skew_lo is None:
+                    skew_lo = skew
+                else:
+                    skew_lo = min(skew, skew_lo + AUDIO_CLOCK_LEAK * max(0.0, wall - skew_lo_wall))
+                skew_lo_wall = wall
+                if abs(skew_lo) > AUDIO_CLOCK_RESYNC_S:
+                    t0 += skew_lo
+                    skew_lo = 0.0
+                    last_slew_wall = wall
                     clock_resyncs += 1
                 else:
-                    t0 += skew * AUDIO_CLOCK_SLEW
+                    adj = skew_lo * min(1.0, AUDIO_CLOCK_SLEW * max(0.0, wall - last_slew_wall))
+                    t0 += adj
+                    skew_lo -= adj
+                last_slew_wall = wall
                 clock_skew_max = max(clock_skew_max, abs(skew))
+                self.clock_skew = skew          # published raw for /state (realtime probe)
+                self.clock_skew_lo = skew_lo    # the envelope actually driving the clock
 
                 # "Do I hear anything at all" is a raw-level question, answered once per 32ms
                 # chunk — NOT the kick detector's job. Driving no_signal off kick onsets (as this
@@ -2401,7 +2453,7 @@ class AudioTempoDetector:
                     # the slew above absorbs. cpu% is the WHOLE process (3.6 has no thread_time),
                     # so it includes the light-driver threads, not just this loop.
                     _diag_record("AUDIO-CLOCK",
-                                 f"rate={rate:.0f} skew={skew:+.3f}s "
+                                 f"rate={rate:.0f} skew={skew:+.3f}s lo={skew_lo:+.3f}s "
                                  f"realtime={(samples_seen / rate) / max(1e-6, wall - t_start):.3f}x "
                                  f"win={((samples_seen - clock_samples0) / rate) / span:.3f}x "
                                  f"skewmax={clock_skew_max:.3f}s resync={clock_resyncs} "
@@ -4157,6 +4209,18 @@ class SceneEngine:
         self.pending_scene = None
         self.pending_reason = "?"   # provenance tag carried to the beat-synced switch
         self._switch_timer = None
+        # Async scene-switch worker (latest-wins). A switch costs ~0.3-0.5s on this hardware
+        # (thread joins, entry setup, first sends) and used to run INSIDE the single-threaded
+        # HTTP handler — so every button press held up all other requests (including the UI's
+        # /state polls and the NEXT press) for that long, measured at ~800ms per press under
+        # mashing. The handler now just drops the request here and returns; this worker applies
+        # it. Rapid presses overwrite each other, so a mash settles on the LAST scene pressed
+        # sooner instead of grinding through every intermediate switch.
+        self._switch_req = None
+        self._switch_req_lock = threading.Lock()
+        self._switch_req_ev = threading.Event()
+        self._switch_worker_thread = threading.Thread(target=self._switch_worker, daemon=True)
+        self._switch_worker_thread.start()
         self.drift_amount = 0.5
         self._drift_anchor_h = 0.0
         self._drift_stop = threading.Event()
@@ -6149,6 +6213,14 @@ class SceneEngine:
         while time.time() < deadline:
             if self._stop.is_set():
                 break
+            if not self._is_current():
+                # Retired mid-wait (scene switch / outgoing-handoff cutoff). Without this, a
+                # thread parked here only noticed at the NEXT BEAT boundary — and since
+                # _retire_outgoing/_kill block the scene switch on joining this thread, every
+                # rapid button press paid up to a full beat (~0.5-0.6s measured at 100 BPM,
+                # the bulk of a ~770ms press round-trip) waiting for a wait loop that had
+                # nothing left to wait for.
+                break
             if self.scene_speeds.get(self.current, 1) != initial_speed:
                 break  # speed changed — apply on next iteration
             if self.phase_origin != initial_phase_origin:
@@ -6924,6 +6996,9 @@ class SceneEngine:
                 should_fire = firing and bi % stride == self._pulse_phase(stride)
                 if should_fire:
                     self._pulse_fire_seq += 1
+                    # How late past the compensated grid tick this fire is running — the
+                    # scheduling half of "is the flash on the beat" (/state: pulse_off_ms).
+                    self._pulse_fire_off = self._beat_frac(beat_s) * beat_s
                 # When the light ACTUALLY fires, stamped on the same clock the audio is. This is
                 # the only measurement that can tell "the detector found the right snare" from
                 # "the light landed on it" — the two are different claims and only the second one
@@ -6968,8 +7043,16 @@ class SceneEngine:
             time.sleep(0.2)
 
     def set_scene(self, name, instant=False, reason="?"):
+        t_req = time.monotonic()
         with self._scene_lock:
+            t_lock = time.monotonic()
             self._set_scene_locked(name, instant=instant, reason=reason)
+            t_done = time.monotonic()
+        # Ring-only switch timing forensics: how long a button press actually spends waiting
+        # for the scene lock vs inside the switch itself (joins, entry setup, first sends).
+        _diag_record("SCENE-T", f"{name} lock={1000*(t_lock-t_req):.0f}ms "
+                                f"switch={1000*(t_done-t_lock):.0f}ms ({reason})",
+                     to_disk=False)
 
     def _set_scene_locked(self, name, instant=False, reason="?"):
         # Refuse rather than freeze. Every caller funnels through here, so this catches an HTTP
@@ -7476,6 +7559,27 @@ class SceneEngine:
             self._start(lambda: self._disco_loop(r, g, b))
         elif name == "strobe":
             self._start(self._strobe_loop)
+
+    def request_scene_async(self, name, instant=False, reason="?"):
+        """Queue a scene change for the switch worker (latest-wins) and return immediately —
+        the HTTP handler's entrypoint. See _switch_worker's init comment for why."""
+        with self._switch_req_lock:
+            self._switch_req = (name, instant, reason)
+        self._switch_req_ev.set()
+
+    def _switch_worker(self):
+        while True:
+            self._switch_req_ev.wait()
+            self._switch_req_ev.clear()
+            with self._switch_req_lock:
+                req, self._switch_req = self._switch_req, None
+            if req is None:
+                continue
+            name, instant, reason = req
+            try:
+                self.request_scene(name, instant=instant, reason=reason)
+            except Exception as e:
+                _diag_record("SCENE", f"async switch failed: {type(e).__name__}: {e}")
 
     def request_scene(self, name, instant=False, reason="?"):
         # A hold/preview (instant) snaps immediately with no roll-out and ignores beat-sync
@@ -8324,7 +8428,11 @@ class SceneEngine:
         t = self._thread
         if t and t.is_alive():
             self._stop.set()
+            t0 = time.monotonic()
             t.join(timeout=2)
+            dt = time.monotonic() - t0
+            if dt > 0.1:
+                _diag_record("SCENE-T", f"kill join {dt*1000:.0f}ms", to_disk=False)
         # Do not clear/reuse self._stop — _start swaps in a fresh event and bumps the
         # generation, so even a loop that didn't exit in time is now superseded and
         # cannot resurrect when a new loop starts.
@@ -8339,7 +8447,25 @@ class SceneEngine:
         t = self._outgoing_thread
         if t and t.is_alive():
             self._outgoing_deadline = 0.0   # _is_current() now rejects that generation
-            t.join(timeout=0.5)
+            t0 = time.monotonic()
+            # Short join, deliberately: with the deadline zeroed the thread WILL exit at its
+            # next timeslice, and any stray frame it paints first is swallowed by the incoming
+            # scene's entry gate (pre-reveal writes drop) or overpainted a frame later. Under
+            # GIL pressure the old 0.5s timeout was hit on EVERY rapid press (the zombie simply
+            # wasn't scheduled), and that wait was most of the ~800ms button latency measured
+            # on the rig — the price of a guarantee the generation logic already provides.
+            t.join(timeout=0.15)
+            dt = time.monotonic() - t0
+            if dt > 0.1:
+                where = ""
+                if t.is_alive():
+                    frm = sys._current_frames().get(t.ident)
+                    stack = []
+                    while frm is not None and len(stack) < 6:
+                        stack.append(f"{frm.f_code.co_name}:{frm.f_lineno}")
+                        frm = frm.f_back
+                    where = " stuck at " + " < ".join(stack)
+                _diag_record("SCENE-T", f"retire join {dt*1000:.0f}ms{where}", to_disk=False)
         self._outgoing_thread = None
 
     def _is_current(self):
@@ -11307,11 +11433,11 @@ class SceneEngine:
 
 # ── HTTP Server ───────────────────────────────────────────────────────────────
 
-STATE_CACHE_S = 0.1   # cap /state's recomputation rate to ~10Hz. The iPad polls at ~30Hz, and the
+STATE_CACHE_S = 0.25  # cap /state's recomputation rate to ~4Hz. The iPad polls at ~10Hz, and the
                        # UI is a reference display allowed to lag — the real lights are not. This
                        # protects the audio capture thread's CPU/GIL budget from a handler that
                        # rebuilds a full per-light state dict (several O(lights) passes) on every
-                       # single one of those 30 requests/sec.
+                       # one of those requests.
 
 def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     ui_file = Path(__file__).parent / "ui" / "index.html"
@@ -11425,6 +11551,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # the three silence clocks was responsible.
                     "audio_silent_for": round(engine.audio_tempo.silent_for, 2),
                     "audio_level": round(engine.audio_tempo.level, 4),
+                    "audio_skew": round(getattr(engine.audio_tempo, "clock_skew", 0.0), 3),
+                    "audio_skew_lo": round(getattr(engine.audio_tempo, "clock_skew_lo", 0.0), 3),
+                    "audio_backlog_s": round(getattr(engine.audio_tempo, "backlog_s", 0.0), 3),
+                    "audio_shed_s": round(getattr(engine.audio_tempo, "shed_s", 0.0), 2),
+                    "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
                     # On but NOT flashing is a real, common state (no lock, nothing audible,
@@ -11560,8 +11691,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # Hitting Off means "stop" — cancel auto so it doesn't cycle back on.
                 if name == "off":
                     engine.set_auto(False)
-                engine.request_scene(name, instant=instant,
-                                     reason="preview" if instant else "user")
+                engine.request_scene_async(name, instant=instant,
+                                            reason="preview" if instant else "user")
                 self._json({
                     "scene": name if engine.beat_sync else engine.current,
                     "bpm": round(tap.bpm, 1),
@@ -12157,6 +12288,11 @@ def main():
     if webbrowser:
         threading.Timer(0.5, lambda: webbrowser.open(lan_url)).start()
 
+    # Sub-default GIL switch interval: with several compute threads (scene loop, strip
+    # flush, HTTP) a woken sleeper measurably waited 100-500ms for the GIL (seen as both
+    # audio-clock skew spikes and retired scene threads outliving their 0.5s join). 2ms
+    # costs a little raw throughput but bounds those wakeups ~2.5x tighter.
+    sys.setswitchinterval(0.002)
     handler = make_handler(engine, virtual, tap)
     for _attempt in range(10):
         try:

@@ -2346,7 +2346,7 @@
 
   // ── Sticky controls ──────────────────────────────────────────────────
   // Every control here is optimistic: it repaints itself the instant you touch it, then POSTs.
-  // The poll runs at ~30 Hz, so there is almost always a /state request ALREADY IN FLIGHT when
+  // The poll runs at ~10 Hz, so there is often a /state request ALREADY IN FLIGHT when
   // the POST goes out — it was issued before the server knew, and it lands after. applyState
   // then dutifully "corrects" the switch back to the old value, and the next poll flips it
   // forward again: the visible flicker of the toggle undoing itself for a frame or two.
@@ -2843,7 +2843,11 @@
     }).catch(() => {});
   });
 
-  const _pollIntervalMs = 33;   // fixed ~30 Hz poll; the server caps the real animation rate (target_fps)
+  const _pollIntervalMs = 100;  // ~10 Hz poll target (self-throttles further under load). Was 33ms:
+                                // measured 2026-08-20, each /state costs the router 70-125ms of its
+                                // one core, so the old rate alone could saturate it — starving the
+                                // audio clock (beats drift late) and queueing button presses ~800ms.
+                                // The UI is the sacrificial tier: lights stay real-time, this lags.
 
   // ── Brightness min/max dual-thumb rail ──────────────────────────────
   const briMin  = document.getElementById('bri-min');
@@ -4126,7 +4130,7 @@
   buildScenes();
   document.getElementById('btn-off')?.classList.add('active');
   applyNoDriftState(PRESETS[selectedSwatch]);
-  // Self-scheduling poll at a fixed ~30 Hz (_pollIntervalMs); the server caps the real animation
+  // Self-scheduling poll at ~10 Hz (_pollIntervalMs); the server caps the real animation
   // rate (target_fps), so polling faster just re-fetches the same frame (diffing skips it). Always
   // re-arms in a finally so a transient fetch error can't stop the loop.
   async function pollLoop() {
