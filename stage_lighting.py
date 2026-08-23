@@ -4071,10 +4071,11 @@ class SceneEngine:
     MANUAL_HOLD_SCENES = {"off", "all"}
     # What Beat Light additionally skips — deliberately NOT the same set as MANUAL_HOLD_SCENES.
     # "All" used to be on this list too (a manual hold implied muting Beat Light), but Beat Light
-    # should keep flashing on All — only Off (nothing lit to flash) and Strobe (its own flash
-    # conflicts visually with Beat Light's) mute it. Strobe is here for that visual-conflict
-    # reason only and is NOT a manual hold: the auto-cycler may still rotate away from it.
-    PULSE_MUTE_SCENES = {"off", "strobe"}
+    # should keep flashing on All — only Off (nothing lit to flash), Strobe, and Pulse (each has
+    # its own continuous flash/breathing animation that visually conflicts with Beat Light's own
+    # flash) mute it. Strobe/Pulse are here for that visual-conflict reason only and are NOT a
+    # manual hold: the auto-cycler may still rotate away from either.
+    PULSE_MUTE_SCENES = {"off", "strobe", "pulse"}
     SLEW_SCENES = {"all", "front", "back", "left", "right",
                    "center", "centerfront", "checkers", "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
