@@ -11938,7 +11938,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
-                engine.set_auto(body.get("on", False))
+                on = bool(body.get("on", False))
+                engine.set_auto(on)
+                save_settings_keys(auto_on=on)
                 self._json({"auto": engine.auto_on})
             elif self.path == "/highlight":
                 length = int(self.headers.get("Content-Length", 0))
@@ -12234,6 +12236,10 @@ def main():
         # Migrate the old soft/hard-only bool (pre-4-way-style settings.json).
         _pulse_style = "hard" if settings.get("pulse_hard_enabled") else "medium"
     engine.pulse_style = _pulse_style
+
+    if bool(settings.get("auto_on", False)):
+        engine.set_auto(True)
+        print("[auto] Restoring Auto Scene")
 
     if not args.bulbs:
         def _attempt_connect():
