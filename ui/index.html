@@ -747,8 +747,8 @@
       display: grid;
       grid-template-columns: repeat(4, 90px);
       /* One (header, buttons) pair per section, and SCENES in the script below declares five of
-         them — Location, Solid, Crazier, Coordinated, Dynamic. The list used to name four pairs
-         and stop, so when Coordinated was added the last two tracks fell through to implicit
+         them — Location, Chill, Solid, Crazy, Dynamic. The list used to name four pairs
+         and stop, so when a fifth section was added the last two tracks fell through to implicit
          auto-sizing and the Dynamic row (All/Strobe/Pulse/Off) shrank to fit its content while
          every row above it stayed 72px. repeat() ties the count to the sections; grid-auto-rows
          is the backstop so the NEXT section added is merely wrong-by-default rather than short.
@@ -1782,21 +1782,21 @@
       ], col: true
     },
     { id: 'everywhereallatonce', cls: 's-everywhereallatonce', label: 'Everywhere all at once', icon: '✦' },
-    { section: 'Solid' },
-    { id: 'rainbow',   cls: 's-rainbow',  label: 'Rainbow',    icon: '◑' },
-    { id: 'ocean', cls: 's-ocean',label: 'Ocean',      icon: '🌊' },
-    { id: 'split',     cls: 's-checkers', label: 'Split',      icon: '⇄' },
-    { id: 'checkers',  cls: 's-split',    label: 'Checkers',   icon: '◑' },
-    { section: 'Crazier' },
+    { section: 'Chill' },
     { id: 'sparkle',   cls: 's-sparkle',  label: 'Sparkle',    icon: '✦' },
     { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
-    { id: 'fireworks', cls: 's-explode',  label: 'Fireworks',  icon: '💥' },
-    { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
-    { section: 'Coordinated' },
     { id: 'aurora',    cls: 's-aurora',   label: 'Aurora',     icon: '🌌' },
     { id: 'mirror',    cls: 's-mirror',   label: 'Mirror',     icon: '⇋' },
+    { section: 'Solid' },
+    { id: 'split',     cls: 's-checkers', label: 'Split',      icon: '⇄' },
+    { id: 'checkers',  cls: 's-split',    label: 'Checkers',   icon: '◑' },
     { id: 'subdivide', cls: 's-subdivide',label: 'Subdivide',  icon: '▦' },
+    { id: 'rainbow',   cls: 's-rainbow',  label: 'Rainbow',    icon: '◑' },
+    { section: 'Crazy' },
+    { id: 'ocean', cls: 's-ocean',label: 'Ocean',      icon: '🌊' },
+    { id: 'fireworks', cls: 's-explode',  label: 'Fireworks',  icon: '💥' },
     { id: 'heartbeat', cls: 's-heartbeat',label: 'Heartbeat',  icon: '❤' },
+    { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
     { section: 'Dynamic' },
     { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
     { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },

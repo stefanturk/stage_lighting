@@ -608,8 +608,7 @@ AUDIO_DIM_REENTER_COOLDOWN_S = 4.0  # after a resume (see _exit_pulse_fallback(r
                                # seconds against natural gaps in live playing, and each repeat is a
                                # real full-rig repaint (new scene, new per-light animation thread)
                                # competing for the same CPU/GIL the audio capture thread needs to
-                               # stay real-time. Same idea as AUTO_RELOCK_COOLDOWN_S below, for the
-                               # same reason.
+                               # stay real-time.
                                #
                                # At 1.5s a one-bar stop-hit at 120 BPM (2.0s) WILL dip the stage to
                                # Pulse and back. That is intended — coming down to Pulse for a
@@ -1222,11 +1221,11 @@ class _BeatPLL:
         Deliberately not gated on self.locked either. A re-bootstrap is a statement about the
         GRID, and on real material it fires fairly often on grids that were producing the right
         answer — it then re-locks to the same tempo a second later. Zeroing confidence for that
-        gap put a full-depth notch in an otherwise flat trace, which is more than
-        AUTO_SONGCHANGE_DROP and so forced a scene change on a song that never changed. Riding
-        through on the retained window reports the truth instead: same tempo back, window still
-        tight, nothing happened. Genuine silence is still covered — AudioTempoDetector zeroes its
-        published confidence when its own lock drops after AUDIO_LOCK_DROP_S with no kick."""
+        gap put a full-depth notch in an otherwise flat trace, which drags the 16-bar auto-scene
+        confidence average down for a song that never actually changed. Riding through on the
+        retained window reports the truth instead: same tempo back, window still tight, nothing
+        happened. Genuine silence is still covered — AudioTempoDetector zeroes its published
+        confidence when its own lock drops after AUDIO_LOCK_DROP_S with no kick."""
         if len(self.bpm_hist) < 2:
             return 0.0
         sufficiency = min(1.0, len(self.bpm_hist) / AUDIO_PLL_CONF_WINDOW)
@@ -1634,7 +1633,7 @@ class _BeatPLL:
         self.accept_count = int(AUDIO_PLL_GAIN_FULL_N * AUDIO_PLL_TAP_SEED_CONF)
         # Same idea for confidence: fill the bpm window with the tapped tempo so the seed starts
         # at AUDIO_PLL_TAP_SEED_CONF (zero spread, partial window) instead of cratering to 0 on
-        # every tap — which would trip _auto_loop's song-change heuristic (AUTO_SONGCHANGE_DROP).
+        # every tap, which would drag down the 16-bar auto-scene confidence window for no reason.
         # Partial, not full: a tap is a claim, and the remaining slots have to be earned by real
         # kicks agreeing with it before confidence can reach AUDIO_CONF_HIGH.
         self.bpm_hist.clear()
@@ -4027,15 +4026,19 @@ class SceneEngine:
     # Auto mode (server-side cycler). Lives on the engine — NOT per-browser — so it is
     # a single shared toggle and only ONE thing ever cycles the rig. (Previously each
     # browser ran its own auto timer, so a backgrounded/forgotten tab kept firing scene
-    # changes nobody could see = "phantom" changes.) Lists mirror the UI's AUTO_SCENES
+    # changes nobody could see = "phantom" changes.) Lists mirror the UI's SCENE_GROUPS
     # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
-    # All 12 of the UI's non-Location, non-Dynamic scenes: the Solid, Crazier and Coordinated
-    # sections. Coordinated was added to the UI without being added here, so auto rotation (and the
-    # scene _exit_pulse_fallback picks on resume, which draws from this same list) had been
-    # choosing from 8 of 12 and never showed aurora/mirror/subdivide/heartbeat on its own.
-    AUTO_SCENES = ["rainbow", "ocean", "split", "checkers",
-                   "sparkle", "chase", "fireworks", "disco",
-                   "aurora", "mirror", "subdivide", "heartbeat"]
+    # Energy-level groupings for the 16-bar confidence state machine (see _auto_choose_group /
+    # _auto_loop): CHILL/SOLID/CRAZY are picked from based on how confidently the PLL has been
+    # tracking a beat over the last 16 bars, not by blind rotation. AUTO_SCENES is the flat union,
+    # kept for code that just needs "any auto-eligible scene" (SONG_START's SOLID pick below is
+    # the only place group matters).
+    SCENE_GROUPS = {
+        "CHILL": ["sparkle", "chase", "aurora", "mirror"],
+        "SOLID": ["split", "checkers", "subdivide", "rainbow"],
+        "CRAZY": ["ocean", "fireworks", "heartbeat", "disco"],
+    }
+    AUTO_SCENES = SCENE_GROUPS["CHILL"] + SCENE_GROUPS["SOLID"] + SCENE_GROUPS["CRAZY"]
 
     # Scenes whose STRIPS ease (soft ~0.5s fade) instead of hard-cutting — the abrupt all-at-once
     # looks (a solid flood, the checkers 2-beat swap, a location zone, everywhere). off/strobe stay
@@ -4120,22 +4123,15 @@ class SceneEngine:
                    (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
                    (180, 0, 255), (255, 0, 160)]
     AUTO_COLOR_BEATS = 32    # change color every N beats
-    AUTO_SCENE_BEATS = 64    # change scene every N beats
-    AUTO_SONGCHANGE_DROP = 0.35        # confidence must fall this far below its recent baseline to count as "sudden"
-    AUTO_SONGCHANGE_EMA_ALPHA = 0.15   # smoothing factor per _auto_loop tick (~0.05s) for the baseline
-    # Auto Scene changes on the RE-LOCK, not on the unlock. Losing the beat is not a musical event
-    # worth a new scene — it is usually a fill, a breakdown or applause, and changing there jumps
-    # the stage at the least interesting moment while Beat Light has already gone dark. The beat
-    # coming BACK is the event: the scene holds through the chaos and lands on the downbeat that
-    # ends it.
-    AUTO_RELOCK_MIN_UNLOCK_S = 2.0     # the lock must have been gone this long first — a flapping
-                                       # lock re-acquiring half a second later is not a new section
-    AUTO_RELOCK_COOLDOWN_S = 10.0      # ...and no scene change in this window. Load-bearing, not
-                                       # decoration: _exit_pulse_fallback(resumed=True) already
-                                       # picks a scene when the music returns and a re-lock follows
-                                       # a second or two later, so without this every resume is two
-                                       # scene changes back to back — and the faster Auto Dim makes
-                                       # that the common path rather than a rare one.
+    # 16-bar confidence window: every AUTO_WINDOW_BEATS (16 bars @ 4 beats/bar), Auto Scene
+    # averages the audio tempo confidence sampled over that window (PLL-unlocked ticks count as 0
+    # — see _auto_loop) and picks the next scene GROUP from the average, instead of rotating
+    # blindly on a timer. A prolonged loss of lock naturally drags the average down to CHILL with
+    # no separate "how long has it been unlocked" timer needed. See _auto_choose_group.
+    AUTO_WINDOW_BEATS = 64
+    AUTO_CONF_CHILL_MAX = 0.30   # window average below this -> CHILL
+    AUTO_CONF_SOLID_MAX = 0.60   # below this -> SOLID; at/above -> CRAZY (first decision after a
+                                 # song start) or random(SOLID, CRAZY) (every decision after that)
 
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
         self.virtual = virtual
@@ -4270,22 +4266,16 @@ class SceneEngine:
         # so changes land exactly on a beat instead of drifting within a poll window.
         self.auto_on = False
         self._auto_next_color_beat = 0
-        self._auto_next_scene_beat = 0
+        self._auto_window_next_beat = 0
+        self._auto_window_conf_sum = 0.0   # 16-bar confidence-window accumulator (see _auto_loop)
+        self._auto_window_conf_n = 0
+        # True from a song start (SONG_START, Auto-Dim resume) or an Auto Scene enable until the
+        # FIRST window-boundary decision fires; only changes which branch a high-confidence
+        # average takes (CRAZY outright vs random(SOLID, CRAZY) on every decision after). See
+        # _auto_choose_group.
+        self._auto_first_decision = True
         self._auto_scene_history = []   # last few scenes, to avoid immediate repeats
         self._auto_color_history = []   # last few color indices, to avoid immediate repeats
-        # Song-change short-circuit (Auto Tap only): a slow rolling baseline of audio confidence
-        # and an arm/disarm latch so a sudden drop below that baseline (new track, hard transition)
-        # force-picks a new scene and restarts both clocks instead of waiting for the next
-        # scheduled beat-count checkpoint. See _auto_loop. Disarmed while confidence stays low
-        # through a transition so it fires once, not repeatedly.
-        self._auto_conf_ema = 0.0
-        # Lock-edge tracking for the re-lock scene change (see _auto_loop and
-        # AUTO_RELOCK_MIN_UNLOCK_S). _auto_last_scene_t is stamped by every auto scene change,
-        # including the one _exit_pulse_fallback makes on resume, so the cooldown covers both.
-        self._auto_prev_locked = False
-        self._auto_unlock_t = None
-        self._auto_last_scene_t = 0.0
-        self._auto_songchange_armed = True
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
         self._auto_thread.start()
 
@@ -6165,7 +6155,7 @@ class SceneEngine:
         delta = self._beat_index(beat_s) - old_bi
         if delta:
             self._auto_next_color_beat += delta
-            self._auto_next_scene_beat += delta
+            self._auto_window_next_beat += delta
 
     def _rephase_on_tempo_change(self, old_beat_s, new_beat_s):
         """Re-anchor phase_origin so the beat GRID stays continuous across a tempo change —
@@ -6476,10 +6466,17 @@ class SceneEngine:
             # staged colour is the operator's pick and this must not overwrite it.
             if self.auto_on:
                 self._auto_pick_color()
-            candidates = [s for s in self.AUTO_SCENES if s != restore] or [restore]
-            # This IS an auto scene change as far as the cooldown is concerned — the re-lock that
-            # follows a resume by a second or two must not fire a second one on top of it.
-            self._auto_last_scene_t = time.time()
+            # This is the auto-scene state machine's SONG_START: the beat hasn't been confidently
+            # identified yet, so land on SOLID (per spec) rather than the full rotation, and
+            # (re)start a fresh 16-bar confidence window from here — the first decision this
+            # window produces gets CRAZY outright if the average earns it (_auto_first_decision).
+            pool = self.SCENE_GROUPS["SOLID"]
+            candidates = [s for s in pool if s != restore] or pool
+            bi = self._beat_index(max(0.05, self.tap.beat_seconds))
+            self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+            self._auto_window_conf_sum = 0.0
+            self._auto_window_conf_n = 0
+            self._auto_first_decision = True
             self.request_scene(random.choice(candidates), reason="dim-exit-resumed")
         else:
             self.request_scene(restore, reason="dim-exit-restore")
@@ -7612,30 +7609,46 @@ class SceneEngine:
             # so the first auto change is a full interval away, landing on a beat.
             bi = self._beat_index(self.tap.beat_seconds)
             self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
-            self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
+            self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+            self._auto_window_conf_sum = 0.0
+            self._auto_window_conf_n = 0
+            self._auto_first_decision = True
             self._auto_scene_history = []
             self._auto_color_history = []
-        elif not on and self.auto_on:
-            # Clear song-change detector state so a later re-enable starts clean instead
-            # of carrying a stale baseline/arm state into the new session.
-            self._auto_conf_ema = 0.0
-            self._auto_songchange_armed = True
-            # Same for the lock-edge state, for the same reason: a re-enable must not read a
-            # months-old unlock as "the lock just came back" and fire a scene change instantly.
-            self._auto_prev_locked = False
-            self._auto_unlock_t = None
         self.auto_on = on
 
     def note_user_activity(self):
         """Reset the auto-cycler's idle countdown whenever the user does something,
         so an auto change never lands a beat after a manual tweak. Auto effectively
         pauses while the user is active and resumes a full interval after they stop.
+        A manual scene pick is this same "reset the window" case (see the auto-scene state
+        machine's Manual Scene Override) — it does NOT touch the accumulated confidence's
+        meaning, just starts a fresh window from now, so _auto_first_decision is untouched.
         No-op when auto is off (targets get snapped fresh in set_auto on enable)."""
         if not self.auto_on:
             return
         bi = self._beat_index(self.tap.beat_seconds)
         self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
-        self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
+        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+        self._auto_window_conf_sum = 0.0
+        self._auto_window_conf_n = 0
+
+    def note_tap_tempo_start(self):
+        """Called on the FIRST tap of a fresh tap-tempo sequence (see the /tap handler) — a
+        strong operator signal that a real song is under way right now. Seeds the 16-bar
+        confidence window at 0.50 (the same benefit-of-the-doubt TapTempo itself gives a brand
+        new tap window) instead of 0, and starts counting the window from THIS tap rather than
+        wherever the beat grid happens to sit, per the auto-scene state machine's Tap Tempo
+        Override. Sets _auto_first_decision False (this is normal mid-song operation, not a
+        song start) — the CRAZY-outright branch is reserved for a real SONG_START. No-op when
+        auto is off; the window is meaningless without Auto Scene running."""
+        if not self.auto_on:
+            return
+        bi = self._beat_index(max(0.05, self.tap.beat_seconds))
+        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+        self._auto_window_conf_sum = 0.5
+        self._auto_window_conf_n = 1
+        self._auto_first_decision = False
 
     def _auto_pick_color(self):
         idx, tries = 0, 0
@@ -7651,19 +7664,33 @@ class SceneEngine:
         self._update_staged_color(r, g, b)
         self._apply_drift_to_scene(from_color_change=True)
 
-    def _auto_pick_scene(self):
+    def _auto_choose_group(self):
+        """Which scene GROUP the just-finished 16-bar window earns, per the auto-scene state
+        machine spec: a low average confidence (PLL mostly unlocked) means CHILL, a middling
+        one means SOLID, and a confidently-tracked window means CRAZY on the very first
+        decision after a song start — but only a coin flip between SOLID and CRAZY on every
+        decision after that, so a confident song doesn't get stuck rotating CRAZY forever."""
+        n = self._auto_window_conf_n
+        avg = (self._auto_window_conf_sum / n) if n else 0.0
+        if avg < self.AUTO_CONF_CHILL_MAX:
+            return "CHILL"
+        if avg < self.AUTO_CONF_SOLID_MAX:
+            return "SOLID"
+        if self._auto_first_decision:
+            return "CRAZY"
+        return random.choice(("SOLID", "CRAZY"))
+
+    def _auto_pick_scene(self, group):
+        pool = self.SCENE_GROUPS[group]
         name, tries = self.current, 0
         while True:
-            name = self.AUTO_SCENES[random.randrange(len(self.AUTO_SCENES))]
+            name = pool[random.randrange(len(pool))]
             tries += 1
             if name not in self._auto_scene_history or tries >= 20:
                 break
         self._auto_scene_history.append(name)
         if len(self._auto_scene_history) > 3:
             self._auto_scene_history.pop(0)
-        # Feeds AUTO_RELOCK_COOLDOWN_S. Stamped here rather than in request_scene so a manual
-        # scene pick doesn't suppress the next re-lock change.
-        self._auto_last_scene_t = time.time()
         self.request_scene(name, reason="auto")
 
     def _auto_loop(self):
@@ -7695,61 +7722,29 @@ class SceneEngine:
                     held = self.current in self.MANUAL_HOLD_SCENES
                     if parked or held:
                         self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
-                        self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
+                        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                    # 16-bar confidence window (see the auto-scene state machine spec and
+                    # _auto_choose_group): sample the instantaneous tempo confidence every tick,
+                    # counting an unlocked PLL as 0, so a prolonged loss of lock drags the
+                    # window's average down toward CHILL on its own — no separate lock-loss
+                    # timer needed. Only sampled while a song is actually deemed to be playing
+                    # (not parked/held), same gate the old relock logic used.
                     if self.tempo_source == "audio":
-                        conf = self.audio_tempo.confidence
-                        now = time.time()
-                        # New scene on the RE-LOCK, never on the unlock. See
-                        # AUTO_RELOCK_MIN_UNLOCK_S for why that edge and not the other one.
-                        locked = self.audio_tempo.locked
-                        if locked and not self._auto_prev_locked:
-                            if (self._auto_unlock_t
-                                    and now - self._auto_unlock_t >= self.AUTO_RELOCK_MIN_UNLOCK_S
-                                    and not parked and not held
-                                    and now - self._auto_last_scene_t >= self.AUTO_RELOCK_COOLDOWN_S):
-                                self._auto_pick_scene()
-                                self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
-                                self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
-                            self._auto_unlock_t = None
-                        elif not locked and self._auto_prev_locked:
-                            self._auto_unlock_t = now
-                        self._auto_prev_locked = locked
-                        # `audible` as well as `parked`: a song ENDING is a confidence drop, and
-                        # Auto Dim needs a few seconds to notice the room went quiet, so between
-                        # the two the short-circuit used to fire one last random scene change
-                        # ~3s before the dim parked on Pulse. The level gate answers "is anything
-                        # playing" in 32ms, which is the right authority for "was that a song
-                        # change or the end of the set".
-                        # `locked` as well: _capture_loop ZEROES confidence when the lock drops
-                        # (see the AUDIO-DROP branch), so an unlock is structurally a full-depth
-                        # confidence drop and this fired on every one of them — which is what made
-                        # Auto Scene jump at the worst moment, mid-fill, right as Beat Light went
-                        # dark. The drop is only news while the beat is still being tracked: that
-                        # is a song changing under a held grid. Losing the grid is the re-lock
-                        # branch's business, above.
-                        if (self._auto_songchange_armed
-                                and not parked and not held
-                                and locked
-                                and self.audio_tempo.audible
-                                and self._auto_conf_ema >= AUDIO_CONF_MID
-                                and (self._auto_conf_ema - conf) >= self.AUTO_SONGCHANGE_DROP):
-                            # Sudden confidence drop below the recent baseline: treat as a
-                            # song change and short-circuit the rotation — force a new scene
-                            # now and restart both clocks, rather than waiting out the rest
-                            # of the current beat-count interval.
-                            self._auto_songchange_armed = False
-                            self._auto_pick_scene()
-                            self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
-                            self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
-                        elif conf >= AUDIO_CONF_MID:
-                            self._auto_songchange_armed = True
-                        self._auto_conf_ema += (conf - self._auto_conf_ema) * self.AUTO_SONGCHANGE_EMA_ALPHA
+                        if not parked and not held:
+                            locked = self.audio_tempo.locked
+                            sample = self.audio_tempo.confidence if locked else 0.0
+                            self._auto_window_conf_sum += sample
+                            self._auto_window_conf_n += 1
+                        if bi >= self._auto_window_next_beat:
+                            group = self._auto_choose_group()
+                            self._auto_pick_scene(group)
+                            self._auto_first_decision = False
+                            self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                            self._auto_window_conf_sum = 0.0
+                            self._auto_window_conf_n = 0
                     if bi >= self._auto_next_color_beat:
                         self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
                         self._auto_pick_color()
-                    if bi >= self._auto_next_scene_beat:
-                        self._auto_next_scene_beat = bi + self.AUTO_SCENE_BEATS
-                        self._auto_pick_scene()
             except Exception as e:
                 _crash_log(f"auto_loop tick error (continuing): {e!r}")
             time.sleep(0.05)
@@ -11701,7 +11696,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 })
             elif self.path == "/tap":
                 old_beat_s = tap.beat_seconds
+                # A fresh tap-tempo sequence (very first tap, or tapping resumed after
+                # TapTempo.RESET_AFTER seconds of silence — either way _taps is empty right
+                # before this call) is the auto-scene state machine's Tap Tempo Override: a
+                # strong "we are in a normal, active song" signal. See note_tap_tempo_start.
+                fresh_tap_sequence = (len(tap._taps) == 0)
                 tap.tap()
+                if fresh_tap_sequence:
+                    engine.note_tap_tempo_start()
                 # tap_bpm, not the value tap() returns: while Auto Tap is driving, .bpm IS the
                 # audio override, so acting on it would hand the detector back its own estimate
                 # and the tap would do nothing at all.
