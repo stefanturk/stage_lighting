@@ -4082,19 +4082,48 @@ class SceneEngine:
     # above takes over (0 again for sawtooth/animated scenes, so their sharpness returns).
     # Hold/preview (_instant) still snaps.
     STRIP_ENTRY_FADE_S = 2.0
-    # How a scene ENTERS (its spatial rollout), independent of the previous scene. The location
-    # scenes, checkers and split run their own author-side cascades ("author" — not listed); every
-    # unlisted scene enters by plain fade (bulb hardware fade + the strip entry window above). The
-    # scenes here use the REVEAL GATE (_entry_gate / _build_entry_gate): their loops paint every
-    # slot every frame, and the gate simply holds each slot at its prior displayed state until its
-    # reveal time — one mechanism, three orderings:
-    #   dissolve — slots adopt the new scene in shuffled order (random replacement)
-    #   bloom    — center-out reveal (Euclidean from the grid center, like the fireworks blast)
-    #   converge — from the SIDES in (left/right edges first, center last) — reverse bloom
-    SCENE_ENTRY = {"disco": "dissolve", "fireworks": "bloom",
-                   "ocean": "bloom", "sparkle": "bloom",
-                   "mirror": "converge", "subdivide": "converge",
-                   "heartbeat": "bloom"}
+    # How EVERY scene ENTERS (its spatial rollout), independent of the previous scene — ONE
+    # place naming the rollout for every scene that has one, so "how does X roll in" always has
+    # a single spot to look at and tune. Two families still EXECUTE differently, though:
+    #   kind in (dissolve, bloom, converge) — the REVEAL GATE (_entry_gate / _build_entry_gate):
+    #     these scenes' loops paint every slot every frame, and the gate simply holds each slot
+    #     at its prior displayed state until its reveal time.
+    #       dissolve — slots adopt the new scene in shuffled order (random replacement)
+    #       bloom    — center-out reveal (Euclidean from the grid center, like the fireworks blast)
+    #       converge — from the SIDES in (left/right edges first, center last) — reverse bloom
+    #   kind == "location" / "author" — the location scenes, checkers and split instead run
+    #     their OWN hand-authored cascade functions (_location_entry, _checkers_entry, the
+    #     boustrophedon rollout inside _split_loop); "direction" here is read by that scene's own
+    #     dispatch code (see _set_scene_locked) rather than by _build_entry_gate. Unifying these
+    #     onto the reveal-gate mechanism too is a separate, larger project — this table is step
+    #     one (one place to name/tune every rollout), not a full merge of the execution paths.
+    # Every unlisted scene enters by plain fade (bulb hardware fade + the strip entry window above).
+    SCENE_ROLLOUT = {
+        "disco":       {"kind": "dissolve"},
+        "fireworks":   {"kind": "bloom"},
+        "ocean":       {"kind": "bloom"},
+        "sparkle":     {"kind": "bloom"},
+        "mirror":      {"kind": "converge"},
+        "subdivide":   {"kind": "converge"},
+        "heartbeat":   {"kind": "bloom"},
+        # front/back: sweep along the stage's DEPTH (back-to-front row order — see _rows_for),
+        # not left/right. "front" always reveals front-most row first, receding toward the back;
+        # "back" always reveals back-most row first, receding toward the front — deterministic,
+        # no longer a random.choice([1, -1]) coin flip per press. On a flat 2-row rig (no real
+        # depth in a single "front" or "back" row) this just fixes a consistent left/right order.
+        "front":       {"kind": "location", "direction": "front_to_back"},
+        "back":        {"kind": "location", "direction": "back_to_front"},
+        "left":        {"kind": "location", "direction": "forward"},   # natural left-array order
+        "right":       {"kind": "location", "direction": "reverse"},   # right-to-left
+        "center":      {"kind": "location", "direction": "converge"},  # outside-in, both edges
+        "centerfront": {"kind": "location", "direction": "converge"},
+        "split":       {"kind": "author", "direction": "random"},      # random corner each entry
+        "checkers":    {"kind": "author", "direction": "random"},      # random column direction
+    }
+    # Back-compat view for _build_entry_gate's existing "kind" lookup — derived from
+    # SCENE_ROLLOUT so the gate-driven scenes' entry style still has exactly one source of truth.
+    SCENE_ENTRY = {name: cfg["kind"] for name, cfg in SCENE_ROLLOUT.items()
+                   if cfg["kind"] in ("dissolve", "bloom", "converge")}
     # Live crossfade rollout (soft handoff): switching INTO a SCENE_ENTRY scene keeps the
     # outgoing scene's thread alive so it keeps animating not-yet-revealed slots instead of
     # freezing them; each slot then blends from the outgoing scene's live color to the
@@ -7171,7 +7200,10 @@ class SceneEngine:
                 self._active_indices = front
                 r2, g2, b2 = self.staged_color
                 spd = self.scene_speeds.get('front', 2)
-                if not self._location_entry(front[::random.choice([1, -1])], r2, g2, b2,
+                # front/back rows come back in back->front order (_rows_for); "front_to_back"
+                # (SCENE_ROLLOUT) means reveal the front-most row first, so reverse it. Fixed,
+                # not random.choice([1, -1]) — front always rolls the same way now.
+                if not self._location_entry(front[::-1], r2, g2, b2,
                                             self.SPEED_LOCATION[spd]):
                     return
                 if self.drift_amount > 0:
@@ -7189,7 +7221,10 @@ class SceneEngine:
                 self._active_indices = back
                 r2, g2, b2 = self.staged_color
                 spd = self.scene_speeds.get('back', 2)
-                if not self._location_entry(back[::random.choice([1, -1])], r2, g2, b2,
+                # back's natural order is already back->front (_rows_for) — exactly
+                # SCENE_ROLLOUT's "back_to_front" direction, so no reversal needed. Fixed, not
+                # random.choice([1, -1]) — back always rolls the same way now.
+                if not self._location_entry(back, r2, g2, b2,
                                             self.SPEED_LOCATION[spd]):
                     return
                 if self.drift_amount > 0:
