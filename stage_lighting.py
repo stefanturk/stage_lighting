@@ -11689,7 +11689,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 engine.request_scene_async(name, instant=instant,
                                             reason="preview" if instant else "user")
                 self._json({
-                    "scene": name if engine.beat_sync else engine.current,
+                    # Always the requested name, never engine.current — the switch is async
+                    # (request_scene_async queues it to _switch_worker, or to pending_scene+Timer
+                    # under beat_sync) so engine.current is not yet updated when this response is
+                    # built. Echoing engine.current here used to be correct back when scene
+                    # switches ran synchronously inside the handler; now it's a stale read that
+                    # made setScene()'s own applyState() call "undo" the optimistic button press
+                    # a moment before the next poll "redid" it.
+                    "scene": name,
                     "bpm": round(tap.bpm, 1),
                     "lights": engine.virtual.state(),
                     "drift": engine.drift_amount,
@@ -12198,7 +12205,16 @@ def main():
             """Scan the LAN and, if any bulbs answer, build the real driver from the
             saved map (or adopt the discovered set) and start the health monitor.
             Returns True once connected. Safe to call repeatedly — this is both the
-            boot path and the background self-heal retry."""
+            boot path and the background self-heal retry.
+
+            Never during Simulate mode: the operator explicitly asked for a virtual stage
+            with no real lights (simulate_mapping sets engine.real = None), and without this
+            guard the background retry below would rediscover real bulbs on the LAN, overwrite
+            the simulated light_map, mark real bulbs offline (the unwanted "X"s), and resize
+            the virtual grid down to however many real bulbs are mapped — exactly the reported
+            "30+ lights collapse to 4" bug."""
+            if engine._simulated:
+                return False
             discovered = discover_govee(timeout=3.0)
             if not discovered:
                 return False
@@ -12255,8 +12271,8 @@ def main():
             def _retry_connect():
                 while engine.real is None:
                     time.sleep(30)
-                    if engine._mapping_active or engine.real is not None:
-                        continue   # calibration owns the driver; or we connected meanwhile
+                    if engine._mapping_active or engine._simulated or engine.real is not None:
+                        continue   # calibration/Simulate owns the driver; or we connected meanwhile
                     try:
                         if _attempt_connect():
                             print("[Govee] Bulbs reappeared — reconnected automatically.")
