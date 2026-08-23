@@ -4164,6 +4164,10 @@ class SceneEngine:
     AUTO_CONF_CHILL_MAX = 0.30   # window average below this -> CHILL
     AUTO_CONF_SOLID_MAX = 0.60   # below this -> SOLID; at/above -> CRAZY (first decision after a
                                  # song start) or random(SOLID, CRAZY) (every decision after that)
+    # How long a gap after the last tap means "that was the final tap of the sequence" (see
+    # note_tap_tempo_tap). Well under TapTempo.RESET_AFTER (4.0s, which starts a whole new tap
+    # window) — this only needs to outlast the operator's own tapping rhythm, not their patience.
+    AUTO_TAP_SETTLE_S = 1.2
 
     def __init__(self, virtual: VirtualDriver, real, tap: TapTempo):
         self.virtual = virtual
@@ -4306,6 +4310,11 @@ class SceneEngine:
         # average takes (CRAZY outright vs random(SOLID, CRAZY) on every decision after). See
         # _auto_choose_group.
         self._auto_first_decision = True
+        # Last group a window boundary actually decided on ("CHILL"/"SOLID"/"CRAZY"), None before
+        # the first decision. Published in /state (see _auto_state_readout) so the UI can show
+        # what Auto Scene is doing, not just that it's on.
+        self._auto_current_group = None
+        self._tap_settle_timer = None   # see note_tap_tempo_tap: fires once tapping goes quiet
         self._auto_scene_history = []   # last few scenes, to avoid immediate repeats
         self._auto_color_history = []   # last few color indices, to avoid immediate repeats
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
@@ -6509,6 +6518,7 @@ class SceneEngine:
             self._auto_window_conf_sum = 0.0
             self._auto_window_conf_n = 0
             self._auto_first_decision = True
+            self._auto_current_group = "SOLID"
             self.request_scene(random.choice(candidates), reason="dim-exit-resumed")
         else:
             self.request_scene(restore, reason="dim-exit-restore")
@@ -7653,6 +7663,7 @@ class SceneEngine:
             self._auto_first_decision = True
             self._auto_scene_history = []
             self._auto_color_history = []
+            self._auto_current_group = None
         self.auto_on = on
 
     def note_user_activity(self):
@@ -7671,15 +7682,30 @@ class SceneEngine:
         self._auto_window_conf_sum = 0.0
         self._auto_window_conf_n = 0
 
+    def note_tap_tempo_tap(self):
+        """Called on EVERY /tap. Reschedules the "operator has stopped tapping" timer, pushing
+        it back on each new tap — so it only ever fires AUTO_TAP_SETTLE_S after the operator's
+        actual final tap, once the tempo grid has had a moment to steady rather than on their
+        first, roughest guess. That firing is what used to happen synchronously on the first tap
+        of a fresh sequence; see note_tap_tempo_start for what it does once it fires."""
+        if self._tap_settle_timer:
+            self._tap_settle_timer.cancel()
+        t = threading.Timer(self.AUTO_TAP_SETTLE_S, self.note_tap_tempo_start)
+        t.daemon = True
+        self._tap_settle_timer = t
+        t.start()
+
     def note_tap_tempo_start(self):
-        """Called on the FIRST tap of a fresh tap-tempo sequence (see the /tap handler) — a
-        strong operator signal that a real song is under way right now. Seeds the 16-bar
-        confidence window at 0.50 (the same benefit-of-the-doubt TapTempo itself gives a brand
-        new tap window) instead of 0, and starts counting the window from THIS tap rather than
-        wherever the beat grid happens to sit, per the auto-scene state machine's Tap Tempo
-        Override. Sets _auto_first_decision False (this is normal mid-song operation, not a
-        song start) — the CRAZY-outright branch is reserved for a real SONG_START. No-op when
-        auto is off; the window is meaningless without Auto Scene running."""
+        """Fires AUTO_TAP_SETTLE_S after the operator's last tap (see note_tap_tempo_tap) — a
+        strong operator signal that a real song is under way, now that the grid has steadied
+        rather than on their very first, unreliable tap. Seeds the 16-bar confidence window at
+        0.50 (the same benefit-of-the-doubt TapTempo itself gives a brand new tap window) instead
+        of 0, and starts counting the window from THIS moment, per the auto-scene state
+        machine's Tap Tempo Override. Sets _auto_first_decision False (this is normal mid-song
+        operation, not a song start) — the CRAZY-outright branch is reserved for a real
+        SONG_START. No-op when auto is off; the window is meaningless without Auto Scene
+        running."""
+        self._tap_settle_timer = None
         if not self.auto_on:
             return
         bi = self._beat_index(max(0.05, self.tap.beat_seconds))
@@ -7717,6 +7743,25 @@ class SceneEngine:
         if self._auto_first_decision:
             return "CRAZY"
         return random.choice(("SOLID", "CRAZY"))
+
+    def _auto_state_readout(self):
+        """Compact snapshot of the 16-bar state machine for the UI's readout under Auto Tap's
+        confidence %: the group the last window decision landed on (None before Auto Scene has
+        ever decided), how far into the current window we are (1-indexed bar / total bars), and
+        the running average confidence so far this window — the same average _auto_choose_group
+        will judge against AUTO_CONF_CHILL_MAX/AUTO_CONF_SOLID_MAX at the next boundary."""
+        total_bars = self.AUTO_WINDOW_BEATS // 4
+        bi = self._beat_index(max(0.05, self.tap.beat_seconds))
+        start = self._auto_window_next_beat - self.AUTO_WINDOW_BEATS
+        bar = min(total_bars, max(0, int((bi - start) // 4)) + 1)
+        n = self._auto_window_conf_n
+        avg = (self._auto_window_conf_sum / n) if n else 0.0
+        return {
+            "auto_group": self._auto_current_group,
+            "auto_window_bar": bar,
+            "auto_window_bars": total_bars,
+            "auto_window_conf": round(avg, 3),
+        }
 
     def _auto_pick_scene(self, group):
         pool = self.SCENE_GROUPS[group]
@@ -7775,6 +7820,7 @@ class SceneEngine:
                             self._auto_window_conf_n += 1
                         if bi >= self._auto_window_next_beat:
                             group = self._auto_choose_group()
+                            self._auto_current_group = group
                             self._auto_pick_scene(group)
                             self._auto_first_decision = False
                             self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
@@ -11621,6 +11667,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
+                    **engine._auto_state_readout(),
                     "drift": engine.drift_amount,
                     "phase_origin": engine.phase_origin,
                     "live_color": {"r": engine.live_color[0], "g": engine.live_color[1], "b": engine.live_color[2]},
@@ -11741,14 +11788,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 })
             elif self.path == "/tap":
                 old_beat_s = tap.beat_seconds
-                # A fresh tap-tempo sequence (very first tap, or tapping resumed after
-                # TapTempo.RESET_AFTER seconds of silence — either way _taps is empty right
-                # before this call) is the auto-scene state machine's Tap Tempo Override: a
-                # strong "we are in a normal, active song" signal. See note_tap_tempo_start.
-                fresh_tap_sequence = (len(tap._taps) == 0)
                 tap.tap()
-                if fresh_tap_sequence:
-                    engine.note_tap_tempo_start()
+                # The auto-scene state machine's Tap Tempo Override fires once the operator
+                # actually STOPS tapping, not on their first, roughest guess — see
+                # note_tap_tempo_tap / note_tap_tempo_start.
+                engine.note_tap_tempo_tap()
                 # tap_bpm, not the value tap() returns: while Auto Tap is driving, .bpm IS the
                 # audio override, so acting on it would hand the detector back its own estimate
                 # and the tap would do nothing at all.

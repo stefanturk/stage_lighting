@@ -323,6 +323,16 @@
     .audio-tempo-conf.conf-red { color: #e0444a; }
     .audio-tempo-conf.conf-yellow { color: #e0c044; }
     .audio-tempo-conf.conf-green { color: #44e07a; }
+    /* Auto Scene's compact state readout, right under the confidence % — "GROUP bar/16 · avg%".
+       Deliberately quieter (smaller, dimmer) than the confidence line above it: this is a
+       secondary diagnostic, not the primary number in this corner. */
+    .auto-scene-state {
+      font-size: 6px;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      color: #666;
+      white-space: nowrap;
+    }
     .audio-tempo-label {
       font-size: 6px;
       letter-spacing: 1px;
@@ -1703,6 +1713,7 @@
           </label>
           <div class="audio-tempo-label" id="audio-tempo-label">auto tap</div>
           <div class="audio-tempo-conf" id="audio-tempo-conf">--</div>
+          <div class="auto-scene-state" id="auto-scene-state" title="Auto Scene: current energy group, bar within the 16-bar confidence window, and this window's running average confidence">--</div>
         </div>
         <button id="tap-btn" onclick="tap()">TAP</button>
       </div>
@@ -2513,6 +2524,14 @@
       autoMode = data.auto;
       const t = document.getElementById('auto-toggle');
       if (t) t.checked = data.auto;
+      _updateAutoSceneState();
+    }
+    if (data.auto_group !== undefined) {
+      autoGroup = data.auto_group;
+      autoWindowBar = data.auto_window_bar;
+      autoWindowBars = data.auto_window_bars;
+      autoWindowConf = data.auto_window_conf;
+      _updateAutoSceneState();
     }
     if (data.tempo_source !== undefined && data.tempo_source !== tempoSource && !cmdHeld('tempo_source')) {
       tempoSource = data.tempo_source;
@@ -2961,6 +2980,9 @@
   let tempoSource = 'manual';   // mirrors the server's tempo_source (synced in applyState)
   let audioLocked = false;      // mirrors the server's audio_lock — true greys out manual TAP
   let audioConfidence = 0;      // mirrors the server's audio_confidence (0-1, synced in applyState)
+  // Auto Scene's 16-bar state machine, mirrored from the server every poll (see
+  // SceneEngine._auto_state_readout). autoGroup is null until the first window decision.
+  let autoGroup = null, autoWindowBar = 0, autoWindowBars = 16, autoWindowConf = 0;
   let audioNoSignal = false;    // mirrors the server's audio_no_signal — genuine silence
 
   // Same tiers as AUDIO_CONF_LOW/AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in
@@ -3044,6 +3066,20 @@
     el.classList.toggle('conf-red', audioLocked && c < AUDIO_CONF_MID_JS);
     el.classList.toggle('conf-yellow', audioLocked && c >= AUDIO_CONF_MID_JS && c < AUDIO_CONF_HIGH_JS);
     el.classList.toggle('conf-green', audioLocked && c >= AUDIO_CONF_HIGH_JS);
+  }
+
+  // Auto Scene's state, one line under the confidence %: which energy group the last 16-bar
+  // window landed on, how far into the current window we are, and that window's running
+  // average confidence so far (the same average the next boundary judges against
+  // AUTO_CONF_CHILL_MAX/AUTO_CONF_SOLID_MAX). Blank until Auto Scene is on and has decided once.
+  function _updateAutoSceneState() {
+    const el = document.getElementById('auto-scene-state');
+    if (!el) return;
+    if (!autoMode || !autoGroup) {
+      el.textContent = '--';
+      return;
+    }
+    el.textContent = `${autoGroup} ${autoWindowBar}/${autoWindowBars} · ${Math.round(autoWindowConf * 100)}%`;
   }
 
   function setTempoSource(on) {
