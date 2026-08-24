@@ -577,6 +577,12 @@
     .swatch.no-drift.selected {
       border-color: #2266cc;
     }
+    /* Auto Scene changed the colour: same green flash as .sb.auto-flash, on the swatch instead. */
+    @keyframes auto-swatch-flash {
+      0%   { box-shadow: 0 0 14px 4px rgba(62,207,94,0.9); }
+      100% { box-shadow: 0 0 0 0 rgba(62,207,94,0); }
+    }
+    .swatch.auto-flash { animation: auto-swatch-flash 0.5s ease-out; }
     /* ── Drift row ── */
     .drift-row {
       display: flex;
@@ -813,6 +819,14 @@
     /* White-background scenes (All, Strobe): red ring so it reads against the bright button. */
     .sb.active.s-all, .sb.active.s-strobe { border-color: #e02020; box-shadow: 0 0 0 3px #e02020, 0 0 18px 5px rgba(224,32,32,0.75); }
     .sb.holding { border-color: rgba(255,255,255,0.15); border-style: dashed; }
+    /* Auto Scene fired: a brief green ring so the user sees it actually did something, the same
+       role the Beat Light blink plays for beat lock. One-shot, retriggered from JS the same way
+       (remove class, force reflow, re-add). */
+    @keyframes auto-scene-flash {
+      0%   { box-shadow: 0 0 0 3px #3ecf5e, 0 0 20px 6px rgba(62,207,94,0.85); }
+      100% { box-shadow: 0 0 0 3px transparent, 0 0 0 0 rgba(62,207,94,0); }
+    }
+    .sb.auto-flash { animation: auto-scene-flash 0.5s ease-out; }
 
     /* Mini light diagrams (location scenes) */
     .mini-stage { display: flex; flex-direction: column; gap: 2px; align-items: center; margin-bottom: 5px; }
@@ -2516,6 +2530,11 @@
           el.classList.toggle('active', el.id === `btn-${currentScene}`);
         });
         _updateDriftLabel();
+        // Auto Scene changed the scene out from under the user (a manual tap already set
+        // currentScene locally before this poll lands, so this branch is otherwise reserved
+        // for server-driven changes) — flash the newly-active button green, same feedback
+        // role as the Beat Light blink.
+        if (autoMode) _flashEl(document.getElementById(`btn-${currentScene}`));
       }
       const spd = sceneSpeedCache[currentScene] ?? 1;
       updateSpeedBtns(spd);
@@ -2591,9 +2610,12 @@
       if (idx >= 0 && idx !== selectedSwatch) {
         selectedSwatch = idx;
         setAppliedSwatch(idx);
+        let flashTarget = null;
         document.querySelectorAll('.swatch').forEach((el, i) => {
           el.classList.toggle('selected', i === idx);
+          if (i === idx) flashTarget = el;
         });
+        _flashEl(flashTarget);
       }
     }
     if (data.drift !== undefined && !isDraggingDrift && !PRESETS[selectedSwatch]?.noDrift
@@ -3039,6 +3061,16 @@
     pb.classList.toggle('conf-yellow', tiers && audioConfidence >= AUDIO_CONF_MID_JS && audioConfidence < AUDIO_CONF_HIGH_JS);
     pb.classList.toggle('conf-green', tiers && audioConfidence >= AUDIO_CONF_HIGH_JS);
     _updateAudioConfReadout();
+  }
+
+  // Retrigger a one-shot CSS flash animation on an element via the same remove/reflow/add
+  // pattern as _updateBeatLightFire below, so a repeat flash (e.g. two auto-scene changes in a
+  // row) restarts visibly instead of no-op'ing because the class was already present.
+  function _flashEl(el) {
+    if (!el) return;
+    el.classList.remove('auto-flash');
+    void el.offsetWidth;
+    el.classList.add('auto-flash');
   }
 
   // Blink the toggle once per ACTUAL flash. Driven by the server's monotonic counter rather than

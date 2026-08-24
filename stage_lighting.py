@@ -4148,9 +4148,12 @@ class SceneEngine:
     })
     # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
     # park over them: picking one of these is an explicit statement that the rig should stop
-    # deciding things, so Auto Scene, Auto Colour, Auto Dim and Beat Light all stand down until
-    # another scene is picked. Note this means turning Auto Scene on while sitting on Off does
-    # nothing at all — that is the intent, not a bug.
+    # deciding things, so Auto Scene, Auto Colour and Beat Light all stand down until another
+    # scene is picked (Auto Scene's own periodic rotation/colour picks — _auto_loop — never touch
+    # a held scene). The one exception is Off + Auto Dim's silence/wake machinery: see
+    # _enter_pulse_fallback/_exit_pulse_fallback — with Auto Scene AND Auto Dim both on, Off is
+    # treated like the operator's own Pulse (armed for wake-on-music), which is the one way an
+    # automatic process may still lift the stage off Off.
     #
     MANUAL_HOLD_SCENES = {"off", "all"}
     # What Beat Light additionally skips — deliberately NOT the same set as MANUAL_HOLD_SCENES.
@@ -6514,18 +6517,19 @@ class SceneEngine:
         point): park the stage on the ambient 'pulse' scene instead of continuing to show a
         stale/frozen tempo. Independent of Beat Light. No-op if already in fallback.
 
-        Two scenes are special:
+        Three scenes are special:
 
-          MANUAL_HOLD_SCENES — never parked over. The operator pinned the stage there.
+          all — never parked over. The operator pinned the stage there.
 
-          pulse — the operator may have picked it themselves, in which case there is no scene to
-            park over and nothing to restore. It still ARMS the fallback (gated on auto_on, the
-            toggle by which the operator has asked the rig to choose scenes), so that the room
-            coming back lifts them out of it into a real scene. Without this, choosing Pulse in a
-            quiet room was a one-way door: the enter bailed on "already pulse", so the exit never
-            had an armed state to act on and the stage sat on Pulse through the whole set.
-            Deliberately only reachable through SILENCE — picking Pulse while music is playing
-            never arms, so it stays exactly where it was put."""
+          pulse / off — the operator may already be sitting there, in which case there is no scene
+            to park over and nothing to restore. It still ARMS the fallback (pulse gated on
+            auto_on alone; off additionally requires Auto Dim itself — silence_fallback_enabled —
+            since parking there in the first place already required it, see _beat_pulse_loop), so
+            that the room coming back lifts them out of it into a real scene. Without this,
+            choosing Pulse in a quiet room, or sitting on Off, was a one-way door: the enter bailed
+            on "already there", so the exit never had an armed state to act on and the stage sat
+            put through the whole set. Pulse is deliberately only reachable through SILENCE —
+            picking it while music is playing never arms, so it stays exactly where it was put."""
         if self._pulse_fallback_active:
             return
         # The room genuinely went quiet by Auto Dim's own (already-tuned) judgment — reset the
@@ -6533,18 +6537,19 @@ class SceneEngine:
         # whatever it last had, however stale, until its own much slower timers catch up. See
         # AudioTempoDetector.reset_on_silence. Unconditional on scene, unlike the rest of this
         # method below — the audio-side reset should happen whether or not the stage visually
-        # parks (a manual-hold scene or the operator's own Pulse still means the room went quiet).
+        # parks (a manual-hold scene or the operator's own Pulse/Off still means the room went
+        # quiet).
         self.audio_tempo.reset_on_silence("dim-enter")
-        if self.current in self.MANUAL_HOLD_SCENES:
+        if self.current == "all":
             return
-        if self.current == "pulse":
+        if self.current in ("pulse", "off"):
             if not self.auto_on:
                 return
             # No restore target: there was no scene here before, so the exit takes its
             # resumed path from the full rotation instead of excluding one.
             self._pulse_fallback_scene = None
             self._pulse_fallback_active = True
-            _diag_record("SCENE", "pulse armed for dim-exit (operator's own Pulse)")
+            _diag_record("SCENE", f"{self.current} armed for dim-exit (operator's own {self.current})")
             return
         self._pulse_fallback_scene = self.current
         self._pulse_fallback_active = True
@@ -6562,23 +6567,33 @@ class SceneEngine:
                           made it false and ran the came-back path.
 
         Either way, only if the user hasn't since picked something else — self.current would no
-        longer be 'pulse' in that case, so leave their choice alone. That check also covers the
-        operator pressing Off while the rig is parked: Off is a manual hold, so nothing lifts it.
+        longer match what it was armed on in that case, so leave their choice alone. `restore` is
+        None when the fallback was armed directly on Pulse or Off themselves (see
+        _enter_pulse_fallback) rather than by parking over some other scene — in that case the
+        "user picked something else" check is current != the scene it was armed on (Pulse or Off),
+        not just != 'pulse': an operator who was parked-over from some other scene (restore is
+        set) and then manually presses Off mid-silence must NOT be lifted back out by this
+        method — Off is a manual hold — even though self.current now happens to read 'off'.
 
-        `restore` is None when the operator parked on Pulse themselves (see _enter_pulse_fallback).
-        The resumed path does not need one — it picks from the whole rotation — but the restore
-        path has nowhere to go, so it leaves them on the Pulse they chose."""
+        The resumed path does not need a restore target — it picks from the whole rotation — but
+        the restore path has nowhere to go if there wasn't one, so it leaves them where they were
+        parked/picked."""
         if not self._pulse_fallback_active:
             return
         restore = self._pulse_fallback_scene
         self._pulse_fallback_scene = None
         self._pulse_fallback_active = False
-        if self.current != "pulse":
+        if self.current == "pulse":
+            pass
+        elif self.current == "off" and restore is None:
+            pass
+        else:
             return
         if not restore:
-            # The operator's own Pulse (see _enter_pulse_fallback). There is nothing to restore,
-            # and the wake-up is Auto Scene's to make — re-checked here, not just at arming time,
-            # so switching Auto Scene off during the silence leaves them on the Pulse they picked.
+            # The operator's own Pulse/Off (see _enter_pulse_fallback). There is nothing to
+            # restore, and the wake-up is Auto Scene's to make — re-checked here, not just at
+            # arming time, so switching Auto Scene off during the silence leaves them where they
+            # were parked.
             if not resumed or not self.auto_on:
                 return
         if resumed:
@@ -11852,9 +11867,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # appear is how a stale client stays broken quietly.
                 if name not in SceneEngine.SCENE_NAMES:
                     self.send_response(400); self.end_headers(); return
-                # Hitting Off means "stop" — cancel auto so it doesn't cycle back on.
-                if name == "off":
-                    engine.set_auto(False)
                 engine.request_scene_async(name, instant=instant,
                                             reason="preview" if instant else "user")
                 self._json({
