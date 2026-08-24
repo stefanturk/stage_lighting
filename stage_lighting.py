@@ -693,6 +693,7 @@ AUDIO_SNARE_MAX_N = 8          # longest reportable period, in beats
 AUDIO_SNARE_MIN_BEATS = 16     # beats of accumulation before any pattern is reported
 AUDIO_SNARE_WIN_S = 0.070      # +/- window around a beat the snare peak is taken from
 AUDIO_SNARE_HOLD_S = 2.0       # snare bins kept, must comfortably exceed AUDIO_SNARE_WIN_S
+AUDIO_SNARE_ODF_WEIGHT = 1.0   # scales snare peak into the kick ODF envelope (see ts_buf.append)
 # Grid phase alignment. _BeatPLL.phase never used to leave the PLL — only the tempo crossed into
 # the engine — so Beat Light flashed at the right BPM with an arbitrary offset that never
 # converged. These bound how eagerly that offset is corrected: a grid that jitters every beat is
@@ -1703,6 +1704,8 @@ class AudioTempoDetector:
         self._snare_proc = None
         self._snare_bins_ext = deque()  # (time, peak) fed by _snare_capture_loop, consumed by
                                   # _capture_loop exactly like its own local snare_bins deque
+        self._snare_merge_calls = 0   # /state debug: ts_buf.append ticks where using_ext_snare
+        self._snare_merge_hits = 0    # and snare_bins was non-empty / where the snare peek won
         self._snare_lag_max_chunks = None   # learned backlog threshold, snare dongle's own
         self._pll = None          # live _BeatPLL while capturing — see _capture_loop/hint_from_tap
         self._tap_confirm_t = 0.0 # wall time of the last manual-tap seed — see hint_from_tap
@@ -2168,6 +2171,9 @@ class AudioTempoDetector:
             ts_buf = tempo_est.buf
             ts_i = ts_k = 0
             ts_acc = ts_prev = 0.0
+            ts_snare_prev = 0.0   # last raw snare_bins peek, so the merge compares a delta to a
+                                  # delta (td is bin-over-bin, not a raw magnitude) — see the
+                                  # instrumented finding in tempo_fix_plan.md before "fixing" this
             t0 = time.time()
             t_start = t0          # fixed; t0 itself gets slewed below, so it can't measure elapsed
             skew_lo = None        # leaky-min envelope of the clock skew — see the slew block below
@@ -2521,7 +2527,16 @@ class AudioTempoDetector:
                         if ts_k >= ts_per_bin:
                             ts_k = 0
                             td = ts_acc - ts_prev
-                            ts_buf.append(td if td > 0.0 else 0.0)
+                            td = td if td > 0.0 else 0.0
+                            if using_ext_snare and snare_bins:
+                                self._snare_merge_calls += 1
+                                sd_raw = snare_bins[-1][1]
+                                sd = (sd_raw - ts_snare_prev) * AUDIO_SNARE_ODF_WEIGHT
+                                ts_snare_prev = sd_raw
+                                if sd > td:
+                                    td = sd
+                                    self._snare_merge_hits += 1
+                            ts_buf.append(td)
                             ts_prev = ts_acc
                             ts_acc = 0.0
 
@@ -12214,6 +12229,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "audio_skew_lo": round(getattr(engine.audio_tempo, "clock_skew_lo", 0.0), 3),
                     "audio_backlog_s": round(getattr(engine.audio_tempo, "backlog_s", 0.0), 3),
                     "audio_shed_s": round(getattr(engine.audio_tempo, "shed_s", 0.0), 2),
+                    "audio_snare_merge_calls": getattr(engine.audio_tempo, "_snare_merge_calls", 0),
+                    "audio_snare_merge_hits": getattr(engine.audio_tempo, "_snare_merge_hits", 0),
                     "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
