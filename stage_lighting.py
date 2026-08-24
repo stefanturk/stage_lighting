@@ -588,16 +588,18 @@ AUDIO_LEVEL_LOG_S = 20.0       # AUDIO-LEVEL diag cadence (0 disables). The only
 # them made the rig light itself up in a dead room every 60s when the capture self-heal reset
 # heard_sound_ever. Each timer advances only on positive evidence of its OWN state; in the band
 # between these two, both hold where they are.
-AUDIO_DIM_QUIET_S = 1.5        # silence at least this long is positive evidence of QUIET...
+AUDIO_DIM_QUIET_S = 0.3        # silence at least this long is positive evidence of QUIET...
 AUDIO_DIM_SOUND_S = 0.25       # ...and silence shorter than this is positive evidence of SOUND.
-AUDIO_DIM_ENTER_S = 2.0        # quiet must then hold this long before Auto Dim parks on Pulse
-                               # (~3.5s door to door). Raised from 0.6/0.9 (~1.5s door to door):
-                               # measured live against a real drummer, a breath before a fill or a
-                               # softer passage routinely ran longer than that and parked the stage
-                               # mid-song every few seconds. This is tuned for "the room went
-                               # quiet", not for a continuous track's rests — see also
-                               # AUDIO_DIM_REENTER_COOLDOWN_S below, which is what actually stops
-                               # the repeat flapping once a false entry does happen.
+AUDIO_DIM_ENTER_S = 0.4        # quiet must then hold this long before Auto Dim parks on Pulse
+                               # (~0.7s door to door, on top of the fixed ~0.5-1s the capture
+                               # pipeline itself costs). Was 1.5/2.0 (~3.5s door to door), raised
+                               # there once because a real drummer's breath before a fill routinely
+                               # ran longer and parked the stage mid-song. Dropped back down per an
+                               # explicit "recognize silence within 1s" requirement, which reopens
+                               # that risk — AUDIO_DIM_REENTER_COOLDOWN_S below is the backstop
+                               # against repeat flapping if a fill trips this, but a false dim-enter
+                               # during a real quiet fill is now a live possibility worth watching
+                               # for on a real set, not just synthetic testing.
 AUDIO_DIM_EXIT_S = 0.4         # ...and sound must hold this long before it leaves (~0.65s).
                                # Debounce, so a single chunk hovering at the gate can't drive a
                                # scene change.
@@ -2209,12 +2211,36 @@ class AudioTempoDetector:
                 lvl_sumsq += float(peak) * peak
                 if peak > 32000:
                     lvl_clipped += 1
-                if peak > gate:
+                # last_sound_t has to be stamped at WHERE in this (possibly backlogged) buffer the
+                # gate was last crossed, not simply "now" whenever ANY sample anywhere in buf was
+                # loud: under backlog, buf can hold seconds of already-played audio, so a batch that
+                # starts loud and ends quiet was stamping "sound right now" for as long as that old
+                # audio sat in the queue — measured live, this cost Auto Dim's silence side several
+                # extra seconds after the room actually went quiet. Scanning in small windows and
+                # keeping the LAST one over gate still catches a transient anywhere in a big batch
+                # (unlike checking only the newest slice, which can miss a hit that lands in a
+                # quiet gap between two reads) while stamping the recency accurately either way.
+                win = max(1, int(0.02 * rate))
+                last_hit_end = None
+                for wi in range(0, len(buf), win):
+                    seg = buf[wi:wi + win]
+                    if max(seg) > gate or -min(seg) > gate:
+                        last_hit_end = wi + len(seg)
+                if last_hit_end is not None:
                     lvl_above += 1
-                    last_sound_t = t0 + (samples_seen + len(buf)) / rate
+                    last_sound_t = t0 + (samples_seen + last_hit_end) / rate
                     self.heard_sound_ever = True
                     if self.no_signal:
                         self.no_signal = False
+                # Auto Dim's whole reaction time rides on this number, so it is written HERE —
+                # before the per-sample kick/onset/PLL chain below, not after. That chain's cost
+                # scales with len(buf), and under backlog buf can hold seconds of audio; measured
+                # live, a backlogged chunk took long enough to grind through that a concurrent
+                # /state poll saw no_signal already False while this (computed after the chain,
+                # as it used to be) still reported silence for 2+ more seconds. Auto Dim's own
+                # debounce (AUDIO_DIM_SOUND_S/QUIET_S) has nothing to do with onset detection, so
+                # it should never be waiting on it.
+                self.silent_for = (t0 + (samples_seen + len(buf)) / rate) - last_sound_t
 
                 for s in buf:
                     t = t0 + samples_seen / rate
