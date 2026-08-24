@@ -531,6 +531,18 @@
       color: #888;
       white-space: nowrap;
     }
+    /* Auto Dim debug readout: current level / current silence gate, raw units — green when the
+       level clears the gate (Auto Dim reads "sound"), red when it doesn't ("quiet"). Deliberately
+       tiny: a diagnostic for tuning AUDIO_SOUND_FLOOR/AUDIO_SILENCE_REL, not a primary control. */
+    .audio-level-gate {
+      font-size: 7px;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      color: #555;
+      white-space: nowrap;
+    }
+    .audio-level-gate.above { color: #44e07a; }
+    .audio-level-gate.below { color: #e0444a; }
 
 
     /* ── Divider ── */
@@ -1718,6 +1730,7 @@
             <span class="silence-fallback-slider"></span>
           </label>
           <div class="silence-fallback-label">auto dim</div>
+          <div class="audio-level-gate" id="audio-level-gate" title="current level / auto-dim silence threshold">--/--</div>
         </div>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
         <div class="audio-tempo-block" id="audio-tempo-block" title="Audio-sensed tempo (kick detector)">
@@ -2586,6 +2599,11 @@
       audioNoSignal = !!data.audio_no_signal;
       _updateAudioLockColor();
     }
+    if (data.audio_level_raw !== undefined || data.audio_gate !== undefined) {
+      audioLevelRaw = data.audio_level_raw ?? audioLevelRaw;
+      audioGate = data.audio_gate ?? audioGate;
+      _updateAudioLevelGate();
+    }
     if (data.pulse_enabled !== undefined && data.pulse_enabled !== pulseEnabled && !cmdHeld('pulse')) {
       pulseEnabled = data.pulse_enabled;
       const p = document.getElementById('pulse-toggle');
@@ -3009,6 +3027,10 @@
   // SceneEngine._auto_state_readout). autoGroup is null until the first window decision.
   let autoGroup = null, autoWindowBar = 0, autoWindowBars = 16, autoWindowConf = 0;
   let audioNoSignal = false;    // mirrors the server's audio_no_signal — genuine silence
+  // Auto Dim debug readout: raw current level vs. its current effective silence gate, both in
+  // the same raw int16-peak units as AUDIO_SOUND_FLOOR (stage_lighting.py) — lets sensitivity be
+  // tuned from real numbers instead of guesswork.
+  let audioLevelRaw = 0, audioGate = 1000;
 
   // Same tiers as AUDIO_CONF_LOW/AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in
   // sync if those change. HIGH in particular is a CLAIM, not a decoration: green means "flashing
@@ -3114,7 +3136,24 @@
       el.textContent = '--';
       return;
     }
+    if (autoGroup === 'SILENCE') {
+      el.textContent = 'SILENCE';
+      return;
+    }
     el.textContent = `${autoGroup} ${autoWindowBar}/${autoWindowBars} · ${Math.round(autoWindowConf * 100)}%`;
+  }
+
+  // Small debug readout next to the Auto Dim toggle: current level / current silence gate, raw
+  // int16-peak units. Green when the level clears the gate (Auto Dim reads this as "sound"), red
+  // when it doesn't (Auto Dim reads this as "quiet") — lets AUDIO_SOUND_FLOOR/AUDIO_SILENCE_REL
+  // sensitivity be diagnosed with real numbers from a live set instead of guesswork.
+  function _updateAudioLevelGate() {
+    const el = document.getElementById('audio-level-gate');
+    if (!el) return;
+    el.textContent = `${audioLevelRaw}/${audioGate}`;
+    const above = audioLevelRaw >= audioGate;
+    el.classList.toggle('above', above);
+    el.classList.toggle('below', !above);
   }
 
   function setTempoSource(on) {
