@@ -1920,6 +1920,28 @@ class AudioTempoDetector:
             tempo_est = _TempoEstimator(rate)
             pll = _BeatPLL()
             self._pll = pll
+
+            # Per-sample hot-path state, hoisted out of the kick_filt/kick_onset/tempo_est
+            # objects into plain locals. Measured on the router: the per-sample loop (kick
+            # filter + onset + tempo feed, AUDIO_HIGH_BAND is off so no high-band cost) was
+            # costing ~400-700us of WALL TIME per decimated sample under sustained playback —
+            # object/method dispatch overhead on this MIPS core, not the arithmetic itself,
+            # which is a handful of multiply-adds. Same math, no object calls in the hot loop.
+            # kick_filt is two cascaded one-pole LP stages at the same cutoff (see _BandFilter),
+            # so one alpha covers both.
+            kf_alpha = kick_filt.stages[0].alpha
+            kf_y1 = kf_y2 = 0.0
+            ko_fast_alpha = kick_onset.fast_alpha
+            ko_slow_alpha = kick_onset.slow_alpha
+            ko_refractory = kick_onset.refractory_s
+            ko_fast, ko_slow = 0.0, 1e-6
+            ko_armed = True
+            ko_last_onset_t = -1e9
+            ts_stride = tempo_est.stride
+            ts_per_bin = tempo_est.per_bin
+            ts_buf = tempo_est.buf
+            ts_i = ts_k = 0
+            ts_acc = ts_prev = 0.0
             t0 = time.time()
             t_start = t0          # fixed; t0 itself gets slewed below, so it can't measure elapsed
             skew_lo = None        # leaky-min envelope of the clock skew — see the slew block below
@@ -2246,12 +2268,47 @@ class AudioTempoDetector:
                     t = t0 + samples_seen / rate
                     samples_seen += 1
 
-                    kv = kick_filt.process(s)
-                    # The complement of the kick low-pass IS the snare/backbeat band, for one
-                    # subtraction and no extra filter state — the cheap half of the reason the
-                    # tempo estimator can run at all (see AUDIO_ODF_MIN_PEAK).
-                    tempo_est.process(s - kv)
-                    if kick_onset.process(kv, t):
+                    # Inlined _BandFilter(kick_filt).process(s) — two cascaded one-pole LP
+                    # stages, same math as _OnePole.process, no object/method dispatch.
+                    kf_y1 += kf_alpha * (s - kf_y1)
+                    kf_y2 += kf_alpha * (kf_y1 - kf_y2)
+                    kv = kf_y2
+
+                    # Inlined _TempoEstimator.process(s - kv) — see that method for the
+                    # original, commented version; identical logic, plain locals instead of
+                    # self.* attributes.
+                    ts_i += 1
+                    if ts_i >= ts_stride:
+                        ts_i = 0
+                        tv = s - kv
+                        tv = tv if tv >= 0 else -tv
+                        if tv > ts_acc:
+                            ts_acc = tv
+                        ts_k += 1
+                        if ts_k >= ts_per_bin:
+                            ts_k = 0
+                            td = ts_acc - ts_prev
+                            ts_buf.append(td if td > 0.0 else 0.0)
+                            ts_prev = ts_acc
+                            ts_acc = 0.0
+
+                    # Inlined _OnsetDetector(kick_onset).process(kv, t) — see that method for
+                    # the original, commented version (edge-triggered w/ hysteresis).
+                    mag = kv if kv >= 0 else -kv
+                    ko_fast += ko_fast_alpha * (mag - ko_fast)
+                    ko_slow += ko_slow_alpha * (mag - ko_slow)
+                    ratio = ko_fast / ko_slow if ko_slow else 0.0
+                    onset = False
+                    if not ko_armed:
+                        if ratio < AUDIO_THRESH_RATIO_LOW:
+                            ko_armed = True
+                    elif (ratio > AUDIO_THRESH_RATIO and ko_fast > AUDIO_NOISE_FLOOR
+                          and t - ko_last_onset_t >= ko_refractory):
+                        ko_last_onset_t = t
+                        ko_armed = False
+                        onset = True
+
+                    if onset:
                         confirmed = pll.update_kick(t)
                         self.confidence = pll.confidence
                         if confirmed:
@@ -2489,6 +2546,7 @@ class AudioTempoDetector:
                     clock_samples0 = samples_seen
                     clock_skew_max = 0.0
                     clock_resyncs = 0
+
                     # Per-window like the rest of this line: "did we fall behind during THIS
                     # minute" is the actionable question. A cumulative total would average away a
                     # bad patch exactly the way `realtime=` averaged away the backlog itself.
