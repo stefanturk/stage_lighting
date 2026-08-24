@@ -1735,7 +1735,7 @@
         </div>
       </div>
       <div class="tap-block">
-        <div class="silence-fallback-block disabled" id="silence-fallback-block" title="When Auto Tap loses the beat, fall back to the Pulse scene until a new tempo locks in">
+        <div class="silence-fallback-block" id="silence-fallback-block" title="When the room goes quiet, fall back to the Pulse scene until sound returns — works whether or not Auto Tap is driving tempo">
           <label class="silence-fallback-toggle">
             <input type="checkbox" id="silence-fallback-toggle" onchange="setSilenceFallback(this.checked)">
             <span class="silence-fallback-slider"></span>
@@ -2580,7 +2580,6 @@
       tempoSource = data.tempo_source;
       const t = document.getElementById('audio-tempo-toggle');
       if (t) t.checked = tempoSource === 'audio';
-      document.getElementById('silence-fallback-block')?.classList.toggle('disabled', tempoSource !== 'audio');
       _updateBeatLightColor();
     }
     if (data.silence_fallback_enabled !== undefined && data.silence_fallback_enabled !== silenceFallbackEnabled
@@ -2818,11 +2817,19 @@
       el.classList.toggle('active', el.id === `btn-${name}`);
     });
     _updateDriftLabel();
+    const p = PRESETS[selectedSwatch];
+    // Speed buttons and the drift slider are driven by data already cached from earlier polls
+    // (sceneSpeedCache/sceneDriftCache) — update them right away instead of waiting a full
+    // round trip (often two, if the color POST below fires first) for the /scene response to
+    // come back and repaint them.
+    updateSpeedBtns(sceneSpeedCache[name] ?? 1);
+    if (!isDraggingDrift && !p?.noDrift && sceneDriftCache[name] !== undefined) {
+      driftSlider.value = Math.round(sceneDriftCache[name] * 100);
+    }
     // Commit current swatch color before firing the scene, but only if it isn't already
     // applied — otherwise every scene press paid for a redundant /color round-trip before
     // the /scene POST that actually starts the fade even went out, adding a fixed ~one
     // network round-trip of delay to every button press for no visible reason.
-    const p = PRESETS[selectedSwatch];
     if (p && selectedSwatch !== _appliedSwatch) {
       await fetch('/color', {
         method: 'POST',
@@ -3184,8 +3191,6 @@
     // whether or not Auto Tap is the selected source, so a lock it already holds survives the
     // toggle (and gets adopted server-side the moment you switch on — see adopt_now).
     document.getElementById('tap-btn')?.classList.toggle('auto-locked', on && audioLocked);
-    // "On Silence" only means anything with Auto Tap driving tempo — grey it out otherwise.
-    document.getElementById('silence-fallback-block')?.classList.toggle('disabled', !on);
     fetch('/tempo_source', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

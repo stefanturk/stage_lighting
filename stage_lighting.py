@@ -6602,22 +6602,31 @@ class SceneEngine:
             return
         restore = self._pulse_fallback_scene
         entered_at = self._pulse_fallback_entered_at
-        self._pulse_fallback_scene = None
-        self._pulse_fallback_entered_at = None
-        self._pulse_fallback_active = False
         if self.current == "pulse":
             pass
         elif self.current == "off" and restore is None:
             pass
         else:
+            # The user has since manually picked something else — the armed state is stale
+            # and irrelevant now, so clear it (nothing left to exit into).
+            self._pulse_fallback_scene = None
+            self._pulse_fallback_entered_at = None
+            self._pulse_fallback_active = False
             return
-        if not restore:
+        if not restore and (not resumed or not self.auto_on):
             # The operator's own Pulse/Off (see _enter_pulse_fallback). There is nothing to
             # restore, and the wake-up is Auto Scene's to make — re-checked here, not just at
-            # arming time, so switching Auto Scene off during the silence leaves them where they
-            # were parked.
-            if not resumed or not self.auto_on:
-                return
+            # arming time. Crucially, do NOT clear _pulse_fallback_active here: this is "not
+            # ready to act yet" (Auto Scene is off, or this was a non-musical exit), not "done
+            # acting" — clearing it here used to permanently strand the rig on Off/Pulse the
+            # first time the room got loud while auto_on was False, since nothing would ever
+            # call this again with the flag already wiped. Stay armed so a later tick (once
+            # auto_on comes back on, or a real resumed=True fires) can still act.
+            return
+        # Committing to the exit now.
+        self._pulse_fallback_scene = None
+        self._pulse_fallback_entered_at = None
+        self._pulse_fallback_active = False
         if resumed:
             # Arms AUDIO_DIM_REENTER_COOLDOWN_S — a quiet spell reappearing right after a resume
             # (a live drummer's next natural gap) must not immediately park the stage again.
