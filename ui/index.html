@@ -2762,9 +2762,12 @@
       el.classList.toggle('active', el.id === `btn-${name}`);
     });
     _updateDriftLabel();
-    // Always commit current swatch color before firing the scene
+    // Commit current swatch color before firing the scene, but only if it isn't already
+    // applied — otherwise every scene press paid for a redundant /color round-trip before
+    // the /scene POST that actually starts the fade even went out, adding a fixed ~one
+    // network round-trip of delay to every button press for no visible reason.
     const p = PRESETS[selectedSwatch];
-    if (p) {
+    if (p && selectedSwatch !== _appliedSwatch) {
       await fetch('/color', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
