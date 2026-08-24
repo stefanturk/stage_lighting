@@ -700,11 +700,9 @@ AUDIO_SNARE_HOLD_S = 2.0       # snare bins kept, must comfortably exceed AUDIO_
 AUDIO_ALIGN_MIN_ERR_S = 0.015  # ignore residuals under this — below the room's own latency spread
 AUDIO_ALIGN_INTERVAL_S = 3.0   # at most one correction this often
 
-AUDIO_CONF_HIGH = 0.8          # confidence at/above this -> Beat Light flashes twice as often
-AUDIO_CONF_HIGH_DROP = 0.7     # ...and back to the slower cadence only below THIS. Hysteresis: one
-                               # bench track steadies at 0.71, right on the old 0.7 boundary, so
-                               # without a gap the stride would visibly flicker between every-2nd
-                               # and every-4th beat for a whole song.
+AUDIO_CONF_HIGH = 0.8          # confidence at/above this -> autocorrelation watchdog polls slower
+                               # (see est_every below) — no longer used by Beat Light's stride,
+                               # which is now fixed regardless of confidence.
                                #
                                # Raised from 0.7/0.6 when AUDIO_CONF_FLASH_MIN went to 0.6. These
                                # tiers are the FALLBACK stride, used only when the snare reports no
@@ -4187,6 +4185,13 @@ class SceneEngine:
     # above takes over (0 again for sawtooth/animated scenes, so their sharpness returns).
     # Hold/preview (_instant) still snaps.
     STRIP_ENTRY_FADE_S = 2.0
+    # Aurora/Mirror/Subdivide paint per-slot color VARIANCE from frame one, but every segment
+    # eases from the same shared prior color over the generic STRIP_ENTRY_FADE_S window above —
+    # so the whole strip visibly reads as one flat color for its first couple seconds, only
+    # resolving into per-slot variety once that ease has mostly converged. These three get a
+    # much shorter override so their variance shows up almost immediately ("rolls out in full
+    # force") instead of lingering near the previous scene's flat color.
+    STRIP_ENTRY_FADE_OVERRIDE = {"aurora": 0.3, "mirror": 0.3, "subdivide": 0.3}
     # How EVERY scene ENTERS (its spatial rollout), independent of the previous scene — ONE
     # place naming the rollout for every scene that has one, so "how does X roll in" always has
     # a single spot to look at and tune. Two families still EXECUTE differently, though:
@@ -4492,6 +4497,7 @@ class SceneEngine:
         # _set_scene_locked. Bulbs are untouched (they already cascade and are command-rate-limited).
         self._strip_slew_s = 0.0       # 0 = instant; >0 = ease-to-target seconds (~full fade)
         self._strip_entry_until = 0.0  # monotonic deadline of the scene-entry fade window (see STRIP_ENTRY_FADE_S)
+        self._strip_entry_fade_s = self.STRIP_ENTRY_FADE_S  # this scene's entry slew time constant (see STRIP_ENTRY_FADE_OVERRIDE)
         self._entry_gate = None        # active reveal gate {'reveal': {slot: t}, 'until': t} or None (see SCENE_ENTRY)
         self._strip_wire = {}          # ip -> [(r,g,b) floats]  currently-displayed color (flush-thread)
         self._strip_n = {}             # ip -> resolved segment count (from _build_slots)
@@ -4627,8 +4633,6 @@ class SceneEngine:
                                              # AUDIO_DIM_REENTER_COOLDOWN_S
         self._manual_park_at = 0.0          # stamped by request_scene on a manual (reason="user")
                                              # pick of Pulse/Off — see AUTO_MANUAL_PARK_HOLD_S
-        # Stride tier hysteresis for Beat Light — see _pulse_stride.
-        self._pulse_fast_tier = False
         # ...and the same for the flash floor itself (AUDIO_CONF_FLASH_MIN/_FLASH_DROP): whether
         # Beat Light is currently in its "flashing" state, so the decision to STOP needs a lower
         # confidence than the decision to START.
@@ -5586,7 +5590,7 @@ class SceneEngine:
         for i, (tr, tg, tb) in enumerate(target):
             seg = i + 1
             if entry_active and (ip, seg) not in self._strip_seg_outgoing:
-                slew = max(base_slew, self.STRIP_ENTRY_FADE_S)
+                slew = max(base_slew, self._strip_entry_fade_s)
             else:
                 slew = base_slew
             cr, cg, cb = wire[i]
@@ -6972,10 +6976,11 @@ class SceneEngine:
 
     def _pulse_stride(self, audio_active):
         """How many beat-grid slots apart Beat Light flashes right now, or 0 for "don't flash".
-        Every-4th is the floor and the long-standing manual-tap default; a solid, converged Auto
-        Tap lock (confidence at/above AUDIO_CONF_HIGH) doubles that to every other beat. Used both
-        at the beat itself and a beat ahead of time (by "soft" style's pre-rise, see
-        _beat_pulse_loop) to decide whether a beat is going to fire.
+        Every-4th beat, always — the number of flashes per measure is fixed and comes only from
+        the snare-counting/beat-detection algorithm, never from confidence. Confidence instead
+        scales the flash's brightness alone (see _pulse_depth). Used both at the beat itself and
+        a beat ahead of time (by "soft" style's pre-rise, see _beat_pulse_loop) to decide whether
+        a beat is going to fire.
 
         Auto Tap is held to a deliberately conservative standard: flash only while the PLL HOLDS a
         lock, something is currently audible, and the reported tempo is stable enough to believe
@@ -6985,30 +6990,25 @@ class SceneEngine:
         a lock drop takes. Manual tap mode is unaffected: a hand-tapped tempo is authoritative by
         definition, and always flashes every 4th beat.
 
-        The fast tier gets hysteresis (AUDIO_CONF_HIGH vs AUDIO_CONF_HIGH_DROP) because real tracks
-        sit right on the threshold, and a stride oscillating between 2 and 4 is visible. The FLOOR
-        gets it too, for the same reason and more so: at AUDIO_CONF_FLASH_MIN the alternative to
-        flashing is not flashing, so chatter there is a light switching on and off rather than a
-        cadence changing."""
+        The FLOOR (AUDIO_CONF_FLASH_MIN/_FLASH_DROP) gets hysteresis: at that threshold the
+        alternative to flashing is not flashing, so chatter there is a light switching on and off
+        rather than a cadence changing."""
         if audio_active:
             at = self.audio_tempo
             floor = AUDIO_CONF_FLASH_DROP if self._pulse_flash_on else AUDIO_CONF_FLASH_MIN
             if not (at.locked and at.audible and at.confidence >= floor):
-                self._pulse_fast_tier = False
                 self._pulse_flash_on = False
                 return 0
             self._pulse_flash_on = True
             # If the drums have a pattern, that IS the stride — a loop whose snare lands once
-            # every four beats flashes once every four beats, with no constant to choose. The
-            # confidence tiers below stay as the fallback for when there is no pattern to find
-            # (_SnarePattern reports period 1 then, which is exactly "no opinion").
+            # every four beats flashes once every four beats, with no constant to choose. Absent
+            # a pattern (_SnarePattern reports period 1, "no opinion"), fall back to the fixed
+            # every-4th-beat floor — never confidence-scaled, so the flash count per measure
+            # never changes on its own.
             sp = at.snare_period
             if sp > 1:
-                self._pulse_fast_tier = at.confidence >= AUDIO_CONF_HIGH_DROP
                 return sp
-            thresh = AUDIO_CONF_HIGH_DROP if self._pulse_fast_tier else AUDIO_CONF_HIGH
-            self._pulse_fast_tier = at.confidence >= thresh
-            return 2 if self._pulse_fast_tier else 4
+            return 4
         # Manual tap: always flashes, and clears the hysteresis latch on the way past. The latch
         # means "already flashing, so use the lower release threshold", which is a claim about the
         # AUDIO path only — leaving it set would let a round trip through manual mode hand Auto Tap
@@ -7316,7 +7316,8 @@ class SceneEngine:
         # "glitchy" strobe for about a second before it settles, worst at ultra speed where several
         # toggles land inside that window. Strobe wants the same instant, all-at-once cut as Off
         # (its steady-state slew is already 0 via SLEW_SCENES exclusion); just skip the entry fade too.
-        self._strip_entry_until = 0.0 if (instant or name == "strobe") else time.monotonic() + self.STRIP_ENTRY_FADE_S
+        self._strip_entry_fade_s = self.STRIP_ENTRY_FADE_OVERRIDE.get(name, self.STRIP_ENTRY_FADE_S)
+        self._strip_entry_until = 0.0 if (instant or name == "strobe") else time.monotonic() + self._strip_entry_fade_s
         # Spatial reveal gate (dissolve/bloom/converge) for the SCENE_ENTRY scenes. Always cleared
         # first so a mid-entry scene change can't leave a stale gate suppressing the new scene.
         self._entry_gate = None
@@ -9944,6 +9945,16 @@ class SceneEngine:
                       for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
         ENTRY_FADE_S = max(1.0, 2.0 * self.tap.beat_seconds)
         t_entry0 = time.monotonic()
+        # Each segment's OWN fade-in window opens at ITS OWN reveal gate time, not a single
+        # shared t_entry0 — the reveal gate can take up to CASCADE_BUDGET_MAX beats to finish on
+        # a big rig, well past ENTRY_FADE_S's fixed ~2 beats, so a segment revealed late used to
+        # skip straight to the steady-state "true black between comets" branch below instead of
+        # ever getting its fade-in.
+        entry_gate = self._entry_gate
+        gate_reveal = entry_gate["reveal"] if entry_gate else None
+        SPARKLE_STRIP_FLOOR = 0.10   # minimum comet-line brightness once past entry — a strip
+                                     # segment never goes to true black just because no comet
+                                     # happens to be over it right now
 
         def build_order(flip):
             # LIVE slots only (see _live_slot_list): an empty cell / excluded segment in the
@@ -10108,40 +10119,45 @@ class SceneEngine:
                             val = factor * w
                             if val > seg_val[s]:
                                 seg_val[s] = val
-            entry_e = 1.0 if self._instant else min(1.0, (tm - t_entry0) / ENTRY_FADE_S)
-            # Twinkle: only once the entry reveal has fully settled (don't fight the fade-in).
-            # Only ever DROPS a currently-lit segment to dark for a short random beat — never
-            # lights one that the comets didn't already light — so the comet lines are still
-            # exactly what's moving, this just randomly blanks bits of them in transit.
-            if entry_e >= 1.0:
-                twinkle_until = pool["twinkle_until"]
-                twinkle_mult = pool["twinkle_mult"]
-                alpha = min(1.0, dt / TWINKLE_RAMP_S) if dt > 0 else 1.0
-                for seg_i in range(n_s):
-                    if seg_val[seg_i] <= 0.001:
-                        twinkle_until.pop(seg_i, None)
-                        twinkle_mult.pop(seg_i, None)
-                        continue
-                    until = twinkle_until.get(seg_i)
-                    if until is not None and tm >= until:
-                        del twinkle_until[seg_i]
-                        until = None
-                    if until is None and random.random() < TWINKLE_RATE * dt:
-                        until = tm + random.uniform(*TWINKLE_OFF_S)
-                        twinkle_until[seg_i] = until
-                    target = 0.0 if until is not None else 1.0
-                    cur = twinkle_mult.get(seg_i, 1.0) + (target - twinkle_mult.get(seg_i, 1.0)) * alpha
-                    twinkle_mult[seg_i] = cur
-                    seg_val[seg_i] *= cur
+            def entry_e_for(slot):
+                if self._instant:
+                    return 1.0
+                seg_t0 = gate_reveal.get(slot, t_entry0) if gate_reveal is not None else t_entry0
+                return min(1.0, (tm - seg_t0) / ENTRY_FADE_S)
+            # Twinkle: only once a segment's OWN entry reveal has fully settled (don't fight the
+            # fade-in). Only ever DROPS a currently-lit segment to dark for a short random beat —
+            # never lights one that the comets didn't already light — so the comet lines are
+            # still exactly what's moving, this just randomly blanks bits of them in transit.
+            twinkle_until = pool["twinkle_until"]
+            twinkle_mult = pool["twinkle_mult"]
+            alpha = min(1.0, dt / TWINKLE_RAMP_S) if dt > 0 else 1.0
+            for seg_i in range(n_s):
+                if seg_val[seg_i] <= 0.001 or entry_e_for(slots_d[seg_i]) < 1.0:
+                    twinkle_until.pop(seg_i, None)
+                    twinkle_mult.pop(seg_i, None)
+                    continue
+                until = twinkle_until.get(seg_i)
+                if until is not None and tm >= until:
+                    del twinkle_until[seg_i]
+                    until = None
+                if until is None and random.random() < TWINKLE_RATE * dt:
+                    until = tm + random.uniform(*TWINKLE_OFF_S)
+                    twinkle_until[seg_i] = until
+                target = 0.0 if until is not None else 1.0
+                cur = twinkle_mult.get(seg_i, 1.0) + (target - twinkle_mult.get(seg_i, 1.0)) * alpha
+                twinkle_mult[seg_i] = cur
+                seg_val[seg_i] *= cur
             for seg_i, slot in enumerate(slots_d):
                 v = seg_val[seg_i]
+                e = entry_e_for(slot)
+                if e >= 1.0:
+                    # Past this segment's own entry fade — floor it instead of true black so a
+                    # gap between comets never reads as "everything just went dark."
+                    v = max(v, SPARKLE_STRIP_FLOOR)
                 if v <= 0.001:
-                    if entry_e < 1.0:                    # fade the dark background in from its prior color
-                        pr, pg, pb = strip_prev.get(slot, (0, 0, 0))
-                        f = 1.0 - (entry_e * entry_e * (3 - 2 * entry_e))
-                        self._set_slot(slot, int(pr * f), int(pg * f), int(pb * f))
-                    else:
-                        self._set_slot(slot, 0, 0, 0, on=False)   # true gap → black
+                    pr, pg, pb = strip_prev.get(slot, (0, 0, 0))   # fade the dark background in from its prior color
+                    f = 1.0 - (e * e * (3 - 2 * e))
+                    self._set_slot(slot, int(pr * f), int(pg * f), int(pb * f))
                 else:
                     self._set_slot(slot, int(head_col[0] * v), int(head_col[1] * v), int(head_col[2] * v))
 
@@ -10196,7 +10212,11 @@ class SceneEngine:
         live = self._live_slot_list()
         if not live:
             return
-        AURORA_HUE_SPAN = 0.18     # ceiling on how far a resting hue can wander from live_color's hue
+        AURORA_HUE_SPAN = 0.36     # ceiling on how far a resting hue can wander from live_color's hue
+                                    # — 2x'd from 0.18: at max Color Drift this used to top out at
+                                    # roughly a third of Mirror/Subdivide's spread (~0.45-0.5), so
+                                    # Aurora's variance visibly flattened out well before max drift
+                                    # actually looked "maxed" the way it does on those two scenes
         AURORA_VAL_SPAN = 0.12
         GLIDE_S = (0.75, 1.5)      # time spent easing between two resting hues (4x the old pace)
         DWELL_S = (2.0, 4.5)       # time held at a resting hue before picking the next (4x the old pace)
@@ -10299,12 +10319,14 @@ class SceneEngine:
         """A combo of the old per-row beat-subdivision idea with `shift`'s diagonal sliding
         stripe (the engine-only scene with no button — see coordinated-scenes-rework): the
         whole grid rides `shift`'s proven diagonal bright/dim band, but instead of a strict
-        1:1 checker alternation it's a 2-bright/1-dim repeating diagonal (mod 3, not mod 2) so
-        the bands come out uneven — some read a cell wider than others — rather than a
-        mechanically even stripe. Instead of snapping between phases each beat (harsh, like
-        Checkers), every cell CROSSFADES continuously from its current phase to its next one
-        across the full beat-step interval — so the "sliding" band reads as a smooth wave, not
-        a flicker. Speed controls how fast
+        1:1 checker alternation the diagonal is partitioned into runs of 1-4 cells, sizes mixed
+        together all over rather than a single fixed run length, so the bands come out uneven —
+        some read several cells wider than others — rather than a mechanically even stripe. Each
+        run boundary also gets a small spatial blend toward the neighboring run's color, so the
+        edge between a bright and dim run softens instead of stepping hard. Instead of snapping
+        between phases each beat (harsh, like Checkers), every cell CROSSFADES continuously from
+        its current phase to its next one across the full beat-step interval — so the "sliding"
+        band reads as a smooth wave, not a flicker. Speed controls how fast
         that crossfade runs, since the crossfade's own duration IS the beat-step interval
         (same SPEED_SUBDIVIDE/_speed_tier scaling as before). Depth (front/back) position
         modulates the band's BRIGHTNESS and, rarely, its color: center rows' dim phase stays
@@ -10325,6 +10347,34 @@ class SceneEngine:
         DIM_HUE_OFS_MAX = 0.5                          # dim phase's own slow drift ceiling — halfway
                                                          # around the wheel (opposite hue) at max drift
         DIM_HUE_RATE = 0.15                             # rad/s of the dim phase's drift oscillation
+
+        # Diagonal-index group pattern: instead of a fixed mod-3 (2-bright/1-dim) tile, the
+        # diagonal is partitioned into runs of random length drawn from {1,2,3,4} cells,
+        # alternating bright/dim, all sizes mixed together across the tile at once. Built once
+        # per scene entry (not per frame) so the pattern itself holds still while the beat-step
+        # cadence slides it along the diagonal, same as the old mod-3 version did.
+        SUBDIVIDE_GROUP_SIZES = (1, 2, 3, 4)
+        SUBDIVIDE_PATTERN_LEN = 24
+        SUBDIVIDE_EDGE_W = 1   # cells each side of a run boundary that blend toward the neighbor
+        bright_arr = []
+        bright = True
+        while len(bright_arr) < SUBDIVIDE_PATTERN_LEN:
+            size = min(random.choice(SUBDIVIDE_GROUP_SIZES), SUBDIVIDE_PATTERN_LEN - len(bright_arr))
+            bright_arr.extend([bright] * size)
+            bright = not bright
+        L = len(bright_arr)
+        dist_to_edge = [L] * L
+        edge_neighbor = list(bright_arr)
+        for i in range(L):
+            for d in range(1, L // 2 + 1):
+                right = bright_arr[(i + d) % L]
+                left = bright_arr[(i - d) % L]
+                if right != bright_arr[i]:
+                    dist_to_edge[i], edge_neighbor[i] = d, right
+                    break
+                if left != bright_arr[i]:
+                    dist_to_edge[i], edge_neighbor[i] = d, left
+                    break
 
         def smoothstep(x):
             return x * x * (3 - 2 * x)
@@ -10359,6 +10409,18 @@ class SceneEngine:
                     vv = max(0.03, v * dim_frac)
                 return colorsys.hsv_to_rgb(hh, s, vv)
 
+            def group_blend(d, w, si):
+                idx = d % L
+                col = cell_rgb(bright_arr[idx], w, si)
+                dist = dist_to_edge[idx]
+                if dist <= SUBDIVIDE_EDGE_W:
+                    nb_col = cell_rgb(edge_neighbor[idx], w, si)
+                    edge = 1.0 - (dist / (SUBDIVIDE_EDGE_W + 1))
+                    col = (col[0] + (nb_col[0] - col[0]) * edge,
+                           col[1] + (nb_col[1] - col[1]) * edge,
+                           col[2] + (nb_col[2] - col[2]) * edge)
+                return col
+
             for ci in range(C):
                 for ri, row in enumerate(rows):
                     if ci >= len(row):
@@ -10367,14 +10429,11 @@ class SceneEngine:
                     if slot not in live:
                         continue
                     w = row_weight[ri]
-                    # 2-bright/1-dim repeating diagonal (not a strict 1/1 alternation) — bands
-                    # come out uneven, some a cell wider than others, less mechanically regular.
-                    p_now = (ci + ri + step_i) % 3
-                    p_next = (ci + ri + step_i + 1) % 3
-                    bright_now = p_now != 2
-                    bright_next = p_next != 2
-                    r0, g0, b0 = cell_rgb(bright_now, w, step_i)
-                    r1, g1, b1 = cell_rgb(bright_next, w, step_i + 1)
+                    # Mixed 1-4 cell runs along the diagonal (see the pattern built above), each
+                    # with a soft spatial fade at its boundary toward the neighboring run's color.
+                    d_now = ci + ri + step_i
+                    r0, g0, b0 = group_blend(d_now, w, step_i)
+                    r1, g1, b1 = group_blend(d_now + 1, w, step_i + 1)
                     rr = r0 + (r1 - r0) * mix
                     gg = g0 + (g1 - g0) * mix
                     bb = b0 + (b1 - b0) * mix
@@ -10383,20 +10442,23 @@ class SceneEngine:
             self._stop.wait(self._frame_dt())
 
     def _heartbeat_loop(self, r, g, b):
-        """A cluster of roughly a third of the live fixtures flashes together on a Speed-set
-        cadence — Slow once every 4 beats, Medium every 2, Fast every beat, Ultra twice a beat
-        — in the exact complementary hue of the resting floor color, so the flash always reads
-        as "the opposite of what's currently showing," not a randomly rolled accent. The fade
-        back to floor scales with that same cadence (HEARTBEAT_DECAY_FRACTION of the interval
-        between flashes), so it never overlaps the next flash regardless of Speed. Everything
-        not in the current cluster sits at a floor color that itself breathes — a single shared
-        slow brightness oscillation, not a static wash — so the resting stage still reads as
-        alive. Uses the same per-slot decaying-flash bookkeeping as Subdivide (_flash_decay),
-        with no edge-weighting — the cluster is picked uniformly at random."""
+        """A contiguous cluster of fixtures — roughly a fifth to a half of the line, size
+        varying beat to beat — flashes together on a Speed-set cadence — Slow once every 4
+        beats, Medium every 2, Fast every beat, Ultra twice a beat — in the exact complementary
+        hue of the resting floor color, so the flash always reads as "the opposite of what's
+        currently showing," not a randomly rolled accent. Each beat the cluster both shifts
+        position along the line and resizes, so the "heartbeat" visibly travels and pulses
+        rather than sitting still. The fade back to floor scales with that same cadence
+        (HEARTBEAT_DECAY_FRACTION of the interval between flashes), so it never overlaps the
+        next flash regardless of Speed. Everything not in the current cluster sits at a floor
+        color that itself breathes — a single shared slow brightness oscillation, not a static
+        wash — so the resting stage still reads as alive. Uses the same per-slot decaying-flash
+        bookkeeping as Subdivide (_flash_decay)."""
         live = self._live_slot_list()
         if not live:
             return
-        CLUSTER_FRACTION = 0.35
+        CLUSTER_FRAC_MIN, CLUSTER_FRAC_MAX = 0.20, 0.50
+        CLUSTER_STEP_FRAC = 0.12   # how far the cluster travels along the line each beat
         FLOOR_FRAC_MIN, FLOOR_FRAC_MAX = 0.15, 0.35
         FLOOR_BREATHE_S = 4.0       # shared floor brightness cycle, independent of beat/speed
         HEARTBEAT_DECAY_FRACTION = 0.92   # of the flash interval — same margin as medium Beat Light pulse
@@ -10404,6 +10466,7 @@ class SceneEngine:
         active = {}   # slot -> fire_time
         cur_bi = -1
         cur_cluster = []
+        cur_pos = random.randrange(len(live))
         t0 = time.monotonic()
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('heartbeat', 1)
@@ -10414,8 +10477,11 @@ class SceneEngine:
             now = time.monotonic()
             if bi != cur_bi:
                 cur_bi = bi
-                k = max(1, round(len(live) * CLUSTER_FRACTION))
-                cur_cluster = random.sample(live, min(len(live), k))
+                n = len(live)
+                step = max(1, round(n * CLUSTER_STEP_FRAC))
+                cur_pos = (cur_pos + step) % n
+                k = min(n, max(1, round(n * random.uniform(CLUSTER_FRAC_MIN, CLUSTER_FRAC_MAX))))
+                cur_cluster = [live[(cur_pos + i) % n] for i in range(k)]
                 for slot in cur_cluster:
                     active[slot] = now
 
