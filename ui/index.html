@@ -531,6 +531,17 @@
       color: #888;
       white-space: nowrap;
     }
+    /* A manual Pulse/Off pick is still holding off Auto Dim's own undim (AUTO_MANUAL_PARK_HOLD_S)
+       — the room could be plenty loud and Auto Dim still won't act, so flag the whole toggle red
+       rather than let it look inert (still purple/green) for no visible reason. Comes after
+       .dimming above so it wins the tie if both classes are ever present at once. */
+    .silence-fallback-label.held { color: #e0444a; }
+    .silence-fallback-block.manual-hold .silence-fallback-toggle input:checked + .silence-fallback-slider {
+      background: #3a1a1a; border-color: #8a2a2a;
+    }
+    .silence-fallback-block.manual-hold .silence-fallback-toggle input:checked + .silence-fallback-slider::before {
+      background: #e0444a;
+    }
     /* Auto Dim debug readout: current level / current silence gate, raw units — green when the
        level clears the gate (Auto Dim reads "sound"), red when it doesn't ("quiet"). Deliberately
        tiny: a diagnostic for tuning AUDIO_SOUND_FLOOR/AUDIO_SILENCE_REL, not a primary control. */
@@ -1729,7 +1740,7 @@
             <input type="checkbox" id="silence-fallback-toggle" onchange="setSilenceFallback(this.checked)">
             <span class="silence-fallback-slider"></span>
           </label>
-          <div class="silence-fallback-label">auto dim</div>
+          <div class="silence-fallback-label" id="silence-fallback-label" title="red: a manual Pulse/Off pick is holding off Auto Dim's own undim">auto dim</div>
           <div class="audio-level-gate" id="audio-level-gate" title="current level / auto-dim silence threshold">--/--</div>
         </div>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
@@ -2604,6 +2615,11 @@
       audioGate = data.audio_gate ?? audioGate;
       _updateAudioLevelGate();
     }
+    if (data.auto_dim_manual_hold !== undefined) {
+      const held = !!data.auto_dim_manual_hold;
+      document.getElementById('silence-fallback-label')?.classList.toggle('held', held);
+      document.getElementById('silence-fallback-block')?.classList.toggle('manual-hold', held);
+    }
     if (data.pulse_enabled !== undefined && data.pulse_enabled !== pulseEnabled && !cmdHeld('pulse')) {
       pulseEnabled = data.pulse_enabled;
       const p = document.getElementById('pulse-toggle');
@@ -3128,11 +3144,14 @@
   // Auto Scene's state, one line under the confidence %: which energy group the last 16-bar
   // window landed on, how far into the current window we are, and that window's running
   // average confidence so far (the same average the next boundary judges against
-  // AUTO_CONF_CHILL_MAX/AUTO_CONF_SOLID_MAX). Blank until Auto Scene is on and has decided once.
+  // AUTO_CONF_CHILL_MAX/AUTO_CONF_SOLID_MAX). Blank only while Auto Scene itself is off — once
+  // it's on, always show bar/pct progress even before the very first window has ever completed
+  // (autoGroup null), so a fresh restart/toggle-on doesn't read as broken for the ~16 bars it
+  // takes to earn a real group.
   function _updateAutoSceneState() {
     const el = document.getElementById('auto-scene-state');
     if (!el) return;
-    if (!autoMode || !autoGroup) {
+    if (!autoMode) {
       el.textContent = '--';
       return;
     }
@@ -3140,7 +3159,8 @@
       el.textContent = 'SILENCE';
       return;
     }
-    el.textContent = `${autoGroup} ${autoWindowBar}/${autoWindowBars} · ${Math.round(autoWindowConf * 100)}%`;
+    const label = autoGroup || '…';
+    el.textContent = `${label} ${autoWindowBar}/${autoWindowBars} · ${Math.round(autoWindowConf * 100)}%`;
   }
 
   // Small debug readout next to the Auto Dim toggle: current level / current silence gate, raw

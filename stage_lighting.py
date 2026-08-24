@@ -617,14 +617,17 @@ AUDIO_DIM_REENTER_COOLDOWN_S = 4.0  # after a resume (see _exit_pulse_fallback(r
                                # break and jumping to a new scene on the way out is the effect
                                # being bought here — but it is the sharp edge, and ENTER_S is the
                                # single knob if the room says otherwise.
-AUDIO_DIM_SONG_START_MIN_S = 10.0  # a parked spell shorter than this was just an ordinary gap in
-                               # the same song (a fill, a breakdown, a stop-hit) — see
-                               # _exit_pulse_fallback(resumed=True). Below this, waking up
-                               # restores exactly the scene that was showing before, same as a
-                               # non-musical resumed=False exit, and does NOT reset Auto Scene's
-                               # 16-bar confidence window or force a scene/colour jump. At or above
-                               # it, this is treated as a real SONG_START: full rotation eligible,
-                               # a different scene and colour, and a fresh confidence window.
+                               # Every resume — brief or long — is treated as a potential change
+                               # point in the song (a breakdown lifting, a drop landing): see
+                               # _exit_pulse_fallback(resumed=True), which always picks a new scene
+                               # (within the currently-earned category) and restarts the 16-bar
+                               # confidence window, regardless of how long the park lasted.
+AUTO_MANUAL_PARK_HOLD_S = 10.0  # after the OPERATOR (not Auto Dim) manually picks Pulse or Off,
+                               # Auto Dim's own undim (_exit_pulse_fallback(resumed=True)) is held
+                               # off for this long even if the room is making plenty of noise —
+                               # the operator just chose to park here, and the room simply not
+                               # being silent shouldn't immediately reverse that pick. See
+                               # request_scene's _manual_park_at stamp and _beat_pulse_loop.
 AUDIO_CLOCK_SLEW = 0.3         # fraction of the envelope corrected PER SECOND of wall time (the
                                # correction is dt-scaled at the point of use). Per-second, not
                                # per-read: reads arrive per 0.5s device fragment (fewer when a
@@ -4613,10 +4616,11 @@ class SceneEngine:
         # request_scene defers via a threading.Timer to the next measure — so an exit could observe
         # a scene the enter hadn't applied yet and strand the rig in Pulse permanently.
         self._pulse_fallback_active = False
-        self._pulse_fallback_entered_at = None   # time.time() when parked — see
-                                             # AUDIO_DIM_SONG_START_MIN_S / _exit_pulse_fallback
+        self._pulse_fallback_entered_at = None   # time.time() when parked
         self._dim_resumed_t = 0.0           # stamped by _exit_pulse_fallback(resumed=True) — see
                                              # AUDIO_DIM_REENTER_COOLDOWN_S
+        self._manual_park_at = 0.0          # stamped by request_scene on a manual (reason="user")
+                                             # pick of Pulse/Off — see AUTO_MANUAL_PARK_HOLD_S
         # Stride tier hysteresis for Beat Light — see _pulse_stride.
         self._pulse_fast_tier = False
         # ...and the same for the flash floor itself (AUDIO_CONF_FLASH_MIN/_FLASH_DROP): whether
@@ -6618,33 +6622,22 @@ class SceneEngine:
             # Arms AUDIO_DIM_REENTER_COOLDOWN_S — a quiet spell reappearing right after a resume
             # (a live drummer's next natural gap) must not immediately park the stage again.
             self._dim_resumed_t = time.time()
-            # A parked spell under AUDIO_DIM_SONG_START_MIN_S was an ordinary gap in the SAME
-            # song (a fill, a stop-hit, a breakdown), not a real stop — restore exactly what was
-            # showing, same as a non-musical resumed=False exit, and leave Auto Scene's window and
-            # current group alone. Only a longer spell earns the full SONG_START treatment below.
-            since = time.time() - entered_at if entered_at is not None else None
-            if since is not None and since < AUDIO_DIM_SONG_START_MIN_S:
-                if restore:
-                    self.request_scene(restore, reason="dim-exit-resumed-short")
-                return
-            # A new SCENE was already the point of the resumed path; a new COLOUR is the other half
-            # of "something happened". Gated on auto_on because that is the toggle by which the
-            # operator has said they want the rig choosing colours for them — with it off, the
-            # staged colour is the operator's pick and this must not overwrite it.
+            # Every resume — a brief dip or a long pause — is a potential change point in the
+            # song (a breakdown lifting, a drop landing): pick a NEW scene so it's visibly
+            # different, but stay within whatever energy category Auto Scene already earned
+            # (not forced back to SOLID) so the change is still "allowed" for the song's current
+            # energy, and restart the 16-bar confidence window fresh from here.
             if self.auto_on:
                 self._auto_pick_color()
-            # This is the auto-scene state machine's SONG_START: the beat hasn't been confidently
-            # identified yet, so land on SOLID (per spec) rather than the full rotation, and
-            # (re)start a fresh 16-bar confidence window from here — the first decision this
-            # window produces gets CRAZY outright if the average earns it (_auto_first_decision).
-            pool = self.SCENE_GROUPS["SOLID"]
+            group = self._auto_current_group or "SOLID"
+            pool = self.SCENE_GROUPS[group]
             candidates = [s for s in pool if s != restore] or pool
             bi = self._beat_index(max(0.05, self.tap.beat_seconds))
             self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
             self._auto_window_conf_sum = 0.0
             self._auto_window_conf_n = 0
             self._auto_first_decision = True
-            self._auto_current_group = "SOLID"
+            self._auto_current_group = group
             self.request_scene(random.choice(candidates), reason="dim-exit-resumed")
         else:
             self.request_scene(restore, reason="dim-exit-restore")
@@ -7115,7 +7108,8 @@ class SceneEngine:
                     and now - quiet_since >= AUDIO_DIM_ENTER_S
                     and now - self._dim_resumed_t >= AUDIO_DIM_REENTER_COOLDOWN_S):
                 self._enter_pulse_fallback()
-            elif loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S:
+            elif (loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S
+                    and now - self._manual_park_at >= AUTO_MANUAL_PARK_HOLD_S):
                 self._exit_pulse_fallback(resumed=True)   # the music genuinely came back
             elif not self.silence_fallback_enabled:
                 self._exit_pulse_fallback(resumed=False)  # feature switched off — restore, no jump
@@ -7753,6 +7747,12 @@ class SceneEngine:
                 _diag_record("SCENE", f"async switch failed: {type(e).__name__}: {e}")
 
     def request_scene(self, name, instant=False, reason="?"):
+        # The operator deliberately parked here themselves — hold off Auto Dim's own undim for
+        # AUTO_MANUAL_PARK_HOLD_S (see _beat_pulse_loop) so picking Pulse/Off isn't immediately
+        # reversed by the room simply still making noise. Only a genuine manual pick counts
+        # (reason == "user"), not the dim machinery's own internal request_scene("pulse", ...).
+        if reason == "user" and name in ("pulse", "off"):
+            self._manual_park_at = time.time()
         # A hold/preview (instant) snaps immediately with no roll-out and ignores beat-sync
         # quantization — the preview must appear the instant you press and vanish the instant
         # you let go, not on the next measure boundary.
@@ -7899,8 +7899,17 @@ class SceneEngine:
         bar = min(total_bars, max(0, int((bi - start) // 4)) + 1)
         n = self._auto_window_conf_n
         avg = (self._auto_window_conf_sum / n) if n else 0.0
+        group = self._auto_current_group
+        if group is None:
+            # No real decision has landed yet this window (fresh boot / toggle-on / SONG_START).
+            # Preview which tier the average is currently sitting in rather than showing nothing —
+            # but CRAZY is a random bonus _auto_choose_group only grants at the actual boundary
+            # (first-decision-outright, or a coin flip after that), so a live preview would flicker
+            # between SOLID and CRAZY every poll if it called that logic early. Collapse the top
+            # tier to SOLID here — CRAZY only ever appears once really earned at the boundary.
+            group = "CHILL" if avg < self.AUTO_CONF_CHILL_MAX else "SOLID"
         return {
-            "auto_group": self._auto_current_group,
+            "auto_group": group,
             "auto_window_bar": bar,
             "auto_window_bars": total_bars,
             "auto_window_conf": round(avg, 3),
@@ -7939,14 +7948,26 @@ class SceneEngine:
                     # while parked so the rotation resumes with a FULL interval instead of firing
                     # a burst of catch-up changes the moment the music comes back.
                     #
+                    # But only once the park has actually run long enough to be a real stop
+                    # (AUDIO_DIM_SONG_START_MIN_S, same threshold _exit_pulse_fallback uses) — an
+                    # ordinary in-song gap (a fill, a stop-hit) that trips Auto Dim for a couple
+                    # seconds must NOT touch the window at all, or a set with frequent short gaps
+                    # would perpetually push the window's target 64 beats into the future on every
+                    # tick it's parked and it would never complete a clean run long enough to earn
+                    # a new group — stuck forever on whatever group was last decided.
+                    #
                     # A MANUAL HOLD (Off / All) stands the whole cycler down the same way, and for
                     # a stronger reason: the operator pinned the stage there by hand, so neither a
                     # scene nor a COLOUR change may fire. Rolling the targets forward rather than
                     # just skipping the checks means leaving the hold resumes with a full interval
-                    # instead of a burst of catch-up changes.
+                    # instead of a burst of catch-up changes. That one applies immediately — there's
+                    # no "short manual hold" concept to protect against.
                     parked = self._pulse_fallback_active
                     held = self.current in self.MANUAL_HOLD_SCENES
-                    if parked or held:
+                    parked_long = parked and self._pulse_fallback_entered_at is not None and (
+                        time.time() - self._pulse_fallback_entered_at >= AUDIO_DIM_SONG_START_MIN_S
+                    )
+                    if parked_long or held:
                         self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
                         self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
                     # 16-bar confidence window (see the auto-scene state machine spec and
@@ -11778,6 +11799,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # instead of the normalized 0-1 audio_level above.
                     "audio_level_raw": round(getattr(engine.audio_tempo, "level_raw", 0.0)),
                     "audio_gate": round(getattr(engine.audio_tempo, "gate", AUDIO_SOUND_FLOOR)),
+                    # True while a manual Pulse/Off pick is still holding off Auto Dim's own
+                    # undim (see AUTO_MANUAL_PARK_HOLD_S / request_scene's _manual_park_at stamp).
+                    "auto_dim_manual_hold": (time.time() - engine._manual_park_at) < AUTO_MANUAL_PARK_HOLD_S,
                     "audio_skew": round(getattr(engine.audio_tempo, "clock_skew", 0.0), 3),
                     "audio_skew_lo": round(getattr(engine.audio_tempo, "clock_skew_lo", 0.0), 3),
                     "audio_backlog_s": round(getattr(engine.audio_tempo, "backlog_s", 0.0), 3),
