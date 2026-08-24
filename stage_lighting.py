@@ -4244,7 +4244,13 @@ class SceneEngine:
     # and became the dominant delay. It also made the point of the faster dim unreachable — coming
     # down to Pulse for a break and jumping to a new scene on the way out cannot happen inside a 3s
     # melt. If this is raised again, raise AUDIO_DIM_ENTER_S with it.
-    PULSE_ENTRY_BEATS = 3.0
+    # Cut again, 3.0 -> 2.0, to match the fixed ~2-beat entry every other scene now uses (see
+    # _rollout_step_beats) rather than sitting out as the one noticeably slower fade.
+    PULSE_ENTRY_BEATS = 2.0
+    # Default MID-SCENE color-change reapply for scenes with no bespoke choreography of their
+    # own (see _live_color_eased): a quick wall-clock melt, not beat-tied, so it always feels
+    # immediate regardless of tempo instead of a harsh snap on the very next render frame.
+    COLOR_REAPPLY_FADE_S = 0.35
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
     OUTGOING_MAX_S = 3.0    # safety cap — the outgoing thread never outlives this either way
     # Sawtooth brightness envelope: on these mostly-one-color scenes, each light/segment snaps to
@@ -4662,6 +4668,23 @@ class SceneEngine:
         self._drift_anchor_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         self.live_color = self.staged_color
 
+    def _live_color_eased(self):
+        """live_color, eased from the color that was showing at the moment of the last color
+        change over COLOR_REAPPLY_FADE_S. Default mid-scene reapply for scenes with no bespoke
+        color-change choreography of their own (checkers/shift/pulse/the location scenes/all
+        each handle this themselves) — melts a swatch press in instead of snapping on the very
+        next render frame. Only ever engages briefly right after an actual /color POST (drift
+        ticks don't stamp _color_changed_at), and is a plain passthrough to live_color the rest
+        of the time."""
+        if self._prev_live is None or self._color_changed_at is None:
+            return self.live_color
+        e = (time.time() - self._color_changed_at) / self.COLOR_REAPPLY_FADE_S
+        if e >= 1.0:
+            return self.live_color
+        pr, pg, pb = self._prev_live
+        r, g, b = self.live_color
+        return (int(pr + (r - pr) * e), int(pg + (g - pg) * e), int(pb + (b - pb) * e))
+
     def set_drift(self, amount):
         self.drift_amount = max(0.0, min(1.0, float(amount)))
         if self.drift_amount == 0.0:
@@ -4841,9 +4864,15 @@ class SceneEngine:
 
     def _rollout_step_beats(self):
         """The generic roll-out step expressed in BEATS (not seconds) — the base step for
-        _cascade_plan on the geometric/disco entries."""
-        speed = max(0, min(3, self.scene_speeds.get(self.current, 1)))
-        return 0.5 * self.ROLLOUT_SPEED[speed]
+        _cascade_plan on the geometric/disco entries. Fixed at the Slow tier for every scene
+        (no longer scaled by the scene's own speed slider — most scenes read as barely
+        different from each other across Slow/Med/Fast/Ultra, so the entry roll-out is now one
+        deliberate, consistent pace matching Chase/Rainbow's plain-fade entries), EXCEPT Disco,
+        which gets its own dedicated 2x-Ultra pace so its generic reveal gate doesn't
+        bottleneck the faster fill-in _disco_loop already does on its own (see SPEED_DISCO)."""
+        if self.current == "disco":
+            return 0.5 * (self.ROLLOUT_SPEED[3] / 2)
+        return 0.5 * self.ROLLOUT_SPEED[0]
 
     def _density(self, n):
         """Bulbs changed per beat-tick for Disco/Sparkle: 1, then +1 each time n passes a
@@ -7341,7 +7370,10 @@ class SceneEngine:
                 front = self._live(self._front()) or self._live(self._back()) or self._front()
                 self._active_indices = front
                 r2, g2, b2 = self.staged_color
-                spd = self.scene_speeds.get('front', 2)
+                # Entry pace is fixed at Slow (not read from scene_speeds) — see
+                # _rollout_step_beats's comment; the speed slider no longer affects this scene's
+                # one-shot entry, only kept around as a (now inert) UI control.
+                spd = 0
                 # front/back rows come back in back->front order (_rows_for); "front_to_back"
                 # (SCENE_ROLLOUT) means reveal the front-most row first, so reverse it. Fixed,
                 # not random.choice([1, -1]) — front always rolls the same way now.
@@ -7362,7 +7394,8 @@ class SceneEngine:
                 back = self._live(self._back()) or self._live(self._front()) or self._back() or self._front()
                 self._active_indices = back
                 r2, g2, b2 = self.staged_color
-                spd = self.scene_speeds.get('back', 2)
+                # Entry pace fixed at Slow — see the matching comment in "front" above.
+                spd = 0
                 # back's natural order is already back->front (_rows_for) — exactly
                 # SCENE_ROLLOUT's "back_to_front" direction, so no reversal needed. Fixed, not
                 # random.choice([1, -1]) — back always rolls the same way now.
@@ -7383,7 +7416,8 @@ class SceneEngine:
                 left = self._left()
                 self._active_indices = left
                 r2, g2, b2 = self.staged_color
-                spd = self.scene_speeds.get('left', 2)
+                # Entry pace fixed at Slow — see the matching comment in "front" above.
+                spd = 0
                 if not self._location_entry(list(left), r2, g2, b2, self.SPEED_LOCATION[spd]):
                     return
                 if self.drift_amount > 0:
@@ -7400,7 +7434,8 @@ class SceneEngine:
                 right = self._right()
                 self._active_indices = right
                 r2, g2, b2 = self.staged_color
-                spd = self.scene_speeds.get('right', 2)
+                # Entry pace fixed at Slow — see the matching comment in "front" above.
+                spd = 0
                 if not self._location_entry(right[::-1], r2, g2, b2, self.SPEED_LOCATION[spd]):
                     return
                 if self.drift_amount > 0:
@@ -7418,7 +7453,8 @@ class SceneEngine:
                 center = self._center()
                 self._active_indices = center
                 # Cascade center on from both sides in; the off-zone holds prior, then fades to rest.
-                spd = self.scene_speeds.get('center', 2)
+                # Entry pace fixed at Slow — see the matching comment in "front" above.
+                spd = 0
                 # Build outside-in traversal: interleave left and right edges toward center
                 lo, hi = 0, len(center) - 1
                 outside_in = []
@@ -7443,7 +7479,8 @@ class SceneEngine:
                 mid = self._mid()
                 self._active_indices = mid
                 r2, g2, b2 = self.staged_color
-                spd = self.scene_speeds.get('centerfront', 2)
+                # Entry pace fixed at Slow — see the matching comment in "front" above.
+                spd = 0
                 lo, hi = 0, len(mid) - 1
                 outside_in = []
                 while lo <= hi:
@@ -7653,7 +7690,7 @@ class SceneEngine:
                         beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
                         wave_t = (wave_t + dt / beat_s) % 20.0
                         prev_t = now
-                        rv, gv, bv = self.live_color
+                        rv, gv, bv = self._live_color_eased()
                         spread = 0.05 + self.drift_amount * 0.15
                         for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt).items():
                             self._set_slot(slot, *rgb)
@@ -7702,7 +7739,7 @@ class SceneEngine:
                     wave_t = (wave_t + dt / beat_s) % 20.0
                     prev_t = now
 
-                    rv, gv, bv = self.live_color
+                    rv, gv, bv = self._live_color_eased()
                     spread = 0.05 + self.drift_amount * 0.15
                     for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt).items():
                         self._set_slot(slot, *rgb)
@@ -8864,6 +8901,15 @@ class SceneEngine:
         prev_t = time.time()
         t0 = time.monotonic()
         while not self._stop.is_set() and self._is_current():
+            if self._color_dirty:
+                # A color change was otherwise invisible here: start_h was captured once at
+                # scene entry and never re-read, so a swatch press while Rainbow was running had
+                # no effect until the scene was re-entered. Re-anchor the traveling hue cycle to
+                # the newly picked color instead, no separate crossfade needed — the whole field
+                # is already a continuously moving spread of every hue, so an instant re-anchor
+                # doesn't read as a harsh solid-color snap the way it would elsewhere.
+                start_h, _, _ = colorsys.rgb_to_hsv(*(c / 255 for c in self.live_color))
+                self._color_dirty = False
             speed = self.scene_speeds.get('rainbow', 1)
             cycle_s = self.SPEED_RAINBOW[speed]
             now = time.time()
@@ -9154,7 +9200,7 @@ class SceneEngine:
             # At each full-cycle boundary (all dim): pick up the new color AND re-pick the
             # starting corner, so every cycle the U-turn can begin at a different corner.
             if cyc < prev_cyc:
-                rv, gv, bv = self.live_color
+                rv, gv, bv = self._live_color_eased()
                 dev_track = self._split_corner_track(prev=dev_track)
                 all_lights = _expand(dev_track)
                 n = len(all_lights)
@@ -9334,13 +9380,13 @@ class SceneEngine:
 
         def floor_rgb():
             """The 30%-ish background floor of the CURRENT live color at the CURRENT chase speed."""
-            r, g, b = self.live_color
+            r, g, b = self._live_color_eased()
             bg = max(self.SPEED_CHASE_MIN[self.scene_speeds.get('chase', 1)], self.BRI_REF_MIN)
             return int(r * bg), int(g * bg), int(b * bg)
 
         def dot_rgb():
             """The crisp full-brightness dot color (value-maxed live color)."""
-            r, g, b = self.live_color
+            r, g, b = self._live_color_eased()
             m = max(r, g, b)
             if m <= 0:
                 return r, g, b
@@ -9581,7 +9627,7 @@ class SceneEngine:
         def _next_blast_color():
             # A small per-blast hue wobble around the live/drifting color — reads as "fireworks in
             # your color" with blast-to-blast variety, not independent random colors.
-            rv, gv, bv = self.live_color
+            rv, gv, bv = self._live_color_eased()
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             h = (h + random.uniform(-BLAST_HUE_JITTER, BLAST_HUE_JITTER)) % 1.0
             nr, ng, nb = colorsys.hsv_to_rgb(h, s, v)
@@ -10101,7 +10147,7 @@ class SceneEngine:
 
         prev_t = time.time()
         while not self._stop.is_set() and self._is_current():
-            r, g, b = self.live_color
+            r, g, b = self._live_color_eased()
             m = max(r, g, b) or 1
             hs = 255.0 / m
             full = (r * hs, g * hs, b * hs)   # value-maxed live color, same trick chase's dot_rgb() uses
@@ -10234,7 +10280,7 @@ class SceneEngine:
             speed = self.scene_speeds.get('mirror', 1)
             cycle_s = self.SPEED_MIRROR[speed]
             t = (time.time() - t0) / cycle_s
-            rv, gv, bv = self.live_color
+            rv, gv, bv = self._live_color_eased()
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             h_anchor = (h + t * ANCHOR_HUE_RATE) % 1.0
             # Ring tint spread scales with Color Drift: near-invisible at drift 0 (whole stage
@@ -10290,7 +10336,7 @@ class SceneEngine:
             beat_s = max(0.05, self.tap.beat_seconds)
             period = max(0.03, beat_s * beat_mult / self._speed_tier(C))
 
-            rv, gv, bv = self.live_color
+            rv, gv, bv = self._live_color_eased()
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             edge_hue_ofs = 0.05 + self.drift_amount * (EDGE_HUE_OFS_MAX - 0.05)
             # The dim phase drifts its own hue slowly back and forth, scaled by Color Drift —
@@ -10373,7 +10419,7 @@ class SceneEngine:
                 for slot in cur_cluster:
                     active[slot] = now
 
-            rv, gv, bv = self.live_color
+            rv, gv, bv = self._live_color_eased()
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             breathe = 0.5 + 0.5 * math.sin(2 * math.pi * (now - t0) / FLOOR_BREATHE_S)
             floor_frac = FLOOR_FRAC_MIN + (FLOOR_FRAC_MAX - FLOOR_FRAC_MIN) * breathe
@@ -10606,16 +10652,16 @@ class SceneEngine:
         # can only ever be a beat-tick behind, not several — and it lines up with the actual tap
         # tempo instead of this loop's own possibly-late wall-clock reads.
         last_tick = -1
-        # The initial fill-in (every slot's first hue, pos 0..n_live-1) always runs at ultra
-        # (SPEED_DISCO[3]) regardless of disco's own speed slider — the "roll out fast" entry —
-        # then the very first reshuffle/wrap (the whole stage has now been hit once) hands off to
-        # the actual selected speed for ongoing motion.
+        # The initial fill-in (every slot's first hue, pos 0..n_live-1) always runs at 2x ultra
+        # (SPEED_DISCO[3] * 2) regardless of disco's own speed slider — the "roll out fast"
+        # entry, matching the pace _rollout_step_beats() now also uses for this scene's generic
+        # reveal gate — then the very first reshuffle/wrap (the whole stage has now been hit
+        # once) hands off to the actual selected speed for ongoing motion.
         filling = not self._instant and pos < n_live
         while not self._stop.is_set() and self._is_current():
             r, g, b = self.live_color
             h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-            speed = 3 if filling else self.scene_speeds.get('disco', 1)
-            changes_per_beat = self.SPEED_DISCO[speed]
+            changes_per_beat = self.SPEED_DISCO[3] * 2 if filling else self.SPEED_DISCO[self.scene_speeds.get('disco', 1)]
             interval = self.tap.beat_seconds / changes_per_beat
             variation = 0.1 + self.drift_amount * 0.4
             now = time.time()
