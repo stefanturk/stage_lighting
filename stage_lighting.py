@@ -758,6 +758,12 @@ AUDIO_CAPTURE_DRAIN_MAX_S = 15.0   # ceiling on how much backlog one iteration w
                                # so a wedged device cannot spin this loop instead of driving lights
 AUDIO_CAPTURE_LAG_LOG_S = 5.0  # min gap between AUDIO-LAG records, so a bad patch logs once
 AUDIO_DSP_DEVICE = "/dev/dsp"  # OSS-compat node created by kmod-usb-audio + snd_pcm_oss
+AUDIO_DSP_DEVICE_KICK = AUDIO_DSP_DEVICE  # kick capture keeps the historical single-dongle
+                               # default — unchanged when only one dongle is plugged in
+AUDIO_DSP_DEVICE_SNARE = "/dev/dsp1"  # optional second dongle, dedicated snare feed. When
+                               # absent, snare falls back to being derived from the kick
+                               # dongle's own buffer exactly as it always has (see
+                               # AudioTempo._snare_capture_loop).
 AUDIO_MIC_GAIN = 8             # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
                                 # against a line-level aux source on the Sabrent adapter: the
                                 # OSS default (0, i.e. muted) hears nothing, and typical "loud mic"
@@ -1683,13 +1689,21 @@ class AudioTempoDetector:
     a lock the detector has already had for the whole song (adopt_now) instead of bootstrapping
     from cold every time."""
 
-    def __init__(self, tap, engine, device=None):
+    def __init__(self, tap, engine, device=None, snare_device=None):
         self.tap = tap
         self.engine = engine
         self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
+        self.snare_device = snare_device  # optional dedicated snare dongle; None -> auto-detect
+                                  # AUDIO_DSP_DEVICE_SNARE, and if that's absent too, snare stays
+                                  # derived from the kick device's own buffer (today's behavior)
         self._enabled = False
         self._thread = None
         self._proc = None
+        self._snare_thread = None   # second capture thread, only runs when a snare dongle exists
+        self._snare_proc = None
+        self._snare_bins_ext = deque()  # (time, peak) fed by _snare_capture_loop, consumed by
+                                  # _capture_loop exactly like its own local snare_bins deque
+        self._snare_lag_max_chunks = None   # learned backlog threshold, snare dongle's own
         self._pll = None          # live _BeatPLL while capturing — see _capture_loop/hint_from_tap
         self._tap_confirm_t = 0.0 # wall time of the last manual-tap seed — see hint_from_tap
         self.locked = False
@@ -1753,6 +1767,8 @@ class AudioTempoDetector:
         self._enabled = True
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+        self._snare_thread = threading.Thread(target=self._run_snare, daemon=True)
+        self._snare_thread.start()
 
     def adopt_now(self):
         """Push whatever the background listener is currently locked to straight into the rig's
@@ -1824,10 +1840,19 @@ class AudioTempoDetector:
             # still-live old thread for the device and silently fail to capture (the bug this
             # replaced: toggling audio tempo off then back on left it dead until a full restart).
             thread.join(timeout=2.0)
+        snare_thread = self._snare_thread
+        if snare_thread is not None:
+            snare_thread.join(timeout=2.0)   # same self._enabled=False poll, see _snare_capture_loop
         dsp = self._proc
         if dsp is not None:
             try:
                 dsp.close()
+            except OSError:
+                pass
+        snare_dsp = self._snare_proc
+        if snare_dsp is not None:
+            try:
+                snare_dsp.close()
             except OSError:
                 pass
         self.locked = False
@@ -1844,7 +1869,16 @@ class AudioTempoDetector:
         kmod-usb-audio + snd_pcm_oss once the dongle is plugged in)."""
         if ossaudiodev is None:
             return None
-        device = self.device or AUDIO_DSP_DEVICE
+        device = self.device or AUDIO_DSP_DEVICE_KICK
+        return device if os.path.exists(device) else None
+
+    def _find_snare_device(self):
+        """Detect the optional dedicated snare dongle. Absent -> callers fall back to deriving
+        the snare signal from the kick device's own buffer, exactly as before this dongle
+        existed."""
+        if ossaudiodev is None:
+            return None
+        device = self.snare_device or AUDIO_DSP_DEVICE_SNARE
         return device if os.path.exists(device) else None
 
     def _run(self):
@@ -1869,14 +1903,39 @@ class AudioTempoDetector:
             if self._enabled:
                 time.sleep(3)   # dongle may have been unplugged/replugged — keep retrying
 
-    def _apply_mixer_gain(self):
+    def _run_snare(self):
+        """Sibling of _run() for the optional dedicated snare dongle. Idles harmlessly forever
+        if none is ever plugged in — _capture_loop falls back to deriving the snare signal from
+        the kick device's own buffer whenever _find_snare_device() comes back empty, exactly as
+        it always did before this dongle existed."""
+        while self._enabled:
+            device = self._find_snare_device()
+            if not device:
+                time.sleep(5)
+                continue
+            try:
+                self._snare_capture_loop(device)
+            except Exception as e:
+                _diag_record("AUDIO-ERR", f"snare capture loop error: {e!r}")
+            if self._enabled:
+                time.sleep(3)
+
+    @staticmethod
+    def _mixer_for_dsp(dsp_device):
+        """OSS pairs /dev/dspN with /dev/mixerN (N omitted for card 0) — the two dongles need
+        their OWN mixer node, or setting gain on one after opening the other just hits whichever
+        card /dev/mixer happens to default to."""
+        return dsp_device.replace("/dsp", "/mixer", 1) if dsp_device else "/dev/mixer"
+
+    def _apply_mixer_gain(self, dsp_device=None):
         """Set the dongle's OSS MIC gain to AUDIO_MIC_GAIN and return what the mixer reports back,
         or None if this dongle has no MIC control. The read-back is the point: it's the difference
         between "we asked for gain 8" and "the hardware is actually at gain 8", which is one of the
         few things that can silently turn a working capture deaf. Also used by the self-heal path
-        in _capture_loop after a long silence."""
+        in _capture_loop/_snare_capture_loop after a long silence. `dsp_device` picks which
+        dongle's mixer to touch — omit for the kick dongle (matches the historical default)."""
         try:
-            mixer = ossaudiodev.openmixer()
+            mixer = ossaudiodev.openmixer(self._mixer_for_dsp(dsp_device))
             try:
                 mixer.set(ossaudiodev.SOUND_MIXER_MIC, (AUDIO_MIC_GAIN, AUDIO_MIC_GAIN))
                 return mixer.get(ossaudiodev.SOUND_MIXER_MIC)[0]
@@ -1885,16 +1944,172 @@ class AudioTempoDetector:
         except OSError:
             return None   # some dongles have no MIC mixer control — capture still works either way
 
-    def _mixer_gain_readback(self):
+    def _mixer_gain_readback(self, dsp_device=None):
         """What the mixer currently reports for MIC gain, without changing it. For AUDIO-LEVEL."""
         try:
-            mixer = ossaudiodev.openmixer()
+            mixer = ossaudiodev.openmixer(self._mixer_for_dsp(dsp_device))
             try:
                 return mixer.get(ossaudiodev.SOUND_MIXER_MIC)[0]
             finally:
                 mixer.close()
         except OSError:
             return None
+
+    def _snare_capture_loop(self, device):
+        """Sibling of _capture_loop for the optional dedicated snare dongle. Produces the exact
+        same (bin_end_time, peak) pairs _capture_loop's inline snare proxy always has —
+        identical audioop first-difference math, ~+6dB/octave high-pass at 8kHz — just reading
+        a device of its own instead of borrowing the kick device's buffer. See _capture_loop for
+        the rationale behind the backlog-drain/lag-learning and sample-counted, wall-clock-slewed
+        timeline duplicated below: this is a second, independently-clocked USB dongle, so it
+        needs its own instance of that machinery to keep its bin timestamps on the same real-time
+        basis the kick loop's PLL grid uses. No kick filter/onset/PLL/tempo-estimator work
+        happens here — that stays exactly where it was, on the kick dongle."""
+        dsp = ossaudiodev.open(device, "r")
+        self._snare_proc = dsp
+        try:
+            dsp.setfmt(ossaudiodev.AFMT_S16_LE)
+            dsp.channels(1)
+            capture_rate = float(dsp.speed(AUDIO_SAMPLE_RATE)) or float(AUDIO_SAMPLE_RATE)
+            self._apply_mixer_gain(device)
+
+            t0 = time.time()
+            skew_lo = None
+            skew_lo_wall = t0
+            last_slew_wall = t0
+            samples_seen = 0
+            chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
+            chunk_s = AUDIO_CAPTURE_CHUNK / capture_rate
+            drain_max_chunks = max(2, int(AUDIO_CAPTURE_DRAIN_MAX_S / chunk_s))
+            learn_cap = max(2, int(AUDIO_CAPTURE_LEARN_MAX_S / chunk_s))
+            lag_max_chunks = self._snare_lag_max_chunks
+            learn_iters = 0 if lag_max_chunks else AUDIO_CAPTURE_LEARN_ITERS
+            learn_bursts = []
+            learn_burst = 1
+            lag_dropped_s = 0.0
+            lag_events = 0
+            lag_logged_t = 0.0
+            carry = array.array("h")
+            snare_last = b"\x00\x00"
+            # Same target ~64Hz bin rate as _capture_loop's snare_per_bin*decim, computed
+            # directly since this loop has no decimated `rate` of its own to derive it from.
+            snare_raw_per_bin = max(1, int(round(capture_rate / AUDIO_ODF_RATE)))
+            loud_ema = 0.0
+            silence_started = None
+            healed_gain = healed_reopen = False
+
+            while self._enabled:
+                ready, _, _ = select.select([dsp], [], [], 0.5)
+                if not ready:
+                    continue
+                raw = dsp.read(chunk_bytes)
+                if not raw:
+                    break   # device closed/unplugged
+
+                pending = [raw]
+                while len(pending) < drain_max_chunks:
+                    more, _, _ = select.select([dsp], [], [], 0.0)
+                    if not more:
+                        break
+                    nxt = dsp.read(chunk_bytes)
+                    if not nxt:
+                        break
+                    pending.append(nxt)
+                if learn_iters > 0:
+                    learn_bursts.append(min(len(pending), learn_cap))
+                    learn_iters -= 1
+                    if learn_iters == 0:
+                        learn_bursts.sort()
+                        learn_burst = learn_bursts[len(learn_bursts) // 5]
+                        lag_max_chunks = max(int(AUDIO_CAPTURE_LAG_S / chunk_s), 6 * learn_burst)
+                        self._snare_lag_max_chunks = lag_max_chunks
+                        _diag_record("AUDIO-LAG-SNARE",
+                                     f"granule {learn_burst * chunk_s:.3f}s "
+                                     f"({learn_burst} chunks, p20 of {len(learn_bursts)}); "
+                                     f"dropping past {lag_max_chunks * chunk_s:.2f}s")
+                elif len(pending) > lag_max_chunks:
+                    gone_frames = sum(len(g) for g in pending[:-lag_max_chunks]) // 2
+                    pending = pending[-lag_max_chunks:]
+                    samples_seen += gone_frames
+                    carry = array.array("h")
+                    snare_last = b"\x00\x00"
+                    lag_dropped_s += gone_frames / capture_rate
+                    lag_events += 1
+                    if time.time() - lag_logged_t > AUDIO_CAPTURE_LAG_LOG_S:
+                        lag_logged_t = time.time()
+                        _diag_record("AUDIO-LAG-SNARE",
+                                     f"behind the room, dropped {gone_frames / capture_rate:.2f}s "
+                                     f"({lag_dropped_s:.1f}s total over {lag_events} events)")
+                raw = b"".join(pending) if len(pending) > 1 else pending[0]
+
+                raw_buf = carry
+                raw_buf.frombytes(raw[: len(raw) - (len(raw) % 2)])
+                carry = array.array("h")   # no decimation here, so nothing is ever left over
+                if not raw_buf:
+                    continue
+
+                wall = time.time()
+                skew = wall - (t0 + (samples_seen + len(raw_buf)) / capture_rate)
+                if skew_lo is None:
+                    skew_lo = skew
+                else:
+                    skew_lo = min(skew, skew_lo + AUDIO_CLOCK_LEAK * max(0.0, wall - skew_lo_wall))
+                skew_lo_wall = wall
+                if abs(skew_lo) > AUDIO_CLOCK_RESYNC_S:
+                    t0 += skew_lo
+                    skew_lo = 0.0
+                    last_slew_wall = wall
+                else:
+                    adj = skew_lo * min(1.0, AUDIO_CLOCK_SLEW * max(0.0, wall - last_slew_wall))
+                    t0 += adj
+                    skew_lo -= adj
+                last_slew_wall = wall
+
+                peak = max(max(raw_buf), -min(raw_buf))
+                loud_ema = max(float(peak),
+                               loud_ema * (1.0 - (len(raw_buf) / capture_rate) / AUDIO_LOUD_DECAY_S))
+                gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
+                if peak > gate:
+                    silence_started = None
+                    healed_gain = healed_reopen = False
+                elif silence_started is None:
+                    silence_started = wall
+
+                # Identical first-difference "snare crack" proxy to _capture_loop's — see that
+                # method for the accuracy rationale (peak vs rms, the 8kHz high-pass argument).
+                if AUDIO_SNARE_ENABLED:
+                    rb = raw_buf.tobytes()
+                    dbytes = audioop.add(rb, audioop.mul(snare_last + rb[:-2], 2, -1.0), 2)
+                    snare_last = rb[-2:] if rb else snare_last
+                    step = snare_raw_per_bin * 2
+                    for bi0 in range(0, len(dbytes) - step + 1, step):
+                        t_bin = t0 + (samples_seen + bi0 // 2 + snare_raw_per_bin) / capture_rate
+                        self._snare_bins_ext.append(
+                            (t_bin, float(audioop.max(dbytes[bi0:bi0 + step], 2))))
+                    cutoff = t0 + samples_seen / capture_rate - AUDIO_SNARE_HOLD_S
+                    while self._snare_bins_ext and self._snare_bins_ext[0][0] < cutoff:
+                        self._snare_bins_ext.popleft()
+
+                samples_seen += len(raw_buf)
+
+                if silence_started is not None:
+                    quiet_for = wall - silence_started
+                    if not healed_gain and quiet_for > AUDIO_SIGNAL_RECHECK_S:
+                        healed_gain = True
+                        _diag_record("AUDIO-HEAL-SNARE",
+                                     f"silent {quiet_for:.0f}s, re-applying mixer gain -> "
+                                     f"{self._apply_mixer_gain(device)}")
+                    elif not healed_reopen and quiet_for > 2 * AUDIO_SIGNAL_RECHECK_S:
+                        healed_reopen = True
+                        _diag_record("AUDIO-HEAL-SNARE",
+                                     f"silent {quiet_for:.0f}s, reopening {device}")
+                        break   # _run_snare reopens the device on the next pass
+        finally:
+            self._snare_proc = None
+            try:
+                dsp.close()
+            except OSError:
+                pass
 
     def _capture_loop(self, device):
         dsp = ossaudiodev.open(device, "r")
@@ -2019,7 +2234,12 @@ class AudioTempoDetector:
             # inventing a step there.
             snare = _SnarePattern()
             self._snare = snare
-            snare_bins = deque()
+            # A dedicated snare dongle (see _snare_capture_loop) feeds snare_bins itself, on its
+            # own clock — this loop then only CONSUMES it, exactly like it always consumed its
+            # own locally-computed deque. Absent one, fall back to the historical single-buffer
+            # behavior unchanged.
+            using_ext_snare = self._find_snare_device() is not None
+            snare_bins = self._snare_bins_ext if using_ext_snare else deque()
             snare_last = b"\x00\x00"
             # Derived from the integer divisor actually used, never from the nominal constant:
             # 1000/64 rounds to 16, so the real bin rate is 62.5 Hz. Indexing beats at 64 walks
@@ -2160,7 +2380,7 @@ class AudioTempoDetector:
                 # 94/92/96% and 92/88/77%. A snare is a transient; its peak says more about it
                 # than its energy over 16ms does, and in a mix the energy is what the other
                 # instruments contribute to.
-                if AUDIO_SNARE_ENABLED:
+                if AUDIO_SNARE_ENABLED and not using_ext_snare:
                     rb = raw_buf.tobytes()
                     dbytes = audioop.add(rb, audioop.mul(snare_last + rb[:-2], 2, -1.0), 2)
                     snare_last = rb[-2:] if rb else snare_last
@@ -2376,7 +2596,10 @@ class AudioTempoDetector:
                     while (snare_next_beat is not None
                            and snare_bins and snare_bins[-1][0] >= snare_next_beat + AUDIO_SNARE_WIN_S):
                         bt = snare_next_beat
-                        vals = [v for (tb, v) in snare_bins if abs(tb - bt) <= AUDIO_SNARE_WIN_S]
+                        # list(...) first: when using_ext_snare, the snare dongle's own thread is
+                        # concurrently appending/popleft-ing this same deque, and iterating a
+                        # deque while another thread mutates it raises RuntimeError.
+                        vals = [v for (tb, v) in list(snare_bins) if abs(tb - bt) <= AUDIO_SNARE_WIN_S]
                         if vals:
                             snare.update(snare_beat_i, max(vals), bt)
                         snare_beat_i += 1
@@ -4131,9 +4354,9 @@ class SceneEngine:
     # kept for code that just needs "any auto-eligible scene" (SONG_START's SOLID pick below is
     # the only place group matters).
     SCENE_GROUPS = {
-        "CHILL": ["sparkle", "chase", "aurora", "mirror"],
-        "SOLID": ["split", "checkers", "subdivide", "rainbow"],
-        "CRAZY": ["ocean", "fireworks", "heartbeat", "disco"],
+        "CHILL": ["aurora", "mirror", "rainbow", "ocean"],
+        "SOLID": ["split", "checkers", "subdivide", "disco"],
+        "CRAZY": ["chase", "sparkle", "heartbeat", "fireworks"],
     }
     AUTO_SCENES = SCENE_GROUPS["CHILL"] + SCENE_GROUPS["SOLID"] + SCENE_GROUPS["CRAZY"]
 
@@ -4185,13 +4408,17 @@ class SceneEngine:
     # above takes over (0 again for sawtooth/animated scenes, so their sharpness returns).
     # Hold/preview (_instant) still snaps.
     STRIP_ENTRY_FADE_S = 2.0
-    # Aurora/Mirror/Subdivide paint per-slot color VARIANCE from frame one, but every segment
-    # eases from the same shared prior color over the generic STRIP_ENTRY_FADE_S window above —
-    # so the whole strip visibly reads as one flat color for its first couple seconds, only
-    # resolving into per-slot variety once that ease has mostly converged. These three get a
-    # much shorter override so their variance shows up almost immediately ("rolls out in full
-    # force") instead of lingering near the previous scene's flat color.
-    STRIP_ENTRY_FADE_OVERRIDE = {"aurora": 0.3, "mirror": 0.3, "subdivide": 0.3}
+    # Mirror/Subdivide paint per-slot color VARIANCE from frame one, but the generic entry ease
+    # above starts every segment from whatever flat color the PREVIOUS scene left on the strip —
+    # so for a while, small per-segment deltas away from that shared, already-bright starting
+    # color don't register, and the whole strip reads as one flat color until the ease is most
+    # of the way done. Fix is not a shorter fade (that just reads as a hard cut) but a different
+    # STARTING point: these two ease in from BLACK instead of the leftover scene color (see the
+    # STRIP_ENTRY_FROM_BLACK reset in _set_scene_locked), so hue variety is visible in proportion
+    # from the first frame — a true multicolor bloom over the same ~2s window, not a flat wash
+    # that resolves late. Aurora instead gets its own bespoke entry fade (see _aurora_loop,
+    # matching Rainbow's approach) since it needed a real prior color to blend from, not black.
+    STRIP_ENTRY_FROM_BLACK = {"mirror", "subdivide"}
     # How EVERY scene ENTERS (its spatial rollout), independent of the previous scene — ONE
     # place naming the rollout for every scene that has one, so "how does X roll in" always has
     # a single spot to look at and tune. Two families still EXECUTE differently, though:
@@ -4497,7 +4724,6 @@ class SceneEngine:
         # _set_scene_locked. Bulbs are untouched (they already cascade and are command-rate-limited).
         self._strip_slew_s = 0.0       # 0 = instant; >0 = ease-to-target seconds (~full fade)
         self._strip_entry_until = 0.0  # monotonic deadline of the scene-entry fade window (see STRIP_ENTRY_FADE_S)
-        self._strip_entry_fade_s = self.STRIP_ENTRY_FADE_S  # this scene's entry slew time constant (see STRIP_ENTRY_FADE_OVERRIDE)
         self._entry_gate = None        # active reveal gate {'reveal': {slot: t}, 'until': t} or None (see SCENE_ENTRY)
         self._strip_wire = {}          # ip -> [(r,g,b) floats]  currently-displayed color (flush-thread)
         self._strip_n = {}             # ip -> resolved segment count (from _build_slots)
@@ -5590,7 +5816,7 @@ class SceneEngine:
         for i, (tr, tg, tb) in enumerate(target):
             seg = i + 1
             if entry_active and (ip, seg) not in self._strip_seg_outgoing:
-                slew = max(base_slew, self._strip_entry_fade_s)
+                slew = max(base_slew, self.STRIP_ENTRY_FADE_S)
             else:
                 slew = base_slew
             cr, cg, cb = wire[i]
@@ -7316,8 +7542,14 @@ class SceneEngine:
         # "glitchy" strobe for about a second before it settles, worst at ultra speed where several
         # toggles land inside that window. Strobe wants the same instant, all-at-once cut as Off
         # (its steady-state slew is already 0 via SLEW_SCENES exclusion); just skip the entry fade too.
-        self._strip_entry_fade_s = self.STRIP_ENTRY_FADE_OVERRIDE.get(name, self.STRIP_ENTRY_FADE_S)
-        self._strip_entry_until = 0.0 if (instant or name == "strobe") else time.monotonic() + self._strip_entry_fade_s
+        self._strip_entry_until = 0.0 if (instant or name == "strobe") else time.monotonic() + self.STRIP_ENTRY_FADE_S
+        # Aurora/Mirror/Subdivide ease in from BLACK rather than whatever flat color the strip
+        # was just showing — see STRIP_ENTRY_FROM_BLACK's comment. Zeroing _strip_wire here (not
+        # deleting it — _slew_toward snaps instead of easing when an ip has no entry at all)
+        # only affects the ease's starting point for this one entry; steady state is untouched.
+        if name in self.STRIP_ENTRY_FROM_BLACK and not instant:
+            for ip, wire in self._strip_wire.items():
+                self._strip_wire[ip] = [(0.0, 0.0, 0.0)] * len(wire)
         # Spatial reveal gate (dissolve/bloom/converge) for the SCENE_ENTRY scenes. Always cleared
         # first so a mid-entry scene change can't leave a stale gate suppressing the new scene.
         self._entry_gate = None
@@ -9464,6 +9696,13 @@ class SceneEngine:
         # is what avoids double-windowing (and the visible rollout dip that caused).
         strip_prev = {s: self._strip_raw_buf.get(s, (0, 0, 0, False))[:3]
                       for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
+        # Per-slot hue jitter — Chase was otherwise the exact same single color (floor, tail, and
+        # dot alike) everywhere, which read as flat compared to every other scene. Each slot keeps
+        # a fixed random UNIT direction (picked once, so a given cell's tint doesn't change scene-
+        # to-scene-frame), scaled live each frame by Color Drift like every other scene's variance
+        # knob — small even at drift 0 so it's never perfectly flat, up to 3x that at max drift.
+        CHASE_HUE_VARIANCE_BASE, CHASE_HUE_VARIANCE_MAX = 0.02, 0.06
+        slot_hue_unit = {s: random.uniform(-1.0, 1.0) for s in range(len(self._slots))}
         for slot in range(len(self._slots)):
             if slot not in seen:
                 self._set_slot(slot, 0, 0, 0, False)   # off-stage cells stay dark
@@ -9523,6 +9762,7 @@ class SceneEngine:
             prev_t = now_m
             e = 1.0 if fade_dur <= 0 else min(1.0, (now_m - t0) / fade_dur)
             e = e * e * (3 - 2 * e)                 # smoothstep ease for the background fade-in
+            hue_variance = CHASE_HUE_VARIANCE_BASE + self.drift_amount * (CHASE_HUE_VARIANCE_MAX - CHASE_HUE_VARIANCE_BASE)
             hr, hg, hb = dot_rgb()
             fr, fg, fb = floor_rgb()
             beat_s = self.tap.beat_seconds * self.SPEED_CHASE[self.scene_speeds.get('chase', 1)]
@@ -9550,7 +9790,9 @@ class SceneEngine:
                         br = pr + (br - pr) * e
                         bg = pg + (bg - pg) * e
                         bb = pb + (bb - pb) * e
-                    _set_track_slot(slot, int(br), int(bg), int(bb))
+                    br, bg, bb = self._hue_shift_rgb(int(br), int(bg), int(bb),
+                                                      slot_hue_unit.get(slot, 0.0) * hue_variance)
+                    _set_track_slot(slot, br, bg, bb)
 
             smult = self.SPEED_CHASE_STRIP[self.scene_speeds.get('chase', 1)]
             for dev, sb in strip_blobs.items():
@@ -9590,7 +9832,9 @@ class SceneEngine:
                         cb = pb + (cb - pb) * e
                     elif v <= 0.001:
                         on = False   # true gap → black
-                    self._set_slot(slot, int(cr), int(cg), int(cb), on)
+                    cr, cg, cb = self._hue_shift_rgb(int(cr), int(cg), int(cb),
+                                                      slot_hue_unit.get(slot, 0.0) * hue_variance)
+                    self._set_slot(slot, cr, cg, cb, on)
 
             bi = self._beat_index(beat_s)
             for _ in range(min(4, max(0, bi - last_beat))):   # step on each beat boundary crossed
@@ -9955,6 +10199,12 @@ class SceneEngine:
         SPARKLE_STRIP_FLOOR = 0.10   # minimum comet-line brightness once past entry — a strip
                                      # segment never goes to true black just because no comet
                                      # happens to be over it right now
+        # Per-slot hue jitter — Sparkle was otherwise the exact same single color everywhere (band
+        # and comets alike), which read as flat compared to every other scene. Each slot keeps a
+        # fixed random UNIT direction, scaled live each frame by Color Drift like every other
+        # scene's variance knob — small even at drift 0, up to 3x that at max drift.
+        SPARKLE_HUE_VARIANCE_BASE, SPARKLE_HUE_VARIANCE_MAX = 0.02, 0.06
+        slot_hue_unit = {s: random.uniform(-1.0, 1.0) for s in range(self._n_slots())}
 
         def build_order(flip):
             # LIVE slots only (see _live_slot_list): an empty cell / excluded segment in the
@@ -10084,6 +10334,7 @@ class SceneEngine:
                     col = (int(lo[0] + (hi[0] - lo[0]) * edge),
                            int(lo[1] + (hi[1] - lo[1]) * edge),
                            int(lo[2] + (hi[2] - lo[2]) * edge))
+                col = self._hue_shift_rgb(*col, slot_hue_unit.get(slot, 0.0) * hue_variance)
                 self._set_slot(slot, *col)
 
         def render_strip_lines(pool, tm, dt, cells_lo, cells_hi, spawn_rate, head_col):
@@ -10159,10 +10410,13 @@ class SceneEngine:
                     f = 1.0 - (e * e * (3 - 2 * e))
                     self._set_slot(slot, int(pr * f), int(pg * f), int(pb * f))
                 else:
-                    self._set_slot(slot, int(head_col[0] * v), int(head_col[1] * v), int(head_col[2] * v))
+                    cr, cg, cb = self._hue_shift_rgb(int(head_col[0] * v), int(head_col[1] * v),
+                                                      int(head_col[2] * v), slot_hue_unit.get(slot, 0.0) * hue_variance)
+                    self._set_slot(slot, cr, cg, cb)
 
         prev_t = time.time()
         while not self._stop.is_set() and self._is_current():
+            hue_variance = SPARKLE_HUE_VARIANCE_BASE + self.drift_amount * (SPARKLE_HUE_VARIANCE_MAX - SPARKLE_HUE_VARIANCE_BASE)
             r, g, b = self._live_color_eased()
             m = max(r, g, b) or 1
             hs = 255.0 / m
@@ -10197,6 +10451,20 @@ class SceneEngine:
         e = min(1.0, max(0.0, elapsed / decay_s))
         f = 1.0 - e
         return f * f * (3 - 2 * f)
+
+    @staticmethod
+    def _hue_shift_rgb(r, g, b, ofs):
+        """Rotate an RGB triple's hue by a small `ofs` — shared tiny per-slot color-variance
+        helper for Chase and Sparkle, the two scenes whose whole shape used to be one exact
+        color throughout. A no-op on black/fully-desaturated input, where hue is meaningless."""
+        if ofs == 0.0 or (r <= 0 and g <= 0 and b <= 0):
+            return r, g, b
+        h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+        if s <= 0.0:
+            return r, g, b
+        h = (h + ofs) % 1.0
+        rr, gg, bb = colorsys.hsv_to_rgb(h, s, v)
+        return int(rr * 255), int(gg * 255), int(bb * 255)
 
     def _aurora_loop(self, r, g, b):
         """Each live slot lives its own color life on its own dwell/glide schedule (its
@@ -10248,12 +10516,24 @@ class SceneEngine:
                             "val_phase": random.uniform(0, 2 * math.pi),
                             "val_rate": random.uniform(0.12, 0.22)}
 
+        # Entry: same fade Rainbow uses — every slot eases from its own PRIOR real color to its
+        # live per-slot target over ~2 beats, all together, instead of relying on the generic
+        # strip entry ease (which starts from a shared flat color and only reads as "resolving
+        # into variety" once mostly converged — too subtle for Aurora's comparatively narrow hue
+        # spread). Blending from the ACTUAL prior color per device (not black) means the target's
+        # per-slot variance is visible in proportion from frame one, same reasoning as Rainbow.
+        prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
+        fade_dur = 0.0 if self._instant else max(1.0, 2.0 * self.tap.beat_seconds)
+        t0 = time.monotonic()
+
         while not self._stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('aurora', 1)
             time_k = self.SPEED_AURORA[1] / max(1.0, self.SPEED_AURORA[speed])
             now = time.time()
             rv, gv, bv = self.live_color
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+            e = 1.0 if fade_dur <= 0 else min(1.0, (time.monotonic() - t0) / fade_dur)
+            e = e * e * (3 - 2 * e)   # smoothstep ease for the entry fade
             for slot in live:
                 st = state[slot]
                 if now >= st["next_pick_at"]:
@@ -10262,14 +10542,21 @@ class SceneEngine:
                     st["glide_start"] = now
                     st["glide_dur"] = random.uniform(*GLIDE_S) / time_k
                     st["next_pick_at"] = now + st["glide_dur"] + random.uniform(*DWELL_S) / time_k
-                e = min(1.0, (now - st["glide_start"]) / st["glide_dur"])
-                e = e * e * (3 - 2 * e)
-                hue_ofs = st["from"] + (st["to"] - st["from"]) * e
+                gl_e = min(1.0, (now - st["glide_start"]) / st["glide_dur"])
+                gl_e = gl_e * gl_e * (3 - 2 * gl_e)
+                hue_ofs = st["from"] + (st["to"] - st["from"]) * gl_e
                 hh = (h + hue_ofs) % 1.0
                 wobble = math.sin(now * st["val_rate"] * time_k * 2 * math.pi + st["val_phase"])
                 vv = max(0.05, min(1.0, v * (1.0 - AURORA_VAL_SPAN * 0.5 + AURORA_VAL_SPAN * 0.5 * wobble)))
                 rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
-                self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
+                tr, tg, tb = int(rr * 255), int(gg * 255), int(bb * 255)
+                if e >= 1.0:
+                    self._set_slot(slot, tr, tg, tb)
+                else:
+                    dev = self._slots[slot][0] if slot < len(self._slots) else slot
+                    pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
+                    self._set_slot(slot, int(pr + (tr - pr) * e),
+                                   int(pg + (tg - pg) * e), int(pb + (tb - pb) * e))
             self._stop.wait(self._frame_dt())
 
     def _mirror_loop(self, r, g, b):
