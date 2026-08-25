@@ -1241,6 +1241,15 @@ class _BeatPLL:
         # tempo drift is adopted freely, so re-centring would let the anchor walk with it and a
         # genuine 2x would eventually stop looking like one — the exact thing this exists to catch.
         self.tap_period = None
+        # A real tap's BPM, kept for _fold_below_preference specifically, surviving a "dim-enter"
+        # release (see release_tap_octave) that tap_seeded/tap_period do NOT survive. Auto Dim's
+        # dim-enter reaction fires on any brief quiet passage within an ongoing song (by design,
+        # ~0.3-1.7s), not just a genuine song change — reusing tap_seeded's fast release for the
+        # preference fold would mean a real fast tap gets folded down to half tempo at the very
+        # next pause in the music. This only clears on a genuine prolonged "silence" release (the
+        # slow no_signal path, same one that already meant "the song actually ended") or a fresh
+        # tap, matching release_tap_octave's own documented intent for THAT release reason.
+        self._tap_anchor_bpm = None
         # Latest period from _TempoEstimator, plus the running argument between it and a locked
         # grid. See apply_tempo_estimate.
         self.hint_period = None
@@ -1365,7 +1374,7 @@ class _BeatPLL:
         audio-only (untapped) answer above the preference ceiling when halving it is still a
         valid tempo. A real tap always wins outright — see _fold_to_tap_octave, called first at
         every one of this method's call sites."""
-        if self.tap_seeded and self.tap_period:
+        if (self.tap_seeded and self.tap_period) or self._tap_anchor_bpm is not None:
             return period
         if not period:
             return period
@@ -1376,11 +1385,21 @@ class _BeatPLL:
 
     def release_tap_octave(self, why):
         """Drop the octave lock. Called when the room goes properly silent — the operator's tap
-        described the song that just ended, and the next one may be in any octave."""
+        described the song that just ended, and the next one may be in any octave.
+
+        `why == "dim-enter"` is Auto Dim's own fast reaction (~0.3-1.7s) to ANY quiet passage, not
+        only a genuine song change — a real pause/bridge/fill trips it too. That is fine for THIS
+        release (a stale octave anchor briefly not blocking a fresh bootstrap is harmless), but
+        _tap_anchor_bpm exists specifically so _fold_below_preference does not treat that same
+        brief pause as "there was never a tap" — see its own docstring. Only the slower, more
+        deliberate "silence" reason (real no_signal, several seconds) clears it, matching what
+        this method's own docstring already says about why a release happens at all."""
         if self.tap_seeded or self.tap_period:
             self.tap_seeded = False
             self.tap_period = None
             _diag_record("AUDIO-TAP", f"octave lock released ({why})")
+        if why != "dim-enter":
+            self._tap_anchor_bpm = None
 
     def apply_tempo_estimate(self, period):
         """Take the envelope autocorrelator's answer (see _TempoEstimator).
@@ -1711,6 +1730,7 @@ class _BeatPLL:
         self.locked = True
         self.tap_seeded = True
         self.tap_period = self.period
+        self._tap_anchor_bpm = bpm
         # A tap asserts a tempo; it has not yet been confirmed by a single kick. Reset the
         # earned-evidence counter so the new grid must prove itself before it gets inertia.
         self.grid_kicks = 0
