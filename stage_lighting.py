@@ -1736,6 +1736,10 @@ class AudioTempoDetector:
                                   # The honest "is this mic alive" test. Without it, a dead or
                                   # unplugged dongle reports no_signal 8s after boot and would drag
                                   # the rig into the Auto Dim fallback forever.
+        self._benign_reopen = False  # see _capture_loop's self-heal `break` and _run: True only
+                                  # for the routine "silent 60s+, reopening the device" self-heal,
+                                  # never for a real capture error — lets _run preserve
+                                  # heard_sound_ever across it instead of wiping it (see _run).
         self.level = 0.0          # 0-1, most recent chunk peak — published in /state, so the mic
                                   # level is visible without SSH
         self.level_raw = 0.0      # raw int16 peak, same units as AUDIO_SOUND_FLOOR/gate below
@@ -1914,17 +1918,26 @@ class AudioTempoDetector:
             if not device:
                 time.sleep(5)   # no dongle plugged in yet — keep polling, never crash the rig
                 continue
+            self._benign_reopen = False
             try:
                 self._capture_loop(device)
             except Exception as e:
                 _diag_record("AUDIO-ERR", f"capture loop error: {e!r}")
+                self._benign_reopen = False   # a real crash always re-earns heard_sound_ever
             if self.locked:
                 self.locked = False
                 _diag_record("AUDIO-DROP", "capture stopped")
             self.no_signal = False
             self.audible = False
             self.silent_for = 0.0
-            self.heard_sound_ever = False
+            # The routine "silent 60s+, reopening the device" self-heal already proves the room
+            # was quiet — it is not news, and must not erase that evidence. Only a genuine error
+            # or a real device loss (the "device closed/unplugged" break) should force re-earning
+            # heard_sound_ever; wiping it on every benign reopen instead silently prevented Auto
+            # Dim from ever arming during a long quiet spell (each ~60s reopen reset the clock
+            # before the 1.4s entry debounce could ever complete), live-confirmed 2026-08-24.
+            if not self._benign_reopen:
+                self.heard_sound_ever = False
             self.level = 0.0
             self.confidence = 0.0
             if self._enabled:
@@ -2840,6 +2853,7 @@ class AudioTempoDetector:
                                                    f"gain -> {self._apply_mixer_gain()}")
                     elif not healed_reopen and quiet_for > 2 * AUDIO_SIGNAL_RECHECK_S:
                         healed_reopen = True
+                        self._benign_reopen = True   # tell _run this wasn't a real error
                         _diag_record("AUDIO-HEAL", f"silent {quiet_for:.0f}s, reopening {device}")
                         break   # _run reopens the device on the next pass
                 else:
@@ -4977,11 +4991,11 @@ class SceneEngine:
         self._pulse_firing = False
         self._pulse_fire_seq = 0
         # "On Silence": when the room goes genuinely quiet (nothing above the level gate for
-        # AUDIO_NO_SIGNAL_S, a coarser/slower signal than plain lock loss) on a mic that has
-        # actually heard something at some point (audio_tempo.heard_sound_ever — the honest "this
-        # mic is alive" test), fall back to the Pulse scene until sound returns. Independent of
-        # Beat Light, and of the tempo source: the detector listens continuously, so "the room went
-        # quiet" is one rule in both manual and Auto Tap mode.
+        # AUDIO_DIM_QUIET_S/_ENTER_S), fall back to the Pulse scene until sound returns —
+        # armed from boot, with no requirement that the mic has ever heard anything first (see
+        # _beat_pulse_loop). Independent of Beat Light, and of the tempo source: the detector
+        # listens continuously, so "the room went quiet" is one rule in both manual and Auto Tap
+        # mode.
         self.silence_fallback_enabled = False
         # Beat/silence watcher runs for the server's whole lifetime (not just while Beat Light is
         # on) — it's what lets Beat Light pause flashing on an ordinary lock loss (and resume on its
@@ -6937,7 +6951,14 @@ class SceneEngine:
         self._pulse_fallback_scene = self.current
         self._pulse_fallback_active = True
         self._pulse_fallback_entered_at = time.time()
-        self.request_scene("pulse", reason="dim-enter")
+        # instant=True: this switch must never sit in the shared beat-quantized
+        # pending_scene/_switch_timer slot (see request_scene) where an unrelated caller —
+        # most plausibly Auto Scene's own rotation firing its window boundary a beat later —
+        # can silently cancel and overwrite it before it lands. That used to leave
+        # _pulse_fallback_active stuck True forever with the stage never actually reaching
+        # Pulse (armed/green shown, scene never changes). Landing atomically the instant the
+        # room goes quiet matters more here than a beat-synced crossfade into the fallback.
+        self.request_scene("pulse", reason="dim-enter", instant=True)
 
     def _exit_pulse_fallback(self, resumed=False):
         """Leave the Auto Dim fallback. The two ways out are deliberately NOT the same:
@@ -7431,10 +7452,14 @@ class SceneEngine:
             # additionally require Auto Tap to be the tempo source AND to have locked a beat at
             # some point since — so turning Auto Tap on during a quiet moment, or playing something
             # the PLL never locked to, meant silence never dimmed anything. The detector listens
-            # continuously regardless of tempo_source, so the honest gate is heard_sound_ever ("is
-            # this mic alive at all"), which is what the lock requirement was really standing in
-            # for: without it, an unplugged dongle reports no_signal 8s after boot and parks the
-            # rig in Pulse forever.
+            # continuously regardless of tempo_source.
+            #
+            # Deliberately NOT gated on heard_sound_ever any more (was: "is this mic alive at
+            # all", to stop a dead/unplugged dongle from silently parking the rig in Pulse right
+            # after boot). Explicit user call 2026-08-24: silence is silence — Auto Dim should be
+            # armed and ready from boot without first needing to prove the mic works, even at the
+            # cost of a genuinely dead dongle also parking on Pulse (a graceful, visible fallback,
+            # not a worse outcome than freezing on whatever scene booted).
             #
             # Note this is about SCENES and stays deliberately slow. Beat Light's own reaction to
             # silence is separate and fast — see audio_tempo.audible in _pulse_stride.
@@ -7484,8 +7509,8 @@ class SceneEngine:
             # them, which is also what keeps the three states above genuinely three — in the band
             # neither `quiet` nor `sound` is true and both timers hold, exactly as they must when
             # the detector has restarted and knows nothing.
-            quiet = at.heard_sound_ever and at.silent_for >= AUDIO_DIM_QUIET_S
-            sound = at.heard_sound_ever and at.silent_for < AUDIO_DIM_SOUND_S
+            quiet = at.silent_for >= AUDIO_DIM_QUIET_S
+            sound = at.silent_for < AUDIO_DIM_SOUND_S
             if quiet:
                 quiet_since, loud_since = (quiet_since or now), None
             elif sound:
@@ -7622,6 +7647,21 @@ class SceneEngine:
         # class of "why did it jump?" bugs (Auto Dim, the auto-cycler, a stall restart) can only
         # be told apart by WHO called. Cheap: one line per change, and scene changes are rare.
         if name != self.current:
+            # Every scene change funnels through here — the one place that can reconcile
+            # _pulse_fallback_active (the armed/dimming, purple/green indicator) against
+            # reality instead of trusting whoever set it earlier. If something OTHER than
+            # Auto Dim's own machinery (a manual pick, Auto Scene's rotation, a stall-restart)
+            # is moving the stage away from its parked target, that armed flag is now stale —
+            # clear it immediately rather than leaving it lying until some later trigger
+            # happens to call _exit_pulse_fallback. This was the root of the long-hunted
+            # color/scene desync bug: a manual pick while parked went straight through
+            # set_scene, never touching _pulse_fallback_active, so the indicator kept
+            # claiming "dimming" long after the stage had moved on.
+            if self._pulse_fallback_active and reason not in (
+                    "dim-enter", "dim-exit-resumed", "dim-exit-restore"):
+                self._pulse_fallback_active = False
+                self._pulse_fallback_scene = None
+                self._pulse_fallback_entered_at = None
             # Auto Dim flaps used to be legible only by correlating this line's timestamp
             # against a separately-polled /state snapshot (done externally all night on
             # 2026-08-24) — attach the audio state AT THE MOMENT of the flap instead, so
@@ -8410,7 +8450,19 @@ class SceneEngine:
                             sample = self.audio_tempo.confidence if locked else 0.0
                             self._auto_window_conf_sum += sample
                             self._auto_window_conf_n += 1
-                        if bi >= self._auto_window_next_beat:
+                        # Gated on `not parked and not held` too: the comment above says Auto
+                        # Scene must not fight a park, but until this fix that was only true
+                        # once a park had run long enough to count as parked_long — a SHORT
+                        # park (the common case: Auto Dim just entered Pulse a beat ago) left
+                        # this window-boundary pick unguarded, so it could land its own
+                        # request_scene(reason="auto") in the same shared pending-switch slot
+                        # Auto Dim just used, silently taking the stage off Pulse without ever
+                        # going through _exit_pulse_fallback (armed flag stuck True, scene
+                        # elsewhere — the color/scene desync bug). Skipping the pick outright
+                        # while parked/held (window boundary just retries next tick) closes
+                        # that hole; parked_long above already keeps the window from piling up
+                        # a catch-up burst once the park ends.
+                        if bi >= self._auto_window_next_beat and not parked and not held:
                             group = self._auto_choose_group()
                             self._auto_current_group = group
                             self._auto_pick_scene(group)
