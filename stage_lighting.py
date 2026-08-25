@@ -4684,7 +4684,7 @@ class SceneEngine:
     SPARKLE_HOLD_S = 0.45
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
-    SPEED_PULSE   = [32.0, 16.0, 8.0, 4.0]
+    SPEED_PULSE   = [64.0, 32.0, 16.0, 8.0]   # 2x'd across the board — was too fast for a breathing scene
     SPEED_EXPLODE = [6.0, 4.0, 2.0, 1.5]   # beats per pulse cycle (== spread): narrowed — slow 6 / ultra 1.5; middle (4,2) kept as the sweet spot
     SPEED_DISCO   = [0.5, 1.0, 2.0, 4.0]   # changes per beat (bigger = faster) — 2x'd across Slow-Ultra
     SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
@@ -7286,7 +7286,7 @@ class SceneEngine:
         # _pulse_fallback_active stuck True forever with the stage never actually reaching
         # Pulse (armed/green shown, scene never changes). Landing atomically the instant the
         # room goes quiet matters more here than a beat-synced crossfade into the fallback.
-        self.request_scene("pulse", reason="dim-enter", instant=True)
+        self.request_scene("pulse", reason="dim-enter", instant=True, visual_instant=False)
 
     def _exit_pulse_fallback(self, resumed=False):
         """Leave the Auto Dim fallback. The two ways out are deliberately NOT the same:
@@ -7376,9 +7376,9 @@ class SceneEngine:
             # like tempo lock was gating the un-dim, when the only things that should are the
             # level (loud_since/AUDIO_DIM_EXIT_S) and the Auto Dim switch itself (explicit user
             # direction 2026-08-24: "no lock or auto scene is necessary").
-            self.request_scene(random.choice(candidates), reason="dim-exit-resumed", instant=True)
+            self.request_scene(random.choice(candidates), reason="dim-exit-resumed", instant=True, visual_instant=False)
         else:
-            self.request_scene(restore, reason="dim-exit-restore", instant=True)
+            self.request_scene(restore, reason="dim-exit-restore", instant=True, visual_instant=False)
 
     def _pulse_depth(self):
         """How far toward the flash peak this beat is allowed to travel, 0-1 — the confidence
@@ -8588,7 +8588,7 @@ class SceneEngine:
             except Exception as e:
                 _diag_record("SCENE", f"async switch failed: {type(e).__name__}: {e}")
 
-    def request_scene(self, name, instant=False, reason="?"):
+    def request_scene(self, name, instant=False, visual_instant=None, reason="?"):
         # ANY manual pick (not just Pulse/Off) buys a grace window against Auto Dim — holding
         # off both its own undim (see the Pulse/Off case in _exit_pulse_fallback) AND, via the
         # same timestamp, its ENTRY into Pulse in the first place (see _beat_pulse_loop's
@@ -8599,11 +8599,16 @@ class SceneEngine:
         # own internal request_scene("pulse", ...).
         if reason == "user":
             self._manual_park_at = time.time()
-        # A hold/preview (instant) snaps immediately with no roll-out and ignores beat-sync
-        # quantization — the preview must appear the instant you press and vanish the instant
-        # you let go, not on the next measure boundary.
+        # `instant` controls ONLY whether this bypasses the beat-quantized switch-timer queue
+        # below. `visual_instant` controls whether the landed scene snaps with no roll-out
+        # (STRIP_ENTRY_FADE_S/PULSE_ENTRY_BEATS/_crossfade_in/reveal gates all key off it inside
+        # _set_scene_locked). They default to the same value so ordinary callers (hold/preview)
+        # are unaffected, but Auto Dim's dim-enter/dim-exit calls need the queue bypass WITHOUT
+        # forcing the visual snap — see _enter_pulse_fallback/_exit_pulse_fallback.
+        if visual_instant is None:
+            visual_instant = instant
         if instant or not self.beat_sync:
-            self.set_scene(name, instant=instant, reason=reason)
+            self.set_scene(name, instant=visual_instant, reason=reason)
             return
         if self._switch_timer:
             self._switch_timer.cancel()
@@ -10800,15 +10805,16 @@ class SceneEngine:
         # ever getting its fade-in.
         entry_gate = self._entry_gate
         gate_reveal = entry_gate["reveal"] if entry_gate else None
-        SPARKLE_STRIP_FLOOR = 0.10   # minimum comet-line brightness once past entry — a strip
-                                     # segment never goes to true black just because no comet
-                                     # happens to be over it right now
         # Per-slot hue jitter — Sparkle was otherwise the exact same single color everywhere (band
         # and comets alike), which read as flat compared to every other scene. Each slot keeps a
         # fixed random UNIT direction, scaled live each frame by Color Drift like every other
         # scene's variance knob — small even at drift 0, up to 3x that at max drift.
         SPARKLE_HUE_VARIANCE_BASE, SPARKLE_HUE_VARIANCE_MAX = 0.02, 0.06
         slot_hue_unit = {s: random.uniform(-1.0, 1.0) for s in range(self._n_slots())}
+        # Each individual comet also gets its OWN persistent hue offset (much wider than the
+        # per-slot jitter above), so distinct comets visibly read as different colors rather than
+        # all sharing one identical head_col — see spawn site in render_strip_lines below.
+        SPARKLE_COMET_HUE_VARIANCE = 0.15
 
         def build_order(flip):
             # LIVE slots only (see _live_slot_list): an empty cell / excluded segment in the
@@ -10954,7 +10960,8 @@ class SceneEngine:
                     pos = random.uniform(0.25 * (n_s - 1), 0.75 * (n_s - 1))    # partway along
                 pool["next_spawn"] = tm + random.expovariate(max(0.1, spawn_rate))
                 pool["list"].append({"pos": pos, "dir": -1,   # toward segment 1
-                                     "speed": random.uniform(cells_lo, cells_hi)})
+                                     "speed": random.uniform(cells_lo, cells_hi),
+                                     "hue_ofs": random.uniform(-1.0, 1.0)})
             alive = []
             for c in pool["list"]:
                 c["pos"] += c["dir"] * c["speed"] * dt
@@ -10963,6 +10970,7 @@ class SceneEngine:
                     alive.append(c)
             pool["list"] = alive
             seg_val = [0.0] * n_s
+            seg_hue = [0.0] * n_s   # which comet's own hue_ofs currently owns this segment
             for c in pool["list"]:
                 for k in range(SPARKLE_LINE_TAIL + 1):
                     p = c["pos"] - c["dir"] * k          # tail trails behind, toward the end it came from
@@ -10974,6 +10982,7 @@ class SceneEngine:
                             val = factor * w
                             if val > seg_val[s]:
                                 seg_val[s] = val
+                                seg_hue[s] = c["hue_ofs"]
             def entry_e_for(slot):
                 if self._instant:
                     return 1.0
@@ -11005,17 +11014,17 @@ class SceneEngine:
             for seg_i, slot in enumerate(slots_d):
                 v = seg_val[seg_i]
                 e = entry_e_for(slot)
-                if e >= 1.0:
-                    # Past this segment's own entry fade — floor it instead of true black so a
-                    # gap between comets never reads as "everything just went dark."
-                    v = max(v, SPARKLE_STRIP_FLOOR)
                 if v <= 0.001:
+                    # No comet over this segment — true black gap (this segment's own entry-fade
+                    # formula below already eases smoothly from its prior color down to black as
+                    # e -> 1.0, so there's no pop once fully revealed; see f below).
                     pr, pg, pb = strip_prev.get(slot, (0, 0, 0))   # fade the dark background in from its prior color
                     f = 1.0 - (e * e * (3 - 2 * e))
                     self._set_slot(slot, int(pr * f), int(pg * f), int(pb * f))
                 else:
+                    total_ofs = slot_hue_unit.get(slot, 0.0) * hue_variance + seg_hue[seg_i] * SPARKLE_COMET_HUE_VARIANCE
                     cr, cg, cb = self._hue_shift_rgb(int(head_col[0] * v), int(head_col[1] * v),
-                                                      int(head_col[2] * v), slot_hue_unit.get(slot, 0.0) * hue_variance)
+                                                      int(head_col[2] * v), total_ofs)
                     self._set_slot(slot, cr, cg, cb)
 
         prev_t = time.time()
