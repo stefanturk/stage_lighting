@@ -1765,6 +1765,16 @@ class AudioTempoDetector:
         self.confidence = 0.0     # 0-1, mirrors pll.confidence — see _BeatPLL.confidence
         self._snare = None        # live _SnarePattern while capturing
         self._lag_max_chunks = None   # learned capture-backlog threshold; see _capture_loop
+        self._learn_bursts = []       # partial granule-learning progress (see _capture_loop) —
+                                  # an instance attribute, not a function-local, so a device
+                                  # reopen mid-measurement RESUMES instead of restarting from
+                                  # zero. Under real sustained load the outer capture loop can
+                                  # iterate slowly enough that AUDIO_CAPTURE_LEARN_ITERS takes
+                                  # much longer than the ~60s self-heal reopen interval, and a
+                                  # local list used to lose all progress on every single one of
+                                  # those reopens — live-confirmed 2026-08-24: a ~6+ minute live
+                                  # drum test never once learned lag_max_chunks, so backlog grew
+                                  # past 6s with shed staying frozen at 0 the entire time.
         self.warmup_active = False    # capture is currently behind enough to be shedding —
                                   # see _capture_loop's episode tracker, near backlog_s/shed_s
         self.warmup_started_at = None
@@ -2263,6 +2273,8 @@ class AudioTempoDetector:
             # is 0.0 (its __init__ default), so this is a no-op there.
             last_sound_t = t0 - self.silent_for
             settle_until = t0 + AUDIO_REOPEN_SETTLE_S   # see AUDIO_REOPEN_SETTLE_S
+            trace_had_hit = self.silent_for < AUDIO_DIM_QUIET_S   # edge-tracking for AUDIO-DIM-TRACE
+            trace_quiet_logged = self.silent_for >= AUDIO_DIM_QUIET_S
             last_quantum_apply = 0.0
             last_tempo_est = 0.0
             last_clock_log = t0
@@ -2314,8 +2326,10 @@ class AudioTempoDetector:
             # change when the file descriptor does.
             learn_cap = max(2, int(AUDIO_CAPTURE_LEARN_MAX_S / chunk_s))
             lag_max_chunks = self._lag_max_chunks
-            learn_iters = 0 if lag_max_chunks else AUDIO_CAPTURE_LEARN_ITERS
-            learn_bursts = []
+            # self._learn_bursts (not a fresh list) so a reopen mid-measurement resumes instead
+            # of restarting — see its declaration in __init__ for why this matters under load.
+            learn_bursts = self._learn_bursts
+            learn_iters = 0 if lag_max_chunks else max(0, AUDIO_CAPTURE_LEARN_ITERS - len(learn_bursts))
             learn_burst = 1
             lag_dropped_s = 0.0
             lag_events = 0
@@ -2656,6 +2670,22 @@ class AudioTempoDetector:
                 # debounce (AUDIO_DIM_SOUND_S/QUIET_S) has nothing to do with onset detection, so
                 # it should never be waiting on it.
                 self.silent_for = (t0 + (samples_seen + len(buf)) / rate) - last_sound_t
+
+                # Edge-triggered trace for the latency investigation: exactly when the capture
+                # thread itself first notices sound resuming / silence becoming provable, in wall
+                # time, independent of _beat_pulse_loop's own 20ms poll. Cheap (fires once per
+                # state edge, not per chunk) — correlate against AUDIO-DIM-DECIDE below and
+                # SCENE-T to see where the gap between "mic heard it" and "light changed" is.
+                had_hit = last_hit_end is not None
+                if had_hit and not trace_had_hit:
+                    _diag_record("AUDIO-DIM-TRACE",
+                                 f"sound onset peak={peak:.0f} gate={gate:.0f}")
+                    trace_quiet_logged = False
+                elif not had_hit and not trace_quiet_logged and self.silent_for >= AUDIO_DIM_QUIET_S:
+                    _diag_record("AUDIO-DIM-TRACE",
+                                 f"silence proven silent_for={self.silent_for:.3f}s")
+                    trace_quiet_logged = True
+                trace_had_hit = had_hit
 
                 _busy_t0 = time.time()
                 for s in buf:
@@ -7614,9 +7644,20 @@ class SceneEngine:
                     # AUTO_MANUAL_PARK_HOLD_S of protection from being yanked straight back
                     # into Pulse by an already-in-progress quiet_since debounce.
                     and now - self._manual_park_at >= AUTO_MANUAL_PARK_HOLD_S):
+                # _enter_pulse_fallback() itself is a no-op once already parked (see its
+                # docstring), and this whole condition stays true for as long as the room stays
+                # quiet — so log the edge only, not every ~20ms tick this branch is taken.
+                if not self._pulse_fallback_active:
+                    _diag_record("AUDIO-DIM-DECIDE",
+                                 f"dim-enter fired, quiet_since age={now - quiet_since:.3f}s "
+                                 f"silent_for={at.silent_for:.3f}s")
                 self._enter_pulse_fallback()
             elif (loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S
                     and now - self._manual_park_at >= AUTO_MANUAL_PARK_HOLD_S):
+                if self._pulse_fallback_active:
+                    _diag_record("AUDIO-DIM-DECIDE",
+                                 f"undim-exit fired, loud_since age={now - loud_since:.3f}s "
+                                 f"silent_for={at.silent_for:.3f}s")
                 self._exit_pulse_fallback(resumed=True)   # the music genuinely came back
             elif not self.silence_fallback_enabled:
                 self._exit_pulse_fallback(resumed=False)  # feature switched off — restore, no jump
@@ -12385,9 +12426,21 @@ STATE_CACHE_S = 0.25  # cap /state's recomputation rate to ~4Hz. The iPad polls 
                        # rebuilds a full per-light state dict (several O(lights) passes) on every
                        # one of those requests.
 
+DIAG_CACHE_S = 0.5     # /diag has no built-in caller-side throttling (unlike the iPad's /state
+                       # polling) — it's a manual debugging endpoint, so nothing stopped a repeat-
+                       # curl polling loop from re-serializing the WHOLE ring (up to 900 entries,
+                       # ~75 minutes) on every single call. Live-measured 2026-08-25: polling /diag
+                       # every 0.3-0.5s drove audio_skew from ~1s to 99s in about two minutes, then
+                       # it recovered on its own once the polling stopped — this endpoint was
+                       # capable of manufacturing the exact symptom it's meant to help diagnose.
+DIAG_DEFAULT_ENTRIES = 200  # default cap on entries serialized per call, same reasoning as the
+                       # cache above — most debugging only needs recent history; pass ?n=<count>
+                       # for more (still bounded by the ring's own 900-entry maxlen).
+
 def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     ui_file = Path(__file__).parent / "ui" / "index.html"
     _state_cache = {"t": 0.0, "body": None}
+    _diag_cache = {"t": 0.0, "body": None}
 
     class Handler(BaseHTTPRequestHandler):
         # Bound every blocking socket op (header readline + body rfile.read).
@@ -12464,17 +12517,28 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     self.end_headers()
                     self.wfile.write(body)
                 else:
+                    _now_d = time.monotonic()
+                    if (_diag_cache["body"] is not None
+                            and _now_d - _diag_cache["t"] < DIAG_CACHE_S):
+                        self._json_bytes(_diag_cache["body"])
+                        return
+                    n_match = re.search(r"[?&]n=(\d+)", self.path)
+                    n = min(int(n_match.group(1)), len(_DIAG_RING)) if n_match else DIAG_DEFAULT_ENTRIES
                     now = time.time()
                     with _DIAG_LOCK:
+                        ring_slice = list(_DIAG_RING)[-n:]
                         entries = [{"ago": round(now - e["ts"], 1), "kind": e["kind"],
-                                    "text": e["text"]} for e in reversed(_DIAG_RING)]
+                                    "text": e["text"]} for e in reversed(ring_slice)]
                     events = [e for e in entries
                               if e["kind"] in ("DROP", "RECOVER", "APLOG",
                                                "AUDIO-LOCK", "AUDIO-DROP", "AUDIO-ERR",
                                                "AUDIO-WARMUP")]
-                    self._json({"now": now, "sample_s": DIAG_SAMPLE_S,
+                    body = json.dumps({"now": now, "sample_s": DIAG_SAMPLE_S,
                                 "light_map": engine.light_map,
-                                "events": events, "entries": entries})
+                                "events": events, "entries": entries}).encode()
+                    _diag_cache["t"] = _now_d
+                    _diag_cache["body"] = body
+                    self._json_bytes(body)
             elif self.path == "/state":
                 _now_c = time.monotonic()
                 if (_state_cache["body"] is not None
