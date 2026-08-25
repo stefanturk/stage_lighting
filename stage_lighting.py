@@ -583,6 +583,14 @@ AUDIO_LOUD_DECAY_S = 6.0       # time constant of the "recent music level" envel
 AUDIO_SIGNAL_RECHECK_S = 30.0  # once no_signal has held this long, re-apply the mixer gain (and at
                                # 2x this, reopen the device) once each, in case the dongle's gain
                                # collapsed or the capture went deaf. See _capture_loop's self-heal.
+AUDIO_REOPEN_SETTLE_S = 0.75   # after (re)opening the capture device, ignore level readings for
+                               # this long before letting them register as "sound" for Auto Dim.
+                               # Live-confirmed 2026-08-24: the self-heal's "silent 60s, reopening"
+                               # path reliably produced a false loud reading right after reopening
+                               # (device init garbage / a mixer-gain-reapply pop, not real audio),
+                               # which repeatedly un-dimmed the stage in total silence every ~60s.
+                               # This never touches real audio — it only delays how soon a genuine
+                               # sound right after a reopen can register, by well under a second.
 AUDIO_LEVEL_LOG_S = 20.0       # AUDIO-LEVEL diag cadence (0 disables). The only window into what
                                # the mic is actually hearing — without it, "gain collapsed", "floor
                                # too high" and "capture reading zeros" are indistinguishable.
@@ -1939,7 +1947,17 @@ class AudioTempoDetector:
                 _diag_record("AUDIO-DROP", "capture stopped")
             self.no_signal = False
             self.audible = False
-            self.silent_for = 0.0
+            # Deliberately NOT resetting self.silent_for to 0.0 here. It used to be, on EVERY
+            # capture-loop restart including the routine "silent 60s+, reopening" self-heal —
+            # which handed Auto Dim's _beat_pulse_loop a fake "sound just happened" reading
+            # (silent_for==0.0, satisfying `sound = silent_for < AUDIO_DIM_SOUND_S`) every time
+            # the device reopened, even in total silence. Live-confirmed 2026-08-24: this alone
+            # explained a spurious dim-exit-resumed every ~60-90s, always right around a
+            # "reopening" log line, always with the SCENE line's own level snapshot at noise
+            # floor. A restart is not news about the room (same principle as heard_sound_ever
+            # below and the quiet_since/loud_since hold already applied elsewhere) — silent_for
+            # simply carries over whatever it already was; the capture loop's own first real
+            # read will correct it either way within one chunk.
             # The routine "silent 60s+, reopening the device" self-heal already proves the room
             # was quiet — it is not news, and must not erase that evidence. Only a genuine error
             # or a real device loss (the "device closed/unplugged" break) should force re-earning
@@ -2047,6 +2065,7 @@ class AudioTempoDetector:
             loud_ema = 0.0
             silence_started = None
             healed_gain = healed_reopen = False
+            settle_until = t0 + AUDIO_REOPEN_SETTLE_S   # see AUDIO_REOPEN_SETTLE_S / _capture_loop
 
             while self._enabled:
                 ready, _, _ = select.select([dsp], [], [], 0.5)
@@ -2116,8 +2135,12 @@ class AudioTempoDetector:
                 last_slew_wall = wall
 
                 peak = max(max(raw_buf), -min(raw_buf))
-                self._snare_level_raw = peak   # published for _capture_loop's silence gate
-                self._snare_level_t = wall
+                # Don't publish a fresh (re)open's own settle-window transient (see
+                # AUDIO_REOPEN_SETTLE_S) — the kick loop's combined silence check
+                # (using_ext_snare branch) would otherwise treat it as a real snare hit.
+                if wall >= settle_until:
+                    self._snare_level_raw = peak   # published for _capture_loop's silence gate
+                    self._snare_level_t = wall
                 loud_ema = max(float(peak),
                                loud_ema * (1.0 - (len(raw_buf) / capture_rate) / AUDIO_LOUD_DECAY_S))
                 gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
@@ -2230,7 +2253,16 @@ class AudioTempoDetector:
             last_slew_wall = t0
             samples_seen = 0
             last_confirmed = t0
-            last_sound_t = t0
+            # Carries self.silent_for (now held across a restart by _run, not reset to 0.0)
+            # forward instead of restarting the count at t0. Without this, EVERY capture-loop
+            # entry — including the routine self-heal reopen — recomputed silent_for as
+            # (~0 + this chunk's duration) the instant it processed its first chunk, silently
+            # undoing _run's own fix the moment real capture resumed: live-confirmed 2026-08-24,
+            # a spurious dim-exit-resumed still landed a few seconds after every reopen even
+            # after that fix, always at noise-floor level. On a genuine first boot self.silent_for
+            # is 0.0 (its __init__ default), so this is a no-op there.
+            last_sound_t = t0 - self.silent_for
+            settle_until = t0 + AUDIO_REOPEN_SETTLE_S   # see AUDIO_REOPEN_SETTLE_S
             last_quantum_apply = 0.0
             last_tempo_est = 0.0
             last_clock_log = t0
@@ -2601,6 +2633,14 @@ class AudioTempoDetector:
                 if (using_ext_snare and wall - self._snare_level_t < AUDIO_SNARE_LEVEL_STALE_S
                         and self._snare_level_raw > gate):
                     last_hit_end = len(buf)
+                # A freshly (re)opened device can produce one false-loud read before its buffer
+                # actually settles (device init garbage, or the mixer-gain-reapply pop that
+                # accompanies a self-heal reopen) — see AUDIO_REOPEN_SETTLE_S. Never let that
+                # count as "sound": self.level_raw/gate above still update normally so the UI
+                # shows whatever the mic actually read, but last_sound_t/heard_sound_ever/
+                # no_signal below must not react to it.
+                if wall < settle_until:
+                    last_hit_end = None
                 if last_hit_end is not None:
                     lvl_above += 1
                     last_sound_t = t0 + (samples_seen + last_hit_end) / rate
@@ -7514,6 +7554,18 @@ class SceneEngine:
                     and not self._pulse_fallback_active):
                 self._enter_pulse_fallback()
             manual_held_prev = manual_held
+            # Backstop for the "armed in place" branch of _enter_pulse_fallback (current is
+            # already Pulse/Off, so it sets the flag directly with no request_scene call for
+            # _set_scene_locked's own reconciliation to catch): if that flag is somehow True
+            # while _pulse_fallback_scene is None (its signature — a parked-over target scene
+            # is never None) AND self.current is no longer Pulse/Off, the premise it was armed
+            # on is stale and nothing will ever un-stick it on its own. Live-confirmed 2026-08-24
+            # (boot-time only, root cause not fully pinned down): silence_active stuck True with
+            # the scene sitting on the post-boot default, for the rest of a long quiet stretch,
+            # until an unrelated manual pick incidentally cleared it via _set_scene_locked.
+            if (self._pulse_fallback_active and self._pulse_fallback_scene is None
+                    and self.current not in ("pulse", "off")):
+                self._pulse_fallback_active = False
             # THREE states, not two. "Not quiet" is NOT the same claim as "sound came back", and
             # conflating them made the rig light itself up in a dead room every 60 seconds:
             #
