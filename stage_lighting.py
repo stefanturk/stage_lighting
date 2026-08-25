@@ -4962,6 +4962,21 @@ class SceneEngine:
         self._outgoing_thread = None
         self._outgoing_gen = -1
         self._outgoing_deadline = 0.0
+        self._outgoing_stop = None       # the outgoing generation's OWN stop Event — see
+                                  # _retire_outgoing/_start's _runner. self._stop is reassigned
+                                  # to a fresh Event on every _start(), so the moment a new scene
+                                  # starts, an outgoing crossfade thread's *live* `self._stop`
+                                  # lookups would silently start reading the WRONG (incoming)
+                                  # generation's Event — nothing would ever wake it early, and it
+                                  # could only notice it had been retired once its current
+                                  # wait() call happened to time out on its own (which, for a
+                                  # beat-quantized wait, can be hundreds of ms). Measured live
+                                  # 2026-08-25: every crossfade retire hit _retire_outgoing's own
+                                  # 0.15s join ceiling, because of exactly this — nothing was
+                                  # rendering during that whole window, which is the "one scene
+                                  # just freezes" symptom. Each thread now captures its OWN stop
+                                  # Event once, in thread-local storage, at start time (see
+                                  # _start), and _retire_outgoing signals THIS one directly.
         self._handoff_gen = -1          # the incoming gen a soft handoff was performed for
         self._reveal_claimed = set()    # slots the incoming scene has claimed this switch
         self._reveal_claimed_at = {}    # slot -> monotonic time of claim, for the blend window
@@ -5478,7 +5493,7 @@ class SceneEngine:
         prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
         dur = max(0.2, beats * self.tap.beat_seconds)
         t0 = time.monotonic()
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             frac = (time.monotonic() - t0) / dur
             if frac >= 1.0:
                 break
@@ -5490,8 +5505,8 @@ class SceneEngine:
                     int(pr + (tr - pr) * e),
                     int(pg + (tg - pg) * e),
                     int(pb + (tb - pb) * e))
-            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider)
-        if not self._stop.is_set() and self._is_current():
+            self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider)
+        if not self._tls.stop.is_set() and self._is_current():
             for i in bulb_idx:
                 self._set_light(i, *target[i])
 
@@ -5556,7 +5571,7 @@ class SceneEngine:
         build-up. Hold (to or from) is the ONLY thing that skips roll-outs."""
         if self._instant:
             return
-        self._stop.wait(step_t)
+        self._tls.stop.wait(step_t)
 
     def _cascade_plan(self, zone_len, base_step_beats):
         """Size-aware entry-cascade timing. Returns (step_beats, bulbs_per_step) for revealing
@@ -5660,7 +5675,7 @@ class SceneEngine:
         step_beats, k = self._cascade_plan(len(ordered), base_step_beats)
         step_t = max(0.03, step_beats * self.tap.beat_seconds)
         for s in range(0, len(ordered), k):
-            if self._stop.is_set():
+            if self._tls.stop.is_set():
                 return False
             for i in ordered[s:s + k]:
                 self._set_light(i, r, g, b)
@@ -5699,12 +5714,12 @@ class SceneEngine:
         sched.sort(key=lambda e: e[0])
         t0 = time.monotonic()
         for off, slot in sched:
-            if self._stop.is_set() or not self._is_current():
+            if self._tls.stop.is_set() or not self._is_current():
                 return
             dt = off - (time.monotonic() - t0)
             if dt > 0:
-                self._stop.wait(dt)
-                if self._stop.is_set() or not self._is_current():
+                self._tls.stop.wait(dt)
+                if self._tls.stop.is_set() or not self._is_current():
                     return
             self._set_slot(slot, *self.live_color)
         self._color_dirty = False
@@ -5713,7 +5728,7 @@ class SceneEngine:
         """Cascade lights on one-at-a-time, random L→R or R→L. Returns False if interrupted."""
         ordered = indices[::random.choice([1, -1])]
         for i in ordered:
-            if self._stop.is_set():
+            if self._tls.stop.is_set():
                 return False
             self._set_light(i, r, g, b)
             time.sleep(delay)
@@ -6917,7 +6932,7 @@ class SceneEngine:
             total = max(total, strip_t)
         sched.sort(key=lambda e: e[0])
         t0 = time.monotonic()
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             el = time.monotonic() - t0
             frac = min(1.0, el / total) if total > 0 else 1.0
             e = frac * frac * (3 - 2 * frac)         # smoothstep ease for the rest fade
@@ -6932,8 +6947,8 @@ class SceneEngine:
                               int(pg + (tg - pg) * e), int(pb + (tb - pb) * e), on=True)
             if frac >= 1.0 and nrev >= len(sched):
                 break
-            self._stop.wait(self._frame_dt())
-        if self._stop.is_set() or not self._is_current():
+            self._tls.stop.wait(self._frame_dt())
+        if self._tls.stop.is_set() or not self._is_current():
             return False
         for _, s in sched:                           # settle exactly on the target
             self._set_slot(s, r, g, b)
@@ -7038,7 +7053,7 @@ class SceneEngine:
         initial_speed = self.scene_speeds.get(self.current, 1)
         initial_phase_origin = self.phase_origin
         while time.time() < deadline:
-            if self._stop.is_set():
+            if self._tls.stop.is_set():
                 break
             if not self._is_current():
                 # Retired mid-wait (scene switch / outgoing-handoff cutoff). Without this, a
@@ -7052,7 +7067,7 @@ class SceneEngine:
                 break  # speed changed — apply on next iteration
             if self.phase_origin != initial_phase_origin:
                 break  # tap tempo changed — re-align on next iteration
-            self._stop.wait(min(0.05, deadline - time.time()))
+            self._tls.stop.wait(min(0.05, deadline - time.time()))
 
     # Beat Light ("Beat Light" toggle) — brightness-only flash on every beat, independent of
     # whichever scene thread is running. Composited via each driver's live .pulse_blend + a
@@ -8052,6 +8067,9 @@ class SceneEngine:
             self._outgoing_drift_amount = self.drift_amount
             self._outgoing_thread = self._thread
             self._outgoing_gen = self._gen
+            self._outgoing_stop = self._stop   # this generation's OWN Event, captured before
+                                  # _start() below reassigns self._stop for the incoming scene —
+                                  # see its declaration in __init__ and _retire_outgoing.
             self._thread = None       # handed off — _start()'s own _kill() below is a no-op
             self._handoff_gen = self._gen + 1   # the incoming gen _start() is about to create
         else:
@@ -8131,7 +8149,7 @@ class SceneEngine:
         elif name == "all":
             self._set_all_reliable(r, g, b)
             def _all_thread():
-                while not self._stop.is_set() and self._is_current():
+                while not self._tls.stop.is_set() and self._is_current():
                     self._repaint_or_sweep(list(range(self._n())),
                                            lambda: self._set_all(*self.live_color),
                                            step_mult=0.125)
@@ -8140,7 +8158,7 @@ class SceneEngine:
                     # at 1/8 beat) still added up to tens/hundreds of ms of dead latency before a
                     # pending color change (_color_dirty) was even noticed, which swamped the wash
                     # speedup below. Frame-rate polling picks it up within ~1 frame (~25-40ms).
-                    self._stop.wait(self._frame_dt())
+                    self._tls.stop.wait(self._frame_dt())
             self._start(_all_thread)
         elif name == "front":
             def _front_thread():
@@ -8160,9 +8178,9 @@ class SceneEngine:
                     return
                 if self.drift_amount > 0:
                     self._restart_drift()
-                while not self._stop.is_set() and self._is_current():
+                while not self._tls.stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
-                    if self._stop.is_set():
+                    if self._tls.stop.is_set():
                         return
                     self._repaint_or_sweep(front, lambda: self._set_indices(front, *self.live_color))
             self._start(_front_thread)
@@ -8182,9 +8200,9 @@ class SceneEngine:
                     return
                 if self.drift_amount > 0:
                     self._restart_drift()
-                while not self._stop.is_set() and self._is_current():
+                while not self._tls.stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
-                    if self._stop.is_set():
+                    if self._tls.stop.is_set():
                         return
                     self._repaint_or_sweep(back, lambda: self._set_indices(back, *self.live_color))
             self._start(_back_thread)
@@ -8200,9 +8218,9 @@ class SceneEngine:
                     return
                 if self.drift_amount > 0:
                     self._restart_drift()
-                while not self._stop.is_set() and self._is_current():
+                while not self._tls.stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
-                    if self._stop.is_set():
+                    if self._tls.stop.is_set():
                         return
                     self._repaint_or_sweep(left, lambda: self._set_indices(left, *self.live_color))
             self._start(_left_thread)
@@ -8218,9 +8236,9 @@ class SceneEngine:
                     return
                 if self.drift_amount > 0:
                     self._restart_drift()
-                while not self._stop.is_set() and self._is_current():
+                while not self._tls.stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
-                    if self._stop.is_set():
+                    if self._tls.stop.is_set():
                         return
                     self._repaint_or_sweep(right, lambda: self._set_indices(right, *self.live_color))
             self._start(_right_thread)
@@ -8245,9 +8263,9 @@ class SceneEngine:
                     return
                 if self.drift_amount > 0:
                     self._restart_drift()
-                while not self._stop.is_set() and self._is_current():
+                while not self._tls.stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
-                    if self._stop.is_set():
+                    if self._tls.stop.is_set():
                         return
                     self._repaint_or_sweep(center, lambda: self._set_indices(center, *self.live_color))
             self._start(_center_thread)
@@ -8270,9 +8288,9 @@ class SceneEngine:
                     return
                 if self.drift_amount > 0:
                     self._restart_drift()
-                while not self._stop.is_set() and self._is_current():
+                while not self._tls.stop.is_set() and self._is_current():
                     self._next_beat_wait(self.tap.beat_seconds)
-                    if self._stop.is_set():
+                    if self._tls.stop.is_set():
                         return
                     self._repaint_or_sweep(mid, lambda: self._set_indices(mid, *self.live_color))
             self._start(_mid_thread)
@@ -8326,7 +8344,7 @@ class SceneEngine:
                         if i not in cur_set:
                             self._set_cell(i, dr, dg, db, bool(dr or dg or db), force=True)
 
-                while not self._stop.is_set() and self._is_current():
+                while not self._tls.stop.is_set() and self._is_current():
                     spd = self.scene_speeds.get('everywhereallatonce', 2)
                     deadline = time.time() + self.tap.beat_seconds * self.SPEED_EVERYWHERE[spd]
 
@@ -8336,7 +8354,7 @@ class SceneEngine:
                     # flash instead of continuously drifting like Rainbow. The first
                     # EVERYWHERE_FLASH_S after a switch eases from the highlight flash down to
                     # that locked color (smoothstep) instead of snapping straight to it.
-                    while time.time() < deadline and not self._stop.is_set() and self._is_current():
+                    while time.time() < deadline and not self._tls.stop.is_set() and self._is_current():
                         since = time.time() - switch_t0
                         if since < EVERYWHERE_FLASH_S:
                             e = since / EVERYWHERE_FLASH_S
@@ -8348,9 +8366,9 @@ class SceneEngine:
                             pr, pg, pb = rv, gv, bv
                         for i in cur_set:
                             self._set_cell(i, pr, pg, pb)
-                        self._stop.wait(min(0.04, deadline - time.time()))
+                        self._tls.stop.wait(min(0.04, deadline - time.time()))
 
-                    if self._stop.is_set():
+                    if self._tls.stop.is_set():
                         return
 
                     # Switch immediately: advance to next step in cycle
@@ -8461,7 +8479,7 @@ class SceneEngine:
                     # slot every frame and the gate holds each one until the reveal reaches it.
                     wave_t = 0.0
                     prev_t = time.time()
-                    while not self._stop.is_set() and self._is_current():
+                    while not self._tls.stop.is_set() and self._is_current():
                         now = time.time()
                         dt = now - prev_t
                         speed = self.scene_speeds.get('ocean', 1)
@@ -8472,7 +8490,7 @@ class SceneEngine:
                         spread = 0.05 + self.drift_amount * 0.15
                         for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt).items():
                             self._set_slot(slot, *rgb)
-                        self._stop.wait(self._frame_dt())
+                        self._tls.stop.wait(self._frame_dt())
                     return
 
                 # 1–2 rows: back and front sample the same wave field at two fixed depth positions,
@@ -8509,7 +8527,7 @@ class SceneEngine:
                 # (same look as the old tier cascade here, now shared via SCENE_ENTRY).
                 wave_t = 0.0
                 prev_t = time.time()
-                while not self._stop.is_set() and self._is_current():
+                while not self._tls.stop.is_set() and self._is_current():
                     now = time.time()
                     dt = now - prev_t
                     speed = self.scene_speeds.get('ocean', 1)
@@ -8524,7 +8542,7 @@ class SceneEngine:
                     if back_slots is not None:
                         for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt).items():
                             self._set_slot(slot, *rgb)
-                    self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
+                    self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
         elif name == "pulse":
             self._start(lambda: self._pulse_loop(r, g, b))
@@ -9530,13 +9548,25 @@ class SceneEngine:
         t = self._outgoing_thread
         if t and t.is_alive():
             self._outgoing_deadline = 0.0   # _is_current() now rejects that generation
+            # Wake it up NOW instead of waiting for it to notice on its own. Previously this
+            # relied on the thread reaching its own next loop-top check, but that check only
+            # happens once its CURRENT self._stop.wait(...) call returns — and every scene loop
+            # body reads `self._stop` live, which _start() had already reassigned to the
+            # INCOMING scene's fresh Event by the time we get here. So the outgoing thread was
+            # actually blocked waiting on the WRONG Event (one nothing here ever sets) and could
+            # only exit once ITS OWN wait() timed out on its own — hundreds of ms for a
+            # beat-quantized wait. Live-measured 2026-08-25: this made the join below hit its
+            # ceiling on essentially every crossfade, with nothing rendering in the meantime —
+            # that dead window was misread as GIL scheduling pressure (see the file history of
+            # this timeout shrinking from 0.5s to 0.15s) rather than fixed at the source. Now
+            # each thread captures its own stop Event once at start time (self._tls.stop, see
+            # _start) and _set_scene_locked captures it again as self._outgoing_stop right
+            # before handing off — so THIS call reaches the exact Event the thread is actually
+            # sleeping on.
+            if self._outgoing_stop is not None:
+                self._outgoing_stop.set()
             t0 = time.monotonic()
-            # Short join, deliberately: with the deadline zeroed the thread WILL exit at its
-            # next timeslice, and any stray frame it paints first is swallowed by the incoming
-            # scene's entry gate (pre-reveal writes drop) or overpainted a frame later. Under
-            # GIL pressure the old 0.5s timeout was hit on EVERY rapid press (the zombie simply
-            # wasn't scheduled), and that wait was most of the ~800ms button latency measured
-            # on the rig — the price of a guarantee the generation logic already provides.
+            # Now genuinely just a safety-net join — the thread should already be exiting.
             t.join(timeout=0.15)
             dt = time.monotonic() - t0
             if dt > 0.1:
@@ -9550,6 +9580,7 @@ class SceneEngine:
                     where = " stuck at " + " < ".join(stack)
                 _diag_record("SCENE-T", f"retire join {dt*1000:.0f}ms{where}", to_disk=False)
         self._outgoing_thread = None
+        self._outgoing_stop = None
 
     def _is_current(self):
         """A scene loop is current while its captured generation matches _gen, OR it's the
@@ -9599,10 +9630,18 @@ class SceneEngine:
     def _start(self, fn):
         self._kill()
         self._stop = threading.Event()
+        stop_event = self._stop   # captured now, not re-read inside _runner — see _tls.stop below
         self._gen += 1
         gen = self._gen
         def _runner():
             self._tls.gen = gen
+            # This thread's OWN stop Event, captured once — never re-read from self._stop, which
+            # a LATER _start() call will reassign out from under a thread that's still running as
+            # an outgoing crossfade generation (see _outgoing_stop/_retire_outgoing for why that
+            # used to silently break early-wakeup). Every self._stop.wait()/.is_set() in scene
+            # loop bodies now goes through self._tls.stop instead, so each thread keeps listening
+            # to the Event it actually started with, for its whole life.
+            self._tls.stop = stop_event
             self._last_frame_t = time.monotonic()
             fn()   # a crash here is logged by threading.excepthook; the stall
                    # watchdog then auto-restarts the scene within STALL_S.
@@ -9694,7 +9733,7 @@ class SceneEngine:
         phase = 0.0
         prev_t = time.time()
         t0 = time.monotonic()
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             if self._color_dirty:
                 # A color change was otherwise invisible here: start_h was captured once at
                 # scene entry and never re-read, so a swatch press while Rainbow was running had
@@ -9731,7 +9770,7 @@ class SceneEngine:
                     self._set_slot(i, int(pr + (tr - pr) * e),
                                    int(pg + (tg - pg) * e), int(pb + (tb - pb) * e))
 
-            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider) — was hardcoded RAINBOW_STEP (~8 FPS)
+            self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider) — was hardcoded RAINBOW_STEP (~8 FPS)
 
     def _faded_complement(self, base, value=0.40):
         """The secondary (background) tint for split & checkers: the complement of `base`
@@ -9772,13 +9811,13 @@ class SceneEngine:
         sched.sort(key=lambda e: e[0])
         t0 = time.monotonic()
         for off, slot in sched:
-            if self._stop.is_set():
+            if self._tls.stop.is_set():
                 return False
             if not self._instant:
                 dt = off - (time.monotonic() - t0)
                 if dt > 0:
-                    self._stop.wait(dt)
-                    if self._stop.is_set():
+                    self._tls.stop.wait(dt)
+                    if self._tls.stop.is_set():
                         return False
             if slot_parity.get(slot, 0) == 0:
                 self._set_slot(slot, r, g, b)
@@ -9811,7 +9850,7 @@ class SceneEngine:
                 return
             phase = -1
             swap_t = time.time()
-            while not self._stop.is_set() and self._is_current():
+            while not self._tls.stop.is_set() and self._is_current():
                 speed = self.scene_speeds.get('checkers', 1)
                 beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
                 bi = self._beat_index(beat_s)
@@ -9831,7 +9870,7 @@ class SceneEngine:
                 frac = self._saw_frac(swap_t, beat_s, time.time())
                 for slot in comp:
                     self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
-                self._stop.wait(self._frame_dt())
+                self._tls.stop.wait(self._frame_dt())
             return
 
         # 1–2 row: even/odd slot positions alternate, strip segments counted individually.
@@ -9858,7 +9897,7 @@ class SceneEngine:
             return
         phase = -1
         swap_t = time.time()
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('checkers', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
             bi = self._beat_index(beat_s)
@@ -9874,7 +9913,7 @@ class SceneEngine:
             frac = self._saw_frac(swap_t, beat_s, time.time())
             for slot in comp:
                 self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)   # white caps at 70% (see multi-row note)
-            self._stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_dt())
 
     def _split_corner_track(self, prev=None):
         """A boustrophedon ("U-turn") track over the stage starting from a random corner.
@@ -9964,13 +10003,13 @@ class SceneEngine:
         sched.sort(key=lambda e: e[0])
         t0 = time.monotonic()
         for off, slot in sched:
-            if self._stop.is_set():
+            if self._tls.stop.is_set():
                 return
             if not self._instant:
                 dt = off - (time.monotonic() - t0)
                 if dt > 0:
-                    self._stop.wait(dt)
-                    if self._stop.is_set():
+                    self._tls.stop.wait(dt)
+                    if self._tls.stop.is_set():
                         return
             self._set_slot(slot, rv, gv, bv)
 
@@ -9978,7 +10017,7 @@ class SceneEngine:
         prev_cyc = pos_f % period
         prev_t = time.time()
 
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('split', 1)
             # Size-aware: the wave still advances one slot/step, but the step ticks at a faster beat
             # fraction on big rigs (power-of-2 tier) so a full ping-pong stays ~the same duration at
@@ -10037,7 +10076,7 @@ class SceneEngine:
                 else:
                     self._set_slot(light_idx, *bulb_sec.get(light_idx, sec))
 
-            self._stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_dt())
 
     def _pulse_loop(self, r, g, b):
         # Authored so that through a FULL-range brightness window (bri_min=0, bri_max=1) the lights
@@ -10076,9 +10115,13 @@ class SceneEngine:
                           for i in self._strip_indices}
             tr, tg, tb = target[0]
             fade_t0 = time.time()
+            my_stop = self._tls.stop   # this spawns its own raw thread below, which never runs
+                                  # through _start()'s _runner — thread-locals don't inherit
+                                  # across threads, so self._tls.stop would be unset there; close
+                                  # over this generation's Event explicitly instead.
 
             def _strip_entry_fade():
-                while not self._stop.is_set() and time.time() - fade_t0 < entry_dur:
+                while not my_stop.is_set() and time.time() - fade_t0 < entry_dur:
                     e = min(1.0, (time.time() - fade_t0) / entry_dur)
                     e = e * e * (3 - 2 * e)
                     for i, (pr, pg, pb) in strip_prev.items():
@@ -10091,10 +10134,10 @@ class SceneEngine:
         # takes to reach its steady loop — it bails on _stop / scene supersession, so an impatient
         # scene change still cuts straight through.
         self._crossfade_in(target, beats=self.PULSE_ENTRY_BEATS)
-        if self._stop.is_set():
+        if self._tls.stop.is_set():
             return
         prev_t = time.time()   # restart the clock after the fade so phase advances from 0 cleanly
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             now = time.time()
             speed = self.scene_speeds.get('pulse', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_PULSE[speed]
@@ -10124,7 +10167,7 @@ class SceneEngine:
             else:
                 for i in range(n):
                     self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
-            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
+            self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
     @staticmethod
     def _disperse(dots, L):
@@ -10317,7 +10360,7 @@ class SceneEngine:
                                      self.SPEED_CHASE[self.scene_speeds.get('chase', 1)])
         FLIP_PROB = 0.08   # per-beat chance a dot flips direction on its own (not just on collision)
         prev_t = time.monotonic()
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             now_m = time.monotonic()
             dt = now_m - prev_t
             prev_t = now_m
@@ -10407,7 +10450,7 @@ class SceneEngine:
                         d[2] = random.uniform(0.75, 1.25)
                     self._disperse(dots[ti], len(track))
             last_beat = bi
-            self._stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_dt())
 
     def _fireworks_loop(self, r, g, b):
         # A blast IGNITES at the dead center of each row and a shockwave races outward to both
@@ -10478,7 +10521,7 @@ class SceneEngine:
 
             phase = 0.0
             prev_t = time.time()
-            while not self._stop.is_set() and self._is_current():
+            while not self._tls.stop.is_set() and self._is_current():
                 now = time.time()
                 speed = self.scene_speeds.get('fireworks', 1)
                 spread_s = self.tap.beat_seconds * self.SPEED_EXPLODE[speed]
@@ -10521,7 +10564,7 @@ class SceneEngine:
                         rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                         self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
                 self._fireworks_strips(phase, wrapped)
-                self._stop.wait(self._frame_dt())
+                self._tls.stop.wait(self._frame_dt())
             return
 
         # Front/back as SLOT rows so a horizontal strip lengthens its row and the blast travels
@@ -10549,7 +10592,7 @@ class SceneEngine:
 
         phase = 0.0
         prev_t = time.time()
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             now = time.time()
             speed = self.scene_speeds.get('fireworks', 1)
             spread_s = self.tap.beat_seconds * self.SPEED_EXPLODE[speed]
@@ -10611,7 +10654,7 @@ class SceneEngine:
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                     self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
             self._fireworks_strips(phase, wrapped)
-            self._stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
+            self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
     # Strip comets during Fireworks — an EXTENSION of the bulb shockwave, not an independent pool.
     # Each blast launches ONE comet from the strip's first segment, flying toward the last —
@@ -10976,7 +11019,7 @@ class SceneEngine:
                     self._set_slot(slot, cr, cg, cb)
 
         prev_t = time.time()
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             hue_variance = SPARKLE_HUE_VARIANCE_BASE + self.drift_amount * (SPARKLE_HUE_VARIANCE_MAX - SPARKLE_HUE_VARIANCE_BASE)
             r, g, b = self._live_color_eased()
             m = max(r, g, b) or 1
@@ -10999,7 +11042,7 @@ class SceneEngine:
             tm = time.monotonic()
             for pool in strip_pools.values():
                 render_strip_lines(pool, tm, dt, cells_lo, cells_hi, spawn_rate, head_col)
-            self._stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_dt())
 
     @staticmethod
     def _flash_decay(elapsed, decay_s):
@@ -11087,7 +11130,7 @@ class SceneEngine:
         fade_dur = 0.0 if self._instant else max(1.0, 2.0 * self.tap.beat_seconds)
         t0 = time.monotonic()
 
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('aurora', 1)
             time_k = self.SPEED_AURORA[1] / max(1.0, self.SPEED_AURORA[speed])
             now = time.time()
@@ -11118,7 +11161,7 @@ class SceneEngine:
                     pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
                     self._set_slot(slot, int(pr + (tr - pr) * e),
                                    int(pg + (tg - pg) * e), int(pb + (tb - pb) * e))
-            self._stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_dt())
 
     def _mirror_loop(self, r, g, b):
         """Rings of brightness/color travel outward from each row's center toward its edges —
@@ -11144,7 +11187,7 @@ class SceneEngine:
         ANCHOR_HUE_RATE = 0.045  # hue units the BASE color rotates per full ripple cycle — successive
                                   # ripples carry a visibly different color, a full wheel every ~22 cycles
         t0 = time.time()
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('mirror', 1)
             cycle_s = self.SPEED_MIRROR[speed]
             t = (time.time() - t0) / cycle_s
@@ -11161,7 +11204,7 @@ class SceneEngine:
                     vv = max(0.05, min(1.0, v * (1.0 - RING_VAL_SPAN * 0.5 + RING_VAL_SPAN * ring)))
                     rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
                     self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
-            self._stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_dt())
 
     def _subdivide_loop(self, r, g, b):
         """A combo of the old per-row beat-subdivision idea with `shift`'s diagonal sliding
@@ -11227,7 +11270,7 @@ class SceneEngine:
         def smoothstep(x):
             return x * x * (3 - 2 * x)
 
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('subdivide', 1)
             beat_mult = self.SPEED_SUBDIVIDE[speed]
             edge_every_nth = EDGE_EVERY_NTH.get(speed, 3)
@@ -11287,7 +11330,7 @@ class SceneEngine:
                     bb = b0 + (b1 - b0) * mix
                     self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
 
-            self._stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_dt())
 
     def _heartbeat_loop(self, r, g, b):
         """A contiguous cluster of fixtures — roughly a fifth to a half of the line, size
@@ -11316,7 +11359,7 @@ class SceneEngine:
         cur_cluster = []
         cur_pos = random.randrange(len(live))
         t0 = time.monotonic()
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('heartbeat', 1)
             beat_s = max(0.05, self.tap.beat_seconds)
             stride_s = beat_s * HEARTBEAT_STRIDE_BEATS[speed]
@@ -11352,7 +11395,7 @@ class SceneEngine:
                     self._set_slot(slot, int(col[0]), int(col[1]), int(col[2]))
                 else:
                     self._set_slot(slot, int(floor_col[0]), int(floor_col[1]), int(floor_col[2]))
-            self._stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_dt())
 
     def _shift_loop(self, r, g, b):
         front = self._front()
@@ -11383,14 +11426,14 @@ class SceneEngine:
                             self._set_light(row[ci], rr if bright else dr, gg if bright else dg, bb if bright else db)
                     # Reveal col_k columns per beat-step so a wide grid doesn't crawl on entry.
                     if cascade and (ci % col_k == col_k - 1 or ci == C - 1):
-                        if self._stop.is_set():
+                        if self._tls.stop.is_set():
                             return False
                         self._entry_wait(col_step_t)
                 return True
 
             if not paint(0, cascade=True):
                 return
-            while not self._stop.is_set() and self._is_current():
+            while not self._tls.stop.is_set() and self._is_current():
                 speed = self.scene_speeds.get('shift', 1)
                 step += 1
                 dim_color = None
@@ -11413,7 +11456,7 @@ class SceneEngine:
             col_step_beats, col_k = self._cascade_plan(n_cols, self._rollout_step_beats())
             col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
             for s in range(0, n_cols, col_k):
-                if self._stop.is_set():
+                if self._tls.stop.is_set():
                     return
                 for ci in range(s, min(s + col_k, n_cols)):
                     bright = ci % 2 == 0
@@ -11422,7 +11465,7 @@ class SceneEngine:
                     if ci < len(back):
                         self._set_light(back[ci],  r if bright else dr, g if bright else dg, b if bright else db)
                 self._entry_wait(col_step_t)
-            while not self._stop.is_set() and self._is_current():
+            while not self._tls.stop.is_set() and self._is_current():
                 r, g, b = self.live_color
                 # Hold the OLD color on the dim band for one step after a mid-scene color change —
                 # see the matching comment in the multi-row paint() above.
@@ -11450,13 +11493,13 @@ class SceneEngine:
             col_step_beats, col_k = self._cascade_plan(n, self._rollout_step_beats())
             col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
             for s in range(0, n, col_k):
-                if self._stop.is_set():
+                if self._tls.stop.is_set():
                     return
                 for i in range(s, min(s + col_k, n)):
                     bright = i % 2 == 0
                     self._set_light(i, r if bright else dr, g if bright else dg, b if bright else db)
                 self._entry_wait(col_step_t)
-            while not self._stop.is_set() and self._is_current():
+            while not self._tls.stop.is_set() and self._is_current():
                 r, g, b = self.live_color
                 # Hold the OLD color on the dim band for one step after a mid-scene color change —
                 # see the matching comment in the multi-row paint() above.
@@ -11572,7 +11615,7 @@ class SceneEngine:
         # reveal gate — then the very first reshuffle/wrap (the whole stage has now been hit
         # once) hands off to the actual selected speed for ongoing motion.
         filling = not self._instant and pos < n_live
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
             changes_per_beat = self.SPEED_DISCO[3] * 2 if filling else self.SPEED_DISCO[self.scene_speeds.get('disco', 1)]
@@ -11618,11 +11661,11 @@ class SceneEngine:
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
                 cr, cg, cb = int(dr * 255), int(dg * 255), int(db * 255)
                 self._set_slot_env(slot, cr, cg, cb, self._saw_frac(slot_t0[slot], tau, now))
-            self._stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_dt())
 
     def _strobe_loop(self):
         on = True
-        while not self._stop.is_set() and self._is_current():
+        while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             speed = self.scene_speeds.get('strobe', 1)
             half = self.tap.beat_seconds * self.SPEED_STROBE[speed] / 2
@@ -11631,7 +11674,7 @@ class SceneEngine:
             else:
                 self._set_all_reliable(0, 0, 0, on=False)
             on = not on
-            self._stop.wait(max(0, half - 0.015))
+            self._tls.stop.wait(max(0, half - 0.015))
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 
