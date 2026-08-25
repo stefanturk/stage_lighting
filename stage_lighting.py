@@ -440,6 +440,16 @@ AUDIO_ODF_LOCKED_INTERVAL_S = 2.0  # ...and while locked, where it only polices 
 AUDIO_ODF_SETTLED_INTERVAL_S = 8.0 # ...and rarely once the lock is CONFIDENT, where it is just a
                                    # watchdog. Confidence collapses as soon as the reported tempo
                                    # starts moving, so this speeds itself back up when it matters.
+AUDIO_ODF_WARMUP_INTERVAL_S = 3.0  # floor on the above while a capture-backlog warm-up episode
+                                   # is active (see _capture_loop's warmup_active tracker): the
+                                   # autocorrelation is the single most expensive op in this loop
+                                   # and normally runs MOST OFTEN (every AUDIO_ODF_INTERVAL_S)
+                                   # exactly while unlocked — i.e. exactly when there is the least
+                                   # CPU/GIL margin to spare, which is what let a slow start feed
+                                   # its own backlog (2026-08-24 root-cause session). Backing off
+                                   # here only during a genuine warm-up (not merely "unlocked",
+                                   # which is the ordinary ~1-2s lock-hunt with no backlog problem)
+                                   # gives capture more room to actually catch up.
 # The band is the complement of the kick low-pass — `s - kick_lp`, which is a high-pass for one
 # subtraction and no new filter state, because the kick low-pass value is already computed every
 # sample. That matters: a second _BandFilter cost 826ns per decimated sample (45% of the whole DSP
@@ -2735,6 +2745,8 @@ class AudioTempoDetector:
                     est_every = AUDIO_ODF_SETTLED_INTERVAL_S
                 else:
                     est_every = AUDIO_ODF_LOCKED_INTERVAL_S
+                if self.warmup_active:
+                    est_every = max(est_every, AUDIO_ODF_WARMUP_INTERVAL_S)
                 if tempo_est.ready() and t_now - last_tempo_est >= est_every:
                     last_tempo_est = t_now
                     _busy_t0 = time.time()
@@ -7039,9 +7051,18 @@ class SceneEngine:
             self._auto_window_conf_n = 0
             self._auto_first_decision = True
             self._auto_current_group = group
-            self.request_scene(random.choice(candidates), reason="dim-exit-resumed")
+            # instant=True, same reasoning as _enter_pulse_fallback's dim-enter call: this must
+            # not sit in the shared beat-quantized pending_scene/_switch_timer slot. Un-dimming
+            # used to wait for the next measure boundary under whatever tap.beat_seconds
+            # happened to be AT THAT MOMENT — before a fresh lock, that's a stale/slow default
+            # period, so the actual scene change could lag the loud_since debounce by several
+            # seconds and only land once a real lock supplied a sane period. That made it look
+            # like tempo lock was gating the un-dim, when the only things that should are the
+            # level (loud_since/AUDIO_DIM_EXIT_S) and the Auto Dim switch itself (explicit user
+            # direction 2026-08-24: "no lock or auto scene is necessary").
+            self.request_scene(random.choice(candidates), reason="dim-exit-resumed", instant=True)
         else:
-            self.request_scene(restore, reason="dim-exit-restore")
+            self.request_scene(restore, reason="dim-exit-restore", instant=True)
 
     def _pulse_depth(self):
         """How far toward the flash peak this beat is allowed to travel, 0-1 — the confidence
@@ -7681,8 +7702,17 @@ class SceneEngine:
         # "outgoing" generation instead of hard-killing it, so it keeps animating whatever
         # slots the new scene hasn't revealed yet. Every other switch is an instant hard cut,
         # unchanged from before.
+        #
+        # Also excluded during a capture-backlog warm-up episode (Phase 2 of the CPU/backlog
+        # root-cause fix, 2026-08-24): running two generations side by side (this switch's
+        # thread join/spawn plus the outgoing thread's own retire-join, both GIL work) is
+        # exactly the kind of extra contention the capture thread can least afford while it's
+        # already behind — a warm-up episode's own SCENE-T lines showed a 151ms retire-join
+        # stall the same night. A plain hard cut costs less right when it matters most; the
+        # crossfade only affects how a switch LOOKS, never whether Auto Dim/Auto Scene work.
         handoff = (bool(self.SCENE_ENTRY.get(name)) and not instant and self._n_slots() > 1
-                   and self._thread is not None and self._thread.is_alive())
+                   and self._thread is not None and self._thread.is_alive()
+                   and not self.audio_tempo.warmup_active)
         if handoff:
             self._retire_outgoing()   # only one outgoing generation alive at a time
             # Freeze the color/drift the OUTGOING scene was actually using, before the
