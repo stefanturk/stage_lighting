@@ -622,6 +622,11 @@ AUDIO_DIM_REENTER_COOLDOWN_S = 4.0  # after a resume (see _exit_pulse_fallback(r
                                # _exit_pulse_fallback(resumed=True), which always picks a new scene
                                # (within the currently-earned category) and restarts the 16-bar
                                # confidence window, regardless of how long the park lasted.
+AUDIO_WARMUP_CLEAR_S = 3.0     # a capture-backlog "warm-up" episode (see _capture_loop) is only
+                               # declared OVER once backlog has read healthy continuously for
+                               # this long — a single good read right after a bad patch is not
+                               # evidence the episode ended, same reasoning as every other
+                               # debounce in this file.
 AUTO_MANUAL_PARK_HOLD_S = 10.0  # after the OPERATOR (not Auto Dim) manually picks Pulse or Off,
                                # Auto Dim's own undim (_exit_pulse_fallback(resumed=True)) is held
                                # off for this long even if the room is making plenty of noise —
@@ -694,6 +699,9 @@ AUDIO_SNARE_MIN_BEATS = 16     # beats of accumulation before any pattern is rep
 AUDIO_SNARE_WIN_S = 0.070      # +/- window around a beat the snare peak is taken from
 AUDIO_SNARE_HOLD_S = 2.0       # snare bins kept, must comfortably exceed AUDIO_SNARE_WIN_S
 AUDIO_SNARE_ODF_WEIGHT = 1.0   # scales snare peak into the kick ODF envelope (see ts_buf.append)
+AUDIO_SNARE_LEVEL_STALE_S = 1.0  # a snare-dongle peak older than this doesn't count toward the
+                               # kick device's silence gate — a wedged/dead snare thread must not
+                               # hold that gate open on a stale reading forever
 # Grid phase alignment. _BeatPLL.phase never used to leave the PLL — only the tempo crossed into
 # the engine — so Beat Light flashed at the right BPM with an arbitrary offset that never
 # converged. These bound how eagerly that offset is corrected: a grid that jitters every beat is
@@ -1706,6 +1714,8 @@ class AudioTempoDetector:
                                   # _capture_loop exactly like its own local snare_bins deque
         self._snare_merge_calls = 0   # /state debug: ts_buf.append ticks where using_ext_snare
         self._snare_merge_hits = 0    # and snare_bins was non-empty / where the snare peek won
+        self._snare_level_raw = 0     # raw broadband peak from the snare dongle's own chunk, so
+        self._snare_level_t = 0.0     # _capture_loop's silence gate can hear it too (see there)
         self._snare_lag_max_chunks = None   # learned backlog threshold, snare dongle's own
         self._pll = None          # live _BeatPLL while capturing — see _capture_loop/hint_from_tap
         self._tap_confirm_t = 0.0 # wall time of the last manual-tap seed — see hint_from_tap
@@ -1733,6 +1743,20 @@ class AudioTempoDetector:
         self.confidence = 0.0     # 0-1, mirrors pll.confidence — see _BeatPLL.confidence
         self._snare = None        # live _SnarePattern while capturing
         self._lag_max_chunks = None   # learned capture-backlog threshold; see _capture_loop
+        self.warmup_active = False    # capture is currently behind enough to be shedding —
+                                  # see _capture_loop's episode tracker, near backlog_s/shed_s
+        self.warmup_started_at = None
+        self.last_warmup_s = 0.0      # duration of the most recently COMPLETED episode
+        self.shed_rate_sps = 0.0      # seconds shed per second of episode, current/last episode
+        self.warmup_flaps = 0         # Auto Dim enter/exit count during the current episode —
+                                  # incremented by SceneEngine (see _beat_pulse_loop), read here
+        self._warmup_shed_at_start = 0.0
+        self._warmup_last_behind_wall = 0.0
+        self._capture_busy_s = 0.0    # wall time actually spent doing DSP work this AUDIO-CLOCK
+                                  # window, vs. just being descheduled — see the cpu% comment at
+                                  # the AUDIO-CLOCK log site: process-wide cpu% can't tell "this
+                                  # thread is genuinely busy" from "this thread isn't scheduled,"
+                                  # and thread_time() isn't available on the router's Python.
 
     @property
     def snare_period(self):
@@ -2069,6 +2093,8 @@ class AudioTempoDetector:
                 last_slew_wall = wall
 
                 peak = max(max(raw_buf), -min(raw_buf))
+                self._snare_level_raw = peak   # published for _capture_loop's silence gate
+                self._snare_level_t = wall
                 loud_ema = max(float(peak),
                                loud_ema * (1.0 - (len(raw_buf) / capture_rate) / AUDIO_LOUD_DECAY_S))
                 gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
@@ -2208,6 +2234,12 @@ class AudioTempoDetector:
             clock_samples0 = 0
             clock_skew_max = 0.0
             clock_resyncs = 0
+            # Wall time actually spent doing DSP work (per-sample chain + the periodic
+            # autocorrelation) this AUDIO-CLOCK window, vs. process-wide cpu% which can't
+            # separate "this thread is genuinely busy" from "this thread isn't scheduled" —
+            # the router's Python has no thread_time() to do that split directly (see the
+            # AUDIO-CLOCK cpu% comment below).
+            capture_busy_accum = 0.0
             chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
             # Backlog thresholds in CHUNKS, derived from the rate the driver actually granted and
             # the chunk size actually read — never from the nominal constants, which is the same
@@ -2344,6 +2376,15 @@ class AudioTempoDetector:
                     samples_seen += gone_frames // decim
                     carry = array.array("h")
                     snare_last = b"\x00\x00"
+                    # The discarded audio may well have held a hit that would have refreshed
+                    # last_sound_t -- silent_for = t_now - last_sound_t, and t_now keeps advancing
+                    # with the wall clock regardless of what got dropped, so leaving last_sound_t
+                    # alone here quietly counts every shed second as evidence the room went quiet.
+                    # It didn't; the detector just never saw it. Same "detector knows nothing"
+                    # principle Auto Dim already applies to a capture restart (see _beat_pulse_loop)
+                    # -- advance last_sound_t by exactly what was dropped so silent_for HOLDS at
+                    # whatever it already was across the gap, instead of growing through it.
+                    last_sound_t += gone_frames / capture_rate
                     lag_dropped_s += gone_frames / capture_rate
                     lag_events += 1
                     if time.time() - lag_logged_t > AUDIO_CAPTURE_LAG_LOG_S:
@@ -2353,6 +2394,35 @@ class AudioTempoDetector:
                                      f"({lag_dropped_s:.1f}s total over {lag_events} events)")
                 self.backlog_s = len(pending) * chunk_s   # /state: how far behind this read found us
                 self.shed_s = lag_dropped_s               # /state: total audio dropped to catch up
+
+                # Warm-up episode tracker. "Behind" is set at HALF the shed ceiling
+                # (lag_max_chunks) so an episode starts before anything is actually being
+                # dropped yet — a future throttle (Phase 2) can react to "getting behind"
+                # without waiting for the first real shed. Ending an episode needs a
+                # SUSTAINED good read (AUDIO_WARMUP_CLEAR_S), not one lucky chunk, same
+                # debounce discipline as everything else silence-adjacent in this file.
+                now_wu = time.time()
+                behind_now = bool(lag_max_chunks) and self.backlog_s > chunk_s * max(1, lag_max_chunks // 2)
+                if behind_now:
+                    if not self.warmup_active:
+                        self.warmup_active = True
+                        self.warmup_started_at = now_wu
+                        self._warmup_shed_at_start = self.shed_s
+                        self.warmup_flaps = 0
+                    self._warmup_last_behind_wall = now_wu
+                elif (self.warmup_active
+                        and now_wu - self._warmup_last_behind_wall > AUDIO_WARMUP_CLEAR_S):
+                    dur = now_wu - self.warmup_started_at
+                    shed_amt = self.shed_s - self._warmup_shed_at_start
+                    self.last_warmup_s = dur
+                    self.shed_rate_sps = shed_amt / dur if dur > 0 else 0.0
+                    _diag_record("AUDIO-WARMUP",
+                                 f"{dur:.1f}s, shed {shed_amt:.2f}s "
+                                 f"({self.shed_rate_sps:.3f}s/s), {self.warmup_flaps} "
+                                 f"Auto Dim flap(s)")
+                    self.warmup_active = False
+                    self.warmup_started_at = None
+
                 raw = b"".join(pending) if len(pending) > 1 else pending[0]
                 # -----------------------------------------------------------------------------
 
@@ -2461,6 +2531,15 @@ class AudioTempoDetector:
                 # studio and live volumes differ by more than any fixed floor could span.
                 chunk_dt = len(buf) / rate
                 peak = max(max(buf), -min(buf)) if buf else 0
+                # A dedicated snare dongle hears a different part of the kit (see _capture_loop's
+                # using_ext_snare setup below) — a real kit can be loud on one dongle and near-
+                # floor on the other from one beat to the next (toms, rims, hats panned toward
+                # whichever mic), so "is anything happening" has to listen to both, not just the
+                # kick device. AUDIO_SNARE_LEVEL_STALE_S guards against a wedged/dead snare thread
+                # silently keeping this gate open forever on a stale peak.
+                if (using_ext_snare
+                        and wall - self._snare_level_t < AUDIO_SNARE_LEVEL_STALE_S):
+                    peak = max(peak, self._snare_level_raw)
                 loud_ema = max(float(peak), loud_ema * (1.0 - chunk_dt / AUDIO_LOUD_DECAY_S))
                 gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
                 self.level = peak / 32767.0
@@ -2503,6 +2582,7 @@ class AudioTempoDetector:
                 # it should never be waiting on it.
                 self.silent_for = (t0 + (samples_seen + len(buf)) / rate) - last_sound_t
 
+                _busy_t0 = time.time()
                 for s in buf:
                     t = t0 + samples_seen / rate
                     samples_seen += 1
@@ -2577,6 +2657,7 @@ class AudioTempoDetector:
                         hv = high_filt.process(s)
                         if high_onset.process(hv, t):
                             quantum_est.add(t)
+                capture_busy_accum += time.time() - _busy_t0
 
                 # Per-chunk, not per-sample: these are all coarse (seconds-scale) timeouts, and at
                 # 8kHz the old per-sample versions ran ~8000x more often than they could ever
@@ -2643,7 +2724,9 @@ class AudioTempoDetector:
                     est_every = AUDIO_ODF_LOCKED_INTERVAL_S
                 if tempo_est.ready() and t_now - last_tempo_est >= est_every:
                     last_tempo_est = t_now
+                    _busy_t0 = time.time()
                     est_p = tempo_est.estimate()
+                    capture_busy_accum += time.time() - _busy_t0
                     pll.apply_tempo_estimate(est_p)
                     # Hearing the tempo IS confirmation of it. Off the wire the kick detector
                     # misses runs of beats — fills, quiet bars, a hat-heavy passage — and six
@@ -2784,19 +2867,26 @@ class AudioTempoDetector:
                     # realtime<1.0 means samples are arriving/being processed slower than real
                     # time (driver overruns or a CPU-bound loop) — that shortfall is exactly what
                     # the slew above absorbs. cpu% is the WHOLE process (3.6 has no thread_time),
-                    # so it includes the light-driver threads, not just this loop.
+                    # so it includes the light-driver threads, not just this loop. busy% is this
+                    # thread's OWN wall-clock time spent inside the per-sample chain plus the
+                    # periodic estimate() call, this window — the split cpu% can't give: low
+                    # busy% with a bad realtime%/lag means this thread is ready but not being
+                    # SCHEDULED (GIL/other threads), not that its own work got expensive.
+                    self._capture_busy_s = capture_busy_accum / span * 100.0
                     _diag_record("AUDIO-CLOCK",
                                  f"rate={rate:.0f} skew={skew:+.3f}s lo={skew_lo:+.3f}s "
                                  f"realtime={(samples_seen / rate) / max(1e-6, wall - t_start):.3f}x "
                                  f"win={((samples_seen - clock_samples0) / rate) / span:.3f}x "
                                  f"skewmax={clock_skew_max:.3f}s resync={clock_resyncs} "
                                  f"lag={lag_dropped_s:.2f}s/{lag_events} "
-                                 f"cpu={(cpu1 - cpu0) / span * 100:.0f}%")
+                                 f"cpu={(cpu1 - cpu0) / span * 100:.0f}% "
+                                 f"busy={self._capture_busy_s:.0f}%")
                     last_clock_log = wall
                     cpu0 = cpu1
                     clock_samples0 = samples_seen
                     clock_skew_max = 0.0
                     clock_resyncs = 0
+                    capture_busy_accum = 0.0
 
                     # Per-window like the rest of this line: "did we fall behind during THIS
                     # minute" is the actionable question. A cumulative total would average away a
@@ -7504,8 +7594,20 @@ class SceneEngine:
         # class of "why did it jump?" bugs (Auto Dim, the auto-cycler, a stall restart) can only
         # be told apart by WHO called. Cheap: one line per change, and scene changes are rare.
         if name != self.current:
+            # Auto Dim flaps used to be legible only by correlating this line's timestamp
+            # against a separately-polled /state snapshot (done externally all night on
+            # 2026-08-24) — attach the audio state AT THE MOMENT of the flap instead, so
+            # /diag alone answers "why did it flap right then." Also counts the flap toward
+            # the current warm-up episode, if one is running (see _capture_loop).
+            snap = ""
+            if reason in ("dim-enter", "dim-exit-resumed", "dim-exit-restore"):
+                at = self.audio_tempo
+                snap = (f" [silent_for={at.silent_for:.2f} level={at.level_raw:.0f} "
+                        f"backlog={at.backlog_s:.2f} shed={at.shed_s:.2f}]")
+                if at.warmup_active:
+                    at.warmup_flaps += 1
             _diag_record("SCENE", f"{self.current} -> {name} ({reason})"
-                                  + (" instant" if instant else ""))
+                                  + (" instant" if instant else "") + snap)
         # Live crossfade rollout: switching into a SCENE_ENTRY scene (not instant, >1 slot —
         # same eligibility as the reveal gate below) keeps the CURRENT thread alive as the
         # "outgoing" generation instead of hard-killing it, so it keeps animating whatever
@@ -12190,7 +12292,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                     "text": e["text"]} for e in reversed(_DIAG_RING)]
                     events = [e for e in entries
                               if e["kind"] in ("DROP", "RECOVER", "APLOG",
-                                               "AUDIO-LOCK", "AUDIO-DROP", "AUDIO-ERR")]
+                                               "AUDIO-LOCK", "AUDIO-DROP", "AUDIO-ERR",
+                                               "AUDIO-WARMUP")]
                     self._json({"now": now, "sample_s": DIAG_SAMPLE_S,
                                 "light_map": engine.light_map,
                                 "events": events, "entries": entries})
@@ -12229,6 +12332,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "audio_skew_lo": round(getattr(engine.audio_tempo, "clock_skew_lo", 0.0), 3),
                     "audio_backlog_s": round(getattr(engine.audio_tempo, "backlog_s", 0.0), 3),
                     "audio_shed_s": round(getattr(engine.audio_tempo, "shed_s", 0.0), 2),
+                    # Warm-up episode tracking (see _capture_loop) — was reconstructed by
+                    # hand from external polling scripts all night on 2026-08-24; now permanent.
+                    "audio_warmup_active": bool(getattr(engine.audio_tempo, "warmup_active", False)),
+                    "audio_last_warmup_s": round(getattr(engine.audio_tempo, "last_warmup_s", 0.0), 1),
+                    "audio_shed_rate_sps": round(getattr(engine.audio_tempo, "shed_rate_sps", 0.0), 3),
+                    "audio_warmup_flaps": getattr(engine.audio_tempo, "warmup_flaps", 0),
+                    "audio_capture_busy_pct": round(getattr(engine.audio_tempo, "_capture_busy_s", 0.0), 0),
                     "audio_snare_merge_calls": getattr(engine.audio_tempo, "_snare_merge_calls", 0),
                     "audio_snare_merge_hits": getattr(engine.audio_tempo, "_snare_merge_hits", 0),
                     "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
