@@ -6977,15 +6977,22 @@ class SceneEngine:
             self._pulse_fallback_entered_at = None
             self._pulse_fallback_active = False
             return
-        if not restore and (not resumed or not self.auto_on):
-            # The operator's own Pulse/Off (see _enter_pulse_fallback). There is nothing to
-            # restore, and the wake-up is Auto Scene's to make — re-checked here, not just at
-            # arming time. Crucially, do NOT clear _pulse_fallback_active here: this is "not
-            # ready to act yet" (Auto Scene is off, or this was a non-musical exit), not "done
-            # acting" — clearing it here used to permanently strand the rig on Off/Pulse the
-            # first time the room got loud while auto_on was False, since nothing would ever
-            # call this again with the flag already wiped. Stay armed so a later tick (once
-            # auto_on comes back on, or a real resumed=True fires) can still act.
+        if not restore and not resumed:
+            # The operator's own Pulse/Off (see _enter_pulse_fallback), and this was a non-
+            # musical exit (Auto Dim itself switched off) with nothing to restore into.
+            # Crucially, do NOT clear _pulse_fallback_active here: this is "not ready to act
+            # yet," not "done acting" — clearing it here used to permanently strand the rig on
+            # Off/Pulse the first time the room got loud, since nothing would ever call this
+            # again with the flag already wiped. Stay armed so a later tick (a real
+            # resumed=True) can still act.
+            #
+            # Auto Dim's own wake-up is NOT gated on auto_on (Auto Scene) any more — that
+            # coupling meant turning Auto Scene off silently disabled Auto Dim's ability to
+            # ever leave a Pulse/Off it parked itself on, however loud the room got. Auto Dim
+            # is a distinct feature from Auto Scene and must be able to wake itself up on its
+            # own; below, `self.auto_on` still gates ONLY what Auto Scene's own machinery does
+            # in response (the color pick, and which pool a scene is chosen from) — Auto Scene
+            # controls its own wake-up behavior, it does not gate whether one happens at all.
             return
         # Committing to the exit now.
         self._pulse_fallback_scene = None
@@ -7399,6 +7406,7 @@ class SceneEngine:
         # boot whether or not Auto Tap is driving the tempo, so Auto Dim works with Auto Tap off.
         quiet_since = None
         loud_since = None
+        manual_held_prev = False  # tracks the manual-park-hold (red) edge — see below
         # Upcoming beat index "soft" style's pre-rise has already fired for — armed once per
         # beat so a few poll ticks landing inside the rise window don't restart it.
         soft_rise_armed_bi = None
@@ -7432,6 +7440,22 @@ class SceneEngine:
             # silence is separate and fast — see audio_tempo.audible in _pulse_stride.
             now = time.time()
             at = self.audio_tempo
+            # Manual-park-hold (red) -> armed (green) is a DETERMINISTIC edge, not a race with
+            # the quiet debounce below. User-specified behavior (2026-08-24): the moment the
+            # AUTO_MANUAL_PARK_HOLD_S countdown ends, if the operator is still sitting on their
+            # own Pulse/Off pick, it must go green right then — not depend on separately
+            # winning the ordinary quiet_since/AUDIO_DIM_ENTER_S race afterward, which could
+            # leave it looking permanently unarmed (measured live: stuck purple indefinitely,
+            # even once playing resumed, because nothing was ever armed to exit). If the
+            # operator has since picked a different scene, this is skipped and it correctly
+            # stays unarmed for that scene — this is the ONLY new mechanism; the ordinary
+            # quiet-triggered arming path below is unchanged and can still arm it early.
+            manual_held = (now - self._manual_park_at) < AUTO_MANUAL_PARK_HOLD_S
+            if (manual_held_prev and not manual_held
+                    and self.current in ("pulse", "off")
+                    and not self._pulse_fallback_active):
+                self._enter_pulse_fallback()
+            manual_held_prev = manual_held
             # THREE states, not two. "Not quiet" is NOT the same claim as "sound came back", and
             # conflating them made the rig light itself up in a dead room every 60 seconds:
             #
@@ -7475,7 +7499,11 @@ class SceneEngine:
             if ((self.silence_fallback_enabled or self.current == "pulse")
                     and quiet_since is not None
                     and now - quiet_since >= AUDIO_DIM_ENTER_S
-                    and now - self._dim_resumed_t >= AUDIO_DIM_REENTER_COOLDOWN_S):
+                    and now - self._dim_resumed_t >= AUDIO_DIM_REENTER_COOLDOWN_S
+                    # Any manual pick (not just Pulse/Off — see request_scene) buys
+                    # AUTO_MANUAL_PARK_HOLD_S of protection from being yanked straight back
+                    # into Pulse by an already-in-progress quiet_since debounce.
+                    and now - self._manual_park_at >= AUTO_MANUAL_PARK_HOLD_S):
                 self._enter_pulse_fallback()
             elif (loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S
                     and now - self._manual_park_at >= AUTO_MANUAL_PARK_HOLD_S):
@@ -8143,11 +8171,15 @@ class SceneEngine:
                 _diag_record("SCENE", f"async switch failed: {type(e).__name__}: {e}")
 
     def request_scene(self, name, instant=False, reason="?"):
-        # The operator deliberately parked here themselves — hold off Auto Dim's own undim for
-        # AUTO_MANUAL_PARK_HOLD_S (see _beat_pulse_loop) so picking Pulse/Off isn't immediately
-        # reversed by the room simply still making noise. Only a genuine manual pick counts
-        # (reason == "user"), not the dim machinery's own internal request_scene("pulse", ...).
-        if reason == "user" and name in ("pulse", "off"):
+        # ANY manual pick (not just Pulse/Off) buys a grace window against Auto Dim — holding
+        # off both its own undim (see the Pulse/Off case in _exit_pulse_fallback) AND, via the
+        # same timestamp, its ENTRY into Pulse in the first place (see _beat_pulse_loop's
+        # entry condition). Without this, picking any other scene during a quiet room could get
+        # yanked straight back to Pulse the moment quiet_since finished its ordinary debounce —
+        # the operator just acted, and that is exactly as strong a signal as picking Pulse/Off
+        # itself. Only a genuine manual pick counts (reason == "user"), not the dim machinery's
+        # own internal request_scene("pulse", ...).
+        if reason == "user":
             self._manual_park_at = time.time()
         # A hold/preview (instant) snaps immediately with no roll-out and ignores beat-sync
         # quantization — the preview must appear the instant you press and vanish the instant
@@ -12562,6 +12594,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if on != engine.silence_fallback_enabled:
                     engine.silence_fallback_enabled = on
                     save_settings_keys(silence_fallback_enabled=on)
+                    if on:
+                        # Explicitly turning Auto Dim ON is exactly as strong an override as
+                        # picking Pulse/Off itself — it must not sit blocked behind a manual-
+                        # pick grace window left over from whatever scene the operator was
+                        # just on (see request_scene's broadened _manual_park_at stamping).
+                        # Not scoped to current in (pulse, off): on ANY other scene, if the
+                        # room is already quiet, this clears the only remaining obstruction so
+                        # _beat_pulse_loop's ordinary quiet_since/AUDIO_DIM_ENTER_S entry check
+                        # can fire on its very next pass instead of waiting out a stale hold.
+                        engine._manual_park_at = 0.0
                 self._json({"silence_fallback_enabled": engine.silence_fallback_enabled})
             elif self.path == "/color":
                 length = int(self.headers.get("Content-Length", 0))
