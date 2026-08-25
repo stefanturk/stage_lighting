@@ -2589,6 +2589,18 @@ class AudioTempoDetector:
                     seg = buf[wi:wi + win]
                     if max(seg) > gate or -min(seg) > gate:
                         last_hit_end = wi + len(seg)
+                # The scan above only ever looks at buf — this device's OWN raw samples — so a
+                # hit that registered mainly on the snare dongle (folded into `peak`/self.level_raw
+                # above via the max() at the top of this block, which is what the operator actually
+                # SEES) never reset last_sound_t: the number shown could be well above gate while
+                # this device's own buffer stayed quiet, and Auto Dim would just never un-dim.
+                # Live-reported 2026-08-24: "I still see higher number and no un-dim." We don't
+                # know exactly when inside the last second the snare fired (only that it was
+                # recent enough to pass AUDIO_SNARE_LEVEL_STALE_S), so treat it as "just now" —
+                # the end of this batch — same coarseness that timestamp already carries.
+                if (using_ext_snare and wall - self._snare_level_t < AUDIO_SNARE_LEVEL_STALE_S
+                        and self._snare_level_raw > gate):
+                    last_hit_end = len(buf)
                 if last_hit_end is not None:
                     lvl_above += 1
                     last_sound_t = t0 + (samples_seen + last_hit_end) / rate
