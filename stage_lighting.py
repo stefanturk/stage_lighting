@@ -13231,7 +13231,24 @@ def main():
             if _attempt_connect():
                 # Boot straight into Disco and stay there (also overrides the Govee firmware
                 # power-on BRIGHT WHITE default on the newly-connected real bulbs).
-                engine.set_scene("disco", reason="boot")
+                #
+                # reason="user" (not "boot") and the manual-park stamp below: without these,
+                # this first-ever scene was IMMUNE to Auto Dim — a totally silent room right
+                # after boot would arm (indicator green) but never actually pull the stage to
+                # Pulse, because nothing had ever bought this pick the same 10s manual-park
+                # grace window a real button press gets, so nothing was scheduled to expire and
+                # trigger the deterministic manual_held_prev edge in _beat_pulse_loop. Explicit
+                # user request 2026-08-24: boot's Disco should behave exactly like a manual
+                # Disco press — arm immediately, then the ordinary 10s window plays out and
+                # (if still quiet) pulls the stage into Pulse with the indicator going green,
+                # same as pressing Disco by hand would.
+                # Stamped BEFORE the switch, not after: _beat_pulse_loop runs on its own thread
+                # from boot and could otherwise observe current=="disco" for a moment with the
+                # park guard not yet in place (quiet_since may already be seconds old by the time
+                # this runs), entering Pulse immediately instead of after the intended 10s window
+                # — live-caught 2026-08-24, the very race this fix exists to close.
+                engine._manual_park_at = time.time()
+                engine.set_scene("disco", reason="user")
                 return
 
             # No bulbs at boot. Do NOT give up to a permanent sim mode — after a
