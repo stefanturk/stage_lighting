@@ -11,10 +11,13 @@ import array
 import audioop
 import base64
 import colorsys
+import ctypes
 import json
 import math
+import multiprocessing
 import operator
 import os
+import queue
 import random
 import re
 import select
@@ -25,6 +28,7 @@ import sys
 import threading
 import traceback
 import time
+from multiprocessing import sharedctypes as mp_sharedctypes
 try:
     import webbrowser
 except ImportError:
@@ -1704,65 +1708,334 @@ class _BeatPLL:
             self.period += gain * (hinted - self.period)
 
 
-class AudioTempoDetector:
-    """Background thread: captures mono audio from /dev/dsp, runs it through kick/high-band onset
-    detection and a phase-locked beat clock, and forwards grid-confirmed ticks into the shared
-    TapTempo/engine phase pipeline (tap.set_external_bpm + engine._rephase_on_tempo_change — the
-    same call the manual /tap endpoint makes) so every scene reading tap.beat_seconds needs no
-    changes.
+class _AudioShared(ctypes.Structure):
+    """Fields _AudioCaptureWorker publishes from its own OS process and AudioTempoDetector's
+    properties read from the main process — see the multiprocessing design note above
+    AudioTempoDetector. Plain ctypes, no lock: every field here was already read/written without
+    synchronization when this was one thread among several sharing the GIL (a torn read of a
+    double/bool on a 32-bit MIPS is not a new risk this refactor introduces), so a
+    mp_sharedctypes.RawValue costs nothing extra over that and avoids a lock per field access
+    on the router's slowest resource. pll_period/pll_bpm/confirm_count exist only to carry the
+    tempo-confirm and beat-align events across the process boundary — see _beat_pulse_loop."""
+    _fields_ = [
+        ("locked", ctypes.c_bool),
+        ("no_signal", ctypes.c_bool),
+        ("audible", ctypes.c_bool),
+        ("silent_for", ctypes.c_double),
+        ("level", ctypes.c_double),
+        ("level_raw", ctypes.c_double),
+        ("gate", ctypes.c_double),
+        ("confidence", ctypes.c_double),
+        ("backlog_s", ctypes.c_double),
+        ("shed_s", ctypes.c_double),
+        ("warmup_active", ctypes.c_bool),
+        ("last_warmup_s", ctypes.c_double),
+        ("shed_rate_sps", ctypes.c_double),
+        ("warmup_flaps", ctypes.c_int),
+        ("clock_skew", ctypes.c_double),
+        ("clock_skew_lo", ctypes.c_double),
+        ("capture_busy_s", ctypes.c_double),
+        ("snare_merge_calls", ctypes.c_int),
+        ("snare_merge_hits", ctypes.c_int),
+        ("snare_period", ctypes.c_int),
+        ("snare_contrast", ctypes.c_double),
+        ("snare_slot", ctypes.c_int),
+        ("snare_has_anchor", ctypes.c_bool),
+        ("snare_anchor_t", ctypes.c_double),
+        ("pll_period", ctypes.c_double),
+        ("pll_bpm", ctypes.c_double),
+        ("confirm_count", ctypes.c_ulong),
+    ]
 
-    Listening runs CONTINUOUSLY from startup, regardless of engine.tempo_source; only the output
-    is gated on tempo_source == "audio" (see _capture_loop). That way flipping Auto Tap on adopts
-    a lock the detector has already had for the whole song (adopt_now) instead of bootstrapping
-    from cold every time."""
+
+class AudioTempoDetector:
+    """Main-process handle for the audio capture subsystem, which runs in its own OS process
+    (see _audio_capture_entry/_AudioCaptureWorker below) instead of a thread — this is what gets
+    it off the GIL the render/HTTP threads share, so a busy scene-render or a /diag poll can no
+    longer stall the audio clock (see [[auto-dim-latency-is-cpu-contention-not-timers]] and
+    [[router-is-4-core-multiprocessing-plan]] in memory for why this exists). Every property here
+    reads straight from shared memory (_AudioShared, no lock — see its docstring), so a read from
+    SceneEngine or the /state handler costs about what a plain attribute read used to.
+
+    reset_on_silence/hint_from_tap are the two rare commands that have to run INSIDE the capture
+    process (they touch the live _BeatPLL/_SnarePattern objects, which only exist there) — they
+    just enqueue onto cmd_q instead of calling straight through. adopt_now is different: it only
+    needs to READ the child's current lock (shared.locked/pll_bpm) and then call tap/engine
+    directly, both of which live in THIS process, so it needs no round trip at all.
+
+    poll() is the other half of the boundary: SceneEngine._beat_pulse_loop calls it once per
+    ~20ms tick to drain the capture process's diag lines into /diag's ring, and to apply the two
+    events the capture loop used to fire straight into tap/engine before it was a separate
+    process — a fresh confirmed-kick tempo, and a fresh drum-aligned beat."""
 
     def __init__(self, tap, engine, device=None, snare_device=None):
         self.tap = tap
         self.engine = engine
         self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
         self.snare_device = snare_device  # optional dedicated snare dongle; None -> auto-detect
+        self.shared = mp_sharedctypes.RawValue(_AudioShared)
+        # RawValue zero-inits everything (False/0.0), which is right for every field except
+        # these two — matching _AudioCaptureWorker's/_SnarePattern's own fresh-start defaults so
+        # a read before the child's first published chunk isn't misleading.
+        self.shared.gate = AUDIO_SOUND_FLOOR
+        self.shared.snare_period = 1
+        self.shared.snare_contrast = 1.0
+        self.cmd_q = multiprocessing.Queue()
+        self.diag_q = multiprocessing.Queue()
+        self._proc = None
+        self._last_confirm_count = 0   # edge tracker for the confirmed-bpm poll, see poll()
+
+    # ── published fields, all backed by shared memory ──────────────────────────────────────
+    @property
+    def locked(self):
+        return bool(self.shared.locked)
+
+    @property
+    def confidence(self):
+        return self.shared.confidence
+
+    @property
+    def no_signal(self):
+        return bool(self.shared.no_signal)
+
+    @property
+    def audible(self):
+        return bool(self.shared.audible)
+
+    @property
+    def silent_for(self):
+        return self.shared.silent_for
+
+    @property
+    def level(self):
+        return self.shared.level
+
+    @property
+    def level_raw(self):
+        return self.shared.level_raw
+
+    @property
+    def gate(self):
+        return self.shared.gate
+
+    @property
+    def backlog_s(self):
+        return self.shared.backlog_s
+
+    @property
+    def shed_s(self):
+        return self.shared.shed_s
+
+    @property
+    def warmup_active(self):
+        return bool(self.shared.warmup_active)
+
+    @property
+    def last_warmup_s(self):
+        return self.shared.last_warmup_s
+
+    @property
+    def shed_rate_sps(self):
+        return self.shared.shed_rate_sps
+
+    @property
+    def warmup_flaps(self):
+        return self.shared.warmup_flaps
+
+    @warmup_flaps.setter
+    def warmup_flaps(self, value):
+        # SceneEngine._beat_pulse_loop does `at.warmup_flaps += 1` — a plain read-modify-write on
+        # shared memory, same non-atomicity this counter already had as a GIL-shared int (it's a
+        # diagnostic flap count for one log line, not something a lost increment can hurt).
+        self.shared.warmup_flaps = value
+
+    @property
+    def clock_skew(self):
+        return self.shared.clock_skew
+
+    @property
+    def clock_skew_lo(self):
+        return self.shared.clock_skew_lo
+
+    @property
+    def _capture_busy_s(self):
+        return self.shared.capture_busy_s
+
+    @property
+    def _snare_merge_calls(self):
+        return self.shared.snare_merge_calls
+
+    @property
+    def _snare_merge_hits(self):
+        return self.shared.snare_merge_hits
+
+    @property
+    def snare_period(self):
+        """Beats between snare hits, 1 when there is no pattern worth reporting."""
+        return self.shared.snare_period if self.shared.locked else 1
+
+    @property
+    def snare_anchor_t(self):
+        """Absolute time of the most recent beat that carried the snare, or None."""
+        return (self.shared.snare_anchor_t
+                if (self.shared.locked and self.shared.snare_has_anchor) else None)
+
+    @property
+    def snare_contrast(self):
+        return self.shared.snare_contrast if self.shared.locked else 1.0
+
+    @property
+    def snare_slot(self):
+        """Which residue mod `snare_period` carries the snare, or None when there is no pattern."""
+        return (self.shared.snare_slot
+                if (self.shared.locked and self.shared.snare_period > 1) else None)
+
+    # ── lifecycle ────────────────────────────────────────────────────────────────────────────
+    def start(self):
+        if self._proc is not None:
+            return
+        self._proc = multiprocessing.Process(
+            target=_audio_capture_entry,
+            args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device),
+            daemon=True)
+        self._proc.start()
+
+    def terminate_child(self):
+        """Called right before the deploy-restart os.execv (see the /deploy handler) — os.execv
+        replaces THIS process's image but does nothing to a separate child process, which would
+        otherwise be silently orphaned still holding /dev/dsp open (OSS capture devices are
+        exclusive-open) and block the freshly execv'd process from ever capturing again."""
+        proc = self._proc
+        if proc is not None and proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=2.0)
+
+    # ── commands, run inside the capture process (see _AudioCaptureWorker._run_commands) ──────
+    def reset_on_silence(self, why="dim-enter"):
+        try:
+            self.cmd_q.put_nowait(("reset_on_silence", why))
+        except Exception:
+            pass
+
+    def hint_from_tap(self, bpm, t):
+        try:
+            self.cmd_q.put_nowait(("hint_from_tap", bpm, t))
+        except Exception:
+            pass
+
+    def adopt_now(self):
+        """Push whatever the background listener is currently locked to straight into the rig's
+        tempo — called when Auto Tap is switched ON, so the BPM snaps immediately instead of
+        waiting for the next confirmed kick (which may be most of a bar away, or never if the
+        track is mid-breakdown). No-op if there's no lock to adopt. Reads the child's shared state
+        directly rather than round-tripping through cmd_q — tap/engine live in THIS process, so
+        there's nothing the child needs to do here."""
+        if not self.shared.locked or not self.shared.pll_bpm:
+            return
+        old_beat_s = self.tap.beat_seconds
+        self.tap.set_external_bpm(round(self.shared.pll_bpm, 1))
+        self.engine._rephase_on_tempo_change(old_beat_s, self.tap.beat_seconds)
+
+    def poll(self):
+        """Called once per SceneEngine._beat_pulse_loop tick (~20ms, see there)."""
+        n = 0
+        while n < 50:
+            try:
+                ts, kind, text, data = self.diag_q.get_nowait()
+            except queue.Empty:
+                break
+            with _DIAG_LOCK:
+                _DIAG_RING.append({"ts": ts, "kind": kind, "text": text, "data": data})
+            n += 1
+
+        confirm_count = self.shared.confirm_count
+        if confirm_count != self._last_confirm_count:
+            self._last_confirm_count = confirm_count
+            # Only DRIVE the rig's tempo while Auto Tap is the selected source — the detector
+            # itself runs continuously (see AudioTempoDetector.start) so the lock is already warm
+            # whenever the user flips the toggle on (see adopt_now).
+            if self.engine.tempo_source == "audio":
+                old_beat_s = self.tap.beat_seconds
+                self.tap.set_external_bpm(round(self.shared.pll_bpm, 1))
+                self.engine._rephase_on_tempo_change(old_beat_s, self.tap.beat_seconds)
+
+        if self.shared.snare_has_anchor and self.engine.tempo_source == "audio":
+            # _align_to_audio_beat rate-limits itself (AUDIO_ALIGN_INTERVAL_S) — safe to call
+            # every tick with whatever the child last published.
+            self.engine._align_to_audio_beat(self.shared.snare_anchor_t, self.shared.pll_period,
+                                             self.shared.confidence)
+
+
+def _audio_capture_entry(shared, cmd_q, diag_q, device, snare_device):
+    """multiprocessing.Process target: runs _AudioCaptureWorker for the life of the child
+    process. Rebinds this PROCESS's own copy of the module-level _diag_record so every existing
+    _diag_record(...) call inside the worker (unchanged from before this refactor) transparently
+    crosses into the main process's /diag ring via diag_q, instead of writing into a _DIAG_RING
+    only this process can ever see. Only rebinding a global, not a call-site change, is what
+    keeps the DSP code below byte-for-byte the logic it always was."""
+    global _diag_record
+    def _child_diag_record(kind, text, data=None, to_disk=True):
+        ts = time.time()
+        try:
+            diag_q.put_nowait((ts, kind, text, data or {}))
+        except Exception:
+            pass   # a full/broken queue must never crash the audio process
+        if to_disk:
+            _diag_write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} {kind} {text}")
+    _diag_record = _child_diag_record
+    worker = _AudioCaptureWorker(shared, cmd_q, device, snare_device)
+    worker.run_forever()
+
+
+class _AudioCaptureWorker:
+    """Runs in its OWN OS process (see _audio_capture_entry/AudioTempoDetector.start below),
+    captures mono audio from /dev/dsp, and runs it through kick/high-band onset detection and a
+    phase-locked beat clock. Everything below is unchanged from when this ran as a thread in the
+    main process EXCEPT: published fields go through self.shared (an _AudioShared struct in
+    shared memory, see there) instead of plain instance attributes, and the direct calls into
+    TapTempo/SceneEngine on a confirmed kick / aligned beat are replaced with writes to
+    shared.confirm_count/pll_bpm/snare_anchor_t — SceneEngine._beat_pulse_loop polls those once
+    per ~20ms tick and makes the actual tap.set_external_bpm/_rephase_on_tempo_change/
+    _align_to_audio_beat calls itself, since tap/engine live in the main process, not here.
+
+    Listening runs CONTINUOUSLY from startup, regardless of engine.tempo_source; only the output
+    is gated on tempo_source == "audio" (now checked by the main-process poller, not here). That
+    way flipping Auto Tap on adopts a lock the detector has already had for the whole song
+    (adopt_now) instead of bootstrapping from cold every time."""
+
+    def __init__(self, shared, cmd_q, device=None, snare_device=None):
+        self.shared = shared
+        self.cmd_q = cmd_q
+        self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
+        self.snare_device = snare_device  # optional dedicated snare dongle; None -> auto-detect
                                   # AUDIO_DSP_DEVICE_SNARE, and if that's absent too, snare stays
                                   # derived from the kick device's own buffer (today's behavior)
-        self._enabled = False
+        self._enabled = True   # the worker's own life IS the child process's life — nothing in
+                                  # the codebase ever calls the old stop()/start() toggle (grepped
+                                  # 2026-08-25), so this only ever needs to be True; kept as a flag
+                                  # (not `while True`) purely so the existing loop bodies below
+                                  # didn't need touching.
         self._thread = None
         self._proc = None
         self._snare_thread = None   # second capture thread, only runs when a snare dongle exists
         self._snare_proc = None
+        self._cmd_thread = None
         self._snare_bins_ext = deque()  # (time, peak) fed by _snare_capture_loop, consumed by
                                   # _capture_loop exactly like its own local snare_bins deque
-        self._snare_merge_calls = 0   # /state debug: ts_buf.append ticks where using_ext_snare
-        self._snare_merge_hits = 0    # and snare_bins was non-empty / where the snare peek won
         self._snare_level_raw = 0     # raw broadband peak from the snare dongle's own chunk, so
         self._snare_level_t = 0.0     # _capture_loop's silence gate can hear it too (see there)
         self._snare_lag_max_chunks = None   # learned backlog threshold, snare dongle's own
         self._pll = None          # live _BeatPLL while capturing — see _capture_loop/hint_from_tap
         self._tap_confirm_t = 0.0 # wall time of the last manual-tap seed — see hint_from_tap
-        self.locked = False
-        self.no_signal = False    # nothing above the level gate for AUDIO_NO_SIGNAL_S (SLOW —
-                                  # drives scene changes, so it must not chatter)
-        self.audible = False      # ...something above it within AUDIO_AUDIBLE_HOLD_S (FAST — this
-                                  # is what stops Beat Light the moment the music stops)
-        self.silent_for = 0.0     # ...and the raw number behind both: seconds since anything last
-                                  # cleared the level gate. Published so a consumer can pick its own
-                                  # threshold instead of inheriting one of the two above — Auto Dim
-                                  # is the one that does (AUDIO_DIM_QUIET_S/_SOUND_S), because it
-                                  # wants ~1.5s where no_signal is deliberately 4-8s. Zero, not
-                                  # infinity, on a fresh start: a detector that has heard nothing
-                                  # YET is covered by heard_sound_ever, and starting this high
-                                  # would park a just-booted rig in the dim.
         self.heard_sound_ever = False  # has the mic EVER cleared the gate since capture started?
                                   # The honest "is this mic alive" test. Without it, a dead or
                                   # unplugged dongle reports no_signal 8s after boot and would drag
-                                  # the rig into the Auto Dim fallback forever.
+                                  # the rig into the Auto Dim fallback forever. Worker-local only —
+                                  # nothing outside this process ever reads it.
         self._benign_reopen = False  # see _capture_loop's self-heal `break` and _run: True only
                                   # for the routine "silent 60s+, reopening the device" self-heal,
                                   # never for a real capture error — lets _run preserve
                                   # heard_sound_ever across it instead of wiping it (see _run).
-        self.level = 0.0          # 0-1, most recent chunk peak — published in /state, so the mic
-                                  # level is visible without SSH
-        self.level_raw = 0.0      # raw int16 peak, same units as AUDIO_SOUND_FLOOR/gate below
-        self.gate = AUDIO_SOUND_FLOOR  # current effective silence threshold, same units as level_raw
-        self.confidence = 0.0     # 0-1, mirrors pll.confidence — see _BeatPLL.confidence
         self._snare = None        # live _SnarePattern while capturing
         self._lag_max_chunks = None   # learned capture-backlog threshold; see _capture_loop
         self._learn_bursts = []       # partial granule-learning progress (see _capture_loop) —
@@ -1775,71 +2048,37 @@ class AudioTempoDetector:
                                   # those reopens — live-confirmed 2026-08-24: a ~6+ minute live
                                   # drum test never once learned lag_max_chunks, so backlog grew
                                   # past 6s with shed staying frozen at 0 the entire time.
-        self.warmup_active = False    # capture is currently behind enough to be shedding —
-                                  # see _capture_loop's episode tracker, near backlog_s/shed_s
-        self.warmup_started_at = None
-        self.last_warmup_s = 0.0      # duration of the most recently COMPLETED episode
-        self.shed_rate_sps = 0.0      # seconds shed per second of episode, current/last episode
-        self.warmup_flaps = 0         # Auto Dim enter/exit count during the current episode —
-                                  # incremented by SceneEngine (see _beat_pulse_loop), read here
+        self.warmup_started_at = None   # worker-local; only last_warmup_s/shed_rate_sps (in
+                                  # `shared`) are published once an episode completes
         self._warmup_shed_at_start = 0.0
         self._warmup_last_behind_wall = 0.0
-        self._capture_busy_s = 0.0    # wall time actually spent doing DSP work this AUDIO-CLOCK
-                                  # window, vs. just being descheduled — see the cpu% comment at
-                                  # the AUDIO-CLOCK log site: process-wide cpu% can't tell "this
-                                  # thread is genuinely busy" from "this thread isn't scheduled,"
-                                  # and thread_time() isn't available on the router's Python.
 
-    @property
-    def snare_period(self):
-        """Beats between snare hits, 1 when there is no pattern worth reporting."""
-        sn = self._snare
-        return sn.period if (sn and self.locked) else 1
-
-    @property
-    def snare_anchor_t(self):
-        """Absolute time of the most recent beat that carried the snare, or None."""
-        sn = self._snare
-        return sn.anchor_t if (sn and self.locked) else None
-
-    @property
-    def snare_contrast(self):
-        sn = self._snare
-        return sn.contrast if (sn and self.locked) else 1.0
-
-    @property
-    def snare_slot(self):
-        """Which residue mod `snare_period` carries the snare, or None when there is no pattern."""
-        sn = self._snare
-        return sn.slot if (sn and self.locked and sn.period > 1) else None
-
-    def start(self):
-        if self._enabled:
-            return
-        self.locked = False
-        self.no_signal = False
-        self.audible = False
-        self.silent_for = 0.0
-        self.heard_sound_ever = False
-        self.level = 0.0
-        self.confidence = 0.0
-        self._enabled = True
+    def run_forever(self):
+        """Child-process entry point (see _audio_capture_entry): starts the kick-capture,
+        snare-capture, and command-drain loops as threads WITHIN this one process — exactly the
+        two capture threads that used to run in the main process, now sharing a GIL only with
+        each other and with nothing that renders light or serves HTTP."""
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         self._snare_thread = threading.Thread(target=self._run_snare, daemon=True)
         self._snare_thread.start()
+        self._run_commands()   # blocks forever on the main thread of this process
 
-    def adopt_now(self):
-        """Push whatever the background listener is currently locked to straight into the rig's
-        tempo — called when Auto Tap is switched ON, so the BPM snaps immediately instead of
-        waiting for the next confirmed kick (which may be most of a bar away, or never if the
-        track is mid-breakdown). No-op if there's no lock to adopt."""
-        pll = self._pll
-        if pll is None or not pll.locked or not pll.bpm:
-            return
-        old_beat_s = self.tap.beat_seconds
-        self.tap.set_external_bpm(round(pll.bpm, 1))
-        self.engine._rephase_on_tempo_change(old_beat_s, self.tap.beat_seconds)
+    def _run_commands(self):
+        """Drains the rare main->child commands (a manual TAP, Auto Dim's reset_on_silence) —
+        see AudioTempoDetector.hint_from_tap/reset_on_silence in the main process, which just
+        enqueue onto cmd_q rather than calling these methods directly, since self._pll/self._snare
+        live only in this process."""
+        while True:
+            try:
+                msg = self.cmd_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            kind = msg[0]
+            if kind == "hint_from_tap":
+                self.hint_from_tap(msg[1], msg[2])
+            elif kind == "reset_on_silence":
+                self.reset_on_silence(msg[1])
 
     def hint_from_tap(self, bpm, t):
         """A manual TAP while the listener is running: hand it to the PLL as an authoritative
@@ -1853,8 +2092,8 @@ class AudioTempoDetector:
             # capture loop tears the fresh lock down on its very next chunk whenever the room is
             # quiet (last_confirmed still sitting back before the silence started).
             self._tap_confirm_t = t
-            self.locked = True
-            self.confidence = pll.confidence
+            self.shared.locked = True
+            self.shared.confidence = pll.confidence
             _diag_record("AUDIO-SEED", f"tap seeded bpm={bpm:.1f}")
 
     def reset_on_silence(self, why="dim-enter"):
@@ -1878,8 +2117,8 @@ class AudioTempoDetector:
         through fresh bpm_hist evidence instead of inheriting trust from before the gap, and the
         tap octave anchor is released exactly as it already is on the slower no_signal path (the
         operator's tap described the song that just ended)."""
-        self.locked = False
-        self.confidence = 0.0
+        self.shared.locked = False
+        self.shared.confidence = 0.0
         pll = self._pll
         if pll is not None:
             pll.bpm_hist.clear()
@@ -1887,41 +2126,6 @@ class AudioTempoDetector:
         snare = self._snare
         if snare is not None:
             snare.reset()
-
-    def stop(self):
-        self._enabled = False
-        thread = self._thread
-        if thread is not None:
-            # Wait for the capture loop's select-timeout poll (see _capture_loop) to notice
-            # _enabled=False and release /dev/dsp itself. Closing the device from here instead
-            # doesn't reliably unblock a concurrent blocking read() in the capture thread, and
-            # OSS capture devices are exclusive-open — a start() right after this would race a
-            # still-live old thread for the device and silently fail to capture (the bug this
-            # replaced: toggling audio tempo off then back on left it dead until a full restart).
-            thread.join(timeout=2.0)
-        snare_thread = self._snare_thread
-        if snare_thread is not None:
-            snare_thread.join(timeout=2.0)   # same self._enabled=False poll, see _snare_capture_loop
-        dsp = self._proc
-        if dsp is not None:
-            try:
-                dsp.close()
-            except OSError:
-                pass
-        snare_dsp = self._snare_proc
-        if snare_dsp is not None:
-            try:
-                snare_dsp.close()
-            except OSError:
-                pass
-        self.locked = False
-        self.no_signal = False
-        self.audible = False
-        self.silent_for = 0.0
-        self.heard_sound_ever = False
-        self.level = 0.0
-        self.confidence = 0.0
-        self.tap.clear_external_bpm()
 
     def _find_device(self):
         """Detect whether the USB audio dongle's OSS-compat /dev/dsp node is present (created by
@@ -1952,11 +2156,11 @@ class AudioTempoDetector:
             except Exception as e:
                 _diag_record("AUDIO-ERR", f"capture loop error: {e!r}")
                 self._benign_reopen = False   # a real crash always re-earns heard_sound_ever
-            if self.locked:
-                self.locked = False
+            if self.shared.locked:
+                self.shared.locked = False
                 _diag_record("AUDIO-DROP", "capture stopped")
-            self.no_signal = False
-            self.audible = False
+            self.shared.no_signal = False
+            self.shared.audible = False
             # Deliberately NOT resetting self.silent_for to 0.0 here. It used to be, on EVERY
             # capture-loop restart including the routine "silent 60s+, reopening" self-heal —
             # which handed Auto Dim's _beat_pulse_loop a fake "sound just happened" reading
@@ -1976,8 +2180,8 @@ class AudioTempoDetector:
             # before the 1.4s entry debounce could ever complete), live-confirmed 2026-08-24.
             if not self._benign_reopen:
                 self.heard_sound_ever = False
-            self.level = 0.0
-            self.confidence = 0.0
+            self.shared.level = 0.0
+            self.shared.confidence = 0.0
             if self._enabled:
                 time.sleep(3)   # dongle may have been unplugged/replugged — keep retrying
 
@@ -2271,10 +2475,10 @@ class AudioTempoDetector:
             # a spurious dim-exit-resumed still landed a few seconds after every reopen even
             # after that fix, always at noise-floor level. On a genuine first boot self.silent_for
             # is 0.0 (its __init__ default), so this is a no-op there.
-            last_sound_t = t0 - self.silent_for
+            last_sound_t = t0 - self.shared.silent_for
             settle_until = t0 + AUDIO_REOPEN_SETTLE_S   # see AUDIO_REOPEN_SETTLE_S
-            trace_had_hit = self.silent_for < AUDIO_DIM_QUIET_S   # edge-tracking for AUDIO-DIM-TRACE
-            trace_quiet_logged = self.silent_for >= AUDIO_DIM_QUIET_S
+            trace_had_hit = self.shared.silent_for < AUDIO_DIM_QUIET_S   # edge-tracking, see below
+            trace_quiet_logged = self.shared.silent_for >= AUDIO_DIM_QUIET_S
             last_quantum_apply = 0.0
             last_tempo_est = 0.0
             last_clock_log = t0
@@ -2461,8 +2665,8 @@ class AudioTempoDetector:
                         _diag_record("AUDIO-LAG",
                                      f"behind the room, dropped {gone_frames / capture_rate:.2f}s "
                                      f"({lag_dropped_s:.1f}s total over {lag_events} events)")
-                self.backlog_s = len(pending) * chunk_s   # /state: how far behind this read found us
-                self.shed_s = lag_dropped_s               # /state: total audio dropped to catch up
+                self.shared.backlog_s = len(pending) * chunk_s  # /state: how far behind this read found us
+                self.shared.shed_s = lag_dropped_s              # /state: total audio dropped to catch up
 
                 # Warm-up episode tracker. "Behind" is set at HALF the shed ceiling
                 # (lag_max_chunks) so an episode starts before anything is actually being
@@ -2471,25 +2675,26 @@ class AudioTempoDetector:
                 # SUSTAINED good read (AUDIO_WARMUP_CLEAR_S), not one lucky chunk, same
                 # debounce discipline as everything else silence-adjacent in this file.
                 now_wu = time.time()
-                behind_now = bool(lag_max_chunks) and self.backlog_s > chunk_s * max(1, lag_max_chunks // 2)
+                behind_now = (bool(lag_max_chunks)
+                              and self.shared.backlog_s > chunk_s * max(1, lag_max_chunks // 2))
                 if behind_now:
-                    if not self.warmup_active:
-                        self.warmup_active = True
+                    if not self.shared.warmup_active:
+                        self.shared.warmup_active = True
                         self.warmup_started_at = now_wu
-                        self._warmup_shed_at_start = self.shed_s
-                        self.warmup_flaps = 0
+                        self._warmup_shed_at_start = self.shared.shed_s
+                        self.shared.warmup_flaps = 0
                     self._warmup_last_behind_wall = now_wu
-                elif (self.warmup_active
+                elif (self.shared.warmup_active
                         and now_wu - self._warmup_last_behind_wall > AUDIO_WARMUP_CLEAR_S):
                     dur = now_wu - self.warmup_started_at
-                    shed_amt = self.shed_s - self._warmup_shed_at_start
-                    self.last_warmup_s = dur
-                    self.shed_rate_sps = shed_amt / dur if dur > 0 else 0.0
+                    shed_amt = self.shared.shed_s - self._warmup_shed_at_start
+                    self.shared.last_warmup_s = dur
+                    self.shared.shed_rate_sps = shed_amt / dur if dur > 0 else 0.0
                     _diag_record("AUDIO-WARMUP",
                                  f"{dur:.1f}s, shed {shed_amt:.2f}s "
-                                 f"({self.shed_rate_sps:.3f}s/s), {self.warmup_flaps} "
+                                 f"({self.shared.shed_rate_sps:.3f}s/s), {self.shared.warmup_flaps} "
                                  f"Auto Dim flap(s)")
-                    self.warmup_active = False
+                    self.shared.warmup_active = False
                     self.warmup_started_at = None
 
                 raw = b"".join(pending) if len(pending) > 1 else pending[0]
@@ -2584,8 +2789,8 @@ class AudioTempoDetector:
                     skew_lo -= adj
                 last_slew_wall = wall
                 clock_skew_max = max(clock_skew_max, abs(skew))
-                self.clock_skew = skew          # published raw for /state (realtime probe)
-                self.clock_skew_lo = skew_lo    # the envelope actually driving the clock
+                self.shared.clock_skew = skew          # published raw for /state (realtime probe)
+                self.shared.clock_skew_lo = skew_lo    # the envelope actually driving the clock
 
                 # "Do I hear anything at all" is a raw-level question, answered once per 32ms
                 # chunk — NOT the kick detector's job. Driving no_signal off kick onsets (as this
@@ -2611,9 +2816,9 @@ class AudioTempoDetector:
                     peak = max(peak, self._snare_level_raw)
                 loud_ema = max(float(peak), loud_ema * (1.0 - chunk_dt / AUDIO_LOUD_DECAY_S))
                 gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
-                self.level = peak / 32767.0
-                self.level_raw = peak   # raw int16 peak, same units as AUDIO_SOUND_FLOOR
-                self.gate = gate        # current effective silence threshold, same units
+                self.shared.level = peak / 32767.0
+                self.shared.level_raw = peak   # raw int16 peak, same units as AUDIO_SOUND_FLOOR
+                self.shared.gate = gate        # current effective silence threshold, same units
                 lvl_chunks += 1
                 lvl_peak = max(lvl_peak, float(peak))
                 lvl_sum += peak
@@ -2659,8 +2864,8 @@ class AudioTempoDetector:
                     lvl_above += 1
                     last_sound_t = t0 + (samples_seen + last_hit_end) / rate
                     self.heard_sound_ever = True
-                    if self.no_signal:
-                        self.no_signal = False
+                    if self.shared.no_signal:
+                        self.shared.no_signal = False
                 # Auto Dim's whole reaction time rides on this number, so it is written HERE —
                 # before the per-sample kick/onset/PLL chain below, not after. That chain's cost
                 # scales with len(buf), and under backlog buf can hold seconds of audio; measured
@@ -2669,7 +2874,7 @@ class AudioTempoDetector:
                 # as it used to be) still reported silence for 2+ more seconds. Auto Dim's own
                 # debounce (AUDIO_DIM_SOUND_S/QUIET_S) has nothing to do with onset detection, so
                 # it should never be waiting on it.
-                self.silent_for = (t0 + (samples_seen + len(buf)) / rate) - last_sound_t
+                self.shared.silent_for = (t0 + (samples_seen + len(buf)) / rate) - last_sound_t
 
                 # Edge-triggered trace for the latency investigation: exactly when the capture
                 # thread itself first notices sound resuming / silence becoming provable, in wall
@@ -2681,9 +2886,10 @@ class AudioTempoDetector:
                     _diag_record("AUDIO-DIM-TRACE",
                                  f"sound onset peak={peak:.0f} gate={gate:.0f}")
                     trace_quiet_logged = False
-                elif not had_hit and not trace_quiet_logged and self.silent_for >= AUDIO_DIM_QUIET_S:
+                elif (not had_hit and not trace_quiet_logged
+                        and self.shared.silent_for >= AUDIO_DIM_QUIET_S):
                     _diag_record("AUDIO-DIM-TRACE",
-                                 f"silence proven silent_for={self.silent_for:.3f}s")
+                                 f"silence proven silent_for={self.shared.silent_for:.3f}s")
                     trace_quiet_logged = True
                 trace_had_hit = had_hit
 
@@ -2714,13 +2920,13 @@ class AudioTempoDetector:
                             td = ts_acc - ts_prev
                             td = td if td > 0.0 else 0.0
                             if using_ext_snare and snare_bins:
-                                self._snare_merge_calls += 1
+                                self.shared.snare_merge_calls += 1
                                 sd_raw = snare_bins[-1][1]
                                 sd = (sd_raw - ts_snare_prev) * AUDIO_SNARE_ODF_WEIGHT
                                 ts_snare_prev = sd_raw
                                 if sd > td:
                                     td = sd
-                                    self._snare_merge_hits += 1
+                                    self.shared.snare_merge_hits += 1
                             ts_buf.append(td)
                             ts_prev = ts_acc
                             ts_acc = 0.0
@@ -2743,19 +2949,21 @@ class AudioTempoDetector:
 
                     if onset:
                         confirmed = pll.update_kick(t)
-                        self.confidence = pll.confidence
+                        self.shared.confidence = pll.confidence
                         if confirmed:
                             last_confirmed = t
                             # Only DRIVE the rig's tempo while Auto Tap is the selected source —
-                            # the detector itself runs continuously (see start()/_run) so the lock
-                            # is already warm whenever the user flips the toggle on.
-                            if self.engine.tempo_source == "audio":
-                                old_beat_s = self.tap.beat_seconds
-                                self.tap.set_external_bpm(round(pll.bpm, 1))
-                                self.engine._rephase_on_tempo_change(old_beat_s,
-                                                                     self.tap.beat_seconds)
-                            if not self.locked:
-                                self.locked = True
+                            # the detector itself runs continuously (see run_forever/_run) so the
+                            # lock is already warm whenever the user flips the toggle on. That
+                            # gate now lives in the MAIN process (_beat_pulse_loop), since
+                            # tempo_source/tap/engine all live there, not in this child process —
+                            # this just publishes the confirmed bpm unconditionally (cheap, once
+                            # per confirmed beat) and bumps a counter so the poller can tell a
+                            # fresh confirmation from a stale one.
+                            self.shared.pll_bpm = pll.bpm
+                            self.shared.confirm_count += 1
+                            if not self.shared.locked:
+                                self.shared.locked = True
                                 _diag_record("AUDIO-LOCK", f"bpm={pll.bpm:.1f}")
 
                     if AUDIO_HIGH_BAND:
@@ -2805,11 +3013,22 @@ class AudioTempoDetector:
                             snare.update(snare_beat_i, max(vals), bt)
                         snare_beat_i += 1
                         snare_next_beat += pll.period
-                    # Hand the engine an absolute time known to sit on the reported slot, so the
-                    # beat GRID can be aligned to the drums rather than to whenever capture began.
-                    if snare.anchor_t is not None and self.engine.tempo_source == "audio":
-                        self.engine._align_to_audio_beat(snare.anchor_t, pll.period,
-                                                         pll.confidence)
+                    # Publish the pattern snapshot every pass through this branch (chunk rate, not
+                    # sample rate — cheap). SceneEngine._beat_pulse_loop reads these through
+                    # AudioTempoDetector's properties (which reapply the `and self.locked` gate at
+                    # read time — see there) and, when snare_has_anchor, calls
+                    # engine._align_to_audio_beat itself: that call has to happen in the main
+                    # process, since it hands the engine an absolute time to slide its OWN beat
+                    # grid onto (tap/engine live there, not in this child process). Hand the
+                    # engine an absolute time known to sit on the reported slot, so the beat GRID
+                    # can be aligned to the drums rather than to whenever capture began.
+                    self.shared.snare_period = snare.period
+                    self.shared.snare_contrast = snare.contrast
+                    self.shared.snare_slot = snare.slot
+                    if snare.anchor_t is not None:
+                        self.shared.snare_anchor_t = snare.anchor_t
+                        self.shared.pll_period = pll.period
+                        self.shared.snare_has_anchor = True
                 elif snare_grid is not None:
                     snare_grid = None
                     snare_next_beat = None
@@ -2827,7 +3046,7 @@ class AudioTempoDetector:
                     est_every = AUDIO_ODF_SETTLED_INTERVAL_S
                 else:
                     est_every = AUDIO_ODF_LOCKED_INTERVAL_S
-                if self.warmup_active:
+                if self.shared.warmup_active:
                     est_every = max(est_every, AUDIO_ODF_WARMUP_INTERVAL_S)
                 if tempo_est.ready() and t_now - last_tempo_est >= est_every:
                     last_tempo_est = t_now
@@ -2875,9 +3094,9 @@ class AudioTempoDetector:
                 drop_after = min(AUDIO_LOCK_DROP_MAX_S * slack,
                                  max(AUDIO_LOCK_DROP_MIN_S,
                                      drop_beats * (pll.period or 0.5)))
-                if self.locked and t_now - last_confirmed > drop_after:
-                    self.locked = False
-                    self.confidence = 0.0
+                if self.shared.locked and t_now - last_confirmed > drop_after:
+                    self.shared.locked = False
+                    self.shared.confidence = 0.0
                     # The pattern belonged to whatever was playing. Keeping it across a lock drop
                     # would carry one song's backbeat into the next one's intro, which is exactly
                     # the sort of confidently-wrong behaviour the floor exists to prevent.
@@ -2895,14 +3114,14 @@ class AudioTempoDetector:
                            max(AUDIO_AUDIBLE_HOLD_S,
                                AUDIO_AUDIBLE_HOLD_BEATS * (pll.period or 0.5)))
                 audible = t_now - last_sound_t < hold
-                if audible != self.audible:
-                    self.audible = audible
+                if audible != self.shared.audible:
+                    self.shared.audible = audible
                 # The raw number the two booleans are thresholds of. Auto Dim reads this rather
                 # than either of them — it wants its own ~1.5s answer, where `audible` is 0.35-2s
                 # (Beat Light) and `no_signal` is 4-8s (the tap-octave release, the self-heal).
                 # Written unconditionally: unlike the flags there is no edge to debounce, and a
                 # stale value here is what a consumer polling at 20 Hz would trip over.
-                self.silent_for = t_now - last_sound_t
+                self.shared.silent_for = t_now - last_sound_t
 
                 # Refresh the published confidence every chunk, not only on a kick onset. The
                 # onset branch alone left it frozen at whatever the last kick happened to leave
@@ -2910,7 +3129,7 @@ class AudioTempoDetector:
                 # AUDIO_LOCK_DROP_S window — so the UI reading was stale exactly when it was
                 # most interesting. pll.confidence is two arithmetic ops; at one chunk (32ms)
                 # this is free.
-                self.confidence = pll.confidence if self.locked else 0.0
+                self.shared.confidence = pll.confidence if self.shared.locked else 0.0
 
                 # Beat-relative, like the lock drop and the audible hold, so "the music stopped"
                 # is ONE event rather than three scattered across ten seconds: at 120 BPM this
@@ -2920,8 +3139,8 @@ class AudioTempoDetector:
                 quiet_after = min(AUDIO_NO_SIGNAL_MAX_S,
                                   max(AUDIO_NO_SIGNAL_MIN_S,
                                       AUDIO_NO_SIGNAL_BEATS * (pll.period or 0.5)))
-                if not self.no_signal and t_now - last_sound_t > quiet_after:
-                    self.no_signal = True
+                if not self.shared.no_signal and t_now - last_sound_t > quiet_after:
+                    self.shared.no_signal = True
                     # The one release condition for the tap octave lock, alongside a fresh tap.
                     # "Until the next tap or complete silence" is the operator-facing rule, and
                     # this flag is the rig's existing definition of the room having actually
@@ -2937,7 +3156,7 @@ class AudioTempoDetector:
                 # indistinguishable from a genuinely quiet room from the outside — so try the two
                 # cheap recoveries once each, log both, and let the log say which one worked. Both
                 # re-arm as soon as any sound is heard.
-                if self.no_signal:
+                if self.shared.no_signal:
                     if silence_started is None:
                         silence_started = t_now
                     quiet_for = t_now - silence_started
@@ -2964,7 +3183,7 @@ class AudioTempoDetector:
                                  f"above={100.0 * lvl_above / lvl_chunks:.0f}% "
                                  f"gate={gate:.0f} clip={lvl_clipped} "
                                  f"mic_gain={self._mixer_gain_readback()} "
-                                 f"no_signal={self.no_signal}")
+                                 f"no_signal={self.shared.no_signal}")
                     last_level_log = wall
                     lvl_peak = lvl_sum = lvl_sumsq = 0.0
                     lvl_chunks = lvl_above = lvl_clipped = 0
@@ -2980,7 +3199,7 @@ class AudioTempoDetector:
                     # periodic estimate() call, this window — the split cpu% can't give: low
                     # busy% with a bad realtime%/lag means this thread is ready but not being
                     # SCHEDULED (GIL/other threads), not that its own work got expensive.
-                    self._capture_busy_s = capture_busy_accum / span * 100.0
+                    self.shared.capture_busy_s = capture_busy_accum / span * 100.0
                     _diag_record("AUDIO-CLOCK",
                                  f"rate={rate:.0f} skew={skew:+.3f}s lo={skew_lo:+.3f}s "
                                  f"realtime={(samples_seen / rate) / max(1e-6, wall - t_start):.3f}x "
@@ -2988,7 +3207,7 @@ class AudioTempoDetector:
                                  f"skewmax={clock_skew_max:.3f}s resync={clock_resyncs} "
                                  f"lag={lag_dropped_s:.2f}s/{lag_events} "
                                  f"cpu={(cpu1 - cpu0) / span * 100:.0f}% "
-                                 f"busy={self._capture_busy_s:.0f}%")
+                                 f"busy={self.shared.capture_busy_s:.0f}%")
                     last_clock_log = wall
                     cpu0 = cpu1
                     clock_samples0 = samples_seen
@@ -7568,6 +7787,12 @@ class SceneEngine:
             # silence is separate and fast — see audio_tempo.audible in _pulse_stride.
             now = time.time()
             at = self.audio_tempo
+            # Drain the audio capture process's diag lines into /diag, and apply the confirmed-
+            # bpm/beat-align events it published since the last tick — see AudioTempoDetector.poll
+            # for why these live here instead of firing straight from the capture loop itself
+            # (which now runs in a separate OS process, see [[router-is-4-core-multiprocessing-
+            # plan]] in memory).
+            at.poll()
             # Manual-park-hold (red) -> armed (green) is a DETERMINISTIC edge, not a race with
             # the quiet debounce below. User-specified behavior (2026-08-24): the moment the
             # AUTO_MANUAL_PARK_HOLD_S countdown ends, if the operator is still sitting on their
@@ -13043,6 +13268,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if fname == 'stage_lighting.py':
                     def _restart():
                         time.sleep(1.5)
+                        # The audio capture subsystem runs in its OWN OS process (see
+                        # AudioTempoDetector/router-is-4-core-multiprocessing-plan in memory) —
+                        # os.execv only replaces THIS process's image, so without this the child
+                        # is silently orphaned still holding /dev/dsp open (OSS capture devices
+                        # are exclusive-open) and the freshly execv'd process would never be able
+                        # to capture again.
+                        engine.audio_tempo.terminate_child()
                         try:
                             os.execv(sys.executable, [sys.executable] + sys.argv)
                         except OSError as e:
