@@ -10975,6 +10975,19 @@ class SceneEngine:
                 for k in range(SPARKLE_LINE_TAIL + 1):
                     p = c["pos"] - c["dir"] * k          # tail trails behind, toward the end it came from
                     factor = (1.0 - k / (SPARKLE_LINE_TAIL + 1)) ** 1.6
+                    if k == 0:
+                        # Head cell: snap to its nearest segment at full factor instead of
+                        # splitting by fractional position like the tail below. Splitting by
+                        # frac means a segment only ever reaches v=1.0 at the literal instant
+                        # the comet's continuous position crosses that integer cell — at higher
+                        # speeds the per-frame step can skip right past that instant, so no
+                        # segment ever visibly hits full/max brightness (see Chase's strip blob,
+                        # which guarantees this via a whole flat-top plateau, not a single point).
+                        s = int(round(p))
+                        if 0 <= s < n_s and factor > seg_val[s]:
+                            seg_val[s] = factor
+                            seg_hue[s] = c["hue_ofs"]
+                        continue
                     s0 = math.floor(p)
                     frac = p - s0
                     for s, w in ((int(s0), 1.0 - frac), (int(s0) + 1, frac)):
