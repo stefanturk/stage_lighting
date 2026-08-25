@@ -416,6 +416,15 @@ AUDIO_PLL_BOOTSTRAP_MIN_SCORE = 0.15   # ABOVE CHANCE, per onset, for a candidat
 AUDIO_PLL_BOOTSTRAP_CONTINUITY = 1.15  # bonus for re-locking onto the period we just lost
 AUDIO_PLL_BPM_MIN = 50.0
 AUDIO_PLL_BPM_MAX = 220.0
+AUDIO_PLL_PREFER_BPM_MAX = 140.0   # absent a tap, most material this rig sees is under this — see
+                                   # _BeatPLL._fold_below_preference. AUDIO_TEMPO_PRIOR_BPM (155,
+                                   # below) is centered ABOVE this on purpose (it exists to cancel
+                                   # autocorrelation's own bias toward the slower octave), which
+                                   # means it sits closer in log-space to 200 than to 100 and can
+                                   # itself tip an ambiguous ~100 BPM read up to ~200. This fold is
+                                   # the cheap fix: it does not touch that tuned prior, it just
+                                   # refuses to publish an audio-only (untapped) lock above the
+                                   # preference ceiling when halving it is still a valid BPM.
 
 # ---- the tempo estimator (see _TempoEstimator) --------------------------------------------------
 # Measured, and this is the whole reason it exists: scoring discrete onset TIMES against candidate
@@ -721,6 +730,15 @@ AUDIO_SNARE_MIN_BEATS = 16     # beats of accumulation before any pattern is rep
 AUDIO_SNARE_WIN_S = 0.070      # +/- window around a beat the snare peak is taken from
 AUDIO_SNARE_HOLD_S = 2.0       # snare bins kept, must comfortably exceed AUDIO_SNARE_WIN_S
 AUDIO_SNARE_ODF_WEIGHT = 1.0   # scales snare peak into the kick ODF envelope (see ts_buf.append)
+AUDIO_SNARE_NORM_SLOW_S = 2.0  # decay for each channel's own recent-flux EMA, used only to decide
+                               # which of kick/snare WINS the ts_buf.append merge below — not to
+                               # rescale the value that's actually appended. Raw amplitude alone
+                               # is not comparable across two independent dongles/mic gains/drums:
+                               # a snare that's simply louder in raw terms than the kick would
+                               # otherwise win the merge every bin regardless of which one really
+                               # had a hit, silently starving the tempo estimator of kick
+                               # transients. Judging each channel relative to its OWN recent level
+                               # first fixes that without touching AUDIO_MIC_GAIN or ODF units.
 AUDIO_SNARE_LEVEL_STALE_S = 1.0  # a snare-dongle peak older than this doesn't count toward the
                                # kick device's silence gate — a wedged/dead snare thread must not
                                # hold that gate open on a stale reading forever
@@ -1336,6 +1354,26 @@ class _BeatPLL:
             return period
         return period / (2.0 ** k)
 
+    def _fold_below_preference(self, period):
+        """Absent a tap, prefer the octave under AUDIO_PLL_PREFER_BPM_MAX.
+
+        AUDIO_TEMPO_PRIOR_BPM (155) sits deliberately ABOVE most real material specifically to
+        cancel autocorrelation's own bias toward the slower octave — but that means, in log-space,
+        155 sits closer to 200 than to 100, so on genuinely ~100 BPM material with enough hit
+        variance the prior can itself tip an ambiguous read up to the double-time octave instead
+        of down. Rather than re-tune that measured, load-bearing prior, refuse to publish an
+        audio-only (untapped) answer above the preference ceiling when halving it is still a
+        valid tempo. A real tap always wins outright — see _fold_to_tap_octave, called first at
+        every one of this method's call sites."""
+        if self.tap_seeded and self.tap_period:
+            return period
+        if not period:
+            return period
+        bpm = 60.0 / period
+        if bpm > AUDIO_PLL_PREFER_BPM_MAX and 60.0 / (period * 2.0) >= AUDIO_PLL_BPM_MIN:
+            return period * 2.0
+        return period
+
     def release_tap_octave(self, why):
         """Drop the octave lock. Called when the room goes properly silent — the operator's tap
         described the song that just ended, and the next one may be in any octave."""
@@ -1372,6 +1410,7 @@ class _BeatPLL:
         # adoption vote below, _bootstrap's hint path, and the phase-not-tempo re-anchor in
         # update_kick — sees one already-in-octave number rather than each having to fold its own.
         period = self._fold_to_tap_octave(period)
+        period = self._fold_below_preference(period)
         self.hint_period = period
         if not self.locked or not self.period:
             # Deliberately do NOT reset the vote here. A grid on the wrong tempo drops in and out
@@ -1437,6 +1476,7 @@ class _BeatPLL:
             # Folded defensively: apply_tempo_estimate already folds what it stores, but a hint
             # banked BEFORE the tap would otherwise re-lock the old octave.
             p = self._fold_to_tap_octave(self.hint_period)
+            p = self._fold_below_preference(p)
             phase = self._anchor_phase(p, self.pending)
             best_score = 0.0
             for ot in self.pending:
@@ -1520,6 +1560,7 @@ class _BeatPLL:
             # (doubling selects a subset of the same lines, halving interleaves extra ones), so
             # the phase anchoring below stays valid without re-deriving the offset.
             best = self._fold_to_tap_octave(best)
+            best = self._fold_below_preference(best)
             self.period = best
             # Anchor the phase to a grid point NEAR the most recent onset, not to the raw offset
             # (which sits near t=0). update_kick measures (t - phase) % period, so a phase left
@@ -2460,6 +2501,10 @@ class _AudioCaptureWorker:
             ts_snare_prev = 0.0   # last raw snare_bins peek, so the merge compares a delta to a
                                   # delta (td is bin-over-bin, not a raw magnitude) — see the
                                   # instrumented finding in tempo_fix_plan.md before "fixing" this
+            ts_bin_dt = 1.0 / tempo_est.odf_rate
+            ts_norm_alpha = ts_bin_dt / (AUDIO_SNARE_NORM_SLOW_S + ts_bin_dt)
+            kick_flux_slow = 0.0
+            snare_flux_slow = 0.0
             t0 = time.time()
             t_start = t0          # fixed; t0 itself gets slewed below, so it can't measure elapsed
             skew_lo = None        # leaky-min envelope of the clock skew — see the slew block below
@@ -2919,12 +2964,22 @@ class _AudioCaptureWorker:
                             ts_k = 0
                             td = ts_acc - ts_prev
                             td = td if td > 0.0 else 0.0
+                            kick_flux_slow += ts_norm_alpha * (td - kick_flux_slow)
                             if using_ext_snare and snare_bins:
                                 self.shared.snare_merge_calls += 1
                                 sd_raw = snare_bins[-1][1]
                                 sd = (sd_raw - ts_snare_prev) * AUDIO_SNARE_ODF_WEIGHT
+                                sd = sd if sd > 0.0 else 0.0
                                 ts_snare_prev = sd_raw
-                                if sd > td:
+                                snare_flux_slow += ts_norm_alpha * (sd - snare_flux_slow)
+                                # Decide the winner on each channel's OWN recent scale, not raw
+                                # amplitude (see AUDIO_SNARE_NORM_SLOW_S) — a channel that's just
+                                # louder in absolute terms must not out-vote the other by default.
+                                # The value actually appended below stays whichever channel's raw
+                                # magnitude won; only the comparison is normalized.
+                                td_n = td / kick_flux_slow if kick_flux_slow > 1e-9 else 0.0
+                                sd_n = sd / snare_flux_slow if snare_flux_slow > 1e-9 else 0.0
+                                if sd_n > td_n:
                                     td = sd
                                     self.shared.snare_merge_hits += 1
                             ts_buf.append(td)
