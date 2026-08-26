@@ -10895,7 +10895,11 @@ class SceneEngine:
                 # (user request 2026-08-26). cross_frac keeps some of the old speed variety while
                 # guaranteeing the crossing uses well under the full interval.
                 cross_frac = random.uniform(0.45, 0.65)
-                speed = max(1.0, n / max(0.05, spread_s * cross_frac))
+                # Slowed to 50-75% of that "just clears in time" speed (user request 2026-08-26,
+                # follow-up: still too much full-darkness time) — the comet now takes noticeably
+                # longer to cross, so more of the strip is lit at any moment, while the cross_frac
+                # margin above still keeps it clear of the next blast.
+                speed = max(1.0, n / max(0.05, spread_s * cross_frac)) * random.uniform(0.5, 0.75)
                 pool["list"].append({
                     "pos": 0.0, "dir": 1,
                     "speed": speed,
