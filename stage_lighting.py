@@ -8231,13 +8231,20 @@ class SceneEngine:
         # toggles land inside that window. Strobe wants the same instant, all-at-once cut as Off
         # (its steady-state slew is already 0 via SLEW_SCENES exclusion); just skip the entry fade too.
         self._strip_entry_until = 0.0 if (instant or name == "strobe") else time.monotonic() + self.STRIP_ENTRY_FADE_S
-        # Aurora/Mirror/Subdivide ease in from BLACK rather than whatever flat color the strip
-        # was just showing — see STRIP_ENTRY_FROM_BLACK's comment. Zeroing _strip_wire here (not
-        # deleting it — _slew_toward snaps instead of easing when an ip has no entry at all)
-        # only affects the ease's starting point for this one entry; steady state is untouched.
+        # Mirror/Subdivide ease in from a DIMMED version of the leftover color, not full black —
+        # see STRIP_ENTRY_FROM_BLACK's comment for why a flat leftover color needed dimming down
+        # in the first place (per-segment hue variance needs to show through immediately, not
+        # resolve late). Full black read as "the strip briefly goes dark before the rollout
+        # kicks in" (user report 2026-08-26) even though the ripple underneath was already
+        # running fine — DIM_FRAC keeps just enough residual brightness that the ease-in never
+        # reads as a blackout while still leaving plenty of headroom for the variance to pop.
+        # (Not deleting the entry — _slew_toward snaps instead of easing when an ip has no entry
+        # at all — only this entry's STARTING value changes; steady state is untouched.)
         if name in self.STRIP_ENTRY_FROM_BLACK and not instant:
+            DIM_FRAC = 0.15
             for ip, wire in self._strip_wire.items():
-                self._strip_wire[ip] = [(0.0, 0.0, 0.0)] * len(wire)
+                self._strip_wire[ip] = [(wr * DIM_FRAC, wg * DIM_FRAC, wb * DIM_FRAC)
+                                         for (wr, wg, wb) in wire]
         # Spatial reveal gate (dissolve/bloom/converge) for the SCENE_ENTRY scenes. Always cleared
         # first so a mid-entry scene change can't leave a stale gate suppressing the new scene.
         self._entry_gate = None
@@ -11048,7 +11055,11 @@ class SceneEngine:
         # Fireworks comet's first-to-last flight — sliding off the start as they arrive. Own
         # timing (duplicate motion) + shared live_color (one hue), independent of the beat.
         SPARKLE_LINE_TAIL = 3               # short line: head + 3 gamma-decaying tail cells
-        SPARKLE_HEAD_NEIGHBOR_FACTOR = 0.45  # brightness of the two segments flanking each head
+        # Brightness at 1 and 2 segments out from each head, both sides — a graduated 2-ring
+        # taper instead of one flat-factor neighbor, so the head reads as a soft blurred blob
+        # rather than 3 distinct point sources at hard-different brightness levels (user
+        # feedback 2026-08-26: the single-flat-neighbor version "seemed individual").
+        SPARKLE_HEAD_BLUR = [0.55, 0.22]
         SPARKLE_LINE_MAX  = 12               # concurrent lines per strip (doubled 2026-08-26)
         # Comet cell-speed: briefly shared Chase's strip-blob array (SPEED_CHASE_STRIP) so the two
         # effects' base travel speed matched, but that array got compressed for Chase's own Slow-
@@ -11135,13 +11146,15 @@ class SceneEngine:
             # tail, TRUE-black gaps.
             n_s = pool["n"]
             slots_d = pool["slots"]
-            # Density doubled (user request 2026-08-26: "double as many sparkles") and the
-            # schedule now GUARANTEES the strip is never left fully dark: if every comet has
-            # already died off the front and the next scheduled spawn is still in the future,
-            # spawn immediately instead of waiting out the timer — that gap (a strip going
-            # completely dark for a beat or more) was the actual complaint, not just density.
+            # Density doubled (user request 2026-08-26: "double as many sparkles"). The schedule
+            # keeps a PROACTIVE floor of concurrent comets — not just a reactive refill once the
+            # strip already went fully empty — since even briefly touching zero read as "runs,
+            # stops, runs again" rather than continuous (follow-up user report, same date): once
+            # the count drops below MIN_CONCURRENT, force the next spawn to happen now instead of
+            # waiting out the schedule, so the strip never gets close to empty in the first place.
             spawn_rate2 = spawn_rate * 2.0
-            if not pool["list"] and pool["next_spawn"] > tm:
+            MIN_CONCURRENT = max(2, SPARKLE_LINE_MAX // 3)
+            if len(pool["list"]) < MIN_CONCURRENT and pool["next_spawn"] > tm:
                 pool["next_spawn"] = tm
             while pool["next_spawn"] <= tm and len(pool["list"]) < SPARKLE_LINE_MAX:
                 if random.random() < 0.65:
@@ -11181,14 +11194,16 @@ class SceneEngine:
                         if 0 <= s < n_s and factor > seg_val[s]:
                             seg_val[s] = factor
                             seg_hue[s] = c["hue_ofs"]
-                        # Two semi-lit neighbors flanking the head (same color, dimmer) — widens
-                        # the head from one hard-edged bright segment into a soft 3-wide blob, so
-                        # more segments read as lit at any instant and the spot looks blurrier
-                        # instead of a single sharp point (user request 2026-08-26).
-                        for ns in (s - 1, s + 1):
-                            if 0 <= ns < n_s and SPARKLE_HEAD_NEIGHBOR_FACTOR > seg_val[ns]:
-                                seg_val[ns] = SPARKLE_HEAD_NEIGHBOR_FACTOR
-                                seg_hue[ns] = c["hue_ofs"]
+                        # Graduated blur flanking the head (same color, tapering brightness) —
+                        # widens the head from one hard-edged bright segment into a soft 5-wide
+                        # blob (2 rings each side) instead of a flat single-step neighbor, which
+                        # read as separate individual dots rather than one blurred spot (user
+                        # feedback 2026-08-26).
+                        for ring, bf in enumerate(SPARKLE_HEAD_BLUR, start=1):
+                            for ns in (s - ring, s + ring):
+                                if 0 <= ns < n_s and bf > seg_val[ns]:
+                                    seg_val[ns] = bf
+                                    seg_hue[ns] = c["hue_ofs"]
                         continue
                     s0 = math.floor(p)
                     frac = p - s0
