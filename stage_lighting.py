@@ -11041,7 +11041,7 @@ class SceneEngine:
         # timing (duplicate motion) + shared live_color (one hue), independent of the beat.
         SPARKLE_LINE_TAIL = 3               # short line: head + 3 gamma-decaying tail cells
         SPARKLE_HEAD_NEIGHBOR_FACTOR = 0.45  # brightness of the two segments flanking each head
-        SPARKLE_LINE_MAX  = 6               # concurrent lines per strip
+        SPARKLE_LINE_MAX  = 12               # concurrent lines per strip (doubled 2026-08-26)
         # Comet cell-speed: briefly shared Chase's strip-blob array (SPEED_CHASE_STRIP) so the two
         # effects' base travel speed matched, but that array got compressed for Chase's own Slow-
         # Ultra spread to stay felt (see SPEED_CHASE_STRIP) and sharing it left Sparkle just as
@@ -11127,6 +11127,14 @@ class SceneEngine:
             # tail, TRUE-black gaps.
             n_s = pool["n"]
             slots_d = pool["slots"]
+            # Density doubled (user request 2026-08-26: "double as many sparkles") and the
+            # schedule now GUARANTEES the strip is never left fully dark: if every comet has
+            # already died off the front and the next scheduled spawn is still in the future,
+            # spawn immediately instead of waiting out the timer — that gap (a strip going
+            # completely dark for a beat or more) was the actual complaint, not just density.
+            spawn_rate2 = spawn_rate * 2.0
+            if not pool["list"] and pool["next_spawn"] > tm:
+                pool["next_spawn"] = tm
             while pool["next_spawn"] <= tm and len(pool["list"]) < SPARKLE_LINE_MAX:
                 if random.random() < 0.65:
                     pos = float(n_s - 1)                                        # the far end
@@ -11135,7 +11143,7 @@ class SceneEngine:
                 # Bounded-uniform interval (not exponential — memoryless expovariate's own long
                 # tail was exactly what produced the occasional multi-second dark gap with nothing
                 # lit at all) so spawns land more evenly over time while staying randomized.
-                mean_interval = 1.0 / max(0.1, spawn_rate)
+                mean_interval = 1.0 / max(0.1, spawn_rate2)
                 pool["next_spawn"] = tm + random.uniform(0.5, 1.5) * mean_interval
                 pool["list"].append({"pos": pos, "dir": -1,   # toward segment 1
                                      "speed": random.uniform(cells_lo, cells_hi),
@@ -11603,12 +11611,20 @@ class SceneEngine:
             now = time.monotonic()
             if bi != cur_bi:
                 cur_bi = bi
+                # Never split a tick's draw across a reshuffle boundary — that used to risk
+                # picking the same unit twice within one pass (the last unit of the old order
+                # landing early in a freshly reshuffled one). Reshuffling happens strictly BETWEEN
+                # ticks now, so a full pass through `order` really does hit every unit exactly
+                # once before any repeat (user request 2026-08-26: "goes through all possible
+                # lights before restarting"), even if that means the very last tick of a pass
+                # lights fewer than k units.
+                if pos >= len(order):
+                    random.shuffle(order)
+                    pos = 0
                 k = max(1, round(len(units) * CLUSTER_FRAC))
+                take = min(k, len(order) - pos)
                 picked = []
-                for _ in range(k):
-                    if pos >= len(order):
-                        random.shuffle(order)
-                        pos = 0
+                for _ in range(take):
                     picked.extend(units[order[pos]])
                     pos += 1
                 cur_cluster = picked
