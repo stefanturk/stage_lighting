@@ -4763,8 +4763,10 @@ class SceneEngine:
     SPEED_CHASE_STRIP = [0.3, 0.5, 0.85, 1.4]
     # Slow re-anchored to the OLD Med value (Sparkle's Slow read as much faster than Chase's
     # Slow); Ultra held fixed and Med/Fast re-spaced geometrically between them (was a flat
-    # halving [12.0,6.0,3.0,1.5]). step_time = SPEED_SPARKLE[speed] / (n*2), so SMALLER is faster.
-    SPEED_SPARKLE = [6.0, 3.78, 2.381, 1.5]
+    # halving [12.0,6.0,3.0,1.5]). step_time = tap.beat_seconds * SPEED_SPARKLE[speed] / (n*2), so
+    # SMALLER is faster. Values doubled from their old wall-clock-second form (2026-08: made
+    # beat-scaled) so a ~120bpm beat (0.5s) reproduces the prior feel exactly.
+    SPEED_SPARKLE = [12.0, 7.56, 4.762, 3.0]
     # Bulb breathing band: how long (seconds) the band pauses at full width — full brightness
     # held on its interior cells — before its tail starts chasing forward and shrinking it back
     # down. Without this the band reversed direction the instant it hit hi_len, so a cell was
@@ -4774,14 +4776,22 @@ class SceneEngine:
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
     SPEED_PULSE   = [64.0, 32.0, 16.0, 8.0]   # 2x'd across the board — was too fast for a breathing scene
-    SPEED_EXPLODE = [6.0, 4.0, 2.0, 1.5]   # beats per pulse cycle (== spread): narrowed — slow 6 / ultra 1.5; middle (4,2) kept as the sweet spot
+    # beats per pulse cycle (== spread): Slow = 2 bars, Med = 1 bar (kept — the "right ratio"
+    # reference), Fast = half a bar, Ultra = every beat. Slow raised from 6->8 beats so comets
+    # launch more often instead of leaving long dark gaps between them.
+    SPEED_EXPLODE = [8.0, 4.0, 2.0, 1.0]
     SPEED_DISCO   = [0.5, 1.0, 2.0, 4.0]   # changes per beat (bigger = faster) — 2x'd across Slow-Ultra
-    SPEED_RAINBOW = [60.0, 40.0, 20.0, 10.0]
-    # Aurora/Mirror: seconds for one full oscillator cycle at a slot's base rate (each slot
-    # jitters ±30% around this) — smaller = faster wander. Same "seconds per cycle,
-    # slow→ultra shrinks" convention as SPEED_RAINBOW.
+    # Beats per full hue cycle (2026-08: was flat wall-clock seconds — doubled from the old
+    # second values so a ~120bpm beat (0.5s) reproduces the prior feel, now scales with tempo).
+    SPEED_RAINBOW = [120.0, 80.0, 40.0, 20.0]
+    # Aurora: seconds for one full oscillator cycle at a slot's base rate (each slot jitters ±30%
+    # around this) — smaller = faster wander. Same "seconds per cycle, slow→ultra shrinks"
+    # convention as SPEED_RAINBOW. Deliberately left as wall-clock — Aurora's whole design is
+    # independent, asynchronous per-slot drift, not something to tie to the beat grid.
     SPEED_AURORA = [50.0, 32.0, 20.0, 12.0]
-    SPEED_MIRROR = [50.0, 32.0, 20.0, 12.0]
+    # Mirror: beats per full ripple cycle (2026-08: was flat wall-clock seconds — doubled from the
+    # old second values so a ~120bpm beat (0.5s) reproduces the prior feel, now scales with tempo).
+    SPEED_MIRROR = [100.0, 64.0, 40.0, 24.0]
     # Subdivide: multiplier on each zone's beat-subdivision stride (bigger = slower/rarer
     # flashes everywhere at once, same "beats per step" convention as SPEED_CHASE).
     SPEED_SUBDIVIDE = [32.0, 25.6, 19.2, 12.8]
@@ -8461,9 +8471,17 @@ class SceneEngine:
                         if i not in cur_set:
                             self._set_cell(i, dr, dg, db, bool(dr or dg or db), force=True)
 
+                # Phase-locked to the shared beat grid via _beat_index (same idiom Checkers/Disco
+                # use) instead of a fresh wall-clock deadline computed each cycle — a live tempo
+                # change now takes effect immediately (not just at the next switch), and switches
+                # stay in sync with other on-beat scenes/taps instead of drifting from whenever
+                # this scene happened to start.
+                spd = self.scene_speeds.get('everywhereallatonce', 2)
+                last_tick = self._beat_index(max(0.05, self.tap.beat_seconds * self.SPEED_EVERYWHERE[spd]))
                 while not self._tls.stop.is_set() and self._is_current():
                     spd = self.scene_speeds.get('everywhereallatonce', 2)
-                    deadline = time.time() + self.tap.beat_seconds * self.SPEED_EVERYWHERE[spd]
+                    interval = max(0.05, self.tap.beat_seconds * self.SPEED_EVERYWHERE[spd])
+                    tick = self._beat_index(interval)
 
                     # Hold current location at the color captured when it flashed on (rv, gv, bv,
                     # set at the switch below) — locked for the whole hold, NOT re-sampled from
@@ -8471,24 +8489,24 @@ class SceneEngine:
                     # flash instead of continuously drifting like Rainbow. The first
                     # EVERYWHERE_FLASH_S after a switch eases from the highlight flash down to
                     # that locked color (smoothstep) instead of snapping straight to it.
-                    while time.time() < deadline and not self._tls.stop.is_set() and self._is_current():
-                        since = time.time() - switch_t0
-                        if since < EVERYWHERE_FLASH_S:
-                            e = since / EVERYWHERE_FLASH_S
-                            e = e * e * (3 - 2 * e)
-                            pr = int(fr + (rv - fr) * e)
-                            pg = int(fg + (gv - fg) * e)
-                            pb = int(fb + (bv - fb) * e)
-                        else:
-                            pr, pg, pb = rv, gv, bv
-                        for i in cur_set:
-                            self._set_cell(i, pr, pg, pb)
-                        self._tls.stop.wait(min(0.04, deadline - time.time()))
+                    since = time.time() - switch_t0
+                    if since < EVERYWHERE_FLASH_S:
+                        e = since / EVERYWHERE_FLASH_S
+                        e = e * e * (3 - 2 * e)
+                        pr = int(fr + (rv - fr) * e)
+                        pg = int(fg + (gv - fg) * e)
+                        pb = int(fb + (bv - fb) * e)
+                    else:
+                        pr, pg, pb = rv, gv, bv
+                    for i in cur_set:
+                        self._set_cell(i, pr, pg, pb)
 
-                    if self._tls.stop.is_set():
-                        return
+                    if tick == last_tick:
+                        self._tls.stop.wait(self._frame_dt())
+                        continue
+                    last_tick = tick
 
-                    # Switch immediately: advance to next step in cycle
+                    # Switch: advance to next step in cycle
                     cur_loc = CYCLE[seq_idx % len(CYCLE)]
                     seq_idx += 1
                     next_set = set(get_indices(cur_loc))
@@ -9788,7 +9806,9 @@ class SceneEngine:
         # the BRIGHT WAVE roams across the stage (WAVE_ROAM_S, indexed by the same speed). So one
         # "speed" control makes the whole rainbow move faster — the drift slider stays plain color
         # drift and no longer touches the roam.
-        WAVE_ROAM_S = [24.0, 14.0, 8.0, 4.0]   # roam seconds per SPEED button (slow → fast)
+        # Beats per roam sweep per SPEED button (slow → fast); doubled from the old wall-clock
+        # seconds so a ~120bpm beat reproduces the prior feel, now scales with tempo.
+        WAVE_ROAM_S = [48.0, 28.0, 16.0, 8.0]
         wave_pos = 0.0   # initialized before rollout so entry matches main loop
         wave_dir = 1.0
 
@@ -9869,14 +9889,15 @@ class SceneEngine:
                 start_h, _, _ = colorsys.rgb_to_hsv(*(c / 255 for c in self.live_color))
                 self._color_dirty = False
             speed = self.scene_speeds.get('rainbow', 1)
-            cycle_s = self.SPEED_RAINBOW[speed]
+            cycle_s = self.tap.beat_seconds * self.SPEED_RAINBOW[speed]
             now = time.time()
             dt = now - prev_t
             phase = (phase + dt / cycle_s) % 1.0
             prev_t = now
 
             # Roam speed from the SPEED button: slow button → slow roam, fast button → fast roam.
-            sweep_s = WAVE_ROAM_S[speed]
+            # Tempo-scaled like the hue cycle above, so the whole rainbow moves with the music.
+            sweep_s = self.tap.beat_seconds * WAVE_ROAM_S[speed]
             wave_pos += wave_dir * dt / sweep_s
             if wave_pos >= 1.0:
                 wave_pos = 1.0; wave_dir = -1.0
@@ -10232,22 +10253,48 @@ class SceneEngine:
         # the block returns. Run a short-lived companion thread that fades the strips' own prior color
         # toward the same target over the same window, concurrently with the blocking bulb fade.
         rv0, gv0, bv0 = self.live_color
-        target = [(max(1, int(rv0 * MAX_V)), max(1, int(gv0 * MAX_V)), max(1, int(bv0 * MAX_V)))] * n
+        def _scaled(rgb):
+            r, g, b = rgb
+            return (max(1, int(r * MAX_V)), max(1, int(g * MAX_V)), max(1, int(b * MAX_V)))
+        target = [_scaled((rv0, gv0, bv0))] * n
         entry_dur = (0.0 if self._instant
                      else max(0.75, self.PULSE_ENTRY_BEATS * self.tap.beat_seconds))
-        if entry_dur > 0 and self._strip_indices:
+
+        # "Dominant color" — the average of whatever's actually lit on stage the instant Pulse
+        # engages (bulbs + strips, whichever scene was previously running — auto via Auto Dim or a
+        # manual button press), captured now before anything below overwrites it. Pulse used to
+        # fade straight from that prior stage into ITS OWN chosen ("primary") color over ~2 beats,
+        # which read as too fast a color change coming out of a scene with a very different color
+        # mix. Now it resolves into a flat wash of that average first (see the fade below), holds
+        # it, and only then eases to primary — same ~2-beat fade speed, just delayed by a 6s hold.
+        dominant_target = target
+        if not self._instant:
+            prev_bulbs = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
+            prev_strips = [self._strip_raw_buf.get(self._dev_anchor.get(i, i), (0, 0, 0, False))[:3]
+                           for i in self._strip_indices]
+            samples = [c for c in (prev_bulbs + prev_strips) if any(c)]
+            if samples:
+                ns = len(samples)
+                dr = sum(c[0] for c in samples) / ns
+                dg = sum(c[1] for c in samples) / ns
+                db = sum(c[2] for c in samples) / ns
+                dominant_target = [_scaled((dr, dg, db))] * n
+
+        def _fade_strips_to(target_rgb, duration):
+            # this spawns its own raw thread, which never runs through _start()'s _runner —
+            # thread-locals don't inherit across threads, so self._tls.stop would be unset there;
+            # close over this generation's Event explicitly instead.
+            if duration <= 0 or not self._strip_indices:
+                return
             strip_prev = {i: self._strip_raw_buf.get(self._dev_anchor.get(i, i), (0, 0, 0, False))[:3]
                           for i in self._strip_indices}
-            tr, tg, tb = target[0]
+            tr, tg, tb = target_rgb
             fade_t0 = time.time()
-            my_stop = self._tls.stop   # this spawns its own raw thread below, which never runs
-                                  # through _start()'s _runner — thread-locals don't inherit
-                                  # across threads, so self._tls.stop would be unset there; close
-                                  # over this generation's Event explicitly instead.
+            my_stop = self._tls.stop
 
             def _strip_entry_fade():
-                while not my_stop.is_set() and time.time() - fade_t0 < entry_dur:
-                    e = min(1.0, (time.time() - fade_t0) / entry_dur)
+                while not my_stop.is_set() and time.time() - fade_t0 < duration:
+                    e = min(1.0, (time.time() - fade_t0) / duration)
                     e = e * e * (3 - 2 * e)
                     for i, (pr, pg, pb) in strip_prev.items():
                         self._set_light(i, int(pr + (tr - pr) * e), int(pg + (tg - pg) * e),
@@ -10255,12 +10302,29 @@ class SceneEngine:
                     time.sleep(0.03)
 
             threading.Thread(target=_strip_entry_fade, daemon=True).start()
+
         # _crossfade_in BLOCKS for the whole window, so this is also how long the pulse thread
         # takes to reach its steady loop — it bails on _stop / scene supersession, so an impatient
-        # scene change still cuts straight through.
-        self._crossfade_in(target, beats=self.PULSE_ENTRY_BEATS)
+        # scene change still cuts straight through. (When self._instant, dominant_target ==
+        # target and entry_dur == 0, so this is exactly the old instant-snap behavior.)
+        _fade_strips_to(dominant_target[0], entry_dur)
+        self._crossfade_in(dominant_target, beats=self.PULSE_ENTRY_BEATS)
         if self._tls.stop.is_set():
             return
+
+        if not self._instant:
+            HOLD_S = 6.0
+            hold_t0 = time.time()
+            while (time.time() - hold_t0 < HOLD_S
+                   and not self._tls.stop.is_set() and self._is_current()):
+                self._tls.stop.wait(min(0.2, HOLD_S - (time.time() - hold_t0)))
+            if self._tls.stop.is_set() or not self._is_current():
+                return
+            _fade_strips_to(target[0], entry_dur)
+            self._crossfade_in(target, beats=self.PULSE_ENTRY_BEATS)
+            if self._tls.stop.is_set():
+                return
+
         prev_t = time.time()   # restart the clock after the fade so phase advances from 0 cleanly
         while not self._tls.stop.is_set() and self._is_current():
             now = time.time()
@@ -10531,7 +10595,11 @@ class SceneEngine:
                     if now_m >= blob["next_turn"]:
                         blob["dir"] = random.choice((1, -1))
                         blob["speed"] = random.uniform(2.5 * smult, 5.0 * smult)
-                        blob["next_turn"] = now_m + random.uniform(0.4, 1.6)
+                        # Turn interval scaled by the live beat length (not a fixed wall-clock
+                        # range) so the "organic" random re-picks stay tempo-relative instead of
+                        # drifting away from the beat as BPM changes. Multiplier range chosen so a
+                        # ~120bpm beat (0.5s) reproduces the old 0.4-1.6s wall-clock feel.
+                        blob["next_turn"] = now_m + random.uniform(0.8, 3.2) * self.tap.beat_seconds
                     blob["pos"] = (blob["pos"] + blob["dir"] * blob["speed"] * dt) % max(L, 1)
                 half = self.CHASE_STRIP_BLOB_LEN / 2.0
                 for ci, slot in enumerate(slots_d):
@@ -10788,7 +10856,10 @@ class SceneEngine:
     # colour-flicker. No flash on the segments: the moving comet is the ONLY light. It flies off
     # the end and the strip goes dark until the next blast — the sparse gaps the prototype locked in.
     STRIP_COMET_SPEED    = (4.0, 9.0)   # cells/sec, randomized per comet
-    STRIP_COMET_TAIL_LEN = 9            # cells of gamma-decaying tail behind each head
+    # cells of gamma-decaying tail behind each head, by speed tier — longer at Slow (helps fill the
+    # frame between the now-less-frequent blasts) and shorter at Ultra (keeps fast cadence crisp
+    # instead of smearing into a blur).
+    STRIP_COMET_TAIL_LEN = [12, 9, 7, 5]
     STRIP_ENTRY_FADE_S   = 0.8          # strip's prior colors fade to dark over this long at scene entry
 
     def _fireworks_strips(self, phase, wrapped):
@@ -10810,6 +10881,7 @@ class SceneEngine:
             strips.setdefault(dev, []).append((si, seg))
         if not strips:
             return
+        tail_len = self.STRIP_COMET_TAIL_LEN[self.scene_speeds.get('fireworks', 1)]
         t = time.monotonic()
         # ONE unified head colour for every comet this frame — the value-maxed blast color (same
         # per-blast hue wobble as the bulb shockwave, see _fireworks_loop), so the burst reads as a
@@ -10825,12 +10897,12 @@ class SceneEngine:
         span = self.drift_amount / 2.0
         if span > 0.0:
             k_rgb = []
-            for k in range(self.STRIP_COMET_TAIL_LEN + 1):
-                hh = (h0 - span * k / self.STRIP_COMET_TAIL_LEN) % 1.0   # -hue: purple → blue
+            for k in range(tail_len + 1):
+                hh = (h0 - span * k / tail_len) % 1.0   # -hue: purple → blue
                 rv, gv, bv = colorsys.hsv_to_rgb(hh, s0, 1.0)
                 k_rgb.append((rv * 255.0, gv * 255.0, bv * 255.0))
         else:
-            k_rgb = [(cr0, cg0, cb0)] * (self.STRIP_COMET_TAIL_LEN + 1)
+            k_rgb = [(cr0, cg0, cb0)] * (tail_len + 1)
         pools = self._fw_comets
 
         for dev, cells in strips.items():
@@ -10852,7 +10924,7 @@ class SceneEngine:
                     "speed": random.uniform(*self.STRIP_COMET_SPEED),
                 })
 
-            pad = self.STRIP_COMET_TAIL_LEN + 1
+            pad = tail_len + 1
             alive = []
             for c in pool["list"]:
                 c["pos"] += c["dir"] * c["speed"] * dt
@@ -10867,9 +10939,9 @@ class SceneEngine:
             seg_val = [0.0] * n
             seg_rgb = [(cr0, cg0, cb0)] * n
             for c in pool["list"]:
-                for k in range(self.STRIP_COMET_TAIL_LEN + 1):
+                for k in range(tail_len + 1):
                     p = c["pos"] - c["dir"] * k
-                    factor = (1.0 - k / self.STRIP_COMET_TAIL_LEN) ** 1.6   # smooth gamma falloff to 0
+                    factor = (1.0 - k / tail_len) ** 1.6   # smooth gamma falloff to 0
                     p0 = math.floor(p)
                     frac = p - p0
                     for s, w in ((int(p0), 1.0 - frac), (int(p0) + 1, frac)):
@@ -11171,11 +11243,13 @@ class SceneEngine:
             lo = (max(1, int(full[0] * 0.30)), max(1, int(full[1] * 0.30)), max(1, int(full[2] * 0.30)))  # dim: 30%
             head_col = full   # value-maxed shared line color
             speed = self.scene_speeds.get('sparkle', 1)
-            step_time = self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
+            step_time = self.tap.beat_seconds * self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
             rate = 1.0 / step_time   # cells/sec the band's active edge advances
             mult = SPARKLE_SPD_MULT[speed]
             cells_lo, cells_hi = 2.5 * mult, 5.0 * mult
-            spawn_rate = 2.0 * mult   # comets/sec per strip — more (and faster) as the speed button rises
+            # comets/sec per strip = `mult` comets per beat — tempo-relative instead of a fixed
+            # real-time rate, so spawn density breathes with the music like the rest of the scene.
+            spawn_rate = mult / max(0.05, self.tap.beat_seconds)
             now = time.time()
             dt = now - prev_t
             prev_t = now
@@ -11312,7 +11386,9 @@ class SceneEngine:
         left/right-symmetric at every instant since a slot's value is a pure function of its
         distance from ITS row's center (_row_edge_weight), never of left/right position
         itself — distinct from Aurora, whose whole point is independent per-slot noise with
-        no shared shape at all. Not beat-quantized — pure wall-clock ripple."""
+        no shared shape at all. Travel speed now scales with the live tap tempo (2026-08) —
+        continuous phase, not beat-index-quantized, since the ripple is inherently a smooth
+        traveling wave rather than a series of discrete steps."""
         rows = self._rows_slots()
         live = set(self._live_slot_list())
         n_rows = max(1, len(rows))
@@ -11328,11 +11404,19 @@ class SceneEngine:
         RING_SPAN_D    = 1.4     # how many rings fit across [0,1] distance at once (visual density)
         ANCHOR_HUE_RATE = 0.045  # hue units the BASE color rotates per full ripple cycle — successive
                                   # ripples carry a visibly different color, a full wheel every ~22 cycles
-        t0 = time.time()
+        phase = 0.0
+        prev_t = time.time()
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('mirror', 1)
-            cycle_s = self.SPEED_MIRROR[speed]
-            t = (time.time() - t0) / cycle_s
+            cycle_s = self.tap.beat_seconds * self.SPEED_MIRROR[speed]
+            now = time.time()
+            dt = now - prev_t
+            prev_t = now
+            # Accumulate phase (not a raw elapsed/cycle_s ratio) so tempo changes mid-ripple don't
+            # cause a phase jump — same continuous-phase idiom Fireworks/Ocean use. cos() below is
+            # periodic in t with period 1, so wrapping to [0,1) is safe.
+            phase = (phase + dt / cycle_s) % 1.0
+            t = phase
             rv, gv, bv = self._live_color_eased()
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             h_anchor = (h + t * ANCHOR_HUE_RATE) % 1.0
@@ -11806,17 +11890,23 @@ class SceneEngine:
             self._tls.stop.wait(self._frame_dt())
 
     def _strobe_loop(self):
-        on = True
+        # Phase-locked to the shared beat grid via _beat_index (same idiom Checkers/Disco use)
+        # instead of a free-running self-timed toggle, so flashes land exactly on-beat and stay
+        # in sync with other on-beat scenes/taps instead of drifting from whenever this scene
+        # happened to start.
+        last_tick = None
         while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             speed = self.scene_speeds.get('strobe', 1)
-            half = self.tap.beat_seconds * self.SPEED_STROBE[speed] / 2
-            if on:
-                self._set_all_reliable(r, g, b)
-            else:
-                self._set_all_reliable(0, 0, 0, on=False)
-            on = not on
-            self._tls.stop.wait(max(0, half - 0.015))
+            half = max(0.03, self.tap.beat_seconds * self.SPEED_STROBE[speed] / 2)
+            tick = self._beat_index(half)
+            if tick != last_tick:
+                last_tick = tick
+                if tick % 2 == 0:
+                    self._set_all_reliable(r, g, b)
+                else:
+                    self._set_all_reliable(0, 0, 0, on=False)
+            self._tls.stop.wait(self._frame_dt())
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 
