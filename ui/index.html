@@ -444,7 +444,7 @@
       grid-template-columns: repeat(2, 1fr);
       gap: 2px;
     }
-    .pst {
+    .pst, .prt {
       padding: 4px 5px;
       border-radius: 8px;
       font-size: 6px;
@@ -459,7 +459,7 @@
       -webkit-tap-highlight-color: transparent;
       transition: background 0.1s, color 0.1s, border-color 0.1s;
     }
-    .pst.active {
+    .pst.active, .prt.active {
       background: #2e1a3a;
       border-color: #6a3a8a;
       color: #b866e0;
@@ -852,6 +852,34 @@
       gap: 6px;
     }
 
+    .scenes-header {
+      display: flex;
+      justify-content: flex-end;
+      margin-bottom: 4px;
+    }
+    .favorites-toggle-btn {
+      font-size: 9px;
+      letter-spacing: 0.5px;
+      padding: 4px 8px;
+      border-radius: 8px;
+      background: #111;
+      border: 1px solid #333;
+      color: #ccc;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .favorites-toggle-btn.active {
+      background: #2e2a1a;
+      border-color: #8a7a3a;
+      color: #e0c866;
+    }
+    /* Same grid look as .scenes, just three section-pairs (Chill/Solid/Crazy) instead of five —
+       favoriting only ever concerns AUTO_SCENES (see SceneEngine.AUTO_SCENES). */
+    .favorites-grid {
+      grid-template-rows: repeat(3, 18px 72px);
+    }
+    .scenes.hidden, .favorites-grid.hidden { display: none; }
+
     .section-label {
       grid-column: 1 / -1;
       font-size: 7px;
@@ -903,6 +931,13 @@
       100% { box-shadow: 0 0 0 3px transparent, 0 0 0 0 rgba(62,207,94,0); }
     }
     .sb.auto-flash { animation: auto-scene-flash 0.5s ease-out; }
+    /* Favorites view: un-favorite refused (last favorite in its category) — brief red flash so
+       the tap doesn't read as unresponsive. */
+    @keyframes favorite-denied-flash {
+      0%   { box-shadow: 0 0 0 3px #e02020, 0 0 20px 6px rgba(224,32,32,0.85); }
+      100% { box-shadow: 0 0 0 3px transparent, 0 0 0 0 rgba(224,32,32,0); }
+    }
+    .sb.favorite-denied { animation: favorite-denied-flash 0.4s ease-out; }
 
     /* Mini light diagrams (location scenes) */
     .mini-stage { display: flex; flex-direction: column; gap: 2px; align-items: center; margin-bottom: 5px; }
@@ -1704,7 +1739,11 @@
 
   <!-- Left column: scene grid -->
   <div class="left-col">
+    <div class="scenes-header">
+      <button class="favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which chill/solid/crazy scenes Auto Scene is allowed to use">★ Favorites</button>
+    </div>
     <div class="scenes" id="scenes"></div>
+    <div class="scenes favorites-grid hidden" id="favorites-grid"></div>
   </div>
 
   <!-- Right column: controls -->
@@ -1752,6 +1791,10 @@
       <div class="pulse-style-block disabled" id="pulse-style-block" title="Beat Light flash shape: soft (long tail + pre-rise), medium (default), hard (instant strobe), reverse (builds up, snaps off)">
         <div class="pulse-style-btns" id="pulse-style-btns"></div>
         <div class="pulse-style-label">flash style</div>
+      </div>
+      <div class="pulse-style-block disabled" id="pulse-rate-block" title="Beat Light rate: how often it fires on the same beat grid, relative to normal">
+        <div class="pulse-style-btns" id="pulse-rate-btns"></div>
+        <div class="pulse-style-label">flash rate</div>
       </div>
       <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
         <label class="pulse-toggle">
@@ -1808,6 +1851,19 @@
             </div>
             <div class="level-meter-labels">
               <span>Kick</span><span>Snare</span>
+            </div>
+          </div>
+          <div class="level-meter-block" id="diag-meter-block" title="CPU load (1-min avg) / dropped-audio rate">
+            <div class="level-meter-bars">
+              <div class="level-meter" id="cpu-level-meter">
+                <div class="level-meter-fill" id="cpu-level-fill"></div>
+              </div>
+              <div class="level-meter" id="drop-level-meter">
+                <div class="level-meter-fill" id="drop-level-fill"></div>
+              </div>
+            </div>
+            <div class="level-meter-labels">
+              <span>CPU</span><span>Drop</span>
             </div>
           </div>
         </div>
@@ -2402,40 +2458,43 @@
   }
 
   // ── Scene grid ───────────────────────────────────────────────────────
+  // `attach(btn, sceneId)` is pluggable so the Favorites view (below) can reuse the exact same
+  // icon/diagram/label rendering with a click handler that toggles favorite status instead of
+  // attachHoldBehavior's tap/hold-to-preview machinery.
+  function buildSceneBtn(s, attach) {
+    const btn = document.createElement('div');
+    btn.className = `sb ${s.cls}`;
+    btn.id = `btn-${s.id}`;
+    attach(btn, s.id);
+    if (s.diagram) {
+      const ms = document.createElement('div');
+      ms.className = 'mini-stage';
+      s.diagram.forEach(row => {
+        const mr = document.createElement('div');
+        mr.className = 'mini-row';
+        row.forEach(on => {
+          const d = document.createElement('div');
+          d.className = 'md ' + (on ? 'on' : 'off');
+          mr.appendChild(d);
+        });
+        ms.appendChild(mr);
+      });
+      btn.appendChild(ms);
+    } else if (s.icon) {
+      const ic = document.createElement('span');
+      ic.className = 'icon';
+      ic.textContent = s.icon;
+      btn.appendChild(ic);
+    }
+    const lbl = document.createElement('span');
+    lbl.textContent = s.label;
+    btn.appendChild(lbl);
+    return btn;
+  }
+
   function buildScenes() {
     const grid = document.getElementById('scenes');
     grid.innerHTML = '';
-    function buildSceneBtn(s) {
-      const btn = document.createElement('div');
-      btn.className = `sb ${s.cls}`;
-      btn.id = `btn-${s.id}`;
-      attachHoldBehavior(btn, s.id);
-      if (s.diagram) {
-        const ms = document.createElement('div');
-        ms.className = 'mini-stage';
-        s.diagram.forEach(row => {
-          const mr = document.createElement('div');
-          mr.className = 'mini-row';
-          row.forEach(on => {
-            const d = document.createElement('div');
-            d.className = 'md ' + (on ? 'on' : 'off');
-            mr.appendChild(d);
-          });
-          ms.appendChild(mr);
-        });
-        btn.appendChild(ms);
-      } else if (s.icon) {
-        const ic = document.createElement('span');
-        ic.className = 'icon';
-        ic.textContent = s.icon;
-        btn.appendChild(ic);
-      }
-      const lbl = document.createElement('span');
-      lbl.textContent = s.label;
-      btn.appendChild(lbl);
-      return btn;
-    }
-
     SCENES.forEach(s => {
       if (s.section !== undefined) {
         const lbl = document.createElement('div');
@@ -2447,12 +2506,85 @@
       if (s.pair) {
         const wrapper = document.createElement('div');
         wrapper.className = 'sb-pair' + (s.col ? ' col' : '');
-        s.pair.forEach(half => wrapper.appendChild(buildSceneBtn(half)));
+        s.pair.forEach(half => wrapper.appendChild(buildSceneBtn(half, attachHoldBehavior)));
         grid.appendChild(wrapper);
         return;
       }
-      grid.appendChild(buildSceneBtn(s));
+      grid.appendChild(buildSceneBtn(s, attachHoldBehavior));
     });
+  }
+
+  // ── Favorites view ───────────────────────────────────────────────────
+  // A separate, simpler render of just the Chill/Solid/Crazy scenes (SceneEngine.AUTO_SCENES) —
+  // same buttons as the main board, but a tap here toggles favorite status (Auto Scene rotation
+  // eligibility) instead of switching scenes, and the white "selected" ring instead marks which
+  // scenes are currently favorited. Independent of currentScene/setScene entirely.
+  let favoriteScenes = new Set();
+  let showingFavorites = false;
+
+  function buildFavoritesView() {
+    const grid = document.getElementById('favorites-grid');
+    grid.innerHTML = '';
+    let section = null;
+    SCENES.forEach(s => {
+      if (s.section !== undefined) { section = s.section; return; }
+      if (!['Chill', 'Solid', 'Crazy'].includes(section)) return;
+      const btn = buildSceneBtn(s, (btn, sceneId) => {
+        btn.onclick = () => tapFavorite(sceneId);
+      });
+      if (section !== grid.dataset.lastSection) {
+        const lbl = document.createElement('div');
+        lbl.className = 'section-label';
+        lbl.textContent = section;
+        grid.appendChild(lbl);
+        grid.dataset.lastSection = section;
+      }
+      grid.appendChild(btn);
+    });
+    _updateFavoritesRings();
+  }
+
+  function _updateFavoritesRings() {
+    const grid = document.getElementById('favorites-grid');
+    if (!grid) return;
+    grid.querySelectorAll('.sb').forEach(el => {
+      const sceneId = el.id.replace(/^btn-/, '');
+      el.classList.toggle('active', favoriteScenes.has(sceneId));
+    });
+  }
+
+  function toggleFavoritesView() {
+    showingFavorites = !showingFavorites;
+    document.getElementById('scenes')?.classList.toggle('hidden', showingFavorites);
+    document.getElementById('favorites-grid')?.classList.toggle('hidden', !showingFavorites);
+    document.getElementById('favorites-toggle-btn')?.classList.toggle('active', showingFavorites);
+  }
+
+  async function tapFavorite(sceneId) {
+    const wasFavorite = favoriteScenes.has(sceneId);
+    try {
+      const data = await fetch('/favorites', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scene: sceneId, favorite: !wasFavorite }),
+      }).then(r => r.json());
+      if (data.favorite_scenes) {
+        favoriteScenes = new Set(data.favorite_scenes);
+        _updateFavoritesRings();
+      }
+      if (!data.ok) {
+        // Refused (e.g. last favorite in its category) — briefly flash the button red rather
+        // than silently doing nothing, so the tap doesn't read as unresponsive. Scoped to the
+        // favorites grid specifically — btn-<scene> ids are duplicated between it and the main
+        // board (hidden while this view is open), and a plain getElementById would find the
+        // main board's (invisible) copy instead of the one the user actually tapped.
+        const btn = document.getElementById('favorites-grid')?.querySelector(`#btn-${sceneId}`);
+        if (btn) {
+          btn.classList.add('favorite-denied');
+          setTimeout(() => btn.classList.remove('favorite-denied'), 400);
+        }
+      }
+    } catch (e) {}
   }
 
   // ── State polling ────────────────────────────────────────────────────
@@ -2684,6 +2816,14 @@
       audioSnareLevelRaw = data.audio_snare_level_raw ?? audioSnareLevelRaw;
       _updateAudioLevelGate();
     }
+    if (data.cpu_load1 !== undefined) {
+      cpuLoad1 = data.cpu_load1;
+      _updateSimpleMeterBar('cpu', cpuLoad1, CPU_METER_MAX);
+    }
+    if (data.audio_shed_rate_sps !== undefined) {
+      audioShedRateSps = data.audio_shed_rate_sps;
+      _updateSimpleMeterBar('drop', audioShedRateSps, DROP_METER_MAX);
+    }
     if (data.auto_dim_manual_hold !== undefined) {
       const held = !!data.auto_dim_manual_hold;
       document.getElementById('silence-fallback-label')?.classList.toggle('held', held);
@@ -2694,6 +2834,7 @@
       const p = document.getElementById('pulse-toggle');
       if (p) p.checked = pulseEnabled;
       document.getElementById('pulse-style-block')?.classList.toggle('disabled', !pulseEnabled);
+      document.getElementById('pulse-rate-block')?.classList.toggle('disabled', !pulseEnabled);
       _updateBeatLightColor();
     }
     if (data.pulse_firing !== undefined && !!data.pulse_firing !== pulseFiring) {
@@ -2704,6 +2845,14 @@
     if (data.pulse_style !== undefined && data.pulse_style !== pulseStyle && !cmdHeld('pulse_style')) {
       pulseStyle = data.pulse_style;
       updatePulseStyleBtns(pulseStyle);
+    }
+    if (data.pulse_rate !== undefined && data.pulse_rate !== pulseRate && !cmdHeld('pulse_rate')) {
+      pulseRate = data.pulse_rate;
+      updatePulseRateBtns(pulseRate);
+    }
+    if (data.favorite_scenes !== undefined) {
+      favoriteScenes = new Set(data.favorite_scenes);
+      _updateFavoritesRings();
     }
     // While auto is driving from the server, follow its color on the swatches so the
     // highlighted swatch matches what's actually playing.
@@ -3125,6 +3274,12 @@
   // tuned from real numbers instead of guesswork.
   let audioLevelRaw = 0, audioGate = 1000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
+  let cpuLoad1 = 0, audioShedRateSps = 0;
+  // Ceilings for the CPU/dropped-audio bars, not derived from the live value for the same reason
+  // as LEVEL_METER_MAX above — a stable reference rather than a self-rescaling one. The router has
+  // ~4 real cores (see router-is-4-core-multiprocessing-plan), so a load average of 4 is "pegged".
+  const CPU_METER_MAX = 4.0;
+  const DROP_METER_MAX = 2.0;
   // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
   // volume changes and stay a stable reference to compare hits against over a set.
@@ -3262,6 +3417,15 @@
     _updateLevelMeterBar('snare', audioSnareLevelRaw);
   }
 
+  // Same fill-bar look as the kick/snare meters above, but no threshold tick — CPU/dropped-audio
+  // have no gate to compare against, just a value against a fixed ceiling.
+  function _updateSimpleMeterBar(prefix, val, max) {
+    const fill = document.getElementById(prefix + '-level-fill');
+    if (!fill) return;
+    fill.style.height = `${Math.max(0, Math.min(100, (val / max) * 100))}%`;
+    fill.classList.toggle('above', val >= max);
+  }
+
   function setTempoSource(on) {
     holdCmd('tempo_source');
     tempoSource = on ? 'audio' : 'manual';
@@ -3290,6 +3454,7 @@
     // Flash style only means anything while Beat Light is on — grey it out otherwise, but
     // leave its selection alone so the choice is preserved for next time.
     document.getElementById('pulse-style-block')?.classList.toggle('disabled', !on);
+    document.getElementById('pulse-rate-block')?.classList.toggle('disabled', !on);
     // Don't wait for the next poll to repaint the knob — switching Beat Light on in a silent room
     // should go red immediately rather than sitting purple for a frame.
     _updateBeatLightColor();
@@ -3332,6 +3497,41 @@
   function updatePulseStyleBtns(style) {
     document.querySelectorAll('.pst').forEach(el => {
       el.classList.toggle('active', el.dataset.style === style);
+    });
+  }
+
+  // ── Flash rate (Beat Light fire-rate multiplier, same PLL beat grid) ────
+  const PULSE_RATE_VALUES = [0.5, 1, 2, 4];
+  const PULSE_RATE_LABELS = ['half', 'norm', '2x', '4x'];
+  let pulseRate = 1;   // mirrors the server's pulse_rate
+
+  function buildPulseRateBtns() {
+    const container = document.getElementById('pulse-rate-btns');
+    container.innerHTML = '';
+    PULSE_RATE_VALUES.forEach((rate, i) => {
+      const el = document.createElement('div');
+      el.className = 'prt';
+      el.dataset.rate = String(rate);
+      el.textContent = PULSE_RATE_LABELS[i];
+      el.onclick = () => setPulseRate(rate);
+      container.appendChild(el);
+    });
+  }
+
+  function setPulseRate(rate) {
+    holdCmd('pulse_rate');
+    pulseRate = rate;
+    updatePulseRateBtns(rate);
+    fetch('/pulse_rate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rate }),
+    }).catch(() => {});
+  }
+
+  function updatePulseRateBtns(rate) {
+    document.querySelectorAll('.prt').forEach(el => {
+      el.classList.toggle('active', Number(el.dataset.rate) === rate);
     });
   }
 
@@ -4341,7 +4541,10 @@
   buildSpeedBtns();
   buildPulseStyleBtns();
   updatePulseStyleBtns(pulseStyle);
+  buildPulseRateBtns();
+  updatePulseRateBtns(pulseRate);
   buildScenes();
+  buildFavoritesView();
   document.getElementById('btn-off')?.classList.add('active');
   applyNoDriftState(PRESETS[selectedSwatch]);
   // Self-scheduling poll at ~10 Hz (_pollIntervalMs); the server caps the real animation

@@ -290,6 +290,13 @@ AUDIO_THRESH_RATIO = 1.8
 AUDIO_THRESH_RATIO_LOW = 1.1     # re-arm floor: must be well BELOW THRESH_RATIO, not just under it
 AUDIO_NOISE_FLOOR = 40.0
 AUDIO_KICK_REFRACTORY_S = 0.16
+# The kick trigger used to compare its fast envelope against a slow (1.5s) envelope of recent
+# loudness (AUDIO_THRESH_RATIO above) — self-normalizing, so a set that gets louder over the night
+# doesn't need retuning, but also means the bar a transient must clear never actually rises with
+# the room, so any transient inside louder background music could keep clearing it just as easily
+# as before. Kick now instead compares its fast envelope against a FIXED floor that never adapts:
+AUDIO_KICK_ABS_THRESH = 6000.0      # fixed fast-envelope floor a kick must clear (of 32767)
+AUDIO_KICK_ABS_THRESH_LOW = 3500.0  # re-arm floor: must settle well below ABS_THRESH first
 AUDIO_HIGH_REFRACTORY_S = 0.05   # high-band events (hats/ghost notes) can be 16ths
 AUDIO_PLL_LOCK_TOLERANCE = 0.20      # was 0.15 — tuned against 3 real songs, not just synthetic
                                       # drums: a touch more slack per onset keeps genuine beats
@@ -2518,9 +2525,8 @@ class _AudioCaptureWorker:
             kf_alpha = kick_filt.stages[0].alpha
             kf_y1 = kf_y2 = 0.0
             ko_fast_alpha = kick_onset.fast_alpha
-            ko_slow_alpha = kick_onset.slow_alpha
             ko_refractory = kick_onset.refractory_s
-            ko_fast, ko_slow = 0.0, 1e-6
+            ko_fast = 0.0
             ko_armed = True
             ko_last_onset_t = -1e9
             ts_stride = tempo_est.stride
@@ -3020,17 +3026,16 @@ class _AudioCaptureWorker:
                             ts_prev = ts_acc
                             ts_acc = 0.0
 
-                    # Inlined _OnsetDetector(kick_onset).process(kv, t) — see that method for
-                    # the original, commented version (edge-triggered w/ hysteresis).
+                    # Edge-triggered w/ hysteresis against a FIXED floor (AUDIO_KICK_ABS_THRESH),
+                    # not a ratio against recent loudness — see the constant's comment above for
+                    # why. Was: _OnsetDetector(kick_onset).process(kv, t), ratio-based.
                     mag = kv if kv >= 0 else -kv
                     ko_fast += ko_fast_alpha * (mag - ko_fast)
-                    ko_slow += ko_slow_alpha * (mag - ko_slow)
-                    ratio = ko_fast / ko_slow if ko_slow else 0.0
                     onset = False
                     if not ko_armed:
-                        if ratio < AUDIO_THRESH_RATIO_LOW:
+                        if ko_fast < AUDIO_KICK_ABS_THRESH_LOW:
                             ko_armed = True
-                    elif (ratio > AUDIO_THRESH_RATIO and ko_fast > AUDIO_NOISE_FLOOR
+                    elif (ko_fast > AUDIO_KICK_ABS_THRESH
                           and t - ko_last_onset_t >= ko_refractory):
                         ko_last_onset_t = t
                         ko_armed = False
@@ -4938,6 +4943,9 @@ class SceneEngine:
     # whatever is physically on its LEDs toward the new scene, then the per-scene steady-state slew
     # above takes over (0 again for sawtooth/animated scenes, so their sharpness returns).
     # Hold/preview (_instant) still snaps.
+    # (Was silently shadowed 0.8s by a same-named Fireworks-local constant lower in this class,
+    # cutting the real window to 0.8s everywhere and causing Mirror's 3-phase entry glitch — fixed
+    # 2026-08-26 by renaming that one to FIREWORKS_STRIP_ENTRY_FADE_S; 2.0s is now the real value.)
     STRIP_ENTRY_FADE_S = 2.0
     # Mirror/Subdivide paint per-slot color VARIANCE from frame one, but the generic entry ease
     # above starts every segment from whatever flat color the PREVIOUS scene left on the strip —
@@ -4950,6 +4958,12 @@ class SceneEngine:
     # that resolves late. Aurora instead gets its own bespoke entry fade (see _aurora_loop,
     # matching Rainbow's approach) since it needed a real prior color to blend from, not black.
     STRIP_ENTRY_FROM_BLACK = {"mirror", "subdivide"}
+    # How long the STRIP_ENTRY_FROM_BLACK dim-down itself takes to ease in, BEFORE the (much
+    # longer) STRIP_ENTRY_FADE_S rise-back-up begins. Short on purpose — the dim floor is meant to
+    # register almost immediately (only its previous incarnation was an literal same-tick snap,
+    # visible as an instant hardware "flash to low light" the moment the button was pressed) — see
+    # the dim-ease block in _set_scene_locked and _slew_toward.
+    STRIP_DIM_EASE_S = 0.15
     # How EVERY scene ENTERS (its spatial rollout), independent of the previous scene — ONE
     # place naming the rollout for every scene that has one, so "how does X roll in" always has
     # a single spot to look at and tune. Two families still EXECUTE differently, though:
@@ -4965,14 +4979,26 @@ class SceneEngine:
     #     dispatch code (see _set_scene_locked) rather than by _build_entry_gate. Unifying these
     #     onto the reveal-gate mechanism too is a separate, larger project — this table is step
     #     one (one place to name/tune every rollout), not a full merge of the execution paths.
+    # "gate_strips" (default False, only set True below): should the reveal-gate cascade above
+    # stagger strip segments the same way it staggers bulbs? Most scenes' strip animation is
+    # already independent/continuous by design (Sparkle's comet pools, Chase's blob tracks,
+    # Heartbeat's whole-strip units) — for those, gating strip segments only produces the
+    # "strip doesn't light until the reveal reaches it" bug (2026-08-26), so they're exempt: a
+    # strip segment ALWAYS renders live from the scene's very first frame, regardless of the
+    # bulb-only reveal order it still runs alongside. Ocean/Mirror/Subdivide are a genuinely
+    # different case — a single continuous spatial field painted across bulbs AND segments
+    # together, where the reveal literally IS the wave/ripple physically arriving — so they keep
+    # segments in the combined cascade. Disco's staggered dissolve is likewise meant to visibly
+    # include strip segments joining one shuffle together with the bulbs. See _build_entry_gate /
+    # _gateable_slots / _set_slot for where this flag is read.
     # Every unlisted scene enters by plain fade (bulb hardware fade + the strip entry window above).
     SCENE_ROLLOUT = {
-        "disco":       {"kind": "dissolve"},
+        "disco":       {"kind": "dissolve", "gate_strips": True},
         "fireworks":   {"kind": "bloom"},
-        "ocean":       {"kind": "bloom"},
+        "ocean":       {"kind": "bloom", "gate_strips": True},
         "sparkle":     {"kind": "bloom"},
-        "mirror":      {"kind": "converge"},
-        "subdivide":   {"kind": "converge"},
+        "mirror":      {"kind": "converge", "gate_strips": True},
+        "subdivide":   {"kind": "converge", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
         # front/back: sweep along the stage's DEPTH (back-to-front row order — see _rows_for),
         # not left/right. "front" always reveals front-most row first, receding toward the back;
@@ -5207,6 +5233,11 @@ class SceneEngine:
         self._tap_settle_timer = None   # see note_tap_tempo_tap: fires once tapping goes quiet
         self._auto_scene_history = []   # last few scenes, to avoid immediate repeats
         self._auto_color_history = []   # last few color indices, to avoid immediate repeats
+        # Global (no per-user/session concept in this app) set of scenes Auto Scene is allowed to
+        # pick — every other AUTO_SCENES member stays manually selectable, just excluded from the
+        # random rotation. Defaults to everything favorited so a fresh install behaves exactly like
+        # today until the operator un-favorites something. See _set_favorite/_auto_pick_scene.
+        self.favorite_scenes = set(load_settings().get("favorite_scenes", list(self.AUTO_SCENES)))
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
         self._auto_thread.start()
 
@@ -5274,7 +5305,13 @@ class SceneEngine:
         # _set_scene_locked. Bulbs are untouched (they already cascade and are command-rate-limited).
         self._strip_slew_s = 0.0       # 0 = instant; >0 = ease-to-target seconds (~full fade)
         self._strip_entry_until = 0.0  # monotonic deadline of the scene-entry fade window (see STRIP_ENTRY_FADE_S)
+        self._strip_dim_until = 0.0    # monotonic deadline of the brief STRIP_ENTRY_FROM_BLACK dim-down
+                                       # ease (see _set_scene_locked / STRIP_DIM_EASE_S) — 0 = inactive
+        self._strip_dim_target = {}    # ip -> [(r,g,b) floats] the dim-down ease's target, while active
         self._entry_gate = None        # active reveal gate {'reveal': {slot: t}, 'until': t} or None (see SCENE_ENTRY)
+        self._gate_strips_flag = False  # does the current scene's entry gate also stagger strip
+                                        # segments (True) or leave them always-live (False)? — see
+                                        # SCENE_ROLLOUT's "gate_strips" key and _build_entry_gate
         self._strip_wire = {}          # ip -> [(r,g,b) floats]  currently-displayed color (flush-thread)
         self._strip_n = {}             # ip -> resolved segment count (from _build_slots)
         self._strip_lock = threading.Lock()
@@ -5385,6 +5422,11 @@ class SceneEngine:
         # pulse_enabled so the choice survives Beat Light being toggled off/on — see
         # _fire_pulse_flash.
         self.pulse_style = "medium"
+        # Rate multiplier on top of whatever stride _pulse_stride would otherwise return (the
+        # fixed every-4th-beat fallback, or a detected snare pattern's own period) — 0.5 halves
+        # the flash rate, 2/4 double/quadruple it, all on the SAME PLL beat grid, inheriting the
+        # same confidence/lock gating. See _pulse_stride.
+        self.pulse_rate = 1
         self._pulse_gen = 0   # ramp-generation token — see _fire_pulse_flash
         # "soft" style's pre-rise claims _pulse_gen for the beat it's armed for, so the later
         # peak call knows to reuse that token instead of superseding it — see
@@ -5733,14 +5775,29 @@ class SceneEngine:
                 return beats
         return self.STRIP_REVEAL_BUCKETS[-1][1]
 
+    def _gateable_slots(self):
+        """Slots the entry-gate reveal cascade staggers this scene entry. When the current scene's
+        gate_strips flag (SCENE_ROLLOUT) is off — the default — this is bulb (flood) slots only:
+        every strip segment is exempt from the reveal gate entirely and renders live from frame
+        one (see _set_slot), so a strip's own animation never waits for "stage order" to reach it.
+        When the flag is on (Ocean/Mirror/Subdivide/Disco — scenes whose visual identity is a
+        single field or dissolve spanning bulbs AND segments together), every slot participates,
+        exactly as before this flag existed."""
+        if not self._slots:
+            return list(range(self._n()))
+        if self._gate_strips_flag:
+            return list(range(len(self._slots)))
+        return [i for i, (dev, seg) in enumerate(self._slots) if seg == 0]
+
     def _build_entry_gate(self, kind):
-        """Build the reveal gate for a SCENE_ENTRY kind: every render slot gets a reveal time, and
-        _set_slot silently drops writes to a slot before its time — so the previous displayed state
-        (bulb color / strip wire) persists there until the new scene "reaches" it. Timing rides
-        _cascade_plan, so the reveal paces exactly like the location cascades (beat-synced,
-        √count-budgeted). Returns {'reveal': {slot: t_mono}, 'until': t_mono}."""
-        n = self._n_slots()
-        order = list(range(n))
+        """Build the reveal gate for a SCENE_ENTRY kind: every GATEABLE render slot (see
+        _gateable_slots) gets a reveal time, and _set_slot silently drops writes to a slot before
+        its time — so the previous displayed state (bulb color / strip wire) persists there until
+        the new scene "reaches" it. Timing rides _cascade_plan, so the reveal paces exactly like
+        the location cascades (beat-synced, √count-budgeted). Returns {'reveal': {slot: t_mono},
+        'until': t_mono}."""
+        order = self._gateable_slots()
+        n = len(order)
         if kind == "dissolve":
             random.shuffle(order)
         else:
@@ -6349,12 +6406,32 @@ class SceneEngine:
         (_strip_seg_outgoing) — that segment isn't "entering" anything, it's the old scene still
         mid-motion, and chasing its constantly-moving target with a ~STRIP_ENTRY_FADE_S time
         constant just makes it visibly lag behind its own animation. Those segments keep the
-        scene's normal steady-state slew instead, per-segment."""
+        scene's normal steady-state slew instead, per-segment.
+
+        A brief STRIP_ENTRY_FROM_BLACK dim-down (_strip_dim_until/_strip_dim_target, set by
+        _set_scene_locked) preempts everything else below for its short window: eases `wire`
+        toward the dim target over STRIP_DIM_EASE_S instead of toward `target`, so even the
+        dim-down itself is a fade, not the instant same-tick snap this used to be. Once that
+        window closes, normal entry/steady-state easing (toward `target`, above) resumes exactly
+        where the dim-ease left `wire` — no seam."""
         wire = self._strip_wire.get(ip)
         if wire is None or len(wire) != len(target):
             self._strip_wire[ip] = [(float(r), float(g), float(b)) for (r, g, b) in target]
             return target
-        entry_active = time.monotonic() < self._strip_entry_until
+        now = time.monotonic()
+        dim_target = self._strip_dim_target.get(ip) if now < self._strip_dim_until else None
+        if dim_target is not None and len(dim_target) == len(target):
+            out = []
+            alpha = min(1.0, (dt / self.STRIP_DIM_EASE_S) * 3.0)
+            for i, (dr, dg, db) in enumerate(dim_target):
+                cr, cg, cb = wire[i]
+                cr += (dr - cr) * alpha
+                cg += (dg - cg) * alpha
+                cb += (db - cb) * alpha
+                wire[i] = (cr, cg, cb)
+                out.append((int(round(cr)), int(round(cg)), int(round(cb))))
+            return out
+        entry_active = now < self._strip_entry_until
         base_slew = self._strip_slew_s
         if not entry_active and base_slew <= 0:
             self._strip_wire[ip] = [(float(r), float(g), float(b)) for (r, g, b) in target]
@@ -6518,6 +6595,17 @@ class SceneEngine:
         UI square and buffers its windowed color for the flush thread. raw=True writes the segment
         color EXACTLY (bypasses the brightness window) — the location rest floor is authored raw,
         same as _set_raw does for bulbs; only strip segments honor it (floods go through _set_raw)."""
+        my_gen = getattr(self._tls, 'gen', -1)
+        dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
+        # Strip-segment gate exemption (see SCENE_ROLLOUT's gate_strips / _gateable_slots): most
+        # scenes' strip animation is independent/continuous by design and was never meant to wait
+        # for the bulb-side reveal cascade to reach it — gating it anyway produced the 2026-08-26
+        # "strip doesn't sparkle until stage order gets there" bug. A strip segment whose scene
+        # doesn't opt into combined gating skips BOTH the crossfade-generation arbitration and the
+        # reveal-gate check below entirely and always paints — it is never "not yet revealed."
+        # Bulb slots (seg == 0), and every slot when gate_strips is on, keep the exact checks below.
+        if seg != 0 and not self._gate_strips_flag:
+            pass
         # Live crossfade rollout arbitration (see _set_scene_locked / _is_current): while a
         # soft handoff is in progress, the OUTGOING generation and the INCOMING generation
         # can both be calling _set_slot concurrently. The reveal gate below is the INCOMING
@@ -6527,8 +6615,7 @@ class SceneEngine:
         # arbitration runs FIRST: the outgoing generation bypasses the gate entirely and
         # backs off only once the incoming scene has actually claimed a slot; the incoming
         # generation is the one the gate still applies to, exactly as before.
-        my_gen = getattr(self._tls, 'gen', -1)
-        if my_gen == self._outgoing_gen and time.monotonic() < self._outgoing_deadline:
+        elif my_gen == self._outgoing_gen and time.monotonic() < self._outgoing_deadline:
             if slot in self._reveal_claimed:
                 return
         else:
@@ -6560,7 +6647,6 @@ class SceneEngine:
                 r = int(pr + (r - pr) * e)
                 g = int(pg + (g - pg) * e)
                 b = int(pb + (b - pb) * e)
-        dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
         if seg == 0:
             self._set_light(dev, r, g, b, on, force=force)
             return
@@ -7462,7 +7548,7 @@ class SceneEngine:
             if self.auto_on:
                 self._auto_pick_color()
             group = "SOLID"
-            pool = self.SCENE_GROUPS[group]
+            pool = self._favorite_pool(group)
             candidates = [s for s in pool if s != restore] or pool
             bi = self._beat_index(max(0.05, self.tap.beat_seconds))
             self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
@@ -7805,15 +7891,14 @@ class SceneEngine:
             # every-4th-beat floor — never confidence-scaled, so the flash count per measure
             # never changes on its own.
             sp = at.snare_period
-            if sp > 1:
-                return sp
-            return 4
+            base = sp if sp > 1 else 4
+            return max(1, round(base / self.pulse_rate))
         # Manual tap: always flashes, and clears the hysteresis latch on the way past. The latch
         # means "already flashing, so use the lower release threshold", which is a claim about the
         # AUDIO path only — leaving it set would let a round trip through manual mode hand Auto Tap
         # the release threshold as its start threshold.
         self._pulse_flash_on = False
-        return 4
+        return max(1, round(4 / self.pulse_rate))
 
     def _pulse_phase(self, stride):
         """Which residue of the beat index Beat Light fires on.
@@ -8240,15 +8325,30 @@ class SceneEngine:
         # reads as a blackout while still leaving plenty of headroom for the variance to pop.
         # (Not deleting the entry — _slew_toward snaps instead of easing when an ip has no entry
         # at all — only this entry's STARTING value changes; steady state is untouched.)
+        # Root cause found 2026-08-26: this used to write the dimmed value straight into
+        # _strip_wire — the flush loop's OWN "currently displayed" state — synchronously, with no
+        # easing at all; the very next ~25ms flush tick streamed it to real hardware as an instant
+        # snap ("phase 1" of the reported 3-phase glitch), before anything about this scene switch
+        # had actually eased. _strip_dim_until/_strip_dim_target instead record a short-lived
+        # target that _slew_toward eases wire toward over STRIP_DIM_EASE_S (quick, but not an
+        # instant cut) before the normal, much longer STRIP_ENTRY_FADE_S rise-back-up takes over
+        # exactly where the dim-ease left off.
         if name in self.STRIP_ENTRY_FROM_BLACK and not instant:
             DIM_FRAC = 0.15
-            for ip, wire in self._strip_wire.items():
-                self._strip_wire[ip] = [(wr * DIM_FRAC, wg * DIM_FRAC, wb * DIM_FRAC)
-                                         for (wr, wg, wb) in wire]
+            self._strip_dim_until = time.monotonic() + self.STRIP_DIM_EASE_S
+            self._strip_dim_target = {
+                ip: [(wr * DIM_FRAC, wg * DIM_FRAC, wb * DIM_FRAC) for (wr, wg, wb) in wire]
+                for ip, wire in self._strip_wire.items()
+            }
+        else:
+            self._strip_dim_until = 0.0
         # Spatial reveal gate (dissolve/bloom/converge) for the SCENE_ENTRY scenes. Always cleared
         # first so a mid-entry scene change can't leave a stale gate suppressing the new scene.
         self._entry_gate = None
         gate_kind = self.SCENE_ENTRY.get(name)
+        # Does this scene's reveal gate (if any) also stagger strip segments, or leave them
+        # always-live? See SCENE_ROLLOUT's "gate_strips" comment / _gateable_slots.
+        self._gate_strips_flag = self.SCENE_ROLLOUT.get(name, {}).get("gate_strips", False)
         if gate_kind and not instant and self._n_slots() > 1:
             self._entry_gate = self._build_entry_gate(gate_kind)
         if handoff:
@@ -8919,8 +9019,33 @@ class SceneEngine:
             "auto_window_conf": round(avg, 3),
         }
 
+    def _favorite_pool(self, group):
+        """SCENE_GROUPS[group] filtered down to favorited scenes. The `or` fallback is a
+        defensive backstop only — _set_favorite refuses to empty a category — but random.
+        randrange(0) would crash outright if that invariant were ever violated some other way."""
+        return [s for s in self.SCENE_GROUPS[group] if s in self.favorite_scenes] or self.SCENE_GROUPS[group]
+
+    def set_favorite(self, scene, favorite):
+        """Toggle a scene's Auto Scene eligibility. Un-favoriting the last favorited scene in its
+        chill/solid/crazy category is refused — Auto Scene must always have at least one pick per
+        category — everything else (manual selection via /scene/<name>) is unaffected either way."""
+        group = next((g for g, names in self.SCENE_GROUPS.items() if scene in names), None)
+        if group is None:
+            return False, "unknown scene"
+        if not favorite:
+            remaining = [s for s in self.SCENE_GROUPS[group]
+                         if s in self.favorite_scenes and s != scene]
+            if not remaining:
+                return False, "at least one favorite per category is required"
+        if favorite:
+            self.favorite_scenes.add(scene)
+        else:
+            self.favorite_scenes.discard(scene)
+        mutate_settings(lambda data: data.__setitem__("favorite_scenes", sorted(self.favorite_scenes)))
+        return True, None
+
     def _auto_pick_scene(self, group):
-        pool = self.SCENE_GROUPS[group]
+        pool = self._favorite_pool(group)
         name, tries = self.current, 0
         while True:
             name = pool[random.randrange(len(pool))]
@@ -10868,7 +10993,11 @@ class SceneEngine:
     # instead of smearing into a blur). Ultra is exactly 1/4 of Slow (user request 2026-08-26: "4x
     # more of them" at Ultra than Slow).
     STRIP_COMET_TAIL_LEN = [12, 9, 6, 3]
-    STRIP_ENTRY_FADE_S   = 0.8          # strip's prior colors fade to dark over this long at scene entry
+    # Fireworks-comet-local entry fade — NOT the generic strip entry-fade window (that one is
+    # STRIP_ENTRY_FADE_S at :4941; this used to shadow that exact class attribute name, silently
+    # cutting the real generic window from 2.0s to 0.8s everywhere, which was the root cause of
+    # Mirror's 3-phase entry glitch — see :4941's comment. Renamed 2026-08-26, value unchanged.
+    FIREWORKS_STRIP_ENTRY_FADE_S = 0.8   # strip's prior colors fade to dark over this long at scene entry
 
     def _fireworks_strips(self, phase, wrapped):
         """Drive each mapped strip as a shockwave-triggered comet cascade (see class comment above).
@@ -10975,7 +11104,7 @@ class SceneEngine:
                                 seg_rgb[s] = k_rgb[k]
 
             entry = self._fw_entry
-            entry_e = min(1.0, (t - entry['t0']) / self.STRIP_ENTRY_FADE_S) if entry else 1.0
+            entry_e = min(1.0, (t - entry['t0']) / self.FIREWORKS_STRIP_ENTRY_FADE_S) if entry else 1.0
             for si, seg in cells:
                 v = seg_val[seg - 1]
                 if v <= 0.001:
@@ -11481,6 +11610,30 @@ class SceneEngine:
         RING_SPAN_D    = 1.4     # how many rings fit across [0,1] distance at once (visual density)
         ANCHOR_HUE_RATE = 0.045  # hue units the BASE color rotates per full ripple cycle — successive
                                   # ripples carry a visibly different color, a full wheel every ~22 cycles
+        # Segment-aware entry fade for strip segments, same fix Sparkle/Fireworks already applied
+        # for themselves (2026-08-26): Mirror keeps strip segments in the combined reveal-gate
+        # cascade (gate_strips=True — the ripple genuinely needs to visibly "arrive" at each
+        # segment together with the bulbs), but painting every slot every frame straight into
+        # _set_slot relied entirely on the GENERIC strip entry-fade window
+        # (_strip_entry_until/STRIP_ENTRY_FADE_S), whose fixed duration can be shorter than this
+        # scene's own reveal-gate cascade on a strip-heavy rig/slow tempo — once the generic
+        # window closed, a still-not-yet-revealed segment would SNAP straight to live the instant
+        # its own reveal time passed, instead of easing (the reported "second faster rollout").
+        # Blending here, keyed to each segment's OWN gate_reveal time, removes that mismatch
+        # regardless of rig size or tempo.
+        strip_prev = {s: self._strip_raw_buf.get(s, (0, 0, 0, False))[:3]
+                      for dev in self._strip_indices for s in self._dev_slot_list(dev)}
+        ENTRY_FADE_S = max(1.0, 2.0 * self.tap.beat_seconds)
+        t_entry0 = time.monotonic()
+        entry_gate = self._entry_gate
+        gate_reveal = entry_gate["reveal"] if entry_gate else None
+
+        def entry_e_for(slot):
+            if self._instant:
+                return 1.0
+            seg_t0 = gate_reveal.get(slot, t_entry0) if gate_reveal is not None else t_entry0
+            return min(1.0, (time.monotonic() - seg_t0) / ENTRY_FADE_S)
+
         phase = 0.0
         prev_t = time.time()
         while not self._tls.stop.is_set() and self._is_current():
@@ -11506,7 +11659,16 @@ class SceneEngine:
                     hh = (h_anchor + ring_hue_span * (ring - 0.5)) % 1.0
                     vv = max(0.05, min(1.0, v * (1.0 - RING_VAL_SPAN * 0.5 + RING_VAL_SPAN * ring)))
                     rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
-                    self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
+                    R, G, B = int(rr * 255), int(gg * 255), int(bb * 255)
+                    prev = strip_prev.get(slot)
+                    if prev is not None:
+                        e = entry_e_for(slot)
+                        if e < 1.0:
+                            pr, pg, pb = prev
+                            R = int(pr + (R - pr) * e)
+                            G = int(pg + (G - pg) * e)
+                            B = int(pb + (B - pb) * e)
+                    self._set_slot(slot, R, G, B)
             self._tls.stop.wait(self._frame_dt())
 
     def _subdivide_loop(self, r, g, b):
@@ -11573,6 +11735,23 @@ class SceneEngine:
         def smoothstep(x):
             return x * x * (3 - 2 * x)
 
+        # Segment-aware entry fade for strip segments — same fix as Mirror above (gate_strips=True
+        # keeps Subdivide's strip segments in the combined reveal cascade, but the generic strip
+        # entry-fade window's fixed duration can be shorter than the actual cascade on a
+        # strip-heavy rig, producing the same "second faster rollout" snap Mirror had).
+        strip_prev = {sl: self._strip_raw_buf.get(sl, (0, 0, 0, False))[:3]
+                      for dev in self._strip_indices for sl in self._dev_slot_list(dev)}
+        ENTRY_FADE_S = max(1.0, 2.0 * self.tap.beat_seconds)
+        t_entry0 = time.monotonic()
+        entry_gate = self._entry_gate
+        gate_reveal = entry_gate["reveal"] if entry_gate else None
+
+        def entry_e_for(sl):
+            if self._instant:
+                return 1.0
+            seg_t0 = gate_reveal.get(sl, t_entry0) if gate_reveal is not None else t_entry0
+            return min(1.0, (time.monotonic() - seg_t0) / ENTRY_FADE_S)
+
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('subdivide', 1)
             beat_mult = self.SPEED_SUBDIVIDE[speed]
@@ -11631,7 +11810,16 @@ class SceneEngine:
                     rr = r0 + (r1 - r0) * mix
                     gg = g0 + (g1 - g0) * mix
                     bb = b0 + (b1 - b0) * mix
-                    self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
+                    R, G, B = int(rr * 255), int(gg * 255), int(bb * 255)
+                    prev = strip_prev.get(slot)
+                    if prev is not None:
+                        e = entry_e_for(slot)
+                        if e < 1.0:
+                            pr, pg, pb = prev
+                            R = int(pr + (R - pr) * e)
+                            G = int(pg + (G - pg) * e)
+                            B = int(pb + (B - pb) * e)
+                    self._set_slot(slot, R, G, B)
 
             self._tls.stop.wait(self._frame_dt())
 
@@ -13191,9 +13379,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "audio_capture_busy_pct": round(getattr(engine.audio_tempo, "_capture_busy_s", 0.0), 0),
                     "audio_snare_merge_calls": getattr(engine.audio_tempo, "_snare_merge_calls", 0),
                     "audio_snare_merge_hits": getattr(engine.audio_tempo, "_snare_merge_hits", 0),
+                    # 1-minute load average (POSIX, ~4 real cores on the router — see
+                    # router-is-4-core-multiprocessing-plan) for the CPU diagnostic gauge.
+                    "cpu_load1": round(os.getloadavg()[0], 2),
                     "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
+                    "pulse_rate": engine.pulse_rate,
+                    "favorite_scenes": sorted(engine.favorite_scenes),
                     # On but NOT flashing is a real, common state (no lock, nothing audible,
                     # confidence under AUDIO_CONF_FLASH_MIN, Auto Dim parked, scene is off/strobe)
                     # and it used to be indistinguishable in the UI from on-and-flashing. The
@@ -13312,7 +13505,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             # auto won't change scene/color a moment after the user just did. (Auto
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
             _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed", "/tempo_source", "/pulse",
-                             "/pulse_style", "/silence_fallback",
+                             "/pulse_style", "/silence_fallback", "/favorites",
                              "/drift", "/brightness", "/highlight", "/settings", "/tapchase/")
             if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
                 engine.note_user_activity()
@@ -13405,6 +13598,26 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     engine.pulse_style = style
                     save_settings_keys(pulse_style=style)
                 self._json({"pulse_style": engine.pulse_style})
+            elif self.path == "/pulse_rate":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                rate = body.get("rate")
+                if rate not in (0.5, 1, 2, 4):
+                    self.send_response(400); self.end_headers(); return
+                if rate != engine.pulse_rate:
+                    engine.pulse_rate = rate
+                    save_settings_keys(pulse_rate=rate)
+                self._json({"pulse_rate": engine.pulse_rate})
+            elif self.path == "/favorites":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                scene = body.get("scene")
+                favorite = bool(body.get("favorite"))
+                if scene not in SceneEngine.AUTO_SCENES:
+                    self.send_response(400); self.end_headers(); return
+                ok, err = engine.set_favorite(scene, favorite)
+                self._json({"ok": ok, "error": err,
+                            "favorite_scenes": sorted(engine.favorite_scenes)})
             elif self.path == "/silence_fallback":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
@@ -13854,6 +14067,10 @@ def main():
         # Migrate the old soft/hard-only bool (pre-4-way-style settings.json).
         _pulse_style = "hard" if settings.get("pulse_hard_enabled") else "medium"
     engine.pulse_style = _pulse_style
+    _pulse_rate = settings.get("pulse_rate")
+    if _pulse_rate not in (0.5, 1, 2, 4):
+        _pulse_rate = 1
+    engine.pulse_rate = _pulse_rate
 
     if bool(settings.get("auto_on", False)):
         engine.set_auto(True)
