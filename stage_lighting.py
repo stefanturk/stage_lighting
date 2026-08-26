@@ -5012,7 +5012,6 @@ class SceneEngine:
     # immediate regardless of tempo instead of a harsh snap on the very next render frame.
     COLOR_REAPPLY_FADE_S = 0.35
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
-    OUTGOING_MAX_S = 3.0    # safety cap — the outgoing thread never outlives this either way
     # Sawtooth brightness envelope: on these mostly-one-color scenes, each light/segment snaps to
     # full the instant it gets a new color, then decays linearly toward the min-thumb floor over the
     # time until it's next due to change — highlighting the active change and dimming stale lights.
@@ -5055,9 +5054,10 @@ class SceneEngine:
         self._gen = 0
         self._tls = threading.local()
         # Live crossfade rollout: on a soft handoff into a SCENE_ENTRY scene, the outgoing
-        # scene's thread is kept alive (not killed) for up to OUTGOING_MAX_S so it keeps
-        # animating the not-yet-revealed slots instead of freezing them. See _is_current(),
-        # _set_scene_locked, _set_slot.
+        # scene's thread is kept alive (not killed) until the incoming scene's own entry gate
+        # finishes revealing every slot (gate["until"], itself bounded by _cascade_plan's beat
+        # budget) so it keeps animating the not-yet-revealed slots instead of freezing them. See
+        # _is_current(), _set_scene_locked, _set_slot.
         self._outgoing_thread = None
         self._outgoing_gen = -1
         self._outgoing_deadline = 0.0
@@ -8252,8 +8252,20 @@ class SceneEngine:
         if gate_kind and not instant and self._n_slots() > 1:
             self._entry_gate = self._build_entry_gate(gate_kind)
         if handoff:
-            self._outgoing_deadline = min(self._entry_gate["until"],
-                                           time.monotonic() + self.OUTGOING_MAX_S)
+            # Root cause found 2026-08-26: OUTGOING_MAX_S (3.0s) could cut the outgoing thread
+            # off BEFORE the entry gate's own "until" deadline on a strip-heavy rig — _n_slots()
+            # counts every strip segment, so _cascade_plan's budget (up to CASCADE_BUDGET_MAX=6
+            # beats) routinely computes a gate["until"] past 3 real seconds (6 beats is already
+            # 3.6s+ at 100bpm, more at slower tempo). Once the outgoing thread hit that artificial
+            # 3s cap and stopped, but the incoming scene's reveal gate hadn't finished yet, NEITHER
+            # thread wrote the not-yet-revealed slots for the rest of the gate window — a real
+            # dead zone, not just a brief flicker. Comet strips land at the far end of bloom/
+            # converge reveal order by construction (_strip_coords places segments marching
+            # outward, i.e. away from center), so they were the slots most likely to fall in that
+            # gap — explaining both "Sparkle's strips never light" and "Mirror still goes dark
+            # before rollout" as the SAME bug. gate["until"] is already bounded by
+            # CASCADE_BUDGET_MAX in beats, so no separate wall-clock cap is needed here.
+            self._outgoing_deadline = self._entry_gate["until"]
         # phase_origin is intentionally left untouched here — it's the tap-tempo beat
         # clock, not a property of the scene. Resetting it on every switch used to
         # decouple the show from the tapped groove each time you changed scenes.
