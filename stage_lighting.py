@@ -10251,11 +10251,10 @@ class SceneEngine:
         # toward the same target over the same window, concurrently with the blocking bulb fade.
         rv0, gv0, bv0 = self.live_color
         target = [(max(1, int(rv0 * MAX_V)), max(1, int(gv0 * MAX_V)), max(1, int(bv0 * MAX_V)))] * n
-        # Flat wall-clock fade-in duration (2026-08: a "hold the prior scene's average color for
-        # 6s, then fade" version was tried and reverted per user feedback — it didn't read right
-        # live. This is the actual fix: just a longer single fade, doubled from ~2s to 4s, not
-        # tempo-scaled beats like the rest of the scene's steady-state timing).
-        PULSE_ENTRY_FADE_S = 4.0
+        # Flat wall-clock fade-in duration (not tempo-scaled beats like the rest of the scene's
+        # steady-state timing). History: 2 beats -> 4s (dominant-color-hold tried & reverted) ->
+        # settled back to 2s once the real strip-flattening bug was fixed (2026-08-26).
+        PULSE_ENTRY_FADE_S = 2.0
         entry_dur = 0.0 if self._instant else PULSE_ENTRY_FADE_S
         entry_beats = entry_dur / max(0.05, self.tap.beat_seconds)
         if entry_dur > 0 and self._strip_indices:
