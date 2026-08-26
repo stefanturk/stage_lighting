@@ -9685,6 +9685,21 @@ class SceneEngine:
         # generation, so even a loop that didn't exit in time is now superseded and
         # cannot resurrect when a new loop starts.
         self._thread = None
+        # A handoff _set_scene_locked just set up for the generation _start() (our caller) is
+        # about to create must NOT be retired here — that killed the crossfade's own outgoing
+        # thread within milliseconds of its creation, defeating the entire soft-handoff
+        # mechanism (found 2026-08-26: this is why Mirror's not-yet-revealed slots went dark
+        # instead of continuing to animate during the converge cascade — every SCENE_ENTRY-gated
+        # scene's handoff was silently broken this way, just most visible on Mirror because its
+        # "converge" reveal exposes nearly the whole stage at once, compounded by the strip
+        # entry-dim). self._handoff_gen == self._gen + 1 iff _set_scene_locked just computed it
+        # for the very switch this _kill() call belongs to (checked before _start() below bumps
+        # self._gen) — _set_scene_locked's own explicit _retire_outgoing() call already retired
+        # any OLDER outgoing generation before setting this one up, so skipping here just once
+        # is safe; a later hard switch's _kill() will retire this one normally once the guard no
+        # longer matches.
+        if self._handoff_gen == self._gen + 1:
+            return
         self._retire_outgoing()
 
     def _retire_outgoing(self):
@@ -11060,7 +11075,13 @@ class SceneEngine:
         # rather than 3 distinct point sources at hard-different brightness levels (user
         # feedback 2026-08-26: the single-flat-neighbor version "seemed individual").
         SPARKLE_HEAD_BLUR = [0.55, 0.22]
-        SPARKLE_LINE_MAX  = 12               # concurrent lines per strip (doubled 2026-08-26)
+        # Concurrent lines per strip. Was doubled from 6 to 12 (2026-08-26) to fix a reported
+        # "dead time" gap, which two rounds of spawn-schedule tuning didn't fix; that gap turned
+        # out to be a per-frame CPU cost / GIL-contention stutter (see the twinkle-loop and
+        # _hue_shift_rgb comments below), not a density shortfall — dialed back to 9 (still up
+        # from the original 6) now that the real fix targets frame cost directly, so the extra
+        # inner-loop work from more concurrent comets doesn't reintroduce the same problem.
+        SPARKLE_LINE_MAX  = 9
         # Comet cell-speed: briefly shared Chase's strip-blob array (SPEED_CHASE_STRIP) so the two
         # effects' base travel speed matched, but that array got compressed for Chase's own Slow-
         # Ultra spread to stay felt (see SPEED_CHASE_STRIP) and sharing it left Sparkle just as
@@ -11178,6 +11199,14 @@ class SceneEngine:
             pool["list"] = alive
             seg_val = [0.0] * n_s
             seg_hue = [0.0] * n_s   # which comet's own hue_ofs currently owns this segment
+            # Track which segments actually got lit this frame — lets the twinkle bookkeeping
+            # below scan only THESE (plus any segment it's still mid-decay on), instead of every
+            # segment on the whole strip every frame regardless of comet count (see its own
+            # comment: that O(strip-length) unconditional scan was a real, measured contributor
+            # to per-frame CPU cost that could push a frame over budget under load, producing a
+            # visible freeze-then-jump stutter — root-caused 2026-08-26 after two spawn-scheduling
+            # fixes failed to solve the reported "runs, stops, runs again").
+            lit_segs = set()
             for c in pool["list"]:
                 for k in range(SPARKLE_LINE_TAIL + 1):
                     p = c["pos"] - c["dir"] * k          # tail trails behind, toward the end it came from
@@ -11194,6 +11223,7 @@ class SceneEngine:
                         if 0 <= s < n_s and factor > seg_val[s]:
                             seg_val[s] = factor
                             seg_hue[s] = c["hue_ofs"]
+                            lit_segs.add(s)
                         # Graduated blur flanking the head (same color, tapering brightness) —
                         # widens the head from one hard-edged bright segment into a soft 5-wide
                         # blob (2 rings each side) instead of a flat single-step neighbor, which
@@ -11204,6 +11234,7 @@ class SceneEngine:
                                 if 0 <= ns < n_s and bf > seg_val[ns]:
                                     seg_val[ns] = bf
                                     seg_hue[ns] = c["hue_ofs"]
+                                    lit_segs.add(ns)
                         continue
                     s0 = math.floor(p)
                     frac = p - s0
@@ -11213,6 +11244,7 @@ class SceneEngine:
                             if val > seg_val[s]:
                                 seg_val[s] = val
                                 seg_hue[s] = c["hue_ofs"]
+                                lit_segs.add(s)
             def entry_e_for(slot):
                 if self._instant:
                     return 1.0
@@ -11225,7 +11257,11 @@ class SceneEngine:
             twinkle_until = pool["twinkle_until"]
             twinkle_mult = pool["twinkle_mult"]
             alpha = min(1.0, dt / TWINKLE_RAMP_S) if dt > 0 else 1.0
-            for seg_i in range(n_s):
+            # Only segments actually lit this frame, plus any still winding down a PRIOR twinkle
+            # dip (tracked in these two dicts) or still mid-entry-fade, need bookkeeping — was an
+            # unconditional range(n_s) scan every frame regardless of how many segments were lit.
+            twinkle_candidates = lit_segs | twinkle_until.keys() | twinkle_mult.keys()
+            for seg_i in twinkle_candidates:
                 if seg_val[seg_i] <= 0.001 or entry_e_for(slots_d[seg_i]) < 1.0:
                     twinkle_until.pop(seg_i, None)
                     twinkle_mult.pop(seg_i, None)
@@ -11301,8 +11337,12 @@ class SceneEngine:
     def _hue_shift_rgb(r, g, b, ofs):
         """Rotate an RGB triple's hue by a small `ofs` — shared tiny per-slot color-variance
         helper for Chase and Sparkle, the two scenes whose whole shape used to be one exact
-        color throughout. A no-op on black/fully-desaturated input, where hue is meaningless."""
-        if ofs == 0.0 or (r <= 0 and g <= 0 and b <= 0):
+        color throughout. A no-op on black/fully-desaturated input, where hue is meaningless.
+        Also a no-op below a tiny |ofs| threshold (a hue nudge under ~0.36 degrees is invisible)
+        — this is called per lit segment per frame in Sparkle's hot path, and `ofs` there is
+        almost never exactly 0.0 (it's a sum of continuous random offsets), so the old
+        exact-zero check rarely skipped the colorsys round-trip in practice."""
+        if abs(ofs) < 0.001 or (r <= 0 and g <= 0 and b <= 0):
             return r, g, b
         h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
         if s <= 0.0:
