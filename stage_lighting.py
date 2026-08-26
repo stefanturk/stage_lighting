@@ -10259,8 +10259,17 @@ class SceneEngine:
         entry_dur = 0.0 if self._instant else PULSE_ENTRY_FADE_S
         entry_beats = entry_dur / max(0.05, self.tap.beat_seconds)
         if entry_dur > 0 and self._strip_indices:
-            strip_prev = {i: self._strip_raw_buf.get(self._dev_anchor.get(i, i), (0, 0, 0, False))[:3]
-                          for i in self._strip_indices}
+            # PER-SEGMENT hold, not per-device: the previous version keyed strip_prev by DEVICE
+            # and read only ONE representative "anchor" slot's color (_dev_anchor, picked for the
+            # UI square) per whole strip, then FLOODED the entire physical strip with that single
+            # color via _set_light — so a strip showing, say, Checkers' alternating red/white
+            # pattern collapsed to one flat color (whichever the anchor segment happened to be)
+            # on the very first frame, before any fade had even progressed. That flattening is
+            # what looked like "everything snaps to white instantly, then fades to red" (user
+            # report 2026-08-26). Now every segment keeps and fades its OWN true prior color via
+            # _set_slot, exactly like the bulb crossfade above.
+            strip_prev = {slot: self._strip_raw_buf.get(slot, (0, 0, 0, False))[:3]
+                          for dev in self._strip_indices for slot in self._dev_slot_list(dev)}
             tr, tg, tb = target[0]
             fade_t0 = time.time()
             my_stop = self._tls.stop   # this spawns its own raw thread below, which never runs
@@ -10272,9 +10281,9 @@ class SceneEngine:
                 while not my_stop.is_set() and time.time() - fade_t0 < entry_dur:
                     e = min(1.0, (time.time() - fade_t0) / entry_dur)
                     e = e * e * (3 - 2 * e)
-                    for i, (pr, pg, pb) in strip_prev.items():
-                        self._set_light(i, int(pr + (tr - pr) * e), int(pg + (tg - pg) * e),
-                                         int(pb + (tb - pb) * e))
+                    for slot, (pr, pg, pb) in strip_prev.items():
+                        self._set_slot(slot, int(pr + (tr - pr) * e), int(pg + (tg - pg) * e),
+                                        int(pb + (tb - pb) * e))
                     time.sleep(0.03)
 
             threading.Thread(target=_strip_entry_fade, daemon=True).start()
