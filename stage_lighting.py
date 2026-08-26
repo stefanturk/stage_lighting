@@ -544,7 +544,7 @@ AUDIO_AUDIBLE_HOLD_MAX_S = 2.0 # Light goes dark in well under a second instead 
                                # and off between drum hits on exactly the cleanest signal we can be
                                # given. Two beats sits through any normal gap; the MAX clamp keeps
                                # a very slow tempo from making "immediate" mean two seconds.
-AUDIO_SOUND_FLOOR = 1000       # raw |sample| above this = "something is playing" (of 32767). The
+AUDIO_SOUND_FLOOR = 5000       # raw |sample| above this = "something is playing" (of 32767). The
                                # ABSOLUTE half of the level gate — its real job is the
                                # dead-mic/unplugged case; see AUDIO_SILENCE_REL for the half that
                                # actually catches a stop in a loud room.
@@ -561,17 +561,17 @@ AUDIO_SOUND_FLOOR = 1000       # raw |sample| above this = "something is playing
                                # all land at 160-320 and flipped the toggle red->purple.
                                #
                                # Was 5000 (the MEDIAN of soft solo drumming measured above, chosen
-                               # so the gate is comfortably cleared by anything at gig volume).
-                               # Lowered to 1000 (still well clear of the quiet-room noise floor —
+                               # so the gate is comfortably cleared by anything at gig volume), then
+                               # lowered to 1000 (still well clear of the quiet-room noise floor —
                                # p99 89, max 675 above — so a dead mic still reads no_signal) after
                                # Auto Dim was found parking the stage on Pulse during real quiet
                                # passages mid-song (a breakdown, a gap between hits) that a
-                               # drummer/band would never call "the song stopped." This was
-                               # exactly the failure case flagged below: a genuinely quiet passage
-                               # holding under the floor for the ~0.7s AUDIO_DIM_QUIET_S/_ENTER_S
-                               # debounce is enough to trigger a false dim. Lowering the floor
-                               # makes that debounce require a quieter dip before it fires, at the
-                               # cost of a somewhat later reaction to an actual full stop.
+                               # drummer/band would never call "the song stopped." Raised back to
+                               # 5000 by explicit user request 2026-08-25 with 1000 in live use for
+                               # a while — still four orders of magnitude clear of the quiet-room
+                               # floor above, and the new kick/snare level meter (see the UI) now
+                               # makes it easy to see when a channel is sitting under this line
+                               # instead of just inferring it from Auto Dim's behavior.
                                #
                                # WHAT TO WATCH, since this is the sharp edge: the gate is
                                # max(this, loud_ema * AUDIO_SILENCE_REL), so at gig volume the
@@ -1785,6 +1785,8 @@ class _AudioShared(ctypes.Structure):
         ("silent_for", ctypes.c_double),
         ("level", ctypes.c_double),
         ("level_raw", ctypes.c_double),
+        ("kick_level_raw", ctypes.c_double),   # each dongle's own raw peak, for the level meter —
+        ("snare_level_raw", ctypes.c_double),  # level_raw above is max(kick, snare), not per-channel
         ("gate", ctypes.c_double),
         ("confidence", ctypes.c_double),
         ("backlog_s", ctypes.c_double),
@@ -1874,6 +1876,14 @@ class AudioTempoDetector:
     @property
     def level_raw(self):
         return self.shared.level_raw
+
+    @property
+    def kick_level_raw(self):
+        return self.shared.kick_level_raw
+
+    @property
+    def snare_level_raw(self):
+        return self.shared.snare_level_raw
 
     @property
     def gate(self):
@@ -2870,14 +2880,18 @@ class _AudioCaptureWorker:
                 # studio and live volumes differ by more than any fixed floor could span.
                 chunk_dt = len(buf) / rate
                 peak = max(max(buf), -min(buf)) if buf else 0
+                self.shared.kick_level_raw = peak   # this device's own peak, for the level meter —
+                                                     # published before the cross-channel max below
                 # A dedicated snare dongle hears a different part of the kit (see _capture_loop's
                 # using_ext_snare setup below) — a real kit can be loud on one dongle and near-
                 # floor on the other from one beat to the next (toms, rims, hats panned toward
                 # whichever mic), so "is anything happening" has to listen to both, not just the
                 # kick device. AUDIO_SNARE_LEVEL_STALE_S guards against a wedged/dead snare thread
                 # silently keeping this gate open forever on a stale peak.
-                if (using_ext_snare
-                        and wall - self._snare_level_t < AUDIO_SNARE_LEVEL_STALE_S):
+                snare_fresh = (using_ext_snare
+                               and wall - self._snare_level_t < AUDIO_SNARE_LEVEL_STALE_S)
+                self.shared.snare_level_raw = self._snare_level_raw if snare_fresh else 0.0
+                if snare_fresh:
                     peak = max(peak, self._snare_level_raw)
                 loud_ema = max(float(peak), loud_ema * (1.0 - chunk_dt / AUDIO_LOUD_DECAY_S))
                 gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
@@ -5176,6 +5190,11 @@ class SceneEngine:
         # the first decision. Published in /state (see _auto_state_readout) so the UI can show
         # what Auto Scene is doing, not just that it's on.
         self._auto_current_group = None
+        # Whether the room is currently "silent" for Auto Scene's own purposes — set/cleared in
+        # _beat_pulse_loop off the SAME quiet_since/loud_since debounce Auto Dim uses, but
+        # deliberately independent of silence_fallback_enabled: Auto Scene's own readout and its
+        # "any silence resets to normal" rule must work whether or not Auto Dim is switched on.
+        self._auto_silent_active = False
         self._tap_settle_timer = None   # see note_tap_tempo_tap: fires once tapping goes quiet
         self._auto_scene_history = []   # last few scenes, to avoid immediate repeats
         self._auto_color_history = []   # last few color indices, to avoid immediate repeats
@@ -7427,13 +7446,14 @@ class SceneEngine:
             # (a live drummer's next natural gap) must not immediately park the stage again.
             self._dim_resumed_t = time.time()
             # Every resume — a brief dip or a long pause — is a potential change point in the
-            # song (a breakdown lifting, a drop landing): pick a NEW scene so it's visibly
-            # different, but stay within whatever energy category Auto Scene already earned
-            # (not forced back to SOLID) so the change is still "allowed" for the song's current
-            # energy, and restart the 16-bar confidence window fresh from here.
+            # song (a breakdown lifting, a drop landing): pick a NEW scene, and reset to the
+            # normal (SOLID) energy tier rather than staying wherever the window average left
+            # off — explicit user call 2026-08-25: any length of silence defaults back to
+            # normal, not just the momentum from before the gap — and restart the 16-bar
+            # confidence window fresh from here.
             if self.auto_on:
                 self._auto_pick_color()
-            group = self._auto_current_group or "SOLID"
+            group = "SOLID"
             pool = self.SCENE_GROUPS[group]
             candidates = [s for s in pool if s != restore] or pool
             bi = self._beat_index(max(0.05, self.tap.beat_seconds))
@@ -7976,6 +7996,28 @@ class SceneEngine:
                 self._exit_pulse_fallback(resumed=True)   # the music genuinely came back
             elif not self.silence_fallback_enabled:
                 self._exit_pulse_fallback(resumed=False)  # feature switched off — restore, no jump
+            # Auto Scene's OWN silence tracking, off the same quiet_since/loud_since debounce as
+            # Auto Dim's enter/exit above but not gated on silence_fallback_enabled — so the
+            # SILENCE readout and the "any length of silence resets to normal" rule below both
+            # work with Auto Dim switched off (reported live 2026-08-25: with Auto Dim off, the
+            # readout stayed on a stale "CHILL n/16" through a genuinely silent room instead of
+            # showing SILENCE, and never reset the group when sound came back).
+            if not self._auto_silent_active and quiet_since is not None \
+                    and now - quiet_since >= AUDIO_DIM_ENTER_S:
+                self._auto_silent_active = True
+            elif self._auto_silent_active and loud_since is not None \
+                    and now - loud_since >= AUDIO_DIM_EXIT_S:
+                self._auto_silent_active = False
+                # Any length of silence -> the next pick defaults back to the normal (SOLID)
+                # energy tier rather than resuming wherever the window average left off. When
+                # Auto Dim is managing this same edge, _exit_pulse_fallback(resumed=True) above
+                # already did this and picked the actual scene; this just makes the same reset
+                # happen unconditionally, including with Auto Dim off (where nothing else does).
+                self._auto_current_group = "SOLID"
+                self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                self._auto_window_conf_sum = 0.0
+                self._auto_window_conf_n = 0
+                self._auto_first_decision = True
             # `silent` gates Beat Light's scene-level pausing only; the per-beat decision is
             # _pulse_stride's, which is stricter still.
             silent = self._pulse_fallback_active
@@ -8803,17 +8845,20 @@ class SceneEngine:
         the running average confidence so far this window — the same average _auto_choose_group
         will judge against AUTO_CONF_CHILL_MAX/AUTO_CONF_SOLID_MAX at the next boundary.
 
-        SILENCE pre-empts the normal readout while parked on Auto Dim's fallback: _auto_loop keeps
-        rolling the window's beat targets forward the whole time it's parked, so the group/average
-        below would otherwise just be a frozen leftover from the instant silence began, not a live
-        number. There is deliberately no separate "NEW SONG" state here — a fresh SONG_START forces
-        the group to SOLID (see _exit_pulse_fallback) exactly like a real SOLID decision would, and
-        behaves identically from here on (same scene pool, same _auto_first_decision-gated
-        CRAZY-outright rule in _auto_choose_group); the only thing SONG_START does differently is
-        already done by the time this reads _auto_current_group, so there's nothing distinct left
-        to show the operator."""
+        SILENCE pre-empts the normal readout while the room is silent: _auto_loop keeps rolling
+        the window's beat targets forward the whole time it's silent, so the group/average below
+        would otherwise just be a frozen leftover from the instant silence began, not a live
+        number. Keyed on _auto_silent_active rather than _pulse_fallback_active so this still
+        works with Auto Dim switched off — reported live 2026-08-25: with Auto Dim off, this kept
+        showing a stale "CHILL n/16" through a genuinely quiet room instead of SILENCE. There is
+        deliberately no separate "NEW SONG" state here — coming back from any length of silence
+        forces the group to SOLID (see _exit_pulse_fallback and _beat_pulse_loop) exactly like a
+        real SOLID decision would, and behaves identically from here on (same scene pool, same
+        _auto_first_decision-gated CRAZY-outright rule in _auto_choose_group); the only thing a
+        resume does differently is already done by the time this reads _auto_current_group, so
+        there's nothing distinct left to show the operator."""
         total_bars = self.AUTO_WINDOW_BEATS // 4
-        if self._pulse_fallback_active:
+        if self._auto_silent_active:
             return {
                 "auto_group": "SILENCE",
                 "auto_window_bar": 0,
@@ -12932,6 +12977,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # instead of the normalized 0-1 audio_level above.
                     "audio_level_raw": round(getattr(engine.audio_tempo, "level_raw", 0.0)),
                     "audio_gate": round(getattr(engine.audio_tempo, "gate", AUDIO_SOUND_FLOOR)),
+                    # Per-channel raw peaks (same units) for the kick/snare level meter — lets the
+                    # operator see at a glance whether either dongle is getting input at all.
+                    "audio_kick_level_raw": round(getattr(engine.audio_tempo, "kick_level_raw", 0.0)),
+                    "audio_snare_level_raw": round(getattr(engine.audio_tempo, "snare_level_raw", 0.0)),
                     # True while a manual Pulse/Off pick is still holding off Auto Dim's own
                     # undim (see AUTO_MANUAL_PARK_HOLD_S / request_scene's _manual_park_at stamp).
                     "auto_dim_manual_hold": (time.time() - engine._manual_park_at) < AUTO_MANUAL_PARK_HOLD_S,

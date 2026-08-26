@@ -542,18 +542,71 @@
     .silence-fallback-block.manual-hold .silence-fallback-toggle input:checked + .silence-fallback-slider::before {
       background: #e0444a;
     }
-    /* Auto Dim debug readout: current level / current silence gate, raw units — green when the
-       level clears the gate (Auto Dim reads "sound"), red when it doesn't ("quiet"). Deliberately
-       tiny: a diagnostic for tuning AUDIO_SOUND_FLOOR/AUDIO_SILENCE_REL, not a primary control. */
-    .audio-level-gate {
-      font-size: 7px;
-      line-height: 1;
-      font-variant-numeric: tabular-nums;
+    /* Kick/Snare level meter: two tiny vertical bars, each channel's OWN raw peak against Auto
+       Dim's silence threshold (the red tick) — a fill that never moves means that dongle isn't
+       getting input at all; a fill that never crosses the tick means it's live but too quiet.
+       Deliberately just graphics, no numbers: a diagnostic for AUDIO_SOUND_FLOOR/mixer gain, not
+       a primary control. Replaces the old numeric "peak/gate" readout with something readable at
+       a glance instead of requiring the operator to compare two numbers. */
+    .level-meter-block {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+    }
+    .level-meter-threshold-label {
+      font-size: 6px;
+      letter-spacing: 0.5px;
+      text-transform: lowercase;
       color: #555;
+    }
+    .level-meter-bars {
+      display: flex;
+      gap: 10px;
+      height: 22px;
+    }
+    .level-meter {
+      position: relative;
+      width: 8px;
+      height: 100%;
+      background: #1a1a1a;
+      border: 1px solid #2a2a2a;
+      border-radius: 1px;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .level-meter-fill {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 0%;
+      background: #555;
+    }
+    .level-meter-fill.above { background: #44e07a; }
+    .level-meter-tick {
+      position: absolute;
+      left: -1px;
+      right: -1px;
+      height: 1px;
+      bottom: 0%;
+      background: #e0444a;
+      z-index: 1;
+    }
+    .level-meter-labels {
+      display: flex;
+      gap: 10px;
+      font-size: 6px;
+      letter-spacing: 0.5px;
+      text-transform: lowercase;
+      color: #666;
+    }
+    .level-meter-labels span {
+      width: 8px;
+      text-align: center;
+      overflow: visible;
       white-space: nowrap;
     }
-    .audio-level-gate.above { color: #44e07a; }
-    .audio-level-gate.below { color: #e0444a; }
 
 
     /* ── Divider ── */
@@ -1741,7 +1794,22 @@
             <span class="silence-fallback-slider"></span>
           </label>
           <div class="silence-fallback-label" id="silence-fallback-label" title="red: a manual Pulse/Off pick is holding off Auto Dim's own undim">auto dim</div>
-          <div class="audio-level-gate" id="audio-level-gate" title="current level / auto-dim silence threshold">--/--</div>
+          <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold">
+            <div class="level-meter-threshold-label">Threshold</div>
+            <div class="level-meter-bars">
+              <div class="level-meter" id="kick-level-meter">
+                <div class="level-meter-tick" id="kick-level-tick"></div>
+                <div class="level-meter-fill" id="kick-level-fill"></div>
+              </div>
+              <div class="level-meter" id="snare-level-meter">
+                <div class="level-meter-tick" id="snare-level-tick"></div>
+                <div class="level-meter-fill" id="snare-level-fill"></div>
+              </div>
+            </div>
+            <div class="level-meter-labels">
+              <span>Kick</span><span>Snare</span>
+            </div>
+          </div>
         </div>
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
         <div class="audio-tempo-block" id="audio-tempo-block" title="Audio-sensed tempo (kick detector)">
@@ -2612,6 +2680,8 @@
     if (data.audio_level_raw !== undefined || data.audio_gate !== undefined) {
       audioLevelRaw = data.audio_level_raw ?? audioLevelRaw;
       audioGate = data.audio_gate ?? audioGate;
+      audioKickLevelRaw = data.audio_kick_level_raw ?? audioKickLevelRaw;
+      audioSnareLevelRaw = data.audio_snare_level_raw ?? audioSnareLevelRaw;
       _updateAudioLevelGate();
     }
     if (data.auto_dim_manual_hold !== undefined) {
@@ -3054,6 +3124,11 @@
   // the same raw int16-peak units as AUDIO_SOUND_FLOOR (stage_lighting.py) — lets sensitivity be
   // tuned from real numbers instead of guesswork.
   let audioLevelRaw = 0, audioGate = 1000;
+  let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
+  // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
+  // not derived from the current gate/level, so the bars don't rescale themselves as the room's
+  // volume changes and stay a stable reference to compare hits against over a set.
+  const LEVEL_METER_MAX = 20000;
 
   // Same tiers as AUDIO_CONF_LOW/AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in
   // sync if those change. HIGH in particular is a CLAIM, not a decoration: green means "flashing
@@ -3174,13 +3249,17 @@
   // int16-peak units. Green when the level clears the gate (Auto Dim reads this as "sound"), red
   // when it doesn't (Auto Dim reads this as "quiet") — lets AUDIO_SOUND_FLOOR/AUDIO_SILENCE_REL
   // sensitivity be diagnosed with real numbers from a live set instead of guesswork.
+  function _updateLevelMeterBar(prefix, raw) {
+    const fill = document.getElementById(prefix + '-level-fill');
+    const tick = document.getElementById(prefix + '-level-tick');
+    if (!fill || !tick) return;
+    fill.style.height = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
+    fill.classList.toggle('above', raw >= audioGate);
+    tick.style.bottom = `${Math.max(0, Math.min(100, (audioGate / LEVEL_METER_MAX) * 100))}%`;
+  }
   function _updateAudioLevelGate() {
-    const el = document.getElementById('audio-level-gate');
-    if (!el) return;
-    el.textContent = `${audioLevelRaw}/${audioGate}`;
-    const above = audioLevelRaw >= audioGate;
-    el.classList.toggle('above', above);
-    el.classList.toggle('below', !above);
+    _updateLevelMeterBar('kick', audioKickLevelRaw);
+    _updateLevelMeterBar('snare', audioSnareLevelRaw);
   }
 
   function setTempoSource(on) {
