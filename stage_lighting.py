@@ -5007,9 +5007,6 @@ class SceneEngine:
     # and became the dominant delay. It also made the point of the faster dim unreachable — coming
     # down to Pulse for a break and jumping to a new scene on the way out cannot happen inside a 3s
     # melt. If this is raised again, raise AUDIO_DIM_ENTER_S with it.
-    # Cut again, 3.0 -> 2.0, to match the fixed ~2-beat entry every other scene now uses (see
-    # _rollout_step_beats) rather than sitting out as the one noticeably slower fade.
-    PULSE_ENTRY_BEATS = 2.0
     # Default MID-SCENE color-change reapply for scenes with no bespoke choreography of their
     # own (see _live_color_eased): a quick wall-clock melt, not beat-tied, so it always feels
     # immediate regardless of tempo instead of a harsh snap on the very next render frame.
@@ -5025,7 +5022,10 @@ class SceneEngine:
     AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
                    (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
                    (180, 0, 255), (255, 0, 160)]
-    AUTO_COLOR_BEATS = 32    # change color every N beats
+    # Color used to change on its OWN 32-beat cadence, independent of the 64-beat scene-switch
+    # window — so a color change could land mid-scene instead of alongside a scene change. User
+    # asked (2026-08-26) for color to change only when the scene does; _auto_pick_color() is now
+    # called directly from the scene-switch site in _auto_loop instead of on a separate timer.
     # 16-bar confidence window: every AUTO_WINDOW_BEATS (16 bars @ 4 beats/bar), Auto Scene
     # averages the audio tempo confidence sampled over that window (PLL-unlocked ticks count as 0
     # — see _auto_loop) and picks the next scene GROUP from the average, instead of rotating
@@ -5187,7 +5187,6 @@ class SceneEngine:
         # beat INDICES (from the tap-tempo grid, see _beat_index), not wall-clock times,
         # so changes land exactly on a beat instead of drifting within a poll window.
         self.auto_on = False
-        self._auto_next_color_beat = 0
         self._auto_window_next_beat = 0
         self._auto_window_conf_sum = 0.0   # 16-bar confidence-window accumulator (see _auto_loop)
         self._auto_window_conf_n = 0
@@ -7110,7 +7109,6 @@ class SceneEngine:
         self._last_align_t = now
         delta = self._beat_index(beat_s) - old_bi
         if delta:
-            self._auto_next_color_beat += delta
             self._auto_window_next_beat += delta
 
     def _rephase_on_tempo_change(self, old_beat_s, new_beat_s):
@@ -8736,7 +8734,7 @@ class SceneEngine:
             self._manual_park_at = time.time()
         # `instant` controls ONLY whether this bypasses the beat-quantized switch-timer queue
         # below. `visual_instant` controls whether the landed scene snaps with no roll-out
-        # (STRIP_ENTRY_FADE_S/PULSE_ENTRY_BEATS/_crossfade_in/reveal gates all key off it inside
+        # (STRIP_ENTRY_FADE_S/PULSE_ENTRY_FADE_S/_crossfade_in/reveal gates all key off it inside
         # _set_scene_locked). They default to the same value so ordinary callers (hold/preview)
         # are unaffected, but Auto Dim's dim-enter/dim-exit calls need the queue bypass WITHOUT
         # forcing the visual snap — see _enter_pulse_fallback/_exit_pulse_fallback.
@@ -8768,7 +8766,6 @@ class SceneEngine:
             # Snap the change targets to "the next beat grid position + a full interval"
             # so the first auto change is a full interval away, landing on a beat.
             bi = self._beat_index(self.tap.beat_seconds)
-            self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
             self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
             self._auto_window_conf_sum = 0.0
             self._auto_window_conf_n = 0
@@ -8789,7 +8786,6 @@ class SceneEngine:
         if not self.auto_on:
             return
         bi = self._beat_index(self.tap.beat_seconds)
-        self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
         self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
         self._auto_window_conf_sum = 0.0
         self._auto_window_conf_n = 0
@@ -8957,7 +8953,6 @@ class SceneEngine:
                         time.time() - self._pulse_fallback_entered_at >= AUDIO_DIM_SONG_START_MIN_S
                     )
                     if parked_long or held:
-                        self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
                         self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
                     # 16-bar confidence window (see the auto-scene state machine spec and
                     # _auto_choose_group): sample the instantaneous tempo confidence every tick,
@@ -8987,13 +8982,15 @@ class SceneEngine:
                             group = self._auto_choose_group()
                             self._auto_current_group = group
                             self._auto_pick_scene(group)
+                            # Color now changes IN LOCKSTEP with the scene, not on its own
+                            # separate 32-beat timer — a color change used to land mid-scene,
+                            # unrelated to the scene switch, which read as two independent
+                            # things happening instead of one deliberate "new look."
+                            self._auto_pick_color()
                             self._auto_first_decision = False
                             self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
                             self._auto_window_conf_sum = 0.0
                             self._auto_window_conf_n = 0
-                    if bi >= self._auto_next_color_beat:
-                        self._auto_next_color_beat = bi + self.AUTO_COLOR_BEATS
-                        self._auto_pick_color()
             except Exception as e:
                 _crash_log(f"auto_loop tick error (continuing): {e!r}")
             time.sleep(0.05)
@@ -10253,48 +10250,27 @@ class SceneEngine:
         # the block returns. Run a short-lived companion thread that fades the strips' own prior color
         # toward the same target over the same window, concurrently with the blocking bulb fade.
         rv0, gv0, bv0 = self.live_color
-        def _scaled(rgb):
-            r, g, b = rgb
-            return (max(1, int(r * MAX_V)), max(1, int(g * MAX_V)), max(1, int(b * MAX_V)))
-        target = [_scaled((rv0, gv0, bv0))] * n
-        entry_dur = (0.0 if self._instant
-                     else max(0.75, self.PULSE_ENTRY_BEATS * self.tap.beat_seconds))
-
-        # "Dominant color" — the average of whatever's actually lit on stage the instant Pulse
-        # engages (bulbs + strips, whichever scene was previously running — auto via Auto Dim or a
-        # manual button press), captured now before anything below overwrites it. Pulse used to
-        # fade straight from that prior stage into ITS OWN chosen ("primary") color over ~2 beats,
-        # which read as too fast a color change coming out of a scene with a very different color
-        # mix. Now it resolves into a flat wash of that average first (see the fade below), holds
-        # it, and only then eases to primary — same ~2-beat fade speed, just delayed by a 6s hold.
-        dominant_target = target
-        if not self._instant:
-            prev_bulbs = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
-            prev_strips = [self._strip_raw_buf.get(self._dev_anchor.get(i, i), (0, 0, 0, False))[:3]
-                           for i in self._strip_indices]
-            samples = [c for c in (prev_bulbs + prev_strips) if any(c)]
-            if samples:
-                ns = len(samples)
-                dr = sum(c[0] for c in samples) / ns
-                dg = sum(c[1] for c in samples) / ns
-                db = sum(c[2] for c in samples) / ns
-                dominant_target = [_scaled((dr, dg, db))] * n
-
-        def _fade_strips_to(target_rgb, duration):
-            # this spawns its own raw thread, which never runs through _start()'s _runner —
-            # thread-locals don't inherit across threads, so self._tls.stop would be unset there;
-            # close over this generation's Event explicitly instead.
-            if duration <= 0 or not self._strip_indices:
-                return
+        target = [(max(1, int(rv0 * MAX_V)), max(1, int(gv0 * MAX_V)), max(1, int(bv0 * MAX_V)))] * n
+        # Flat wall-clock fade-in duration (2026-08: a "hold the prior scene's average color for
+        # 6s, then fade" version was tried and reverted per user feedback — it didn't read right
+        # live. This is the actual fix: just a longer single fade, doubled from ~2s to 4s, not
+        # tempo-scaled beats like the rest of the scene's steady-state timing).
+        PULSE_ENTRY_FADE_S = 4.0
+        entry_dur = 0.0 if self._instant else PULSE_ENTRY_FADE_S
+        entry_beats = entry_dur / max(0.05, self.tap.beat_seconds)
+        if entry_dur > 0 and self._strip_indices:
             strip_prev = {i: self._strip_raw_buf.get(self._dev_anchor.get(i, i), (0, 0, 0, False))[:3]
                           for i in self._strip_indices}
-            tr, tg, tb = target_rgb
+            tr, tg, tb = target[0]
             fade_t0 = time.time()
-            my_stop = self._tls.stop
+            my_stop = self._tls.stop   # this spawns its own raw thread below, which never runs
+                                  # through _start()'s _runner — thread-locals don't inherit
+                                  # across threads, so self._tls.stop would be unset there; close
+                                  # over this generation's Event explicitly instead.
 
             def _strip_entry_fade():
-                while not my_stop.is_set() and time.time() - fade_t0 < duration:
-                    e = min(1.0, (time.time() - fade_t0) / duration)
+                while not my_stop.is_set() and time.time() - fade_t0 < entry_dur:
+                    e = min(1.0, (time.time() - fade_t0) / entry_dur)
                     e = e * e * (3 - 2 * e)
                     for i, (pr, pg, pb) in strip_prev.items():
                         self._set_light(i, int(pr + (tr - pr) * e), int(pg + (tg - pg) * e),
@@ -10302,29 +10278,12 @@ class SceneEngine:
                     time.sleep(0.03)
 
             threading.Thread(target=_strip_entry_fade, daemon=True).start()
-
         # _crossfade_in BLOCKS for the whole window, so this is also how long the pulse thread
         # takes to reach its steady loop — it bails on _stop / scene supersession, so an impatient
-        # scene change still cuts straight through. (When self._instant, dominant_target ==
-        # target and entry_dur == 0, so this is exactly the old instant-snap behavior.)
-        _fade_strips_to(dominant_target[0], entry_dur)
-        self._crossfade_in(dominant_target, beats=self.PULSE_ENTRY_BEATS)
+        # scene change still cuts straight through.
+        self._crossfade_in(target, beats=entry_beats)
         if self._tls.stop.is_set():
             return
-
-        if not self._instant:
-            HOLD_S = 6.0
-            hold_t0 = time.time()
-            while (time.time() - hold_t0 < HOLD_S
-                   and not self._tls.stop.is_set() and self._is_current()):
-                self._tls.stop.wait(min(0.2, HOLD_S - (time.time() - hold_t0)))
-            if self._tls.stop.is_set() or not self._is_current():
-                return
-            _fade_strips_to(target[0], entry_dur)
-            self._crossfade_in(target, beats=self.PULSE_ENTRY_BEATS)
-            if self._tls.stop.is_set():
-                return
-
         prev_t = time.time()   # restart the clock after the fade so phase advances from 0 cleanly
         while not self._tls.stop.is_set() and self._is_current():
             now = time.time()
@@ -10493,8 +10452,11 @@ class SceneEngine:
         # dot alike) everywhere, which read as flat compared to every other scene. Each slot keeps
         # a fixed random UNIT direction (picked once, so a given cell's tint doesn't change scene-
         # to-scene-frame), scaled live each frame by Color Drift like every other scene's variance
-        # knob — small even at drift 0 so it's never perfectly flat, up to 3x that at max drift.
-        CHASE_HUE_VARIANCE_BASE, CHASE_HUE_VARIANCE_MAX = 0.02, 0.06
+        # knob — small even at drift 0 so it's never perfectly flat. MAX end tripled (2026-08, user
+        # request) from 0.06 to 0.18 so Chase's instantaneous color spread at high drift is
+        # comparable to Sparkle's (which also has a much wider per-comet hue offset on top of this
+        # same small per-slot jitter — see SPARKLE_COMET_HUE_VARIANCE).
+        CHASE_HUE_VARIANCE_BASE, CHASE_HUE_VARIANCE_MAX = 0.02, 0.18
         slot_hue_unit = {s: random.uniform(-1.0, 1.0) for s in range(len(self._slots))}
         for slot in range(len(self._slots)):
             if slot not in seen:
@@ -10855,11 +10817,15 @@ class SceneEngine:
     # hue sliding off it (span scales with drift), identical for all comets so overlaps never
     # colour-flicker. No flash on the segments: the moving comet is the ONLY light. It flies off
     # the end and the strip goes dark until the next blast — the sparse gaps the prototype locked in.
-    STRIP_COMET_SPEED    = (4.0, 9.0)   # cells/sec, randomized per comet
+    # Comet travel speed is now DERIVED per-spawn from the strip length and the actual blast
+    # interval (see the spawn site in _fireworks_strips) rather than a fixed random range — this
+    # is what guarantees a real dark gap between comets instead of the next one launching before
+    # the previous one has crossed the strip.
     # cells of gamma-decaying tail behind each head, by speed tier — longer at Slow (helps fill the
-    # frame between the now-less-frequent blasts) and shorter at Ultra (keeps fast cadence crisp
-    # instead of smearing into a blur).
-    STRIP_COMET_TAIL_LEN = [12, 9, 7, 5]
+    # frame between the less-frequent blasts) and shorter at Ultra (keeps fast cadence crisp
+    # instead of smearing into a blur). Ultra is exactly 1/4 of Slow (user request 2026-08-26: "4x
+    # more of them" at Ultra than Slow).
+    STRIP_COMET_TAIL_LEN = [12, 9, 6, 3]
     STRIP_ENTRY_FADE_S   = 0.8          # strip's prior colors fade to dark over this long at scene entry
 
     def _fireworks_strips(self, phase, wrapped):
@@ -10881,7 +10847,9 @@ class SceneEngine:
             strips.setdefault(dev, []).append((si, seg))
         if not strips:
             return
-        tail_len = self.STRIP_COMET_TAIL_LEN[self.scene_speeds.get('fireworks', 1)]
+        speed_idx = self.scene_speeds.get('fireworks', 1)
+        tail_len = self.STRIP_COMET_TAIL_LEN[speed_idx]
+        spread_s = max(0.05, self.tap.beat_seconds * self.SPEED_EXPLODE[speed_idx])
         t = time.monotonic()
         # ONE unified head colour for every comet this frame — the value-maxed blast color (same
         # per-blast hue wobble as the bulb shockwave, see _fireworks_loop), so the burst reads as a
@@ -10919,9 +10887,18 @@ class SceneEngine:
             # segment (the old behaviour) lit the whole strip at once instead of a moving streak.
             if not pool["spawned"]:
                 pool["spawned"] = True
+                # Speed is derived from the strip length and the ACTUAL blast interval (not a
+                # fixed random range) so the comet always fully clears the strip well before the
+                # next blast launches — guarantees a real dark gap between comets. A fixed random
+                # speed could still be mid-strip when the next one fired on a long strip or a fast
+                # cadence, which read as "no space between comets" even once launches were on-beat
+                # (user request 2026-08-26). cross_frac keeps some of the old speed variety while
+                # guaranteeing the crossing uses well under the full interval.
+                cross_frac = random.uniform(0.45, 0.65)
+                speed = max(1.0, n / max(0.05, spread_s * cross_frac))
                 pool["list"].append({
                     "pos": 0.0, "dir": 1,
-                    "speed": random.uniform(*self.STRIP_COMET_SPEED),
+                    "speed": speed,
                 })
 
             pad = tail_len + 1
@@ -11059,6 +11036,7 @@ class SceneEngine:
         # Fireworks comet's first-to-last flight — sliding off the start as they arrive. Own
         # timing (duplicate motion) + shared live_color (one hue), independent of the beat.
         SPARKLE_LINE_TAIL = 3               # short line: head + 3 gamma-decaying tail cells
+        SPARKLE_HEAD_NEIGHBOR_FACTOR = 0.45  # brightness of the two segments flanking each head
         SPARKLE_LINE_MAX  = 6               # concurrent lines per strip
         # Comet cell-speed: briefly shared Chase's strip-blob array (SPEED_CHASE_STRIP) so the two
         # effects' base travel speed matched, but that array got compressed for Chase's own Slow-
@@ -11150,7 +11128,11 @@ class SceneEngine:
                     pos = float(n_s - 1)                                        # the far end
                 else:
                     pos = random.uniform(0.25 * (n_s - 1), 0.75 * (n_s - 1))    # partway along
-                pool["next_spawn"] = tm + random.expovariate(max(0.1, spawn_rate))
+                # Bounded-uniform interval (not exponential — memoryless expovariate's own long
+                # tail was exactly what produced the occasional multi-second dark gap with nothing
+                # lit at all) so spawns land more evenly over time while staying randomized.
+                mean_interval = 1.0 / max(0.1, spawn_rate)
+                pool["next_spawn"] = tm + random.uniform(0.5, 1.5) * mean_interval
                 pool["list"].append({"pos": pos, "dir": -1,   # toward segment 1
                                      "speed": random.uniform(cells_lo, cells_hi),
                                      "hue_ofs": random.uniform(-1.0, 1.0)})
@@ -11179,6 +11161,14 @@ class SceneEngine:
                         if 0 <= s < n_s and factor > seg_val[s]:
                             seg_val[s] = factor
                             seg_hue[s] = c["hue_ofs"]
+                        # Two semi-lit neighbors flanking the head (same color, dimmer) — widens
+                        # the head from one hard-edged bright segment into a soft 3-wide blob, so
+                        # more segments read as lit at any instant and the spot looks blurrier
+                        # instead of a single sharp point (user request 2026-08-26).
+                        for ns in (s - 1, s + 1):
+                            if 0 <= ns < n_s and SPARKLE_HEAD_NEIGHBOR_FACTOR > seg_val[ns]:
+                                seg_val[ns] = SPARKLE_HEAD_NEIGHBOR_FACTOR
+                                seg_hue[ns] = c["hue_ofs"]
                         continue
                     s0 = math.floor(p)
                     frac = p - s0
@@ -11559,23 +11549,36 @@ class SceneEngine:
             self._tls.stop.wait(self._frame_dt())
 
     def _heartbeat_loop(self, r, g, b):
-        """A contiguous cluster of fixtures — roughly a fifth to a half of the line, size
-        varying beat to beat — flashes together on a Speed-set cadence — Slow once every 4
-        beats, Medium every 2, Fast every beat, Ultra twice a beat — in the exact complementary
-        hue of the resting floor color, so the flash always reads as "the opposite of what's
-        currently showing," not a randomly rolled accent. Each beat the cluster both shifts
-        position along the line and resizes, so the "heartbeat" visibly travels and pulses
-        rather than sitting still. The fade back to floor scales with that same cadence
-        (HEARTBEAT_DECAY_FRACTION of the interval between flashes), so it never overlaps the
-        next flash regardless of Speed. Everything not in the current cluster sits at a floor
-        color that itself breathes — a single shared slow brightness oscillation, not a static
-        wash — so the resting stage still reads as alive. Uses the same per-slot decaying-flash
-        bookkeeping as Subdivide (_flash_decay)."""
-        live = self._live_slot_list()
-        if not live:
+        """Each beat-tick, ~1/4 of all LIGHT UNITS flash together — a unit is one whole bulb OR
+        one whole strip (every one of its live segments), weighted equally regardless of segment
+        count, so a pick is always "this whole light" or "this whole strip," never a partial
+        strip. Units are drawn from a shuffled bag (no repeats until every unit has flashed once,
+        then reshuffled) and scattered anywhere on the line — no contiguous-cluster/travel shape
+        (2026-08-26 user request: replaced the old traveling contiguous-cluster design). Flash is
+        in the exact complementary hue of the resting floor color, so it always reads as "the
+        opposite of what's currently showing," not a randomly rolled accent. The fade back to
+        floor scales with the flash cadence (HEARTBEAT_DECAY_FRACTION of the interval between
+        flashes), so it never overlaps the next flash regardless of Speed. Everything not
+        currently flashing sits at a floor color that itself breathes — a single shared slow
+        brightness oscillation, not a static wash — so the resting stage still reads as alive.
+        Uses the same per-slot decaying-flash bookkeeping as Subdivide (_flash_decay)."""
+        if not self._slots:
+            units = [[s] for s in range(self._n())]
+        else:
+            dev_slots = {}
+            for slot, (dev, seg) in enumerate(self._slots):
+                ip = self.light_map[dev] if dev < len(self.light_map) else None
+                if ip is None:
+                    continue
+                if seg > 0 and (seg - 1) in self._seg_disabled.get(ip, ()):
+                    continue
+                dev_slots.setdefault(dev, []).append(slot)
+            units = list(dev_slots.values())
+        if not units:
             return
-        CLUSTER_FRAC_MIN, CLUSTER_FRAC_MAX = 0.20, 0.50
-        CLUSTER_STEP_FRAC = 0.12   # how far the cluster travels along the line each beat
+        live = [s for u in units for s in u]
+
+        CLUSTER_FRAC = 0.25   # ~1/4 of all light-units flash together each beat
         FLOOR_FRAC_MIN, FLOOR_FRAC_MAX = 0.15, 0.35
         FLOOR_BREATHE_S = 4.0       # shared floor brightness cycle, independent of beat/speed
         HEARTBEAT_DECAY_FRACTION = 0.92   # of the flash interval — same margin as medium Beat Light pulse
@@ -11583,7 +11586,9 @@ class SceneEngine:
         active = {}   # slot -> fire_time
         cur_bi = -1
         cur_cluster = []
-        cur_pos = random.randrange(len(live))
+        order = list(range(len(units)))
+        random.shuffle(order)
+        pos = 0
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('heartbeat', 1)
@@ -11594,11 +11599,15 @@ class SceneEngine:
             now = time.monotonic()
             if bi != cur_bi:
                 cur_bi = bi
-                n = len(live)
-                step = max(1, round(n * CLUSTER_STEP_FRAC))
-                cur_pos = (cur_pos + step) % n
-                k = min(n, max(1, round(n * random.uniform(CLUSTER_FRAC_MIN, CLUSTER_FRAC_MAX))))
-                cur_cluster = [live[(cur_pos + i) % n] for i in range(k)]
+                k = max(1, round(len(units) * CLUSTER_FRAC))
+                picked = []
+                for _ in range(k):
+                    if pos >= len(order):
+                        random.shuffle(order)
+                        pos = 0
+                    picked.extend(units[order[pos]])
+                    pos += 1
+                cur_cluster = picked
                 for slot in cur_cluster:
                     active[slot] = now
 
