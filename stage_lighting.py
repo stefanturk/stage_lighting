@@ -4082,7 +4082,9 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
         # while the default guard still blocks every OTHER off-LAN bulb.
         lan = _lan_iface()
         lan_prefix = lan[2] if lan else None
-        bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', []) if p]
+        # Default covers the Venue B bridge subnet even if settings.json is missing/fresh
+        # (e.g. after a router firmware reset wipes it) — settings.json can still override.
+        bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
         # The set of subnet prefixes we'll broadcast to / accept responders from. Empty only
         # off-router with no bridge configured → no filter (dev: accept all).
         allowed_prefixes = ([lan_prefix] if lan_prefix else []) + bridge_prefixes
