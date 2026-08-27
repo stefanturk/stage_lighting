@@ -12,6 +12,7 @@ import audioop
 import base64
 import colorsys
 import ctypes
+import ipaddress
 import json
 import math
 import multiprocessing
@@ -3963,6 +3964,56 @@ def _lan_iface():
     except Exception:
         pass
     return None
+
+def _bridge_iface_prefixes(name=None):
+    """Auto-detect the subnet(s) of the router's wireless-uplink interface — the "bridge" to
+    whatever other wifi its Govee bulbs happen to live on (a different venue's home network,
+    someone else's router, etc.) — as dotted-octet prefixes discover_govee() already understands
+    (e.g. ["192.168.68.", "192.168.69."] for a /22). No one has to type a subnet in: this reads
+    the interface's live IP/CIDR instead. Honors settings.bridge_iface (default "wlan-sta0", the
+    GL.iNet client-mode radio). Returns [] if that interface doesn't exist/isn't up (no bridge
+    right now, or running off-router in dev) or spans wider than a /16 (almost certainly not a
+    home LAN — bail rather than accidentally scanning a huge range)."""
+    name = name or load_settings().get('bridge_iface', 'wlan-sta0')
+    try:
+        out = subprocess.check_output(['ip', '-4', 'addr', 'show', name],
+                                      universal_newlines=True, stderr=subprocess.DEVNULL)
+        m = re.search(r'inet (\d+\.\d+\.\d+\.\d+)/(\d+)', out)
+        if not m:
+            return []
+        ip_str, bits = m.group(1), int(m.group(2))
+        if bits < 16:
+            return []
+        if bits >= 24:
+            return ['.'.join(ip_str.split('.')[:3]) + '.']
+        net = ipaddress.ip_network(f"{ip_str}/{bits}", strict=False)
+        prefixes = []
+        cur = int(net.network_address)
+        last = int(net.broadcast_address)
+        while cur <= last:
+            prefixes.append('.'.join(str(ipaddress.ip_address(cur)).split('.')[:3]) + '.')
+            cur += 256
+        return prefixes
+    except Exception:
+        return []
+
+def _ensure_bridge_prefixes_detected():
+    """Merge any newly-detected bridge subnet (see _bridge_iface_prefixes) into
+    settings.bridge_prefixes so a router freshly bridged to a different wifi — a new venue, a
+    friend's network — gets its bulbs found on the next Map session without anyone typing a
+    subnet in by hand. Call at the start of a mapping session. No-op (no extra write) if nothing
+    new was detected."""
+    detected = _bridge_iface_prefixes()
+    if not detected:
+        return
+    existing = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+    new = [p for p in detected if p not in existing]
+    if not new:
+        return
+    print(f"[Map] Detected new bridge subnet(s) {new} — adding to bridge_prefixes")
+    def _merge(data):
+        data['bridge_prefixes'] = existing + new
+    mutate_settings(_merge)
 
 def _arp_ips():
     """Return IPs of complete ARP entries (flags=0x2) — recently-seen LAN devices."""
@@ -12242,6 +12293,7 @@ class SceneEngine:
 
         def _do_start():
             self._mapping_found_count = 0
+            _ensure_bridge_prefixes_detected()
             def _on_found(count):
                 self._mapping_found_count = count
             discovered = discover_govee(timeout=3.0,
@@ -12815,6 +12867,7 @@ class SceneEngine:
         self._mapping_lan_off_entries = []
 
         def _do_rescan():
+            _ensure_bridge_prefixes_detected()
             def _on_found(count):
                 self._mapping_found_count = count
             discovered = discover_govee(timeout=3.0,
