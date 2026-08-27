@@ -296,8 +296,21 @@ AUDIO_KICK_REFRACTORY_S = 0.16
 # doesn't need retuning, but also means the bar a transient must clear never actually rises with
 # the room, so any transient inside louder background music could keep clearing it just as easily
 # as before. Kick now instead compares its fast envelope against a FIXED floor that never adapts:
-AUDIO_KICK_ABS_THRESH = 6000.0      # fixed fast-envelope floor a kick must clear (of 32767)
-AUDIO_KICK_ABS_THRESH_LOW = 3500.0  # re-arm floor: must settle well below ABS_THRESH first
+AUDIO_KICK_ABS_THRESH = 1500.0      # fixed fast-envelope floor a kick must clear (of 32767).
+                                     # The first cut (6000) was picked by reading code, not by
+                                     # measuring the actual envelope this produces — offline replay
+                                     # of the repo's own test WAVs through this exact LP+envelope
+                                     # chain (150Hz 2-stage LP, 8ms fast EMA) tops out around
+                                     # 5700-8800 in the BEST case (full-scale digital file audio);
+                                     # the real path is a speaker into the dongle's mic, which this
+                                     # codebase has separately confirmed reads substantially quieter
+                                     # and lower-contrast than file audio (see AUDIO_SNARE_AGREE
+                                     # comment above). 6000 left ~zero margin even on paper and
+                                     # never fired for real (kick never onsets -> PLL never updates
+                                     # -> confidence stuck at 0%). Use audio_kick_env in /state to
+                                     # watch the live envelope against this floor next time it needs
+                                     # tuning — don't pick blind again.
+AUDIO_KICK_ABS_THRESH_LOW = 800.0   # re-arm floor: must settle well below ABS_THRESH first
 AUDIO_HIGH_REFRACTORY_S = 0.05   # high-band events (hats/ghost notes) can be 16ths
 AUDIO_PLL_LOCK_TOLERANCE = 0.20      # was 0.15 — tuned against 3 real songs, not just synthetic
                                       # drums: a touch more slack per onset keeps genuine beats
@@ -1795,6 +1808,11 @@ class _AudioShared(ctypes.Structure):
         ("level_raw", ctypes.c_double),
         ("kick_level_raw", ctypes.c_double),   # each dongle's own raw peak, for the level meter —
         ("snare_level_raw", ctypes.c_double),  # level_raw above is max(kick, snare), not per-channel
+        ("kick_env", ctypes.c_double),          # peak of the kick onset's own smoothed envelope
+                                                 # (ko_fast) reached this chunk, i.e. exactly what
+                                                 # gets compared against AUDIO_KICK_ABS_THRESH — a
+                                                 # blind fixed floor is how this broke once already,
+                                                 # so this is now a live number, not a guess
         ("gate", ctypes.c_double),
         ("confidence", ctypes.c_double),
         ("backlog_s", ctypes.c_double),
@@ -1893,6 +1911,10 @@ class AudioTempoDetector:
     @property
     def snare_level_raw(self):
         return self.shared.snare_level_raw
+
+    @property
+    def kick_env(self):
+        return self.shared.kick_env
 
     @property
     def gate(self):
@@ -3003,6 +3025,7 @@ class _AudioCaptureWorker:
                 trace_had_hit = had_hit
 
                 _busy_t0 = time.time()
+                ko_fast_peak = 0.0
                 for s in buf:
                     t = t0 + samples_seen / rate
                     samples_seen += 1
@@ -3055,6 +3078,8 @@ class _AudioCaptureWorker:
                     # why. Was: _OnsetDetector(kick_onset).process(kv, t), ratio-based.
                     mag = kv if kv >= 0 else -kv
                     ko_fast += ko_fast_alpha * (mag - ko_fast)
+                    if ko_fast > ko_fast_peak:
+                        ko_fast_peak = ko_fast
                     onset = False
                     if not ko_armed:
                         if ko_fast < AUDIO_KICK_ABS_THRESH_LOW:
@@ -3088,6 +3113,7 @@ class _AudioCaptureWorker:
                         hv = high_filt.process(s)
                         if high_onset.process(hv, t):
                             quantum_est.add(t)
+                self.shared.kick_env = ko_fast_peak
                 capture_busy_accum += time.time() - _busy_t0
 
                 # Per-chunk, not per-sample: these are all coarse (seconds-scale) timeouts, and at
@@ -13441,6 +13467,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # operator see at a glance whether either dongle is getting input at all.
                     "audio_kick_level_raw": round(getattr(engine.audio_tempo, "kick_level_raw", 0.0)),
                     "audio_snare_level_raw": round(getattr(engine.audio_tempo, "snare_level_raw", 0.0)),
+                    "audio_kick_env": round(getattr(engine.audio_tempo, "kick_env", 0.0)),
                     # True while a manual Pulse/Off pick is still holding off Auto Dim's own
                     # undim (see AUTO_MANUAL_PARK_HOLD_S / request_scene's _manual_park_at stamp).
                     "auto_dim_manual_hold": (time.time() - engine._manual_park_at) < AUTO_MANUAL_PARK_HOLD_S,
