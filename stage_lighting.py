@@ -763,6 +763,23 @@ AUDIO_SNARE_NORM_SLOW_S = 2.0  # decay for each channel's own recent-flux EMA, u
 AUDIO_SNARE_LEVEL_STALE_S = 1.0  # a snare-dongle peak older than this doesn't count toward the
                                # kick device's silence gate — a wedged/dead snare thread must not
                                # hold that gate open on a stale reading forever
+# Snare-hit beat confirmation. Only a kick onset used to call pll.update_kick() — snare content fed
+# the tempo ESTIMATOR (AUDIO_SNARE_ODF_WEIGHT above) but never confirmed/strengthened the PLL lock
+# itself, even though kick/snare drum patterns share the same quarter-note grid (kick on 1&3, snare
+# on 2&4) and update_kick has no kick-specific semantics beyond "a beat happened at time t". These
+# let a snare hit confirm the beat too — twice the confirming events per bar on a normal backbeat,
+# so confidence builds faster and the lock survives kick-light passages (fills, kick-sparse
+# choruses) better. Deliberately separate from AUDIO_KICK_ABS_THRESH/_LOW (different channel,
+# different transient shape) and from AUDIO_SNARE_FLOOR/AUDIO_SNARE_SPLIT (_SnarePattern's ratio-
+# based ACCENT classification for the beat-light rate feature — a different job; this is a raw
+# "did a hit happen" trigger, not "how strong relative to its neighbors"). Start low/conservative —
+# same reasoning as AUDIO_KICK_ABS_THRESH's own fix: better to over-trigger and tune down by
+# watching audio_snare_onset_env live than ship silent again.
+AUDIO_SNARE_ONSET_ABS_THRESH = 1500.0
+AUDIO_SNARE_ONSET_ABS_THRESH_LOW = 800.0
+AUDIO_SNARE_ONSET_REFRACTORY_S = 0.10   # snare transients are shorter than a kick's; the bin
+                                        # stream is already coarse (~16ms) so this mostly guards
+                                        # against a single hit's decay tail spanning two bins
 # Grid phase alignment. _BeatPLL.phase never used to leave the PLL — only the tempo crossed into
 # the engine — so Beat Light flashed at the right BPM with an arbitrary offset that never
 # converged. These bound how eagerly that offset is corrected: a grid that jitters every beat is
@@ -1813,6 +1830,9 @@ class _AudioShared(ctypes.Structure):
                                                  # gets compared against AUDIO_KICK_ABS_THRESH — a
                                                  # blind fixed floor is how this broke once already,
                                                  # so this is now a live number, not a guess
+        ("snare_onset_env", ctypes.c_double),    # peak snare-bin value seen this chunk, compared
+                                                  # against AUDIO_SNARE_ONSET_ABS_THRESH — same
+                                                  # live-number-not-a-guess reasoning as kick_env
         ("gate", ctypes.c_double),
         ("confidence", ctypes.c_double),
         ("backlog_s", ctypes.c_double),
@@ -1915,6 +1935,10 @@ class AudioTempoDetector:
     @property
     def kick_env(self):
         return self.shared.kick_env
+
+    @property
+    def snare_onset_env(self):
+        return self.shared.snare_onset_env
 
     @property
     def gate(self):
@@ -2688,6 +2712,12 @@ class _AudioCaptureWorker:
             snare_next_beat = None     # next grid time a snare strength is due at
             snare_beat_i = 0           # our own beat counter — see _SnarePattern.rotate
             snare_grid = None          # (phase, period) the counter was built against
+            # Snare-onset beat-confirmation state (see AUDIO_SNARE_ONSET_ABS_THRESH above) — same
+            # edge-triggered/hysteresis shape as kick's ko_armed/ko_fast, just over the already-
+            # computed per-bin snare value (~16ms cadence) instead of a per-sample envelope.
+            so_armed = True
+            so_last_onset_t = -1e9
+            so_last_seen_t = -1e9      # cursor: bins newer than this haven't been checked yet
             while self._enabled:
                 # Poll with a timeout instead of a bare blocking read, so this loop notices
                 # _enabled going False (set by stop()) within half a second even during genuine
@@ -2870,6 +2900,42 @@ class _AudioCaptureWorker:
                     cutoff = t0 + samples_seen / rate - AUDIO_SNARE_HOLD_S
                     while snare_bins and snare_bins[0][0] < cutoff:
                         snare_bins.popleft()
+
+                # Snare-hit beat confirmation (see AUDIO_SNARE_ONSET_ABS_THRESH above) — runs for
+                # BOTH sources: by this point in the chunk, snare_bins already holds every bin
+                # newly arrived this chunk, whether appended locally just above (mono) or by
+                # _snare_capture_loop's own thread (using_ext_snare — self._snare_bins_ext is
+                # shared within this one process, same as the existing read of it above). Walk
+                # only the bins newer than the cursor so a hit is never double-counted across
+                # chunks.
+                if AUDIO_SNARE_ENABLED:
+                    so_env_peak = 0.0
+                    for tb, v in snare_bins:
+                        if tb <= so_last_seen_t:
+                            continue
+                        if v > so_env_peak:
+                            so_env_peak = v
+                        onset = False
+                        if not so_armed:
+                            if v < AUDIO_SNARE_ONSET_ABS_THRESH_LOW:
+                                so_armed = True
+                        elif (v > AUDIO_SNARE_ONSET_ABS_THRESH
+                              and tb - so_last_onset_t >= AUDIO_SNARE_ONSET_REFRACTORY_S):
+                            so_last_onset_t = tb
+                            so_armed = False
+                            onset = True
+                        if onset:
+                            confirmed = pll.update_kick(tb)
+                            self.shared.confidence = pll.confidence
+                            if confirmed:
+                                last_confirmed = tb
+                                self.shared.pll_bpm = pll.bpm
+                                self.shared.confirm_count += 1
+                                if not self.shared.locked:
+                                    self.shared.locked = True
+                                    _diag_record("AUDIO-LOCK", f"bpm={pll.bpm:.1f}")
+                        so_last_seen_t = tb
+                    self.shared.snare_onset_env = so_env_peak
 
                 # Sample-counted time, slewed onto the wall clock. A pure sample counter (what
                 # this used to be) silently runs SLOW whenever the driver drops samples we never
@@ -13468,6 +13534,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "audio_kick_level_raw": round(getattr(engine.audio_tempo, "kick_level_raw", 0.0)),
                     "audio_snare_level_raw": round(getattr(engine.audio_tempo, "snare_level_raw", 0.0)),
                     "audio_kick_env": round(getattr(engine.audio_tempo, "kick_env", 0.0)),
+                    "audio_snare_onset_env": round(getattr(engine.audio_tempo, "snare_onset_env", 0.0)),
                     # True while a manual Pulse/Off pick is still holding off Auto Dim's own
                     # undim (see AUTO_MANUAL_PARK_HOLD_S / request_scene's _manual_park_at stamp).
                     "auto_dim_manual_hold": (time.time() - engine._manual_park_at) < AUTO_MANUAL_PARK_HOLD_S,
