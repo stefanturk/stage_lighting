@@ -12,6 +12,7 @@ import audioop
 import base64
 import colorsys
 import ctypes
+import hmac
 import ipaddress
 import json
 import math
@@ -4494,6 +4495,34 @@ def record_startup():
     threading.Thread(target=_scan, daemon=True).start()
 
 
+# ── Secrets (gitignored, must exist identically on both the router and the Mac —
+# the router has been fully wiped before, so this file's the recovery artifact,
+# not something regenerated) ────────────────────────────────────────────────────
+
+SECRETS_PATH = Path(__file__).parent / "secrets.local.json"
+
+def _load_secrets():
+    try:
+        return json.loads(SECRETS_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+_SECRETS = _load_secrets()
+# Gates /deploy (arbitrary-code-push) and /diag (info leak) — the only two routes
+# the live iPad UI never calls, so gating them can't brick control mid-event.
+# Missing token = fail closed (both routes 401) rather than fail open.
+DEPLOY_AUTH_TOKEN = _SECRETS.get("deploy_auth_token", "")
+
+def _check_deploy_auth(handler):
+    if not DEPLOY_AUTH_TOKEN:
+        return False
+    token = handler.headers.get("X-Auth-Token", "")
+    if not token:
+        m = re.search(r"[?&]key=([^&]+)", handler.path)
+        token = m.group(1) if m else ""
+    return hmac.compare_digest(token, DEPLOY_AUTH_TOKEN)
+
+
 # ── Settings Persistence ───────────────────────────────────────────────────────
 
 SETTINGS_PATH = Path(__file__).parent / "settings.json"
@@ -4659,8 +4688,9 @@ def save_settings_keys(**kwargs):
 #                                                       its count resolves)
 # Zero-touch upgrade: discovery does ONE background HTTPS call to the Govee Developer API that
 # resolves every unknown SKU at once and caches it — so internet (router WAN) is only needed the
-# first time a new device is onboarded. The key is baked in below (personal developer key).
-GOVEE_API_KEY = ""
+# first time a new device is onboarded. The key lives in secrets.local.json (gitignored, not
+# committed) — see SECRETS_PATH above. Empty means Govee cloud lookup is silently skipped.
+GOVEE_API_KEY = _SECRETS.get("govee_api_key", "")
 SKU_SEGMENTS = {
     "H618F": 15, "H7057": 4, "H14A1": 1,
     "H61D3": 15, "H619Z": 15, "H3511": 42,   # this rig's own hardware — real, resolved via cloud
@@ -13462,6 +13492,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({"discovered": ips, "connected": bool(ips),
                             "lan_off": govee_lan_off(ips)})
             elif self.path.startswith("/diag"):
+                # Leaks ARP/lease tables and the full forensic log — never called by the iPad
+                # UI (dev/debug tool only), so gating it can't brick a live show.
+                if not _check_deploy_auth(self):
+                    self.send_response(401); self.end_headers(); return
                 if "net=1" in self.path:
                     # Router ground truth: who's really on the AP (leases/ARP/assoclist).
                     self._json(_net_snapshot())
@@ -14022,13 +14056,22 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 engine.simulate_mapping(grid_size, disabled)
                 self._json({"ok": True})
             elif self.path.startswith("/deploy"):
+                # Unauthenticated code push = root RCE for anyone who can reach this port
+                # (which, per the wan-zone firewall config, is anyone on whatever network
+                # this router is bridged into, not just travel router guests) — gated below.
+                # Never called by the iPad UI, so gating it can't brick a live show.
+                if not _check_deploy_auth(self):
+                    self.send_response(401); self.end_headers(); return
                 fname = ''
                 if '?f=' in self.path:
                     fname = self.path.split('?f=', 1)[1].split('&')[0]
                 ALLOWED = {'stage_lighting.py', 'ui/index.html'}
                 if fname not in ALLOWED:
                     self.send_response(400); self.end_headers(); return
-                body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                content_length = int(self.headers.get('Content-Length', 0))
+                if content_length > 2_000_000:
+                    self.send_response(413); self.end_headers(); return
+                body = self.rfile.read(content_length)
                 dest = Path(__file__).parent / fname
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(body)

@@ -5,6 +5,7 @@ __pycache__/
 crash.log
 bulb_diag.log
 settings.json
+secrets.local.json
 
 # Test audio: 120MB of known-BPM beats/songs used by the tempo benches. Kept out of the repo
 # deliberately — the benches locate them by filename in the repo root.
