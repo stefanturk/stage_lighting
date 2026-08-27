@@ -50,16 +50,50 @@
       touch-action: pan-x pan-y;
     }
 
-    /* ── Bottom bar: Map/SNR/Auto Scene left, Tap group right ── */
-    .top-bar {
+    /* ── Diagnostics + tempo/auto-scene status + TAP, one row ── */
+    .status-row {
       display: flex;
-      /* Centred, not top-aligned: the left group is two rows tall now that Auto Scene sits under
-         Map/SNR, and top-aligning left the toggle dangling below an otherwise single-row bar. */
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       width: 100%;
       touch-action: pan-x pan-y;
+    }
+    /* Box summarizing Auto Tap + Auto Scene's current state (BPM, lock %, group + window
+       position) — sits directly left of TAP since both read the same underlying lock. */
+    .tempo-status-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      flex: 1;
+      min-width: 0;
+      padding: 4px 8px;
+      border: 1px solid #262626;
+      border-radius: 8px;
+      background: #111;
+    }
+    /* ── Mode switches: Auto Tap / Auto Scene / Auto Dim / Beat Light, evenly spaced, same
+       toggle/label footprint each (moving the meters/status text out of these blocks and into
+       .status-row is what makes them uniform — no per-block size overrides needed here). ── */
+    .switch-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      margin: -4px 0;
+    }
+    /* ── Views: Map / SNR / Favorites — each opens a different view, evenly filling the row ── */
+    .view-row {
+      display: flex;
+      gap: 8px;
+      width: 100%;
+    }
+    .view-row .map-btn {
+      flex: 1;
+      text-align: center;
     }
 
     .stage-map {
@@ -210,19 +244,11 @@
       user-select: none;
     }
 
-    /* Tap block */
-    .tap-block {
-      display: flex;
-      flex-direction: row;
-      align-items: center;
-      gap: 8px;
-      flex-shrink: 0;
-    }
     #tap-btn {
       background: #111;
       border: 1px solid #222;
       border-radius: 8px;
-      padding: 10px 20px;
+      padding: 6px 20px;
       font-size: 11px;
       font-weight: 800;
       letter-spacing: 3px;
@@ -445,7 +471,7 @@
       gap: 2px;
     }
     .pst, .prt {
-      padding: 4px 5px;
+      padding: 3px 5px;
       border-radius: 8px;
       font-size: 6px;
       font-weight: 700;
@@ -756,27 +782,34 @@
     .speed-row {
       display: flex;
       align-items: center;
-      gap: 6px;
+      justify-content: space-between;
+      gap: 24px;
       width: 100%;
     }
-    .speed-label {
-      font-size: 7px;
-      letter-spacing: 1px;
-      text-transform: lowercase;
-      color: #999;
-      flex-shrink: 0;
+    /* Speed: same 2x2 grid + tiny-pill footprint as flash style/rate (.pulse-style-btns/.pst),
+       so all three "pick 1 of 4" controls in the speed-row take up the same space. */
+    .speed-row .pulse-style-block {
+      flex: 1 1 0;
+      min-width: 0;
+      max-width: 32%;
+    }
+    .speed-row .pulse-style-btns,
+    .speed-row .speed-btns {
+      width: 100%;
     }
     .speed-btns {
-      display: flex;
-      gap: 6px;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 2px;
     }
     .spd {
-      padding: 7px 12px;
-      border-radius: 20px;
-      font-size: 10px;
+      padding: 3px 5px;
+      border-radius: 8px;
+      font-size: 6px;
       font-weight: 700;
-      letter-spacing: 1.5px;
+      letter-spacing: 0.5px;
       text-transform: uppercase;
+      text-align: center;
       background: #111;
       border: 1px solid #1e1e1e;
       color: #888;
@@ -852,22 +885,6 @@
       gap: 6px;
     }
 
-    .scenes-header {
-      display: flex;
-      justify-content: flex-end;
-      margin-bottom: 4px;
-    }
-    .favorites-toggle-btn {
-      font-size: 9px;
-      letter-spacing: 0.5px;
-      padding: 4px 8px;
-      border-radius: 8px;
-      background: #111;
-      border: 1px solid #333;
-      color: #ccc;
-      cursor: pointer;
-      -webkit-tap-highlight-color: transparent;
-    }
     .favorites-toggle-btn.active {
       background: #2e2a1a;
       border-color: #8a7a3a;
@@ -993,21 +1010,7 @@
     .s-all      { background: #ffffff; color: #999; text-shadow: 0 0 4px #000; box-shadow: 0 0 18px 4px rgba(255,255,255,0.55); }
     .s-off      { background: #0c0c0c; border-color: #181818; color: #666; }
 
-    /* ── Map / Signals buttons ── */
-    /* Map and SNR side by side, with the Auto Scene toggle stacked underneath — the scene
-       grid it used to sit below has grown enough rows that there's no longer room there. */
-    .map-col {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
-    }
-    .map-group {
-      display: flex;
-      gap: 8px;
-      flex-shrink: 0;
-    }
+    /* ── Map / SNR / Favorites buttons — see .view-row ── */
     .map-btn {
       position: relative;
       overflow: hidden;
@@ -1739,9 +1742,6 @@
 
   <!-- Left column: scene grid -->
   <div class="left-col">
-    <div class="scenes-header">
-      <button class="favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which chill/solid/crazy scenes Auto Scene is allowed to use">★ Favorites</button>
-    </div>
     <div class="scenes" id="scenes"></div>
     <div class="scenes favorites-grid hidden" id="favorites-grid"></div>
   </div>
@@ -1752,6 +1752,14 @@
     <!-- Stage map: full width at top -->
     <div class="stage-map" id="stage-map"></div>
     <div class="lights-status" id="lights-status">sim</div>
+
+    <div class="divider"></div>
+
+    <!-- Next color swatches -->
+    <div class="colour-row">
+      <span class="colour-label">next</span>
+      <div class="swatches" id="swatches"></div>
+    </div>
 
     <div class="divider"></div>
 
@@ -1768,14 +1776,6 @@
 
     <div class="divider"></div>
 
-    <!-- Next color swatches -->
-    <div class="colour-row">
-      <span class="colour-label">next</span>
-      <div class="swatches" id="swatches"></div>
-    </div>
-
-    <div class="divider"></div>
-
     <!-- Drift slider -->
     <div class="drift-row">
       <span class="drift-label" id="drift-label">color drift</span>
@@ -1784,10 +1784,12 @@
 
     <div class="divider"></div>
 
-    <!-- Speed + beat sync + auto -->
+    <!-- Speed + beat rhythm (flash style/rate only — Beat Light itself lives in the switch row) -->
     <div class="speed-row">
-      <span class="speed-label">speed</span>
-      <div class="speed-btns" id="speed-btns"></div>
+      <div class="pulse-style-block" id="speed-block" title="Scene animation speed">
+        <div class="speed-btns" id="speed-btns"></div>
+        <div class="pulse-style-label">speed</div>
+      </div>
       <div class="pulse-style-block disabled" id="pulse-style-block" title="Beat Light flash shape: soft (long tail + pre-rise), medium (default), hard (instant strobe), reverse (builds up, snaps off)">
         <div class="pulse-style-btns" id="pulse-style-btns"></div>
         <div class="pulse-style-label">flash style</div>
@@ -1795,6 +1797,33 @@
       <div class="pulse-style-block disabled" id="pulse-rate-block" title="Beat Light rate: how often it fires on the same beat grid, relative to normal">
         <div class="pulse-style-btns" id="pulse-rate-btns"></div>
         <div class="pulse-style-label">flash rate</div>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Mode switches: same size, Auto Tap / Auto Scene / Auto Dim / Beat Light -->
+    <div class="switch-row">
+      <div class="audio-tempo-block" id="audio-tempo-block" title="Audio-sensed tempo (kick detector)">
+        <label class="audio-tempo-toggle">
+          <input type="checkbox" id="audio-tempo-toggle" onchange="setTempoSource(this.checked)">
+          <span class="audio-tempo-slider"></span>
+        </label>
+        <div class="audio-tempo-label" id="audio-tempo-label">auto tap</div>
+      </div>
+      <div class="auto-block">
+        <label class="auto-toggle">
+          <input type="checkbox" id="auto-toggle" onchange="setAutoMode(this.checked)">
+          <span class="auto-slider"></span>
+        </label>
+        <div class="auto-label">auto scene</div>
+      </div>
+      <div class="silence-fallback-block" id="silence-fallback-block" title="When the room goes quiet, fall back to the Pulse scene until sound returns — works whether or not Auto Tap is driving tempo">
+        <label class="silence-fallback-toggle">
+          <input type="checkbox" id="silence-fallback-toggle" onchange="setSilenceFallback(this.checked)">
+          <span class="silence-fallback-slider"></span>
+        </label>
+        <div class="silence-fallback-label" id="silence-fallback-label" title="red: a manual Pulse/Off pick is holding off Auto Dim's own undim">auto dim</div>
       </div>
       <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
         <label class="pulse-toggle">
@@ -1807,78 +1836,60 @@
 
     <div class="divider"></div>
 
-    <!-- Tap tempo + Map / Signals buttons -->
-    <div class="top-bar">
-      <div class="map-col">
-        <div class="map-group">
-          <button id="map-btn" class="map-btn"
-                  onmousedown="mapHoldStart(event)" onmouseup="mapHoldEnd(event)"
-                  ontouchstart="mapHoldStart(event)" ontouchend="mapHoldEnd(event)"
-                  ontouchcancel="mapHoldEnd(event)">
-            Map
-            <div class="map-btn-fill" id="map-btn-fill"></div>
-          </button>
-          <button id="signals-btn" class="map-btn signals-btn" onclick="openSignalModal()">
-            SNR
-          </button>
+    <!-- Diagnostics + tempo/auto-scene status + tap tempo, all one row -->
+    <div class="status-row">
+      <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold">
+        <div class="level-meter-threshold-label">Threshold</div>
+        <div class="level-meter-bars">
+          <div class="level-meter" id="kick-level-meter">
+            <div class="level-meter-tick" id="kick-level-tick"></div>
+            <div class="level-meter-fill" id="kick-level-fill"></div>
+          </div>
+          <div class="level-meter" id="snare-level-meter">
+            <div class="level-meter-tick" id="snare-level-tick"></div>
+            <div class="level-meter-fill" id="snare-level-fill"></div>
+          </div>
         </div>
-        <div class="auto-block">
-          <label class="auto-toggle">
-            <input type="checkbox" id="auto-toggle" onchange="setAutoMode(this.checked)">
-            <span class="auto-slider"></span>
-          </label>
-          <div class="auto-label">auto scene</div>
+        <div class="level-meter-labels">
+          <span>Kick</span><span>Snare</span>
         </div>
       </div>
-      <div class="tap-block">
-        <div class="silence-fallback-block" id="silence-fallback-block" title="When the room goes quiet, fall back to the Pulse scene until sound returns — works whether or not Auto Tap is driving tempo">
-          <label class="silence-fallback-toggle">
-            <input type="checkbox" id="silence-fallback-toggle" onchange="setSilenceFallback(this.checked)">
-            <span class="silence-fallback-slider"></span>
-          </label>
-          <div class="silence-fallback-label" id="silence-fallback-label" title="red: a manual Pulse/Off pick is holding off Auto Dim's own undim">auto dim</div>
-          <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold">
-            <div class="level-meter-threshold-label">Threshold</div>
-            <div class="level-meter-bars">
-              <div class="level-meter" id="kick-level-meter">
-                <div class="level-meter-tick" id="kick-level-tick"></div>
-                <div class="level-meter-fill" id="kick-level-fill"></div>
-              </div>
-              <div class="level-meter" id="snare-level-meter">
-                <div class="level-meter-tick" id="snare-level-tick"></div>
-                <div class="level-meter-fill" id="snare-level-fill"></div>
-              </div>
-            </div>
-            <div class="level-meter-labels">
-              <span>Kick</span><span>Snare</span>
-            </div>
+      <div class="level-meter-block" id="diag-meter-block" title="CPU load (1-min avg) / dropped-audio rate">
+        <div class="level-meter-bars">
+          <div class="level-meter" id="cpu-level-meter">
+            <div class="level-meter-fill" id="cpu-level-fill"></div>
           </div>
-          <div class="level-meter-block" id="diag-meter-block" title="CPU load (1-min avg) / dropped-audio rate">
-            <div class="level-meter-bars">
-              <div class="level-meter" id="cpu-level-meter">
-                <div class="level-meter-fill" id="cpu-level-fill"></div>
-              </div>
-              <div class="level-meter" id="drop-level-meter">
-                <div class="level-meter-fill" id="drop-level-fill"></div>
-              </div>
-            </div>
-            <div class="level-meter-labels">
-              <span>CPU</span><span>Drop</span>
-            </div>
+          <div class="level-meter" id="drop-level-meter">
+            <div class="level-meter-fill" id="drop-level-fill"></div>
           </div>
         </div>
+        <div class="level-meter-labels">
+          <span>CPU</span><span>Drop</span>
+        </div>
+      </div>
+      <div class="tempo-status-box" id="tempo-status-box" title="Auto Tap lock + Auto Scene's current group and position in its 16-bar window">
         <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
-        <div class="audio-tempo-block" id="audio-tempo-block" title="Audio-sensed tempo (kick detector)">
-          <label class="audio-tempo-toggle">
-            <input type="checkbox" id="audio-tempo-toggle" onchange="setTempoSource(this.checked)">
-            <span class="audio-tempo-slider"></span>
-          </label>
-          <div class="audio-tempo-label" id="audio-tempo-label">auto tap</div>
-          <div class="audio-tempo-conf" id="audio-tempo-conf">--</div>
-          <div class="auto-scene-state" id="auto-scene-state" title="Auto Scene: current energy group, bar within the 16-bar confidence window, and this window's running average confidence">--</div>
-        </div>
-        <button id="tap-btn" onclick="tap()">TAP</button>
+        <div class="audio-tempo-conf" id="audio-tempo-conf">--</div>
+        <div class="auto-scene-state" id="auto-scene-state">--</div>
       </div>
+      <button id="tap-btn" onclick="tap()">TAP</button>
+    </div>
+
+    <div class="divider"></div>
+
+    <!-- Views: Map / SNR / Favorites — each opens a different view, same size -->
+    <div class="view-row">
+      <button id="map-btn" class="map-btn"
+              onmousedown="mapHoldStart(event)" onmouseup="mapHoldEnd(event)"
+              ontouchstart="mapHoldStart(event)" ontouchend="mapHoldEnd(event)"
+              ontouchcancel="mapHoldEnd(event)">
+        Map
+        <div class="map-btn-fill" id="map-btn-fill"></div>
+      </button>
+      <button id="signals-btn" class="map-btn signals-btn" onclick="openSignalModal()">
+        SNR
+      </button>
+      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which chill/solid/crazy scenes Auto Scene is allowed to use">★ Favorites</button>
     </div>
 
     <div class="divider"></div>

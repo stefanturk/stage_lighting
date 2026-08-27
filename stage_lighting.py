@@ -1855,6 +1855,7 @@ class AudioTempoDetector:
         self.diag_q = multiprocessing.Queue()
         self._proc = None
         self._last_confirm_count = 0   # edge tracker for the confirmed-bpm poll, see poll()
+        self._last_restart_attempt = 0.0   # watchdog cooldown, see poll()
 
     # ── published fields, all backed by shared memory ──────────────────────────────────────
     @property
@@ -2015,8 +2016,30 @@ class AudioTempoDetector:
         self.tap.set_external_bpm(round(self.shared.pll_bpm, 1))
         self.engine._rephase_on_tempo_change(old_beat_s, self.tap.beat_seconds)
 
+    def _watchdog(self):
+        """Relaunch the capture child if it dies unexpectedly (e.g. OOM-killed — the router's
+        ~118MB RAM is tight enough that this happens for real) instead of leaving kick/snare
+        silently dead until someone notices and manually restarts the whole service. start() only
+        launches once (self._proc stays a dead-but-non-None Process object forever after), so this
+        is the only thing that notices. 2s cooldown between attempts so a crash-loop (e.g.
+        genuinely out of memory system-wide) retries at a sane rate instead of hammering fork()
+        every ~20ms tick."""
+        if self._proc is None or self._proc.is_alive():
+            return
+        now = time.time()
+        if now - self._last_restart_attempt < 2.0:
+            return
+        self._last_restart_attempt = now
+        _crash_log(f"AUDIO-CAPTURE-DIED exitcode={self._proc.exitcode} — relaunching")
+        self._proc = multiprocessing.Process(
+            target=_audio_capture_entry,
+            args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device),
+            daemon=True)
+        self._proc.start()
+
     def poll(self):
         """Called once per SceneEngine._beat_pulse_loop tick (~20ms, see there)."""
+        self._watchdog()
         n = 0
         while n < 50:
             try:
