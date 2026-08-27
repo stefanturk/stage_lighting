@@ -5329,7 +5329,12 @@ class SceneEngine:
         self.grid_cols = 0
         # Smoothness controls (live-tunable via /fps, persisted). target_fps = how fast the animation
         # loops compute frames (sim smoothness + sampling resolution; CPU-only, no bulb risk).
-        self.target_fps = 24.0
+        # Was 24 (a conservative original default, never actually measured against real CPU
+        # headroom). Live-tested 2026-08-27 on the router with the two heaviest effects (Ocean's
+        # per-pixel colorsys, Fireworks' many-segment animation) running for 90s each: cpu_load1
+        # stayed ~2.8-3.0 at both 24 and 40, audio_backlog_s/shed_rate unchanged — 40 costs nothing
+        # measurable on this hardware, so it's now the default instead of something to manually crank.
+        self.target_fps = 40.0
         # Global brightness window — live (eased) values + their ease targets. See BRI_REF_MIN /
         # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
         self.bri_min = 0.0          # 0 → 30% floor after the [BRI_REF_MIN..1] remap (see _bri_apply)
