@@ -4924,6 +4924,25 @@ BACK_SIDE_SLOTS  = frozenset({SLOT_STAGE_BACK, SLOT_BACKGROUND})
 STAGE_SLOTS      = frozenset({SLOT_STAGE_BACK, SLOT_STAGE_FRONT})
 
 
+def _hsv_lerp_rgb(c1, c2, frac):
+    """Interpolate two 0-255-scale (r,g,b) colors at fraction `frac` [0,1] through HSV space, hue
+    via shortest arc — same idiom as _glide_loop's drift-return fade. Straight RGB lerp dips a
+    red->blue transition through a muddy/desaturated midpoint; this instead travels the hue wheel.
+    Saturation/value still lerp linearly (no perceptual win there, hue is what reads as muddy).
+    Returns floats (not rounded) — callers doing a running per-frame ease (_slew_toward) must keep
+    accumulating in float, same reason _strip_wire holds floats: rounding every frame stair-steps
+    a slow fade. Callers with a fixed start/end snapshot each frame (_crossfade_in) can round once
+    at the point they hand off to _set_light."""
+    h1, s1, v1 = colorsys.rgb_to_hsv(c1[0] / 255, c1[1] / 255, c1[2] / 255)
+    h2, s2, v2 = colorsys.rgb_to_hsv(c2[0] / 255, c2[1] / 255, c2[2] / 255)
+    dh = ((h2 - h1 + 0.5) % 1.0) - 0.5   # shortest way around the hue wheel
+    h = (h1 + dh * frac) % 1.0
+    s = s1 + (s2 - s1) * frac
+    v = v1 + (v2 - v1) * frac
+    r, g, b = colorsys.hsv_to_rgb(h, s, v)
+    return r * 255, g * 255, b * 255
+
+
 class SceneEngine:
     # Generic entry-cascade pace multiplier on _rollout_step(), indexed by the scene's speed
     # slider (slow→ultra). Keeps the one-at-a-time reveal STYLE for the geometric scenes
@@ -5847,12 +5866,9 @@ class SceneEngine:
                 break
             e = frac * frac * (3 - 2 * frac)   # smoothstep ease in/out
             for i in bulb_idx:
-                pr, pg, pb = prev[i] if i < len(prev) else (0, 0, 0)
-                tr, tg, tb = target[i]
-                self._set_light(i,
-                    int(pr + (tr - pr) * e),
-                    int(pg + (tg - pg) * e),
-                    int(pb + (tb - pb) * e))
+                start = prev[i] if i < len(prev) else (0, 0, 0)
+                nr, ng, nb = _hsv_lerp_rgb(start, target[i], e)
+                self._set_light(i, int(nr), int(ng), int(nb))
             self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider)
         if not self._tls.stop.is_set() and self._is_current():
             for i in bulb_idx:
@@ -6653,6 +6669,11 @@ class SceneEngine:
             if slew <= 0:
                 cr, cg, cb = float(tr), float(tg), float(tb)
             else:
+                # Plain RGB lerp, NOT the HSV shortest-arc blend used elsewhere: this runs in the
+                # 40Hz flush loop for EVERY segment of every strip on EVERY tick, unconditionally
+                # (not gated by scene or fade activity) — two colorsys conversions per segment here
+                # measurably spiked cpu_load1 (~3 -> 18+ climbing) live on the router. RGB muddiness
+                # is a much smaller visual cost than that. See [[scene-smoothness-hsv-crossfade]].
                 alpha = min(1.0, (dt / slew) * 3.0)
                 cr += (tr - cr) * alpha
                 cg += (tg - cg) * alpha
