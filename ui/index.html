@@ -3074,7 +3074,17 @@
     } catch (e) {}
   }
 
+  // setScene is async and its own request chain varies in length (an extra /color POST when the
+  // swatch isn't already applied) — so two taps fired close together can have their HTTP responses
+  // land OUT OF ORDER: whichever finishes LAST wins, even if it was sent first. That let a fast
+  // second tap's UI update get silently overwritten a moment later by the first tap's now-stale
+  // response ("undoes and redoes itself"). _sceneReqSeq is a per-call ticket: only the response
+  // belonging to the CURRENT latest call is ever allowed to touch the DOM or clear the poll lock;
+  // a superseded call's request still completes server-side (harmless, if wasteful) but its
+  // response is discarded client-side once a newer tap has already taken over.
+  let _sceneReqSeq = 0;
   async function setScene(name, instant = false) {
+    const _mySeq = ++_sceneReqSeq;
     // Pressing OFF while auto is on disables auto mode (the server does this too;
     // update the toggle optimistically so it doesn't flash back on before the next poll).
     if (name === 'off' && autoMode) {
@@ -3109,9 +3119,19 @@
       }).catch(() => {});
       setAppliedSwatch(selectedSwatch);
     }
+    // A newer tap already superseded this one while the /color POST above was in flight — don't
+    // fire a now-stale /scene POST at all. Two overlapping /scene requests can arrive at the
+    // server out of order over the network, and the server processes whichever it receives last —
+    // sending this one anyway risked not just a UI flicker but the WRONG scene actually landing on
+    // the real lights if it happened to arrive after the newer tap's own request.
+    if (_mySeq !== _sceneReqSeq) return;
     try {
       const sceneUrl = instant ? `/scene/${name}?instant=1` : `/scene/${name}`;
-      applyState(await fetch(sceneUrl, { method: 'POST' }).then(r => r.json()));
+      const data = await fetch(sceneUrl, { method: 'POST' }).then(r => r.json());
+      // A newer tap already took over while this request was in flight — its own call will
+      // apply its own response and clear the lock when IT resolves; this one is stale, discard it.
+      if (_mySeq !== _sceneReqSeq) return;
+      applyState(data);
       if (p?.noDrift) {
         _driftCommandedAt = Date.now();
         fetch('/drift', {
@@ -3121,7 +3141,7 @@
         }).catch(() => {});
       }
     } catch (e) {}
-    _sceneLockedUntil = 0; // server is now up to date; polls can resume
+    if (_mySeq === _sceneReqSeq) _sceneLockedUntil = 0; // server is now up to date; polls can resume
   }
 
   const LIGHT_DISPLAY_DELAY = true; // set false to disable light dot delay
