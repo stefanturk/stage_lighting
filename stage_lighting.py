@@ -9351,15 +9351,15 @@ class SceneEngine:
                     # bails on `self.current != "pulse"` but has already cleared the flag, so the
                     # pre-silence scene is never restored). Keep the beat targets rolling forward
                     # while parked so the rotation resumes with a FULL interval instead of firing
-                    # a burst of catch-up changes the moment the music comes back.
-                    #
-                    # But only once the park has actually run long enough to be a real stop
-                    # (AUDIO_DIM_SONG_START_MIN_S, same threshold _exit_pulse_fallback uses) — an
-                    # ordinary in-song gap (a fill, a stop-hit) that trips Auto Dim for a couple
-                    # seconds must NOT touch the window at all, or a set with frequent short gaps
-                    # would perpetually push the window's target 64 beats into the future on every
-                    # tick it's parked and it would never complete a clean run long enough to earn
-                    # a new group — stuck forever on whatever group was last decided.
+                    # a burst of catch-up changes the moment the music comes back. Per b8f5318
+                    # (2026-08-23), every park — brief or long — counts here now: the old
+                    # short/long distinction (AUDIO_DIM_SONG_START_MIN_S) was deliberately removed
+                    # from _exit_pulse_fallback's resume logic in that commit (every resume is now
+                    # treated as a potential change point), but this usage was missed, left
+                    # referencing a deleted constant — NameError on every tick Auto Dim was
+                    # parked, since 2026-08-23, silently skipping this push (caught by the loop's
+                    # blanket try/except) and letting the exact "stuck on SOLID forever" class of
+                    # bug that commit fixed creep back in for the Auto-Dim-parked case specifically.
                     #
                     # A MANUAL HOLD (Off / All) stands the whole cycler down the same way, and for
                     # a stronger reason: the operator pinned the stage there by hand, so neither a
@@ -9369,10 +9369,7 @@ class SceneEngine:
                     # no "short manual hold" concept to protect against.
                     parked = self._pulse_fallback_active
                     held = self.current in self.MANUAL_HOLD_SCENES
-                    parked_long = parked and self._pulse_fallback_entered_at is not None and (
-                        time.time() - self._pulse_fallback_entered_at >= AUDIO_DIM_SONG_START_MIN_S
-                    )
-                    if parked_long or held:
+                    if parked or held:
                         self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
                     # 16-bar confidence window (see the auto-scene state machine spec and
                     # _auto_choose_group): sample the instantaneous tempo confidence every tick,
