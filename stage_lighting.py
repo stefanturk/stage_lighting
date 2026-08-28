@@ -5078,7 +5078,9 @@ class SceneEngine:
     SPEED_MIRROR = [100.0, 64.0, 40.0, 24.0]
     # Subdivide: multiplier on each zone's beat-subdivision stride (bigger = slower/rarer
     # flashes everywhere at once, same "beats per step" convention as SPEED_CHASE).
-    SPEED_SUBDIVIDE = [32.0, 25.6, 19.2, 12.8]
+    # 2026-08-27: halved (user request, "make subdivide speed 2x faster") — was
+    # [32.0, 25.6, 19.2, 12.8].
+    SPEED_SUBDIVIDE = [16.0, 12.8, 9.6, 6.4]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
     # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
     # DRIFT_SPEED_MULT[speed] (ultra = 4x slow). Drift AMOUNT sets only how FAR the hue wanders
@@ -11622,7 +11624,20 @@ class SceneEngine:
             # variance (per "can have some variance, but not tons"), rather than a hard constant.
             spawn_rate2 = spawn_rate * 2.0
             mean_interval = 1.0 / max(0.1, spawn_rate2)
-            MIN_CONCURRENT = max(2, SPARKLE_LINE_MAX - 3)
+            # 2026-08-27: dropped back down from max(2, SPARKLE_LINE_MAX - 3) (=7 of 10) to a small
+            # constant. That high floor was reinstated the SAME session it was root-caused as
+            # masking the speed knob's spawn-cadence cue (see the still-true reasoning kept below)
+            # — it fixed a full-dark-gap complaint by forcing the list to sit near SPARKLE_LINE_MAX
+            # almost all the time regardless of chosen speed, at Slow as much as Ultra, which
+            # swamped exactly the cadence difference the comment above says it was trying not to
+            # mask (user report 2026-08-27: "does sparkle scale with speed? It used to scale
+            # better"). The full-dark case this floor was really guarding against is now covered
+            # properly and independently by the per-frame visible-lit-segment top-up further below
+            # (which checks ACTUAL lit segments, not raw list length, and only tops up when truly
+            # needed) — so this floor no longer has to double as that safety net and can go back to
+            # just being a light backstop, letting natural spawn_rate (genuinely speed-scaled)
+            # decide typical concurrent count instead of pinning it near the ceiling at every speed.
+            MIN_CONCURRENT = 2
             if len(pool["list"]) < MIN_CONCURRENT:
                 # Accelerate refill once below the anti-gap floor, but scale the acceleration by
                 # the CURRENT speed's own mean_interval rather than forcing an unconditional
