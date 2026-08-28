@@ -3698,13 +3698,18 @@ class StripDriver:
     (razer_exit). Every send is try/except-wrapped: a strip error can never take down the show."""
     PORT = 4003
     MIN_SEND_S = 0.07   # rate-cap for fill() only; frame() paces itself (flush loop 25ms = throttle)
-    # Re-send an unchanged fill/frame at most this often (heals drops). Was 1.0s; tightened
+    # Re-send an unchanged fill/frame at most this often (heals drops).
+    KEEPALIVE_S = 1.0
+    # Tightened resend for strips reached over a wifi bridge (e.g. HomeNet) only — added
     # 2026-08-28 after the HomeNet strip sat frozen through a real, sustained bout of packet
-    # loss on a contended wifi hop (see _strip_watchdog_loop's docstring) — this resend is just the
-    # same unchanged frame going out again (no razer-ON, no reactivation, no visible side effect
-    # per StripDriver's own docstring), so there's no cost to trying more often, only more chances
-    # to land during a bad patch. Frame's own 40Hz flush-loop cadence is the real ceiling.
-    KEEPALIVE_S = 0.35
+    # loss on a contended wifi hop (see _strip_watchdog_loop's docstring). A bridge hop is the
+    # only population that actually needs faster healing; applying 0.35s to every strip
+    # (including strips with zero wifi contention, the common case) measurably raised
+    # _strip_flush_loop's idle CPU cost (~3x more razer resends/sec across every strip, all the
+    # time) — see [[chronic-cpu-load-strip-flush-beat-pulse]]. Callers pass this in via
+    # frame()'s `keepalive` override for ips under settings.bridge_prefixes; local strips keep
+    # the plain KEEPALIVE_S above.
+    BRIDGE_KEEPALIVE_S = 0.35
     # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
     # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
     # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).
@@ -3784,17 +3789,20 @@ class StripDriver:
             self._last_wire.pop(ip, None)
             self._last_t[ip] = now
 
-    def frame(self, ip, colors, force=False):
+    def frame(self, ip, colors, force=False, keepalive=None):
         """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
         segment (its length IS the device's segment count — never hardcoded). Activates razer
         mode on the first frame after arming only: brightness → activate → brief settle, the
         LedFx wake ritual. Never re-sent mid-stream — a redundant razer-ON visibly re-inits
         streaming on some SKUs (H61D3 blinked once per re-send); a strip that power-cycles is
         re-armed by the engine's strip watchdog via rearm(). Identical frames are skipped until
-        KEEPALIVE_S, then re-sent once — an idempotent refresh that heals any dropped frame
-        (no per-segment dirty tracking needed)."""
+        `keepalive` seconds (default KEEPALIVE_S; callers pass BRIDGE_KEEPALIVE_S for strips
+        reached over a wifi bridge), then re-sent once — an idempotent refresh that heals any
+        dropped frame (no per-segment dirty tracking needed)."""
         if ip is None or not colors:
             return 0
+        if keepalive is None:
+            keepalive = self.KEEPALIVE_S
         now = time.monotonic()
         with self._lock:
             if ip not in self._razer_t:
@@ -3813,7 +3821,7 @@ class StripDriver:
                                for (r, g, b) in colors]
             same = self._last_wire.get(ip) == send_colors   # wire bytes — see __init__ note
             since = now - self._last_t.get(ip, 0.0)
-            if not force and same and since < self.KEEPALIVE_S:
+            if not force and same and since < keepalive:
                 return 0
             self._send_razer(ip, base64.b64encode(self.frame_packet(send_colors)).decode())
             self._last_frame[ip] = colors   # true target — see __init__ note
@@ -5661,6 +5669,10 @@ class SceneEngine:
         # extra latency) unless explicitly overridden per-SKU.
         self._dev_delay = {}           # device_idx -> delay seconds (bulbs + strips alike)
         self._strip_delay = {}         # ip -> delay seconds (strip flush loop keys by ip)
+        # ips currently under settings.bridge_prefixes — refreshed by _strip_watchdog_loop
+        # (already reloads bridge_prefixes every STRIP_WATCH_S), read by _strip_flush_loop to
+        # pick each strip's keepalive without ever touching disk from the 40Hz hot loop.
+        self._bridge_strip_ips = set()
         self._bulb_delay_buf = {}      # device_idx -> deque[(ts, r, g, b, on, force)]
         self._delay_flush_stop = threading.Event()
         self._delay_flush_thread = threading.Thread(target=self._bulb_delay_flush_loop, daemon=True)
@@ -6849,10 +6861,12 @@ class SceneEngine:
                         for k in off_idx:
                             if 0 <= k < len(colors):
                                 colors[k] = (0, 0, 0)
+                    keepalive = (StripDriver.BRIDGE_KEEPALIVE_S if ip in self._bridge_strip_ips
+                                 else None)   # None -> StripDriver.frame's own KEEPALIVE_S default
                     delay = self._strip_delay.get(ip, 0.0)
                     if delay <= 0:
                         delay_hist.pop(ip, None)
-                        self.strips.frame(ip, colors)
+                        self.strips.frame(ip, colors, keepalive=keepalive)
                         continue
                     dq = delay_hist.setdefault(ip, deque())
                     dq.append((now, colors))
@@ -6862,7 +6876,7 @@ class SceneEngine:
                     while len(dq) > 200:   # safety cap if delay is set very large
                         dq.popleft()
                     if send is not None:
-                        self.strips.frame(ip, send[1])
+                        self.strips.frame(ip, send[1], keepalive=keepalive)
             except Exception:
                 pass
             self._strip_flush_stop.wait(0.025)
@@ -6896,6 +6910,13 @@ class SceneEngine:
         while not self._strip_watch_stop.is_set():
             self._strip_watch_stop.wait(self.STRIP_WATCH_S)
             try:
+                bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+                # Refresh _strip_flush_loop's bridge-ip cache here (this loop already pays the
+                # load_settings() disk read every STRIP_WATCH_S) so the 40Hz flush loop never
+                # touches disk to pick a strip's keepalive. Covers every mapped strip, not just
+                # currently-armed ones.
+                self._bridge_strip_ips = {ip for ip in self._strip_delay
+                                           if any(ip.startswith(p) for p in bridge_prefixes)}
                 if self._simulated or self._mapping_active:
                     misses.clear()
                     continue
@@ -6904,7 +6925,6 @@ class SceneEngine:
                 if not armed:
                     misses.clear()
                     continue
-                bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
                 found = set(discover_govee(timeout=1.0, hint_ips=armed, broadcast=False))
                 for ip in armed:
                     threshold = (self.STRIP_WATCH_MISSES_BRIDGE
