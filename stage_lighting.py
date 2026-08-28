@@ -2021,11 +2021,24 @@ class AudioTempoDetector:
     def start(self):
         if self._proc is not None:
             return
-        self._proc = multiprocessing.Process(
+        # Construct + .start() BEFORE assigning to self._proc — not after. _watchdog() runs
+        # concurrently on _pulse_thread from the moment SceneEngine.__init__ returns, well before
+        # main() ever calls this. If self._proc were assigned first (as it briefly was), there was
+        # a real window where self._proc was non-None but .is_alive() still returned False (true
+        # for any Process object before .start() has run) — exactly _watchdog()'s "died, relaunch"
+        # signal. That race spawned a SECOND live audio-capture child on ~every boot (confirmed
+        # live on the router: two children, same parent, PIDs a moment apart, right after a clean
+        # reboot with zero deploys) — doubling the audio DSP pipeline's memory/CPU footprint on a
+        # router that's already ~118MB-tight, and very likely the dominant contributor to the
+        # chronic OOM-killer pattern. Assigning only after .start() means _watchdog() only ever
+        # observes self._proc as None (not yet started) or already-alive (fully started) — never
+        # the in-between state that fooled it.
+        proc = multiprocessing.Process(
             target=_audio_capture_entry,
             args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device),
             daemon=True)
-        self._proc.start()
+        proc.start()
+        self._proc = proc
 
     def terminate_child(self):
         """Called right before the deploy-restart os.execv (see the /deploy handler) — os.execv
@@ -2078,11 +2091,13 @@ class AudioTempoDetector:
             return
         self._last_restart_attempt = now
         _crash_log(f"AUDIO-CAPTURE-DIED exitcode={self._proc.exitcode} — relaunching")
-        self._proc = multiprocessing.Process(
+        # Same start()-before-assign ordering as start() above, for the same reason.
+        proc = multiprocessing.Process(
             target=_audio_capture_entry,
             args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device),
             daemon=True)
-        self._proc.start()
+        proc.start()
+        self._proc = proc
 
     def poll(self):
         """Called once per SceneEngine._beat_pulse_loop tick (~20ms, see there)."""
@@ -4375,6 +4390,43 @@ def _on_router():
         return sys.platform != "darwin" and os.geteuid() == 0 and os.path.isdir("/etc/init.d")
     except (AttributeError, OSError):
         return False
+
+def _mem_available_kb():
+    """/proc/meminfo's MemAvailable (kernel's own free+reclaimable estimate — a better OOM-risk
+    signal than raw MemFree, same number `free` shows as available). Added after finding this
+    router's OOM-killer had been firing across restarts with no way to see memory pressure over
+    HTTP — only via SSH, which is exactly what stops responding under the load we're trying to
+    diagnose. Returns None if unreadable (non-Linux dev machine, permissions)."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+def _stage_lighting_process_count():
+    """How many /proc entries are actually running this script — should be exactly 2 (this
+    process + its one audio-capture child) once fully started. A count of 3+ is the direct,
+    HTTP-visible signature of the start()/_watchdog() race that used to double-spawn the audio
+    capture child on every boot (see AudioTempoDetector.start()) — cheap enough to check every
+    /state poll since /proc is small on this router."""
+    n = 0
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as f:
+                    if b"stage_lighting.py" in f.read():
+                        n += 1
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return n
+
 
 def _crash_log(line):
     """Append a timestamped record to the crash log; never raises. A record's
@@ -13614,6 +13666,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # 1-minute load average (POSIX, ~4 real cores on the router — see
                     # router-is-4-core-multiprocessing-plan) for the CPU diagnostic gauge.
                     "cpu_load1": round(os.getloadavg()[0], 2),
+                    # OOM-pressure and process-count visibility over HTTP — see _mem_available_kb/
+                    # _stage_lighting_process_count. Added specifically because SSH stops answering
+                    # under exactly the load conditions these are meant to diagnose.
+                    "mem_available_kb": _mem_available_kb(),
+                    "stage_lighting_process_count": _stage_lighting_process_count(),
                     "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
