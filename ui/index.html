@@ -1988,7 +1988,10 @@
     { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
   ];
 
-  const SPEED_LABELS = ['slow', 'med', 'fast', 'ultra'];
+  // Renamed 2026-08-27 to match the beats-per-cycle each preset actually maps to server-side
+  // (SPEED_BEATS = [8,4,2,1] beats, i.e. 2 bars/1 bar/half note/quarter note) and the same
+  // half/norm/2x/4x convention Beat Light's own flash-rate control already uses.
+  const SPEED_LABELS = ['half', 'norm', '2x', '4x'];
   let sceneSpeedCache = {};  // scene → speed index (0-3)
   let sceneDriftCache = {};  // scene → drift value (0.0-1.0)
 

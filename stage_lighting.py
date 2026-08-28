@@ -5019,7 +5019,12 @@ class SceneEngine:
     DENSITY_STEPS = [16, 28, 44, 60, 84]
     # Location cascade: beat fractions per light (front/back/ocean).  Default idx=2 → 0.25 beats/light
     SPEED_LOCATION = [1.0, 0.5, 0.25, 0.08]
-    SPEED_BEATS   = [16.0, 8.0, 4.0, 2.0]
+    SPEED_BEATS   = [8.0, 4.0, 2.0, 1.0]   # halved 2026-08-27 (was [16,8,4,2]) — user reported the
+                                            # beat-flash cadence (Ocean/heartbeat/Subdivide's beat-
+                                            # locked cycle length) read as too slow at every one of
+                                            # the 4 speed presets; halving beats/cycle doubles the
+                                            # flash/cycle rate at all four while keeping them in the
+                                            # same relative ratio to each other.
     SPEED_SPLIT   = [2.0, 1.0, 0.5, 0.25]   # beats per ping-pong step (slow→ultra); halved = 2x faster
     # Ultra re-anchored to the OLD Med value (2026-07: Chase at Ultra read as too frantic vs.
     # Sparkle); Slow held fixed and Med/Fast re-spaced geometrically between them so all four
@@ -5207,11 +5212,11 @@ class SceneEngine:
     SLEW_SCENES = {"all", "front", "back", "left", "right",
                    "center", "centerfront", "checkers", "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
-    # Scene ENTRY is smoothed separately from steady state: for the first window after ANY scene
-    # switch (including Off — fade to black, not a snap) the flush loop eases each strip from
-    # whatever is physically on its LEDs toward the new scene, then the per-scene steady-state slew
-    # above takes over (0 again for sawtooth/animated scenes, so their sharpness returns).
-    # Hold/preview (_instant) still snaps.
+    # Scene ENTRY is smoothed separately from steady state: for the first window after most scene
+    # switches the flush loop eases each strip from whatever is physically on its LEDs toward the
+    # new scene, then the per-scene steady-state slew above takes over (0 again for sawtooth/
+    # animated scenes, so their sharpness returns). Hold/preview (_instant), Strobe, and Off all
+    # skip this window and cut instantly instead (see _set_scene_locked).
     # (Was silently shadowed 0.8s by a same-named Fireworks-local constant lower in this class,
     # cutting the real window to 0.8s everywhere and causing Mirror's 3-phase entry glitch — fixed
     # 2026-08-26 by renaming that one to FIREWORKS_STRIP_ENTRY_FADE_S; 2.0s is now the real value.)
@@ -8598,7 +8603,10 @@ class SceneEngine:
         # "glitchy" strobe for about a second before it settles, worst at ultra speed where several
         # toggles land inside that window. Strobe wants the same instant, all-at-once cut as Off
         # (its steady-state slew is already 0 via SLEW_SCENES exclusion); just skip the entry fade too.
-        self._strip_entry_until = 0.0 if (instant or name == "strobe") else time.monotonic() + self.STRIP_ENTRY_FADE_S
+        # Off itself also skips the entry fade (2026-08-27 user request: Off should cut the strips
+        # dark instantly, exactly like All, not spend STRIP_ENTRY_FADE_S/2s easing down to black).
+        self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off"))
+                                    else time.monotonic() + self.STRIP_ENTRY_FADE_S)
         # Mirror/Subdivide ease in from a DIMMED version of the leftover color, not full black —
         # see STRIP_ENTRY_FROM_BLACK's comment for why a flat leftover color needed dimming down
         # in the first place (per-segment hue variance needs to show through immediately, not
@@ -11610,9 +11618,19 @@ class SceneEngine:
             # SPARKLE_LINE_MAX - 3 keeps comet count mostly steady while leaving a little natural
             # variance (per "can have some variance, but not tons"), rather than a hard constant.
             spawn_rate2 = spawn_rate * 2.0
+            mean_interval = 1.0 / max(0.1, spawn_rate2)
             MIN_CONCURRENT = max(2, SPARKLE_LINE_MAX - 3)
-            if len(pool["list"]) < MIN_CONCURRENT and pool["next_spawn"] > tm:
-                pool["next_spawn"] = tm
+            if len(pool["list"]) < MIN_CONCURRENT:
+                # Accelerate refill once below the anti-gap floor, but scale the acceleration by
+                # the CURRENT speed's own mean_interval rather than forcing an unconditional
+                # immediate spawn (next_spawn = tm) — that unconditional force ignored spawn_rate/
+                # mult entirely, and since MIN_CONCURRENT sits close to SPARKLE_LINE_MAX, the count
+                # dips below it on almost every frame regardless of chosen speed, so every speed
+                # preset ended up spawning at the same near-instant cadence. Root-caused 2026-08-27
+                # after a user report that Sparkle's speed knob "doesn't seem to do anything" — this
+                # is why: the travel-speed scaling (cells_lo/hi below) was real, but spawn CADENCE,
+                # the dominant visual cue, was fully masked by this floor at every setting.
+                pool["next_spawn"] = min(pool["next_spawn"], tm + mean_interval * 0.3)
             while pool["next_spawn"] <= tm and len(pool["list"]) < SPARKLE_LINE_MAX:
                 if random.random() < 0.65:
                     pos = float(n_s - 1)                                        # the far end
@@ -11625,7 +11643,6 @@ class SceneEngine:
                 # several spawns cluster close together in time (a visible burst of ~10) followed
                 # by a matching lull (0-1) even with the MIN_CONCURRENT floor above; a narrower
                 # spread keeps arrivals more evenly paced while still not perfectly metronomic.
-                mean_interval = 1.0 / max(0.1, spawn_rate2)
                 pool["next_spawn"] = tm + random.uniform(0.8, 1.2) * mean_interval
                 pool["list"].append({"pos": pos, "dir": -1,   # toward segment 1
                                      "speed": random.uniform(cells_lo, cells_hi),
