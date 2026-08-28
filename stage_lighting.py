@@ -1896,6 +1896,7 @@ class AudioTempoDetector:
         self._proc = None
         self._last_confirm_count = 0   # edge tracker for the confirmed-bpm poll, see poll()
         self._last_restart_attempt = 0.0   # watchdog cooldown, see poll()
+        self._poll_tick = 0   # see poll()'s POLL_SLOW_EVERY
 
     # ── published fields, all backed by shared memory ──────────────────────────────────────
     @property
@@ -2100,18 +2101,31 @@ class AudioTempoDetector:
         proc.start()
         self._proc = proc
 
+    # _watchdog()'s is_alive() and diag_q draining both cost a real syscall each (multiprocessing
+    # primitives, not free in-process checks) — measured live 2026-08-28 at ~0.5-1.1ms and
+    # ~2-3ms respectively, EVEN WHEN THE QUEUE IS EMPTY (get_nowait() on a multiprocessing.Queue
+    # still polls the underlying pipe). At every-tick (~20ms/50Hz) cadence that was the dominant
+    # cost of _beat_pulse_loop (see [[chronic-cpu-load-strip-flush-beat-pulse]]). Neither needs
+    # that cadence: the watchdog's own restart has a 2s cooldown regardless, and diag_q only
+    # feeds the human-facing /diag debug log. Only every POLL_SLOW_EVERY'th tick pays this cost;
+    # the actual real-time beat-sync reads below (confirm_count/snare_anchor, plain shared-memory
+    # ctypes reads, no syscall) still run every tick, unchanged.
+    POLL_SLOW_EVERY = 5   # ~100ms cadence at the loop's nominal 20ms tick
+
     def poll(self):
         """Called once per SceneEngine._beat_pulse_loop tick (~20ms, see there)."""
-        self._watchdog()
-        n = 0
-        while n < 50:
-            try:
-                ts, kind, text, data = self.diag_q.get_nowait()
-            except queue.Empty:
-                break
-            with _DIAG_LOCK:
-                _DIAG_RING.append({"ts": ts, "kind": kind, "text": text, "data": data})
-            n += 1
+        self._poll_tick += 1
+        if self._poll_tick % self.POLL_SLOW_EVERY == 0:
+            self._watchdog()
+            n = 0
+            while n < 50:
+                try:
+                    ts, kind, text, data = self.diag_q.get_nowait()
+                except queue.Empty:
+                    break
+                with _DIAG_LOCK:
+                    _DIAG_RING.append({"ts": ts, "kind": kind, "text": text, "data": data})
+                n += 1
 
         confirm_count = self.shared.confirm_count
         if confirm_count != self._last_confirm_count:
