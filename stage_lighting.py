@@ -3697,7 +3697,13 @@ class StripDriver:
     (razer_exit). Every send is try/except-wrapped: a strip error can never take down the show."""
     PORT = 4003
     MIN_SEND_S = 0.07   # rate-cap for fill() only; frame() paces itself (flush loop 25ms = throttle)
-    KEEPALIVE_S = 1.0   # re-send an unchanged fill/frame at most this often (heals drops)
+    # Re-send an unchanged fill/frame at most this often (heals drops). Was 1.0s; tightened
+    # 2026-08-28 after the HomeNet strip sat frozen through a real, sustained bout of packet
+    # loss on a contended wifi hop (see _strip_watchdog_loop's docstring) — this resend is just the
+    # same unchanged frame going out again (no razer-ON, no reactivation, no visible side effect
+    # per StripDriver's own docstring), so there's no cost to trying more often, only more chances
+    # to land during a bad patch. Frame's own 40Hz flush-loop cadence is the real ceiling.
+    KEEPALIVE_S = 0.35
     # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
     # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
     # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).
@@ -5124,8 +5130,18 @@ class SceneEngine:
     # (Razer streaming needs no pacing/drain machinery: one whole-strip frame per flush tick,
     # replace-latest semantics on the device — see StripDriver.)
     # Strip watchdog (event-driven razer re-arm — see _strip_watchdog_loop):
-    STRIP_WATCH_S = 3.0            # unicast liveness-probe cadence for razer-armed strips
+    STRIP_WATCH_S = 1.5            # unicast liveness-probe cadence for razer-armed strips
     STRIP_WATCH_MISSES = 2         # consecutive missed probes before a strip counts as "was down"
+    # A strip reached over settings.bridge_prefixes (e.g. the HomeNet strip) sits on a second
+    # wifi hop the local rig's strips never cross — real-world contention there proved able to
+    # silently starve its razer stream for minutes while still answering this exact liveness probe
+    # the whole time (2026-08-28: the router's own AP and the bridge uplink were sharing one 2.4GHz
+    # radio — see the wireless config, now split across radios). That's now fixed at the network
+    # layer, but a bridged strip is structurally the one link this rig has no local-radio guarantee
+    # over, so it still gets a twitchier watchdog than a directly-attached strip: one missed probe
+    # (not two) is enough to call it "was down" and rearm — rearm() is a cheap, safe response to a
+    # probe that already proved something's wrong, not a blind periodic action.
+    STRIP_WATCH_MISSES_BRIDGE = 1
     BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
     SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
@@ -6823,13 +6839,27 @@ class SceneEngine:
         """Event-driven razer re-arm: every STRIP_WATCH_S, unicast the same harmless discovery
         probe the health monitor uses to each razer-armed strip (proven not to disturb the light
         path — unlike a blind periodic razer-ON, which visibly re-inits streaming on some SKUs:
-        the H61D3 rope blinked once per re-send, forever). A strip that misses
-        STRIP_WATCH_MISSES probes in a row and then answers again has power-cycled or dropped
-        Wi-Fi — its razer state died with it while ours lived on — so rearm() it: the very next
-        flush tick redoes the full first-activation and it rejoins the stream, roughly as fast
-        as the old blind 3s re-arm did. Skipped while mapping (mapping owns discovery and the
-        strips). A false positive (probe UDP lost STRIP_WATCH_MISSES times in a row) costs one
-        redundant activation blink — rare and self-limiting."""
+        the H61D3 rope blinked once per re-send, forever). A strip that misses its miss-threshold
+        probes in a row and then answers again has power-cycled or dropped Wi-Fi — its razer state
+        died with it while ours lived on — so rearm() it: the very next flush tick redoes the full
+        first-activation and it rejoins the stream, roughly as fast as the old blind 3s re-arm did.
+        Skipped while mapping (mapping owns discovery and the strips). A false positive (probe UDP
+        lost that many times in a row) costs one redundant activation blink — rare and
+        self-limiting.
+
+        A strip whose ip falls under settings.bridge_prefixes uses STRIP_WATCH_MISSES_BRIDGE (1)
+        instead of STRIP_WATCH_MISSES (2) — see that constant's comment. 2026-08-28: the HomeNet
+        strip sat frozen, mid-show, for the length of a whole contention episode on the router's
+        wifi, while this exact probe kept answering the whole time (proven live via /diag: `lan=Y`
+        never flipped) — so on its own this loop would never have called rearm() at all, since a
+        probe that never registers a miss never crosses ANY threshold. The root cause there was
+        the router's AP and its HomeNet bridge uplink sharing one radio (now split), which this
+        loop can't detect or fix by itself — no Govee LAN command round-trips the exact channel
+        colorwc/razer frames use, so a probe reply can never fully prove frames are landing. A
+        tighter threshold for exactly the one population that crosses a second wifi hop is the
+        honest version of "detect this faster next time": it shortens the window before any GENUINE
+        reachability blip on that link gets treated as trouble, without guessing at delivery this
+        loop has no way to actually confirm."""
         misses = {}
         while not self._strip_watch_stop.is_set():
             self._strip_watch_stop.wait(self.STRIP_WATCH_S)
@@ -6842,10 +6872,14 @@ class SceneEngine:
                 if not armed:
                     misses.clear()
                     continue
+                bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
                 found = set(discover_govee(timeout=1.0, hint_ips=armed, broadcast=False))
                 for ip in armed:
+                    threshold = (self.STRIP_WATCH_MISSES_BRIDGE
+                                 if any(ip.startswith(p) for p in bridge_prefixes)
+                                 else self.STRIP_WATCH_MISSES)
                     if ip in found:
-                        if misses.get(ip, 0) >= self.STRIP_WATCH_MISSES:
+                        if misses.get(ip, 0) >= threshold:
                             print(f"[Strips] {ip} back after {misses[ip]} missed probes — razer re-armed")
                             _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes")
                             self.strips.rearm(ip)
