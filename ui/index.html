@@ -53,7 +53,7 @@
     /* ── Diagnostics + tempo/auto-scene status + TAP, one row ── */
     .status-row {
       display: flex;
-      align-items: center;
+      align-items: stretch;
       justify-content: space-between;
       gap: 10px;
       width: 100%;
@@ -245,10 +245,13 @@
     }
 
     #tap-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
       background: #111;
       border: 1px solid #222;
       border-radius: 8px;
-      padding: 6px 20px;
+      padding: 0 20px;
       font-size: 11px;
       font-weight: 800;
       letter-spacing: 3px;
@@ -273,6 +276,36 @@
       color: #999;
       margin-left: 2px;
     }
+    .bpm-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    /* Small dot that snaps bright on every downbeat, dim otherwise — same phaseOrigin/beatSeconds
+       math as the TAP button's own flash (see animateBeat()), so it's in sync with Beat Light by
+       construction, not coincidence. */
+    .beat-phase-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #333;
+      flex-shrink: 0;
+      transition: background-color 0.05s linear;
+    }
+    /* "Personality" line: plain-language read on confidence + how long the lock has held, sitting
+       between the raw confidence % and Auto Scene's state — same color tiers as everything else
+       fed by AUDIO_CONF_LOW/MID/HIGH, so red/yellow/green means the same thing everywhere in this
+       box. */
+    .audio-personality {
+      font-size: 7px;
+      line-height: 1;
+      color: #777;
+      white-space: nowrap;
+      text-transform: lowercase;
+    }
+    .audio-personality.pers-red { color: #e0444a; }
+    .audio-personality.pers-yellow { color: #e0c044; }
+    .audio-personality.pers-green { color: #44e07a; }
     /* Audio tempo toggle: small, sits between the BPM readout and TAP. Grey = off, purple = on
        but not locked yet, green = locked and driving the BPM, red = no signal at all. The
        detector listens even while this is off, so a muted green knob on the grey track means
@@ -577,61 +610,53 @@
     .level-meter-block {
       display: flex;
       flex-direction: column;
-      align-items: center;
-      gap: 1px;
+      justify-content: center;
+      gap: 6px;
+      flex: 1;
+      min-width: 0;
     }
-    .level-meter-threshold-label {
+    .level-meter-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .level-meter-row-label {
       font-size: 6px;
       letter-spacing: 0.5px;
       text-transform: lowercase;
-      color: #555;
-    }
-    .level-meter-bars {
-      display: flex;
-      gap: 10px;
-      height: 22px;
+      color: #666;
+      width: 26px;
+      flex-shrink: 0;
+      text-align: right;
     }
     .level-meter {
       position: relative;
-      width: 8px;
-      height: 100%;
+      width: 100%;
+      height: 10px;
       background: #1a1a1a;
       border: 1px solid #2a2a2a;
-      border-radius: 1px;
+      border-radius: 2px;
       overflow: hidden;
-      flex-shrink: 0;
+      flex: 1;
+      min-width: 0;
     }
     .level-meter-fill {
       position: absolute;
-      left: 0;
-      right: 0;
+      top: 0;
       bottom: 0;
-      height: 0%;
+      left: 0;
+      width: 0%;
       background: #555;
     }
     .level-meter-fill.above { background: #44e07a; }
     .level-meter-tick {
       position: absolute;
-      left: -1px;
-      right: -1px;
-      height: 1px;
-      bottom: 0%;
+      top: -1px;
+      bottom: -1px;
+      width: 1px;
+      left: 0%;
       background: #e0444a;
       z-index: 1;
-    }
-    .level-meter-labels {
-      display: flex;
-      gap: 10px;
-      font-size: 6px;
-      letter-spacing: 0.5px;
-      text-transform: lowercase;
-      color: #666;
-    }
-    .level-meter-labels span {
-      width: 8px;
-      text-align: center;
-      overflow: visible;
-      white-space: nowrap;
     }
 
 
@@ -1851,37 +1876,28 @@
     <!-- Diagnostics + tempo/auto-scene status + tap tempo, all one row -->
     <div class="status-row">
       <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold">
-        <div class="level-meter-threshold-label">Threshold</div>
-        <div class="level-meter-bars">
+        <div class="level-meter-row">
+          <span class="level-meter-row-label">Kick</span>
           <div class="level-meter" id="kick-level-meter">
             <div class="level-meter-tick" id="kick-level-tick"></div>
             <div class="level-meter-fill" id="kick-level-fill"></div>
           </div>
+        </div>
+        <div class="level-meter-row">
+          <span class="level-meter-row-label">Snare</span>
           <div class="level-meter" id="snare-level-meter">
             <div class="level-meter-tick" id="snare-level-tick"></div>
             <div class="level-meter-fill" id="snare-level-fill"></div>
           </div>
         </div>
-        <div class="level-meter-labels">
-          <span>Kick</span><span>Snare</span>
-        </div>
-      </div>
-      <div class="level-meter-block" id="diag-meter-block" title="CPU load (1-min avg) / dropped-audio rate">
-        <div class="level-meter-bars">
-          <div class="level-meter" id="cpu-level-meter">
-            <div class="level-meter-fill" id="cpu-level-fill"></div>
-          </div>
-          <div class="level-meter" id="drop-level-meter">
-            <div class="level-meter-fill" id="drop-level-fill"></div>
-          </div>
-        </div>
-        <div class="level-meter-labels">
-          <span>CPU</span><span>Drop</span>
-        </div>
       </div>
       <div class="tempo-status-box" id="tempo-status-box" title="Auto Tap lock + Auto Scene's current group and position in its 16-bar window">
-        <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
+        <div class="bpm-row">
+          <div class="beat-phase-dot" id="beat-phase-dot"></div>
+          <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
+        </div>
         <div class="audio-tempo-conf" id="audio-tempo-conf">--</div>
+        <div class="audio-personality" id="audio-personality">--</div>
         <div class="auto-scene-state" id="auto-scene-state">--</div>
       </div>
       <button id="tap-btn" onclick="tap()">TAP</button>
@@ -2793,6 +2809,7 @@
       const t = document.getElementById('auto-toggle');
       if (t) t.checked = data.auto;
       _updateAutoSceneState();
+      _updatePersonality();
     }
     if (data.auto_group !== undefined) {
       autoGroup = data.auto_group;
@@ -2816,19 +2833,32 @@
     if (data.silence_active !== undefined && data.silence_active !== silenceActive) {
       silenceActive = data.silence_active;
       document.getElementById('silence-fallback-block')?.classList.toggle('dimming', silenceActive);
+      _updatePersonality();
     }
     if (data.audio_lock !== undefined) {
+      const wasLocked = audioLocked;
       audioLocked = !!data.audio_lock;
+      if (audioLocked && !wasLocked) {
+        lockSince = Date.now();
+        personalityPeakConf = 0;
+        everLocked = true;
+      } else if (!audioLocked && wasLocked) {
+        lastUnlockAt = Date.now();
+        lockSince = null;
+        personalityPeakConf = 0;
+      }
       _updateAudioLockColor();
       // The listener runs in the background even in manual mode, so a lock alone doesn't mean
       // Auto Tap is driving anything — only dim TAP when it actually is.
       document.getElementById('tap-btn')?.classList.toggle(
         'auto-locked', audioLocked && tempoSource === 'audio');
       _updateBeatLightColor();
+      _updatePersonality();
     }
     if (data.audio_confidence !== undefined && data.audio_confidence !== audioConfidence) {
       audioConfidence = data.audio_confidence;
       _updateBeatLightColor();
+      _updatePersonality();
     }
     if (data.audio_no_signal !== undefined) {
       audioNoSignal = !!data.audio_no_signal;
@@ -2840,14 +2870,6 @@
       audioKickLevelRaw = data.audio_kick_level_raw ?? audioKickLevelRaw;
       audioSnareLevelRaw = data.audio_snare_level_raw ?? audioSnareLevelRaw;
       _updateAudioLevelGate();
-    }
-    if (data.cpu_load1 !== undefined) {
-      cpuLoad1 = data.cpu_load1;
-      _updateSimpleMeterBar('cpu', cpuLoad1, CPU_METER_MAX);
-    }
-    if (data.audio_shed_rate_sps !== undefined) {
-      audioShedRateSps = data.audio_shed_rate_sps;
-      _updateSimpleMeterBar('drop', audioShedRateSps, DROP_METER_MAX);
     }
     if (data.auto_dim_manual_hold !== undefined) {
       const held = !!data.auto_dim_manual_hold;
@@ -3249,6 +3271,12 @@
     const isDown   = beatNum === 0;
     const decay    = Math.max(0, 1 - beatFrac * 3.5); // fast decay over first ~30% of beat
 
+    // Dot next to the BPM number snaps bright right on the downbeat — same phaseOrigin/beatSeconds
+    // as the TAP flash below, so any visible mismatch would mean a bug in this code, not a real
+    // clock disagreement.
+    const dot = document.getElementById('beat-phase-dot');
+    if (dot) dot.style.background = isDown && decay > 0.4 ? '#4a9eff' : '#333';
+
     const btn = document.getElementById('tap-btn');
     if (decay > 0) {
       if (isDown) {
@@ -3273,6 +3301,10 @@
   }
 
   setInterval(animateBeat, 25);
+  // Personality wording depends on lock *duration*, which changes with no new /state data to key
+  // off of — a light periodic re-check (unlike animateBeat, this only touches text/class, not a
+  // per-frame animation) is what moves "found it" on to "locked in" purely from time passing.
+  setInterval(_updatePersonality, 500);
 
   // ── Auto mode (server-side cycler) ───────────────────────────────────
   // Auto now runs on the server (one shared cycler), so every device agrees on
@@ -3295,6 +3327,17 @@
   let tempoSource = 'manual';   // mirrors the server's tempo_source (synced in applyState)
   let audioLocked = false;      // mirrors the server's audio_lock — true greys out manual TAP
   let audioConfidence = 0;      // mirrors the server's audio_confidence (0-1, synced in applyState)
+  // "Personality" readout state: when the current lock started (null while unlocked), the highest
+  // confidence seen since that lock began (lets a drop after a genuinely solid lock read as
+  // "degrading" rather than the plain low-confidence wording), whether a lock has ever been held
+  // this session, when the most recent lock was lost, and the currently-chosen state/text (so the
+  // synonym picked for a state doesn't re-roll on every 500ms tick — only when the state changes).
+  let lockSince = null;
+  let personalityPeakConf = 0;
+  let everLocked = false;
+  let lastUnlockAt = null;
+  let personalityStateKey = null;
+  let personalityText = '';
   // Auto Scene's 16-bar state machine, mirrored from the server every poll (see
   // SceneEngine._auto_state_readout). autoGroup is null until the first window decision.
   let autoGroup = null, autoWindowBar = 0, autoWindowBars = 16, autoWindowConf = 0;
@@ -3304,12 +3347,6 @@
   // tuned from real numbers instead of guesswork.
   let audioLevelRaw = 0, audioGate = 1000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
-  let cpuLoad1 = 0, audioShedRateSps = 0;
-  // Ceilings for the CPU/dropped-audio bars, not derived from the live value for the same reason
-  // as LEVEL_METER_MAX above — a stable reference rather than a self-rescaling one. The router has
-  // ~4 real cores (see router-is-4-core-multiprocessing-plan), so a load average of 4 is "pegged".
-  const CPU_METER_MAX = 4.0;
-  const DROP_METER_MAX = 2.0;
   // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
   // volume changes and stay a stable reference to compare hits against over a set.
@@ -3408,6 +3445,77 @@
     el.classList.toggle('conf-green', audioLocked && c >= AUDIO_CONF_HIGH_JS);
   }
 
+  // Two or more phrasings per state so the readout doesn't say the exact same thing every time it
+  // lands here — picked once per state ENTRY (see personalityStateKey below), never re-rolled while
+  // still in the same state, so it doesn't flicker between synonyms on every 500ms tick.
+  const PERSONALITY_TEXT = {
+    cold:       ['listening…', 'waking up…'],
+    lost:       ['listening again…', 'lost the beat…'],
+    recovered:  ["we're so back!", 'feeling good again'],
+    just_locked:['found it', 'beat arrived'],
+    degrading:  ['following tempo!', 'feeling a bit wobbly'],
+    feeling_out:['feeling it out'],
+    groove:     ["feelin' the groove", 'vibing it out'],
+    locked_in:  ['locked in!', 'hell yes'],
+    rock_solid: ['rock solid', 'steady funk!'],
+  };
+  // How long a lock-loss still counts as "recent" for the recovered/we're-so-back phrasing.
+  const PERSONALITY_RECOVER_WINDOW_MS = 15000;
+
+  // Plain-language read on audio_lock/audio_confidence, one line under the raw %. Confidence tier
+  // alone would just repeat the number in words; folding in lock duration and whether this is a
+  // fresh lock vs a bounce-back from a recent loss gives each transition its own read instead of
+  // one static "confidence: NN%" line. Blank (like auto-scene-state above it) whenever Auto Scene
+  // itself is off — this readout exists to narrate what Auto Scene is reacting to.
+  function _updatePersonality() {
+    const el = document.getElementById('audio-personality');
+    if (!el) return;
+    el.classList.remove('pers-red', 'pers-yellow', 'pers-green');
+    if (!autoMode || silenceActive) {
+      // Nothing to narrate about the beat while the room's genuinely quiet — get out of the way
+      // rather than guessing at whether the song's ending, same as the Auto-Scene-off case.
+      el.textContent = '--';
+      personalityStateKey = null;
+      return;
+    }
+
+    const now = Date.now();
+    let key, tier;
+    if (!audioLocked) {
+      key = everLocked ? 'lost' : 'cold';
+      tier = 'red';
+    } else {
+      const c = audioConfidence;
+      personalityPeakConf = Math.max(personalityPeakConf, c);
+      const heldMs = lockSince ? (now - lockSince) : 0;
+      const recentlyUnlocked = lastUnlockAt !== null
+        && (now - lastUnlockAt) < PERSONALITY_RECOVER_WINDOW_MS;
+      if (heldMs < 3000 && recentlyUnlocked && c >= AUDIO_CONF_MID_JS) {
+        key = 'recovered';  tier = 'green';
+      } else if (heldMs < 3000) {
+        key = 'just_locked'; tier = 'yellow';
+      } else if (personalityPeakConf >= AUDIO_CONF_HIGH_JS && c < AUDIO_CONF_HIGH_JS) {
+        key = 'degrading';  tier = 'yellow';
+      } else if (c < AUDIO_CONF_MID_JS) {
+        key = 'feeling_out'; tier = 'red';
+      } else if (c < AUDIO_CONF_HIGH_JS) {
+        key = 'groove';     tier = 'yellow';
+      } else if (heldMs < 15000) {
+        key = 'locked_in';  tier = 'green';
+      } else {
+        key = 'rock_solid'; tier = 'green';
+      }
+    }
+
+    if (key !== personalityStateKey) {
+      personalityStateKey = key;
+      const opts = PERSONALITY_TEXT[key];
+      personalityText = opts[Math.floor(Math.random() * opts.length)];
+    }
+    el.textContent = personalityText;
+    el.classList.add('pers-' + tier);
+  }
+
   // Auto Scene's state, one line under the confidence %: which energy group the last 16-bar
   // window landed on, how far into the current window we are, and that window's running
   // average confidence so far (the same average the next boundary judges against
@@ -3438,22 +3546,13 @@
     const fill = document.getElementById(prefix + '-level-fill');
     const tick = document.getElementById(prefix + '-level-tick');
     if (!fill || !tick) return;
-    fill.style.height = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
+    fill.style.width = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
     fill.classList.toggle('above', raw >= audioGate);
-    tick.style.bottom = `${Math.max(0, Math.min(100, (audioGate / LEVEL_METER_MAX) * 100))}%`;
+    tick.style.left = `${Math.max(0, Math.min(100, (audioGate / LEVEL_METER_MAX) * 100))}%`;
   }
   function _updateAudioLevelGate() {
     _updateLevelMeterBar('kick', audioKickLevelRaw);
     _updateLevelMeterBar('snare', audioSnareLevelRaw);
-  }
-
-  // Same fill-bar look as the kick/snare meters above, but no threshold tick — CPU/dropped-audio
-  // have no gate to compare against, just a value against a fixed ceiling.
-  function _updateSimpleMeterBar(prefix, val, max) {
-    const fill = document.getElementById(prefix + '-level-fill');
-    if (!fill) return;
-    fill.style.height = `${Math.max(0, Math.min(100, (val / max) * 100))}%`;
-    fill.classList.toggle('above', val >= max);
   }
 
   function setTempoSource(on) {
