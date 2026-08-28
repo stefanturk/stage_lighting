@@ -39,6 +39,7 @@ try:
     import ossaudiodev   # Linux-only stdlib OSS capture — the router's vendor package feed has
 except ImportError:      # no arecord/alsa-utils build for its target, so audio capture goes
     ossaudiodev = None   # straight through /dev/dsp instead of shelling out. Absent on macOS.
+import socketserver
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -13718,15 +13719,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     _diag_cache = {"t": 0.0, "body": None}
 
     class Handler(BaseHTTPRequestHandler):
-        # Bound every blocking socket op (header readline + body rfile.read).
-        # The server is single-threaded: without this, a /deploy POST that's cut
-        # off mid-upload (Mac walks off the wifi/bridge while the body streams)
-        # leaves rfile.read() blocking forever on a Content-Length that never
-        # arrives — the process stays alive and LISTENing but never accepts
-        # another connection, and procd won't restart it because it didn't crash.
-        # 30s is far more than any legit request needs (a ~170KB deploy over wifi
-        # is well under 1s); on timeout the read raises socket.timeout, the
-        # handler unwinds, the connection closes, and serve_forever() carries on.
+        # Bound every blocking socket op (header readline + body rfile.read). Originally written
+        # for a single-threaded server, where a /deploy POST cut off mid-upload (Mac walks off the
+        # wifi/bridge while the body streams) left rfile.read() blocking forever on a
+        # Content-Length that never arrives — the process stayed alive and LISTENing but never
+        # accepted ANOTHER connection (every other client, iPad polling included, frozen out too),
+        # and procd wouldn't restart it since it hadn't crashed (see the party_machine skill's
+        # "Interrupted Deploy → Server Hang" section — this was that bug's root cause). The server
+        # is threaded now (see ThreadingHTTPServerImpl below), so a hung request only ties up its
+        # own thread's connection, not every client — but the timeout stays as defense-in-depth
+        # against a request that's merely slow, not fully dead, and it bounds how long a stuck
+        # thread lingers either way. 30s is far more than any legit request needs (a ~170KB deploy
+        # over wifi is well under 1s); on timeout the read raises socket.timeout, the handler
+        # unwinds, and the connection closes.
         timeout = 30
 
         def handle_one_request(self):
@@ -14412,6 +14417,27 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     return Handler
 
 
+class ThreadingHTTPServerImpl(socketserver.ThreadingMixIn, HTTPServer):
+    """Plain HTTPServer serialized every request through one socket accept loop — a slow or stuck
+    client (mid-/deploy upload, a big /diag?file=1 read) blocked every OTHER client, iPad polling
+    included, for the same reason a dropped connection could wedge the whole process (see
+    Handler.timeout's comment / the party_machine skill's "Interrupted Deploy → Server Hang").
+    ThreadingMixIn spawns one thread per connection instead, so a slow request only holds up
+    itself. Not the stdlib http.server.ThreadingHTTPServer (Python 3.7+; this router runs 3.6.5,
+    confirmed via `python3 --version` over SSH) — same effect, built from the ThreadingMixIn that's
+    been in socketserver since Python 2. daemon_threads=True so a still-hung request thread can't
+    block process exit/restart the way the old single accept-thread hang used to.
+
+    Engine state accessed from request handlers already assumes concurrent access from the scene
+    threads, strip flush/watchdog loops, and the audio process reader — that's the majority of what
+    a request touches, and none of it is new. The one place genuinely new concurrency shows up is
+    two HTTP requests now able to race EACH OTHER (previously serialized by the single-threaded
+    server); settings.json writes are the one shared-file resource that mattered, and every write
+    path already goes through _settings_write_lock (save_settings/save_presets/save_brightness/
+    save_settings_keys/mutate_settings) for exactly this kind of race, predating this change."""
+    daemon_threads = True
+
+
 def _kill_port(port):
     """Kill any process already listening on `port`. Uses netstat (busybox-compatible)."""
     try:
@@ -14710,7 +14736,7 @@ def main():
     handler = make_handler(engine, virtual, tap)
     for _attempt in range(10):
         try:
-            server = HTTPServer(("", args.port), handler)
+            server = ThreadingHTTPServerImpl(("", args.port), handler)
             break
         except OSError:
             if _attempt == 9:
