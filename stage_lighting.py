@@ -5087,8 +5087,9 @@ class SceneEngine:
     # Subdivide: multiplier on each zone's beat-subdivision stride (bigger = slower/rarer
     # flashes everywhere at once, same "beats per step" convention as SPEED_CHASE).
     # 2026-08-27: halved (user request, "make subdivide speed 2x faster") — was
-    # [32.0, 25.6, 19.2, 12.8].
-    SPEED_SUBDIVIDE = [16.0, 12.8, 9.6, 6.4]
+    # [32.0, 25.6, 19.2, 12.8]. 2026-08-28: halved again (user request, "make subdivides speed
+    # twice as fast") — was [16.0, 12.8, 9.6, 6.4].
+    SPEED_SUBDIVIDE = [8.0, 6.4, 4.8, 3.2]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
     # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
     # DRIFT_SPEED_MULT[speed] (ultra = 4x slow). Drift AMOUNT sets only how FAR the hue wanders
@@ -5265,7 +5266,14 @@ class SceneEngine:
     # from the first frame — a true multicolor bloom over the same ~2s window, not a flat wash
     # that resolves late. Aurora instead gets its own bespoke entry fade (see _aurora_loop,
     # matching Rainbow's approach) since it needed a real prior color to blend from, not black.
-    STRIP_ENTRY_FROM_BLACK = {"mirror", "subdivide"}
+    # Emptied 2026-08-28: Mirror's removal (below) turned out to be the actual fix for its
+    # "starts at low brightness" report — this dim-then-2s-rise was meant as a companion to a
+    # reveal gate (so a not-yet-revealed strip wouldn't sit at flat black), but on Mirror it was
+    # just an exposed low-brightness artifact with nothing to accompany once its gate went away.
+    # User's call after confirming that: neither scene needs this dim-down at all, gate or no gate.
+    # Mirror: {"kind": "converge", "gate_strips": True},   -- restored below without this pairing
+    # Subdivide: {"kind": "converge", "gate_strips": True} -- kept, still doesn't use this either
+    STRIP_ENTRY_FROM_BLACK = set()
     # How long the STRIP_ENTRY_FROM_BLACK dim-down itself takes to ease in, BEFORE the (much
     # longer) STRIP_ENTRY_FADE_S rise-back-up begins. Short on purpose — the dim floor is meant to
     # register almost immediately (only its previous incarnation was an literal same-tick snap,
@@ -5312,6 +5320,12 @@ class SceneEngine:
         # soft glow first, then it starts to sparkle" (user report), traced to the strip's own
         # separate ENTRY_FADE_S fade-in, independent of any bulb gate. Testing "just cut the
         # rollout entirely" per user request before deciding what (if anything) to add back.
+        # 2026-08-28: briefly removed entirely to isolate the "entry flash" report from a second,
+        # separate "starts at low brightness" report (see sparkle-strips-dark-and-mirror-dark-
+        # rollout memory for the earlier 4 rounds that only tuned this gate's TIMING). Brightness
+        # traced to STRIP_ENTRY_FROM_BLACK's dim-then-2s-rise (now emptied above, unused by any
+        # scene) — restored here unchanged to test whether the gate itself was ever actually the
+        # flash's cause, or whether removing the dim-ease alone was enough.
         "mirror":      {"kind": "converge", "gate_strips": True},
         "subdivide":   {"kind": "converge", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
@@ -5967,7 +5981,7 @@ class SceneEngine:
                 start = prev[i] if i < len(prev) else (0, 0, 0)
                 nr, ng, nb = _hsv_lerp_rgb(start, target[i], e)
                 self._set_light(i, int(nr), int(ng), int(nb))
-            self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider)
+            self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider)
         if not self._tls.stop.is_set() and self._is_current():
             for i in bulb_idx:
                 self._set_light(i, *target[i])
@@ -6222,6 +6236,26 @@ class SceneEngine:
         Clamped to [FPS_MIN, FPS_MAX]."""
         fps = min(self.FPS_MAX, max(self.FPS_MIN, float(self.target_fps or 24.0)))
         return 1.0 / fps
+
+    def _frame_wait_dt(self):
+        """Same target rate as _frame_dt(), but tracks a running deadline (per-thread, via
+        self._tls) instead of hanging every loop iteration off a fixed sleep duration. A fixed
+        `wait(period)` lets each frame's own processing time add directly to the period, so under
+        load the actual rate drifts below target instead of holding steady — the same class of
+        issue already diagnosed and fixed for the audio clock (see
+        audio-clock-envelope-and-rt-instrumentation). Drop-in replacement for every old
+        `self._tls.stop.wait(self._frame_dt())` call site: same signature, just pass this instead.
+        Resets its own deadline (rather than trying to catch up) if a caller falls more than one
+        frame behind — e.g. a genuine stall — so a bad tick doesn't trigger a rapid-fire burst."""
+        period = self._frame_dt()
+        now = time.monotonic()
+        next_tick = getattr(self._tls, 'next_tick', None)
+        if next_tick is None or now - next_tick > period:
+            next_tick = now + period
+        else:
+            next_tick += period
+        self._tls.next_tick = next_tick
+        return max(0.0, next_tick - now)
 
     def set_speed_controls(self, target_fps=None):
         """Live-tune the animation frame rate (CPU/sim only — does not affect bulb wire rate)."""
@@ -7478,7 +7512,7 @@ class SceneEngine:
                               int(pg + (tg - pg) * e), int(pb + (tb - pb) * e), on=True)
             if frac >= 1.0 and nrev >= len(sched):
                 break
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
         if self._tls.stop.is_set() or not self._is_current():
             return False
         for _, s in sched:                           # settle exactly on the target
@@ -8760,7 +8794,7 @@ class SceneEngine:
                     # at 1/8 beat) still added up to tens/hundreds of ms of dead latency before a
                     # pending color change (_color_dirty) was even noticed, which swamped the wash
                     # speedup below. Frame-rate polling picks it up within ~1 frame (~25-40ms).
-                    self._tls.stop.wait(self._frame_dt())
+                    self._tls.stop.wait(self._frame_wait_dt())
             self._start(_all_thread)
         elif name == "front":
             def _front_thread():
@@ -8977,7 +9011,7 @@ class SceneEngine:
                         self._set_cell(i, pr, pg, pb)
 
                     if tick == last_tick:
-                        self._tls.stop.wait(self._frame_dt())
+                        self._tls.stop.wait(self._frame_wait_dt())
                         continue
                     last_tick = tick
 
@@ -9100,7 +9134,7 @@ class SceneEngine:
                         spread = 0.05 + self.drift_amount * 0.15
                         for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt).items():
                             self._set_slot(slot, *rgb)
-                        self._tls.stop.wait(self._frame_dt())
+                        self._tls.stop.wait(self._frame_wait_dt())
                     return
 
                 # 1–2 rows: back and front sample the same wave field at two fixed depth positions,
@@ -9152,7 +9186,7 @@ class SceneEngine:
                     if back_slots is not None:
                         for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt).items():
                             self._set_slot(slot, *rgb)
-                    self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
+                    self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
         elif name == "pulse":
             self._start(lambda: self._pulse_loop(r, g, b))
@@ -10447,7 +10481,7 @@ class SceneEngine:
                     self._set_slot(i, int(pr + (tr - pr) * e),
                                    int(pg + (tg - pg) * e), int(pb + (tb - pb) * e))
 
-            self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider) — was hardcoded RAINBOW_STEP (~8 FPS)
+            self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider) — was hardcoded RAINBOW_STEP (~8 FPS)
 
     def _faded_complement(self, base, value=0.40):
         """The secondary (background) tint for split & checkers: the complement of `base`
@@ -10547,7 +10581,7 @@ class SceneEngine:
                 frac = self._saw_frac(swap_t, beat_s, time.time())
                 for slot in comp:
                     self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
-                self._tls.stop.wait(self._frame_dt())
+                self._tls.stop.wait(self._frame_wait_dt())
             return
 
         # 1–2 row: even/odd slot positions alternate, strip segments counted individually.
@@ -10590,7 +10624,7 @@ class SceneEngine:
             frac = self._saw_frac(swap_t, beat_s, time.time())
             for slot in comp:
                 self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)   # white caps at 70% (see multi-row note)
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     def _split_corner_track(self, prev=None):
         """A boustrophedon ("U-turn") track over the stage starting from a random corner.
@@ -10753,7 +10787,7 @@ class SceneEngine:
                 else:
                     self._set_slot(light_idx, *bulb_sec.get(light_idx, sec))
 
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     def _pulse_loop(self, r, g, b):
         # Authored so that through a FULL-range brightness window (bri_min=0, bri_max=1) the lights
@@ -10857,7 +10891,7 @@ class SceneEngine:
             else:
                 for i in range(n):
                     self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
-            self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
+            self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
     @staticmethod
     def _disperse(dots, L):
@@ -11153,7 +11187,7 @@ class SceneEngine:
                         d[2] = random.uniform(0.75, 1.25)
                     self._disperse(dots[ti], len(track))
             last_beat = bi
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     def _fireworks_loop(self, r, g, b):
         # A blast IGNITES at the dead center of each row and a shockwave races outward to both
@@ -11267,7 +11301,7 @@ class SceneEngine:
                         rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                         self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
                 self._fireworks_strips(phase, wrapped)
-                self._tls.stop.wait(self._frame_dt())
+                self._tls.stop.wait(self._frame_wait_dt())
             return
 
         # Front/back as SLOT rows so a horizontal strip lengthens its row and the blast travels
@@ -11357,7 +11391,7 @@ class SceneEngine:
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                     self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
             self._fireworks_strips(phase, wrapped)
-            self._tls.stop.wait(self._frame_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
+            self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
     # Strip comets during Fireworks — an EXTENSION of the bulb shockwave, not an independent pool.
     # Each blast launches ONE comet from the strip's first segment, flying toward the last —
@@ -11897,7 +11931,7 @@ class SceneEngine:
             tm = time.monotonic()
             for pool in strip_pools.values():
                 render_strip_lines(pool, tm, dt, cells_lo, cells_hi, spawn_rate, head_col)
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
     def _flash_decay(elapsed, decay_s):
@@ -12020,7 +12054,7 @@ class SceneEngine:
                     pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
                     self._set_slot(slot, int(pr + (tr - pr) * e),
                                    int(pg + (tg - pg) * e), int(pb + (tb - pb) * e))
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     def _mirror_loop(self, r, g, b):
         """Rings of brightness/color travel outward from each row's center toward its edges —
@@ -12106,7 +12140,7 @@ class SceneEngine:
                             G = int(pg + (G - pg) * e)
                             B = int(pb + (B - pb) * e)
                     self._set_slot(slot, R, G, B)
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     def _subdivide_loop(self, r, g, b):
         """A combo of the old per-row beat-subdivision idea with `shift`'s diagonal sliding
@@ -12268,7 +12302,7 @@ class SceneEngine:
                             B = int(pb + (B - pb) * e)
                     self._set_slot(slot, R, G, B)
 
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     def _heartbeat_loop(self, r, g, b):
         """Each beat-tick, ~1/4 of all LIGHT UNITS flash together — a unit is one whole bulb OR
@@ -12360,7 +12394,7 @@ class SceneEngine:
                     self._set_slot(slot, int(col[0]), int(col[1]), int(col[2]))
                 else:
                     self._set_slot(slot, int(floor_col[0]), int(floor_col[1]), int(floor_col[2]))
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     def _shift_loop(self, r, g, b):
         front = self._front()
@@ -12626,7 +12660,7 @@ class SceneEngine:
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
                 cr, cg, cb = int(dr * 255), int(dg * 255), int(db * 255)
                 self._set_slot_env(slot, cr, cg, cb, self._saw_frac(slot_t0[slot], tau, now))
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     def _strobe_loop(self):
         # Phase-locked to the shared beat grid via _beat_index (same idiom Checkers/Disco use)
@@ -12645,7 +12679,7 @@ class SceneEngine:
                     self._set_all_reliable(r, g, b)
                 else:
                     self._set_all_reliable(0, 0, 0, on=False)
-            self._tls.stop.wait(self._frame_dt())
+            self._tls.stop.wait(self._frame_wait_dt())
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 
