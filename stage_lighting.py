@@ -5209,14 +5209,17 @@ class SceneEngine:
     # flash) mute it. Strobe/Pulse are here for that visual-conflict reason only and are NOT a
     # manual hold: the auto-cycler may still rotate away from either.
     PULSE_MUTE_SCENES = {"off", "strobe", "pulse"}
-    SLEW_SCENES = {"all", "front", "back", "left", "right",
+    SLEW_SCENES = {"all", "off", "front", "back", "left", "right",
                    "center", "centerfront", "checkers", "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
     # Scene ENTRY is smoothed separately from steady state: for the first window after most scene
     # switches the flush loop eases each strip from whatever is physically on its LEDs toward the
     # new scene, then the per-scene steady-state slew above takes over (0 again for sawtooth/
-    # animated scenes, so their sharpness returns). Hold/preview (_instant), Strobe, and Off all
-    # skip this window and cut instantly instead (see _set_scene_locked).
+    # animated scenes, so their sharpness returns). Hold/preview (_instant) and Strobe skip this
+    # window and cut instantly instead (see _set_scene_locked). Off used to skip it too (a hard
+    # instant cut, added 2026-08-27 alongside the STRIP_ENTRY_FADE_S removal below) but that read
+    # as "too fast" once compared side-by-side with All's own small fade — Off is now in
+    # SLEW_SCENES like All, so it settles over the same STRIP_SLEW_S (~0.5s) instead of snapping.
     # (Was silently shadowed 0.8s by a same-named Fireworks-local constant lower in this class,
     # cutting the real window to 0.8s everywhere and causing Mirror's 3-phase entry glitch — fixed
     # 2026-08-26 by renaming that one to FIREWORKS_STRIP_ENTRY_FADE_S; 2.0s is now the real value.)
@@ -5270,18 +5273,14 @@ class SceneEngine:
         "disco":       {"kind": "dissolve", "gate_strips": True},
         "fireworks":   {"kind": "bloom"},
         "ocean":       {"kind": "bloom", "gate_strips": True},
-        # Sparkle: dissolve, bulbs only (gate_strips defaults False — its strip comet pools stay
-        # exempt, already independent/continuous from frame one, same reasoning as Chase/Heartbeat
-        # below). Re-added 2026-08-27 after two rollout designs both read wrong live: no gate at
-        # all (the "no gate entry" version this comment used to describe) primed every bulb to a
-        # uniform low-brightness floor color across the WHOLE stage at t=0, which read as "a full
-        # color wash first, then it dims down to sparkle" once the breathing band's real (mostly-
-        # dark) shape took over — the opposite of the intended organic fade-in. A dissolve gate
-        # fixes this the same way it already works for Disco: most bulbs simply hold their PRIOR
-        # scene's color (not a flat wash) while a random few reveal into the live, already-running
-        # sparkle band/comets each tick, so the effect visibly "arrives" a few lights at a time
-        # instead of flashing the whole stage to one flat color up front.
-        "sparkle":     {"kind": "dissolve"},
+        # Sparkle: EXPERIMENT 2026-08-27 — no entry here at all (falls through to "every unlisted
+        # scene enters by plain fade"), AND _sparkle_loop's own ENTRY_FADE_S strip fade-in is
+        # skipped too (see there) — straight into the live animation with zero rollout treatment.
+        # Prior rounds tried a dissolve gate (bulbs revealed a few at a time into the live band/
+        # comets, like Disco) — the bulb side worked, but the STRIP side still showed "a uniform
+        # soft glow first, then it starts to sparkle" (user report), traced to the strip's own
+        # separate ENTRY_FADE_S fade-in, independent of any bulb gate. Testing "just cut the
+        # rollout entirely" per user request before deciding what (if anything) to add back.
         "mirror":      {"kind": "converge", "gate_strips": True},
         "subdivide":   {"kind": "converge", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
@@ -11424,23 +11423,10 @@ class SceneEngine:
         # sweep reaches it.
         strip_slot_set = {s for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
 
-        # Strip segments fade IN from their own prior color instead of instantly snapping dark (bulbs
-        # are untouched — they still prime straight to the floor below, same as always). Snapshot each
-        # strip slot's last buffered color now, before anything repaints it.
-        # strip_prev holds each segment's RAW (pre-window) prior target — blending raw-with-raw and
-        # letting _set_slot's single _bri_apply window the result avoids double-windowing the strip
-        # brightness curve (which was visibly dimming the rollout).
+        # EXPERIMENT 2026-08-27: no fade-in at all (see entry_e_for below) — strip_prev is kept only
+        # to know which slots are strip slots (skip bulb-band priming onto them below).
         strip_prev = {s: self._strip_raw_buf.get(s, (0, 0, 0, False))[:3]
                       for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
-        ENTRY_FADE_S = max(1.0, 2.0 * self.tap.beat_seconds)
-        t_entry0 = time.monotonic()
-        # Each segment's OWN fade-in window opens at ITS OWN reveal gate time, not a single
-        # shared t_entry0 — the reveal gate can take up to CASCADE_BUDGET_MAX beats to finish on
-        # a big rig, well past ENTRY_FADE_S's fixed ~2 beats, so a segment revealed late used to
-        # skip straight to the steady-state "true black between comets" branch below instead of
-        # ever getting its fade-in.
-        entry_gate = self._entry_gate
-        gate_reveal = entry_gate["reveal"] if entry_gate else None
         # Per-slot hue jitter — Sparkle was otherwise the exact same single color everywhere (band
         # and comets alike), which read as flat compared to every other scene. Each slot keeps a
         # fixed random UNIT direction, scaled live each frame by Color Drift like every other
@@ -11707,11 +11693,11 @@ class SceneEngine:
                                 seg_hue[s] = c["hue_ofs"]
                                 lit_segs.add(s)
             def entry_e_for(slot):
-                if self._instant:
-                    return 1.0
-                seg_t0 = gate_reveal.get(slot, t_entry0) if gate_reveal is not None else t_entry0
-                return min(1.0, (tm - seg_t0) / ENTRY_FADE_S)
-            # Twinkle: only once a segment's OWN entry reveal has fully settled (don't fight the
+                # EXPERIMENT 2026-08-27: always fully "revealed" — no strip fade-in at all, so
+                # comets and the true-black background both render live from frame one (user
+                # report: the fade-in read as "a uniform soft glow first, then it starts to
+                # sparkle" ahead of the rest of the rollout). See SCENE_ROLLOUT's sparkle comment.
+                return 1.0
             # fade-in). Only ever DROPS a currently-lit segment to dark for a short random beat —
             # never lights one that the comets didn't already light — so the comet lines are
             # still exactly what's moving, this just randomly blanks bits of them in transit.
