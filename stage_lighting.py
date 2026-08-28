@@ -11667,7 +11667,12 @@ class SceneEngine:
             # visible freeze-then-jump stutter — root-caused 2026-08-26 after two spawn-scheduling
             # fixes failed to solve the reported "runs, stops, runs again").
             lit_segs = set()
-            for c in pool["list"]:
+
+            def light_comet(c):
+                """Splat one comet's head+tail into seg_val/seg_hue and record which segments it
+                lit. Pulled out of the loop below so the visible-floor top-up further down can
+                light a freshly forced-spawned comet immediately, in THIS frame, instead of
+                appending it to pool["list"] and waiting a frame for the normal loop to reach it."""
                 for k in range(SPARKLE_LINE_TAIL + 1):
                     p = c["pos"] - c["dir"] * k          # tail trails behind, toward the end it came from
                     factor = (1.0 - k / (SPARKLE_LINE_TAIL + 1)) ** 1.6
@@ -11705,6 +11710,27 @@ class SceneEngine:
                                 seg_val[s] = val
                                 seg_hue[s] = c["hue_ofs"]
                                 lit_segs.add(s)
+
+            for c in pool["list"]:
+                light_comet(c)
+
+            # Visible-light floor (user request 2026-08-27: "always at least like 2" segments lit
+            # per strip). MIN_CONCURRENT above only floors pool["list"]'s raw COUNT, not how many
+            # segments are actually lit right now — a comet's whole tail can already have slid
+            # past segment 0 (invisible) while it still counts toward that floor because it hasn't
+            # crossed the cull margin yet, and the far-end-biased spawn point means a freshly
+            # spawned comet can also take a moment to actually reach a lit position. Top up with
+            # one-off comets spawned at a RANDOM position already inside the visible strip (not at
+            # the far edge, which would cost more travel time before it lit anything) and light
+            # them into this same frame, until at least 2 segments (or the whole strip, if shorter
+            # than that) are lit. Capped so a strip with e.g. 1 segment can't spin forever.
+            min_lit = min(2, n_s)
+            while len(lit_segs) < min_lit and len(pool["list"]) < SPARKLE_LINE_MAX * 2:
+                c = {"pos": random.uniform(0, n_s - 1), "dir": -1,
+                     "speed": random.uniform(cells_lo, cells_hi), "hue_ofs": random.uniform(-1.0, 1.0)}
+                pool["list"].append(c)
+                light_comet(c)
+
             def entry_e_for(slot):
                 # EXPERIMENT 2026-08-27: always fully "revealed" — no strip fade-in at all, so
                 # comets and the true-black background both render live from frame one (user
@@ -12028,8 +12054,10 @@ class SceneEngine:
         # alternating bright/dim, all sizes mixed together across the tile at once. Built once
         # per scene entry (not per frame) so the pattern itself holds still while the beat-step
         # cadence slides it along the diagonal, same as the old mod-3 version did.
-        SUBDIVIDE_GROUP_SIZES = (1, 2, 3, 4)
-        SUBDIVIDE_PATTERN_LEN = 24
+        # 2026-08-27: widened (user request, "make the subdivisions generally larger, 2+ segments
+        # wide, ranging to up to like 7") — was (1, 2, 3, 4) over a 24-cell pattern.
+        SUBDIVIDE_GROUP_SIZES = (2, 3, 4, 5, 6, 7)
+        SUBDIVIDE_PATTERN_LEN = 32
         SUBDIVIDE_EDGE_W = 1   # cells each side of a run boundary that blend toward the neighbor
         bright_arr = []
         bright = True
