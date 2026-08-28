@@ -672,12 +672,16 @@
     }
     .swatch.selected {
       border-color: rgba(255,255,255,0.55);
+      /* Match (and slightly exceed) the scene button's own .sb.active glow below — the border
+         alone read as much dimmer than the scene's white halo (user report 2026-08-27). */
+      box-shadow: 0 0 0 3px #fff, 0 0 22px 7px rgba(255,255,255,0.85);
     }
     .swatch.no-drift {
       border-color: rgba(255,255,255,0.18);
     }
     .swatch.no-drift.selected {
       border-color: #2266cc;
+      box-shadow: 0 0 0 3px #2266cc, 0 0 22px 7px rgba(34,102,204,0.85);
     }
     /* Auto Scene changed the colour: same green flash as .sb.auto-flash, on the swatch instead. */
     @keyframes auto-swatch-flash {
