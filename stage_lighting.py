@@ -5075,7 +5075,9 @@ class SceneEngine:
     SPEED_AURORA = [50.0, 32.0, 20.0, 12.0]
     # Mirror: beats per full ripple cycle (2026-08: was flat wall-clock seconds — doubled from the
     # old second values so a ~120bpm beat (0.5s) reproduces the prior feel, now scales with tempo).
-    SPEED_MIRROR = [100.0, 64.0, 40.0, 24.0]
+    # 2026-08-27: quartered (user request, "make Mirror 4x faster") — was
+    # [100.0, 64.0, 40.0, 24.0].
+    SPEED_MIRROR = [25.0, 16.0, 10.0, 6.0]
     # Subdivide: multiplier on each zone's beat-subdivision stride (bigger = slower/rarer
     # flashes everywhere at once, same "beats per step" convention as SPEED_CHASE).
     # 2026-08-27: halved (user request, "make subdivide speed 2x faster") — was
@@ -12069,10 +12071,11 @@ class SceneEngine:
         # alternating bright/dim, all sizes mixed together across the tile at once. Built once
         # per scene entry (not per frame) so the pattern itself holds still while the beat-step
         # cadence slides it along the diagonal, same as the old mod-3 version did.
-        # 2026-08-27: widened (user request, "make the subdivisions generally larger, 2+ segments
-        # wide, ranging to up to like 7") — was (1, 2, 3, 4) over a 24-cell pattern.
-        SUBDIVIDE_GROUP_SIZES = (2, 3, 4, 5, 6, 7)
-        SUBDIVIDE_PATTERN_LEN = 32
+        # 2026-08-27: widened again (user request, "make subdivides sizes 3-10 instead") — was
+        # (2, 3, 4, 5, 6, 7) over a 32-cell pattern, itself widened from the original (1, 2, 3, 4)
+        # over 24. Pattern length scaled up to keep a similar run count at the new, larger average.
+        SUBDIVIDE_GROUP_SIZES = (3, 4, 5, 6, 7, 8, 9, 10)
+        SUBDIVIDE_PATTERN_LEN = 48
         SUBDIVIDE_EDGE_W = 1   # cells each side of a run boundary that blend toward the neighbor
         bright_arr = []
         bright = True
