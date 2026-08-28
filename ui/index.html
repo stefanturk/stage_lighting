@@ -1988,10 +1988,7 @@
     { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
   ];
 
-  // Renamed 2026-08-27 to match the beats-per-cycle each preset actually maps to server-side
-  // (SPEED_BEATS = [8,4,2,1] beats, i.e. 2 bars/1 bar/half note/quarter note) and the same
-  // half/norm/2x/4x convention Beat Light's own flash-rate control already uses.
-  const SPEED_LABELS = ['half', 'norm', '2x', '4x'];
+  const SPEED_LABELS = ['slow', 'med', 'fast', 'ultra'];
   let sceneSpeedCache = {};  // scene → speed index (0-3)
   let sceneDriftCache = {};  // scene → drift value (0.0-1.0)
 
@@ -3481,7 +3478,7 @@
 
   // ── Flash style (Beat Light peak/tail shape) ────────────────────────
   const PULSE_STYLE_VALUES = ['soft', 'medium', 'hard', 'reverse'];
-  const PULSE_STYLE_LABELS = ['soft', 'med', 'hard', 'rev'];
+  const PULSE_STYLE_LABELS = ['soft', 'med', 'hard', 'reverse'];
   let pulseStyle = 'medium';   // mirrors the server's pulse_style
 
   function buildPulseStyleBtns() {
@@ -3516,7 +3513,8 @@
 
   // ── Flash rate (Beat Light fire-rate multiplier, same PLL beat grid) ────
   const PULSE_RATE_VALUES = [0.5, 1, 2, 4];
-  const PULSE_RATE_LABELS = ['half', 'norm', '2x', '4x'];
+  // Musical bar-count between flashes at each rate (slower rate = more bars between flashes).
+  const PULSE_RATE_LABELS = ['4 Bars', '2 Bars', '1 Bar', 'Half Bar'];
   let pulseRate = 1;   // mirrors the server's pulse_rate
 
   function buildPulseRateBtns() {
