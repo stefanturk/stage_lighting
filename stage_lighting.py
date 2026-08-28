@@ -5270,14 +5270,18 @@ class SceneEngine:
         "disco":       {"kind": "dissolve", "gate_strips": True},
         "fireworks":   {"kind": "bloom"},
         "ocean":       {"kind": "bloom", "gate_strips": True},
-        # Sparkle deliberately has NO gate entry (unlike its CRAZY-group sibling Fireworks): its
-        # own bulb band already starts empty and grows organically (see make_band/render_band),
-        # and its strip comets are already independent/continuous. Gating the bulbs on top of that
-        # meant the generic hold-at-prior-state reveal cascade played FIRST, then the band's own
-        # growth started only once revealed — reading as "a plain rollout, then the sparkles come"
-        # (user feedback 2026-08-27) instead of one continuous natural fade-in. Falls through to
-        # "every unlisted scene enters by plain fade" below, same pattern chase/aurora/pulse
-        # already use safely.
+        # Sparkle: dissolve, bulbs only (gate_strips defaults False — its strip comet pools stay
+        # exempt, already independent/continuous from frame one, same reasoning as Chase/Heartbeat
+        # below). Re-added 2026-08-27 after two rollout designs both read wrong live: no gate at
+        # all (the "no gate entry" version this comment used to describe) primed every bulb to a
+        # uniform low-brightness floor color across the WHOLE stage at t=0, which read as "a full
+        # color wash first, then it dims down to sparkle" once the breathing band's real (mostly-
+        # dark) shape took over — the opposite of the intended organic fade-in. A dissolve gate
+        # fixes this the same way it already works for Disco: most bulbs simply hold their PRIOR
+        # scene's color (not a flat wash) while a random few reveal into the live, already-running
+        # sparkle band/comets each tick, so the effect visibly "arrives" a few lights at a time
+        # instead of flashing the whole stage to one flat color up front.
+        "sparkle":     {"kind": "dissolve"},
         "mirror":      {"kind": "converge", "gate_strips": True},
         "subdivide":   {"kind": "converge", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
