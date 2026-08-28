@@ -5045,7 +5045,9 @@ class SceneEngine:
     # halving [12.0,6.0,3.0,1.5]). step_time = tap.beat_seconds * SPEED_SPARKLE[speed] / (n*2), so
     # SMALLER is faster. Values doubled from their old wall-clock-second form (2026-08: made
     # beat-scaled) so a ~120bpm beat (0.5s) reproduces the prior feel exactly.
-    SPEED_SPARKLE = [12.0, 7.56, 4.762, 3.0]
+    # 2026-08-27: halved across the board (user request, "reduce the speed of fireworks and
+    # sparkle by 2x") — larger == slower, so these values doubled from [12.0, 7.56, 4.762, 3.0].
+    SPEED_SPARKLE = [24.0, 15.12, 9.524, 6.0]
     # Bulb breathing band: how long (seconds) the band pauses at full width — full brightness
     # held on its interior cells — before its tail starts chasing forward and shrinking it back
     # down. Without this the band reversed direction the instant it hit hi_len, so a cell was
@@ -5058,7 +5060,10 @@ class SceneEngine:
     # beats per pulse cycle (== spread): Slow = 2 bars, Med = 1 bar (kept — the "right ratio"
     # reference), Fast = half a bar, Ultra = every beat. Slow raised from 6->8 beats so comets
     # launch more often instead of leaving long dark gaps between them.
-    SPEED_EXPLODE = [8.0, 4.0, 2.0, 1.0]
+    # 2026-08-27: halved across the board (user request, "reduce the speed of fireworks and
+    # sparkle by 2x") — this is beats-per-blast, so bigger == slower; doubled from [8,4,2,1].
+    # Shared by both the bulb blast cycle and _fireworks_strips' comet spawn/tail pacing.
+    SPEED_EXPLODE = [16.0, 8.0, 4.0, 2.0]
     SPEED_DISCO   = [0.5, 1.0, 2.0, 4.0]   # changes per beat (bigger = faster) — 2x'd across Slow-Ultra
     # Beats per full hue cycle (2026-08: was flat wall-clock seconds — doubled from the old
     # second values so a ~120bpm beat (0.5s) reproduces the prior feel, now scales with tempo).
@@ -10963,7 +10968,13 @@ class SceneEngine:
             _strip_c_ema[slot] = (nr, ng, nb)
             self._set_slot(slot, int(nr), int(ng), int(nb))
 
-        fade_dur = 0.0 if self._instant else max(1.0, 2.0 * self.tap.beat_seconds)
+        # 2026-08-27: Chase had the same rollout problem Sparkle did — a fixed fade-in from the
+        # prior scene's colors before the dot/tail/floor animation took over (user request, "Chase
+        # had the same problem that sparkle had. Just remove the rollout I guess" — mirrors
+        # Sparkle's own entry_e_for() fix, which cut its equivalent fade-in the same way).
+        # e stays pinned at 1.0 below (fade_dur <= 0), so every `if e < 1.0:` entry-blend branch
+        # in this loop is now permanently skipped — the dots/floor/blobs render live from frame one.
+        fade_dur = 0.0
         t0 = time.monotonic()
         last_beat = self._beat_index(self.tap.beat_seconds *
                                      self.SPEED_CHASE[self.scene_speeds.get('chase', 1)])
@@ -11509,7 +11520,9 @@ class SceneEngine:
         # Ultra spread to stay felt (see SPEED_CHASE_STRIP) and sharing it left Sparkle just as
         # barely-perceptible. Back to its own array — TWINKLE below is what should carry the
         # "reads as its own effect, not just a faster Chase" job now, not a speed match.
-        SPARKLE_SPD_MULT = [0.5, 1.0, 2.0, 3.5]   # cells/sec scale on the (2.5,5.0) base, by speed button
+        # 2026-08-27: halved (user request, "reduce the speed of fireworks and sparkle by 2x") —
+        # was [0.5, 1.0, 2.0, 3.5].
+        SPARKLE_SPD_MULT = [0.25, 0.5, 1.0, 1.75]   # cells/sec scale on the (2.5,5.0) base, by speed button
         #
         # Twinkle: independent of the comets, each currently-lit segment has a small per-second
         # chance to go dark for a short random beat — classic string-light "sparkle" texture
@@ -12085,7 +12098,14 @@ class SceneEngine:
                 else:
                     dim_frac = CENTER_DIM_FRAC + (EDGE_DIM_FRAC - CENTER_DIM_FRAC) * w
                     hh = (h + dim_hue_ofs) % 1.0
-                    vv = max(0.03, v * dim_frac)
+                    # The dim phase used to divide by brightness alone, at a fixed level regardless
+                    # of Color Drift. Now brightness division rides Drift too, same as the hue
+                    # division above: at Drift=1 this is unchanged (dim_frac as tuned); at Drift=0
+                    # the dim runs fade all the way to black (no color divide AND no brightness
+                    # divide left = no divide at all); at Drift=0.5 they're half as dim as the
+                    # Drift=1 case. User request: "if color drift is at min... dim the subdivided
+                    # ones all the way off briefly... halfway, 50% off instead of all the way off."
+                    vv = v * dim_frac * self.drift_amount
                 return colorsys.hsv_to_rgb(hh, s, vv)
 
             def group_blend(d, w, si):
