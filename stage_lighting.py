@@ -5265,7 +5265,14 @@ class SceneEngine:
         "disco":       {"kind": "dissolve", "gate_strips": True},
         "fireworks":   {"kind": "bloom"},
         "ocean":       {"kind": "bloom", "gate_strips": True},
-        "sparkle":     {"kind": "bloom"},
+        # Sparkle deliberately has NO gate entry (unlike its CRAZY-group sibling Fireworks): its
+        # own bulb band already starts empty and grows organically (see make_band/render_band),
+        # and its strip comets are already independent/continuous. Gating the bulbs on top of that
+        # meant the generic hold-at-prior-state reveal cascade played FIRST, then the band's own
+        # growth started only once revealed — reading as "a plain rollout, then the sparkles come"
+        # (user feedback 2026-08-27) instead of one continuous natural fade-in. Falls through to
+        # "every unlisted scene enters by plain fade" below, same pattern chase/aurora/pulse
+        # already use safely.
         "mirror":      {"kind": "converge", "gate_strips": True},
         "subdivide":   {"kind": "converge", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
@@ -11494,8 +11501,11 @@ class SceneEngine:
         # out to be a per-frame CPU cost / GIL-contention stutter (see the twinkle-loop and
         # _hue_shift_rgb comments below), not a density shortfall — dialed back to 9 (still up
         # from the original 6) now that the real fix targets frame cost directly, so the extra
-        # inner-loop work from more concurrent comets doesn't reintroduce the same problem.
-        SPARKLE_LINE_MAX  = 9
+        # inner-loop work from more concurrent comets doesn't reintroduce the same problem. Nudged
+        # to 10 (2026-08-27) alongside a tighter spawn schedule below — the CPU-cost fix already
+        # in place, plus the confirmed-free 40Hz headroom (see perf-cpu-survey memory), made a
+        # small further bump safe to try.
+        SPARKLE_LINE_MAX  = 10
         # Comet cell-speed: briefly shared Chase's strip-blob array (SPEED_CHASE_STRIP) so the two
         # effects' base travel speed matched, but that array got compressed for Chase's own Slow-
         # Ultra spread to stay felt (see SPEED_CHASE_STRIP) and sharing it left Sparkle just as
@@ -11562,12 +11572,19 @@ class SceneEngine:
             L = band["L"]
             tail_pos = band["tail"] % L
             lit_len = band["head"] - band["tail"]
+            # Clamp the edge taper to at most 40% of the band's own width: on a smaller stage
+            # EDGE_W (scales with density, not band size) could equal or exceed half of lit_len,
+            # leaving every cell mid-taper with none ever reaching a flat hi plateau — no cell
+            # ever actually hit true max brightness even at the band's fullest (user feedback
+            # 2026-08-27: "need spots with max brightness"). This guarantees a real flat-hi
+            # interior once the band is near full width, same taper width otherwise.
+            edge_w = max(1.0, min(EDGE_W, lit_len * 0.4))
             for ci, slot in enumerate(band["order"]):
                 d = (ci - tail_pos) % L
                 if d > lit_len:
                     col = lo
                 else:
-                    edge = min(d, lit_len - d, EDGE_W) / EDGE_W
+                    edge = min(d, lit_len - d, edge_w) / edge_w
                     edge = max(0.0, min(1.0, edge))
                     col = (int(lo[0] + (hi[0] - lo[0]) * edge),
                            int(lo[1] + (hi[1] - lo[1]) * edge),
@@ -11587,8 +11604,13 @@ class SceneEngine:
             # stops, runs again" rather than continuous (follow-up user report, same date): once
             # the count drops below MIN_CONCURRENT, force the next spawn to happen now instead of
             # waiting out the schedule, so the strip never gets close to empty in the first place.
+            # Floor raised close to the ceiling (2026-08-27: user report of swinging between 0-1
+            # and ~10 lit segments moment to moment) — was SPARKLE_LINE_MAX//3 (~3 of 9), a wide
+            # enough gap that a lull between forced-refill spawns could still read as "empty."
+            # SPARKLE_LINE_MAX - 3 keeps comet count mostly steady while leaving a little natural
+            # variance (per "can have some variance, but not tons"), rather than a hard constant.
             spawn_rate2 = spawn_rate * 2.0
-            MIN_CONCURRENT = max(2, SPARKLE_LINE_MAX // 3)
+            MIN_CONCURRENT = max(2, SPARKLE_LINE_MAX - 3)
             if len(pool["list"]) < MIN_CONCURRENT and pool["next_spawn"] > tm:
                 pool["next_spawn"] = tm
             while pool["next_spawn"] <= tm and len(pool["list"]) < SPARKLE_LINE_MAX:
@@ -11599,8 +11621,12 @@ class SceneEngine:
                 # Bounded-uniform interval (not exponential — memoryless expovariate's own long
                 # tail was exactly what produced the occasional multi-second dark gap with nothing
                 # lit at all) so spawns land more evenly over time while staying randomized.
+                # Tightened from (0.5, 1.5) to (0.8, 1.2) (2026-08-27) — the wider spread let
+                # several spawns cluster close together in time (a visible burst of ~10) followed
+                # by a matching lull (0-1) even with the MIN_CONCURRENT floor above; a narrower
+                # spread keeps arrivals more evenly paced while still not perfectly metronomic.
                 mean_interval = 1.0 / max(0.1, spawn_rate2)
-                pool["next_spawn"] = tm + random.uniform(0.5, 1.5) * mean_interval
+                pool["next_spawn"] = tm + random.uniform(0.8, 1.2) * mean_interval
                 pool["list"].append({"pos": pos, "dir": -1,   # toward segment 1
                                      "speed": random.uniform(cells_lo, cells_hi),
                                      "hue_ofs": random.uniform(-1.0, 1.0)})
