@@ -5488,18 +5488,15 @@ class SceneEngine:
         self.pending_scene = None
         self.pending_reason = "?"   # provenance tag carried to the beat-synced switch
         self._switch_timer = None
-        # Async scene-switch worker (latest-wins). A switch costs ~0.3-0.5s on this hardware
-        # (thread joins, entry setup, first sends) and used to run INSIDE the single-threaded
-        # HTTP handler — so every button press held up all other requests (including the UI's
-        # /state polls and the NEXT press) for that long, measured at ~800ms per press under
-        # mashing. The handler now just drops the request here and returns; this worker applies
-        # it. Rapid presses overwrite each other, so a mash settles on the LAST scene pressed
-        # sooner instead of grinding through every intermediate switch.
-        self._switch_req = None
-        self._switch_req_lock = threading.Lock()
-        self._switch_req_ev = threading.Event()
-        self._switch_worker_thread = threading.Thread(target=self._switch_worker, daemon=True)
-        self._switch_worker_thread.start()
+        # An async scene-switch worker (queue + background thread) used to live here, added
+        # because a switch's cost (~0.3-0.5s: thread joins, entry setup, first sends) ran INSIDE
+        # the single-threaded HTTP handler and held up every other request for that long. Removed
+        # 2026-08-28: the server is threaded now (ThreadingHTTPServerImpl), so a request_scene()
+        # call blocking its own handler thread no longer blocks anyone else — and the worker's
+        # single latest-wins slot had become a genuine race once two /scene POSTs could actually
+        # run concurrently (see the HTTP handler's /scene/ comment for the "undo" bug this caused).
+        # The HTTP handler now calls request_scene() directly; concurrent presses serialize through
+        # self._scene_lock (in set_scene) instead of an unguarded shared dict write.
         self.drift_amount = 0.5
         self._drift_anchor_h = 0.0
         self._drift_stop = threading.Event()
@@ -9211,27 +9208,6 @@ class SceneEngine:
             self._start(lambda: self._disco_loop(r, g, b))
         elif name == "strobe":
             self._start(self._strobe_loop)
-
-    def request_scene_async(self, name, instant=False, reason="?"):
-        """Queue a scene change for the switch worker (latest-wins) and return immediately —
-        the HTTP handler's entrypoint. See _switch_worker's init comment for why."""
-        with self._switch_req_lock:
-            self._switch_req = (name, instant, reason)
-        self._switch_req_ev.set()
-
-    def _switch_worker(self):
-        while True:
-            self._switch_req_ev.wait()
-            self._switch_req_ev.clear()
-            with self._switch_req_lock:
-                req, self._switch_req = self._switch_req, None
-            if req is None:
-                continue
-            name, instant, reason = req
-            try:
-                self.request_scene(name, instant=instant, reason=reason)
-            except Exception as e:
-                _diag_record("SCENE", f"async switch failed: {type(e).__name__}: {e}")
 
     def request_scene(self, name, instant=False, visual_instant=None, reason="?"):
         # ANY manual pick (not just Pulse/Off) buys a grace window against Auto Dim — holding
@@ -14017,16 +13993,36 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # appear is how a stale client stays broken quietly.
                 if name not in SceneEngine.SCENE_NAMES:
                     self.send_response(400); self.end_headers(); return
-                engine.request_scene_async(name, instant=instant,
-                                            reason="preview" if instant else "user")
+                # 2026-08-28: back to a direct, synchronous request_scene() call — the
+                # request_scene_async/_switch_worker indirection this used to go through existed
+                # ONLY to keep a switch's cost (~0.3-0.5s: thread joins, entry setup, first sends)
+                # from blocking the single-threaded HTTP server's one shared handler. The server is
+                # threaded now (see ThreadingHTTPServerImpl), so blocking THIS request's own thread
+                # no longer holds up any other client — the original justification is gone. What
+                # the indirection left behind instead was a NEW race, exposed once two /scene POSTs
+                # could genuinely run concurrently: request_scene_async wrote into one shared
+                # latest-wins slot (self._switch_req) with no lock ordering against the HTTP layer,
+                # so two overlapping presses could have the OLDER one clobber the slot after the
+                # newer one, and the async worker would silently apply the wrong scene while both
+                # requests' HTTP responses had already told their own clients they'd won — this
+                # read to the user as "the tap undoes itself" days after the original single-
+                # threaded-server version of that same symptom (see the now-stale comment below's
+                # history) had supposedly been fixed. Calling request_scene() directly serializes
+                # concurrent presses through the engine's own self._scene_lock instead of an
+                # unguarded dict write, so whichever one actually finishes last is what wins —
+                # never a silently dropped request.
+                engine.request_scene(name, instant=instant,
+                                      reason="preview" if instant else "user")
                 self._json({
-                    # Always the requested name, never engine.current — the switch is async
-                    # (request_scene_async queues it to _switch_worker, or to pending_scene+Timer
-                    # under beat_sync) so engine.current is not yet updated when this response is
-                    # built. Echoing engine.current here used to be correct back when scene
-                    # switches ran synchronously inside the handler; now it's a stale read that
-                    # made setScene()'s own applyState() call "undo" the optimistic button press
-                    # a moment before the next poll "redid" it.
+                    # Always the requested name, never engine.current: still true under beat_sync
+                    # (request_scene defers to pending_scene + a Timer there, so engine.current
+                    # isn't updated yet when this response is built), and harmless in the common
+                    # non-beat_sync path above since request_scene already applied `name`
+                    # synchronously by the time we get here — echoing it is simply correct either
+                    # way, not a stale guess. Echoing engine.current here instead used to be wrong
+                    # back when scene switches ran fully async off this response (see the removed
+                    # request_scene_async) — that made setScene()'s own applyState() call "undo"
+                    # the optimistic button press a moment before the next poll "redid" it.
                     "scene": name,
                     "bpm": round(tap.bpm, 1),
                     "lights": engine.virtual.state(),
