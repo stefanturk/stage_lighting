@@ -5143,6 +5143,12 @@ class SceneEngine:
     # bulb at full brightness forever.
     HIGHLIGHT_TTL_S = 4.0
     HIGHLIGHT_FADE_S = 0.4   # ease-in/out for hold-to-highlight boost & release (0.3-0.5s target)
+    # Hold-to-highlight on a single BULB (not a strip/segment) shows this fixed warm white instead
+    # of a value-maxed version of whatever color it was already showing — user request 2026-08-27:
+    # identifying a bulb by touch reads better as a plain, familiar "work light" than as its own
+    # (possibly hard-to-place) scene color turned all the way up. Strips/segments are unaffected —
+    # see the `warm=` param on _highlight_color/_highlight_blend and its call site in _set_light.
+    HIGHLIGHT_BULB_WARM_WHITE = (255, 196, 137)   # ~2700-3000K warm white
     # Hold-current-scene tap chase: holding the scene button that's ALREADY playing sweeps a
     # beat-synced tap down the stage (see _tapchase_loop) instead of the plain recolor-on-hold.
     TAP_FADE_S = 0.5   # bulb on-time per tap (peak-to-off)
@@ -7300,7 +7306,7 @@ class SceneEngine:
             for i in held_or_fading:
                 if i < n:
                     base = (r, g, b) if i in on_set else (rr, rg, rb)
-                    hr, hg, hb, hon = self._highlight_blend(i, *base)
+                    hr, hg, hb, hon = self._highlight_blend(i, *base, warm=i not in self._strip_indices)
                     new_frame[i] = {"r": hr, "g": hg, "b": hb, "on": hon}
         self.virtual.apply_frame(new_frame)
         if self.real:
@@ -7321,7 +7327,7 @@ class SceneEngine:
                 held = i in held_or_fading
                 if held:
                     base = (r, g, b) if i in on_set else (rr, rg, rb)
-                    cr, cg, cb, con = self._highlight_blend(i, *base)
+                    cr, cg, cb, con = self._highlight_blend(i, *base, warm=i not in self._strip_indices)
                 elif _gap(i):
                     cr, cg, cb, con = 0, 0, 0, False
                 elif i in on_set:
@@ -7362,7 +7368,9 @@ class SceneEngine:
         raw = (r, g, b, on)   # pre-boost — for the strip raw mirror below
         held = bool(self._highlight and index in self._highlight) or index in self._highlight_fade
         if held:
-            r, g, b, on = self._highlight_blend(index, r, g, b, on)
+            # warm=True only for a genuine single bulb (not a strip/segment device) — see
+            # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
+            r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
@@ -7839,6 +7847,19 @@ class SceneEngine:
             # Arms AUDIO_DIM_REENTER_COOLDOWN_S — a quiet spell reappearing right after a resume
             # (a live drummer's next natural gap) must not immediately park the stage again.
             self._dim_resumed_t = time.time()
+            if not self.auto_on and restore:
+                # Auto Scene is OFF and there's a real scene to go back to: the operator wants
+                # manual control, so a resumed exit restores exactly what was showing before
+                # Auto Dim parked it — same target as the non-musical (resumed=False) exit below
+                # — instead of picking a random relock scene. User report 2026-08-27: "if auto
+                # scene is off, auto dim should go back to the scene and color it was before it
+                # came to pulse on an autodim. Currently it seems to randomize scene." The random-
+                # pick path below still applies when auto_on is True (deliberate relock variety,
+                # see this method's docstring) or when restore is None (armed directly on the
+                # operator's own Pulse/Off — there's nothing to restore, so it still has to pick
+                # something to wake into).
+                self.request_scene(restore, reason="dim-exit-resumed-restore", instant=True, visual_instant=False)
+                return
             # Every resume — a brief dip or a long pause — is a potential change point in the
             # song (a breakdown lifting, a drop landing): pick a NEW scene, and reset to the
             # normal (SOLID) energy tier rather than staying wherever the window average left
@@ -9611,7 +9632,9 @@ class SceneEngine:
         raw = (r, g, b, on)   # pre-boost, pre-window — for the strip raw mirror below
         held = bool(self._highlight and index in self._highlight) or index in self._highlight_fade
         if held:
-            r, g, b, on = self._highlight_blend(index, r, g, b, on)
+            # warm=True only for a genuine single bulb (not a strip/segment device) — see
+            # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
+            r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
@@ -9635,12 +9658,19 @@ class SceneEngine:
             else:
                 self._dispatch_real(index, rr, rg, rb, ron, force=force)
 
-    def _highlight_color(self, r, g, b):
+    def _highlight_color(self, r, g, b, warm=False):
         """Full-brightness version of a frame's color: hue/saturation preserved, value
         maxed (brightest channel → 255). If the scene handed us something with no usable
         hue — black, or a near-black animation floor that's collapsed to grey (e.g. chase
         dims its background to (1,1,1), which would otherwise scale up to WHITE) — fall
-        back to the live scene color so a held bulb stays on-hue at full brightness."""
+        back to the live scene color so a held bulb stays on-hue at full brightness.
+
+        `warm=True` (single bulbs only — see _set_light's call to _highlight_blend) skips all of
+        that and always returns HIGHLIGHT_BULB_WARM_WHITE instead: identifying a bulb by touch
+        should read as a plain warm work light, not as its own color maxed out."""
+        if warm:
+            wr, wg, wb = self.HIGHLIGHT_BULB_WARM_WHITE
+            return wr, wg, wb, True
         m = max(r, g, b)
         chroma = m - min(r, g, b)
         if m <= 0 or chroma <= 2:   # off, or greyscale (no hue to preserve)
@@ -9651,18 +9681,19 @@ class SceneEngine:
         scale = 255.0 / m
         return int(r * scale), int(g * scale), int(b * scale), True
 
-    def _highlight_blend(self, dev, r, g, b, on):
+    def _highlight_blend(self, dev, r, g, b, on, warm=False):
         """Ease a held device's boost in, and its release back down, instead of snapping —
         HIGHLIGHT_FADE_S in both directions. `dev`'s natural (unboosted) color for this tick is
         (r,g,b,on); while engaging we blend that toward the full-bright highlight color, and while
         releasing we blend the last-shown highlight color back down toward the current natural
         color (which keeps tracking the live scene, so release lands wherever the scene has moved
-        to by the time the fade completes)."""
+        to by the time the fade completes). `warm` is passed straight through to _highlight_color —
+        see there."""
         now = time.monotonic()
         held = bool(self._highlight and dev in self._highlight)
         fade = self._highlight_fade.get(dev)
         if held:
-            hr, hg, hb, hon = self._highlight_color(r, g, b)
+            hr, hg, hb, hon = self._highlight_color(r, g, b, warm=warm)
             if fade and fade['mode'] == 'in':
                 e = min(1.0, (now - fade['t0']) / self.HIGHLIGHT_FADE_S)
                 if e >= 1.0:
@@ -9761,14 +9792,23 @@ class SceneEngine:
             new_v = eff_min + (eff_max - eff_min) * v
         else:
             # Bulbs: remap the two thumbs (0..1) into the [BRI_REF_MIN..1] band, THEN scale the
-            # authored band [BRI_REF_MIN..1] onto that window. So min thumb 0 → a 30% floor (not
-            # black), min thumb 1 → 100%; the lows can never be driven below 30%.
+            # authored band [BRI_REF_MIN..1] onto that window. So min thumb 0 → a 5% floor (not
+            # black), min thumb 1 → 100%; the lows can never be driven below 5%.
             span = 1.0 - self.BRI_REF_MIN
             norm = (v - self.BRI_REF_MIN) / span if span > 0 else 0.0
             norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
             win = 1.0 - self.BRI_REF_MIN
+            # Max thumb reduces bulbs at HALF the rate it reduces strips (user request 2026-08-27:
+            # "brightness control max on bulbs should be half of what it is for strips... turned
+            # down to 50% on max brightness, it will only reduce bulbs to 75%"). Strips use
+            # self.bri_max directly as their ceiling (see the strip branch above); bulbs use a
+            # ceiling that only travels half as far below 100% for the same slider position —
+            # bri_max=0.5 gives strips a 50% ceiling but bulbs a 75% one, bri_max=1.0 gives both
+            # 100%. Physical bulbs read disproportionately dimmer than strips at the same nominal
+            # level, so the shared slider was crushing them harder than intended.
+            bulb_bri_max = 1.0 - (1.0 - self.bri_max) * 0.5
             eff_min = self.BRI_REF_MIN + win * self.bri_min
-            eff_max = self.BRI_REF_MIN + win * self.bri_max
+            eff_max = self.BRI_REF_MIN + win * bulb_bri_max
             new_v = eff_min + (eff_max - eff_min) * norm
         if new_v <= 0.001:
             return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
@@ -10065,7 +10105,7 @@ class SceneEngine:
         if held_or_fading:
             for i in held_or_fading:
                 if i < len(self.light_map) and self.light_map[i] is not None:
-                    hr, hg, hb, hon = self._highlight_blend(i, r, g, b, on)
+                    hr, hg, hb, hon = self._highlight_blend(i, r, g, b, on, warm=i not in self._strip_indices)
                     self.virtual.set_light(i, hr, hg, hb, hon)
         if self.real:
             self._last_frame_t = time.monotonic()
@@ -10082,7 +10122,8 @@ class SceneEngine:
                         continue
                     held = i in held_or_fading
                     if held:
-                        cr, cg, cb, con = self._highlight_blend(i, r, g, b, on)   # bypass cap
+                        cr, cg, cb, con = self._highlight_blend(i, r, g, b, on,   # bypass cap
+                                                                 warm=i not in self._strip_indices)
                     elif i in self._strip_indices and i not in self._bulb_string_indices:
                         cr, cg, cb, con = sr, sg, sb, son
                     else:
