@@ -2633,6 +2633,9 @@
   let _driftCommandedAt = 0;
   // After a scene tap, block poll from reverting the button for this long
   let _sceneLockedUntil = 0;
+  // Highest server-side scene generation (engine._gen) we've observed, from either a poll or our
+  // own /scene response — monotonic, so a poll reporting an OLDER one is unambiguously stale.
+  let _lastKnownSceneGen = -1;
 
   // ── Sticky controls ──────────────────────────────────────────────────
   // Every control here is optimistic: it repaints itself the instant you touch it, then POSTs.
@@ -3131,6 +3134,9 @@
       // A newer tap already took over while this request was in flight — its own call will
       // apply its own response and clear the lock when IT resolves; this one is stale, discard it.
       if (_mySeq !== _sceneReqSeq) return;
+      if (data.scene_gen !== undefined && data.scene_gen > _lastKnownSceneGen) {
+        _lastKnownSceneGen = data.scene_gen;
+      }
       applyState(data);
       if (p?.noDrift) {
         _driftCommandedAt = Date.now();
@@ -3174,8 +3180,25 @@
       return;
     }
     try {
-      // Don't let polls override a scene we just tapped — server may not have processed it yet
-      if (Date.now() < _sceneLockedUntil) { delete data.scene; delete data.lights; }
+      // Don't let polls override a scene button/label we just tapped — server may not have
+      // processed it yet (this covers the hold-press optimistic window too, which locks BEFORE
+      // any request even exists — see attachHoldBehavior — so a wall-clock window is still needed
+      // here, not just the generation check below). Lights are NOT touched by this anymore
+      // (2026-08-28): they used to be dropped here too, but that only ever existed to protect
+      // against the /scene response's OWN stale lights write, which is gone now (see the /scene
+      // handler's comment) — poll() is the sole path that ever touches lights, so it's always
+      // safe, and blocking it here just delayed the real fix by up to 5s for nothing.
+      if (Date.now() < _sceneLockedUntil) { delete data.scene; }
+      // Precise (non-guessed) staleness check: a poll that was already in flight before our own
+      // most recent tap resolved reflects an OLDER scene generation — discard just that field
+      // rather than trusting a timer. Safe to always compare: scene_gen only ever moves forward.
+      if (data.scene_gen !== undefined) {
+        if (data.scene_gen < _lastKnownSceneGen) {
+          delete data.scene;
+        } else {
+          _lastKnownSceneGen = data.scene_gen;
+        }
+      }
       if (LIGHT_DISPLAY_DELAY && data.lights) {
         const { lights, ...rest } = data;
         applyState(rest);

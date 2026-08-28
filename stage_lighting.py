@@ -13810,6 +13810,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 _seg_lights = engine._segment_lights_state()
                 _state_body = json.dumps({
                     "scene": engine.current,
+                    # Monotonic, incremented once per real scene switch (see _start()) —
+                    # synchronously true the instant a switch becomes real, well before the new
+                    # scene's render thread paints anything. Lets the client tell "this poll is
+                    # for a switch I already know about or a newer one" from "this poll started
+                    # before my last tap and is stale" WITHOUT guessing at a wall-clock window
+                    # (see the /scene handler's own comment for the bug this replaced).
+                    "scene_gen": engine._gen,
                     "bpm": round(tap.bpm, 1),
                     "tempo_source": engine.tempo_source,
                     "audio_lock": engine.audio_tempo.locked,
@@ -14024,8 +14031,23 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # request_scene_async) — that made setScene()'s own applyState() call "undo"
                     # the optimistic button press a moment before the next poll "redid" it.
                     "scene": name,
+                    # NOT "lights" — root-caused 2026-08-28 as the actual cause of the "stage mock
+                    # flashes back to the old scene" bug. request_scene() above returns as soon as
+                    # the new scene's render thread is STARTED (_start(), stage_lighting.py ~10315),
+                    # not once it's painted a frame — that thread is fire-and-forget. So
+                    # engine.virtual.state() read here is still whatever the OUTGOING scene last
+                    # painted. For a single isolated tap that's invisible (the stage mock was
+                    # already showing that). After a rapid multi-tap (B, C, D within half a
+                    # second), by the time this response for the winning tap comes back, that
+                    # snapshot is genuinely stale (the very first scene, pre-tap) — and this
+                    # response used to force it onto the stage mock directly via applyState(),
+                    # with no staleness guard at all, reading as "it flashed back to the old
+                    # scene" until the next poll() cycle quietly corrected it. There is no way to
+                    # sample a correct "lights" value here — poll() is the only path that can ever
+                    # be right (it runs continuously against a render loop that paints every
+                    # ~25ms), so it's the only path that gets to touch lights at all now.
+                    "scene_gen": engine._gen,
                     "bpm": round(tap.bpm, 1),
-                    "lights": engine.virtual.state(),
                     "drift": engine.drift_amount,
                 })
             elif self.path == "/tap":
