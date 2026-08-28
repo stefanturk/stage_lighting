@@ -3012,9 +3012,15 @@
         // color to the pre-hold baseline, then snap the previous scene back — no roll-out.
         _lastHoldSwatch = selectedSwatch;
         _pickedSinceRelease = false;
-        const prev = PRESETS[_myPrevSwatch];
-        if (prev) selectColor(_myPrevSwatch, prev.r, prev.g, prev.b);
-        setScene(_myPrevScene, true);
+        // Only revert if THIS hold's scene is still the live one. If another finger tapped a
+        // different button (a deliberate, permanent change) while this one was held, currentScene
+        // has already moved on — reverting to _myPrevScene here would silently undo that other,
+        // unrelated tap out from under the user a moment later.
+        if (currentScene === sceneName) {
+          const prev = PRESETS[_myPrevSwatch];
+          if (prev) selectColor(_myPrevSwatch, prev.r, prev.g, prev.b);
+          setScene(_myPrevScene, true);
+        }
       } else {
         // Tap: a permanent change — fire it WITH its roll-out (hold is the only thing that
         // skips), and clear the repeat-hold color memory: the stage has a new baseline now.
