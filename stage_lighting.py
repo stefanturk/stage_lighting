@@ -6871,6 +6871,7 @@ class SceneEngine:
         queue entirely and sends straight through, unchanged from before this existed."""
         delay_hist = {}   # ip -> deque[(monotonic_ts, colors)]
         prev_t = time.monotonic()
+        next_tick = prev_t + 0.025
         while not self._strip_flush_stop.is_set():
             try:
                 with self._strip_lock:
@@ -6911,7 +6912,20 @@ class SceneEngine:
                         self.strips.frame(ip, send[1], keepalive=keepalive)
             except Exception:
                 pass
-            self._strip_flush_stop.wait(0.025)
+            # Deadline-based pacing, not a fixed wait(0.025): a fixed sleep lets each tick's own
+            # processing time add directly to the period, so the real rate silently drifts below
+            # 40Hz under load instead of holding steady — same class of fix as _frame_wait_dt()
+            # (stage_lighting.py ~6282) for the per-scene render loops, applied here since this
+            # loop doesn't use that thread-local mechanism (single always-on thread, not one of the
+            # per-scene worker threads _frame_wait_dt is scoped to). Resets rather than tries to
+            # catch up if a tick falls more than one period behind (a genuine stall), so a bad tick
+            # doesn't trigger a rapid-fire burst.
+            now = time.monotonic()
+            if now - next_tick > 0.025:
+                next_tick = now + 0.025
+            else:
+                next_tick += 0.025
+            self._strip_flush_stop.wait(max(0.0, next_tick - time.monotonic()))
 
     def _strip_watchdog_loop(self):
         """Event-driven razer re-arm: every STRIP_WATCH_S, unicast the same harmless discovery
@@ -8405,6 +8419,7 @@ class SceneEngine:
         # a single time and Auto Dim never parked the stage, with every gate in /state healthy.
         # A crash here must be loud and must not be fatal.
         fail_logged = False
+        next_tick = time.monotonic() + 0.02
         while True:
           try:
             beat_s = max(0.05, self.tap.beat_seconds)
@@ -8630,12 +8645,24 @@ class SceneEngine:
                                 self._fire_pulse_reverse_build(nb, time_to_next)
                 elif should_fire:
                     self._fire_pulse_flash(bi if self.pulse_style == "soft" else None)
-            time.sleep(0.02)
+            # Deadline-based pacing (see _strip_flush_loop's identical fix, same session, for the
+            # full rationale): a fixed sleep(0.02) lets each tick's own processing time add
+            # directly to the period, so the real cadence drifts under load instead of holding
+            # steady — this loop drives Beat Light phase AND Auto Dim's timing, so cadence drift
+            # here is exactly the kind of thing worth removing. Resets rather than catches up if a
+            # tick falls more than one period behind (a genuine stall).
+            now = time.monotonic()
+            if now - next_tick > 0.02:
+                next_tick = now + 0.02
+            else:
+                next_tick += 0.02
+            time.sleep(max(0.0, next_tick - time.monotonic()))
           except Exception as e:
             if not fail_logged:
                 fail_logged = True
                 _diag_record("PULSE-ERR", f"{type(e).__name__}: {e} | "
                                           + traceback.format_exc().replace(chr(10), " ~ ")[-700:])
+            next_tick = time.monotonic() + 0.2
             time.sleep(0.2)
 
     def set_scene(self, name, instant=False, reason="?"):
