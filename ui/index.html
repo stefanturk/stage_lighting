@@ -3242,11 +3242,18 @@
     }).catch(() => {});
   });
 
-  const _pollIntervalMs = 100;  // ~10 Hz poll target (self-throttles further under load). Was 33ms:
-                                // measured 2026-08-20, each /state costs the router 70-125ms of its
-                                // one core, so the old rate alone could saturate it — starving the
-                                // audio clock (beats drift late) and queueing button presses ~800ms.
-                                // The UI is the sacrificial tier: lights stay real-time, this lags.
+  const _pollIntervalMs = 33;   // ~30 Hz poll target (self-throttles further under load). Was
+                                // throttled to 100ms on 2026-08-20 because each /state rebuild
+                                // cost the router 70-125ms of its one core, and every poll forced
+                                // a rebuild. Restored to the original 33ms on 2026-08-29 once
+                                // that stopped being true two ways: (1) STATE_CACHE_S=0.25 already
+                                // caps REAL rebuilds to ~4Hz no matter how fast the client polls —
+                                // faster polling mostly just re-serves cached bytes, not extra
+                                // work; (2) the rebuild itself is now ~30-40ms even on a genuine
+                                // cache miss (see [[chronic-cpu-load-strip-flush-beat-pulse]]),
+                                // HIL-verified stable under 10+ minutes of real audio. The UI is
+                                // still the sacrificial tier if load ever climbs again: lights
+                                // stay real-time, this lags.
 
   // ── Brightness min/max dual-thumb rail ──────────────────────────────
   const briMin  = document.getElementById('bri-min');
