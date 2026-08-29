@@ -3724,6 +3724,23 @@ class StripDriver:
     # frame()'s `keepalive` override for ips under settings.bridge_prefixes; local strips keep
     # the plain KEEPALIVE_S above.
     BRIDGE_KEEPALIVE_S = 0.35
+    # Defensive periodic re-assertion of the razer-ON bit, for bridge strips only — added
+    # 2026-08-29 after root-causing the "HomeNet strip stuck on one color, ignoring every
+    # command, until a fresh deploy" recurrence (happening ~1-2x/week, 5GHz move alone didn't
+    # fully fix it). Root cause: the physical strip can silently exit streaming mode (trigger
+    # not fully pinned down — link tested clean this time via ping, so likely a brief bridge-hop
+    # blip too short to show in a snapshot) while our _razer_t bookkeeping still believes it's
+    # armed; frame() only sends razer-ON once per arming BY DESIGN (a redundant one visibly
+    # re-inits streaming on the H61D3 rope), and the only watchdog (_strip_watchdog_loop) probes
+    # discovery (port 4001/4002), which stays reachable the whole time — it can never detect a
+    # device that dropped streaming while staying otherwise alive. Confirmed live: manually
+    # replaying razer-OFF/ON re-synced a stuck strip instantly with zero restart. Confirmed via
+    # a live A/B (4 redundant razer-ON pulses, 5s apart, strip solid-on) that THIS strip's SKU
+    # (H618F) — unlike the H61D3 — shows no visible blink on a redundant activation. So unlike a
+    # blind global re-arm (rejected for the H61D3 case), a periodic defensive resend scoped to
+    # ONLY bridge strips is safe here and bounds how long a silent drop can persist instead of
+    # requiring a manual restart. See _strip_watchdog_loop for where this fires.
+    BRIDGE_RAZER_REARM_S = 10.0
     # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
     # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
     # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).
@@ -6957,11 +6974,23 @@ class SceneEngine:
         tighter threshold for exactly the one population that crosses a second wifi hop is the
         honest version of "detect this faster next time": it shortens the window before any GENUINE
         reachability blip on that link gets treated as trouble, without guessing at delivery this
-        loop has no way to actually confirm."""
+        loop has no way to actually confirm.
+
+        2026-08-29: even the tightened bridge threshold above only catches a strip that goes
+        UNreachable and comes back — it does nothing for a strip that silently exits streaming
+        mode while staying fully reachable the whole time (proven live: `lan=Y` never flipped,
+        ping had 0% loss, yet the strip was frozen). No probe can distinguish "still obeying
+        razer frames" from "still on the LAN" (see StripDriver's BRIDGE_RAZER_REARM_S comment for
+        the live A/B that proved this is safe for the HomeNet strip's SKU). So bridge strips
+        additionally get an unconditional defensive razer-ON resend on that cadence, independent
+        of the miss-counter above — the only way to bound how long a SILENT drop can persist
+        without a manual restart."""
         misses = {}
+        bridge_razer_last = {}
         while not self._strip_watch_stop.is_set():
             self._strip_watch_stop.wait(self.STRIP_WATCH_S)
             try:
+                now = time.monotonic()
                 bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
                 # Refresh _strip_flush_loop's bridge-ip cache here (this loop already pays the
                 # load_settings() disk read every STRIP_WATCH_S) so the 40Hz flush loop never
@@ -6990,6 +7019,13 @@ class SceneEngine:
                         misses[ip] = 0
                     else:
                         misses[ip] = misses.get(ip, 0) + 1
+                    # Defensive re-assertion for bridge strips only (see docstring above and
+                    # StripDriver.BRIDGE_RAZER_REARM_S) — fires regardless of the miss counter,
+                    # since a silent streaming-mode exit never registers a miss at all.
+                    if any(ip.startswith(p) for p in bridge_prefixes) \
+                            and now - bridge_razer_last.get(ip, 0) >= StripDriver.BRIDGE_RAZER_REARM_S:
+                        self.strips._send_razer(ip, StripDriver.RAZER_ON_PT)
+                        bridge_razer_last[ip] = now
             except Exception:
                 pass
 
