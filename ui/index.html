@@ -43,7 +43,7 @@
     .right-col {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 6px;
       width: 420px;
       flex-shrink: 0;
       align-self: flex-start;
@@ -83,7 +83,7 @@
       justify-content: space-between;
       gap: 8px;
       width: 100%;
-      margin: -4px 0;
+      margin: -1px 0;
     }
     /* ── Views: Map / SNR / Favorites — each opens a different view, evenly filling the row ── */
     .view-row {
@@ -280,17 +280,6 @@
       display: flex;
       align-items: center;
       gap: 5px;
-    }
-    /* Small dot that snaps bright on every downbeat, dim otherwise — same phaseOrigin/beatSeconds
-       math as the TAP button's own flash (see animateBeat()), so it's in sync with Beat Light by
-       construction, not coincidence. */
-    .beat-phase-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: #333;
-      flex-shrink: 0;
-      transition: background-color 0.05s linear;
     }
     /* "Personality" line: plain-language read on confidence + how long the lock has held, sitting
        between the raw confidence % and Auto Scene's state — same color tiers as everything else
@@ -501,10 +490,10 @@
     .pulse-style-btns {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
-      gap: 2px;
+      gap: 3px;
     }
     .pst, .prt {
-      padding: 3px 5px;
+      padding: 6px 5px;
       border-radius: 8px;
       font-size: 6px;
       font-weight: 700;
@@ -829,10 +818,10 @@
     .speed-btns {
       display: grid;
       grid-template-columns: repeat(2, 1fr);
-      gap: 2px;
+      gap: 3px;
     }
     .spd {
-      padding: 3px 5px;
+      padding: 6px 5px;
       border-radius: 8px;
       font-size: 6px;
       font-weight: 700;
@@ -1893,7 +1882,6 @@
       </div>
       <div class="tempo-status-box" id="tempo-status-box" title="Auto Tap lock + Auto Scene's current group and position in its 16-bar window">
         <div class="bpm-row">
-          <div class="beat-phase-dot" id="beat-phase-dot"></div>
           <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
         </div>
         <div class="audio-tempo-conf" id="audio-tempo-conf">--</div>
@@ -2798,6 +2786,17 @@
           el.classList.toggle('active', el.id === `btn-${currentScene}`);
         });
         _updateDriftLabel();
+        // Snap the drift slider straight to this scene's committed value, the same way speed
+        // renders from sceneSpeedCache just below, instead of leaving it to the raw `data.drift`
+        // block further down — that field is live/instantaneous and can still be mid-crossfade
+        // for a tick or two right after a scene change, which made the slider visibly jump to the
+        // new value, partially revert, then re-settle ("double take"). Stamping _driftCommandedAt
+        // here reuses the same 500ms cooldown that already guards the raw-drift block against a
+        // fresh user drag, so it also covers this transition window.
+        if (!isDraggingDrift && !PRESETS[selectedSwatch]?.noDrift && sceneDriftCache[currentScene] !== undefined) {
+          document.getElementById('drift-slider').value = Math.round(sceneDriftCache[currentScene] * 100);
+          _driftCommandedAt = Date.now();
+        }
         // Auto Scene changed the scene out from under the user (a manual tap already set
         // currentScene locally before this poll lands, so this branch is otherwise reserved
         // for server-driven changes) — flash the newly-active button green, same feedback
@@ -3321,12 +3320,6 @@
     const isDown   = beatNum === 0;
     const decay    = Math.max(0, 1 - beatFrac * 3.5); // fast decay over first ~30% of beat
 
-    // Dot next to the BPM number snaps bright right on the downbeat — same phaseOrigin/beatSeconds
-    // as the TAP flash below, so any visible mismatch would mean a bug in this code, not a real
-    // clock disagreement.
-    const dot = document.getElementById('beat-phase-dot');
-    if (dot) dot.style.background = isDown && decay > 0.4 ? '#4a9eff' : '#333';
-
     const btn = document.getElementById('tap-btn');
     if (decay > 0) {
       if (isDown) {
@@ -3592,12 +3585,27 @@
   // int16-peak units. Green when the level clears the gate (Auto Dim reads this as "sound"), red
   // when it doesn't (Auto Dim reads this as "quiet") — lets AUDIO_SOUND_FLOOR/AUDIO_SILENCE_REL
   // sensitivity be diagnosed with real numbers from a live set instead of guesswork.
+  //
+  // 1s max-hold latch: a raw instantaneous value redraws too fast to compare kick vs. snare while
+  // playing consistently — each meter instead shows the highest raw value seen in roughly the
+  // last second (own peak state per prefix, so kick/snare hold independently). A new value at or
+  // above the current peak takes over immediately (and restarts the 1s hold); a lower value is
+  // ignored until the hold expires, then the display snaps down to whatever's current. Underlying
+  // capture rate/data is untouched — this only changes what's drawn.
+  const _levelPeak = {};  // prefix -> { val, t }
   function _updateLevelMeterBar(prefix, raw) {
+    const now = Date.now();
+    const st = _levelPeak[prefix] || (_levelPeak[prefix] = { val: 0, t: 0 });
+    if (raw >= st.val || now - st.t > 1000) {
+      st.val = raw;
+      st.t = now;
+    }
+    const shown = st.val;
     const fill = document.getElementById(prefix + '-level-fill');
     const tick = document.getElementById(prefix + '-level-tick');
     if (!fill || !tick) return;
-    fill.style.width = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
-    fill.classList.toggle('above', raw >= audioGate);
+    fill.style.width = `${Math.max(0, Math.min(100, (shown / LEVEL_METER_MAX) * 100))}%`;
+    fill.classList.toggle('above', shown >= audioGate);
     tick.style.left = `${Math.max(0, Math.min(100, (audioGate / LEVEL_METER_MAX) * 100))}%`;
   }
   function _updateAudioLevelGate() {

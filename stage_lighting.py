@@ -7807,6 +7807,12 @@ class SceneEngine:
     # faster than it decays away, since there's no matching decay leg here at all).
     PULSE_REVERSE_RISE_FRACTION = 0.97
     PULSE_REVERSE_RISE_EXPONENT = 1.4
+    # Shifts the whole build+release animation earlier relative to the beat by a flat amount
+    # (user report 2026-08-29: reverse read as landing right on the beat when it should anticipate
+    # it a bit) — applied to the build's rise_s (peak arrives this much sooner) and used as the
+    # release's own early-fire window in _beat_pulse_loop (see there), so both halves shift by the
+    # same fixed offset instead of scaling with the beat period.
+    PULSE_REVERSE_LEAD_S = 0.1
 
     def start_pulse(self):
         self.pulse_enabled = True
@@ -8289,6 +8295,10 @@ class SceneEngine:
         self._pulse_reverse_build_bi = bi
 
         rise_s = max(self.PULSE_DECAY_MIN_S, time_to_next * self.PULSE_REVERSE_RISE_FRACTION)
+        # Pull the peak's landing time earlier by a flat PULSE_REVERSE_LEAD_S (see its own comment)
+        # rather than baking it into RISE_FRACTION, which would scale with the beat period instead
+        # of shifting by a constant amount.
+        rise_s = max(self.PULSE_DECAY_MIN_S, rise_s - self.PULSE_REVERSE_LEAD_S)
         n = max(4, min(self.PULSE_DECAY_STEPS, int(rise_s / self.PULSE_STEP_MIN_S) + 1))
         d = self._pulse_depth()
         ramp = [(rise_s * i / (n - 1),
@@ -8454,6 +8464,10 @@ class SceneEngine:
         # Beat index "reverse" style's build-up is currently aimed at — armed once per beat, same
         # idea as soft_rise_armed_bi.
         reverse_build_armed_bi = None
+        # Beat index "reverse" style's release has already early-fired for (see the
+        # PULSE_REVERSE_LEAD_S check below) — armed once per beat so the once-per-beat fallback
+        # further down doesn't also fire it a second time.
+        reverse_release_armed_bi = None
         # This loop drives BOTH Beat Light and Auto Dim. It is a daemon thread started once for the
         # server's lifetime, so ONE unhandled exception silently ends both features for good — and
         # /state keeps reporting pulse_enabled, lock and confidence as if all were well, because
@@ -8629,6 +8643,18 @@ class SceneEngine:
                         soft_rise_armed_bi = next_bi
                         self._fire_pulse_soft_rise(next_bi, time_to_next)
 
+            # "reverse" style's release also has to land BEFORE the beat now (PULSE_REVERSE_LEAD_S),
+            # same reasoning as the soft-rise block above: the once-per-beat block below only
+            # notices once bi itself has advanced, which is too late to fire early. armed_bi's
+            # target is set a beat ahead in the once-per-beat block, so this just watches how close
+            # that armed beat is and fires the release once it's within the lead window.
+            if (self.pulse_style == "reverse" and reverse_build_armed_bi is not None
+                    and reverse_build_armed_bi != reverse_release_armed_bi):
+                time_to_target = (reverse_build_armed_bi - bi - self._beat_frac(beat_s)) * beat_s
+                if time_to_target <= self.PULSE_REVERSE_LEAD_S:
+                    reverse_release_armed_bi = reverse_build_armed_bi
+                    self._fire_pulse_reverse_release(reverse_build_armed_bi)
+
             if bi != last_beat:
                 last_beat = bi
                 stride = self._pulse_stride(audio_active)
@@ -8666,11 +8692,15 @@ class SceneEngine:
                                        "phase": self._pulse_phase(stride)},
                                  to_disk=False)
                 if self.pulse_style == "reverse":
-                    # Unlike every other style, "reverse"'s peak has to land exactly ON the beat,
+                    # Unlike every other style, "reverse"'s peak has to land almost exactly ON the
+                    # beat (PULSE_REVERSE_LEAD_S early — see the per-tick early-fire check above),
                     # which means its build-up ramp needs virtually the WHOLE gap leading up to
                     # it — so building starts here, right as the gap begins, rather than at the
                     # beat that will end it (see _fire_pulse_reverse_build's docstring for why).
-                    if should_fire:
+                    # The early-fire check above normally already released this beat before we get
+                    # here — this is only a fallback for the very first reverse beat after
+                    # switching styles, when nothing was armed in time to fire early.
+                    if should_fire and reverse_release_armed_bi != bi:
                         self._fire_pulse_reverse_release(bi)
                     # Arm the build toward whichever beat fires NEXT (search forward past any
                     # stride-skipped beats — bounded, stride maxes out at 8) so a lower-confidence
