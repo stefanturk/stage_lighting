@@ -4439,8 +4439,12 @@ def _stage_lighting_process_count():
     """How many /proc entries are actually running this script — should be exactly 2 (this
     process + its one audio-capture child) once fully started. A count of 3+ is the direct,
     HTTP-visible signature of the start()/_watchdog() race that used to double-spawn the audio
-    capture child on every boot (see AudioTempoDetector.start()) — cheap enough to check every
-    /state poll since /proc is small on this router."""
+    capture child on every boot (see AudioTempoDetector.start(), [[audio-capture-double-spawn-
+    race-fixed]] — already fixed). NOT cheap on this router despite the old assumption here:
+    listing /proc and opening every PID's cmdline measured ~180-320ms live (once 1044ms) — the
+    same category of mistake as StripDriver's old "iwinfo is local/free" comment. Called from
+    SceneEngine._signal_monitor at its own slow cadence, cached in engine._cached_proc_count;
+    /state reads the cache instead of calling this inline."""
     n = 0
     try:
         for entry in os.listdir("/proc"):
@@ -5168,7 +5172,11 @@ class SceneEngine:
     STRIP_WATCH_MISSES_BRIDGE = 1
     BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
-    SIGNAL_SAMPLE_S = 2.0          # iwinfo is local/free, so sample often for responsiveness
+    # 2.0s until 2026-08-29: "iwinfo is local/free" turned out to be false on this router (its
+    # subprocess fork cost scales with this process's RSS, measured ~30-40ms/call) — SNR is only
+    # ever displayed in the Signals modal, not part of normal operation, so halving the cadence
+    # halves that tax with no loss anyone will see day-to-day.
+    SIGNAL_SAMPLE_S = 4.0
     SIGNAL_EMA_ALPHA = 0.25        # smoothing — ~10 samples (~20s) to settle
     SIGNAL_WEAK_DB = 12            # below this margin = "too far / weak" warning
     SIGNAL_FAIR_DB = 20            # 12–20 = fair, ≥20 = good
@@ -5687,6 +5695,16 @@ class SceneEngine:
         # (already reloads bridge_prefixes every STRIP_WATCH_S), read by _strip_flush_loop to
         # pick each strip's keepalive without ever touching disk from the 40Hz hot loop.
         self._bridge_strip_ips = set()
+        # _stage_lighting_process_count()'s own docstring called it "cheap enough to check every
+        # /state poll since /proc is small on this router" — measured live 2026-08-29 as false,
+        # the same category of mistake as "iwinfo is local/free": listing /proc and opening every
+        # PID's cmdline costs ~180-320ms on this router (spiked to 1044ms once), the dominant cost
+        # left in /state's rebuild after the strip-flush/beat-pulse fixes (see
+        # [[chronic-cpu-load-strip-flush-beat-pulse]]). The double-spawn race this exists to catch
+        # is already fixed (see [[audio-capture-double-spawn-race-fixed]]), so real-time
+        # per-request freshness was never actually needed — _signal_monitor (runs every
+        # SIGNAL_SAMPLE_S) refreshes this instead; /state just reads it.
+        self._cached_proc_count = 2
         self._bulb_delay_buf = {}      # device_idx -> deque[(ts, r, g, b, on, force)]
         self._delay_flush_stop = threading.Event()
         self._delay_flush_thread = threading.Thread(target=self._bulb_delay_flush_loop, daemon=True)
@@ -13474,6 +13492,7 @@ class SceneEngine:
                 time.sleep(self.SIGNAL_SAMPLE_S)
                 self._stall_check()       # catch a dead/wedged scene loop and auto-restart
                 self._highlight_check()   # release a stranded hold (dropped release POST)
+                self._cached_proc_count = _stage_lighting_process_count()   # see __init__
                 if self._simulated:
                     continue
                 raw = read_wifi_signal()
@@ -13897,7 +13916,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # _stage_lighting_process_count. Added specifically because SSH stops answering
                     # under exactly the load conditions these are meant to diagnose.
                     "mem_available_kb": _mem_available_kb(),
-                    "stage_lighting_process_count": _stage_lighting_process_count(),
+                    "stage_lighting_process_count": engine._cached_proc_count,
                     "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
