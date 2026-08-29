@@ -5705,6 +5705,12 @@ class SceneEngine:
         # per-request freshness was never actually needed — _signal_monitor (runs every
         # SIGNAL_SAMPLE_S) refreshes this instead; /state just reads it.
         self._cached_proc_count = 2
+        # signal_levels() used to call _ip_to_mac() (reads DHCP leases + /proc/net/arp) fresh on
+        # every /state rebuild — measured 2026-08-29 at 18-50ms per call, the new dominant cost
+        # once the KEEPALIVE_S/poll/proc-scan fixes landed. Same fix shape as _cached_proc_count
+        # above: _signal_monitor already calls _ip_to_mac() itself every SIGNAL_SAMPLE_S for its
+        # own EMA bookkeeping, so it stashes the result here instead of /state recomputing it.
+        self._cached_ip_to_mac = {}
         self._bulb_delay_buf = {}      # device_idx -> deque[(ts, r, g, b, on, force)]
         self._delay_flush_stop = threading.Event()
         self._delay_flush_thread = threading.Thread(target=self._bulb_delay_flush_loop, daemon=True)
@@ -13520,6 +13526,7 @@ class SceneEngine:
                 self._stall_check()       # catch a dead/wedged scene loop and auto-restart
                 self._highlight_check()   # release a stranded hold (dropped release POST)
                 self._cached_proc_count = _stage_lighting_process_count()   # see __init__
+                self._cached_ip_to_mac = _ip_to_mac()   # see __init__ and signal_levels()
                 if self._simulated:
                     continue
                 raw = read_wifi_signal()
@@ -13528,7 +13535,7 @@ class SceneEngine:
                 # Only track our bulbs' MACs — read_wifi_signal() returns EVERY station on
                 # the AP (guest phones included), so keying the EMA on all of them would grow
                 # unboundedly over a weeks-long uptime. Cap it to the mapped bulbs.
-                ip2mac = _ip_to_mac()
+                ip2mac = self._cached_ip_to_mac
                 bulb_macs = {ip2mac.get(ip) for ip in self.light_map if ip is not None}
                 bulb_macs.discard(None)
                 a = self.SIGNAL_EMA_ALPHA
@@ -13604,7 +13611,10 @@ class SceneEngine:
         # Resolve IP→MAC via leases AND ARP: a bulb associated to the AP with a healthy
         # signal but holding no current DHCP lease must still show its level (was a
         # blind spot — lease-only keying hid half the rig from the signal display).
-        ip_to_mac = _ip_to_mac() if self.signal_ema else {}
+        # Cached (refreshed every SIGNAL_SAMPLE_S by _signal_monitor) rather than read fresh here
+        # — this used to call _ip_to_mac() (DHCP leases + /proc/net/arp file reads) on every
+        # /state rebuild, measured 18-50ms per call, see [[chronic-cpu-load-strip-flush-beat-pulse]].
+        ip_to_mac = self._cached_ip_to_mac if self.signal_ema else {}
         out = []
         for idx, ip in enumerate(self.light_map):
             if ip is None:
@@ -13752,11 +13762,18 @@ class SceneEngine:
 
 # ── HTTP Server ───────────────────────────────────────────────────────────────
 
-STATE_CACHE_S = 0.25  # cap /state's recomputation rate to ~4Hz. The iPad polls at ~10Hz, and the
-                       # UI is a reference display allowed to lag — the real lights are not. This
-                       # protects the audio capture thread's CPU/GIL budget from a handler that
-                       # rebuilds a full per-light state dict (several O(lights) passes) on every
-                       # one of those requests.
+STATE_CACHE_S = 0.1    # cap /state's recomputation rate to ~10Hz. The iPad polls at ~30Hz
+                       # (_pollIntervalMs in ui/index.html), and the UI is a reference display
+                       # allowed to lag — the real lights are not. This protects the audio
+                       # capture thread's CPU/GIL budget from a handler that rebuilds a full
+                       # per-light state dict (several O(lights) passes) on every request.
+                       # Was 0.25 (4Hz): raised 2026-08-29 once a rebuild's own cost came down to
+                       # ~30-80ms (from ~1.5-1.9s) after fixing the KEEPALIVE_S/audio-poll/proc-
+                       # scan/signal_levels costs earlier this session — see
+                       # [[chronic-cpu-load-strip-flush-beat-pulse]]. HIL-verify under real audio
+                       # before trusting this value; a rebuild that's slow again (e.g. a future
+                       # per-request I/O regression) will cost proportionally more at 10Hz than
+                       # it did at 4Hz, so re-measure if cpu_load1 ever climbs unexpectedly.
 
 DIAG_CACHE_S = 0.5     # /diag has no built-in caller-side throttling (unlike the iPad's /state
                        # polling) — it's a manual debugging endpoint, so nothing stopped a repeat-
