@@ -3588,15 +3588,16 @@
   //
   // 1s max-hold latch: a raw instantaneous value redraws too fast to compare kick vs. snare while
   // playing consistently — each meter instead shows the highest raw value seen in roughly the
-  // last second (own peak state per prefix, so kick/snare hold independently). A new value at or
-  // above the current peak takes over immediately (and restarts the 1s hold); a lower value is
+  // last few seconds (own peak state per prefix, so kick/snare hold independently). A new value
+  // at or above the current peak takes over immediately (and restarts the hold); a lower value is
   // ignored until the hold expires, then the display snaps down to whatever's current. Underlying
   // capture rate/data is untouched — this only changes what's drawn.
+  const LEVEL_PEAK_HOLD_MS = 3000;
   const _levelPeak = {};  // prefix -> { val, t }
   function _updateLevelMeterBar(prefix, raw) {
     const now = Date.now();
     const st = _levelPeak[prefix] || (_levelPeak[prefix] = { val: 0, t: 0 });
-    if (raw >= st.val || now - st.t > 1000) {
+    if (raw >= st.val || now - st.t > LEVEL_PEAK_HOLD_MS) {
       st.val = raw;
       st.t = now;
     }

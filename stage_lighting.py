@@ -858,6 +858,14 @@ AUDIO_MIC_GAIN = 8             # OSS mixer gain (0-100) for the dongle's mic-in.
                                 # OSS default (0, i.e. muted) hears nothing, and typical "loud mic"
                                 # gains like 90 clip a line-level signal solid at full-scale. 8
                                 # gave a clean ~3.5k-14.5k peak swing (of 32767) with zero clipping.
+# Snare dongle reads consistently hotter than kick for comparable hits (user report 2026-08-29:
+# "snare generally looks hotter than kick"). AUDIO_MIC_GAIN above is shared hardware mixer gain,
+# identical for both dongles — this is a snare-only SOFTWARE trim instead, applied to the raw
+# sample buffer in _snare_capture_loop before anything (level meter, silence gate, onset
+# detection) derives from it, so the whole snare signal chain sees a uniformly quieter input, the
+# same as an actual gain reduction would. Starting guess, tune by ear/eye — negative = quieter.
+AUDIO_SNARE_GAIN_TRIM_DB = 0.0
+AUDIO_SNARE_GAIN_TRIM = 10 ** (AUDIO_SNARE_GAIN_TRIM_DB / 20.0)
 
 
 class _OnePole:
@@ -2509,6 +2517,16 @@ class _AudioCaptureWorker:
                 carry = array.array("h")   # no decimation here, so nothing is ever left over
                 if not raw_buf:
                     continue
+
+                # Snare-only gain trim (see AUDIO_SNARE_GAIN_TRIM) — applied here, before peak,
+                # silence-gate, and onset/crack detection all derive from raw_buf below, so every
+                # downstream consumer sees the same uniformly-quieter signal a real gain change
+                # would produce. audioop.mul is the existing cheap-bulk-sample-math idiom already
+                # used for the snare crack proxy just below — no per-sample Python loop.
+                if AUDIO_SNARE_GAIN_TRIM != 1.0:
+                    trimmed = array.array("h")
+                    trimmed.frombytes(audioop.mul(raw_buf.tobytes(), 2, AUDIO_SNARE_GAIN_TRIM))
+                    raw_buf = trimmed
 
                 wall = time.time()
                 skew = wall - (t0 + (samples_seen + len(raw_buf)) / capture_rate)
