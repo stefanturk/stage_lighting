@@ -709,6 +709,11 @@
       align-items: center;
       gap: 8px;
       width: 100%;
+      height: 22px;      /* pins the row to its original height even though .drift-slider's own
+                            box is now 44px tall (bigger touch target) — the extra hit area just
+                            overflows above/below the row, invisibly, instead of pushing the rest
+                            of the column down. */
+      overflow: visible;
     }
     .drift-label {
       font-size: 7px;
@@ -718,25 +723,44 @@
       flex-shrink: 0;
       width: 24px;
     }
+    /* Tap target here is the input's own box height (30px), separate from the thin 6px track
+       drawn via ::-webkit-slider-runnable-track below — same "click right on it" fix as the
+       brightness rail (user report 2026-08-29), keeping the visual weight unchanged. */
     .drift-slider {
       -webkit-appearance: none;
       appearance: none;
       flex: 1;
-      height: 6px;
-      border-radius: 3px;
-      background: #1a1a1a;
+      height: 44px;
+      background: none;
       outline: none;
       cursor: pointer;
       --drift-color: #888;
     }
+    .drift-slider::-webkit-slider-runnable-track {
+      height: 6px;
+      border-radius: 3px;
+      background: #1a1a1a;
+    }
     .drift-slider::-webkit-slider-thumb {
       -webkit-appearance: none;
-      width: 22px;
-      height: 22px;
+      width: 44px;
+      height: 44px;
+      margin-top: -19px;   /* (track 6px - thumb 44px) / 2 — centers the thumb on the thin track */
+      /* Hit box is 44px (WebKit's own recommended min. touch target, well beyond the original
+         22px) — that's what's actually hit-tested; the VISIBLE dot is painted back to the
+         original 22px via a radial-gradient hard stop (border+background-clip:content-box
+         silently did nothing on Safari's real ::-webkit-slider-thumb — see git history — a
+         gradient paints purely by pixel position, no box model involved). 11px radius = 22px
+         visible circle. */
       border-radius: 50%;
-      background: var(--drift-color, #888);
+      background: radial-gradient(circle at center, var(--drift-color, #888) 0 11px, transparent 11px);
       cursor: pointer;
-      box-shadow: 0 0 8px var(--drift-color, #888);
+      /* box-shadow's spread parameter (the 2nd length, after blur) shrinks the shape it glows
+         from BEFORE blurring — without it, the glow radiates from the full 44px invisible hit
+         box, which reads as a visible ring around the dot (user report 2026-08-29). -11px pulls
+         the origin in from the 44px box's 22px radius down to the visible circle's own 11px
+         radius, so the glow hugs the dot exactly like it did at the original 22px thumb size. */
+      box-shadow: 0 0 8px -11px var(--drift-color, #888);
     }
     /* ── Brightness row (dual-thumb min/max rail) ── */
     .brightness-row {
@@ -744,36 +768,45 @@
       align-items: center;
       gap: 8px;
       width: 100%;
+      height: 22px;      /* pins the row to its original height even though .range-rail's own
+                            box is now 44px tall (bigger touch target) — the extra hit area just
+                            overflows above/below the row, invisibly, instead of pushing the rest
+                            of the column down. */
+      overflow: visible;
     }
     .range-rail {
       position: relative;
       flex: 1;
-      height: 22px;
+      height: 44px;
     }
     .range-track {
       position: absolute;
-      top: 8px; left: 0; right: 0;
+      top: 19px; left: 0; right: 0;
       height: 6px;
       border-radius: 3px;
       background: #1a1a1a;
     }
     .range-fill {
       position: absolute;
-      top: 8px;
+      top: 19px;
       height: 6px;
       border-radius: 3px;
       background: linear-gradient(to right, #444, #ddd);
       pointer-events: none;
     }
     /* Two range inputs overlaid on one rail; track is transparent so only the thumbs show.
-       pointer-events live on the thumbs so each is independently draggable. */
+       pointer-events live on the thumbs so each is independently draggable. Thumb size (not just
+       the visual track) IS the tap target here — bumped from 22px to 44px (user report
+       2026-08-29: had to click right on it, then asked to go even bigger) since track clicks
+       can't move a thumb (deliberately — with two inputs overlaid, a track click has no reliable
+       way to know which thumb it meant). */
     .range-input {
       -webkit-appearance: none;
       appearance: none;
       position: absolute;
       top: 0; left: 0;
       width: 100%;
-      height: 22px;
+      height: 44px;
       margin: 0;
       background: none;
       pointer-events: none;
@@ -782,18 +815,23 @@
     .range-input::-webkit-slider-thumb {
       -webkit-appearance: none;
       pointer-events: auto;
-      width: 22px;
-      height: 22px;
+      width: 44px;
+      height: 44px;
+      /* Hit box is 44px; the VISIBLE dot is painted back to the original 22px via a
+         radial-gradient hard stop (color set per id below), same fix as .drift-slider's thumb —
+         a border + background-clip:content-box here silently did nothing on Safari's real
+         ::-webkit-slider-thumb (doesn't reliably honor box-sizing:border-box from the page's
+         global reset), so the border just grew the box instead of shrinking the visible fill. */
       border-radius: 50%;
       cursor: pointer;
     }
     #bri-min::-webkit-slider-thumb {
-      background: #555;
-      box-shadow: 0 0 8px #555;
+      background: radial-gradient(circle at center, #555 0 11px, transparent 11px);
+      box-shadow: 0 0 8px -11px #555;   /* spread pulls the glow in to hug the dot — see .drift-slider */
     }
     #bri-max::-webkit-slider-thumb {
-      background: #eee;
-      box-shadow: 0 0 8px #eee;
+      background: radial-gradient(circle at center, #eee 0 11px, transparent 11px);
+      box-shadow: 0 0 8px -11px #eee;   /* spread pulls the glow in to hug the dot — see .drift-slider */
     }
 
     /* ── Speed row ── */
