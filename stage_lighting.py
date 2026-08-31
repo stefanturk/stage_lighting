@@ -715,9 +715,22 @@ AUDIO_DIM_ENTER_S = 1.15       # quiet must then hold this long before Auto Dim 
                                # REENTER_COOLDOWN_S below is a separate backstop against repeat
                                # flapping, not a substitute for this debounce actually being long
                                # enough to not fire on a normal fill in the first place.
-AUDIO_DIM_EXIT_S = 0.4         # ...and sound must hold this long before it leaves (~0.65s).
-                               # Debounce, so a single chunk hovering at the gate can't drive a
-                               # scene change.
+AUDIO_DIM_EXIT_S = 0.1         # ...and sound must hold this long before it leaves.
+                               # Was 0.4 -- traced the actual mechanism 2026-08-31: silent_for is
+                               # scanned in 20ms windows against a pure amplitude gate (see the
+                               # last_hit_end scan above _capture_loop), no minimum-duration test
+                               # at all, so this was never actually distinguishing a real kick from
+                               # a single spurious blip by duration -- both set loud_since
+                               # identically. What this constant actually buys is only "don't
+                               # flip the instant the first loud reading appears"; real music
+                               # clears any value up to AUDIO_DIM_QUIET_S trivially (consecutive
+                               # hits keep loud_since from ever resetting), so shrinking this only
+                               # costs the flat difference in door-to-door undim latency, not any
+                               # new click-vulnerability. Dropped to a nominal 0.1s on the
+                               # operator's own request (owns the whole signal chain digitally, not
+                               # worried about fader/mixer clicks) -- if that ever turns out wrong,
+                               # AUDIO_DIM_REENTER_COOLDOWN_S below still bounds how often a false
+                               # trigger can repeat.
 AUDIO_DIM_REENTER_COOLDOWN_S = 4.0  # after a resume (see _exit_pulse_fallback(resumed=True)), a
                                # new quiet spell is ignored for this long. Without it, the ENTER_S/
                                # EXIT_S pair above only debounces which way an edge reads — nothing
