@@ -279,7 +279,22 @@ class TapTempo:
 # click track — see ~/.claude/plans/snoopy-mixing-lovelace.md for the full design writeup).
 # Stdlib-only, O(1) per audio sample — the router's MT7621 MIPS CPU has no numpy/scipy/aubio.
 
-AUDIO_SAMPLE_RATE = 8000
+AUDIO_SAMPLE_RATE = 8000       # TRIED 16000 and REVERTED same day, 2026-08-31 -- see
+                               # scratchpad/findings_2026-08-31_capture_rate_latency.md. The OSS
+                               # driver hands out fixed-size BYTE fragments per read(), not
+                               # fixed-TIME ones, so a higher rate genuinely does shrink the
+                               # fragment-delivery floor (measured live: 0.512s -> 0.128s, onset
+                               # detection itself dropped from ~1.1-1.7s to 0.664s) -- but it also
+                               # broke Auto Dim's undim-exit debounce, which was relying on the OLD
+                               # 0.512s chunk size to smooth over ordinary inter-hit gaps in real
+                               # music. At the new finer ~0.128s granularity, gaps between
+                               # individual drum hits (routinely close to or over
+                               # AUDIO_DIM_QUIET_S=0.3s at moderate BPM) started reading as brief
+                               # silence, repeatedly resetting loud_since and making the OVERALL
+                               # undim decision slower (2.564s measured) despite the faster raw
+                               # onset detection. Revisit only with real live drumming available to
+                               # verify a retuned AUDIO_DIM_QUIET_S/SOUND_S pair -- don't ship this
+                               # blind again.
 AUDIO_DECIMATED_RATE = 1000    # rate the onset/PLL chain actually runs at, after block-averaging
                                # the captured stream down (see _capture_loop). The router can't
                                # run that chain per-sample at the capture rate — measured at 0.23x
@@ -3027,7 +3042,14 @@ class _AudioCaptureWorker:
                 # chunks.
                 if AUDIO_SNARE_ENABLED:
                     so_env_peak = 0.0
-                    for tb, v in snare_bins:
+                    # list(...) first: when using_ext_snare, the snare dongle's own thread is
+                    # concurrently appending/popleft-ing this same deque (see the other snare_bins
+                    # read further below for the same reasoning) -- iterating it directly raises
+                    # RuntimeError('deque mutated during iteration') under exactly that race. This
+                    # site was missing the guard the other one already has; found live 2026-08-31
+                    # (AUDIO-ERR, caught by _run's outer try/except and self-recovered, ~3s hiccup)
+                    # after a capture-rate change shifted chunk timing enough to hit the window.
+                    for tb, v in list(snare_bins):
                         if tb <= so_last_seen_t:
                             continue
                         if v > so_env_peak:
