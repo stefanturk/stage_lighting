@@ -548,6 +548,25 @@ AUDIO_TEMPO_ADOPT_AGREE = 2        # consecutive agreeing estimates before the g
 AUDIO_TEMPO_ADOPT_TAP_AGREE = 5    # ...and the tougher bar for a grid the operator TAPPED in:
                                    # deliberate human input outranks the estimator until the
                                    # estimator has insisted for a good while
+# Live-drumming demo 2026-08-31: a real groove around 117 BPM kept getting regridded to ~78 (a
+# clean 2:3) and back, repeatedly -- 13+ regrids in under 3 minutes of actual continuous playing,
+# nowhere near the "at most 1 relock/min" target. AUDIO_TEMPO_ADOPT_AGREE=2 treats a candidate
+# that's a clean small-integer RATIO of the current lock (half/double/2:3/3:2 -- the classic
+# rhythmic-subdivision confusions a real drum pattern invites, e.g. a strong backbeat reads as its
+# own tempo) exactly the same as a candidate that's just an ordinary refinement or a genuine slow
+# tempo change (a DJ ramp) -- both need the same 2 consecutive agreeing windows. But those two
+# cases should NOT need the same evidence: a ratio-confusion candidate is almost always wrong (the
+# real tempo didn't change, the autocorrelator just found a different valid periodicity in the same
+# pattern), while an ordinary drift is exactly the case AUDIO_PLL_HINT_PULL_GAIN's continuous pull
+# already tracks smoothly without ever needing a full regrid at all (see its own comment -- it only
+# acts within AUDIO_PLL_HINT_PULL_BOUND=0.20, which already excludes every ratio below). So this
+# only ever raises the bar for the confusable case; the real "make a slow 100->90 style change
+# track fast" ask is already served by the hint-pull path, untouched here.
+AUDIO_TEMPO_ADOPT_SUSPECT_RATIOS = (0.5, 2.0, 2.0 / 3.0, 1.5)  # half/double, 2:3/3:2
+AUDIO_TEMPO_ADOPT_SUSPECT_TOL = 0.03   # how close to one of the ratios above counts as "is this it"
+AUDIO_TEMPO_ADOPT_SUSPECT_AGREE = 10   # ...consecutive agreeing estimates needed for THOSE specifically
+                                   # (at the estimator's ~1s poll interval, ~10s of the estimator
+                                   # insisting before a real song is confused for one 2:3 as fast)
 AUDIO_TEMPO_CONFIRM_SOUND_S = 1.0  # the estimator may only hold the LOCK up while the level gate
                                    # has heard something this recently — its window is 8s long and
                                    # would otherwise keep confirming a song that already stopped
@@ -1575,6 +1594,11 @@ class _BeatPLL:
             self._tempo_votes = 1
         self._tempo_want = period
         need = AUDIO_TEMPO_ADOPT_TAP_AGREE if self.tap_seeded else AUDIO_TEMPO_ADOPT_AGREE
+        ratio = self.period / period
+        is_suspect = any(abs(ratio / r - 1.0) <= AUDIO_TEMPO_ADOPT_SUSPECT_TOL
+                          for r in AUDIO_TEMPO_ADOPT_SUSPECT_RATIOS)
+        if is_suspect:
+            need = max(need, AUDIO_TEMPO_ADOPT_SUSPECT_AGREE)
         if self._tempo_votes < need:
             return
         old = 60.0 / self.period
