@@ -324,6 +324,15 @@ AUDIO_PLL_SNARE_PHASE_SCALE = 0.5    # snare-sourced accepts nudge phase at half
                                       # noisier onsets (see update_kick's source param)
 AUDIO_PLL_PERIOD_GAIN = 0.15         # starting weight of the 1st accepted period estimate
 AUDIO_PLL_PERIOD_GAIN_MIN = 0.03     # floor once locked a while — still tracks real tempo drift
+# TRIED AND REVERTED 2026-08-31: a "trend" gain boost (detect N consecutive bpm_hist entries
+# drifting one direction, temporarily raise the period gain) to fix a measured 5-7 BPM lag behind
+# a moving tempo (scratchpad/ramp_wav/*.wav, converted from "Speeding Up Beat 100 to 110.mp3" /
+# "Slowing Down Beat 100 to 90.mp3"). It reduced the ramp lag only marginally, and REGRESSED
+# accuracy on steady material — offline_regression-style scoring on the standard 3-file corpus
+# dropped "Long Test Song at 139.618.wav" right% 70.5%->60.3% and added excursions on 2/3 files,
+# because ordinary onset-timing noise on real material looks enough like a short trend to
+# false-trigger the faster gain. The lag is real and still open; this particular fix isn't it —
+# see [[bpm-snare-stability-improvements]] before trying again.
 AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N = 1.0 / AUDIO_PLL_PERIOD_GAIN - 1.0
 AUDIO_PLL_GAIN_FULL_N = 1.0 / AUDIO_PLL_PERIOD_GAIN_MIN - AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N
                                       # accept_count at which the period gain schedule above
