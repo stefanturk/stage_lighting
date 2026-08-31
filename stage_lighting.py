@@ -318,6 +318,10 @@ AUDIO_PLL_LOCK_TOLERANCE = 0.20      # was 0.15 — tuned against 3 real songs, 
                                       # drums: a touch more slack per onset keeps genuine beats
                                       # from tripping the reject-rate counter at all
 AUDIO_PLL_PHASE_GAIN = 0.35
+AUDIO_PLL_SNARE_PHASE_SCALE = 0.5    # snare-sourced accepts nudge phase at half kick's gain —
+                                      # kick stays the primary phase authority; snare reinforces
+                                      # without being able to swing the grid as hard on its own
+                                      # noisier onsets (see update_kick's source param)
 AUDIO_PLL_PERIOD_GAIN = 0.15         # starting weight of the 1st accepted period estimate
 AUDIO_PLL_PERIOD_GAIN_MIN = 0.03     # floor once locked a while — still tracks real tempo drift
 AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N = 1.0 / AUDIO_PLL_PERIOD_GAIN - 1.0
@@ -1641,7 +1645,18 @@ class _BeatPLL:
             self.outcomes.clear()
             self.grid_kicks = 0
 
-    def update_kick(self, t):
+    def update_kick(self, t, source="kick"):
+        """source distinguishes which detector produced this onset (both kick and snare call
+        this into the SAME lock — see stage_lighting.py:2977/:3209). A snare REJECT no longer
+        counts toward the reject-rate abandon-and-rebootstrap decision below: offline analysis
+        (scratchpad/pll_source_stability.py) measured 99 lock re-acquisitions on a 273s test file
+        with snare feeding the PLL vs. 31 kick-only — snare's onset acceptance is noisier than
+        kick's, and a noisy snare hit was pushing the shared rolling reject-rate over
+        AUDIO_PLL_REJECT_RATE_LIMIT far more often than kick's own evidence would justify,
+        live-confirmed to collapse PLL confidence below the 0.6 Beat-Light-flash floor within
+        ~15s. Kick stays the sole authority on "is this grid wrong"; snare (accepted OR rejected)
+        still refines phase/period/bpm_hist same as before — it just can't force an abandon on
+        its own noise."""
         self.recent.append(t)
         if not self.locked:
             self._bootstrap(t)
@@ -1663,8 +1678,9 @@ class _BeatPLL:
                 # the correct response.
                 return False
             offbeat = self._on_offbeat_grid(t)
-            self.outcomes.append(False)
-            self.offbeat_rejects.append(offbeat)
+            if source == "kick":
+                self.outcomes.append(False)
+                self.offbeat_rejects.append(offbeat)
             # A wrong grid from a bad bootstrap doesn't necessarily reject every
             # beat — e.g. locking to 2/3 of the true period rejects every OTHER
             # correct beat forever (a stable 50% miss rate), which never forms a
@@ -1726,9 +1742,12 @@ class _BeatPLL:
                 self.outcomes.clear()
                 self.offbeat_rejects.clear()
             return False
-        self.outcomes.append(True)
+        if source == "kick":
+            self.outcomes.append(True)
         self.grid_kicks += 1
-        self.phase += AUDIO_PLL_PHASE_GAIN * error
+        phase_gain = (AUDIO_PLL_PHASE_GAIN if source == "kick"
+                      else AUDIO_PLL_PHASE_GAIN * AUDIO_PLL_SNARE_PHASE_SCALE)
+        self.phase += phase_gain * error
         if self.last_accepted_t is not None and t > self.last_accepted_t:
             # t == last_accepted_t is a real, reachable case, not defensive paranoia: kick and
             # snare onsets both call update_kick() from the same capture loop off the same
@@ -2983,7 +3002,7 @@ class _AudioCaptureWorker:
                             so_armed = False
                             onset = True
                         if onset:
-                            confirmed = pll.update_kick(tb)
+                            confirmed = pll.update_kick(tb, source="snare")
                             self.shared.confidence = pll.confidence
                             if confirmed:
                                 last_confirmed = tb
