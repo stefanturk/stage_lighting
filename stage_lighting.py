@@ -279,22 +279,23 @@ class TapTempo:
 # click track — see ~/.claude/plans/snoopy-mixing-lovelace.md for the full design writeup).
 # Stdlib-only, O(1) per audio sample — the router's MT7621 MIPS CPU has no numpy/scipy/aubio.
 
-AUDIO_SAMPLE_RATE = 8000       # TRIED 16000 and REVERTED same day, 2026-08-31 -- see
-                               # scratchpad/findings_2026-08-31_capture_rate_latency.md. The OSS
-                               # driver hands out fixed-size BYTE fragments per read(), not
-                               # fixed-TIME ones, so a higher rate genuinely does shrink the
-                               # fragment-delivery floor (measured live: 0.512s -> 0.128s, onset
-                               # detection itself dropped from ~1.1-1.7s to 0.664s) -- but it also
-                               # broke Auto Dim's undim-exit debounce, which was relying on the OLD
-                               # 0.512s chunk size to smooth over ordinary inter-hit gaps in real
-                               # music. At the new finer ~0.128s granularity, gaps between
-                               # individual drum hits (routinely close to or over
-                               # AUDIO_DIM_QUIET_S=0.3s at moderate BPM) started reading as brief
-                               # silence, repeatedly resetting loud_since and making the OVERALL
-                               # undim decision slower (2.564s measured) despite the faster raw
-                               # onset detection. Revisit only with real live drumming available to
-                               # verify a retuned AUDIO_DIM_QUIET_S/SOUND_S pair -- don't ship this
-                               # blind again.
+AUDIO_SAMPLE_RATE = 16000     # RETRY of the 2026-08-31 16kHz experiment (see
+                               # scratchpad/findings_2026-08-31_capture_rate_latency.md for the
+                               # first attempt and its revert). The OSS driver hands out fixed-size
+                               # BYTE fragments per read(), not fixed-TIME ones, so a higher rate
+                               # genuinely shrinks the fragment-delivery floor (measured live:
+                               # 0.512s -> 0.128s, onset detection itself 1.1-1.7s -> 0.664s). The
+                               # first attempt broke Auto Dim's undim-exit debounce because
+                               # AUDIO_DIM_QUIET_S=0.3s was implicitly relying on the OLD 0.512s
+                               # chunk size to smooth over ordinary inter-hit gaps -- at finer
+                               # granularity, real gaps (measured up to 0.48s p90 on sparse
+                               # material) crossed QUIET_S and repeatedly reset loud_since. Fixed
+                               # this time by raising QUIET_S above the measured gap distribution
+                               # (see its own comment) and shrinking AUDIO_DIM_ENTER_S by the same
+                               # amount so the total dim-IN latency is unchanged -- only the
+                               # undim-exit path should get faster. SOUND_S/EXIT_S untouched: the
+                               # flapping mechanism only involves QUIET_S (see state-machine
+                               # comment at _beat_pulse_loop).
 AUDIO_DECIMATED_RATE = 1000    # rate the onset/PLL chain actually runs at, after block-averaging
                                # the captured stream down (see _capture_loop). The router can't
                                # run that chain per-sample at the capture rate — measured at 0.23x
@@ -687,15 +688,30 @@ AUDIO_LEVEL_LOG_S = 20.0       # AUDIO-LEVEL diag cadence (0 disables). The only
 # them made the rig light itself up in a dead room every 60s when the capture self-heal reset
 # heard_sound_ever. Each timer advances only on positive evidence of its OWN state; in the band
 # between these two, both hold where they are.
-AUDIO_DIM_QUIET_S = 0.3        # silence at least this long is positive evidence of QUIET...
+AUDIO_DIM_QUIET_S = 0.55       # silence at least this long is positive evidence of QUIET...
+                               # Raised from 0.3, 2026-08-31 (2nd 16kHz attempt): at the finer
+                               # capture granularity, measured real inter-hit gaps on sparse
+                               # (kick-only) material hit p90=0.48s, max ~0.5s excluding outliers
+                               # (scratchpad/findings_2026-08-31_capture_rate_latency.md) -- with
+                               # QUIET_S=0.3 those normal gaps were crossing the threshold and
+                               # resetting loud_since mid-song. 0.55 clears the measured p90 with
+                               # margin. AUDIO_DIM_ENTER_S below was cut by the same +0.25s so the
+                               # total dim-IN door-to-door time is unchanged.
 AUDIO_DIM_SOUND_S = 0.25       # ...and silence shorter than this is positive evidence of SOUND.
-AUDIO_DIM_ENTER_S = 1.4        # quiet must then hold this long before Auto Dim parks on Pulse
-                               # (~1.7s door to door, on top of the fixed ~0.5-1s the capture
-                               # pipeline itself costs). Was 0.4 (~0.7s door to door) — dropped that
-                               # low once per an explicit "recognize silence within 1s" requirement,
-                               # but a real set found that too eager: ordinary gaps/fills read as
-                               # "the song stopped." Raised back up by +1.0s (was 1.5/2.0 = ~3.5s
-                               # door to door before THAT, for the same reason) — AUDIO_DIM_
+                               # Left as-is: the flapping this session's QUIET_S fix addresses
+                               # only involves the quiet_since/loud_since=None reset, which is
+                               # gated on QUIET_S, not SOUND_S (see the state-machine comment at
+                               # _beat_pulse_loop) -- SOUND_S was never the mechanism.
+AUDIO_DIM_ENTER_S = 1.15       # quiet must then hold this long before Auto Dim parks on Pulse
+                               # (~1.7s door to door total with QUIET_S, unchanged from before this
+                               # tick's QUIET_S raise -- on top of the fixed ~0.25-0.5s the capture
+                               # pipeline itself costs at 16kHz). Was 1.4 (with QUIET_S=0.3, same
+                               # 1.7s sum) — see QUIET_S's comment for why the split moved. History
+                               # before that: was 0.4 (~0.7s door to door) — dropped that low once
+                               # per an explicit "recognize silence within 1s" requirement, but a
+                               # real set found that too eager: ordinary gaps/fills read as "the
+                               # song stopped." Raised back up by +1.0s (was 1.5/2.0 = ~3.5s door to
+                               # door before THAT, for the same reason) — AUDIO_DIM_
                                # REENTER_COOLDOWN_S below is a separate backstop against repeat
                                # flapping, not a substitute for this debounce actually being long
                                # enough to not fire on a normal fill in the first place.
