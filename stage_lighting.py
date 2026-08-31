@@ -1284,6 +1284,11 @@ class _BeatPLL:
         self.period = None
         self.phase = None
         self.last_accepted_t = None
+        # Separate from last_accepted_t on purpose -- see update_kick's period-refinement block.
+        # last_accepted_t tracks the most recent accept from EITHER source (bootstrap/tap seeding
+        # still use it as-is); this one only ever advances on a KICK accept, so the period
+        # estimate is always a kick-to-kick interval, never kick-to-snare or snare-to-snare.
+        self.last_kick_accepted_t = None
         self.locked = False
         self.pending = []
         self.accept_count = 0
@@ -1757,17 +1762,24 @@ class _BeatPLL:
         phase_gain = (AUDIO_PLL_PHASE_GAIN if source == "kick"
                       else AUDIO_PLL_PHASE_GAIN * AUDIO_PLL_SNARE_PHASE_SCALE)
         self.phase += phase_gain * error
-        if self.last_accepted_t is not None and t > self.last_accepted_t:
-            # t == last_accepted_t is a real, reachable case, not defensive paranoia: kick and
-            # snare onsets both call update_kick() from the same capture loop off the same
-            # sample-block timestamps (stage_lighting.py's kick/snare onset blocks), so a kick and
-            # a snare hit landing in the same block accept with an identical t. That used to divide
-            # by zero here (period_est = 0/n -> 60.0/period_est), which _run's try/except silently
-            # swallowed as an "AUDIO-ERR capture loop error" and restarted the capture loop -- a
-            # spurious ~3s lock drop on every coincident kick+snare hit. A same-instant accept
-            # carries no new period information, so just skip the refinement, same as any other
-            # accept that doesn't change last_accepted_t's period evidence.
-            delta = t - self.last_accepted_t
+        # Kick-only, same reasoning as the phase-gain/outcome-tracking split above: measured
+        # offline (scratchpad/findings_2026-08-31_adopt_tol_bpm_bias.md), feeding snare accepts
+        # into this SAME period estimate as kick systematically drifted the tracked tempo off
+        # true -- +1.5% from snare alone on one test file, +2.7% combined with the tempo
+        # estimator's own (otherwise-accurate) hint never being trusted enough to correct it
+        # (AUDIO_TEMPO_ADOPT_TOL's 4% window read the drifted lock as "close enough"). Snare's
+        # onset timing isn't wrong, exactly -- it just isn't the same evidence as a kick-to-kick
+        # interval, and averaging the two together is what introduced the bias. Kick-only, this
+        # same file tracked within 0.3% of true tempo.
+        if source == "kick" and self.last_kick_accepted_t is not None and t > self.last_kick_accepted_t:
+            # t == last_kick_accepted_t is a real, reachable case, not defensive paranoia: two
+            # kick onsets landing in the same processed sample block accept with an identical t.
+            # That used to divide by zero here (period_est = 0/n -> 60.0/period_est), which
+            # _run's try/except silently swallowed as an "AUDIO-ERR capture loop error" and
+            # restarted the capture loop -- a spurious ~3s lock drop on every coincident hit. A
+            # same-instant accept carries no new period information, so just skip the refinement,
+            # same as any other accept that doesn't change the period evidence.
+            delta = t - self.last_kick_accepted_t
             n = max(1, round(delta / self.period))
             period_est = delta / n
             if AUDIO_PLL_BPM_MIN <= 60.0 / period_est <= AUDIO_PLL_BPM_MAX:
@@ -1781,6 +1793,8 @@ class _BeatPLL:
                 gain = max(AUDIO_PLL_PERIOD_GAIN_MIN,
                            1.0 / (AUDIO_PLL_PERIOD_GAIN_VIRTUAL_N + self.accept_count))
                 self.period += gain * (period_est - self.period)
+        if source == "kick":
+            self.last_kick_accepted_t = t
         self.last_accepted_t = t
         self.bpm_hist.append(60.0 / self.period)
         return True
