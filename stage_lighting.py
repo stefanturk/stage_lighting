@@ -452,7 +452,7 @@ AUDIO_PLL_BOOTSTRAP_MIN_SCORE = 0.15   # ABOVE CHANCE, per onset, for a candidat
 AUDIO_PLL_BOOTSTRAP_CONTINUITY = 1.15  # bonus for re-locking onto the period we just lost
 AUDIO_PLL_BPM_MIN = 50.0
 AUDIO_PLL_BPM_MAX = 220.0
-AUDIO_PLL_PREFER_BPM_MAX = 140.0   # absent a tap, most material this rig sees is under this — see
+AUDIO_PLL_PREFER_BPM_MAX = 150.0   # absent a tap, most material this rig sees is under this — see
                                    # _BeatPLL._fold_below_preference. AUDIO_TEMPO_PRIOR_BPM (155,
                                    # below) is centered ABOVE this on purpose (it exists to cancel
                                    # autocorrelation's own bias toward the slower octave), which
