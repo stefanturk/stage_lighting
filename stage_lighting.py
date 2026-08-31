@@ -8435,11 +8435,13 @@ class SceneEngine:
 
     def _pulse_stride(self, audio_active):
         """How many beat-grid slots apart Beat Light flashes right now, or 0 for "don't flash".
-        Every-4th beat, always — the number of flashes per measure is fixed and comes only from
-        the snare-counting/beat-detection algorithm, never from confidence. Confidence instead
-        scales the flash's brightness alone (see _pulse_depth). Used both at the beat itself and
-        a beat ahead of time (by "soft" style's pre-rise, see _beat_pulse_loop) to decide whether
-        a beat is going to fire.
+        Every-4th beat, always (scaled by pulse_rate below) — the flash COUNT per measure is a
+        fixed constant, not derived from how the drums are actually arranged, so two songs at the
+        same BPM flash at the same rate regardless of snare density (2026-08-31, see _pulse_phase
+        for where the actual drum pattern still gets a say — WHICH beat, not how many). Never from
+        confidence either; confidence instead scales the flash's brightness alone (see
+        _pulse_depth). Used both at the beat itself and a beat ahead of time (by "soft" style's
+        pre-rise, see _beat_pulse_loop) to decide whether a beat is going to fire.
 
         Auto Tap is held to a deliberately conservative standard: flash only while the PLL HOLDS a
         lock, something is currently audible, and the reported tempo is stable enough to believe
@@ -8459,13 +8461,14 @@ class SceneEngine:
                 self._pulse_flash_on = False
                 return 0
             self._pulse_flash_on = True
-            # If the drums have a pattern, that IS the stride — a loop whose snare lands once
-            # every four beats flashes once every four beats, with no constant to choose. Absent
-            # a pattern (_SnarePattern reports period 1, "no opinion"), fall back to the fixed
-            # every-4th-beat floor — never confidence-scaled, so the flash count per measure
-            # never changes on its own.
-            sp = at.snare_period
-            base = sp if sp > 1 else 4
+            # Flash COUNT per measure is fixed (every-4th-beat, i.e. once/measure, scaled by
+            # pulse_rate below) and never comes from _SnarePattern's detected period. It used to:
+            # a loop whose snare lands every 2 beats flashed twice a measure, one landing every 4
+            # flashed once — so two songs at the SAME BPM could flash at different rates depending
+            # purely on arrangement, which read as inconsistent (2026-08-31, user request). Snare
+            # detection still controls WHICH beat(s) within this fixed cadence get the flash — see
+            # _pulse_phase, which reads snare_period/snare_anchor_t independently of this stride.
+            base = 4
             return max(1, round(base / self.pulse_rate))
         # Manual tap: always flashes, and clears the hysteresis latch on the way past. The latch
         # means "already flashing, so use the lower release threshold", which is a claim about the
