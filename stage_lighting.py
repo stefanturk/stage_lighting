@@ -1729,7 +1729,16 @@ class _BeatPLL:
         self.outcomes.append(True)
         self.grid_kicks += 1
         self.phase += AUDIO_PLL_PHASE_GAIN * error
-        if self.last_accepted_t is not None:
+        if self.last_accepted_t is not None and t > self.last_accepted_t:
+            # t == last_accepted_t is a real, reachable case, not defensive paranoia: kick and
+            # snare onsets both call update_kick() from the same capture loop off the same
+            # sample-block timestamps (stage_lighting.py's kick/snare onset blocks), so a kick and
+            # a snare hit landing in the same block accept with an identical t. That used to divide
+            # by zero here (period_est = 0/n -> 60.0/period_est), which _run's try/except silently
+            # swallowed as an "AUDIO-ERR capture loop error" and restarted the capture loop -- a
+            # spurious ~3s lock drop on every coincident kick+snare hit. A same-instant accept
+            # carries no new period information, so just skip the refinement, same as any other
+            # accept that doesn't change last_accepted_t's period evidence.
             delta = t - self.last_accepted_t
             n = max(1, round(delta / self.period))
             period_est = delta / n
