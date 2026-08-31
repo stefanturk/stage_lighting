@@ -484,11 +484,10 @@ AUDIO_ODF_MIN_S = 4.0              # ...but start estimating from a PARTIAL wind
                                    # the old onset bootstrap locks at ~2.3s, before the estimator
                                    # can say anything, and every one of its mistakes then has to be
                                    # corrected later — which is an excursion the operator sees.
-AUDIO_ODF_INTERVAL_S = 1.0         # how often to re-estimate while UNLOCKED...
-AUDIO_ODF_LOCKED_INTERVAL_S = 2.0  # ...and while locked, where it only polices the tempo choice
-AUDIO_ODF_SETTLED_INTERVAL_S = 8.0 # ...and rarely once the lock is CONFIDENT, where it is just a
-                                   # watchdog. Confidence collapses as soon as the reported tempo
-                                   # starts moving, so this speeds itself back up when it matters.
+AUDIO_ODF_INTERVAL_S = 1.0         # how often to re-estimate the tempo, locked or not. Used to
+                                   # back off to a slower "watchdog" cadence once locked+confident
+                                   # — removed 2026-08-31, see the removal's own comment at the
+                                   # call site (stage_lighting.py's capture loop) for why.
 AUDIO_ODF_WARMUP_INTERVAL_S = 3.0  # floor on the above while a capture-backlog warm-up episode
                                    # is active (see _capture_loop's warmup_active tracker): the
                                    # autocorrelation is the single most expensive op in this loop
@@ -537,6 +536,24 @@ AUDIO_TEMPO_CONFIRM_SOUND_S = 1.0  # the estimator may only hold the LOCK up whi
                                    # has heard something this recently — its window is 8s long and
                                    # would otherwise keep confirming a song that already stopped
 AUDIO_TEMPO_RECENT = 16            # kick onsets kept for re-deriving phase on a rebuild
+AUDIO_PLL_HINT_PULL_GAIN = 0.3     # continuous nudge of the locked period toward the estimator's
+                                   # hint, every time apply_tempo_estimate runs -- separate from
+                                   # the all-or-nothing ADOPT_TOL regrid above it. That regrid only
+                                   # fires on a >4% disagreement, so a moving tempo that's merely a
+                                   # couple % behind (which the kick-onset gain schedule alone is
+                                   # too slow to close, especially once accept_count is high) just
+                                   # sits there "close enough" forever. This closes that gap
+                                   # continuously instead, at a gain gentle enough not to fight the
+                                   # kick-driven refinement on ordinary material (measured: same or
+                                   # better accuracy on 5/5 steady-tempo corpus files, one file's
+                                   # error dropped from +2.96 to +0.14 BPM) while cutting tempo-ramp
+                                   # lag roughly in half (measured on 2 ramp files, see
+                                   # scratchpad/findings_2026-08-31_ramp_tracking_fix.md).
+AUDIO_PLL_HINT_PULL_BOUND = 0.20   # ...but only when the hint and the current period already
+                                   # roughly agree (within this fraction) -- an octave error is at
+                                   # least ~50% off by construction, so this can never pull the
+                                   # period toward a wrong octave, only fine-tune it toward a hint
+                                   # that's already in the right neighborhood.
 AUDIO_PLL_HINT_MIN_SCORE = 0.05    # above chance, per onset, for the kicks to accept the
                                    # estimator's grid. Far lower than the from-scratch threshold
                                    # because the period is not in question here — only the phase.
@@ -3344,18 +3361,18 @@ class _AudioCaptureWorker:
                     snare_next_beat = None
 
                 # The autocorrelation is the one genuinely expensive thing in this loop, so it runs
-                # on a timer rather than per chunk — often while hunting for a tempo, rarely once
-                # locked, where it is only watching for an octave error.
-                # Cheapest when nothing is wrong. A settled, confident grid needs the estimator
-                # only as a watchdog, so it is polled at a third of the rate; the moment the
-                # reported tempo starts moving, confidence falls and the watchdog speeds back up
-                # by itself. This is where the CPU goes when the rig is just playing a song.
-                if not pll.locked:
-                    est_every = AUDIO_ODF_INTERVAL_S
-                elif pll.confidence >= AUDIO_CONF_HIGH:
-                    est_every = AUDIO_ODF_SETTLED_INTERVAL_S
-                else:
-                    est_every = AUDIO_ODF_LOCKED_INTERVAL_S
+                # on a timer rather than per chunk. Used to back off further once locked+confident
+                # (a 4x/8x slower "watchdog" tier, on the theory that a settled grid only needs
+                # occasional policing) -- removed 2026-08-31: measured offline, a real tempo RAMP
+                # can keep the PLL looking self-consistent enough to hold AUDIO_CONF_HIGH for many
+                # seconds while it quietly lags several BPM behind the true, moving tempo (2 test
+                # files, up to -7.7/+4.6 BPM by the end of an ~18s ramp) -- confidence measures
+                # internal stability, not absolute accuracy, so it doesn't reliably "speed back up
+                # by itself" the way the backed-off design assumed. A single constant interval
+                # measured equal-or-better on every steady-tempo corpus file too (one file's error
+                # dropped from +2.96 to +0.14 BPM), so this is a straight simplification, not a
+                # tradeoff -- see scratchpad/findings_2026-08-31_ramp_tracking_fix.md.
+                est_every = AUDIO_ODF_INTERVAL_S
                 if self.shared.warmup_active:
                     est_every = max(est_every, AUDIO_ODF_WARMUP_INTERVAL_S)
                 if tempo_est.ready() and t_now - last_tempo_est >= est_every:
@@ -3364,6 +3381,20 @@ class _AudioCaptureWorker:
                     est_p = tempo_est.estimate()
                     capture_busy_accum += time.time() - _busy_t0
                     pll.apply_tempo_estimate(est_p)
+                    # Continuous fine-tune toward the hint, every poll, independent of whether
+                    # apply_tempo_estimate's own all-or-nothing regrid fired this tick -- that
+                    # regrid only acts on a >AUDIO_TEMPO_ADOPT_TOL disagreement, so a period that's
+                    # merely a couple % behind (the kick-onset gain schedule alone is too slow to
+                    # close this, especially once accept_count is high) sits there "close enough"
+                    # forever, even on a genuinely moving tempo. Bounded so it can only nudge
+                    # toward a hint already in the right neighborhood -- an octave error is at
+                    # least ~50% off by construction, well outside AUDIO_PLL_HINT_PULL_BOUND -- so
+                    # this can never pull toward a wrong octave, only fine-tune within the right
+                    # one. See AUDIO_PLL_HINT_PULL_GAIN's own comment for the measured effect.
+                    if pll.locked and pll.hint_period and pll.period:
+                        ratio = pll.period / pll.hint_period
+                        if abs(ratio - 1.0) < AUDIO_PLL_HINT_PULL_BOUND:
+                            pll.period += AUDIO_PLL_HINT_PULL_GAIN * (pll.hint_period - pll.period)
                     # Hearing the tempo IS confirmation of it. Off the wire the kick detector
                     # misses runs of beats — fills, quiet bars, a hat-heavy passage — and six
                     # missed beats was dropping the reported lock every fifteen seconds or so
