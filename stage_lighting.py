@@ -5827,6 +5827,14 @@ class SceneEngine:
         self._drift_anchor_h = 0.0
         self._drift_stop = threading.Event()
         self._drift_thread = None
+        self._drift_lock = threading.Lock()   # serializes _stop_drift/_restart_drift/_start_return_glide —
+        # the drift slider's `input` event posts /drift on every pixel of drag with no debounce, so
+        # concurrent HTTP handler threads used to race on self._drift_thread unguarded. Confirmed cause
+        # of a real crash (AttributeError: 'NoneType' object has no attribute 'join' when one thread's
+        # _stop_drift() nulled _drift_thread out from under another thread's in-flight check-then-join),
+        # and the likely trigger for a rarer CPython 3.6.5 crash where a burst of concurrent
+        # Thread.start()/join() calls hit an internal KeyError in threading._bootstrap that took down
+        # the whole process (seen twice: 2026-08-30 and 2026-08-31).
         self._gliding = False          # True while a drift→0 return-glide thread is running
         self._prev_staged = None
         self._prev_live = None   # actual on-screen color (may be mid-drift) at the moment of change
@@ -6198,24 +6206,26 @@ class SceneEngine:
             self._restart_drift()
 
     def _stop_drift(self):
-        if self._drift_thread and self._drift_thread.is_alive():
-            self._drift_stop.set()
-            self._drift_thread.join(timeout=1)
-        # Do not clear/reuse the event — _restart_drift swaps in a fresh one, so any
-        # straggler keeps seeing its old event set and its generation superseded.
-        self._drift_thread = None
-        self._gliding = False
+        with self._drift_lock:
+            if self._drift_thread and self._drift_thread.is_alive():
+                self._drift_stop.set()
+                self._drift_thread.join(timeout=1)
+            # Do not clear/reuse the event — _restart_drift swaps in a fresh one, so any
+            # straggler keeps seeing its old event set and its generation superseded.
+            self._drift_thread = None
+            self._gliding = False
 
     def _restart_drift(self):
         self._stop_drift()
-        self._drift_stop = threading.Event()
-        self._drift_gen += 1
-        gen = self._drift_gen
-        r, g, b = self.live_color
-        h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-        self._drift_anchor_h = h
-        self._drift_thread = threading.Thread(target=lambda: self._drift_loop(gen), daemon=True)
-        self._drift_thread.start()
+        with self._drift_lock:
+            self._drift_stop = threading.Event()
+            self._drift_gen += 1
+            gen = self._drift_gen
+            r, g, b = self.live_color
+            h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            self._drift_anchor_h = h
+            self._drift_thread = threading.Thread(target=lambda: self._drift_loop(gen), daemon=True)
+            self._drift_thread.start()
 
     def _drift_loop(self, gen):
         offset = 0.0
@@ -8267,6 +8277,18 @@ class SceneEngine:
         # quiet).
         self.audio_tempo.reset_on_silence("dim-enter")
         if self.current == "all":
+            # Never parked over, but still ARM — same reasoning as pulse/off below. Without this,
+            # _pulse_fallback_active never becomes True while pinned on "all", so the guard above
+            # (line 8269) never engages: every single audio-tempo tick re-enters this method and
+            # re-fires the reset_on_silence() call above, for as long as the room stays quiet —
+            # confirmed live 2026-08-31, ~9 minutes of continuous re-resets (one per tick, not
+            # once), which starves real scene-paint calls of CPU/GIL time badly enough that
+            # nothing was reaching the bulbs. No restore target (nothing was parked over), so the
+            # exit path's `else` branch just clears the flag silently — matching "all" pinned
+            # scenes never being auto-restored to anything.
+            self._pulse_fallback_scene = None
+            self._pulse_fallback_active = True
+            self._pulse_fallback_entered_at = time.time()
             return
         if self.current in ("pulse", "off"):
             if not self.auto_on:
