@@ -890,6 +890,20 @@ AUDIO_SNARE_ONSET_REFRACTORY_S = 0.10   # snare transients are shorter than a ki
 # worse than one that is quietly wrong.
 AUDIO_ALIGN_MIN_ERR_S = 0.015  # ignore residuals under this — below the room's own latency spread
 AUDIO_ALIGN_INTERVAL_S = 3.0   # at most one correction this often
+# Continuous evidence bar on TOP of the interval above, added 2026-09-01: a live test found the
+# whole beat grid (phase_origin, shared by every beat-locked scene, not just Beat Light) silently
+# flipping which physical hit it lands on -- a shift near beat_s/2 away is the maximally ambiguous
+# correction (two candidate instants a half-beat apart look equally plausible to a slot detector
+# that isn't sure) and used to apply on a single read. See _align_to_audio_beat's own comment.
+AUDIO_ALIGN_AGREE_PER_PCT = 0.12  # extra consecutive agreeing corrections needed per 1% of a beat
+                                   # the proposed shift covers (0..50% since err is pre-folded to
+                                   # the nearest alignment) -- calibrated so a near-half-beat shift
+                                   # (the flip this was chasing) needs ~1min (0.12*50=6 calls *
+                                   # AUDIO_ALIGN_INTERVAL_S=3s), a small few-ms drift still applies
+                                   # almost immediately (need~1, unchanged from before this fix).
+AUDIO_ALIGN_AGREE_MAX = 8          # ceiling on the above, in consecutive calls (~24s at the
+                                   # interval above) -- a persistent real misalignment still
+                                   # corrects eventually rather than being stuck forever
 
 AUDIO_CONF_HIGH = 0.8          # confidence at/above this -> autocorrelation watchdog polls slower
                                # (see est_every below) — no longer used by Beat Light's stride,
@@ -5713,6 +5727,8 @@ class SceneEngine:
         self.beat_sync = False
         self.phase_origin = time.time()
         self._last_align_t = 0.0   # rate limit for _align_to_audio_beat
+        self._align_want = None    # last err _align_to_audio_beat is accumulating agreement toward
+        self._align_votes = 0      # consecutive calls _align_want has agreed with itself
         # Output-latency compensation. The Govee bulbs physically change ~this long AFTER we
         # send a frame, so beat-aligned scenes fire each beat's frame this much EARLY so the
         # visible change lands ON the beat (not ~100ms late). Tunable via settings.json
@@ -7858,10 +7874,38 @@ class SceneEngine:
             err -= beat_s          # nearest alignment: never move more than half a beat
         if abs(err) < AUDIO_ALIGN_MIN_ERR_S:
             self._last_align_t = now
+            self._align_want = None
+            self._align_votes = 0
             return
+        self._last_align_t = now
+        # Continuous evidence bar, same shape as _BeatPLL.apply_tempo_estimate's tempo-adopt curve
+        # (see its own comment) and for the identical reason: a real live test found Beat Light
+        # silently flipping which physical hit it lands on (snare<->kick) with EVERY other
+        # telemetry field (lock, confidence, snare_period, snare_slot, BPM) unchanged across the
+        # flip -- this is the one place that can move it, and it used to apply on a SINGLE read of
+        # a possibly-ambiguous anchor. A shift near beat_s/2 away is the maximally ambiguous case
+        # (ANY two candidate instants a half-beat apart look equally plausible to a slot detector
+        # that isn't sure) and must not move the grid on one noisy reading; a small few-ms drift
+        # correction is safe to apply almost immediately, same as before this fix. So: require more
+        # consecutive agreeing calls (each AUDIO_ALIGN_INTERVAL_S apart) the closer the proposed
+        # shift sits to a half beat.
+        pct_of_beat = abs(err) / beat_s * 100.0   # 0..50, since err is already folded to nearest
+        need = min(AUDIO_ALIGN_AGREE_MAX, 1.0 + AUDIO_ALIGN_AGREE_PER_PCT * pct_of_beat)
+        if self._align_want is not None and abs(err - self._align_want) < beat_s * 0.1:
+            self._align_votes += 1
+        else:
+            self._align_votes = 1
+        self._align_want = err
+        if self._align_votes < need:
+            return
+        self._align_votes = 0
+        self._align_want = None
         old_bi = self._beat_index(beat_s)
         self.phase_origin += err
-        self._last_align_t = now
+        half_beat_flip = abs(abs(err) - beat_s / 2.0) < beat_s * 0.15
+        _diag_record("AUDIO-ALIGN",
+                     f"phase_origin shifted {err * 1000:+.1f}ms (beat_s={beat_s * 1000:.1f}ms"
+                     f"{', HALF-BEAT FLIP' if half_beat_flip else ''}, conf={confidence:.2f})")
         delta = self._beat_index(beat_s) - old_bi
         if delta:
             self._auto_window_next_beat += delta
