@@ -835,11 +835,13 @@
       border-radius: 50%;
       cursor: pointer;
     }
-    #bri-min::-webkit-slider-thumb {
+    /* Targets both brightness rails (strip + bulb, split 2026-09) by class instead of a
+       per-control id, so the same two rules cover however many of these rails exist. */
+    .bri-min-thumb::-webkit-slider-thumb {
       background: radial-gradient(circle at center, #555 0 11px, transparent 11px);
       box-shadow: 0 0 8px -11px #555;   /* spread pulls the glow in to hug the dot — see .drift-slider */
     }
-    #bri-max::-webkit-slider-thumb {
+    .bri-max-thumb::-webkit-slider-thumb {
       background: radial-gradient(circle at center, #eee 0 11px, transparent 11px);
       box-shadow: 0 0 8px -11px #eee;   /* spread pulls the glow in to hug the dot — see .drift-slider */
     }
@@ -1837,19 +1839,6 @@
 
     <div class="divider"></div>
 
-    <!-- Global brightness min/max -->
-    <div class="brightness-row">
-      <span class="drift-label">bright<br>ness</span>
-      <div class="range-rail" id="bri-rail">
-        <div class="range-track"></div>
-        <div class="range-fill" id="bri-fill"></div>
-        <input type="range" id="bri-min" class="range-input" min="0" max="100" value="0" step="1">
-        <input type="range" id="bri-max" class="range-input" min="0" max="100" value="100" step="1">
-      </div>
-    </div>
-
-    <div class="divider"></div>
-
     <!-- Drift slider -->
     <div class="drift-row">
       <span class="drift-label" id="drift-label">color drift</span>
@@ -1957,6 +1946,26 @@
     </div>
 
     <div class="divider"></div>
+
+    <!-- Strip / bulb brightness min/max — split from one shared control 2026-09, moved down here -->
+    <div class="brightness-row">
+      <span class="drift-label">strip<br>bright</span>
+      <div class="range-rail" id="bri-strip-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-strip-fill"></div>
+        <input type="range" id="bri-strip-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
+        <input type="range" id="bri-strip-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
+    <div class="brightness-row">
+      <span class="drift-label">bulb<br>bright</span>
+      <div class="range-rail" id="bri-bulb-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-bulb-fill"></div>
+        <input type="range" id="bri-bulb-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
+        <input type="range" id="bri-bulb-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
 
   </div>
 
@@ -2975,11 +2984,17 @@
       const { r, g, b } = data.live_color;
       document.getElementById('drift-slider').style.setProperty('--drift-color', `rgb(${r},${g},${b})`);
     }
-    if (data.bri_min !== undefined && data.bri_max !== undefined
-        && !isDraggingBri && Date.now() - _briCommandedAt > 500) {
-      briMin.value = Math.round(data.bri_min * 100);
-      briMax.value = Math.round(data.bri_max * 100);
-      updateBriFill();
+    if (data.bri_min_strip !== undefined && data.bri_max_strip !== undefined
+        && !briStrip.state.isDragging && Date.now() - briStrip.state.commandedAt > 500) {
+      briStrip.min.value = Math.round(data.bri_min_strip * 100);
+      briStrip.max.value = Math.round(data.bri_max_strip * 100);
+      briStrip.updateFill();
+    }
+    if (data.bri_min_bulb !== undefined && data.bri_max_bulb !== undefined
+        && !briBulb.state.isDragging && Date.now() - briBulb.state.commandedAt > 500) {
+      briBulb.min.value = Math.round(data.bri_min_bulb * 100);
+      briBulb.max.value = Math.round(data.bri_max_bulb * 100);
+      briBulb.updateFill();
     }
     if (data.phase_origin !== undefined) phaseOrigin = data.phase_origin;
     if (data.bpm !== undefined && data.bpm > 0) beatSeconds = 60 / data.bpm;
@@ -3302,59 +3317,63 @@
                                 // still the sacrificial tier if load ever climbs again: lights
                                 // stay real-time, this lags.
 
-  // ── Brightness min/max dual-thumb rail ──────────────────────────────
-  const briMin  = document.getElementById('bri-min');
-  const briMax  = document.getElementById('bri-max');
-  const briFill = document.getElementById('bri-fill');
+  // ── Brightness min/max dual-thumb rails (strip + bulb, split into two controls 2026-09 —
+  // was one shared rail with one /brightness call; each now posts its own `kind` so the server
+  // can keep the two windows independent, see SceneEngine.set_brightness) ──────────────────
   const BRI_GAP = 20;               // thumbs must stay ≥20% apart (matches server-side clamp)
-  let isDraggingBri = false;
-  let _briCommandedAt = 0;
-  let _briTimer = null;
 
-  function updateBriFill() {
-    const lo = Math.min(+briMin.value, +briMax.value);
-    const hi = Math.max(+briMin.value, +briMax.value);
-    briFill.style.left  = lo + '%';
-    briFill.style.width = (hi - lo) + '%';
-  }
+  function makeBrightnessControl(kind, minId, maxId, fillId) {
+    const min = document.getElementById(minId);
+    const max = document.getElementById(maxId);
+    const fill = document.getElementById(fillId);
+    const state = { isDragging: false, commandedAt: 0, timer: null };
 
-  function commitBrightness() {
-    _briCommandedAt = Date.now();
-    clearTimeout(_briTimer);
-    _briTimer = setTimeout(() => {
-      fetch('/brightness', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ min: +briMin.value, max: +briMax.value }),
-      }).catch(() => {});
-    }, 120);
-  }
-
-  // Enforce the ≥20% gap by pushing the *other* thumb: drag min up and it shoves max ahead,
-  // drag max down and it shoves min back — so the thumbs can never cross or touch.
-  briMin.addEventListener('input', function() {
-    if (+briMin.value > +briMax.value - BRI_GAP) {
-      briMax.value = Math.min(100, +briMin.value + BRI_GAP);
-      if (+briMax.value - BRI_GAP < +briMin.value) briMin.value = +briMax.value - BRI_GAP;
+    function updateFill() {
+      const lo = Math.min(+min.value, +max.value);
+      const hi = Math.max(+min.value, +max.value);
+      fill.style.left  = lo + '%';
+      fill.style.width = (hi - lo) + '%';
     }
-    updateBriFill();
-    commitBrightness();
-  });
-  briMax.addEventListener('input', function() {
-    if (+briMax.value < +briMin.value + BRI_GAP) {
-      briMin.value = Math.max(0, +briMax.value - BRI_GAP);
-      if (+briMin.value + BRI_GAP > +briMax.value) briMax.value = +briMin.value + BRI_GAP;
+    function commit() {
+      state.commandedAt = Date.now();
+      clearTimeout(state.timer);
+      state.timer = setTimeout(() => {
+        fetch('/brightness', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ min: +min.value, max: +max.value, kind }),
+        }).catch(() => {});
+      }, 120);
     }
-    updateBriFill();
-    commitBrightness();
-  });
-  [briMin, briMax].forEach(el => {
-    el.addEventListener('mousedown',  () => { isDraggingBri = true; });
-    el.addEventListener('touchstart', () => { isDraggingBri = true; }, { passive: true });
-    el.addEventListener('mouseup',    () => { isDraggingBri = false; });
-    el.addEventListener('touchend',   () => { isDraggingBri = false; });
-  });
-  updateBriFill();
+    // Enforce the ≥20% gap by pushing the *other* thumb: drag min up and it shoves max ahead,
+    // drag max down and it shoves min back — so the thumbs can never cross or touch.
+    min.addEventListener('input', function() {
+      if (+min.value > +max.value - BRI_GAP) {
+        max.value = Math.min(100, +min.value + BRI_GAP);
+        if (+max.value - BRI_GAP < +min.value) min.value = +max.value - BRI_GAP;
+      }
+      updateFill();
+      commit();
+    });
+    max.addEventListener('input', function() {
+      if (+max.value < +min.value + BRI_GAP) {
+        min.value = Math.max(0, +max.value - BRI_GAP);
+        if (+min.value + BRI_GAP > +max.value) max.value = +min.value + BRI_GAP;
+      }
+      updateFill();
+      commit();
+    });
+    [min, max].forEach(el => {
+      el.addEventListener('mousedown',  () => { state.isDragging = true; });
+      el.addEventListener('touchstart', () => { state.isDragging = true; }, { passive: true });
+      el.addEventListener('mouseup',    () => { state.isDragging = false; });
+      el.addEventListener('touchend',   () => { state.isDragging = false; });
+    });
+    updateFill();
+    return { min, max, updateFill, state };
+  }
+  const briStrip = makeBrightnessControl('strip', 'bri-strip-min', 'bri-strip-max', 'bri-strip-fill');
+  const briBulb  = makeBrightnessControl('bulb',  'bri-bulb-min',  'bri-bulb-max',  'bri-bulb-fill');
 
   // ── Beat pulse ───────────────────────────────────────────────────────
   let phaseOrigin = Date.now() / 1000;

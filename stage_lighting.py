@@ -4906,11 +4906,12 @@ def save_presets(scene_speeds, scene_drifts, delay=10.0):
         _presets_timer.daemon = True
         _presets_timer.start()
 
-def save_brightness(bri_min, bri_max):
-    """Persist the global brightness window as top-level settings keys. Infrequent (a knob
-    you set occasionally), so write straight through on a daemon thread — durable, same
-    fsync path as the presets."""
-    bmin, bmax = float(bri_min), float(bri_max)
+def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb):
+    """Persist both brightness windows (strip + bulb, split 2026-09) as top-level settings
+    keys. Infrequent (a knob you set occasionally), so write straight through on a daemon
+    thread — durable, same fsync path as the presets."""
+    bmin_s, bmax_s = float(bri_min_strip), float(bri_max_strip)
+    bmin_b, bmax_b = float(bri_min_bulb), float(bri_max_bulb)
 
     def _write():
         try:
@@ -4919,8 +4920,14 @@ def save_brightness(bri_min, bri_max):
                     data = json.loads(SETTINGS_PATH.read_text())
                 except (FileNotFoundError, json.JSONDecodeError):
                     data = {}
-                data['bri_min'] = bmin
-                data['bri_max'] = bmax
+                data['bri_min_strip'] = bmin_s
+                data['bri_max_strip'] = bmax_s
+                data['bri_min_bulb'] = bmin_b
+                data['bri_max_bulb'] = bmax_b
+                # Legacy shared keys removed on write now that the two are independent — leaving
+                # them would let a future downgrade/rollback read stale, pre-split values.
+                data.pop('bri_min', None)
+                data.pop('bri_max', None)
                 _write_settings_durably(data)
         except OSError as e:
             print(f"[settings] Brightness save failed: {e}")
@@ -5715,12 +5722,19 @@ class SceneEngine:
         # stayed ~2.8-3.0 at both 24 and 40, audio_backlog_s/shed_rate unchanged — 40 costs nothing
         # measurable on this hardware, so it's now the default instead of something to manually crank.
         self.target_fps = 40.0
-        # Global brightness window — live (eased) values + their ease targets. See BRI_REF_MIN /
+        # Brightness windows — live (eased) values + their ease targets. See BRI_REF_MIN /
         # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
-        self.bri_min = 0.0          # 0 → 30% floor after the [BRI_REF_MIN..1] remap (see _bri_apply)
-        self.bri_max = 1.0
-        self.bri_min_target = 0.0
-        self.bri_max_target = 1.0
+        # Split into independent strip/bulb pairs (2026-09 request, was one shared pair) — each
+        # device type now has its own slider, so bulbs no longer need the "half rate" ceiling
+        # compensation the old shared control required (see _bri_apply's old comment, removed).
+        self.bri_min_strip = 0.0    # 0 → STRIP_REF_MIN floor after the strip remap (see _bri_apply)
+        self.bri_max_strip = 1.0
+        self.bri_min_bulb = 0.0     # 0 → BRI_REF_MIN floor after the [BRI_REF_MIN..1] remap
+        self.bri_max_bulb = 1.0
+        self.bri_min_strip_target = 0.0
+        self.bri_max_strip_target = 1.0
+        self.bri_min_bulb_target = 0.0
+        self.bri_max_bulb_target = 1.0
         self._bri_gen = 0
         self._bri_stop = threading.Event()
         self._bri_thread = None
@@ -7649,9 +7663,13 @@ class SceneEngine:
         brightness-window FLOOR (eff_min = LOCATION_REST_MIN + (1-LOCATION_REST_MIN)·bri_min). So at
         min thumb 0 the off-zone sits at the LOCATION_REST_MIN floor and rises with the min thumb,
         always ≤ the active zone (which sits at eff_max, still keyed off BRI_REF_MIN). `frac` ramps
-        it 0→floor for the entry fade."""
+        it 0→floor for the entry fade.
+
+        Keyed off the BULB brightness window: location scenes (front/back/left/right/center) are
+        a bulb concept and LOCATION_REST_MIN was tuned against BRI_REF_MIN's bulb curve, from
+        back when there was only one shared bri_min — simplification, not re-verified per-type."""
         win = 1.0 - self.LOCATION_REST_MIN
-        level = (self.LOCATION_REST_MIN + win * self.bri_min) * frac
+        level = (self.LOCATION_REST_MIN + win * self.bri_min_bulb) * frac
         r, g, b = self.live_color
         return int(r * level), int(g * level), int(b * level)
 
@@ -9346,7 +9364,7 @@ class SceneEngine:
                     # of the current (possibly since-drifted) live_color — used to dim a side down
                     # to the floor while freezing the hue it actually held while lit.
                     win = 1.0 - self.LOCATION_REST_MIN
-                    level = self.LOCATION_REST_MIN + win * self.bri_min
+                    level = self.LOCATION_REST_MIN + win * self.bri_min_bulb
                     r, g, b = rgb
                     return int(r * level), int(g * level), int(b * level)
 
@@ -10232,8 +10250,8 @@ class SceneEngine:
             # into [eff_min, eff_max]: a lit pixel floors at STRIP_REF_MIN (5%) lifted gently by
             # the min thumb, and the ceiling follows the max thumb (full at 1.0). eff_min is
             # decoupled from eff_max so lows stay low while the top still reaches 100%.
-            eff_min = self.STRIP_REF_MIN + self.STRIP_MIN_GAIN * self.bri_min
-            eff_max = self.bri_max
+            eff_min = self.STRIP_REF_MIN + self.STRIP_MIN_GAIN * self.bri_min_strip
+            eff_max = self.bri_max_strip
             if eff_max < eff_min:
                 eff_max = eff_min
             new_v = eff_min + (eff_max - eff_min) * v
@@ -10245,17 +10263,13 @@ class SceneEngine:
             norm = (v - self.BRI_REF_MIN) / span if span > 0 else 0.0
             norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
             win = 1.0 - self.BRI_REF_MIN
-            # Max thumb reduces bulbs at HALF the rate it reduces strips (user request 2026-08-27:
-            # "brightness control max on bulbs should be half of what it is for strips... turned
-            # down to 50% on max brightness, it will only reduce bulbs to 75%"). Strips use
-            # self.bri_max directly as their ceiling (see the strip branch above); bulbs use a
-            # ceiling that only travels half as far below 100% for the same slider position —
-            # bri_max=0.5 gives strips a 50% ceiling but bulbs a 75% one, bri_max=1.0 gives both
-            # 100%. Physical bulbs read disproportionately dimmer than strips at the same nominal
-            # level, so the shared slider was crushing them harder than intended.
-            bulb_bri_max = 1.0 - (1.0 - self.bri_max) * 0.5
-            eff_min = self.BRI_REF_MIN + win * self.bri_min
-            eff_max = self.BRI_REF_MIN + win * bulb_bri_max
+            # Bulbs now have their OWN slider (2026-09 — was a shared strip/bulb control, where
+            # this branch deliberately reduced bulbs at HALF the rate the shared thumb reduced
+            # strips, since physical bulbs read disproportionately dimmer than strips at the same
+            # nominal level). With independent sliders that compensation is no longer needed —
+            # the bulb max thumb now maps straight to bulbs' own ceiling, same as strips do.
+            eff_min = self.BRI_REF_MIN + win * self.bri_min_bulb
+            eff_max = self.BRI_REF_MIN + win * self.bri_max_bulb
             new_v = eff_min + (eff_max - eff_min) * norm
         if new_v <= 0.001:
             return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
@@ -10269,18 +10283,26 @@ class SceneEngine:
         scale = (new_v * 255.0) / m
         return int(r * scale), int(g * scale), int(b * scale), True
 
-    def set_brightness(self, bmin, bmax):
-        """Set the global brightness-window targets and ease the live scalars toward them
-        over BRI_EASE_S. Clamps to [0,1] and keeps the thumbs ≥0.20 apart (server-side
-        defense — the UI enforces it too)."""
+    def set_brightness(self, bmin, bmax, kind="strip"):
+        """Set one device type's brightness-window targets (kind: 'strip' or 'bulb') and ease
+        its live scalars toward them over BRI_EASE_S. Clamps to [0,1] and keeps the thumbs
+        ≥0.20 apart (server-side defense — the UI enforces it too). Split into independent
+        strip/bulb pairs 2026-09 (was one shared pair, one set_brightness call) — a single
+        easing loop still drives both pairs together (see _brightness_ease_loop) so setting
+        one kind doesn't need its own thread; the other pair just eases toward its unchanged
+        target, a no-op."""
         bmin = max(0.0, min(1.0, float(bmin)))
         bmax = max(0.0, min(1.0, float(bmax)))
         if bmax - bmin < 0.20:
             bmax = min(1.0, bmin + 0.20)
             if bmax - bmin < 0.20:       # bmin too high to fit the gap below 1.0
                 bmin = max(0.0, bmax - 0.20)
-        self.bri_min_target = bmin
-        self.bri_max_target = bmax
+        if kind == "bulb":
+            self.bri_min_bulb_target = bmin
+            self.bri_max_bulb_target = bmax
+        else:
+            self.bri_min_strip_target = bmin
+            self.bri_max_strip_target = bmax
         self._start_brightness_ease()
 
     def _start_brightness_ease(self):
@@ -10295,24 +10317,29 @@ class SceneEngine:
         self._bri_thread.start()
 
     def _brightness_ease_loop(self, gen):
-        # Ramp the two scalars to their targets over BRI_EASE_S. Scenes read bri_min/bri_max
-        # live each frame via _bri_apply, so they pick the change up on their own re-push;
-        # _apply_drift_to_scene re-pushes the slow-repaint scenes (location / all) each tick
-        # so they ease smoothly instead of stepping a beat at a time. Own thread + generation
-        # guard so it never fights the drift/glide thread (which owns _drift_thread).
-        start_min, start_max = self.bri_min, self.bri_max
+        # Ramp all four scalars (strip min/max, bulb min/max) to their targets over BRI_EASE_S
+        # together — whichever pair didn't just change simply eases toward its own unchanged
+        # target (a no-op), so one thread/loop covers both sliders. Scenes read bri_min_strip/
+        # bri_max_strip/bri_min_bulb/bri_max_bulb live each frame via _bri_apply, so they pick
+        # the change up on their own re-push; _apply_drift_to_scene re-pushes the slow-repaint
+        # scenes (location / all) each tick so they ease smoothly instead of stepping a beat at
+        # a time. Own thread + generation guard so it never fights the drift/glide thread (which
+        # owns _drift_thread).
+        start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb)
         t0 = time.monotonic()
         while not self._bri_stop.is_set() and self._bri_gen == gen:
             frac = (time.monotonic() - t0) / self.BRI_EASE_S
             if frac >= 1.0:
                 break
-            self.bri_min = start_min + (self.bri_min_target - start_min) * frac
-            self.bri_max = start_max + (self.bri_max_target - start_max) * frac
+            self.bri_min_strip = start[0] + (self.bri_min_strip_target - start[0]) * frac
+            self.bri_max_strip = start[1] + (self.bri_max_strip_target - start[1]) * frac
+            self.bri_min_bulb  = start[2] + (self.bri_min_bulb_target  - start[2]) * frac
+            self.bri_max_bulb  = start[3] + (self.bri_max_bulb_target  - start[3]) * frac
             self._apply_drift_to_scene(from_color_change=False)
             self._bri_stop.wait(self.DRIFT_TICK_S)
         if self._bri_gen == gen and not self._bri_stop.is_set():
-            self.bri_min = self.bri_min_target
-            self.bri_max = self.bri_max_target
+            self.bri_min_strip, self.bri_max_strip = self.bri_min_strip_target, self.bri_max_strip_target
+            self.bri_min_bulb, self.bri_max_bulb = self.bri_min_bulb_target, self.bri_max_bulb_target
             self._apply_drift_to_scene(from_color_change=False)
 
     def set_highlight(self, indices, roll_step=None):
@@ -14335,8 +14362,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
                     "speeds": engine.scene_speeds,
                     "scene_drifts": engine.scene_drifts,
-                    "bri_min": engine.bri_min_target,
-                    "bri_max": engine.bri_max_target,
+                    "bri_min_strip": engine.bri_min_strip_target,
+                    "bri_max_strip": engine.bri_max_strip_target,
+                    "bri_min_bulb": engine.bri_min_bulb_target,
+                    "bri_max_bulb": engine.bri_max_bulb_target,
                     "row_layout": engine.row_layout,
                     "row_variant": engine.row_variant,
                     "grid_cols": engine.grid_cols,
@@ -14704,12 +14733,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
                 # Accept 0..1 floats or 0..100 ints; set_brightness clamps + enforces the gap.
+                # kind picks which slider this call is for — split strip/bulb 2026-09 (was one
+                # shared window); defaults to strip for any older client that omits it.
                 bmin = float(body["min"]); bmax = float(body["max"])
+                kind = "bulb" if body.get("kind") == "bulb" else "strip"
                 if bmin > 1.0 or bmax > 1.0:
                     bmin /= 100.0; bmax /= 100.0
-                engine.set_brightness(bmin, bmax)
-                save_brightness(engine.bri_min_target, engine.bri_max_target)
-                self._json({"bri_min": engine.bri_min_target, "bri_max": engine.bri_max_target})
+                engine.set_brightness(bmin, bmax, kind)
+                save_brightness(engine.bri_min_strip_target, engine.bri_max_strip_target,
+                                 engine.bri_min_bulb_target, engine.bri_max_bulb_target)
+                self._json({"bri_min_strip": engine.bri_min_strip_target,
+                            "bri_max_strip": engine.bri_max_strip_target,
+                            "bri_min_bulb": engine.bri_min_bulb_target,
+                            "bri_max_bulb": engine.bri_max_bulb_target})
             elif self.path == "/rows":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -15024,18 +15060,36 @@ def main():
         engine.set_speed_controls(target_fps=settings.get("target_fps", engine.target_fps))
         if "beat_latency_s" in settings:
             engine.beat_latency = max(0.0, min(0.5, float(settings.get("beat_latency_s", 0.10))))
-        if "bri_min" in settings or "bri_max" in settings:
-            bmin = max(0.0, min(1.0, float(settings.get("bri_min", 0.0))))
-            bmax = max(0.0, min(1.0, float(settings.get("bri_max", 1.0))))
+        # Split strip/bulb brightness (2026-09, was one shared bri_min/bri_max pair). Prefer the
+        # new per-type keys; an old settings.json with only the legacy shared pair seeds BOTH new
+        # pairs from it (same values it already had) so nobody's brightness silently resets on the
+        # first boot after this change.
+        legacy_min = settings.get("bri_min")
+        legacy_max = settings.get("bri_max")
+
+        def _load_bri_pair(min_key, max_key):
+            bmin = float(settings.get(min_key, legacy_min if legacy_min is not None else 0.0))
+            bmax = float(settings.get(max_key, legacy_max if legacy_max is not None else 1.0))
+            bmin = max(0.0, min(1.0, bmin))
+            bmax = max(0.0, min(1.0, bmax))
             if bmax - bmin < 0.20:        # repair an impossible saved window
                 bmax = min(1.0, bmin + 0.20)
-            engine.bri_min = engine.bri_min_target = bmin
-            engine.bri_max = engine.bri_max_target = bmax
+            return bmin, bmax
+
+        if any(k in settings for k in ("bri_min", "bri_max", "bri_min_strip", "bri_max_strip",
+                                        "bri_min_bulb", "bri_max_bulb")):
+            bmin_s, bmax_s = _load_bri_pair("bri_min_strip", "bri_max_strip")
+            bmin_b, bmax_b = _load_bri_pair("bri_min_bulb", "bri_max_bulb")
+            engine.bri_min_strip = engine.bri_min_strip_target = bmin_s
+            engine.bri_max_strip = engine.bri_max_strip_target = bmax_s
+            engine.bri_min_bulb = engine.bri_min_bulb_target = bmin_b
+            engine.bri_max_bulb = engine.bri_max_bulb_target = bmax_b
         if engine.scene_speeds or engine.scene_drifts:
             print(f"[settings] Restored presets: "
                   f"{len(engine.scene_speeds)} speed(s), "
                   f"{len(engine.scene_drifts)} drift(s), "
-                  f"brightness {int(engine.bri_min*100)}–{int(engine.bri_max*100)}%")
+                  f"brightness strip {int(engine.bri_min_strip*100)}-{int(engine.bri_max_strip*100)}% "
+                  f"bulb {int(engine.bri_min_bulb*100)}-{int(engine.bri_max_bulb*100)}%")
     except (TypeError, ValueError) as e:
         print(f"[settings] Ignoring malformed presets: {e}")
 
