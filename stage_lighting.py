@@ -5342,28 +5342,17 @@ class SceneEngine:
     SPEED_CHASE   = [2.0, 1.587, 1.26, 1.0]
     SPEED_CHASE_MIN = [0.30, 0.20, 0.10, 0.0]   # background floor, inversely ∝ speed (slow→ultra)
     # Strip-blob drift multiplier on the base (2.5,5.0) cells/sec range. Briefly compressed the
-    # same way as SPEED_CHASE above (Ultra = old Med) AND shared with Sparkle's strip comet-lines
-    # — but with only 2 levels between a fixed Slow and an Ultra pinned at old-Med, the whole
-    # range collapsed to 0.3->0.5 (1.67x), which measured as barely-perceptible live (tcpdump:
-    # the brightest strip segment moved ~1-3 cells over 1.5s at BOTH Slow and Ultra). Restored to
-    # its original full range, and Sparkle's strip speed is its own separate array again
-    # (SPARKLE_SPD_MULT below) — a shared narrow array can't serve both effects' need for a
-    # clearly-felt Slow..Ultra spread.
+    # same way as SPEED_CHASE above (Ultra = old Med) AND shared with Sparkle's old strip comet-
+    # lines (since replaced, see SPARKLE_ON_BEATS/OFF_BEATS) — but with only 2 levels between a
+    # fixed Slow and an Ultra pinned at old-Med, the whole range collapsed to 0.3->0.5 (1.67x),
+    # which measured as barely-perceptible live (tcpdump: the brightest strip segment moved ~1-3
+    # cells over 1.5s at BOTH Slow and Ultra). Restored to its original full range.
     SPEED_CHASE_STRIP = [0.3, 0.5, 0.85, 1.4]
-    # Slow re-anchored to the OLD Med value (Sparkle's Slow read as much faster than Chase's
-    # Slow); Ultra held fixed and Med/Fast re-spaced geometrically between them (was a flat
-    # halving [12.0,6.0,3.0,1.5]). step_time = tap.beat_seconds * SPEED_SPARKLE[speed] / (n*2), so
-    # SMALLER is faster. Values doubled from their old wall-clock-second form (2026-08: made
-    # beat-scaled) so a ~120bpm beat (0.5s) reproduces the prior feel exactly.
-    # 2026-08-27: halved across the board (user request, "reduce the speed of fireworks and
-    # sparkle by 2x") — larger == slower, so these values doubled from [12.0, 7.56, 4.762, 3.0].
-    SPEED_SPARKLE = [24.0, 15.12, 9.524, 6.0]
-    # Bulb breathing band: how long (seconds) the band pauses at full width — full brightness
-    # held on its interior cells — before its tail starts chasing forward and shrinking it back
-    # down. Without this the band reversed direction the instant it hit hi_len, so a cell was
-    # only ever full-bright for a blink; Chase's dot/tail comet holds its bright head far longer
-    # by comparison. See _sparkle_loop's render_band.
-    SPARKLE_HOLD_S = 0.45
+    # Sparkle (2026-09 ground-up rewrite): beats a slot stays lit / dark, Slow->Ultra. Faster
+    # speeds mean shorter on/off spans, so slots turn over more often — "sparklier." See
+    # _sparkle_loop.
+    SPARKLE_ON_BEATS  = [3.0, 2.0, 1.2, 0.6]
+    SPARKLE_OFF_BEATS = [5.0, 3.2, 2.0, 1.0]
     SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
     SPEED_PULSE   = [64.0, 32.0, 16.0, 8.0]   # 2x'd across the board — was too fast for a breathing scene
@@ -5430,15 +5419,27 @@ class SceneEngine:
     STRIP_REF_MIN  = 0.01
     STRIP_MIN_GAIN = 0.50
     # Completely-dark segments in these scenes breathe gently instead of sitting at true black
-    # (user request 2026-09) — Sparkle/Fireworks leave most segments unlit at any given instant
-    # by design, and total black there reads as dead rather than deliberate. Peaks at
+    # (user request 2026-09) — Sparkle/Fireworks/Chase leave most segments unlit at any given
+    # instant by design, and total black there reads as dead rather than deliberate. Peaks at
     # DARK_BREATHE_PEAK of the CURRENT brightness ceiling (not a flat 255), so it always tracks
-    # wherever the strip/bulb max thumb is set; floors at 0 (never fully replaces true black,
-    # just breathes through it). Runs on a fixed wall-clock period, not tempo, so it still
-    # animates while unlocked/manual. See _bri_apply/_dark_breathe_rgb.
-    DARK_BREATHE_SCENES = frozenset({"pulse", "sparkle", "fireworks"})
+    # wherever the strip/bulb max thumb is set. Runs on a fixed wall-clock period, not tempo, so it
+    # still animates while unlocked/manual. See _bri_apply/_dark_breathe_rgb.
+    #
+    # DARK_BREATHE_FLOOR (2026-09): this ISN'T just cosmetic. Beat Light's flash (_pulse_peak)
+    # deliberately skips pixels whose brightest channel is <=2/255 — real "off" bulbs are stored as
+    # (1,1,1), and boosting that would flash every dark bulb. Before this floor, the breathe's own
+    # cosine dipped to 0 for most of its cycle, so a dark segment only got caught by a beat flash
+    # by coincidence, whenever the breathe's own (beat-unrelated) crest happened to overlap. The
+    # floor guarantees every dark segment always sits just above that exclusion, so the EXISTING
+    # per-beat pulse_blend wire transform (already correct, already active during
+    # chase/sparkle/fireworks) picks it up and flashes it in sync every time, same as any other lit
+    # pixel — no new beat-aware code needed. At DARK_BREATHE_FLOOR fraction of a typical brightness
+    # ceiling this peaks the wire channel around 7-8/255: safely above the mx<=2 cutoff, still
+    # imperceptible at rest.
+    DARK_BREATHE_SCENES = frozenset({"pulse", "sparkle", "fireworks", "chase"})
     DARK_BREATHE_PERIOD_S = 4.0
     DARK_BREATHE_PEAK = 0.50
+    DARK_BREATHE_FLOOR = 0.03
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
     LOCATION_REST_MIN = 0.10
@@ -5630,20 +5631,11 @@ class SceneEngine:
         "disco":       {"kind": "dissolve", "gate_strips": True},
         "fireworks":   {"kind": "bloom"},
         "ocean":       {"kind": "bloom", "gate_strips": True},
-        # Sparkle: EXPERIMENT 2026-08-27 — no entry here at all (falls through to "every unlisted
-        # scene enters by plain fade"), AND _sparkle_loop's own ENTRY_FADE_S strip fade-in is
-        # skipped too (see there) — straight into the live animation with zero rollout treatment.
-        # Prior rounds tried a dissolve gate (bulbs revealed a few at a time into the live band/
-        # comets, like Disco) — the bulb side worked, but the STRIP side still showed "a uniform
-        # soft glow first, then it starts to sparkle" (user report), traced to the strip's own
-        # separate ENTRY_FADE_S fade-in, independent of any bulb gate. Testing "just cut the
-        # rollout entirely" per user request before deciding what (if anything) to add back.
-        # 2026-08-28: briefly removed entirely to isolate the "entry flash" report from a second,
-        # separate "starts at low brightness" report (see sparkle-strips-dark-and-mirror-dark-
-        # rollout memory for the earlier 4 rounds that only tuned this gate's TIMING). Brightness
-        # traced to STRIP_ENTRY_FROM_BLACK's dim-then-2s-rise (now emptied above, unused by any
-        # scene) — restored here unchanged to test whether the gate itself was ever actually the
-        # flash's cause, or whether removing the dim-ease alone was enough.
+        # Sparkle: no entry here at all (falls through to "every unlisted scene enters by plain
+        # fade") — the 2026-09 ground-up rewrite (_sparkle_loop) seeds its shuffle-bag twinkle
+        # with staggered random start offsets instead of a hard cut, so there's no separate
+        # rollout treatment to add back the way earlier band/comet-era experiments needed. See
+        # sparkle-strips-dark-and-mirror-dark-rollout memory for that history (superseded).
         "mirror":      {"kind": "converge", "gate_strips": True},
         "subdivide":   {"kind": "converge", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
@@ -5704,8 +5696,13 @@ class SceneEngine:
     # blindly on a timer. A prolonged loss of lock naturally drags the average down to CHILL with
     # no separate "how long has it been unlocked" timer needed. See _auto_choose_group.
     AUTO_WINDOW_BEATS = 64
-    AUTO_CONF_CHILL_MAX = 0.30   # window average below this -> CHILL
-    AUTO_CONF_SOLID_MAX = 0.60   # below this -> SOLID; at/above -> CRAZY (first decision after a
+    # 2026-09: raised from 0.30/0.60 — tracking got good enough that confidence sat above 0.60
+    # almost all the time, so CHILL had effectively stopped firing. Shifted the whole scheme up:
+    # CHILL now needs genuinely uncertain tracking (<0.70) to fire, and CRAZY only becomes
+    # reachable once tracking is quite confident (>=0.85 first-decision-guaranteed; 0.70-0.85 is
+    # a coin flip between SOLID/CRAZY, giving CRAZY a real chance starting right at ~70%).
+    AUTO_CONF_CHILL_MAX = 0.70   # window average below this -> CHILL
+    AUTO_CONF_SOLID_MAX = 0.85   # below this -> SOLID; at/above -> CRAZY (first decision after a
                                  # song start) or random(SOLID, CRAZY) (every decision after that)
     # How long a gap after the last tap means "that was the final tap of the sequence" (see
     # note_tap_tempo_tap). Well under TapTempo.RESET_AFTER (4.0s, which starts a whole new tap
@@ -10389,12 +10386,17 @@ class SceneEngine:
         DARK_BREATHE_SCENES (see _bri_apply). A smooth 0→1→0 breathe on a fixed wall-clock
         period (not tempo — this must keep animating even unlocked/manual), peaking at
         DARK_BREATHE_PEAK of `eff_max_ceiling` (the CURRENT brightness ceiling for this device
-        type, so it always tracks wherever the strip/bulb max thumb is set) and flooring at 0
-        (never itself fully replaces true black — it breathes THROUGH it). Uses live_color's
-        hue so the glow matches whatever the stage is actually showing."""
+        type, so it always tracks wherever the strip/bulb max thumb is set). Uses live_color's
+        hue so the glow matches whatever the stage is actually showing.
+
+        Floored at DARK_BREATHE_FLOOR rather than 0 (see the constant's comment) so this never
+        dips low enough for Beat Light's _pulse_peak to exclude it — every dark segment stays
+        eligible for the normal per-beat flash the whole time, not just near the breathe's own
+        (beat-unrelated) crest."""
         phase = (time.time() % self.DARK_BREATHE_PERIOD_S) / self.DARK_BREATHE_PERIOD_S
         frac = 0.5 - 0.5 * math.cos(2 * math.pi * phase)   # 0 -> 1 -> 0, smooth
         level = eff_max_ceiling * self.DARK_BREATHE_PEAK * frac
+        level = max(level, eff_max_ceiling * self.DARK_BREATHE_FLOOR)
         if level <= 0.001:
             return 0, 0, 0
         r, g, b = self.live_color
@@ -12093,376 +12095,59 @@ class SceneEngine:
                     self._set_slot(si, int(cr * v), int(cg * v), int(cb * v))
 
     def _sparkle_loop(self, r, g, b):
-        # A "breathing band" of bright cells rolls around the stage: cells brighten to FULL along an
-        # order, and once ~70% of the stage is lit the OLDEST bright cells start dropping back to 30%
-        # while the newest keep turning on — and we STOP dimming once only ~30% remain lit. So the lit
-        # COUNT fluctuates between 30% and 70% of the stage and brightness rides the 30–100% band
-        # (max thumb caps it). On 3–4 rows the order is shuffled (random twinkle); on 1–2
-        # rows it's the interleaved L↔R sweep. cells_per_tick scales the density on a big stage.
-        n = self._n()   # device count — used for speed/density tuning
+        """Ground-up rewrite (2026-09, user request: the old scanning-band + comet-line design
+        read as "too sparse," and asked for "randomly (evenly randomly to not forget some) light
+        up segments... always about 1/4 or more lit"). Every live slot — bulb or strip segment,
+        treated identically, no separate strip "comet" system any more — twinkles independently:
+        on its own random-length on/off cycle, drawing its NEXT on-slot from a shuffle-bag (build
+        a shuffled order over every live slot, consume front-to-back, reshuffle only once the
+        whole bag is exhausted) — the same evenly-random-with-no-repeats pattern Disco/Heartbeat
+        already use (see _disco_loop/_heartbeat_loop) — so every segment gets a turn before any
+        repeat, instead of favoring/forgetting some the way a fixed scan order could.
 
-        # Strip slots are pulled OUT of the stage order and run as their OWN independent band (below),
-        # so each strip breathes its own 1×N sequence from t=0 instead of only lighting when the shared
-        # sweep reaches it.
-        strip_slot_set = {s for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
-
-        # EXPERIMENT 2026-08-27: no fade-in at all (see entry_e_for below) — strip_prev is kept only
-        # to know which slots are strip slots (skip bulb-band priming onto them below).
-        strip_prev = {s: self._strip_raw_buf.get(s, (0, 0, 0, False))[:3]
-                      for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
-        # Per-slot hue jitter — Sparkle was otherwise the exact same single color everywhere (band
-        # and comets alike), which read as flat compared to every other scene. Each slot keeps a
-        # fixed random UNIT direction, scaled live each frame by Color Drift like every other
-        # scene's variance knob — small even at drift 0, up to 3x that at max drift.
-        SPARKLE_HUE_VARIANCE_BASE, SPARKLE_HUE_VARIANCE_MAX = 0.02, 0.06
-        slot_hue_unit = {s: random.uniform(-1.0, 1.0) for s in range(self._n_slots())}
-        # Each individual comet also gets its OWN persistent hue offset (much wider than the
-        # per-slot jitter above), so distinct comets visibly read as different colors rather than
-        # all sharing one identical head_col — see spawn site in render_strip_lines below.
-        SPARKLE_COMET_HUE_VARIANCE = 0.15
-
-        def build_order(flip):
-            # LIVE slots only (see _live_slot_list): an empty cell / excluded segment in the
-            # band's order consumed band length while never lighting — the visible lit fraction
-            # fluctuated with wherever the gaps happened to fall inside the band.
-            live = set(self._live_slot_list())
-            if self._multi_row():
-                order = [i for i in sorted(live) if i not in strip_slot_set]
-                random.shuffle(order)
-                return order
-            # 1–2 row: interleaved back/front sweep using slot indices
-            sr = self._rows_slots()
-            front_s = [s for s in (sr[-1] if sr else []) if s not in strip_slot_set and s in live]
-            back_s  = [s for s in (sr[0]  if len(sr) >= 2 else []) if s not in strip_slot_set and s in live]
-            front_seq = front_s if not flip else front_s[::-1]
-            back_seq  = back_s[::-1] if not flip else back_s
-            order = []
-            for k in range(max(len(front_seq), len(back_seq))):
-                if k < len(back_seq):
-                    order.append(back_seq[k])
-                if k < len(front_seq):
-                    order.append(front_seq[k])
-            return order
-
-        def make_band(order, strip=False):
-            """A breathing-band state over `order`: head/tail are CONTINUOUS floats (not integer
-            steps) so the band's leading and trailing edges both fade smoothly instead of snapping
-            cell-to-cell — "grows and shrinks continuously" in both directions.
-
-            strip=True bands author brightness 0..1 (smoothstep+gamma edges) so the dim edge maps to
-            the strip's 5% floor via _bri_apply — bulb bands keep the 30%/70% lo/hi mix (unchanged)."""
-            L = len(order)
-            if L == 0:
-                return None
-            hi_len = L * 0.70
-            lo_len = max(0.5, L * 0.30)
-            return {"order": order, "L": L, "hi_len": hi_len, "lo_len": lo_len,
-                    "head": 0.0, "tail": 0.0, "brightening": True, "strip": strip, "hold": 0.0}
-
-        # BULBS run the breathing band (strip slots excluded from its order). STRIPS do NOT breathe —
-        # each runs its own pool of short last→first "lines of light" (below), so Sparkle reads
-        # distinct from Chase's drifting blobs.
-        bands = []
-        stage_band = make_band(build_order(False))
-        if stage_band:
-            bands.append(stage_band)
-
-        # Strip "lines of light": multiple SHORT comets per strip, spawned mostly at the LAST
-        # segment (some partway along) and all flying toward segment 1 — the REVERSE of the
-        # Fireworks comet's first-to-last flight — sliding off the start as they arrive. Own
-        # timing (duplicate motion) + shared live_color (one hue), independent of the beat.
-        SPARKLE_LINE_TAIL = 3               # short line: head + 3 gamma-decaying tail cells
-        # Brightness at 1 and 2 segments out from each head, both sides — a graduated 2-ring
-        # taper instead of one flat-factor neighbor, so the head reads as a soft blurred blob
-        # rather than 3 distinct point sources at hard-different brightness levels (user
-        # feedback 2026-08-26: the single-flat-neighbor version "seemed individual").
-        SPARKLE_HEAD_BLUR = [0.55, 0.22]
-        # Concurrent lines per strip. Was doubled from 6 to 12 (2026-08-26) to fix a reported
-        # "dead time" gap, which two rounds of spawn-schedule tuning didn't fix; that gap turned
-        # out to be a per-frame CPU cost / GIL-contention stutter (see the twinkle-loop and
-        # _hue_shift_rgb comments below), not a density shortfall — dialed back to 9 (still up
-        # from the original 6) now that the real fix targets frame cost directly, so the extra
-        # inner-loop work from more concurrent comets doesn't reintroduce the same problem. Nudged
-        # to 10 (2026-08-27) alongside a tighter spawn schedule below — the CPU-cost fix already
-        # in place, plus the confirmed-free 40Hz headroom (see perf-cpu-survey memory), made a
-        # small further bump safe to try.
-        SPARKLE_LINE_MAX  = 10
-        # Comet cell-speed: briefly shared Chase's strip-blob array (SPEED_CHASE_STRIP) so the two
-        # effects' base travel speed matched, but that array got compressed for Chase's own Slow-
-        # Ultra spread to stay felt (see SPEED_CHASE_STRIP) and sharing it left Sparkle just as
-        # barely-perceptible. Back to its own array — TWINKLE below is what should carry the
-        # "reads as its own effect, not just a faster Chase" job now, not a speed match.
-        # 2026-08-27: halved (user request, "reduce the speed of fireworks and sparkle by 2x") —
-        # was [0.5, 1.0, 2.0, 3.5].
-        SPARKLE_SPD_MULT = [0.25, 0.5, 1.0, 1.75]   # cells/sec scale on the (2.5,5.0) base, by speed button
-        #
-        # Twinkle: independent of the comets, each currently-lit segment has a small per-second
-        # chance to go dark for a short random beat — classic string-light "sparkle" texture
-        # layered on top of the moving comet lines, not a replacement for them (see chat request
-        # 2026-07-16: "remove light randomly... while still having a moving light generally
-        # toward the stage"). Never ADDS light to a dark segment, only drops out a lit one.
-        # The dip itself is a SMOOTH ease (TWINKLE_RAMP_S), not a hard cut — a segment fades down,
-        # holds near-dark, fades back up, so it reads as a twinkle rather than a strobe blink.
-        # TWINKLE_RAMP_S must be well ABOVE this strip's actual inter-frame gap (the razer flush
-        # only sends a new frame when the buffer changed, so real spacing runs ~50-140ms even at
-        # a nominal 40Hz cap — measured live via tcpdump) or a single tick's alpha saturates to
-        # 1.0 and the "ease" plays as one hard jump instead of several visible in-between frames.
-        TWINKLE_RATE = 3.0          # ~events/sec per currently-lit segment (more, smaller twinkles)
-        TWINKLE_OFF_S = (0.15, 0.35)   # how long a segment holds near-dark before fading back up
-        TWINKLE_RAMP_S = 0.25           # linear ease duration toward the 0/1 target, each direction
-        now0 = time.monotonic()
-        strip_pools = {}
-        for dev in self._comet_strip_indices:
-            slots_d = self._dev_slot_list(dev)
-            if not slots_d:
-                continue
-            strip_pools[dev] = {"slots": slots_d, "n": len(slots_d), "list": [], "next_spawn": now0,
-                                "twinkle_until": {}, "twinkle_mult": {}}
-        if not bands and not strip_pools:
+        A dark slot is repainted every frame as true black with on=False (never just left stale)
+        so it flows through _bri_apply's DARK_BREATHE_SCENES substitution like every other scene's
+        dark cells — see DARK_BREATHE_FLOOR for why that also makes it flash with Beat Light."""
+        live = self._live_slot_list()
+        if not live:
             return
 
-        # Prime every BULB band slot to the floor for a clean base from frame one (unchanged). Strip
-        # slots are skipped — they fade in from strip_prev inside render_band instead.
-        r0, g0, b0 = self.live_color
-        for band in bands:
-            for i in band["order"]:
-                if i in strip_prev:
-                    continue
-                self._set_slot(i, max(1, int(r0 * 0.30)), max(1, int(g0 * 0.30)), max(1, int(b0 * 0.30)))
+        # Aim a bit above the requested "~1/4 or more" so ordinary random variance rarely dips
+        # below 25%.
+        TARGET_LIT_FRAC = 0.30
+        target_lit = max(1, round(len(live) * TARGET_LIT_FRAC))
 
-        EDGE_W = max(1.0, self._density(n) * 1.5)   # cells over which each edge fades — scales with density
+        # Per-slot hue jitter — same trick Chase uses, so Sparkle doesn't read as one flat color
+        # everywhere.
+        SPARKLE_HUE_VARIANCE_BASE, SPARKLE_HUE_VARIANCE_MAX = 0.02, 0.06
+        slot_hue_unit = {s: random.uniform(-1.0, 1.0) for s in live}
 
-        def render_band(band, rate, dt, hi, lo):
-            # Advance the band (grow the head while brightening, then shrink from the tail once it
-            # hits hi_len, forever) and repaint every cell in `order` each frame — cheap now that
-            # razer streaming makes per-segment repaint free. A cell's brightness is a smooth function
-            # of its distance to the NEAREST edge (soft ramp within EDGE_W cells of either the tail or
-            # the head), so both the growing and shrinking edges fade continuously instead of popping.
-            if band["brightening"]:
-                band["head"] += rate * dt
-                if band["head"] - band["tail"] >= band["hi_len"]:
-                    band["brightening"] = False
-                    band["hold"] = self.SPARKLE_HOLD_S
-            elif band["hold"] > 0.0:
-                # Pause at full width — head/tail both fixed — so the interior cells actually
-                # sit at hi (not mid-fade) for a beat instead of the tail chasing forward the
-                # instant hi_len is reached.
-                band["hold"] -= dt
-            else:
-                band["tail"] += rate * dt
-                if band["head"] - band["tail"] <= band["lo_len"]:
-                    band["brightening"] = True
-            L = band["L"]
-            tail_pos = band["tail"] % L
-            lit_len = band["head"] - band["tail"]
-            # Clamp the edge taper to at most 40% of the band's own width: on a smaller stage
-            # EDGE_W (scales with density, not band size) could equal or exceed half of lit_len,
-            # leaving every cell mid-taper with none ever reaching a flat hi plateau — no cell
-            # ever actually hit true max brightness even at the band's fullest (user feedback
-            # 2026-08-27: "need spots with max brightness"). This guarantees a real flat-hi
-            # interior once the band is near full width, same taper width otherwise.
-            edge_w = max(1.0, min(EDGE_W, lit_len * 0.4))
-            for ci, slot in enumerate(band["order"]):
-                d = (ci - tail_pos) % L
-                if d > lit_len:
-                    col = lo
-                else:
-                    edge = min(d, lit_len - d, edge_w) / edge_w
-                    edge = max(0.0, min(1.0, edge))
-                    col = (int(lo[0] + (hi[0] - lo[0]) * edge),
-                           int(lo[1] + (hi[1] - lo[1]) * edge),
-                           int(lo[2] + (hi[2] - lo[2]) * edge))
-                col = self._hue_shift_rgb(*col, slot_hue_unit.get(slot, 0.0) * hue_variance)
-                self._set_slot(slot, *col)
+        # Shuffle-bag over every live slot: consume front-to-back via `pos`, reshuffle only once
+        # fully exhausted — guarantees every slot is drawn once before any repeat.
+        order = list(live)
+        random.shuffle(order)
+        pos = 0
 
-        def render_strip_lines(pool, tm, dt, cells_lo, cells_hi, spawn_rate, head_col):
-            # Short comets flowing last→first: spawn mostly at the LAST segment (some partway
-            # along), fly toward segment 1, slide off the start. One shared hue, short gamma
-            # tail, TRUE-black gaps.
-            n_s = pool["n"]
-            slots_d = pool["slots"]
-            # Density doubled (user request 2026-08-26: "double as many sparkles"). The schedule
-            # keeps a PROACTIVE floor of concurrent comets — not just a reactive refill once the
-            # strip already went fully empty — since even briefly touching zero read as "runs,
-            # stops, runs again" rather than continuous (follow-up user report, same date): once
-            # the count drops below MIN_CONCURRENT, force the next spawn to happen now instead of
-            # waiting out the schedule, so the strip never gets close to empty in the first place.
-            # Floor raised close to the ceiling (2026-08-27: user report of swinging between 0-1
-            # and ~10 lit segments moment to moment) — was SPARKLE_LINE_MAX//3 (~3 of 9), a wide
-            # enough gap that a lull between forced-refill spawns could still read as "empty."
-            # SPARKLE_LINE_MAX - 3 keeps comet count mostly steady while leaving a little natural
-            # variance (per "can have some variance, but not tons"), rather than a hard constant.
-            spawn_rate2 = spawn_rate * 2.0
-            mean_interval = 1.0 / max(0.1, spawn_rate2)
-            # 2026-08-27: dropped back down from max(2, SPARKLE_LINE_MAX - 3) (=7 of 10) to a small
-            # constant. That high floor was reinstated the SAME session it was root-caused as
-            # masking the speed knob's spawn-cadence cue (see the still-true reasoning kept below)
-            # — it fixed a full-dark-gap complaint by forcing the list to sit near SPARKLE_LINE_MAX
-            # almost all the time regardless of chosen speed, at Slow as much as Ultra, which
-            # swamped exactly the cadence difference the comment above says it was trying not to
-            # mask (user report 2026-08-27: "does sparkle scale with speed? It used to scale
-            # better"). The full-dark case this floor was really guarding against is now covered
-            # properly and independently by the per-frame visible-lit-segment top-up further below
-            # (which checks ACTUAL lit segments, not raw list length, and only tops up when truly
-            # needed) — so this floor no longer has to double as that safety net and can go back to
-            # just being a light backstop, letting natural spawn_rate (genuinely speed-scaled)
-            # decide typical concurrent count instead of pinning it near the ceiling at every speed.
-            MIN_CONCURRENT = 2
-            if len(pool["list"]) < MIN_CONCURRENT:
-                # Accelerate refill once below the anti-gap floor, but scale the acceleration by
-                # the CURRENT speed's own mean_interval rather than forcing an unconditional
-                # immediate spawn (next_spawn = tm) — that unconditional force ignored spawn_rate/
-                # mult entirely, and since MIN_CONCURRENT sits close to SPARKLE_LINE_MAX, the count
-                # dips below it on almost every frame regardless of chosen speed, so every speed
-                # preset ended up spawning at the same near-instant cadence. Root-caused 2026-08-27
-                # after a user report that Sparkle's speed knob "doesn't seem to do anything" — this
-                # is why: the travel-speed scaling (cells_lo/hi below) was real, but spawn CADENCE,
-                # the dominant visual cue, was fully masked by this floor at every setting.
-                pool["next_spawn"] = min(pool["next_spawn"], tm + mean_interval * 0.3)
-            while pool["next_spawn"] <= tm and len(pool["list"]) < SPARKLE_LINE_MAX:
-                if random.random() < 0.65:
-                    pos = float(n_s - 1)                                        # the far end
-                else:
-                    pos = random.uniform(0.25 * (n_s - 1), 0.75 * (n_s - 1))    # partway along
-                # Bounded-uniform interval (not exponential — memoryless expovariate's own long
-                # tail was exactly what produced the occasional multi-second dark gap with nothing
-                # lit at all) so spawns land more evenly over time while staying randomized.
-                # Tightened from (0.5, 1.5) to (0.8, 1.2) (2026-08-27) — the wider spread let
-                # several spawns cluster close together in time (a visible burst of ~10) followed
-                # by a matching lull (0-1) even with the MIN_CONCURRENT floor above; a narrower
-                # spread keeps arrivals more evenly paced while still not perfectly metronomic.
-                pool["next_spawn"] = tm + random.uniform(0.8, 1.2) * mean_interval
-                pool["list"].append({"pos": pos, "dir": -1,   # toward segment 1
-                                     "speed": random.uniform(cells_lo, cells_hi),
-                                     "hue_ofs": random.uniform(-1.0, 1.0)})
-            alive = []
-            for c in pool["list"]:
-                c["pos"] += c["dir"] * c["speed"] * dt
-                # cull once the whole tail has slid off the start of the strip
-                if c["pos"] >= -(SPARKLE_LINE_TAIL + 1):
-                    alive.append(c)
-            pool["list"] = alive
-            seg_val = [0.0] * n_s
-            seg_hue = [0.0] * n_s   # which comet's own hue_ofs currently owns this segment
-            # Track which segments actually got lit this frame — lets the twinkle bookkeeping
-            # below scan only THESE (plus any segment it's still mid-decay on), instead of every
-            # segment on the whole strip every frame regardless of comet count (see its own
-            # comment: that O(strip-length) unconditional scan was a real, measured contributor
-            # to per-frame CPU cost that could push a frame over budget under load, producing a
-            # visible freeze-then-jump stutter — root-caused 2026-08-26 after two spawn-scheduling
-            # fixes failed to solve the reported "runs, stops, runs again").
-            lit_segs = set()
+        def draw_slot():
+            nonlocal pos
+            if pos >= len(order):
+                random.shuffle(order)
+                pos = 0
+            s = order[pos]
+            pos += 1
+            return s
 
-            def light_comet(c):
-                """Splat one comet's head+tail into seg_val/seg_hue and record which segments it
-                lit. Pulled out of the loop below so the visible-floor top-up further down can
-                light a freshly forced-spawned comet immediately, in THIS frame, instead of
-                appending it to pool["list"] and waiting a frame for the normal loop to reach it."""
-                for k in range(SPARKLE_LINE_TAIL + 1):
-                    p = c["pos"] - c["dir"] * k          # tail trails behind, toward the end it came from
-                    factor = (1.0 - k / (SPARKLE_LINE_TAIL + 1)) ** 1.6
-                    if k == 0:
-                        # Head cell: snap to its nearest segment at full factor instead of
-                        # splitting by fractional position like the tail below. Splitting by
-                        # frac means a segment only ever reaches v=1.0 at the literal instant
-                        # the comet's continuous position crosses that integer cell — at higher
-                        # speeds the per-frame step can skip right past that instant, so no
-                        # segment ever visibly hits full/max brightness (see Chase's strip blob,
-                        # which guarantees this via a whole flat-top plateau, not a single point).
-                        s = int(round(p))
-                        if 0 <= s < n_s and factor > seg_val[s]:
-                            seg_val[s] = factor
-                            seg_hue[s] = c["hue_ofs"]
-                            lit_segs.add(s)
-                        # Graduated blur flanking the head (same color, tapering brightness) —
-                        # widens the head from one hard-edged bright segment into a soft 5-wide
-                        # blob (2 rings each side) instead of a flat single-step neighbor, which
-                        # read as separate individual dots rather than one blurred spot (user
-                        # feedback 2026-08-26).
-                        for ring, bf in enumerate(SPARKLE_HEAD_BLUR, start=1):
-                            for ns in (s - ring, s + ring):
-                                if 0 <= ns < n_s and bf > seg_val[ns]:
-                                    seg_val[ns] = bf
-                                    seg_hue[ns] = c["hue_ofs"]
-                                    lit_segs.add(ns)
-                        continue
-                    s0 = math.floor(p)
-                    frac = p - s0
-                    for s, w in ((int(s0), 1.0 - frac), (int(s0) + 1, frac)):
-                        if 0 <= s < n_s:
-                            val = factor * w
-                            if val > seg_val[s]:
-                                seg_val[s] = val
-                                seg_hue[s] = c["hue_ofs"]
-                                lit_segs.add(s)
-
-            for c in pool["list"]:
-                light_comet(c)
-
-            # Visible-light floor (user request 2026-08-27: "always at least like 2" segments lit
-            # per strip). MIN_CONCURRENT above only floors pool["list"]'s raw COUNT, not how many
-            # segments are actually lit right now — a comet's whole tail can already have slid
-            # past segment 0 (invisible) while it still counts toward that floor because it hasn't
-            # crossed the cull margin yet, and the far-end-biased spawn point means a freshly
-            # spawned comet can also take a moment to actually reach a lit position. Top up with
-            # one-off comets spawned at a RANDOM position already inside the visible strip (not at
-            # the far edge, which would cost more travel time before it lit anything) and light
-            # them into this same frame, until at least 2 segments (or the whole strip, if shorter
-            # than that) are lit. Capped so a strip with e.g. 1 segment can't spin forever.
-            min_lit = min(2, n_s)
-            while len(lit_segs) < min_lit and len(pool["list"]) < SPARKLE_LINE_MAX * 2:
-                c = {"pos": random.uniform(0, n_s - 1), "dir": -1,
-                     "speed": random.uniform(cells_lo, cells_hi), "hue_ofs": random.uniform(-1.0, 1.0)}
-                pool["list"].append(c)
-                light_comet(c)
-
-            def entry_e_for(slot):
-                # EXPERIMENT 2026-08-27: always fully "revealed" — no strip fade-in at all, so
-                # comets and the true-black background both render live from frame one (user
-                # report: the fade-in read as "a uniform soft glow first, then it starts to
-                # sparkle" ahead of the rest of the rollout). See SCENE_ROLLOUT's sparkle comment.
-                return 1.0
-            # fade-in). Only ever DROPS a currently-lit segment to dark for a short random beat —
-            # never lights one that the comets didn't already light — so the comet lines are
-            # still exactly what's moving, this just randomly blanks bits of them in transit.
-            twinkle_until = pool["twinkle_until"]
-            twinkle_mult = pool["twinkle_mult"]
-            alpha = min(1.0, dt / TWINKLE_RAMP_S) if dt > 0 else 1.0
-            # Only segments actually lit this frame, plus any still winding down a PRIOR twinkle
-            # dip (tracked in these two dicts) or still mid-entry-fade, need bookkeeping — was an
-            # unconditional range(n_s) scan every frame regardless of how many segments were lit.
-            twinkle_candidates = lit_segs | twinkle_until.keys() | twinkle_mult.keys()
-            for seg_i in twinkle_candidates:
-                if seg_val[seg_i] <= 0.001 or entry_e_for(slots_d[seg_i]) < 1.0:
-                    twinkle_until.pop(seg_i, None)
-                    twinkle_mult.pop(seg_i, None)
-                    continue
-                until = twinkle_until.get(seg_i)
-                if until is not None and tm >= until:
-                    del twinkle_until[seg_i]
-                    until = None
-                if until is None and random.random() < TWINKLE_RATE * dt:
-                    until = tm + random.uniform(*TWINKLE_OFF_S)
-                    twinkle_until[seg_i] = until
-                target = 0.0 if until is not None else 1.0
-                cur = twinkle_mult.get(seg_i, 1.0) + (target - twinkle_mult.get(seg_i, 1.0)) * alpha
-                twinkle_mult[seg_i] = cur
-                seg_val[seg_i] *= cur
-            for seg_i, slot in enumerate(slots_d):
-                v = seg_val[seg_i]
-                e = entry_e_for(slot)
-                if v <= 0.001:
-                    # No comet over this segment — true black gap (this segment's own entry-fade
-                    # formula below already eases smoothly from its prior color down to black as
-                    # e -> 1.0, so there's no pop once fully revealed; see f below).
-                    pr, pg, pb = strip_prev.get(slot, (0, 0, 0))   # fade the dark background in from its prior color
-                    f = 1.0 - (e * e * (3 - 2 * e))
-                    self._set_slot(slot, int(pr * f), int(pg * f), int(pb * f))
-                else:
-                    total_ofs = slot_hue_unit.get(slot, 0.0) * hue_variance + seg_hue[seg_i] * SPARKLE_COMET_HUE_VARIANCE
-                    cr, cg, cb = self._hue_shift_rgb(int(head_col[0] * v), int(head_col[1] * v),
-                                                      int(head_col[2] * v), total_ofs)
-                    self._set_slot(slot, cr, cg, cb)
+        lit = set()
+        off_at = {}   # slot -> monotonic time it's next due to turn off (only tracked while lit)
+        now0 = time.monotonic()
+        # Seed roughly `target_lit` slots already on at start, staggered, so the scene doesn't
+        # visibly "ramp up" from empty over the first several seconds.
+        tries = 0
+        while len(lit) < target_lit and tries < len(order):
+            s = draw_slot()
+            tries += 1
+            lit.add(s)
+            off_at[s] = now0 + random.uniform(0.0, 1.0)
 
         prev_t = time.time()
         while not self._tls.stop.is_set() and self._is_current():
@@ -12470,26 +12155,42 @@ class SceneEngine:
             r, g, b = self._live_color_eased()
             m = max(r, g, b) or 1
             hs = 255.0 / m
-            full = (r * hs, g * hs, b * hs)   # value-maxed live color, same trick chase's dot_rgb() uses
-            hi = (max(1, int(full[0])), max(1, int(full[1])), max(1, int(full[2])))          # bright: 100%
-            lo = (max(1, int(full[0] * 0.30)), max(1, int(full[1] * 0.30)), max(1, int(full[2] * 0.30)))  # dim: 30%
-            head_col = full   # value-maxed shared line color
+            hi = (max(1, int(r * hs)), max(1, int(g * hs)), max(1, int(b * hs)))   # value-maxed, full bright
+
             speed = self.scene_speeds.get('sparkle', 1)
-            step_time = self.tap.beat_seconds * self.SPEED_SPARKLE[speed] / (max(1, n) * 2)
-            rate = 1.0 / step_time   # cells/sec the band's active edge advances
-            mult = SPARKLE_SPD_MULT[speed]
-            cells_lo, cells_hi = 2.5 * mult, 5.0 * mult
-            # comets/sec per strip = `mult` comets per beat — tempo-relative instead of a fixed
-            # real-time rate, so spawn density breathes with the music like the rest of the scene.
-            spawn_rate = mult / max(0.05, self.tap.beat_seconds)
+            beat_s = max(0.05, self.tap.beat_seconds)
+            on_span = beat_s * self.SPARKLE_ON_BEATS[speed]
+
             now = time.time()
             dt = now - prev_t
             prev_t = now
-            for band in bands:
-                render_band(band, rate, dt, hi, lo)
             tm = time.monotonic()
-            for pool in strip_pools.values():
-                render_strip_lines(pool, tm, dt, cells_lo, cells_hi, spawn_rate, head_col)
+
+            # Turn off anything whose on-span expired.
+            for s in [s for s, t in off_at.items() if t <= tm]:
+                lit.discard(s)
+                del off_at[s]
+
+            # Backfill toward the target from the shuffle-bag — covers both the slots that just
+            # turned off above and the startup ramp. Pulling a FRESH slot (not necessarily the
+            # one that just went dark) is what keeps this evenly random rather than a fixed
+            # per-slot duty cycle.
+            tries = 0
+            while len(lit) < target_lit and tries < len(order):
+                s = draw_slot()
+                tries += 1
+                if s in lit:
+                    continue
+                lit.add(s)
+                off_at[s] = tm + random.uniform(0.7, 1.3) * on_span
+
+            for s in live:
+                if s in lit:
+                    col = self._hue_shift_rgb(*hi, slot_hue_unit.get(s, 0.0) * hue_variance)
+                    self._set_slot(s, *col)
+                else:
+                    self._set_slot(s, 0, 0, 0, on=False)
+
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod

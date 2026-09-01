@@ -1807,11 +1807,14 @@
       <button onclick="mappingDontUse()">Don't use this light</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
-    <!-- All 4 controls in one bottom toolbar -->
+    <!-- All controls in one bottom toolbar -->
     <div class="mapping-footer">
       <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
       <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
       <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
+      <!-- Moved here from the main screen's view-row 2026-09 — only needed while mapping/checking
+           reception, no reason to spend main-screen space on it permanently. -->
+      <button id="signals-btn" class="map-footer-btn" onclick="openSignalModal()">SNR</button>
       <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
       <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
       <button class="map-footer-btn map-footer-cancel" onclick="mappingCancel()">Cancel</button>
@@ -1940,9 +1943,6 @@
               ontouchcancel="mapHoldEnd(event)">
         Map
         <div class="map-btn-fill" id="map-btn-fill"></div>
-      </button>
-      <button id="signals-btn" class="map-btn signals-btn" onclick="openSignalModal()">
-        SNR
       </button>
       <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which chill/solid/crazy scenes Auto Scene is allowed to use">★ Favorites</button>
     </div>
