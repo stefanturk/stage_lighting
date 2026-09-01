@@ -829,6 +829,17 @@ AUDIO_SNARE_ENABLED = True     # kill switch. The snare work is the only thing i
                                # was added after real time was won back, so it stays switchable:
                                # A/B-ing it on the same box under the same audio is the only
                                # honest way to attribute a change in the AUDIO-CLOCK figure.
+AUDIO_SNARE_RESET_TOL = 0.05   # a beat-to-beat period change bigger than this fraction is a real
+                               # tempo change, not the ordinary phase re-anchor the accumulator's
+                               # rotate() is built to absorb — it wipes the accumulator instead of
+                               # rotating it. Found live 2026-09: without this, evidence from a
+                               # completely different prior tempo survived an unlock/relock (only
+                               # a genuine silence-triggered reset_on_silence ever cleared it) and
+                               # produced a confident-looking (period, slot) within ~2s of a fresh
+                               # lock — far sooner than AUDIO_SNARE_MIN_BEATS should ever allow.
+                               # 5% is comfortably above the PLL's own continuous hint-pull jitter
+                               # (a fraction of a percent per poll) and comfortably below even the
+                               # smallest real tempo change worth caring about.
 AUDIO_SNARE_DECAY = 0.99       # per-beat decay of the slot accumulator — ~50 beats of memory
 AUDIO_SNARE_AGREE = 12         # consecutive agreeing estimates before the reported period or
                                # slot changes — about five seconds at 140 BPM. Same idea, and the
@@ -3413,13 +3424,31 @@ class _AudioCaptureWorker:
                 if (AUDIO_SNARE_ENABLED and pll.locked and pll.period
                         and pll.phase is not None):
                     if snare_grid != (pll.phase, pll.period):
+                        old_period = snare_grid[1] if snare_grid is not None else None
+                        # A genuine TEMPO change (not just a phase re-anchor at the same period)
+                        # invalidates the accumulator outright: its residue-mod-8 slots are each
+                        # "the average strength of onsets at this beat-count offset", and once the
+                        # beat's own duration changes, offset i no longer means the same absolute
+                        # timing it did before — rotate() (below) only corrects a PHASE shift, it
+                        # cannot fix this. Found live 2026-09: a confident-looking (period=8) read
+                        # appeared within ~2s of a fresh lock, far faster than AUDIO_SNARE_MIN_BEATS
+                        # should allow, because a PRIOR lock at a very different BPM (~127 vs ~101)
+                        # had left real (now-irrelevant) evidence sitting in the accumulator —
+                        # ordinary lock loss/reacquisition never called snare.reset(), only a
+                        # genuine silence-triggered reset_on_silence did.
+                        if (old_period and pll.period
+                                and abs(pll.period / old_period - 1.0) > AUDIO_SNARE_RESET_TOL):
+                            snare.reset()
+                            snare_beat_i = 0
+                            snare_next_beat = None
                         if snare_next_beat is None:
                             snare_next_beat = pll.phase + math.ceil(
                                 (t_now - pll.phase) / pll.period) * pll.period
                         else:
-                            # The PLL re-anchored. Keep the accumulated evidence and rotate it by
-                            # however many whole beats the grid moved — throwing away ~50 beats of
-                            # history on every re-anchor would mean never settling on anything.
+                            # The PLL re-anchored at (near enough) the SAME period. Keep the
+                            # accumulated evidence and rotate it by however many whole beats the
+                            # grid moved — throwing away ~50 beats of history on every re-anchor
+                            # would mean never settling on anything.
                             shifted = pll.phase + round(
                                 (snare_next_beat - pll.phase) / pll.period) * pll.period
                             moved = round((shifted - snare_next_beat) / pll.period)
