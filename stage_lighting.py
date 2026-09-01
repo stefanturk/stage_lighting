@@ -9208,7 +9208,10 @@ class SceneEngine:
         # (its steady-state slew is already 0 via SLEW_SCENES exclusion); just skip the entry fade too.
         # Off itself also skips the entry fade (2026-08-27 user request: Off should cut the strips
         # dark instantly, exactly like All, not spend STRIP_ENTRY_FADE_S/2s easing down to black).
-        self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off"))
+        # Chase and Sparkle skip it too (2026-09 user request: both scenes' own twinkle/chase
+        # machinery already eases things in on its own terms — this generic 2s window on top of
+        # that just read as an unwanted slow "rollout" before the real animation kicked in).
+        self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off", "chase", "sparkle"))
                                     else time.monotonic() + self.STRIP_ENTRY_FADE_S)
         # Mirror/Subdivide ease in from a DIMMED version of the leftover color, not full black —
         # see STRIP_ENTRY_FROM_BLACK's comment for why a flat leftover color needed dimming down
