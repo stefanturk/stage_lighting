@@ -503,7 +503,7 @@
       gap: 3px;
     }
     .pst, .prt {
-      padding: 6px 5px;
+      padding: 12px 5px;   /* twice the old 6px vertical padding — 2026-09 request */
       border-radius: 8px;
       font-size: 6px;
       font-weight: 700;
@@ -871,7 +871,7 @@
       gap: 3px;
     }
     .spd {
-      padding: 6px 5px;
+      padding: 12px 5px;   /* twice the old 6px vertical padding — 2026-09 request */
       border-radius: 8px;
       font-size: 6px;
       font-weight: 700;
@@ -3779,7 +3779,9 @@
   // Musical bar-count between flashes at each rate (slower rate = more bars between flashes).
   // Renamed to note-duration wording 2026-09 (was '4 Bars'/'2 Bars'/'1 Bar'/'Half Bar') — the
   // VALUES (PULSE_RATE_VALUES above) and their musical meaning are unchanged, only these labels.
-  const PULSE_RATE_LABELS = ['2 Bars', 'Full Note', 'Half Note', 'Quarter Note'];
+  // Two lines each (rendered via innerHTML with a <br>, see buildPulseRateBtns) so the word pair
+  // reads clearly in the button's narrow width, now that the buttons are taller — 2026-09 request.
+  const PULSE_RATE_LABELS = ['Two<br>Bars', 'Full<br>Note', 'Half<br>Note', 'Quarter<br>Note'];
   let pulseRate = 1;   // mirrors the server's pulse_rate
 
   function buildPulseRateBtns() {
@@ -3789,7 +3791,7 @@
       const el = document.createElement('div');
       el.className = 'prt';
       el.dataset.rate = String(rate);
-      el.textContent = PULSE_RATE_LABELS[i];
+      el.innerHTML = PULSE_RATE_LABELS[i];   // two-line label (contains a <br>), see its declaration
       el.onclick = () => setPulseRate(rate);
       container.appendChild(el);
     });
