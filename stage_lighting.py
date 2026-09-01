@@ -12097,13 +12097,19 @@ class SceneEngine:
     def _sparkle_loop(self, r, g, b):
         """Ground-up rewrite (2026-09, user request: the old scanning-band + comet-line design
         read as "too sparse," and asked for "randomly (evenly randomly to not forget some) light
-        up segments... always about 1/4 or more lit"). Every live slot — bulb or strip segment,
-        treated identically, no separate strip "comet" system any more — twinkles independently:
-        on its own random-length on/off cycle, drawing its NEXT on-slot from a shuffle-bag (build
-        a shuffled order over every live slot, consume front-to-back, reshuffle only once the
-        whole bag is exhausted) — the same evenly-random-with-no-repeats pattern Disco/Heartbeat
-        already use (see _disco_loop/_heartbeat_loop) — so every segment gets a turn before any
-        repeat, instead of favoring/forgetting some the way a fixed scan order could.
+        up segments... always about 1/4 or more lit"). Every live slot twinkles independently: on
+        its own random-length on/off cycle, drawing its NEXT on-slot from a shuffle-bag (build a
+        shuffled order, consume front-to-back, reshuffle only once the whole bag is exhausted) —
+        the same evenly-random-with-no-repeats pattern Disco/Heartbeat already use (see
+        _disco_loop/_heartbeat_loop) — so every segment gets a turn before any repeat, instead of
+        favoring/forgetting some the way a fixed scan order could.
+
+        BULBS and STRIPS run as two entirely separate pools (own shuffle-bag, own lit-count
+        target, own timers) — same split Chase uses (see _chase_loop's tracks/strip_blobs
+        separation) — so neither ever waits its turn behind the other. A combined single pool
+        (the first version of this rewrite) visibly favored whichever group had more slots — a
+        strip with dozens of segments dominates the shared bag, so a handful of bulbs went long
+        stretches with nothing to do, reading as bulbs "pausing" (user report 2026-09).
 
         A dark slot is repainted every frame as true black with on=False (never just left stale)
         so it flows through _bri_apply's DARK_BREATHE_SCENES substitution like every other scene's
@@ -12111,45 +12117,71 @@ class SceneEngine:
         live = self._live_slot_list()
         if not live:
             return
-
-        # Aim a bit above the requested "~1/4 or more" so ordinary random variance rarely dips
-        # below 25%.
-        TARGET_LIT_FRAC = 0.30
-        target_lit = max(1, round(len(live) * TARGET_LIT_FRAC))
+        if self._slots:
+            bulb_slots = [s for s in live if self._slots[s][0] not in self._strip_indices]
+            strip_slots = [s for s in live if self._slots[s][0] in self._strip_indices]
+        else:
+            bulb_slots, strip_slots = live, []
 
         # Per-slot hue jitter — same trick Chase uses, so Sparkle doesn't read as one flat color
         # everywhere.
         SPARKLE_HUE_VARIANCE_BASE, SPARKLE_HUE_VARIANCE_MAX = 0.02, 0.06
         slot_hue_unit = {s: random.uniform(-1.0, 1.0) for s in live}
+        # Aim a bit above the requested "~1/4 or more" so ordinary random variance rarely dips
+        # below 25%.
+        TARGET_LIT_FRAC = 0.30
 
-        # Shuffle-bag over every live slot: consume front-to-back via `pos`, reshuffle only once
-        # fully exhausted — guarantees every slot is drawn once before any repeat.
-        order = list(live)
-        random.shuffle(order)
-        pos = 0
+        def make_pool(slots):
+            """One independent twinkle pool: its own shuffle-bag, own lit set, own per-slot
+            off-timers. See the docstring above for why bulbs and strips each get their own."""
+            if not slots:
+                return None
+            pool = {"slots": slots, "target": max(1, round(len(slots) * TARGET_LIT_FRAC)),
+                    "order": list(slots), "pos": 0, "lit": set(), "off_at": {}}
+            random.shuffle(pool["order"])
+            return pool
 
-        def draw_slot():
-            nonlocal pos
-            if pos >= len(order):
-                random.shuffle(order)
-                pos = 0
-            s = order[pos]
-            pos += 1
+        def draw_slot(pool):
+            if pool["pos"] >= len(pool["order"]):
+                random.shuffle(pool["order"])
+                pool["pos"] = 0
+            s = pool["order"][pool["pos"]]
+            pool["pos"] += 1
             return s
 
-        lit = set()
-        off_at = {}   # slot -> monotonic time it's next due to turn off (only tracked while lit)
-        now0 = time.monotonic()
-        # Seed roughly `target_lit` slots already on at start, staggered, so the scene doesn't
-        # visibly "ramp up" from empty over the first several seconds.
-        tries = 0
-        while len(lit) < target_lit and tries < len(order):
-            s = draw_slot()
-            tries += 1
-            lit.add(s)
-            off_at[s] = now0 + random.uniform(0.0, 1.0)
+        def seed_pool(pool, now0):
+            # Start roughly at target, staggered, so the pool doesn't visibly "ramp up" from
+            # empty over the first several seconds.
+            tries = 0
+            while len(pool["lit"]) < pool["target"] and tries < len(pool["order"]):
+                s = draw_slot(pool)
+                tries += 1
+                pool["lit"].add(s)
+                pool["off_at"][s] = now0 + random.uniform(0.0, 1.0)
 
-        prev_t = time.time()
+        def step_pool(pool, on_span, tm):
+            off_at = pool["off_at"]
+            lit = pool["lit"]
+            for s in [s for s, t in off_at.items() if t <= tm]:
+                lit.discard(s)
+                del off_at[s]
+            # Backfill toward the target from this pool's OWN shuffle-bag. Pulling a fresh slot
+            # (not necessarily the one that just went dark) is what keeps this evenly random
+            # rather than a fixed per-slot duty cycle.
+            tries = 0
+            while len(lit) < pool["target"] and tries < len(pool["order"]):
+                s = draw_slot(pool)
+                tries += 1
+                if s in lit:
+                    continue
+                lit.add(s)
+                off_at[s] = tm + random.uniform(0.7, 1.3) * on_span
+
+        pools = [p for p in (make_pool(bulb_slots), make_pool(strip_slots)) if p]
+        now0 = time.monotonic()
+        for pool in pools:
+            seed_pool(pool, now0)
+
         while not self._tls.stop.is_set() and self._is_current():
             hue_variance = SPARKLE_HUE_VARIANCE_BASE + self.drift_amount * (SPARKLE_HUE_VARIANCE_MAX - SPARKLE_HUE_VARIANCE_BASE)
             r, g, b = self._live_color_eased()
@@ -12160,36 +12192,16 @@ class SceneEngine:
             speed = self.scene_speeds.get('sparkle', 1)
             beat_s = max(0.05, self.tap.beat_seconds)
             on_span = beat_s * self.SPARKLE_ON_BEATS[speed]
-
-            now = time.time()
-            dt = now - prev_t
-            prev_t = now
             tm = time.monotonic()
 
-            # Turn off anything whose on-span expired.
-            for s in [s for s, t in off_at.items() if t <= tm]:
-                lit.discard(s)
-                del off_at[s]
-
-            # Backfill toward the target from the shuffle-bag — covers both the slots that just
-            # turned off above and the startup ramp. Pulling a FRESH slot (not necessarily the
-            # one that just went dark) is what keeps this evenly random rather than a fixed
-            # per-slot duty cycle.
-            tries = 0
-            while len(lit) < target_lit and tries < len(order):
-                s = draw_slot()
-                tries += 1
-                if s in lit:
-                    continue
-                lit.add(s)
-                off_at[s] = tm + random.uniform(0.7, 1.3) * on_span
-
-            for s in live:
-                if s in lit:
-                    col = self._hue_shift_rgb(*hi, slot_hue_unit.get(s, 0.0) * hue_variance)
-                    self._set_slot(s, *col)
-                else:
-                    self._set_slot(s, 0, 0, 0, on=False)
+            for pool in pools:
+                step_pool(pool, on_span, tm)
+                for s in pool["slots"]:
+                    if s in pool["lit"]:
+                        col = self._hue_shift_rgb(*hi, slot_hue_unit.get(s, 0.0) * hue_variance)
+                        self._set_slot(s, *col)
+                    else:
+                        self._set_slot(s, 0, 0, 0, on=False)
 
             self._tls.stop.wait(self._frame_wait_dt())
 
