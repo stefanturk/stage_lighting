@@ -9089,8 +9089,6 @@ class SceneEngine:
         # its own is indistinguishable in the log from one the operator pressed — and the whole
         # class of "why did it jump?" bugs (Auto Dim, the auto-cycler, a stall restart) can only
         # be told apart by WHO called. Cheap: one line per change, and scene changes are rare.
-        _is_new_scene = name != self.current   # captured before self.current is overwritten below
-                                                # — see its use at the Off/Beat-Light interaction
         if name != self.current:
             # Every scene change funnels through here — the one place that can reconcile
             # _pulse_fallback_active (the armed/dimming, purple/green indicator) against
@@ -9158,20 +9156,18 @@ class SceneEngine:
         self._strip_seg_outgoing = set()
         self._instant = instant   # hold/preview → scenes skip their entry roll-out
         self.current = name
-        if name == "off" and _is_new_scene and self.pulse_enabled:
-            # Off means "lights out" — Beat Light flashing on top of a dark stage makes no sense,
-            # so switching to Off also turns it off (toggle flips off in the UI, like the
-            # auto-disable-on-lock-loss path). Blackout is the same "lights out" state (used by
-            # the startup-disco finisher), just not user-facing as its own button.
-            #
-            # Gated on _is_new_scene (a genuine transition INTO Off) since 2026-09: this used to
-            # run on every call with name=="off", including a redundant one where the stage was
-            # already off — so a script/cleanup call re-sending "off" (or Auto anything re-
-            # confirming it) would silently re-disable and re-PERSIST Beat Light even if the
-            # operator had turned it back on in between. Found live: repeated redundant /scene/off
-            # calls during unrelated testing kept clobbering a real Beat Light preference on disk.
-            self.stop_pulse()
-            save_settings_keys(pulse_enabled=False)
+        # Off used to force pulse_enabled off (and persist that) here, on the theory that Beat
+        # Light flashing on a dark stage makes no sense. Removed 2026-09 (user request): the ONLY
+        # way to disable Beat Light is now the explicit toggle — picking Off no longer touches
+        # pulse_enabled at all, so the operator's preference always sticks until they change it
+        # themselves. This doesn't bring back flashing-on-a-dark-stage: PULSE_MUTE_SCENES (which
+        # includes "off") already independently suppresses the actual flash at every real firing
+        # site, regardless of pulse_enabled — so Beat Light simply stays silently armed while
+        # parked on Off and resumes flashing the moment a non-muted scene is picked, with no
+        # re-toggle needed. (This block used to also carry a same-session fix gating it on
+        # whether this was a genuine transition into Off, to stop a redundant /scene/off from
+        # re-disabling+re-saving Beat Light — moot now that the whole block is gone.)
+        # for the diag/pulse_fallback logic it originally served.)
         # Strip transition softness: the abrupt all-at-once scenes ease their strips over ~0.5s
         # (the flush loop ramps toward the buffer); everything else snaps. Hold/preview also snaps
         # so the held-color preview lands instantly. Set before the scene branches so the very first
