@@ -2934,6 +2934,12 @@ class _AudioCaptureWorker:
             snare_next_beat = None     # next grid time a snare strength is due at
             snare_beat_i = 0           # our own beat counter — see _SnarePattern.rotate
             snare_grid = None          # (phase, period) the counter was built against
+            # snare_last_period/snare_was_unlocked: SURVIVE an unlock (unlike snare_grid, which
+            # gets wiped below the instant pll.locked goes False) — see the reset-vs-rotate
+            # decision where the grid is re-established, and its comment for why this needs to
+            # be a genuine lock-state discontinuity, not just "the period changed".
+            snare_last_period = None
+            snare_was_unlocked = False
             # Snare-onset beat-confirmation state (see AUDIO_SNARE_ONSET_ABS_THRESH above) — same
             # edge-triggered/hysteresis shape as kick's ko_armed/ko_fast, just over the already-
             # computed per-bin snare value (~16ms cadence) instead of a per-sample envelope.
@@ -3424,23 +3430,32 @@ class _AudioCaptureWorker:
                 if (AUDIO_SNARE_ENABLED and pll.locked and pll.period
                         and pll.phase is not None):
                     if snare_grid != (pll.phase, pll.period):
-                        old_period = snare_grid[1] if snare_grid is not None else None
-                        # A genuine TEMPO change (not just a phase re-anchor at the same period)
-                        # invalidates the accumulator outright: its residue-mod-8 slots are each
-                        # "the average strength of onsets at this beat-count offset", and once the
-                        # beat's own duration changes, offset i no longer means the same absolute
-                        # timing it did before — rotate() (below) only corrects a PHASE shift, it
-                        # cannot fix this. Found live 2026-09: a confident-looking (period=8) read
-                        # appeared within ~2s of a fresh lock, far faster than AUDIO_SNARE_MIN_BEATS
-                        # should allow, because a PRIOR lock at a very different BPM (~127 vs ~101)
-                        # had left real (now-irrelevant) evidence sitting in the accumulator —
-                        # ordinary lock loss/reacquisition never called snare.reset(), only a
-                        # genuine silence-triggered reset_on_silence did.
-                        if (old_period and pll.period
-                                and abs(pll.period / old_period - 1.0) > AUDIO_SNARE_RESET_TOL):
+                        # Reset the accumulator only across a genuine LOCK-STATE gap (audio_lock
+                        # actually went False since the last grid, tracked in snare_was_unlocked —
+                        # NOT snare_grid's own old period, which is already wiped to None the
+                        # instant pll.locked drops, below) AND only when the tempo on the other
+                        # side of that gap turns out to differ materially. Two things this must
+                        # NOT do, on purpose:
+                        #   - reset on an ordinary same-tempo dropout (a drummer's brief pause):
+                        #     that's exactly what rotate() below exists to survive without losing
+                        #     ~50 beats of good evidence.
+                        #   - reset on an in-song tempo EVOLUTION while never unlocking, however
+                        #     large a single regrid step ends up being once the continuous
+                        #     tempo-adopt vote-gate finally approves it — that curve exists
+                        #     specifically so a real tempo change is absorbed smoothly, and this
+                        #     must not undercut it by wiping snare evidence out from under it.
+                        # Found live 2026-09: a confident-looking (period=8) read appeared within
+                        # ~2s of a fresh lock, far faster than AUDIO_SNARE_MIN_BEATS should allow,
+                        # because a PRIOR lock at a very different BPM (~127 vs ~101) had left
+                        # real (now-irrelevant) evidence sitting in the accumulator — an ordinary
+                        # unlock never called snare.reset(), only a genuine silence-triggered
+                        # reset_on_silence did, and that didn't fire between these two takes.
+                        if (snare_was_unlocked and snare_last_period and pll.period
+                                and abs(pll.period / snare_last_period - 1.0) > AUDIO_SNARE_RESET_TOL):
                             snare.reset()
                             snare_beat_i = 0
                             snare_next_beat = None
+                        snare_was_unlocked = False
                         if snare_next_beat is None:
                             snare_next_beat = pll.phase + math.ceil(
                                 (t_now - pll.phase) / pll.period) * pll.period
@@ -3459,6 +3474,7 @@ class _AudioCaptureWorker:
                                 snare_next_beat += pll.period * math.ceil(
                                     (t_now - snare_next_beat) / pll.period)
                         snare_grid = (pll.phase, pll.period)
+                        snare_last_period = pll.period
                     while (snare_next_beat is not None
                            and snare_bins and snare_bins[-1][0] >= snare_next_beat + AUDIO_SNARE_WIN_S):
                         bt = snare_next_beat
@@ -3486,9 +3502,15 @@ class _AudioCaptureWorker:
                         self.shared.snare_anchor_t = snare.anchor_t
                         self.shared.pll_period = pll.period
                         self.shared.snare_has_anchor = True
-                elif snare_grid is not None:
-                    snare_grid = None
-                    snare_next_beat = None
+                else:
+                    # Not locked right now — mark the gap (every pass through here, not just the
+                    # first) so whenever a grid is next re-established, the reset-vs-rotate check
+                    # above knows a genuine lock-state discontinuity happened, not just a period
+                    # change while remaining continuously locked.
+                    snare_was_unlocked = True
+                    if snare_grid is not None:
+                        snare_grid = None
+                        snare_next_beat = None
 
                 # The autocorrelation is the one genuinely expensive thing in this loop, so it runs
                 # on a timer rather than per chunk. Used to back off further once locked+confident
