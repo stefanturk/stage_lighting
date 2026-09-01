@@ -5678,11 +5678,12 @@ class SceneEngine:
     COLOR_REAPPLY_FADE_S = 0.35
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
     # Chase/Sparkle-only entry blend (2026-09): both scenes skip the generic ~2s
-    # STRIP_ENTRY_FADE_S rollout (see _set_scene_locked) — that was the slow, unwanted "rollout"
-    # — but the plain BLEND_S=0.2s every OTHER scene gets was short enough to read as an abrupt
-    # pop straight to full brightness rather than a fade (user report). A touch longer just for
-    # these two gives a real, visible fade-in without reintroducing the slow rollout.
-    CHASE_SPARKLE_BLEND_S = 0.5
+    # STRIP_ENTRY_FADE_S rollout (see _set_scene_locked) — a separate STRIP-only mechanism (never
+    # applied to bulbs in the first place). The plain BLEND_S=0.2s every scene's bulbs get was too
+    # short to read as a fade at all (looked like an abrupt pop to full brightness) — bumped to
+    # 0.5s, then per user request reverted back to the original 2s feel, just via this shorter/
+    # simpler per-slot mechanism instead of the old STRIP_ENTRY_FADE_S machinery.
+    CHASE_SPARKLE_BLEND_S = 2.0
     # Sawtooth brightness envelope: on these mostly-one-color scenes, each light/segment snaps to
     # full the instant it gets a new color, then decays linearly toward the min-thumb floor over the
     # time until it's next due to change — highlighting the active change and dimming stale lights.
