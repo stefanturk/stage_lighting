@@ -4077,8 +4077,9 @@ class StripDriver:
 
     def razer_exit(self, ip):
         """Leave streaming mode (so colorwc works again) and forget razer state. Harmless if the
-        strip was never in razer mode — used when a strip drops to single-light mode and after
-        scans as restart insurance (a server restart must not strand a strip ignoring colorwc)."""
+        strip was never in razer mode — used when a strip stops being driven per-segment (e.g. its
+        SKU toggles out of sku_per_segment) and after scans as restart insurance (a server restart
+        must not strand a strip ignoring colorwc)."""
         if ip is None:
             return
         with self._lock:
@@ -4089,8 +4090,8 @@ class StripDriver:
 
     def invalidate(self, ip):
         """Forget all cached per-segment / whole-device state for an ip so the next send repaints
-        it from scratch. Used when a strip stops being driven per-segment (single-light mode) so a
-        later return to strip mode can't be silently skipped by a stale dirty cache."""
+        it from scratch. Used when a strip stops being driven per-segment so a later return to
+        strip mode can't be silently skipped by a stale dirty cache."""
         with self._lock:
             self._last_frame.pop(ip, None)
             self._last_fill.pop(ip, None)
@@ -5377,6 +5378,16 @@ class SceneEngine:
     # gaps (on=False) still go fully black. See _bri_apply(strip=True).
     STRIP_REF_MIN  = 0.01
     STRIP_MIN_GAIN = 0.50
+    # Completely-dark segments in these scenes breathe gently instead of sitting at true black
+    # (user request 2026-09) — Sparkle/Fireworks leave most segments unlit at any given instant
+    # by design, and total black there reads as dead rather than deliberate. Peaks at
+    # DARK_BREATHE_PEAK of the CURRENT brightness ceiling (not a flat 255), so it always tracks
+    # wherever the strip/bulb max thumb is set; floors at 0 (never fully replaces true black,
+    # just breathes through it). Runs on a fixed wall-clock period, not tempo, so it still
+    # animates while unlocked/manual. See _bri_apply/_dark_breathe_rgb.
+    DARK_BREATHE_SCENES = frozenset({"pulse", "sparkle", "fireworks"})
+    DARK_BREATHE_PERIOD_S = 4.0
+    DARK_BREATHE_PEAK = 0.50
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
     LOCATION_REST_MIN = 0.10
@@ -6642,18 +6653,15 @@ class SceneEngine:
         """(Re)compute each mapped index's segment count from its SKU and refresh the strip set.
         Called after mapping and after scans. Defaults to a flood (1) for anything unrecognized.
 
-        A SKU listed in settings' sku_single_light ("single light mode") is forced to 1 even
-        though it's physically a strip: that collapses its grid slots back to one cell and drops
-        it from _strip_indices, so every scene renders + drives it as one whole-device color (a
-        colorwc via GoveeDriver lights the entire strip that color — same command StripDriver.fill
-        uses). Because this only rebuilds the slot table, toggling it takes effect live mid-show
-        with no remap."""
+        Every strip is always driven per-segment now (Single Light mode — forcing a strip's SKU
+        to report 1 segment and be driven as one whole-device color — was removed 2026-09)."""
         counts, strips = {}, set()
         s = load_settings()
-        single = set(s.get("sku_single_light", []))
         # "Strip" unchecked → per-segment placement. A per-segment SKU stays MULTI-segment (still
-        # razer-streamed per segment) — unlike single-light, which forces it to 1. Load both the
-        # SKU set and the ip→[cells] placements once so _build_slots can read them without disk hits.
+        # razer-streamed per segment), just user-placed at independent stage positions instead of
+        # marching outward as one continuous fixture — see _dev_seg_placement/_comet_strip_indices
+        # below. Load both the SKU set and the ip→[cells] placements once so _build_slots can read
+        # them without disk hits.
         self._per_segment_skus = set(s.get("sku_per_segment", []))
         self._seg_placements = {ip: list(cells)
                                 for ip, cells in (s.get("seg_placements", {}) or {}).items()}
@@ -6667,7 +6675,7 @@ class SceneEngine:
             if ip is None:
                 continue
             sku = _last_scan_devices.get(ip, "")
-            n = 1 if sku in single else device_segments(sku)
+            n = device_segments(sku)
             counts[idx] = n
             if n > 1:
                 strips.add(idx)
@@ -6742,7 +6750,7 @@ class SceneEngine:
         cells = set()
         for dev, ip in enumerate(self.light_map):
             if ip is None or self._seg_counts.get(dev, 1) <= 1:
-                continue   # skip a device forced to 1 by the single-light fallback
+                continue   # skip a device with only 1 segment (a bulb, or a non-strip SKU)
             placement = self._seg_placements.get(ip)
             if placement and _last_scan_devices.get(ip, "") in self._per_segment_skus:
                 cells.update(placement)
@@ -6757,7 +6765,7 @@ class SceneEngine:
             bufs = {ip: list(buf) for ip, buf in self._strip_buf.items()}
         for dev, ip in enumerate(self.light_map):
             if ip is None or self._seg_counts.get(dev, 1) <= 1:
-                continue   # skip a device forced to 1 by the single-light fallback
+                continue   # skip a device with only 1 segment (a bulb, or a non-strip SKU)
             placement = self._seg_placements.get(ip)
             if not placement or _last_scan_devices.get(ip, "") not in self._per_segment_skus:
                 continue
@@ -6830,20 +6838,21 @@ class SceneEngine:
         self._dev_slot_lists = dev_lists   # device_idx -> [slot_idx, ...] in segment order
         self._per_seg_cell_slot = per_seg_cell_slot
         self._per_seg_dev_cells = per_seg_dev_cells
-        # Drop any strip that is no longer rendered per-segment (e.g. flipped to single-light mode):
-        # the flush loop drives EVERY ip that still has a buffer, so a stale buffer would keep
-        # streaming razer frames and fight the new whole-device color, leaving it "stuck" in multi.
-        # Purging here + razer_exit lets the colorwc flood path take over cleanly (colorwc is
-        # ignored/undefined while razer streaming is active). A device coming back to strip mode
-        # re-activates and repaints fresh.
+        # Drop any strip that is no longer rendered per-segment (e.g. its manual sku_segments
+        # override dropped to 1): the flush loop drives EVERY ip that still has a buffer, so a
+        # stale buffer would keep streaming razer frames and fight the new whole-device color,
+        # leaving it "stuck" in multi. Purging here + razer_exit lets the colorwc flood path take
+        # over cleanly (colorwc is ignored/undefined while razer streaming is active). A device
+        # coming back to strip mode re-activates and repaints fresh.
         dropped = []
         with self._strip_lock:
             for ip in [ip for ip in self._strip_buf if ip not in strip_n]:
                 self._strip_buf.pop(ip, None)
                 dropped.append(ip)
         # Restart insurance: a physically multi-segment device NOT driven per-segment right now
-        # (single-light mode) must not be stranded in razer mode by an earlier run — the server's
-        # razer state dies with the process, the strip's doesn't. razer_exit is one harmless UDP
+        # (e.g. a manual sku_segments override) must not be stranded in razer mode by an earlier
+        # run — the server's razer state dies with the process, the strip's doesn't. razer_exit is
+        # one harmless UDP
         # packet, so sweep every such ip on each rebuild, not just the freshly-dropped ones.
         if self.real:
             for idx, ip in enumerate(self.light_map):
@@ -10238,10 +10247,23 @@ class SceneEngine:
         this is the identity [0.05→1.0] — today's look is unchanged until the knob moves."""
         if self.current == 'off':
             return r, g, b, on
-        # A cell the scene explicitly turned OFF stays truly dark — this is what lets strobe
-        # off-beats and chase gaps go fully black no matter where the min thumb sits. (Location
-        # scenes light their off-zone via _set_raw at the window floor, so it never reaches here.)
+        # The current brightness CEILING for this device type — needed for the normal remap
+        # below, and ALSO for DARK_BREATHE_SCENES' "don't go fully black" substitution, so it's
+        # computed once up front regardless of which path this cell takes.
+        if strip:
+            eff_max_ceiling = self.bri_max_strip
+        else:
+            eff_max_ceiling = self.BRI_REF_MIN + (1.0 - self.BRI_REF_MIN) * self.bri_max_bulb
+        # A cell the scene explicitly turned OFF is normally truly dark — this is what lets
+        # strobe off-beats and chase gaps go fully black no matter where the min thumb sits.
+        # (Location scenes light their off-zone via _set_raw at the window floor, so it never
+        # reaches here.) EXCEPT in Pulse/Sparkle/Fireworks (user request 2026-09): those scenes
+        # deliberately leave most segments unlit at any instant, and total black there reads as
+        # dead rather than deliberate, so a completely-dark cell breathes gently instead.
         if not on:
+            if self.current in self.DARK_BREATHE_SCENES:
+                br, bg, bb = self._dark_breathe_rgb(eff_max_ceiling)
+                return br, bg, bb, bool(br or bg or bb)
             return 0, 0, 0, False
         m = max(r, g, b)
         v = m / 255.0
@@ -10251,9 +10273,7 @@ class SceneEngine:
             # the min thumb, and the ceiling follows the max thumb (full at 1.0). eff_min is
             # decoupled from eff_max so lows stay low while the top still reaches 100%.
             eff_min = self.STRIP_REF_MIN + self.STRIP_MIN_GAIN * self.bri_min_strip
-            eff_max = self.bri_max_strip
-            if eff_max < eff_min:
-                eff_max = eff_min
+            eff_max = max(eff_max_ceiling, eff_min)
             new_v = eff_min + (eff_max - eff_min) * v
         else:
             # Bulbs: remap the two thumbs (0..1) into the [BRI_REF_MIN..1] band, THEN scale the
@@ -10269,9 +10289,12 @@ class SceneEngine:
             # nominal level). With independent sliders that compensation is no longer needed —
             # the bulb max thumb now maps straight to bulbs' own ceiling, same as strips do.
             eff_min = self.BRI_REF_MIN + win * self.bri_min_bulb
-            eff_max = self.BRI_REF_MIN + win * self.bri_max_bulb
+            eff_max = eff_max_ceiling
             new_v = eff_min + (eff_max - eff_min) * norm
         if new_v <= 0.001:
+            if self.current in self.DARK_BREATHE_SCENES:
+                br, bg, bb = self._dark_breathe_rgb(eff_max_ceiling)
+                return br, bg, bb, bool(br or bg or bb)
             return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
         chroma = m - min(r, g, b)
         if m <= 0 or chroma <= 2:        # off, or greyscale (no hue) — borrow the scene color
@@ -10282,6 +10305,27 @@ class SceneEngine:
                 m = 255
         scale = (new_v * 255.0) / m
         return int(r * scale), int(g * scale), int(b * scale), True
+
+    def _dark_breathe_rgb(self, eff_max_ceiling):
+        """The gentle ambient glow a completely-dark segment shows instead of true black, in
+        DARK_BREATHE_SCENES (see _bri_apply). A smooth 0→1→0 breathe on a fixed wall-clock
+        period (not tempo — this must keep animating even unlocked/manual), peaking at
+        DARK_BREATHE_PEAK of `eff_max_ceiling` (the CURRENT brightness ceiling for this device
+        type, so it always tracks wherever the strip/bulb max thumb is set) and flooring at 0
+        (never itself fully replaces true black — it breathes THROUGH it). Uses live_color's
+        hue so the glow matches whatever the stage is actually showing."""
+        phase = (time.time() % self.DARK_BREATHE_PERIOD_S) / self.DARK_BREATHE_PERIOD_S
+        frac = 0.5 - 0.5 * math.cos(2 * math.pi * phase)   # 0 -> 1 -> 0, smooth
+        level = eff_max_ceiling * self.DARK_BREATHE_PEAK * frac
+        if level <= 0.001:
+            return 0, 0, 0
+        r, g, b = self.live_color
+        m = max(r, g, b)
+        if m <= 0:
+            r = g = b = 255
+            m = 255
+        scale = (level * 255.0) / m
+        return int(r * scale), int(g * scale), int(b * scale)
 
     def set_brightness(self, bmin, bmax, kind="strip"):
         """Set one device type's brightness-window targets (kind: 'strip' or 'bulb') and ease
@@ -13123,7 +13167,7 @@ class SceneEngine:
     def start_mapping(self):
         if self._mapping_active or self._mapping_scanning:
             return  # already in progress — ignore double-tap
-        # Re-read sku_per_segment/sku_segments/sku_single_light fresh off disk before this session's
+        # Re-read sku_per_segment/sku_segments fresh off disk before this session's
         # discovery/grid-sizing uses them — cancel_mapping/rescan_mapping/_finish_mapping/
         # simulate_mapping all already do this, but start_mapping (the "hold Map" long-press) never
         # did, so a SKU already configured per-segment from an earlier session could still size the
@@ -13449,8 +13493,8 @@ class SceneEngine:
         self._stop_mapping_loop()
         # Defensive: if this device had already had some segments individually placed (real taps)
         # before landing here as a whole-device exclude — e.g. per_seg above evaluates differently
-        # than it did on an earlier segment of the SAME device, such as a mid-strip
-        # single_light/segments change — those cells must not stay stranded in
+        # than it did on an earlier segment of the SAME device, such as a mid-strip segment-count
+        # change — those cells must not stay stranded in
         # _mapping_assigned_positions forever (permanently "used" on the grid for a device that no
         # longer occupies any cell), which would silently eat extra grid slots beyond the one cell
         # the operator explicitly picks as the resulting hole.
@@ -13563,21 +13607,6 @@ class SceneEngine:
             seg = self._mapping_segs.get(i, device_segments(sku))
             total += seg if (seg > 1 and sku in self._per_segment_skus) else 1
         return total
-
-    def set_mapping_single_light(self, on):
-        """Toggle single-light mode for the SKU of the device being placed — i.e. treat every strip
-        of this type as one whole-device light. Persists to sku_single_light and re-resolves live so
-        the change (and the strip-controls checkbox) reflects immediately, no remap needed."""
-        sku = self._mapping_current_sku()
-        if not sku:
-            return
-        cur = set(load_settings().get("sku_single_light", []))
-        if on:
-            cur.add(sku)
-        else:
-            cur.discard(sku)
-        save_settings_keys(sku_single_light=sorted(cur))
-        self._resolve_seg_counts()
 
     def set_mapping_segments(self, delta=None, value=None):
         """Adjust the in-progress strip's segment count live (the operator bumps it until the
@@ -13881,7 +13910,7 @@ class SceneEngine:
                         # A device that missed the initial connect scan (e.g. a strip slower
                         # to rejoin Wi-Fi than the bulbs after a reboot) got resolved with no
                         # known SKU at that point, so _resolve_seg_counts() defaulted it to a
-                        # 1-segment flood ("single light mode") — now that it's answered and
+                        # 1-segment flood (unrecognized-SKU fallback) — now that it's answered and
                         # _last_scan_devices has its real SKU, recompute so it picks up its
                         # true segment count without needing a manual Map.
                         self._resolve_seg_counts()
@@ -14208,10 +14237,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # SKUs placed per-segment ("Strip" checkbox unchecked): each segment is
                             # an individually mapped circle instead of one grid-extension square.
                             "sku_per_segment": s.get("sku_per_segment", []),
-                            # Hidden fallback (no UI): SKUs forced to one whole-device solid color.
-                            # Set by hand in settings.json for a multi-segment device that can't be
-                            # driven per-segment (e.g. rejects razer). See sku_per_segment above.
-                            "sku_single_light": s.get("sku_single_light", []),
                             # Physical rows (front/back/audience, per _rows()) flagged to stop
                             # receiving runtime updates — frozen at their last color, not remapped.
                             "disabled_rows": sorted(engine._disabled_rows),
@@ -14645,7 +14670,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
-                if any(k in body for k in ("sku_segments", "sku_single_light", "sku_per_segment")):
+                if any(k in body for k in ("sku_segments", "sku_per_segment")):
                     # Plug-and-play segment discovery: manual per-SKU count override (the offline
                     # path — read the count off the Govee app, type it once, learned for that SKU).
                     # The Govee Developer API key for zero-touch cloud auto-discovery is baked in.
@@ -14655,10 +14680,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # SKUs mapped per-segment (Strip unchecked). Deduped, non-empty.
                             data["sku_per_segment"] = sorted({
                                 str(s) for s in body["sku_per_segment"] if str(s).strip()})
-                        if "sku_single_light" in body and isinstance(body["sku_single_light"], list):
-                            # SKUs to collapse to a single whole-device light. Deduped, non-empty.
-                            data["sku_single_light"] = sorted({
-                                str(s) for s in body["sku_single_light"] if str(s).strip()})
                         if "sku_segments" in body and isinstance(body["sku_segments"], dict):
                             seg = dict(data.get("sku_segments", {}))
                             for k, v in body["sku_segments"].items():
@@ -14802,12 +14823,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length)) if length else {}
                 engine.set_mapping_segments(delta=body.get("delta"), value=body.get("value"))
                 self._json({"ok": True, "segments": engine._mapping_seg})
-            elif self.path == "/mapping/single_light":
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length)) if length else {}
-                engine.set_mapping_single_light(bool(body.get("on")))
-                self._json({"ok": True, "single_light": engine._mapping_current_sku() in
-                            set(load_settings().get("sku_single_light", []))})
             elif self.path == "/mapping/undo":
                 engine.undo_mapping()
                 self._json({"ok": True})

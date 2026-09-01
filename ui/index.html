@@ -1241,8 +1241,10 @@
       color: #888;
       white-space: nowrap;
     }
-    /* Single-light toggle: only shown for strips (multi-segment devices). Checked = drive the
-       whole strip as one color instead of per-segment. Applies live on change, no remap. */
+    /* "Strip" toggle (sku_per_segment): only shown for strips (multi-segment devices). Checked =
+       one square on the map, segments extend under the hood. Unchecked = each segment mapped as
+       its own circle. Applies live on change, no remap. (This class predates that meaning — it
+       was originally the now-removed Single Light mode toggle, repurposed rather than renamed.) */
     .device-single {
       display: flex;
       align-items: center;
