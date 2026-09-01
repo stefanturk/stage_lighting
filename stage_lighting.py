@@ -11075,6 +11075,20 @@ class SceneEngine:
         # primary wave overwrites it — so when the primary color changes, slots currently showing
         # secondary keep their OLD complement until the new primary actually sweeps over them.
         bulb_sec = {idx: self._faded_complement((rv, gv, bv)) for idx in all_lights}
+        # Secondary brightness aging (2026-09 request): a segment's faded-complement background
+        # starts DIM right when the wipe front passes it (reverting it from primary) and brightens
+        # gradually over SPLIT_SEC_RAMP_BEATS the longer it then sits untouched, instead of a flat
+        # value — reads as a subtle "coming alive" glow rather than a static backdrop. Only
+        # recomputed _faded_complement while a slot is actively ramping (bulb_dim_since holds an
+        # entry); once the ramp finishes the entry is dropped and the slot falls back to the
+        # cheap cached bulb_sec lookup exactly as before this feature, same cost as today at
+        # steady state.
+        bulb_sec_base = dict.fromkeys(all_lights, (rv, gv, bv))  # base color each secondary fades from
+        bulb_dim_since = {}                        # idx -> time.time() a slot last became secondary
+        was_secondary = dict.fromkeys(all_lights, False)   # this slot's classification last frame
+        SPLIT_SEC_VALUE = 0.40      # steady-state ceiling — same flat value _faded_complement used
+        SPLIT_SEC_FLOOR = 0.15      # fresh-secondary floor, right as the front passes
+        SPLIT_SEC_RAMP_BEATS = 4.0  # beats to climb from floor to ceiling
 
         # Entry rollout: sweep primary color across the DEVICE track before starting ping-pong —
         # bulbs stagger by device turn (_flyby_slots); every strip starts revealing its own
@@ -11136,6 +11150,7 @@ class SceneEngine:
                 # reorders, so existing entries stay valid across the re-pick.
                 for idx in all_lights:
                     bulb_sec.setdefault(idx, self._faded_complement((rv, gv, bv)))
+                    bulb_sec_base.setdefault(idx, (rv, gv, bv))
                 cyc = pos_f % period
             prev_cyc = cyc
 
@@ -11144,7 +11159,13 @@ class SceneEngine:
             b_int = int(boundary)
             b_frac = boundary - b_int
 
+            ramp_s = SPLIT_SEC_RAMP_BEATS * max(0.05, self.tap.beat_seconds)
             for j, light_idx in enumerate(all_lights):
+                is_secondary_now = j > b_int
+                if is_secondary_now and not was_secondary.get(light_idx, False):
+                    bulb_dim_since[light_idx] = now   # just reverted — start the aging clock fresh
+                was_secondary[light_idx] = is_secondary_now
+
                 if j < b_int:
                     if n - j > 0:
                         # Freshness = time since the wipe front passed this slot (cyc==j) over how long
@@ -11155,6 +11176,7 @@ class SceneEngine:
                     else:
                         self._set_slot(light_idx, rv, gv, bv)
                     bulb_sec[light_idx] = sec   # overwritten by primary → adopt new complement
+                    bulb_sec_base[light_idx] = (rv, gv, bv)
                 elif j == b_int:
                     # Anti-alias the wipe edge: blend primary/secondary by the fractional position
                     # instead of a hard per-segment snap — this is what makes the wipe glide.
@@ -11164,6 +11186,15 @@ class SceneEngine:
                         int(s_g + (gv - s_g) * b_frac),
                         int(s_b + (bv - s_b) * b_frac))
                 else:
+                    since = bulb_dim_since.get(light_idx)
+                    if since is not None:
+                        age = now - since
+                        if age < ramp_s:
+                            value = SPLIT_SEC_FLOOR + (SPLIT_SEC_VALUE - SPLIT_SEC_FLOOR) * (age / ramp_s)
+                            base = bulb_sec_base.get(light_idx, (rv, gv, bv))
+                            bulb_sec[light_idx] = self._faded_complement(base, value=value)
+                        else:
+                            del bulb_dim_since[light_idx]   # ramp done — cached bulb_sec is final
                     self._set_slot(light_idx, *bulb_sec.get(light_idx, sec))
 
             self._tls.stop.wait(self._frame_wait_dt())

@@ -101,6 +101,16 @@
       flex-direction: column;
       gap: 6px;
       flex: 1;
+      justify-content: center;
+      /* Reserve the same vertical footprint as the tallest (4-row) config: 4 * 24px dots +
+         3 * 6px gaps = 114px. .stage-map sizes to its own content (right-col isn't height-
+         constrained, so flex:1 above has no slack to distribute), so a 2-row layout (2 * 38px
+         + 1 gap = 82px) or 3-row layout (3 * 30px + 2 gaps = 102px) used to leave the map
+         shorter, which shortened .right-col overall and pulled the Map/SNR/Favorites row up
+         with it. min-height pins the footprint so that row lands in the same place regardless
+         of how many bulb rows the venue is configured with; justify-content centers the actual
+         dots within that reserved space. */
+      min-height: 114px;
       touch-action: none;   /* hold/sweep-to-highlight: never scroll while a finger is on the map */
     }
     .lights-status {
@@ -2038,7 +2048,7 @@
     { section: 'Dynamic' },
     { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
     { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
-    { id: 'pulse',     cls: 's-pulse',    label: 'Pulse',      icon: '◉' },
+    { id: 'pulse',     cls: 's-pulse',    label: 'Dim',        icon: '◉' },
     { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
   ];
 
@@ -3419,6 +3429,15 @@
   let lastUnlockAt = null;
   let personalityStateKey = null;
   let personalityText = '';
+  let personalityTier = 'red';
+  // Low-pass on the readout itself (2026-09 request): the underlying key can flap between
+  // adjacent tiers when confidence sits right at a boundary (e.g. hovering around
+  // AUDIO_CONF_HIGH_JS), which read as the wording changing "quite often". A displayed change
+  // now has to hold for PERSONALITY_MIN_DWELL_MS before another one is allowed — EXCEPT losing
+  // the lock (cold/lost), which snaps immediately regardless of dwell, since that's the one
+  // transition that must never look laggy.
+  let lastPersonalityChangeAt = 0;
+  const PERSONALITY_MIN_DWELL_MS = 5000;
   // Auto Scene's 16-bar state machine, mirrored from the server every poll (see
   // SceneEngine._auto_state_readout). autoGroup is null until the first window decision.
   let autoGroup = null, autoWindowBar = 0, autoWindowBars = 16, autoWindowConf = 0;
@@ -3588,13 +3607,21 @@
       }
     }
 
-    if (key !== personalityStateKey) {
+    // Losing the lock is urgent and must snap regardless of the dwell timer below — everything
+    // else (key is null still counts as "no dwell to respect yet", so the very first real state
+    // always lands immediately too) waits its turn.
+    const urgent = !audioLocked;
+    const dwellOk = personalityStateKey === null || urgent
+                    || (now - lastPersonalityChangeAt) >= PERSONALITY_MIN_DWELL_MS;
+    if (key !== personalityStateKey && dwellOk) {
       personalityStateKey = key;
+      personalityTier = tier;
+      lastPersonalityChangeAt = now;
       const opts = PERSONALITY_TEXT[key];
       personalityText = opts[Math.floor(Math.random() * opts.length)];
     }
     el.textContent = personalityText;
-    el.classList.add('pers-' + tier);
+    el.classList.add('pers-' + personalityTier);
   }
 
   // Auto Scene's state, one line under the confidence %: which energy group the last 16-bar
@@ -3729,7 +3756,9 @@
   // ── Flash rate (Beat Light fire-rate multiplier, same PLL beat grid) ────
   const PULSE_RATE_VALUES = [0.5, 1, 2, 4];
   // Musical bar-count between flashes at each rate (slower rate = more bars between flashes).
-  const PULSE_RATE_LABELS = ['4 Bars', '2 Bars', '1 Bar', 'Half Bar'];
+  // Renamed to note-duration wording 2026-09 (was '4 Bars'/'2 Bars'/'1 Bar'/'Half Bar') — the
+  // VALUES (PULSE_RATE_VALUES above) and their musical meaning are unchanged, only these labels.
+  const PULSE_RATE_LABELS = ['2 Bars', 'Full Note', 'Half Note', 'Quarter Note'];
   let pulseRate = 1;   // mirrors the server's pulse_rate
 
   function buildPulseRateBtns() {
