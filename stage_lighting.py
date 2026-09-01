@@ -5677,6 +5677,12 @@ class SceneEngine:
     # immediate regardless of tempo instead of a harsh snap on the very next render frame.
     COLOR_REAPPLY_FADE_S = 0.35
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
+    # Chase/Sparkle-only entry blend (2026-09): both scenes skip the generic ~2s
+    # STRIP_ENTRY_FADE_S rollout (see _set_scene_locked) — that was the slow, unwanted "rollout"
+    # — but the plain BLEND_S=0.2s every OTHER scene gets was short enough to read as an abrupt
+    # pop straight to full brightness rather than a fade (user report). A touch longer just for
+    # these two gives a real, visible fade-in without reintroducing the slow rollout.
+    CHASE_SPARKLE_BLEND_S = 0.5
     # Sawtooth brightness envelope: on these mostly-one-color scenes, each light/segment snaps to
     # full the instant it gets a new color, then decays linearly toward the min-thumb floor over the
     # time until it's next due to change — highlighting the active change and dimming stale lights.
@@ -7404,9 +7410,10 @@ class SceneEngine:
                 self._reveal_claimed.add(slot)
                 self._reveal_claimed_at[slot] = t0
             elapsed = time.monotonic() - t0
-            if elapsed < self.BLEND_S:
+            blend_s = self.CHASE_SPARKLE_BLEND_S if self.current in ("chase", "sparkle") else self.BLEND_S
+            if elapsed < blend_s:
                 pr, pg, pb = self._slot_last_color(slot)
-                e = elapsed / self.BLEND_S
+                e = elapsed / blend_s
                 e = e * e * (3 - 2 * e)   # smoothstep, same ease as _rainbow_loop's entry fade
                 r = int(pr + (r - pr) * e)
                 g = int(pg + (g - pg) * e)
