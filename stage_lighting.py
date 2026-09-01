@@ -7864,7 +7864,24 @@ class SceneEngine:
         now = time.time()
         if now - self._last_align_t < AUDIO_ALIGN_INTERVAL_S:
             return
-        beat_s = max(0.05, self.tap.beat_seconds)
+        # period_s, not self.tap.beat_seconds: found investigating the round-3 kick<->snare flip
+        # (see beat-light-phase-flip memory) that this used to read tap.beat_seconds here, which
+        # is a STALE, ROUNDED shadow of the real tempo -- it only updates on a confirmed onset
+        # (SceneEngine.poll's confirm_count check) and even then to round(pll_bpm, 1), a full
+        # 0.1 BPM of quantization. Meanwhile the CHILD PROCESS's own pll.period (this function's
+        # period_s argument, fresh every poll) is continuously fine-tuned every ODF window via the
+        # hint-pull nudge (see apply_tempo_estimate's neighbor) and is what anchor_t was actually
+        # scheduled against. Any gap between the two isn't noise -- it's a small, systematic rate
+        # mismatch, so err computed against the stale tap.beat_seconds walks LINEARLY over time
+        # rather than jittering around zero. A slow, consistent walk is exactly what the
+        # consecutive-agreement vote gate added last session is bad at rejecting (it rewards
+        # consistency), so it eventually crosses the half-beat wrap point and gets applied as a
+        # genuine "ambiguous" correction -- which flips the grid's parity even though nothing
+        # about the actual drums changed. Likely the dominant cause of the observed flip, not just
+        # a real ambiguity in _SnarePattern's own slot pick (offline replay of this file, once the
+        # separately-found stale ODF-interval bug in tempo_lab.py was fixed to match production,
+        # shows _SnarePattern settling once and never re-switching for the rest of the song).
+        beat_s = max(0.05, period_s)
         # Where the engine thinks the beat containing anchor_t started, minus where the drums say
         # it did. beat_latency is already baked into the grid's reference (see _beat_index), so
         # this must use the same reference or the correction would double-count it.
