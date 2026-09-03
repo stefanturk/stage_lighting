@@ -3993,6 +3993,19 @@ class StripDriver:
     # ONLY bridge strips is safe here and bounds how long a silent drop can persist instead of
     # requiring a manual restart. See _strip_watchdog_loop for where this fires.
     BRIDGE_RAZER_REARM_S = 10.0
+    # Send-rate cap for CHANGED frames to bridge strips only — added 2026-09-02 to test a live
+    # report ("strip goes green a LOT during active play, never during Auto Dim/pulse, briefly
+    # correct right after a scene change"). Root-cause theory: _strip_flush_loop sends a fresh
+    # razer frame to EVERY strip on EVERY 40Hz tick whenever its color changed (frame()'s dirty
+    # check only throttles UNCHANGED frames, via `keepalive` above) — during colorful/animated
+    # scenes that's ~40 UDP packets/sec continuously to this one device over the HomeNet
+    # double-hop bridge, vs. ~3/sec (BRIDGE_KEEPALIVE_S) during Auto Dim's near-static pulse
+    # color. That 13x traffic swing lines up exactly with when the symptom appears/disappears —
+    # the strip's own onboard fallback (looked green) kicking in when it hasn't gotten a valid
+    # frame in a while, which fits a bridge link overloaded by our own send rate better than a
+    # true silent razer-mode exit (the thing BRIDGE_RAZER_REARM_S above already guards). Capped
+    # to 12Hz here — still smooth for a strip animation, ~70% less traffic to this one ip.
+    BRIDGE_MIN_SEND_S = 1.0 / 12.0
     # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
     # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
     # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).
@@ -4072,7 +4085,7 @@ class StripDriver:
             self._last_wire.pop(ip, None)
             self._last_t[ip] = now
 
-    def frame(self, ip, colors, force=False, keepalive=None):
+    def frame(self, ip, colors, force=False, keepalive=None, min_interval=None):
         """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
         segment (its length IS the device's segment count — never hardcoded). Activates razer
         mode on the first frame after arming only: brightness → activate → brief settle, the
@@ -4081,7 +4094,9 @@ class StripDriver:
         re-armed by the engine's strip watchdog via rearm(). Identical frames are skipped until
         `keepalive` seconds (default KEEPALIVE_S; callers pass BRIDGE_KEEPALIVE_S for strips
         reached over a wifi bridge), then re-sent once — an idempotent refresh that heals any
-        dropped frame (no per-segment dirty tracking needed)."""
+        dropped frame (no per-segment dirty tracking needed). `min_interval` additionally caps
+        how often CHANGED frames may send at all (normally uncapped, up to the flush loop's own
+        40Hz) — callers pass BRIDGE_MIN_SEND_S for bridge strips, see that constant."""
         if ip is None or not colors:
             return 0
         if keepalive is None:
@@ -4105,6 +4120,8 @@ class StripDriver:
             same = self._last_wire.get(ip) == send_colors   # wire bytes — see __init__ note
             since = now - self._last_t.get(ip, 0.0)
             if not force and same and since < keepalive:
+                return 0
+            if not force and min_interval and since < min_interval:
                 return 0
             self._send_razer(ip, base64.b64encode(self.frame_packet(send_colors)).decode())
             self._last_frame[ip] = colors   # true target — see __init__ note
@@ -7208,12 +7225,14 @@ class SceneEngine:
                         for k in off_idx:
                             if 0 <= k < len(colors):
                                 colors[k] = (0, 0, 0)
-                    keepalive = (StripDriver.BRIDGE_KEEPALIVE_S if ip in self._bridge_strip_ips
+                    is_bridge = ip in self._bridge_strip_ips
+                    keepalive = (StripDriver.BRIDGE_KEEPALIVE_S if is_bridge
                                  else None)   # None -> StripDriver.frame's own KEEPALIVE_S default
+                    min_interval = StripDriver.BRIDGE_MIN_SEND_S if is_bridge else None
                     delay = self._strip_delay.get(ip, 0.0)
                     if delay <= 0:
                         delay_hist.pop(ip, None)
-                        self.strips.frame(ip, colors, keepalive=keepalive)
+                        self.strips.frame(ip, colors, keepalive=keepalive, min_interval=min_interval)
                         continue
                     dq = delay_hist.setdefault(ip, deque())
                     dq.append((now, colors))
@@ -7223,7 +7242,7 @@ class SceneEngine:
                     while len(dq) > 200:   # safety cap if delay is set very large
                         dq.popleft()
                     if send is not None:
-                        self.strips.frame(ip, send[1], keepalive=keepalive)
+                        self.strips.frame(ip, send[1], keepalive=keepalive, min_interval=min_interval)
             except Exception:
                 pass
             # Deadline-based pacing, not a fixed wait(0.025): a fixed sleep lets each tick's own
