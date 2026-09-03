@@ -8410,7 +8410,14 @@ class SceneEngine:
                 # see this method's docstring) or when restore is None (armed directly on the
                 # operator's own Pulse/Off — there's nothing to restore, so it still has to pick
                 # something to wake into).
-                self.request_scene(restore, reason="dim-exit-resumed-restore", instant=True, visual_instant=False)
+                # visual_instant=True (2026-09-02 fix): False here let the normal gate-eligible
+                # reveal cascade run (disco/fireworks/ocean/mirror/subdivide/heartbeat), and bulbs
+                # are frequently the LAST slots that cascade reveals — so they sat on
+                # _outgoing_live_color (the frozen Dim-scene color) for several seconds while
+                # strips already showed the new scene's color ("bulbs come on the wrong color"
+                # user report). True skips the gate/handoff entirely so every slot renders the
+                # incoming scene from frame one, matching strips immediately.
+                self.request_scene(restore, reason="dim-exit-resumed-restore", instant=True, visual_instant=True)
                 return
             # Every resume — a brief dip or a long pause — is a potential change point in the
             # song (a breakdown lifting, a drop landing): pick a NEW scene, and reset to the
@@ -8438,9 +8445,11 @@ class SceneEngine:
             # like tempo lock was gating the un-dim, when the only things that should are the
             # level (loud_since/AUDIO_DIM_EXIT_S) and the Auto Dim switch itself (explicit user
             # direction 2026-08-24: "no lock or auto scene is necessary").
-            self.request_scene(random.choice(candidates), reason="dim-exit-resumed", instant=True, visual_instant=False)
+            # visual_instant=True (2026-09-02 fix) — see the comment on the restore branch above;
+            # same bulb-lags-behind-strips symptom, same fix, for the random-relock path.
+            self.request_scene(random.choice(candidates), reason="dim-exit-resumed", instant=True, visual_instant=True)
         else:
-            self.request_scene(restore, reason="dim-exit-restore", instant=True, visual_instant=False)
+            self.request_scene(restore, reason="dim-exit-restore", instant=True, visual_instant=True)
 
     def _pulse_depth(self):
         """How far toward the flash peak this beat is allowed to travel, 0-1 — the confidence
@@ -11385,7 +11394,8 @@ class SceneEngine:
         # swing 10%→40% — deliberately dimmer than every other scene. At the default window
         # _bri_apply's bulb path is an identity map (BRI_REF_MIN=0.05, thumbs at 0/1), so the
         # authored v IS the displayed percentage.
-        MIN_V = 0.10   # floor of the steady pulse oscillation at full range
+        MIN_V = 0.15   # floor of the steady pulse oscillation at full range — bumped from 0.10
+                       # 2026-09-02 (user report: bulbs read as "seemingly zero" at the old floor)
         MAX_V = 0.40   # ceiling of the steady pulse oscillation at full range
         n = self._n()
         phase = 0.0
