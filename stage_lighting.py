@@ -3826,6 +3826,7 @@ pulse_cap=None is itself a meaningful value (uncapped peak, Beat Light "hard" mo
 # interception point is a module-level function that has no engine reference.
 _SIM_WIRE = None
 _SIM_IPS: set = set()
+_TX_STRIP_FRAMES = 0     # cumulative razer frames sent to strips (see StripDriver._send_razer)
 
 
 def _sendto_safe(sock, pkt, ip, port, kind):
@@ -3833,7 +3834,31 @@ def _sendto_safe(sock, pkt, ip, port, kind):
     Used by every Govee send site so failures are visible in bulb_diag.log instead
     of silently vanishing — the retry heals a one-off transient error (e.g. a bridge
     hiccup); if the retry also fails, the packet is dropped exactly like today, but
-    now recorded (rate-limited) so a burst of failures shows up in forensics."""
+    now recorded (rate-limited) so a burst of failures shows up in forensics.
+
+    This is also the device-simulation intercept, and it is the ONLY one, because it is the
+    single choke point every real light packet passes through (the exceptions are the
+    discovery scans and the mapping chase, both of which sim disables outright). Intercepting
+    here means everything upstream still runs byte-for-byte: the JSON/razer packet build, the
+    base64 and XOR checksum, both driver locks, the rate caps and keepalives, StripDriver's
+    _last_wire dedupe, the 40Hz flush loop's per-strip work, and _diag_tx accounting. That is
+    the point — a simulated rig has to cost what a real one costs, or it proves nothing. A
+    SimGoveeDriver subclass would have had to override exactly this one call anyway, across
+    six construction sites plus a StripDriver that is built inside SceneEngine.__init__ and
+    never injected: strictly more code for strictly less fidelity."""
+    if _SIM_WIRE is not None and ip in _SIM_IPS:
+        if _SIM_WIRE == "drop":
+            return True
+        # "loopback": do a REAL sendto to a discard port. The syscall, the buffer copy and the
+        # kernel path are genuinely part of the load being measured, so keeping them keeps
+        # tx_pps honest. Failures here are swallowed rather than routed to _diag_tx_fail: a
+        # kernel that surfaces the ICMP port-unreachable asynchronously would otherwise
+        # manufacture a TXFAIL storm and poison the very telemetry this exists to gather.
+        try:
+            sock.sendto(pkt, ("127.0.0.1", 9))
+        except OSError:
+            pass
+        return True
     try:
         sock.sendto(pkt, (ip, port))
         return True
@@ -4069,6 +4094,13 @@ class StripDriver:
 
     def _send_razer(self, ip, pt_b64):
         msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
+        # Counted separately from the bulbs' _TX_PKTS: strip frames were never counted at all,
+        # and they are exactly the traffic the "Sparkle defeats the _last_wire dedupe, so every
+        # 40Hz flush emits a full frame instead of throttling to the 1Hz keepalive" theory is
+        # about. Without this the theory is untestable. Plain += under the GIL, no lock — this
+        # is per-strip-per-flush-tick.
+        global _TX_STRIP_FRAMES
+        _TX_STRIP_FRAMES += 1
         _sendto_safe(self._sock, msg, ip, self.PORT, "razer")
 
     @staticmethod
@@ -4138,10 +4170,22 @@ class StripDriver:
                 # so the strip's own brightness must stay 100 no matter what the Govee app did
                 msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": 100}}}).encode()
                 _sendto_safe(self._sock, msg, ip, self.PORT, "brightness")
-                time.sleep(0.1)
+                # The settle exists to let real firmware wake without flickering. There is no
+                # firmware in sim, and paying it there would be actively harmful: these sleeps
+                # are held UNDER self._lock, so N simulated strips serialize 0.2s x N on the
+                # first flush tick — 8 strips = 1.6s of wedged flush loop, which would show up
+                # as a fake stall and discredit the very telemetry being validated.
+                # (Holding the global lock across these is arguably wrong for real hardware
+                # too — the ritual only needs per-IP serialization — but that is a separate
+                # change, and frame_late_flush spiking on every real re-arm is now visible
+                # evidence for it rather than a hunch.)
+                _settle = 0.0 if _SIM_WIRE else 0.1
+                if _settle:
+                    time.sleep(_settle)
                 self._send_razer(ip, self.RAZER_ON_PT)
                 self._razer_t[ip] = now
-                time.sleep(0.1)   # settle before the first frame (avoids wake flicker)
+                if _settle:
+                    time.sleep(_settle)
             colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
             send_colors = colors
             if self.pulse_blend != 1.0:
@@ -4343,9 +4387,9 @@ TM_MAX_POINTS = 2000              # server-side decimation ceiling for a full hi
 # Series names, in payload order. All are already-computed numbers; this is plumbing, not
 # new measurement — except frame_late_*/late_ms_max, see _PACE below.
 TM_SERIES = (
-    "cpu_load1", "mem_avail_mb", "audio_backlog_s", "audio_shed_rate", "audio_skew",
+    "cpu_load1", "proc_cpu_pct", "mem_avail_mb", "audio_backlog_s", "audio_shed_rate", "audio_skew",
     "audio_capture_busy", "audio_level", "frame_late_flush", "frame_late_pulse",
-    "frame_late_scene", "late_ms_max", "tx_pps", "threads", "http_reqs",
+    "frame_late_scene", "late_ms_max", "tx_pps", "strip_fps", "threads", "http_reqs",
     "state_build_ms", "scene_switch_ms", "sample_slip_ms",
 )
 # Series where a decimation bucket must report its MAX, not its mean: these are spike
@@ -4519,6 +4563,8 @@ def _metrics_sampler(engine):
     Wrapped so that no single bad sample can end telemetry for the session."""
     at = engine.audio_tempo
     tx_prev = float(sum(_TX_PKTS.values()))
+    strip_prev = float(_TX_STRIP_FRAMES)
+    cpu_prev, wall_prev = time.process_time(), time.monotonic()
     shed_prev = float(getattr(at, "shed_s", 0.0) or 0.0)
     next_tick = time.monotonic() + TM_SAMPLE_S
     while True:
@@ -4530,6 +4576,8 @@ def _metrics_sampler(engine):
             next_tick = now + TM_SAMPLE_S
         try:
             tx_now = float(sum(_TX_PKTS.values()))
+            strip_now = float(_TX_STRIP_FRAMES)
+            cpu_now, wall_now = time.process_time(), time.monotonic()
             shed_now = float(getattr(at, "shed_s", 0.0) or 0.0)
             mem_kb = _mem_available_kb()
             # Read-and-zero: each sample reports the interval since the last one.
@@ -4541,6 +4589,12 @@ def _metrics_sampler(engine):
             _PACE["scene_switch_ms"] = 0.0
             _TM.add_sample({
                 "cpu_load1": os.getloadavg()[0],
+                # THIS process's own CPU, as a percent of one core. cpu_load1 is a 1-minute
+                # average and physically cannot respond inside a 10-20s test phase — measured
+                # during bring-up, it reported a difference between phases that was really
+                # just the tail of the previous one. Anything asking "did that gesture cost
+                # CPU?" must read this series, not load1.
+                "proc_cpu_pct": 100.0 * (cpu_now - cpu_prev) / max(1e-6, wall_now - wall_prev),
                 "mem_avail_mb": (mem_kb / 1024.0) if mem_kb is not None else -1.0,
                 "audio_backlog_s": getattr(at, "backlog_s", 0.0),
                 # A RATE, not the cumulative counter: seconds of audio dropped per second is
@@ -4554,13 +4608,18 @@ def _metrics_sampler(engine):
                 "frame_late_scene": pace["scene_late"],
                 "late_ms_max": pace["late_ms"],
                 "tx_pps": max(0.0, tx_now - tx_prev) / TM_SAMPLE_S,
+                # Strip frames/sec, kept separate from bulb packets: this is the one that
+                # should step up when a hold lands on a scene whose per-frame randomness
+                # defeats StripDriver's unchanged-frame throttle.
+                "strip_fps": max(0.0, strip_now - strip_prev) / TM_SAMPLE_S,
                 "threads": threading.active_count(),
                 "http_reqs": pace["http_reqs"],
                 "state_build_ms": pace["state_build_ms"],
                 "scene_switch_ms": pace["scene_switch_ms"],
                 "sample_slip_ms": slip_ms,
             })
-            tx_prev, shed_prev = tx_now, shed_now
+            tx_prev, strip_prev, shed_prev = tx_now, strip_now, shed_now
+            cpu_prev, wall_prev = cpu_now, wall_now
         except Exception:
             pass
 
@@ -6382,6 +6441,11 @@ class SceneEngine:
         self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
         self.requires_remap = False
         self._simulated = False        # True when running a virtual grid with no real lights
+        # Distinct from _simulated on purpose. _simulated means "no driver at all", and every
+        # one of its guards DISABLES work — which is exactly why it can't be used to stress
+        # anything. _sim_devices means "fake devices, real drivers": everything still runs,
+        # only the final sendto is diverted. See sim_devices().
+        self._sim_devices = False
         self._health_started = False   # guards start_health_monitor() (idempotent)
         self.signal_ema = {}           # mac_lower -> smoothed SNR (dB margin); see signal monitor
 
@@ -7659,7 +7723,9 @@ class SceneEngine:
                 # currently-armed ones.
                 self._bridge_strip_ips = {ip for ip in self._strip_delay
                                            if any(ip.startswith(p) for p in bridge_prefixes)}
-                if self._simulated or self._mapping_active:
+                # _sim_devices: the probe is a real unicast that a simulated strip can't answer,
+                # so every one would look permanently unarmed and get re-armed forever.
+                if self._simulated or self._mapping_active or self._sim_devices:
                     misses.clear()
                     continue
                 with self.strips._lock:
@@ -14246,7 +14312,9 @@ class SceneEngine:
         def _monitor():
             while True:
                 time.sleep(30)
-                if not self.light_map or self._simulated or self._mapping_active:
+                # _sim_devices: probing 10.99.0.x would just mark every simulated light offline.
+                if (not self.light_map or self._simulated or self._mapping_active
+                        or self._sim_devices):
                     continue
                 mapped = [ip for ip in self.light_map if ip is not None]
                 found_set = set(discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False))
@@ -14572,6 +14640,92 @@ class SceneEngine:
         # Go straight to Pulse on a fresh map (no disco intro), starting on red.
         self._update_staged_color(255, 0, 0)
         self.set_scene("pulse", reason="map-done")
+
+    def sim_devices(self, spec, wire="loopback"):
+        """Build a rig out of simulated devices: real drivers, real packets, no hardware.
+
+        `spec` is like "4x15,1x1" — four 15-segment strips and one bulb. Session-only; nothing
+        is written to settings.json.
+
+        Two things make this different from simulate_mapping() above, and both are the whole
+        point:
+
+        1. It does NOT set self.real = None. simulate_mapping does, and the ~40 `if self.real:`
+           guards then skip the entire driver — packet building, rate caps, locking, sockets —
+           which makes it useless for stress testing. Here `real` is a genuine GoveeDriver and
+           `strips` is the genuine StripDriver, so the 40Hz flush loop, the strip watchdog, the
+           stall check, the roll pump and every scene all run for real. Only the final sendto
+           is diverted (see _sendto_safe).
+        2. It can actually make STRIPS. simulate_mapping can't: strip-vs-bulb is decided by
+           _resolve_seg_counts looking the IP up in _last_scan_devices and calling
+           device_segments(sku), and "0.0.0.0" isn't in that dict, so device_segments("")
+           returns 1 and every simulated device is a flood. Rather than teach the classifier a
+           new special case, seed it with real SKUs it already knows — H618F really is the
+           15-segment strip on this rig, H14A1 really is a bulb — and let the existing code do
+           the right thing with no new branches.
+
+        Addresses come from 10.99.0.x: RFC1918, off the router's own subnet, so a stray packet
+        can never reach somebody's real bulb."""
+        global _SIM_WIRE, _SIM_IPS
+        groups = []
+        for part in str(spec).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            count, _, seg = part.partition("x")
+            groups.append((int(count), int(seg or 1)))
+        if not groups:
+            raise ValueError("empty sim spec")
+
+        new_map, sim_ips = [], set()
+        for count, seg in groups:
+            for _ in range(count):
+                ip = "10.99.0.%d" % (len(new_map) + 1)
+                # H618F = 15 segments, H14A1 = 1, both already in SKU_SEGMENTS. Anything else
+                # gets a synthetic SKU registered in the learned-segments cache instead.
+                if seg == 15:
+                    sku = "H618F"
+                elif seg == 1:
+                    sku = "H14A1"
+                else:
+                    sku = "SIM%d" % seg
+                    SKU_SEGMENTS[sku] = seg
+                _last_scan_devices[ip] = sku
+                _last_scan_ids[ip] = "sim-%s" % ip
+                new_map.append(ip)
+                sim_ips.add(ip)
+
+        _SIM_IPS = sim_ips
+        _SIM_WIRE = wire if wire in ("loopback", "drop") else "loopback"
+        self.light_map = new_map
+        self.real = GoveeDriver(new_map)
+        self.virtual.resize(len(new_map))
+        self._resolve_seg_counts()
+        self.offline_indices = set()
+        self.requires_remap = False
+        self._sim_devices = True
+        n_strip = sum(c for c, s in groups if s > 1)
+        n_seg = sum(c * s for c, s in groups if s > 1)
+        print("[Sim] %d device(s): %d strip(s) / %d segments, %d bulb(s), wire=%s"
+              % (len(new_map), n_strip, n_seg,
+                 sum(c for c, s in groups if s == 1), _SIM_WIRE))
+        _tm_event("SIM", "simulating %d devices (%d strip segments), wire=%s"
+                  % (len(new_map), n_seg, _SIM_WIRE), sev=1, gap=0)
+        self.set_scene("disco", reason="sim-start")
+        return {"devices": len(new_map), "strips": n_strip, "segments": n_seg,
+                "wire": _SIM_WIRE}
+
+    def sim_off(self):
+        """Drop the simulated rig. Does not attempt to re-adopt real lights — the startup
+        retry loop does that on its own once _sim_devices is clear."""
+        global _SIM_WIRE, _SIM_IPS
+        _SIM_WIRE, _SIM_IPS = None, set()
+        self._sim_devices = False
+        self.light_map = []
+        self.real = None
+        self._resolve_seg_counts()
+        _tm_event("SIM", "simulation off", sev=1, gap=0)
+        return {"devices": 0}
 
     def simulate_mapping(self, grid_size, disabled_positions):
         """Set up a virtual stage grid with no real lights — session only, not saved."""
@@ -15325,6 +15479,23 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length)) if length else {}
                 engine.set_highlight(body.get("indices", []))
                 self._json({"highlight": sorted(engine._highlight)})
+            elif self.path == "/sim":
+                # Auth-gated, unlike the rest of the control surface. This route can replace
+                # the light map, so an unauthenticated version could silently seize the rig
+                # mid-set — that would be a bug, not a feature. The gate is what lets the HIL
+                # harness add load on top of a real map without that risk.
+                if not _check_deploy_auth(self):
+                    self.send_response(401); self.end_headers(); return
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                try:
+                    if body.get("off"):
+                        self._json(engine.sim_off())
+                    else:
+                        self._json(engine.sim_devices(body.get("spec", "4x15,1x1"),
+                                                      body.get("wire", "loopback")))
+                except (ValueError, TypeError) as e:
+                    self._json({"error": str(e)})
             elif self.path == "/tapchase/start":
                 engine.tapchase_start()
                 self._json({"tapchase": True})
@@ -15529,6 +15700,15 @@ def main():
     ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--discover", action="store_true",
                     help="Scan for Govee bulbs, print their IPs, and exit")
+    # A startup flag rather than an env var: this server reads no environment today and that
+    # is worth keeping. It also means sim can't be switched on by accident mid-party.
+    ap.add_argument("--sim", default="",
+                    help="Simulate devices instead of real ones, e.g. '4x15,1x1' = four "
+                         "15-segment strips + one bulb. Real drivers and real packets; only "
+                         "the final send is diverted. Works with no hardware at all.")
+    ap.add_argument("--sim-wire", default="loopback", choices=("loopback", "drop"),
+                    help="loopback (default): really sendto() a discard port, so the syscall "
+                         "cost stays in the measurement. drop: skip the syscall entirely.")
     args = ap.parse_args()
 
     if args.discover:
@@ -15687,7 +15867,13 @@ def main():
         engine.set_auto(True)
         print("[auto] Restoring Auto Scene")
 
-    if not args.bulbs:
+    if args.sim:
+        # Before the discovery/adopt machinery below, so it never races the sim map.
+        try:
+            engine.sim_devices(args.sim, args.sim_wire)
+        except (ValueError, TypeError) as e:
+            print(f"[Sim] bad --sim spec {args.sim!r}: {e}")
+    elif not args.bulbs:
         def _attempt_connect():
             """Scan the LAN and, if any bulbs answer, build the real driver from the
             saved map (or adopt the discovered set) and start the health monitor.
@@ -15700,7 +15886,12 @@ def main():
             the simulated light_map, mark real bulbs offline (the unwanted "X"s), and resize
             the virtual grid down to however many real bulbs are mapped — exactly the reported
             "30+ lights collapse to 4" bug."""
-            if engine._simulated:
+            # _sim_devices for the same reason: a simulated rig's 10.99.0.x devices will never
+            # answer a scan, so rediscovery would overwrite the sim map mid-run. One of exactly
+            # three places where "fake devices, real drivers" has to suppress something —
+            # the other two are the health monitor and the strip watchdog, both of which do
+            # live discovery against IPs that cannot reply. Everything else stays live.
+            if engine._simulated or engine._sim_devices:
                 return False
             discovered = discover_govee(timeout=3.0)
             if not discovered:
