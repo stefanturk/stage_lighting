@@ -3878,15 +3878,15 @@
     const btn = document.getElementById('map-btn');
     btn.classList.add('holding');   // immediate red pulse so you know the press registered
     const fill = document.getElementById('map-btn-fill');
-    // 2s, matching the fill animation below — was 3s, shortened 2026-09-07 on request.
-    fill.style.transition = 'transform 2s linear';
+    // 1s, matching the fill animation below (3s -> 2s -> 1s over 2026-09-07 on request).
+    fill.style.transition = 'transform 1s linear';
     fill.style.transform = 'scaleX(1)';
     _mapHoldTimer = setTimeout(() => {
       btn.classList.remove('holding');
       fill.style.transition = '';
       fill.style.transform = 'scaleX(0)';
       fetch('/mapping/start', { method: 'POST' }).catch(() => {});
-    }, 2000);
+    }, 1000);
   }
 
   function mapHoldEnd(e) {

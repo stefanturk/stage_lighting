@@ -10439,7 +10439,10 @@ class SceneEngine:
                 nr, ng, nb, non = self.live_color[0], self.live_color[1], self.live_color[2], True
             else:
                 nr, ng, nb, non = raw
-            if self._roll_seg_boosted(roll, seg - 1, now):
+            # Spatial index, not seg - 1 — same reason as the _set_slot copy of this check: the
+            # rollout wave travels across the stage, and on a flipped strip the wire runs the
+            # other way.
+            if self._roll_seg_boosted(roll, self._slot_seg_pos.get(slot, seg - 1), now):
                 br, bg, bb, bon = self._highlight_color(nr, ng, nb)
                 self._strip_write_seg(ip, seg, br, bg, bb, bon)
             else:
@@ -12236,8 +12239,16 @@ class SceneEngine:
 
             entry = self._fw_entry
             entry_e = min(1.0, (t - entry['t0']) / self.FIREWORKS_STRIP_ENTRY_FADE_S) if entry else 1.0
-            for si, seg in cells:
-                v = seg_val[seg - 1]
+            # `cells` is in SPATIAL order (it was built by walking self._slots, and _build_slots
+            # appends a strip's slots nearest-the-mapped-cell first). seg_val/seg_rgb are authored
+            # in that same spatial space by the comet above — c["pos"] 0 is "the near end of the
+            # strip on stage", not "physical segment 1". So index them by position k, NOT by
+            # seg - 1. Indexing by seg - 1 is what made Flip ⇄ do nothing on Fireworks even after
+            # the slot-ordering fix (2026-09-07): it threw the slot order away and re-derived the
+            # comet's landing point from the physical segment number, so the streak always ran
+            # along the wire 1→N no matter which way the operator had flipped the strip.
+            for k, (si, seg) in enumerate(cells):
+                v = seg_val[k] if k < n else 0.0
                 if v <= 0.001:
                     if entry_e < 1.0:
                         pr, pg, pb = entry['prev'].get(si, (0, 0, 0))
@@ -12246,7 +12257,7 @@ class SceneEngine:
                     else:
                         self._set_slot(si, 0, 0, 0, on=False)   # true gap → black
                 else:
-                    cr, cg, cb = seg_rgb[seg - 1]
+                    cr, cg, cb = seg_rgb[k]
                     self._set_slot(si, int(cr * v), int(cg * v), int(cb * v))
 
     def _sparkle_loop(self, r, g, b):
@@ -13141,6 +13152,15 @@ class SceneEngine:
         # of phase offset against the other on-beat scenes, which is invisible on a scene that is
         # itself a symmetric on/off square wave, and buys an instant response on press.
         lit_parity = None
+        # Color Drift on Strobe: each flash steps the hue on from the last, so at full drift the
+        # stage walks the whole wheel in STROBE_HUE_CYCLE_S. The global drift thread already wanders
+        # live_color, but at DRIFT_HUE_PER_SEC * max DRIFT_SPEED_MULT = 0.04 hue/s that is a full
+        # wheel every 25s — which on a scene made of instantaneous flashes reads as "the knob does
+        # nothing" (2026-09-07 user report). This rides ON TOP of live_color, so the chosen swatch
+        # is still where the walk starts and the ordinary drift still moves the base underneath.
+        # At drift 0 it contributes exactly nothing and Strobe is bit-for-bit what it was.
+        STROBE_HUE_CYCLE_S = 4.0
+        hue_t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             speed = self.scene_speeds.get('strobe', 1)
@@ -13151,6 +13171,17 @@ class SceneEngine:
             if tick != last_tick:
                 last_tick = tick
                 if tick % 2 == lit_parity:
+                    d = self.drift_amount
+                    if d > 0:
+                        # Sampled once per flash and held for it, rather than re-pushed every
+                        # frame: a flash is a single instantaneous look, and _set_all_reliable is
+                        # a FORCED double send to the whole fleet — running it per frame would be
+                        # ~40 full-stage bursts a second. So the wheel is walked in flash-sized
+                        # steps, which is what the eye reads on a strobe anyway.
+                        h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+                        h = (h + (time.monotonic() - hue_t0) * d / STROBE_HUE_CYCLE_S) % 1.0
+                        fr, fg, fb = colorsys.hsv_to_rgb(h, s, v)
+                        r, g, b = int(fr * 255), int(fg * 255), int(fb * 255)
                     self._set_all_reliable(r, g, b)
                 else:
                     self._set_all_reliable(0, 0, 0, on=False)
