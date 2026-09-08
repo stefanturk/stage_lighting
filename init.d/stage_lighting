@@ -6,9 +6,22 @@ USE_PROCD=1
 
 SCRIPT=/root/stage_lighting/stage_lighting.py
 
+# The main process is GIL-bound to about one core, and on this 4-core router the per-segment
+# slew and packet build were what saturated it. Two output workers take the rig from ~22Hz with
+# ~11 late ticks a second to ~39-40Hz with almost none. Set to 0 to fall straight back to the
+# original single-process flush loop.
+#
+# DEFAULT 0 UNTIL MEMORY IS MEASURED ON THE LIVE RIG. The benchmarks that justified 2 and 3
+# workers all ran under --sim with the service stopped, which does not pay for the real Govee
+# drivers, discovery and audio sharing the box. Live, 3 workers exhausted the router's 118MB,
+# OOM-killed children and drove load average to 34; 2 workers ran at ~35Hz but with under 6MB
+# available, which is not margin. Raise this only after measuring mem_avail_mb on the real rig
+# under a real scene for several minutes.
+STRIP_WORKERS=0
+
 start_service() {
     procd_open_instance
-    procd_set_param command python3 "$SCRIPT"
+    procd_set_param command python3 "$SCRIPT" --strip-workers "$STRIP_WORKERS"
     procd_set_param stdout 1
     procd_set_param stderr 1
     # retry 0 = respawn forever. Never permanently give up on a long-running

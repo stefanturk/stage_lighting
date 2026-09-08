@@ -6837,6 +6837,7 @@ class SceneEngine:
         self._strip_worker_evts = []
         self._strip_worker_stats = None
         self._strip_worker_born = []   # per-worker launch monotonic, for the relaunch cooldown
+        self._strip_worker_deaths = []  # per-worker recent death times, for the give-up rule
         self._strip_cfg_dirty = True   # push the ip/delay/bridge/disabled config on the next tick
         self._strip_cfg_last = None    # last pushed config, so we only send real changes
         self._strip_cfg_next_check = 0.0
@@ -8220,6 +8221,7 @@ class SceneEngine:
         self._strip_worker_evts = bundle["evts"]
         self._strip_worker_procs = bundle["procs"]
         self._strip_worker_born = bundle["born"]
+        self._strip_worker_deaths = [[] for _ in range(self._strip_worker_n)]
         for ip, cnt in self._strip_n.items():        # adopt whatever the map already resolved
             self._bus_attach(ip, cnt)
         self._strip_worker_cfg_push(force=True)
@@ -8240,12 +8242,46 @@ class SceneEngine:
         # A relaunched worker has no idea what it owns until it's told.
         self._strip_cfg_dirty = True
 
+    def _strip_workers_giveup(self, why):
+        """Shut the workers down for good and hand the strips back to the in-process flush loop.
+
+        The engine has mirrored every strip write into BOTH `_strip_buf` and the bus all along,
+        so `_strip_flush_loop` — which has been idling as a config courier — picks up mid-show
+        from correct state the moment the bus goes away. Strips keep running; they just go back
+        to sharing the main process's core."""
+        _crash_log("strip workers giving up: %s — falling back to in-process flush" % why)
+        _tm_event("STRIP-WORKER", "workers disabled (%s), strips back on the main process" % why,
+                  sev=4)
+        print("[Strips] %s — falling back to the in-process flush loop" % why)
+        try:
+            self._strip_worker_stop.set()
+            for p in self._strip_worker_procs:
+                if p is not None and p.is_alive():
+                    p.terminate()
+                    p.join(1.0)
+        except Exception:
+            pass
+        # Order matters: the flush loop resumes SENDING the instant this is None, so the workers
+        # must already be stopped or two processes would stream to the same strips.
+        self._strip_bus = None
+        self._strip_worker_stats = None
+
     def _strip_worker_watchdog(self):
         """Relaunch a worker that died or wedged. A dead strip worker means a shard of the rig
         freezes on its last frame with no error anywhere — exactly the class of silent failure
         that cost several sessions on the strip-freeze bug — so it is checked explicitly rather
-        than trusted to stay up."""
+        than trusted to stay up.
+
+        But relaunching *unconditionally* is worse than not relaunching at all. On this 118MB
+        router a worker that gets OOM-killed is a worker whose replacement will also be
+        OOM-killed, and each attempt asks the kernel for another ~28MB interpreter. That turns
+        one dead worker into a permanent respawn storm — measured live at load average 33 with
+        `/state` taking ten seconds. So repeated deaths back off, and enough of them in a row
+        means this box cannot carry this many workers: give up and let the strips run on the
+        main process, which is merely slower rather than a rig that stops answering."""
         WEDGE_S = 5.0
+        DEATH_WINDOW_S = 180.0    # deaths older than this aren't part of the current problem
+        DEATH_LIMIT = 3           # this many inside the window = it isn't going to work
         while not self._strip_worker_stop.is_set():
             self._strip_worker_stop.wait(2.0)
             if self._strip_worker_stop.is_set():
@@ -8253,17 +8289,28 @@ class SceneEngine:
             now = time.monotonic()
             for wid, p in enumerate(self._strip_worker_procs):
                 try:
-                    if now - self._strip_worker_born[wid] < WEDGE_S:
+                    deaths = self._strip_worker_deaths[wid]
+                    # Deaths age out, so a worker that recovers gets its fast cooldown back.
+                    del deaths[:sum(1 for t in deaths if now - t > DEATH_WINDOW_S)]
+                    # Back off before re-launching: 5s after the first death, then 10s, 20s.
+                    cooldown = WEDGE_S * (2 ** len(deaths))
+                    if now - self._strip_worker_born[wid] < cooldown:
                         continue          # give a fresh worker time to draw its first breath
                     beat = self._strip_worker_stats[wid * _STRIP_STAT_N + 5]
                     dead = (p is None or not p.is_alive())
                     wedged = (beat > 0.0 and now - beat > WEDGE_S)
                     if not (dead or wedged):
                         continue
-                    _crash_log("strip worker %d %s — relaunching"
-                               % (wid, "died" if dead else "wedged"))
-                    _tm_event("STRIP-WORKER", "worker %d %s, relaunched"
-                              % (wid, "died" if dead else "wedged"), sev=3)
+                    deaths.append(now)
+                    if len(deaths) >= DEATH_LIMIT:
+                        self._strip_workers_giveup(
+                            "worker %d died %d times in %.0fs"
+                            % (wid, DEATH_LIMIT, now - deaths[0]))
+                        return
+                    _crash_log("strip worker %d %s — relaunching (death %d)"
+                               % (wid, "died" if dead else "wedged", len(deaths)))
+                    _tm_event("STRIP-WORKER", "worker %d %s, relaunched (%d)"
+                              % (wid, "died" if dead else "wedged", len(deaths)), sev=3)
                     if p is not None and p.is_alive():
                         p.terminate()
                         p.join(1.0)
