@@ -17,6 +17,11 @@ SCRIPT=/root/stage_lighting/stage_lighting.py
 # OOM-killed children and drove load average to 34; 2 workers ran at ~35Hz but with under 6MB
 # available, which is not margin. Raise this only after measuring mem_avail_mb on the real rig
 # under a real scene for several minutes.
+#
+# A memory-pressure guard now stands the workers down automatically (MemAvailable below 6MB, or
+# load average above 12, sustained ~10s) and hands the strips back to the in-process flush loop
+# — see STRIP_WORKER_MEM_FLOOR_MB in stage_lighting.py. That makes raising this survivable, not
+# safe: the rate drops back to ~20Hz when it fires. 1 has never been tested live.
 STRIP_WORKERS=0
 
 start_service() {

@@ -4331,6 +4331,26 @@ _STRIP_CTL_N = 4
 # heartbeat (monotonic) so the parent can tell a wedged worker from an idle one.
 _STRIP_STAT_N = 6
 
+# --- Memory-pressure guard ---------------------------------------------------------------
+# Death-counting alone is NOT enough to keep the workers safe on this box, and that is a
+# measured result, not a precaution. Live with 2 workers the rig held ~35Hz for several
+# minutes and then degraded into a starvation spiral — load average 47, /state dead, SSH
+# unable to finish a banner exchange — with *nothing ever crashing*, so the death counter in
+# _strip_worker_watchdog never so much as incremented. The box suffocates quietly.
+#
+# Two triggers, because the two observables fail in different orders. MemAvailable falling is
+# the clean signal when a worker's copy-on-write pages diverge fast; but at 2 workers it sat
+# around 8MB while the box was already thrashing, so memory alone would have missed it. Load
+# average catches that case: it is a 1-minute average and therefore laggy, but the real
+# failure took minutes, and load1 climbing past 12 on a 4-core router whose w0 idle is ~2.8 is
+# unambiguous — nothing healthy does that.
+#
+# Both are deliberately set to fire while the box is still well enough to hand off cleanly.
+# Standing the workers down costs frame rate; not standing them down costs the show.
+STRIP_WORKER_MEM_FLOOR_MB = 6.0   # w0 idle measured ~13MB; healthy w2 measured ~8MB
+STRIP_WORKER_LOAD_CEILING = 12.0  # w0 idle load1 ~2.8; the live failure reached 47
+STRIP_WORKER_PRESSURE_TICKS = 5   # consecutive 2s watchdog checks, so ~10s of sustained bad
+
 
 class _StripBus:
     """Shared-memory frame bus between the main process and the strip output workers.
@@ -8266,6 +8286,34 @@ class SceneEngine:
         self._strip_bus = None
         self._strip_worker_stats = None
 
+    def _strip_worker_pressure(self):
+        """Is the box going under? Returns a human-readable reason, or None if it looks fine.
+
+        Both reads are cheap enough for a 2s cadence — /proc/meminfo is one short file and
+        getloadavg is a syscall — which matters, because a guard that itself costs CPU on a
+        saturated router would be part of the problem it is watching for.
+
+        Both thresholds are calibrated against this specific 4-core, 118MB, swapless router, so
+        the whole check is gated on /proc/meminfo being readable. No meminfo means a dev Mac,
+        where a load average of 12 is an ordinary build rather than a rig about to stop
+        answering — there the guard fails OPEN and never stands the workers down.
+        """
+        try:
+            mem_kb = _mem_available_kb()
+            if mem_kb is None:
+                return None
+            mem_mb = mem_kb / 1024.0
+            if mem_mb < STRIP_WORKER_MEM_FLOOR_MB:
+                return "MemAvailable %.1fMB below the %.1fMB floor" % (
+                    mem_mb, STRIP_WORKER_MEM_FLOOR_MB)
+            load1 = os.getloadavg()[0]
+            if load1 > STRIP_WORKER_LOAD_CEILING:
+                return "load average %.1f above the %.1f ceiling" % (
+                    load1, STRIP_WORKER_LOAD_CEILING)
+        except (OSError, AttributeError, ValueError):
+            pass
+        return None
+
     def _strip_worker_watchdog(self):
         """Relaunch a worker that died or wedged. A dead strip worker means a shard of the rig
         freezes on its last frame with no error anywhere — exactly the class of silent failure
@@ -8282,11 +8330,26 @@ class SceneEngine:
         WEDGE_S = 5.0
         DEATH_WINDOW_S = 180.0    # deaths older than this aren't part of the current problem
         DEATH_LIMIT = 3           # this many inside the window = it isn't going to work
+        pressure = 0              # consecutive checks the box has looked like it's going under
         while not self._strip_worker_stop.is_set():
             self._strip_worker_stop.wait(2.0)
             if self._strip_worker_stop.is_set():
                 return
             now = time.monotonic()
+
+            # Memory/load pressure is checked BEFORE the per-worker loop, because the whole
+            # point is to get out while the handoff can still be done cleanly — relaunching a
+            # worker into a box that is already suffocating just deepens the hole.
+            why = self._strip_worker_pressure()
+            if why is not None:
+                pressure += 1
+                if pressure >= STRIP_WORKER_PRESSURE_TICKS:
+                    self._strip_workers_giveup(
+                        "%s for %.0fs" % (why, 2.0 * pressure))
+                    return
+            else:
+                pressure = 0      # a blip is not a trend; only sustained pressure counts
+
             for wid, p in enumerate(self._strip_worker_procs):
                 try:
                     deaths = self._strip_worker_deaths[wid]
