@@ -4389,7 +4389,7 @@ TM_MAX_POINTS = 2000              # server-side decimation ceiling for a full hi
 TM_SERIES = (
     "cpu_load1", "proc_cpu_pct", "mem_avail_mb", "audio_backlog_s", "audio_shed_rate", "audio_skew",
     "audio_capture_busy", "audio_level", "frame_late_flush", "frame_late_pulse",
-    "frame_late_scene", "late_ms_max", "tx_pps", "strip_fps", "threads", "http_reqs",
+    "frame_late_scene", "late_ms_max", "tx_pps", "strip_fps", "flush_hz", "threads", "http_reqs",
     "state_build_ms", "scene_switch_ms", "sample_slip_ms",
 )
 # Series where a decimation bucket must report its MAX, not its mean: these are spike
@@ -4426,7 +4426,7 @@ _TM = None                        # the _SessionMetrics ring; None until _metric
 # was late, so the steady-state cost of this instrumentation is exactly zero.
 _PACE = {
     "flush_late": 0, "pulse_late": 0, "scene_late": 0, "late_ms": 0.0,
-    "http_reqs": 0, "state_build_ms": 0.0, "scene_switch_ms": 0.0,
+    "http_reqs": 0, "state_build_ms": 0.0, "scene_switch_ms": 0.0, "flush_ticks": 0,
 }
 
 
@@ -4587,6 +4587,7 @@ def _metrics_sampler(engine):
             _PACE["http_reqs"] = 0
             _PACE["state_build_ms"] = 0.0
             _PACE["scene_switch_ms"] = 0.0
+            _PACE["flush_ticks"] = 0
             _TM.add_sample({
                 "cpu_load1": os.getloadavg()[0],
                 # THIS process's own CPU, as a percent of one core. cpu_load1 is a 1-minute
@@ -4612,6 +4613,7 @@ def _metrics_sampler(engine):
                 # should step up when a hold lands on a scene whose per-frame randomness
                 # defeats StripDriver's unchanged-frame throttle.
                 "strip_fps": max(0.0, strip_now - strip_prev) / TM_SAMPLE_S,
+                "flush_hz": pace["flush_ticks"] / TM_SAMPLE_S,
                 "threads": threading.active_count(),
                 "http_reqs": pace["http_reqs"],
                 "state_build_ms": pace["state_build_ms"],
@@ -7614,6 +7616,11 @@ class SceneEngine:
         next_tick = prev_t + 0.025
         while not self._strip_flush_stop.is_set():
             try:
+                # Iterations/sec, so "the strips update less often" can be split into its two
+                # very different causes: a flush loop running slower than its 40Hz target
+                # (flush_hz falls) versus a loop keeping pace but sending nothing because
+                # StripDriver.frame is deduping or throttling (flush_hz holds, strip_fps falls).
+                _PACE["flush_ticks"] += 1
                 with self._strip_lock:
                     suppress = self._strip_mapping_suppress | self._disabled_row_ips | self._disabled_sku_ips
                     snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
