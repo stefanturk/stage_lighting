@@ -9206,6 +9206,24 @@ class SceneEngine:
             self._handoff_gen = self._gen + 1   # the incoming gen _start() is about to create
         else:
             self._kill()
+        # A newly chosen scene starts from the CHOSEN palette color, not from wherever hue
+        # drift had wandered to (2026-09-07 user request: "the new scene seems to be based on
+        # the drifted color instead of resetting to the chosen color"). The outgoing scene
+        # keeps the drifted color it was actually showing — that was frozen into
+        # _outgoing_live_color just above, before this reset — so a soft handoff still looks
+        # continuous; only the incoming scene snaps back to the swatch. Drift then re-anchors
+        # on the chosen hue and wanders out from there again, instead of compounding on top of
+        # the offset it had already accumulated under the previous scene.
+        if self.live_color != self.staged_color or self._gliding:
+            self.live_color = self.staged_color
+            # No mid-scene reapply ease across a scene change — the whole scene is changing,
+            # so _live_color_eased should be a straight passthrough from the first frame.
+            self._prev_live = None
+            self._color_changed_at = None
+            if self.drift_amount > 0.0:
+                self._restart_drift()   # zeroes the wander offset, re-anchors on staged_color
+            else:
+                self._stop_drift()      # cancels a drift→0 return glide still easing back
         self._reveal_claimed = set()
         self._reveal_claimed_at = {}
         self._strip_seg_outgoing = set()
