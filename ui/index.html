@@ -1319,6 +1319,12 @@
       transform: translate(-50%, -50%);
       pointer-events: none;
       text-shadow: 0 0 8px rgba(200,0,0,0.6);
+      /* Above .light-num (z-index 4). Without this the ✕ has auto z-index and loses to the
+         number, which is also absolutely positioned and centered on the same spot — the two
+         glyphs overlap exactly, so the number drew on top and the "this light is lost" mark was
+         the thing you couldn't read (2026-09-07 report). The corner ⚠ badge above stays at 2:
+         it never overlaps the number, so it has nothing to win against. */
+      z-index: 5;
     }
     /* Weak-signal (bulb too far) badge — coexists with offline ✕ (corner vs centre) */
     .light.sig-weak::before {
@@ -2485,13 +2491,20 @@
     _appliedSwatch = idx;
   }
 
-  function selectColor(idx, r, g, b) {
+  // The local half of selectColor: swatch state + selected highlight, no network. Split out so
+  // the hold-release path can pick a color and fire the scene as ONE request (see onRelease /
+  // setScene's `color` argument) instead of racing a /color POST against a /scene POST.
+  function selectColorLocal(idx) {
     holdCmd('color');
     selectedSwatch = idx;
-    const preset = PRESETS[idx];
     document.querySelectorAll('.swatch').forEach((el, i) => {
       el.classList.toggle('selected', i === idx);
     });
+  }
+
+  function selectColor(idx, r, g, b) {
+    selectColorLocal(idx);
+    const preset = PRESETS[idx];
     applyNoDriftState(preset);
     if (_holdActive) {
       // Mid-hold: apply immediately to the held scene, as if the → button was hit.
@@ -3115,9 +3128,23 @@
         // has already moved on — reverting to _myPrevScene here would silently undo that other,
         // unrelated tap out from under the user a moment later.
         if (currentScene === sceneName) {
+          // ONE request, not three. This used to call selectColor(), which fires a /drift POST
+          // and a fire-and-forget /color POST, and then setScene() right behind it — so the
+          // release cost two extra round-trips AND left /color and /scene to arrive in whatever
+          // order the network chose (see the server's ?r=&g=&b= comment: /color landing second
+          // washed the just-restored scene flat to a solid color). The /drift POST was wrong on
+          // its own terms too: it ran while the HELD scene was still engine.current, so it saved
+          // the restored scene's drift onto Strobe's preset. _set_scene_locked already restores
+          // the incoming scene's own saved drift, so nothing needs to be sent for it here.
           const prev = PRESETS[_myPrevSwatch];
-          if (prev) selectColor(_myPrevSwatch, prev.r, prev.g, prev.b);
-          setScene(_myPrevScene, true);
+          if (prev) {
+            selectColorLocal(_myPrevSwatch);
+            _driftCommandedAt = Date.now();
+            driftSlider.disabled = !!prev.noDrift;
+            driftSlider.style.opacity = prev.noDrift ? '0.25' : '1';
+          }
+          setScene(_myPrevScene, true,
+                   prev ? { r: prev.r, g: prev.g, b: prev.b, idx: _myPrevSwatch } : null);
         }
       } else {
         // Tap: a permanent change — fire it WITH its roll-out (hold is the only thing that
@@ -3155,7 +3182,11 @@
   // a superseded call's request still completes server-side (harmless, if wasteful) but its
   // response is discarded client-side once a newer tap has already taken over.
   let _sceneReqSeq = 0;
-  async function setScene(name, instant = false) {
+  // `color` (a {r,g,b} plus the swatch index it came from) folds the color change INTO the
+  // /scene request rather than sending /color first. Used by the hold-release revert, where the
+  // scene and the color always change together — see the server-side ?r=&g=&b= comment for the
+  // race two separate POSTs could lose.
+  async function setScene(name, instant = false, color = null) {
     const _mySeq = ++_sceneReqSeq;
     // Pressing OFF while auto is on disables auto mode (the server does this too;
     // update the toggle optimistically so it doesn't flash back on before the next poll).
@@ -3183,7 +3214,9 @@
     // applied — otherwise every scene press paid for a redundant /color round-trip before
     // the /scene POST that actually starts the fade even went out, adding a fixed ~one
     // network round-trip of delay to every button press for no visible reason.
-    if (p && selectedSwatch !== _appliedSwatch) {
+    if (color) {
+      setAppliedSwatch(color.idx);   // the color rides along on the /scene URL below
+    } else if (p && selectedSwatch !== _appliedSwatch) {
       await fetch('/color', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3198,7 +3231,10 @@
     // the real lights if it happened to arrive after the newer tap's own request.
     if (_mySeq !== _sceneReqSeq) return;
     try {
-      const sceneUrl = instant ? `/scene/${name}?instant=1` : `/scene/${name}`;
+      const q = [];
+      if (instant) q.push('instant=1');
+      if (color) q.push(`r=${color.r}&g=${color.g}&b=${color.b}`);
+      const sceneUrl = q.length ? `/scene/${name}?${q.join('&')}` : `/scene/${name}`;
       const data = await fetch(sceneUrl, { method: 'POST' }).then(r => r.json());
       // A newer tap already took over while this request was in flight — its own call will
       // apply its own response and clear the lock when IT resolves; this one is stale, discard it.
@@ -3842,14 +3878,15 @@
     const btn = document.getElementById('map-btn');
     btn.classList.add('holding');   // immediate red pulse so you know the press registered
     const fill = document.getElementById('map-btn-fill');
-    fill.style.transition = 'transform 3s linear';
+    // 2s, matching the fill animation below — was 3s, shortened 2026-09-07 on request.
+    fill.style.transition = 'transform 2s linear';
     fill.style.transform = 'scaleX(1)';
     _mapHoldTimer = setTimeout(() => {
       btn.classList.remove('holding');
       fill.style.transition = '';
       fill.style.transform = 'scaleX(0)';
       fetch('/mapping/start', { method: 'POST' }).catch(() => {});
-    }, 3000);
+    }, 2000);
   }
 
   function mapHoldEnd(e) {

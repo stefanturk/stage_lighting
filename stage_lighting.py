@@ -30,6 +30,7 @@ import sys
 import threading
 import traceback
 import time
+import urllib.parse
 from multiprocessing import sharedctypes as mp_sharedctypes
 try:
     import webbrowser
@@ -3926,6 +3927,17 @@ class GoveeDriver:
             return
         with self._lock:
             self._send_ip(self._ips[index], r, g, b, on, force)
+
+    def clear_rate_cap(self):
+        """Forget when each bulb was last sent to, so the very next frame goes out immediately
+        instead of being swallowed by MIN_SEND_S. Only for a scene change out of a scene that
+        just did a FORCED full-fleet write — Strobe's off-half is the case this exists for: it
+        leaves every bulb at near-black with a fresh _last_t stamp, so the incoming scene's first
+        (unforced) frame is dropped by the rate cap and the stage stays dark until a later frame
+        gets through. Deliberately does NOT touch _last: dirty-tracking still suppresses genuinely
+        redundant packets, so this can't cause a burst on a stage that is already correct."""
+        with self._lock:
+            self._last_t.clear()
 
     def pulse_reassert(self, final=False):
         """Beat Light: re-send every bulb's TRUE target (self._last_true) through the normal send
@@ -9210,6 +9222,16 @@ class SceneEngine:
         self._reveal_claimed_at = {}
         self._strip_seg_outgoing = set()
         self._instant = instant   # hold/preview → scenes skip their entry roll-out
+        # Leaving Strobe: drop the per-bulb rate cap so the incoming scene's first frame lands at
+        # once. Strobe is the only scene that ends its every half-period with a FORCED full-fleet
+        # write (_set_all_reliable, twice), so on the half where that write was the off-half every
+        # bulb is sitting at near-black with a just-refreshed _last_t — and the incoming scene's
+        # first frames are unforced, so the cap drops them and the stage stays black for the rest
+        # of MIN_SEND_S plus however long it takes a surviving packet to get through. That is the
+        # "sizable everything-off moment when the old scene comes back" from the 2026-09-07 report.
+        # Only on the way OUT of strobe, so nothing else changes.
+        if self.current == "strobe" and name != "strobe":
+            self.real.clear_rate_cap()
         self.current = name
         # Off used to force pulse_enabled off (and persist that) here, on the theory that Beat
         # Light flashing on a dark stage makes no sense. Removed 2026-09 (user request): the ONLY
@@ -13072,14 +13094,28 @@ class SceneEngine:
         # in sync with other on-beat scenes/taps instead of drifting from whenever this scene
         # happened to start.
         last_tick = None
+        # Which parity of the half-period grid is the LIT half. Anchored on the first tick this
+        # loop sees so strobe always opens on a full-length flash — root cause of the 2026-09-07
+        # report "it takes almost 0.5-1s for the strobing to actually start, and the speed feels
+        # off until it settles". The parity used to be hardcoded to `tick % 2 == 0`, i.e. tied to
+        # the beat grid's own origin, so entering strobe on an odd tick meant the scene's very
+        # first act was to black the whole stage out and hold it there for a full half-period
+        # before the first flash — 0.5s at the default speed, a full 1.0s at Slow. Landing
+        # mid-tick made that opening dark stretch a random partial length too, which is the
+        # "speed varies then settles" part. Anchoring the parity instead costs at most a half-beat
+        # of phase offset against the other on-beat scenes, which is invisible on a scene that is
+        # itself a symmetric on/off square wave, and buys an instant response on press.
+        lit_parity = None
         while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             speed = self.scene_speeds.get('strobe', 1)
             half = max(0.03, self.tap.beat_seconds * self.SPEED_STROBE[speed] / 2)
             tick = self._beat_index(half)
+            if lit_parity is None:
+                lit_parity = tick % 2
             if tick != last_tick:
                 last_tick = tick
-                if tick % 2 == 0:
+                if tick % 2 == lit_parity:
                     self._set_all_reliable(r, g, b)
                 else:
                     self._set_all_reliable(0, 0, 0, on=False)
@@ -14031,12 +14067,22 @@ class SceneEngine:
         self._resolve_seg_counts()
         self._seg_placements = {ip: list(c) for ip, c in seg_placements.items()}
         self._seg_disabled = {ip: set(k) for ip, k in seg_disabled.items()}
-        self._build_slots()
+        # _strip_dir MUST be committed BEFORE _build_slots(), not after. Root cause of the
+        # 2026-09-07 report "Flip ⇄ while mapping a strip doesn't actually reverse the segment
+        # order": the flip is only ever consumed by _strip_coords(), which _build_slots() calls to
+        # lay out each strip's segments. This block used to run AFTER the _build_slots() below (and
+        # after the one _resolve_seg_counts() does internally), so BOTH rebuilds read the PREVIOUS
+        # session's _strip_dir off disk — the flip the operator had just chosen and watched the
+        # chase confirm landed in memory and in settings.json, but never reached the live slot
+        # table. It only took effect on the next server restart, which is exactly why it read as
+        # "the button does nothing." _strip_indices is populated by _resolve_seg_counts() above, so
+        # this is safe to compute here.
         strip_dir = {}
         for disc_idx, stage_idx in self._mapping_assignments:
             if stage_idx in self._strip_indices:
                 strip_dir[stage_idx] = self._mapping_dirs.get(disc_idx, 1)
         self._strip_dir = dict(strip_dir)
+        self._build_slots()
         # Save stable device IDs so the health monitor can auto-reconnect a device
         # that came back on a new DHCP IP (common for bridged 192.168.68.x devices).
         device_id_map = {str(i): _last_scan_ids[ip]
@@ -14417,6 +14463,27 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 rest = self.path[len("/scene/"):]
                 name, _, query = rest.partition("?")
                 instant = "instant=1" in query   # hold/preview → snap, no roll-out, no beat-sync wait
+                # Optional ?r=&g=&b=: stage this color as part of the SAME request that switches
+                # the scene, instead of the client firing /color and /scene back to back. Added
+                # 2026-09-07 for the hold-to-preview release path (hold Strobe, let go, land back
+                # on the previous scene with the previous color), which is the one place that
+                # always changes both at once. Two separate POSTs raced: nothing orders them, and
+                # if /color landed AFTER /scene it set _color_dirty on the scene that had just
+                # started — whose maintenance loop then washed the whole zone flat to the staged
+                # color ("it comes back to a FULLY SOLID color everywhere"). If it landed after in
+                # the other direction the scene simply opened on the held color instead of the
+                # restored one. Doing it here is atomic under the engine's own _scene_lock —
+                # _set_scene_locked clears _color_dirty itself, so there is no wash left pending —
+                # and it saves a full network round-trip off the release, which is the rest of
+                # what read as "the old scene doesn't come back smoothly".
+                qs = urllib.parse.parse_qs(query)
+                try:
+                    cr, cg, cb = (int(qs[k][0]) for k in ("r", "g", "b"))
+                except (KeyError, ValueError, IndexError):
+                    pass
+                else:
+                    if all(0 <= v <= 255 for v in (cr, cg, cb)):
+                        engine._update_staged_color(cr, cg, cb)
                 # Answer honestly instead of accepting it and doing nothing. The engine refuses an
                 # unknown name too (see _set_scene_locked), but a 200 for a scene that will never
                 # appear is how a stale client stays broken quietly.
