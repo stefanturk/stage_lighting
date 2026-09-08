@@ -17,6 +17,7 @@ touches either implementation:  python3 hil/test_strip_slew_parity.py
 """
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import stage_lighting as sl                                      # noqa: E402
@@ -55,9 +56,13 @@ def run_case(name, steps, slew_s, entry_after, dim_after, outgoing_segs=()):
     steps: list of (dt, target_colors). entry_after/dim_after: seconds from t0 that the
     corresponding window stays open (0 = never opened)."""
     real_monotonic = sl.time.monotonic
+    tmp = None
     try:
         eng = _FakeEngine()
-        bus = sl._StripBus()
+        # The bus is now an mmap both processes open by path rather than an inherited
+        # RawArray, so even a single-process test needs somewhere to put it.
+        tmp = tempfile.mkdtemp(prefix="slewparity")
+        bus = sl.StripBus(os.path.join(tmp, "bus"), create=True)
         bus.attach(IP, NSEG)
         wire, dim_snap = {}, {}
 
@@ -102,6 +107,10 @@ def run_case(name, steps, slew_s, entry_after, dim_after, outgoing_segs=()):
         return True
     finally:
         sl.time.monotonic = real_monotonic
+        if tmp:
+            for f in os.listdir(tmp):
+                os.unlink(os.path.join(tmp, f))
+            os.rmdir(tmp)
 
 
 def main():

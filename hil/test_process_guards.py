@@ -53,7 +53,9 @@ class _FakeEngine(object):
         self._strip_worker_procs = [_AlwaysAlive()]
         self._strip_worker_deaths = [[]]
         self._strip_worker_born = [1e12]  # far future = always inside the spawn cooldown
-        self._strip_worker_stats = [0.0] * sl._STRIP_STAT_N
+        # Worker stats now live in the shared mapping rather than a separate array, so the
+        # watchdog reads them off the bus. Only the heartbeat slot is ever touched here.
+        self._strip_bus = _FakeBus()
         self.gave_up = None
 
     # Substitutes for the real reader, which would report the machine running the test.
@@ -77,8 +79,14 @@ class _FakeEngine(object):
 
 
 class _AlwaysAlive(object):
-    def is_alive(self):
-        return True
+    """A live worker. subprocess.Popen.poll() returns None while the child is running."""
+
+    def poll(self):
+        return None
+
+
+class _FakeBus(object):
+    stats = [0.0] * (sl.STRIP_MAX_WORKERS * sl._STRIP_STAT_N)
 
 
 def run(name, readings, expect_giveup):

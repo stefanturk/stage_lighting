@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""Strip output: the wire path, the shared-memory bus, and the worker process itself.
+
+**This module must never import stage_lighting.** That is the entire reason it exists, and it
+is load-bearing rather than stylistic. A strip worker runs as its own OS process on a router
+with 118MB of RAM and no swap, so what it costs to *start* is the whole design constraint:
+
+    bare python3                                              4.2MB
+    + socket, struct, base64, json, mmap, select, ctypes      6.4MB   <- this module
+    + stage_lighting                                         28.2MB   <- fatal
+
+Measured on the live router 2026-09-08. The previous design forked the main process instead,
+which looks free — a fork shares its parent's pages — and is not: CPython refcounts every
+object it touches, so a forked worker doing sustained independent work private-copies the
+interpreter page by page and drifts from ~1MB toward ~28MB over minutes. Live with two of them
+the rig held 35Hz for several minutes and then went to load average 47 with /state dead, SSH
+unable to finish a banner exchange, and *nothing having crashed*. A spawned worker has no
+parent heap to diverge from: 6.4MB on the first tick and 6.4MB an hour later.
+
+So the dependency is inverted. Rather than stage_lighting owning StripDriver and the worker
+holding a second copy of it — two implementations of a wire protocol, free to drift apart in
+exactly the way that produces "the strips look slightly wrong sometimes" — the wire path lives
+HERE and stage_lighting imports it. One copy, driven by both processes.
+
+Two consequences of that inversion to keep in mind when editing:
+
+  · Mutable module globals (_SIM_WIRE, _SIM_IPS, _TX_STRIP_FRAMES) live here, and must be read
+    through the module (`strip_worker._SIM_WIRE`), never imported by name — a `from … import
+    _SIM_WIRE` binds a copy that never sees a later write.
+  · Anything this module needs from the program at large arrives as a hook (tx_fail_hook) or an
+    argument, never as an import.
+"""
+import base64
+import ctypes
+import json
+import mmap
+import os
+import select
+import socket
+import sys
+import threading
+import time
+from collections import deque
+
+# ── Shared layout ────────────────────────────────────────────────────────────────
+# Defined once, here, and imported by stage_lighting. Both processes index the same bytes of
+# the same mapping, so a skew between two copies of these numbers would not raise anything —
+# it would quietly paint the wrong strip the wrong color.
+STRIP_MAX_DEVICES = 128        # ceiling on simultaneously-driven strips
+STRIP_MAX_SEGS = 64            # >= SEG_MAX (56), so any real strip fits
+STRIP_MAX_WORKERS = 8          # ceiling on workers, for the stats block's size
+# Per-strip control block, 4 doubles: slew seconds, entry-fade deadline, dim deadline, dim
+# fraction. The dim ease (STRIP_ENTRY_FROM_BLACK) targets a dimmed copy of what the strip is
+# CURRENTLY SHOWING, and that displayed state lives in whichever process runs the slew — so we
+# send the fraction and let the worker apply it to its own wire, rather than shipping a whole
+# target frame the main process would first have to reconstruct.
+_STRIP_CTL_N = 4
+# Per-worker stats, 6 doubles: ticks, frames sent, late ticks, worst lateness ms, cpu seconds,
+# heartbeat (monotonic) so the parent can tell a wedged worker from an idle one.
+_STRIP_STAT_N = 6
+
+# Scene-entry timings. They live here because _strip_worker_slew needs them and this module
+# cannot import SceneEngine; SceneEngine takes its class attributes from these names, so there
+# is still exactly one value for each.
+STRIP_ENTRY_FADE_S = 2.0
+STRIP_DIM_EASE_S = 0.15
+
+# ── Device simulation ────────────────────────────────────────────────────────────
+# None = off (normal operation), "loopback" or "drop" = on. Set at startup (--sim), by
+# POST /sim, or — in a worker — by a config message. Read on every packet, see _sendto_safe.
+_SIM_WIRE = None
+_SIM_IPS = set()
+_TX_STRIP_FRAMES = 0     # cumulative razer frames sent to strips (see StripDriver._send_razer)
+
+# Set by stage_lighting to its _diag_tx_fail. Left None in a worker process, which has no
+# diagnostics ring to record into — and must not grow one, since the whole point of this
+# module is what it does NOT drag in.
+tx_fail_hook = None
+
+
+def sim_set(wire, ips):
+    """Turn device simulation on or off for this process. The one writer of these globals."""
+    global _SIM_WIRE, _SIM_IPS
+    _SIM_WIRE = wire if wire in ("loopback", "drop") else None
+    _SIM_IPS = set(ips or ())
+
+
+def _sendto_safe(sock, pkt, ip, port, kind):
+    """Send one UDP packet with one immediate retry on OSError, then log-and-drop.
+    Used by every Govee send site so failures are visible in bulb_diag.log instead
+    of silently vanishing — the retry heals a one-off transient error (e.g. a bridge
+    hiccup); if the retry also fails, the packet is dropped exactly like today, but
+    now recorded (rate-limited) so a burst of failures shows up in forensics.
+
+    This is also the device-simulation intercept, and it is the ONLY one, because it is the
+    single choke point every real light packet passes through (the exceptions are the
+    discovery scans and the mapping chase, both of which sim disables outright). Intercepting
+    here means everything upstream still runs byte-for-byte: the JSON/razer packet build, the
+    base64 and XOR checksum, both driver locks, the rate caps and keepalives, StripDriver's
+    _last_wire dedupe, the 40Hz flush loop's per-strip work, and _diag_tx accounting. That is
+    the point — a simulated rig has to cost what a real one costs, or it proves nothing. A
+    SimGoveeDriver subclass would have had to override exactly this one call anyway, across
+    six construction sites plus a StripDriver that is built inside SceneEngine.__init__ and
+    never injected: strictly more code for strictly less fidelity."""
+    if _SIM_WIRE is not None and ip in _SIM_IPS:
+        if _SIM_WIRE == "drop":
+            return True
+        # "loopback": do a REAL sendto to a discard port. The syscall, the buffer copy and the
+        # kernel path are genuinely part of the load being measured, so keeping them keeps
+        # tx_pps honest. Failures here are swallowed rather than routed to tx_fail_hook: a
+        # kernel that surfaces the ICMP port-unreachable asynchronously would otherwise
+        # manufacture a TXFAIL storm and poison the very telemetry this exists to gather.
+        try:
+            sock.sendto(pkt, ("127.0.0.1", 9))
+        except OSError:
+            pass
+        return True
+    try:
+        sock.sendto(pkt, (ip, port))
+        return True
+    except OSError:
+        try:
+            sock.sendto(pkt, (ip, port))
+            return True
+        except OSError as e2:
+            if tx_fail_hook is not None:
+                try:
+                    tx_fail_hook(ip, kind, str(e2))
+                except Exception:
+                    pass
+            return False
+
+
+def _pulse_peak(r, g, b, cap=3.0):
+    """Downbeat pulse peak: scale (r,g,b) up so its brightest channel hits 255, preserving hue —
+    an actual "snap to full brightness", not a fixed multiply. A fixed factor (e.g. x1.7) barely
+    moves an already-bright pixel and clips unevenly across channels for saturated colors; scaling
+    to the pixel's own headroom makes every lit pixel hit true full brightness at the peak (a
+    pixel already at max channel 255 is returned unchanged — physically can't go brighter). Near-
+    black is also passed through unboosted (threshold 2, not 0) — GoveeDriver stores "off" bulbs
+    as (1,1,1), not (0,0,0), and normalizing THAT to max would flash every off bulb full white.
+
+    `cap` bounds how many times brighter than its own current value a pixel can be pushed —
+    without it, a very dim pixel (e.g. (5,5,20)) gets scaled ~12x to near-full-white, an absolute
+    swing so much bigger than what a bright pixel gets that the decay ramp (see _fire_pulse_flash)
+    reads as a glitchy wobble on dim segments while barely showing on bright ones. `cap=None`
+    reproduces the original uncapped scale-to-255 behavior (used by Beat Light's "hard" mode);
+    capping at <= the natural scale always keeps every channel <=255 already, so no extra clamping
+    is needed here — that's handled downstream by _pulse_blend regardless."""
+    mx = max(r, g, b)
+    if mx <= 2:
+        return (r, g, b)
+    scale = 255.0 / mx
+    if cap is not None:
+        scale = min(scale, cap)
+    return (r * scale, g * scale, b * scale)
+
+
+def _pulse_blend(orig, peak, blend):
+    """Interpolate from `peak` (blend=0, the flash) back down to `orig` (blend=1, the scene's
+    true color), clamped/rounded to int RGB."""
+    r = peak[0] * (1 - blend) + orig[0] * blend
+    g = peak[1] * (1 - blend) + orig[1] * blend
+    b = peak[2] * (1 - blend) + orig[2] * blend
+    return (min(255, max(0, int(r))), min(255, max(0, int(g))), min(255, max(0, int(b))))
+
+
+class StripDriver:
+    """Per-segment AND whole-device color for Govee RGBIC strips over LAN. Keyed by IP — one
+    instance drives every strip.
+
+    Per-segment uses RAZER STREAMING (DreamView/Chroma mode): activate once, then each UDP packet
+    carries the WHOLE strip as one raw RGB frame (`BB 00 FA B0 00 <count> <r,g,b x count> <XOR>`,
+    base64 in a `razer` cmd). Frames are replace-latest — the firmware renders the newest frame and
+    a dropped packet self-heals on the next one. HARDWARE-PROVEN on the H618F at 40 FPS (2026-07-07).
+    The old `ptReal 33 05 15 01` opcode path was removed: the MCU services those from a tiny buffer
+    and silently DROPS commands under burst (measured: 60-opcode burst lost its final marker), which
+    was the root cause of the multi-segment lag/desync.
+
+    A whole-device `fill` is the universal fallback (one colorwc/frame) used by every non-segment
+    scene — never send colorwc while razer mode is active (unknown interaction); exit razer first
+    (razer_exit). Every send is try/except-wrapped: a strip error can never take down the show.
+
+    NOTE (multi-process): the razer-armed set (_razer_t) and the dedupe caches below are
+    per-instance, and with workers running there are two instances per strip — the engine's and
+    the owning worker's — while the strip itself has only ONE real state. Anything that changes
+    that real state must be forwarded to the other side, or a worker goes on streaming frames at
+    a strip that stopped listening and the strip sits black with nothing logged. See
+    SceneEngine._strips_razer_exit; this cost a live outage on 2026-09-08."""
+    PORT = 4003
+    MIN_SEND_S = 0.07   # rate-cap for fill() only; frame() paces itself (flush loop 25ms = throttle)
+    # Re-send an unchanged fill/frame at most this often (heals drops).
+    KEEPALIVE_S = 1.0
+    # Tightened resend for strips reached over a wifi bridge (e.g. HomeNet) only — added
+    # 2026-08-28 after the HomeNet strip sat frozen through a real, sustained bout of packet
+    # loss on a contended wifi hop (see _strip_watchdog_loop's docstring). A bridge hop is the
+    # only population that actually needs faster healing; applying 0.35s to every strip
+    # (including strips with zero wifi contention, the common case) measurably raised
+    # _strip_flush_loop's idle CPU cost (~3x more razer resends/sec across every strip, all the
+    # time) — see [[chronic-cpu-load-strip-flush-beat-pulse]]. Callers pass this in via
+    # frame()'s `keepalive` override for ips under settings.bridge_prefixes; local strips keep
+    # the plain KEEPALIVE_S above.
+    BRIDGE_KEEPALIVE_S = 0.35
+    # Defensive periodic re-assertion of the razer-ON bit, for bridge strips only — added
+    # 2026-08-29 after root-causing the "HomeNet strip stuck on one color, ignoring every
+    # command, until a fresh deploy" recurrence (happening ~1-2x/week, 5GHz move alone didn't
+    # fully fix it). Root cause: the physical strip can silently exit streaming mode (trigger
+    # not fully pinned down — link tested clean this time via ping, so likely a brief bridge-hop
+    # blip too short to show in a snapshot) while our _razer_t bookkeeping still believes it's
+    # armed; frame() only sends razer-ON once per arming BY DESIGN (a redundant one visibly
+    # re-inits streaming on the H61D3 rope), and the only watchdog (_strip_watchdog_loop) probes
+    # discovery (port 4001/4002), which stays reachable the whole time — it can never detect a
+    # device that dropped streaming while staying otherwise alive. Confirmed live: manually
+    # replaying razer-OFF/ON re-synced a stuck strip instantly with zero restart. Confirmed via
+    # a live A/B (4 redundant razer-ON pulses, 5s apart, strip solid-on) that THIS strip's SKU
+    # (H618F) — unlike the H61D3 — shows no visible blink on a redundant activation. So unlike a
+    # blind global re-arm (rejected for the H61D3 case), a periodic defensive resend scoped to
+    # ONLY bridge strips is safe here and bounds how long a silent drop can persist instead of
+    # requiring a manual restart. See _strip_watchdog_loop for where this fires.
+    BRIDGE_RAZER_REARM_S = 10.0
+    # Send-rate cap for CHANGED frames to bridge strips only — added 2026-09-02 to test a live
+    # report ("strip goes green a LOT during active play, never during Auto Dim/pulse, briefly
+    # correct right after a scene change"). Root-cause theory: _strip_flush_loop sends a fresh
+    # razer frame to EVERY strip on EVERY 40Hz tick whenever its color changed (frame()'s dirty
+    # check only throttles UNCHANGED frames, via `keepalive` above) — during colorful/animated
+    # scenes that's ~40 UDP packets/sec continuously to this one device over the HomeNet
+    # double-hop bridge, vs. ~3/sec (BRIDGE_KEEPALIVE_S) during Auto Dim's near-static pulse
+    # color. That 13x traffic swing lines up exactly with when the symptom appears/disappears —
+    # the strip's own onboard fallback (looked green) kicking in when it hasn't gotten a valid
+    # frame in a while, which fits a bridge link overloaded by our own send rate better than a
+    # true silent razer-mode exit (the thing BRIDGE_RAZER_REARM_S above already guards). Capped
+    # to 12Hz here — still smooth for a strip animation, ~70% less traffic to this one ip.
+    BRIDGE_MIN_SEND_S = 1.0 / 12.0
+    # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
+    # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
+    # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).
+    # Power-cycle recovery is handled by the engine's strip watchdog (_strip_watchdog_loop), which
+    # probes armed strips and calls rearm() when one drops and returns. A power-cycled strip drops
+    # out of streaming mode and would otherwise ignore frames until a mode change.
+    RAZER_ON_PT = "uwABsQEK"    # BB 00 01 B1 01 0A — enter streaming mode
+    RAZER_OFF_PT = "uwABsQAL"   # BB 00 01 B1 00 0B — leave streaming mode
+
+    def __init__(self):
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._lock = threading.Lock()
+        # Both caches hold the TRUE requested target (pre pulse_blend transform), not whatever was
+        # actually transmitted — dirty-tracking compares against the true target (so a scene
+        # repeating the same true color still dedupes normally), and Beat Light's pulse_reassert()
+        # re-sends from these so it always re-derives from the real target, never from its own
+        # previous boosted output, and is never stomped by a scene's concurrent write (both paths
+        # go through fill()/frame(), which apply whatever pulse_blend currently is).
+        self._last_frame = {}  # ip -> [(r,g,b) per segment] last razer frame requested
+        self._last_fill = {}   # ip -> (r,g,b,on) last whole-device color requested
+        # ...and the POST-pulse_blend bytes actually transmitted, which is what the dirty checks
+        # compare: a Beat Light blend change makes an otherwise-unchanged frame/fill genuinely
+        # dirty (so the 40 Hz flush loop propagates the blend by itself, no extra resends), and a
+        # true-color change that doesn't alter the wire bytes sends nothing.
+        self._last_wire = {}       # ip -> [(r,g,b) per segment] last razer frame TRANSMITTED
+        self._last_fill_wire = {}  # ip -> (r,g,b) last whole-device color TRANSMITTED
+        self._last_t = {}      # ip -> monotonic time of last actual send
+        self._razer_t = {}     # ip -> monotonic time razer activation was last sent
+        self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
+        self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+
+    def _send_razer(self, ip, pt_b64):
+        msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
+        # Counted separately from the bulbs' _TX_PKTS: strip frames were never counted at all,
+        # and they are exactly the traffic the "Sparkle defeats the _last_wire dedupe, so every
+        # 40Hz flush emits a full frame instead of throttling to the 1Hz keepalive" theory is
+        # about. Without this the theory is untestable. Plain += under the GIL, no lock — this
+        # is per-strip-per-flush-tick.
+        global _TX_STRIP_FRAMES
+        _TX_STRIP_FRAMES += 1
+        _sendto_safe(self._sock, msg, ip, self.PORT, "razer")
+
+    @staticmethod
+    def frame_packet(colors):
+        """One razer frame: the whole strip's colors in a single packet (LedFx 'pre_dreams' header)."""
+        pkt = [0xBB, 0x00, 0xFA, 0xB0, 0x00, len(colors)]
+        for (r, g, b) in colors:
+            pkt += [int(r) & 0xFF, int(g) & 0xFF, int(b) & 0xFF]
+        c = 0
+        for x in pkt:
+            c ^= x
+        pkt.append(c)
+        return bytes(pkt)
+
+    def fill(self, ip, r, g, b, on=True, force=False):
+        """Whole-device single color (the universal fallback). on=False -> near-black (keeps the
+        strip powered, like the floods). Dirty-tracked + rate-capped, mirroring GoveeDriver."""
+        if ip is None:
+            return
+        if not on:
+            r, g, b = 1, 1, 1
+        r, g, b = int(r), int(g), int(b)
+        now = time.monotonic()
+        with self._lock:
+            sr, sg, sb = (r, g, b)
+            if on and self.pulse_blend != 1.0:
+                sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
+            sr, sg, sb = int(sr), int(sg), int(sb)
+            same = self._last_fill_wire.get(ip) == (sr, sg, sb)   # wire bytes — see __init__ note
+            since = now - self._last_t.get(ip, 0.0)
+            if not force:
+                if same and since < self.KEEPALIVE_S:
+                    return
+                if not same and since < self.MIN_SEND_S:
+                    return
+            pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
+                "color": {"r": sr, "g": sg, "b": sb},
+                "colorTemInKelvin": 0}}}).encode()
+            if not _sendto_safe(self._sock, pkt, ip, self.PORT, "colorwc"):
+                return
+            self._last_fill[ip] = (r, g, b, on)   # true target — see __init__ note
+            self._last_fill_wire[ip] = (sr, sg, sb)
+            self._last_frame.pop(ip, None)   # a whole-device fill invalidates the frame cache
+            self._last_wire.pop(ip, None)
+            self._last_t[ip] = now
+
+    def frame(self, ip, colors, force=False, keepalive=None, min_interval=None):
+        """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
+        segment (its length IS the device's segment count — never hardcoded). Activates razer
+        mode on the first frame after arming only: brightness -> activate -> brief settle, the
+        LedFx wake ritual. Never re-sent mid-stream — a redundant razer-ON visibly re-inits
+        streaming on some SKUs (H61D3 blinked once per re-send); a strip that power-cycles is
+        re-armed by the engine's strip watchdog via rearm(). Identical frames are skipped until
+        `keepalive` seconds (default KEEPALIVE_S; callers pass BRIDGE_KEEPALIVE_S for strips
+        reached over a wifi bridge), then re-sent once — an idempotent refresh that heals any
+        dropped frame (no per-segment dirty tracking needed). `min_interval` additionally caps
+        how often CHANGED frames may send at all (normally uncapped, up to the flush loop's own
+        40Hz) — callers pass BRIDGE_MIN_SEND_S for bridge strips, see that constant."""
+        if ip is None or not colors:
+            return 0
+        if keepalive is None:
+            keepalive = self.KEEPALIVE_S
+        now = time.monotonic()
+        with self._lock:
+            if ip not in self._razer_t:
+                # pin firmware brightness before activating — dimming is done in color math,
+                # so the strip's own brightness must stay 100 no matter what the Govee app did
+                msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": 100}}}).encode()
+                _sendto_safe(self._sock, msg, ip, self.PORT, "brightness")
+                # The settle exists to let real firmware wake without flickering. There is no
+                # firmware in sim, and paying it there would be actively harmful: these sleeps
+                # are held UNDER self._lock, so N simulated strips serialize 0.2s x N on the
+                # first flush tick — 8 strips = 1.6s of wedged flush loop, which would show up
+                # as a fake stall and discredit the very telemetry being validated.
+                # (Holding the global lock across these is arguably wrong for real hardware
+                # too — the ritual only needs per-IP serialization — but that is a separate
+                # change, and frame_late_flush spiking on every real re-arm is now visible
+                # evidence for it rather than a hunch.)
+                _settle = 0.0 if _SIM_WIRE else 0.1
+                if _settle:
+                    time.sleep(_settle)
+                self._send_razer(ip, self.RAZER_ON_PT)
+                self._razer_t[ip] = now
+                if _settle:
+                    time.sleep(_settle)
+            colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
+            send_colors = colors
+            if self.pulse_blend != 1.0:
+                send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
+                               for (r, g, b) in colors]
+            same = self._last_wire.get(ip) == send_colors   # wire bytes — see __init__ note
+            since = now - self._last_t.get(ip, 0.0)
+            if not force and same and since < keepalive:
+                return 0
+            if not force and min_interval and since < min_interval:
+                return 0
+            self._send_razer(ip, base64.b64encode(self.frame_packet(send_colors)).decode())
+            self._last_frame[ip] = colors   # true target — see __init__ note
+            self._last_wire[ip] = send_colors
+            self._last_fill[ip] = None   # a razer frame invalidates the whole-device cache
+            self._last_fill_wire.pop(ip, None)
+            self._last_t[ip] = now
+        return 1
+
+    def rearm(self, ip):
+        """Forget an ip's razer-activation state so the next frame() redoes the full first-time
+        activation (brightness pin -> razer ON -> settle -> repaint). Called by the engine's strip
+        watchdog when an armed strip was observed to drop and come back (power cycle / Wi-Fi
+        drop) — its razer mode died with it, and blind periodic re-activation is not an option
+        (it visibly blinks some SKUs mid-stream, see frame())."""
+        with self._lock:
+            self._razer_t.pop(ip, None)
+            self._last_frame.pop(ip, None)
+            self._last_wire.pop(ip, None)
+            self._last_t.pop(ip, None)
+
+    def razer_exit(self, ip):
+        """Leave streaming mode (so colorwc works again) and forget razer state. Harmless if the
+        strip was never in razer mode — used when a strip stops being driven per-segment (e.g. its
+        SKU toggles out of sku_per_segment) and after scans as restart insurance (a server restart
+        must not strand a strip ignoring colorwc)."""
+        if ip is None:
+            return
+        with self._lock:
+            self._send_razer(ip, self.RAZER_OFF_PT)
+            self._razer_t.pop(ip, None)
+            self._last_frame.pop(ip, None)
+            self._last_wire.pop(ip, None)
+
+    def invalidate(self, ip):
+        """Forget all cached per-segment / whole-device state for an ip so the next send repaints
+        it from scratch. Used when a strip stops being driven per-segment so a later return to
+        strip mode can't be silently skipped by a stale dirty cache."""
+        with self._lock:
+            self._last_frame.pop(ip, None)
+            self._last_fill.pop(ip, None)
+            self._last_wire.pop(ip, None)
+            self._last_fill_wire.pop(ip, None)
+            self._last_t.pop(ip, None)
+
+    def pulse_reassert(self, final=False):
+        """Beat Light: nudge strips toward the current pulse_blend. Razer-frame strips are
+        deliberately NOT resent mid-ramp — the 40 Hz flush loop re-derives every frame under the
+        live blend by itself (frame()'s dirty check compares post-blend wire bytes), so an extra
+        resend per blend step only pushed the frame rate past the hardware-proven 40 FPS (55+ fps
+        with back-to-back sub-4ms doubles, measured — part of the packet-burst overload that made
+        soft mode strobe; see GoveeDriver.pulse_reassert). Fills have no flush loop, so they're
+        re-sent here through fill()'s own dirty check + rate cap. `final=True` (a ramp's last
+        step, hard mode's edges) forces both paths so the peak/true-color restore lands
+        immediately instead of waiting out a flush tick or a rate-cap window."""
+        if final:
+            for ip, colors in list(self._last_frame.items()):
+                if colors:
+                    self.frame(ip, colors, force=True)
+        for ip, last in list(self._last_fill.items()):
+            if last:
+                r, g, b, on = last
+                self.fill(ip, r, g, b, on, force=final)
+
+
+# ── The shared-memory frame bus ──────────────────────────────────────────────────
+# Transport is plain shared memory, not a queue: at 100 strips x 15 segments x 40Hz a queue
+# would be 4000 pickled messages/sec and would cost more than the work it carries. Main writes
+# target colors into a flat byte array; workers read their own slots. Writes are single-element
+# ctypes stores, atomic under the GIL, so no lock is needed on the frame data — the worst case
+# is one frame showing a half-updated colour, which is invisible at 40Hz.
+#
+# The backing store is one mmap of a file on tmpfs (RAM-backed on the router, so no flash
+# wear), NOT multiprocessing.RawArray. RawArray's handles are inherited through fork for free
+# but cannot cross a spawn, and spawning is precisely what makes a worker cost 6MB instead of
+# 28MB — an mmap of a named path has no inheritance semantics at all: both sides simply open
+# the same file. It is also what lets a worker be a plain subprocess.Popen of this script
+# rather than a multiprocessing.Process, which would re-import __main__ (i.e. all of
+# stage_lighting) in the child and put the 28MB straight back.
+#
+# Field order is largest-alignment-first (doubles, then ints, then bytes) so every typed view
+# starts on a natural boundary — mmap gives us a page-aligned base, and unaligned loads on the
+# router's MIPS core are at best slow.
+_LAYOUT = (
+    ("pulse", ctypes.c_double, 3),
+    ("ctl", ctypes.c_double, STRIP_MAX_DEVICES * _STRIP_CTL_N),
+    ("stats", ctypes.c_double, STRIP_MAX_WORKERS * _STRIP_STAT_N),
+    ("segn", ctypes.c_int, STRIP_MAX_DEVICES),
+    ("gen", ctypes.c_int, STRIP_MAX_DEVICES),
+    ("frame", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS * 3),
+    ("outg", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
+)
+
+
+def _bus_size():
+    total = 0
+    for _name, ctype, n in _LAYOUT:
+        total += ctypes.sizeof(ctype) * n
+    return total
+
+
+BUS_BYTES = _bus_size()
+
+
+class StripBus:
+    """Shared-memory frame bus between the main process and the strip output workers.
+
+    Slot-indexed rather than ip-keyed: an ip is assigned a fixed slot on attach, and every
+    array is indexed by that slot. Keeping the layout fixed means a remap does not have to
+    reallocate or re-synchronise anything — it just rewrites the ip->slot map and bumps the
+    config generation.
+
+    `slot_of` and `_free` are main-process-only bookkeeping: they are ordinary dicts, not
+    shared, because a worker's copy would go stale the moment the map changed. Workers get the
+    live ip->slot map through their config channel instead."""
+
+    def __init__(self, path, create=False):
+        self.path = path
+        if create:
+            # O_TRUNC so a leftover file from a killed instance can't hand us its stale frame
+            # data as our starting state.
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.ftruncate(fd, BUS_BYTES)
+                self._mm = mmap.mmap(fd, BUS_BYTES)
+            finally:
+                os.close(fd)
+        else:
+            fd = os.open(path, os.O_RDWR)
+            try:
+                self._mm = mmap.mmap(fd, BUS_BYTES)
+            finally:
+                os.close(fd)
+        off = 0
+        for name, ctype, n in _LAYOUT:
+            setattr(self, name, (ctype * n).from_buffer(self._mm, off))
+            off += ctypes.sizeof(ctype) * n
+        self.slot_of = {}          # ip -> slot (main process only)
+        self._free = list(range(STRIP_MAX_DEVICES))
+        self._lock = threading.Lock()
+        if create:
+            self.pulse[0], self.pulse[1], self.pulse[2] = 1.0, 5.0, 0.0
+
+    def close(self):
+        """Drop every typed view before unmapping — ctypes keeps the buffer exported, and mmap
+        refuses to close while an export is outstanding (BufferError)."""
+        for name, _ctype, _n in _LAYOUT:
+            setattr(self, name, None)
+        try:
+            self._mm.close()
+        except (BufferError, ValueError):
+            pass
+
+    def unlink(self):
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+    # ── main-process writers ────────────────────────────────────────────────
+    def attach(self, ip, n_seg):
+        """Give `ip` a slot (idempotent). Returns the slot, or None if we're full."""
+        with self._lock:
+            slot = self.slot_of.get(ip)
+            if slot is None:
+                if not self._free:
+                    return None
+                slot = self._free.pop(0)
+                self.slot_of[ip] = slot
+            self.segn[slot] = min(int(n_seg), STRIP_MAX_SEGS)
+            return slot
+
+    def detach(self, ip):
+        with self._lock:
+            slot = self.slot_of.pop(ip, None)
+            if slot is None:
+                return
+            self.segn[slot] = 0
+            self._free.append(slot)
+
+    def write_seg(self, slot, seg, col):
+        o = (slot * STRIP_MAX_SEGS + (seg - 1)) * 3
+        self.frame[o] = col[0] & 255
+        self.frame[o + 1] = col[1] & 255
+        self.frame[o + 2] = col[2] & 255
+        self.gen[slot] += 1
+
+    def write_all(self, slot, col, n):
+        o = slot * STRIP_MAX_SEGS * 3
+        r, g, b = col[0] & 255, col[1] & 255, col[2] & 255
+        self.frame[o:o + n * 3] = bytes((r, g, b)) * n
+        self.gen[slot] += 1
+
+    def read(self, slot, n):
+        o = slot * STRIP_MAX_SEGS * 3
+        raw = bytes(self.frame[o:o + n * 3])
+        return [(raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]) for i in range(n)]
+
+    def set_ctl(self, slot, slew_s=None, entry_until=None, dim_until=None, dim_frac=None):
+        b = slot * _STRIP_CTL_N
+        if slew_s is not None:
+            self.ctl[b] = slew_s
+        if entry_until is not None:
+            self.ctl[b + 1] = entry_until
+        if dim_until is not None:
+            self.ctl[b + 2] = dim_until
+        if dim_frac is not None:
+            self.ctl[b + 3] = dim_frac
+
+    def set_ctl_all(self, **kw):
+        """Same, applied to every attached slot — the scene-switch case, where slew/entry/dim are
+        engine-wide scalars rather than per-strip values."""
+        for slot in list(self.slot_of.values()):
+            self.set_ctl(slot, **kw)
+
+    def set_outgoing(self, slot, seg, on):
+        self.outg[slot * STRIP_MAX_SEGS + (seg - 1)] = 1 if on else 0
+
+    def clear_outgoing(self):
+        self.outg[:] = bytes(len(self.outg))
+
+    def set_pulse(self, blend, cap, bump=False):
+        self.pulse[0] = blend
+        self.pulse[1] = -1.0 if cap is None else cap
+        if bump:
+            self.pulse[2] += 1
+
+
+def _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now):
+    """Per-segment ease toward `target` — the worker-process twin of SceneEngine._slew_toward.
+
+    Same shape and same arithmetic, reading the shared control block instead of engine
+    attributes, with `wire` (currently-displayed float color) and `dim_snap` passed in as the
+    caller's own state. Module-level rather than a closure so the two implementations can be run
+    against each other directly — see hil/test_strip_slew_parity.py, which exists because a
+    silent divergence here would show up as "the strips look slightly wrong sometimes", which is
+    close to undebuggable after the fact.
+
+    Plain RGB lerp, NOT an HSV blend: this runs for every segment of every strip on every tick,
+    and two colorsys conversions per segment here previously spiked the router's load from ~3
+    to 18+."""
+    b = slot * _STRIP_CTL_N
+    slew_s, entry_until = bus.ctl[b], bus.ctl[b + 1]
+    dim_until, dim_frac = bus.ctl[b + 2], bus.ctl[b + 3]
+    cur = wire.get(slot)
+    if cur is None or len(cur) != len(target):
+        wire[slot] = [(float(r), float(g), float(b_)) for (r, g, b_) in target]
+        return target
+    if now < dim_until:
+        # Snapshot the displayed color the first tick of each dim window and ease toward a
+        # dimmed copy of THAT, not of the live (already-easing) wire — otherwise the target
+        # chases the value it's being lerped into and the ease never lands.
+        snap = dim_snap.get(slot)
+        if snap is None or snap[0] != dim_until:
+            snap = (dim_until, [(r * dim_frac, g * dim_frac, b_ * dim_frac)
+                                for (r, g, b_) in cur])
+            dim_snap[slot] = snap
+        tgt = snap[1]
+        out = []
+        alpha = min(1.0, (dt / STRIP_DIM_EASE_S) * 3.0)
+        for i in range(len(target)):
+            cr, cg, cb = cur[i]
+            dr, dg, db = tgt[i] if i < len(tgt) else (0.0, 0.0, 0.0)
+            cr += (dr - cr) * alpha
+            cg += (dg - cg) * alpha
+            cb += (db - cb) * alpha
+            cur[i] = (cr, cg, cb)
+            out.append((int(round(cr)), int(round(cg)), int(round(cb))))
+        return out
+    entry_active = now < entry_until
+    if not entry_active and slew_s <= 0:
+        wire[slot] = [(float(r), float(g), float(b_)) for (r, g, b_) in target]
+        return target
+    obase = slot * STRIP_MAX_SEGS
+    out = []
+    for i, (tr, tg, tb) in enumerate(target):
+        if entry_active and not bus.outg[obase + i]:
+            s = max(slew_s, STRIP_ENTRY_FADE_S)
+        else:
+            s = slew_s
+        cr, cg, cb = cur[i]
+        if s <= 0:
+            cr, cg, cb = float(tr), float(tg), float(tb)
+        else:
+            alpha = min(1.0, (dt / s) * 3.0)
+            cr += (tr - cr) * alpha
+            cg += (tg - cg) * alpha
+            cb += (tb - cb) * alpha
+        cur[i] = (cr, cg, cb)
+        out.append((int(round(cr)), int(round(cg)), int(round(cb))))
+    return out
+
+
+# ── The worker process ───────────────────────────────────────────────────────────
+# Control channel is this process's STDIN, carrying newline-delimited JSON, and that choice
+# does three jobs at once that previously needed three mechanisms:
+#
+#   · a config message (a JSON object) replaces the multiprocessing.Queue
+#   · an EMPTY line is the Beat Light wake — a strip flash has to go out now, not on the next
+#     25ms boundary, and a tight sub-poll would burn a real slice of a MIPS core doing nothing
+#     99% of the time. select() on one fd gives an Event's semantics for free.
+#   · EOF is "stop", and that one is the important one: it means an orphaned worker whose
+#     parent died — killed by SIGKILL, replaced by os.execv, OOM-killed — notices and exits by
+#     itself. The forked design needed the parent to stay alive and well enough to reap its
+#     children, which is exactly what it wasn't during the failures that mattered.
+_CFG_POLL_S = 0.25          # config is slow-moving by definition; see the drain loop
+_TICK_S = 0.025             # 40Hz
+
+
+def _worker_log(path, line):
+    """Append to the crash log without importing the program that owns it. Never raises."""
+    if not path:
+        return
+    try:
+        with open(path, "a") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), line))
+    except OSError:
+        pass
+
+
+def _read_msgs(stdin_fd, buf, timeout):
+    """Wait up to `timeout` for control input, then drain everything already buffered.
+
+    Returns (messages, woken, eof). `buf` is a mutable bytearray carried across calls: a pipe
+    write is not guaranteed to arrive as whole lines, so a partial tail has to survive until
+    the rest of it shows up.
+    """
+    msgs, woken, eof = [], False, False
+    # Block once for the tick's remaining time, then keep reading with a zero timeout until the
+    # pipe is drained — so a burst of config plus wakes is consumed in one pass rather than one
+    # message per 25ms tick.
+    wait = max(0.0, timeout)
+    while True:
+        try:
+            ready = select.select([stdin_fd], [], [], wait)[0]
+        except (OSError, ValueError):
+            return msgs, woken, True
+        if not ready:
+            break
+        try:
+            chunk = os.read(stdin_fd, 65536)
+        except OSError:
+            return msgs, woken, True
+        if not chunk:
+            eof = True                # writer closed: the parent is gone (see the block above)
+            break
+        buf.extend(chunk)
+        wait = 0.0
+    # Parse whole lines only. A pipe write is not guaranteed to arrive line-aligned, so a
+    # partial tail stays in `buf` and is completed by a later call.
+    while True:
+        nl = buf.find(b"\n")
+        if nl < 0:
+            break
+        line = bytes(buf[:nl])
+        del buf[:nl + 1]
+        if not line.strip():
+            woken = True              # bare newline = pulse wake
+            continue
+        try:
+            msgs.append(json.loads(line.decode()))
+        except ValueError:
+            pass                      # a malformed line must never stop the show
+    return msgs, woken, eof
+
+
+def apply_msgs(cfg, msgs):
+    """Fold control messages into `cfg`; return the (rearm ips, forget slots) they carried.
+
+    Separate from the loop so the parent's side of this contract can be tested against the
+    exact code the worker runs — the failure this guards against is not a crash but a worker
+    quietly holding stale state (which strips it owns, whether one is armed), which is how the
+    strips ended up black after a remap.
+    """
+    rearm, forget = [], []
+    for msg in msgs:
+        # "rearm"/"forget" are events, not state, so they're collected out of the message
+        # rather than merged into cfg. rearm exists because the razer-activation handshake
+        # lives in each process's own StripDriver: the main process is the thing that detects a
+        # strip having power-cycled (or takes one out of streaming mode itself, during a
+        # remap), so it has to forward that here or this worker goes on streaming frames at a
+        # strip that stopped listening.
+        rearm.extend(msg.pop("rearm", ()))
+        forget.extend(msg.pop("forget", ()))
+        if "sim_wire" in msg:
+            sim_set(msg.pop("sim_wire"), msg.pop("sim_ips", ()))
+        # JSON has no set type, so the two set-valued fields arrive as lists.
+        for key in ("bridge", "suppress"):
+            if key in msg:
+                msg[key] = set(msg[key])
+        cfg.update(msg)
+    return rearm, forget
+
+
+def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
+    """One strip output worker. Owns every strip whose slot satisfies slot %% n_workers == wid.
+
+    Runs the identical pipeline the in-process flush loop ran — read targets, ease them
+    (_strip_worker_slew), honour disabled segments and per-device delay, hand to StripDriver —
+    but on its own core, with its own socket, for its own shard. Nothing here touches the scene
+    engine; the only inputs are the shared mapping and the control channel.
+
+    Deliberately defensive: this process must never be able to take down the show. Every
+    iteration is wrapped, and a crash is left to the parent's watchdog to relaunch."""
+    try:
+        os.nice(-2)                      # output pacing matters more than background work
+    except OSError:
+        pass
+    bus = StripBus(bus_path)
+    drv = StripDriver()
+    cfg = {"ips": {}, "delay": {}, "bridge": set(), "disabled": {}, "suppress": set()}
+    wire = {}                            # slot -> [(r,g,b) floats] currently displayed
+    dim_snap = {}                        # slot -> (dim_until, [target floats]) for the dim ease
+    delay_hist = {}
+    last_pulse_seq = -1.0
+    sbase = wid * _STRIP_STAT_N
+    stats = bus.stats
+    prev_t = time.monotonic()
+    next_tick = prev_t + _TICK_S
+    inbuf = bytearray()
+
+    while True:
+        try:
+            now = time.monotonic()
+            dt = now - prev_t
+            prev_t = now
+            blend, cap, pseq = bus.pulse[0], bus.pulse[1], bus.pulse[2]
+            drv.pulse_blend = blend
+            drv.pulse_cap = None if cap < 0 else cap
+            forced = (pseq != last_pulse_seq)
+            last_pulse_seq = pseq
+            sent = 0
+            for ip, slot in cfg["ips"].items():
+                if slot % n_workers != wid or ip in cfg["suppress"]:
+                    continue
+                n = bus.segn[slot]
+                if n <= 0:
+                    continue
+                colors = _strip_worker_slew(bus, wire, dim_snap, slot,
+                                            bus.read(slot, n), dt, now)
+                off_idx = cfg["disabled"].get(ip)
+                if off_idx:
+                    for k in off_idx:
+                        if 0 <= k < len(colors):
+                            colors[k] = (0, 0, 0)
+                is_bridge = ip in cfg["bridge"]
+                keepalive = StripDriver.BRIDGE_KEEPALIVE_S if is_bridge else None
+                min_interval = StripDriver.BRIDGE_MIN_SEND_S if is_bridge else None
+                delay = cfg["delay"].get(ip, 0.0)
+                if delay <= 0:
+                    delay_hist.pop(ip, None)
+                    sent += drv.frame(ip, colors, force=forced, keepalive=keepalive,
+                                      min_interval=min_interval) or 0
+                    continue
+                dq = delay_hist.setdefault(ip, deque())
+                dq.append((now, colors))
+                send = None
+                while dq and dq[0][0] <= now - delay:
+                    send = dq.popleft()
+                while len(dq) > 200:
+                    dq.popleft()
+                if send is not None:
+                    sent += drv.frame(ip, send[1], force=forced, keepalive=keepalive,
+                                      min_interval=min_interval) or 0
+            stats[sbase] += 1
+            stats[sbase + 1] += sent
+            try:
+                stats[sbase + 4] = time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID)
+            except (AttributeError, OSError):
+                pass
+            stats[sbase + 5] = now
+        except Exception as e:
+            _worker_log(log_path, "strip worker %d error (continuing): %r" % (wid, e))
+
+        now = time.monotonic()
+        if now - next_tick > _TICK_S:
+            stats[sbase + 2] += 1
+            stats[sbase + 3] = max(stats[sbase + 3], (now - next_tick) * 1000.0)
+            next_tick = now + _TICK_S
+        else:
+            next_tick += _TICK_S
+
+        try:
+            msgs, _woken, eof = _read_msgs(stdin_fd, inbuf,
+                                           max(0.0, next_tick - time.monotonic()))
+        except Exception as e:
+            _worker_log(log_path, "strip worker %d control-channel error: %r" % (wid, e))
+            msgs, eof = [], False
+        if eof:
+            _worker_log(log_path, "strip worker %d: control channel closed, exiting" % wid)
+            break
+        try:
+            rearm, forget = apply_msgs(cfg, msgs)
+            for ip in rearm:
+                drv.rearm(ip)
+                forget.append(cfg["ips"].get(ip, -1))
+            for slot in forget:
+                wire.pop(slot, None)
+                dim_snap.pop(slot, None)
+        except Exception as e:
+            _worker_log(log_path, "strip worker %d config error: %r" % (wid, e))
+
+    bus.close()
+
+
+def main(argv):
+    if len(argv) < 4:
+        sys.stderr.write("usage: strip_worker.py <bus-path> <wid> <n-workers> [log-path]\n")
+        return 2
+    worker_main(argv[1], int(argv[2]), int(argv[3]),
+                argv[4] if len(argv) > 4 else None)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

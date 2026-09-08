@@ -7,21 +7,27 @@ USE_PROCD=1
 SCRIPT=/root/stage_lighting/stage_lighting.py
 
 # The main process is GIL-bound to about one core, and on this 4-core router the per-segment
-# slew and packet build were what saturated it. Two output workers take the rig from ~22Hz with
-# ~11 late ticks a second to ~39-40Hz with almost none. Set to 0 to fall straight back to the
-# original single-process flush loop.
+# slew and packet build were what saturated it. One output worker took the rig from ~20Hz with
+# ~11 late ticks a second to 36Hz with ~2.8, measured live. Set to 0 to fall straight back to
+# the original single-process flush loop, which is always still there.
 #
-# DEFAULT 0 UNTIL MEMORY IS MEASURED ON THE LIVE RIG. The benchmarks that justified 2 and 3
-# workers all ran under --sim with the service stopped, which does not pay for the real Govee
-# drivers, discovery and audio sharing the box. Live, 3 workers exhausted the router's 118MB,
-# OOM-killed children and drove load average to 34; 2 workers ran at ~35Hz but with under 6MB
-# available, which is not margin. Raise this only after measuring mem_avail_mb on the real rig
-# under a real scene for several minutes.
+# DEFAULT 0 UNTIL MEMORY IS MEASURED ON THE LIVE RIG, over MINUTES not seconds. The first
+# implementation forked the workers, which made them look nearly free at launch and then killed
+# the box twenty minutes later: a forked worker private-copies the interpreter page by page as
+# it runs, drifting from ~1MB to ~28MB, and at 2 workers the rig held ~35Hz for several minutes
+# before sliding to load average 47 with /state dead and nothing having crashed.
 #
-# A memory-pressure guard now stands the workers down automatically (MemAvailable below 6MB, or
-# load average above 12, sustained ~10s) and hands the strips back to the in-process flush loop
-# — see STRIP_WORKER_MEM_FLOOR_MB in stage_lighting.py. That makes raising this survivable, not
-# safe: the rate drops back to ~20Hz when it fires. 1 has never been tested live.
+# Workers are now SPAWNED instead — a standalone strip_worker.py that imports no part of the
+# main program and measures 6.8MB on this router, flat, because it has no parent heap to
+# diverge from. That changes what to watch for: the number to check is no longer "is
+# mem_avail_mb adequate" but "is it FLAT ten minutes in".
+#
+# Two guards stand the workers down on their own and hand the strips back to the in-process
+# flush loop (at ~20Hz instead of ~40): MemAvailable below 6MB or load average above 12,
+# sustained ~10s — see STRIP_WORKER_MEM_FLOOR_MB in stage_lighting.py — plus a startup check
+# that refuses to spawn at all without 8MB per worker free.
+#
+# Budget at ~13.6MB available: 1 comfortable, 2 tight, 3 no. Not yet tested live on this rig.
 STRIP_WORKERS=0
 
 start_service() {

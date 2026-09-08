@@ -6,6 +6,44 @@ Goal: actually use the router's idle cores for strip output, with a memory cost 
 Status when this was written (2026-09-08): rig healthy on `STRIP_WORKERS=0`, all of today's
 fixes deployed, HEAD `ca69cbb`, 13 commits ahead of origin, nothing pushed.
 
+## UPDATE 2026-09-08, later: steps 1-5 are DONE. Step 6 (the rig) is not.
+
+Built and tested locally and in sim; **nothing about the live rig has changed** — it is still
+`STRIP_WORKERS=0`, and only `strip_worker.py` (which the running server does not import) has
+been copied to the router, to verify it under its Python 3.6.5.
+
+What the steps below actually turned into:
+
+* **Step 1** — done, but the dependency was INVERTED rather than the worker being a copy. The
+  wire path (`StripDriver`, `_sendto_safe`, the pulse helpers, the layout constants, the slew)
+  now lives in `strip_worker.py` and `stage_lighting.py` imports it. One copy of the razer
+  protocol, not two that can drift. Measured on the router: **6.8MB, nothing from
+  stage_lighting pulled in.**
+* **Step 2** — option 1 is dead, confirmed empirically: a spawned `multiprocessing.Process`
+  re-imports `__main__`, so it would have re-imported all 28MB. Option 2 it is — one `mmap` of
+  a pid-named file on `/tmp` (verified tmpfs on the router), with `ctypes` views over it, which
+  cost only 184kB more than the bare imports and keep the indexing arithmetic identical to the
+  RawArray version instead of hand-rolled offsets.
+* **Step 3** — `subprocess.Popen` of the script. The control channel is the child's **stdin**,
+  carrying newline-delimited JSON, and it does three jobs the fork got for free: config
+  (replacing the Queue), a bare newline as the Beat Light wake (replacing the Event), and
+  **EOF as stop**. That last one is a real gain — a worker now exits by itself when the parent
+  dies *however* it dies, including SIGKILL and OOM, which is exactly when the old design left
+  orphans. Verified: SIGKILL the parent, zero surviving workers.
+* **Step 4** — `hil/test_strip_state_handoff.py`, covering every item in the list below plus
+  the two mechanical failures (an undelivered control message, and a watchdog-relaunched worker
+  with an empty driver). Both regressions were confirmed to make it fail.
+* **Step 5** — all four hil tests pass; `--sim 4x15,1x1 --strip-workers 2` holds **40.0Hz with
+  zero late ticks**, and both SIGTERM and SIGKILL leave zero survivors and no stale mapping
+  file. `--strip-workers 0` is unchanged: 40Hz, zero late, no worker processes.
+
+New in the process, not in the original plan: `STRIP_WORKER_MEM_PER_PROC_MB` is now a measured
+8.0 rather than the forked design's 4.0 estimate, and stale mapping files from an unclean exit
+are swept at startup.
+
+**Step 6 is untouched and needs the user.** See its own section below — the success criterion
+is unchanged and it is the one that matters: memory FLAT over 10+ minutes, not merely adequate.
+
 ## The idea, in one line
 
 Stop *forking* the whole 15,000-line program into each worker (~28MB that grows) and instead

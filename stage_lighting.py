@@ -9,9 +9,9 @@ Real bulbs:          python3 stage_lighting.py --bulbs 192.168.68.62,192.168.68.
 import argparse
 import array
 import audioop
-import base64
 import colorsys
 import ctypes
+import errno
 import hmac
 import ipaddress
 import json
@@ -44,6 +44,23 @@ import socketserver
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+# The strip wire path lives in its own module so a strip worker can be a 6.6MB process instead
+# of a 28MB one — see strip_worker.py's header for the measurements and why that gap decides
+# the whole design. The dependency points this way (we import it, never the reverse) precisely
+# so the worker never drags this file in.
+#
+# Immutable things are imported by name; the module is ALSO kept as `sw` because its mutable
+# globals (_SIM_WIRE, _SIM_IPS, _TX_STRIP_FRAMES) must be read through it — a `from … import`
+# of those would bind a snapshot that never sees a later write.
+import strip_worker as sw
+# _STRIP_CTL_N and _strip_worker_slew are re-exported rather than used here directly: the
+# parity and handoff tests reach for them through this module alongside the rest of the set,
+# and splitting the set across two import paths is how a test ends up checking one file's
+# constants against the other file's code.
+from strip_worker import (STRIP_MAX_DEVICES, STRIP_MAX_SEGS, STRIP_MAX_WORKERS,
+                          _STRIP_CTL_N, _STRIP_STAT_N, StripBus, StripDriver,
+                          _pulse_blend, _pulse_peak, _sendto_safe, _strip_worker_slew)
 
 
 # ── Tap Tempo ─────────────────────────────────────────────────────────────────
@@ -3795,94 +3812,10 @@ class VirtualDriver:
             return out
 
 
-def _pulse_peak(r, g, b, cap=3.0):
-    """Downbeat pulse peak: scale (r,g,b) up so its brightest channel hits 255, preserving hue —
-    an actual "snap to full brightness", not a fixed multiply. A fixed factor (e.g. x1.7) barely
-    moves an already-bright pixel and clips unevenly across channels for saturated colors; scaling
-    to the pixel's own headroom makes every lit pixel hit true full brightness at the peak (a
-    pixel already at max channel 255 is returned unchanged — physically can't go brighter). Near-
-    black is also passed through unboosted (threshold 2, not 0) — GoveeDriver stores "off" bulbs
-    as (1,1,1), not (0,0,0), and normalizing THAT to max would flash every off bulb full white.
-
-    `cap` bounds how many times brighter than its own current value a pixel can be pushed —
-    without it, a very dim pixel (e.g. (5,5,20)) gets scaled ~12x to near-full-white, an absolute
-    swing so much bigger than what a bright pixel gets that the decay ramp (see _fire_pulse_flash)
-    reads as a glitchy wobble on dim segments while barely showing on bright ones. `cap=None`
-    reproduces the original uncapped scale-to-255 behavior (used by Beat Light's "hard" mode);
-    capping at ≤ the natural scale always keeps every channel ≤255 already, so no extra clamping
-    is needed here — that's handled downstream by _pulse_blend regardless."""
-    mx = max(r, g, b)
-    if mx <= 2:
-        return (r, g, b)
-    scale = 255.0 / mx
-    if cap is not None:
-        scale = min(scale, cap)
-    return (r * scale, g * scale, b * scale)
-
-
-def _pulse_blend(orig, peak, blend):
-    """Interpolate from `peak` (blend=0, the flash) back down to `orig` (blend=1, the scene's
-    true color), clamped/rounded to int RGB."""
-    r = peak[0] * (1 - blend) + orig[0] * blend
-    g = peak[1] * (1 - blend) + orig[1] * blend
-    b = peak[2] * (1 - blend) + orig[2] * blend
-    return (min(255, max(0, int(r))), min(255, max(0, int(g))), min(255, max(0, int(b))))
-
-
 _PULSE_KEEP = object()
 """Sentinel for SceneEngine's strip pulse queue: "leave this field alone". Can't use None —
 pulse_cap=None is itself a meaningful value (uncapped peak, Beat Light "hard" mode)."""
 
-
-# Device simulation: None = off (normal operation), "loopback" or "drop" = on. Set once at
-# startup (--sim) or by POST /sim, and read on every packet — see _sendto_safe below and the
-# _SIM_IPS/_sim_enable machinery. Deliberately a module global rather than engine state: the
-# interception point is a module-level function that has no engine reference.
-_SIM_WIRE = None
-_SIM_IPS: set = set()
-_TX_STRIP_FRAMES = 0     # cumulative razer frames sent to strips (see StripDriver._send_razer)
-
-
-def _sendto_safe(sock, pkt, ip, port, kind):
-    """Send one UDP packet with one immediate retry on OSError, then log-and-drop.
-    Used by every Govee send site so failures are visible in bulb_diag.log instead
-    of silently vanishing — the retry heals a one-off transient error (e.g. a bridge
-    hiccup); if the retry also fails, the packet is dropped exactly like today, but
-    now recorded (rate-limited) so a burst of failures shows up in forensics.
-
-    This is also the device-simulation intercept, and it is the ONLY one, because it is the
-    single choke point every real light packet passes through (the exceptions are the
-    discovery scans and the mapping chase, both of which sim disables outright). Intercepting
-    here means everything upstream still runs byte-for-byte: the JSON/razer packet build, the
-    base64 and XOR checksum, both driver locks, the rate caps and keepalives, StripDriver's
-    _last_wire dedupe, the 40Hz flush loop's per-strip work, and _diag_tx accounting. That is
-    the point — a simulated rig has to cost what a real one costs, or it proves nothing. A
-    SimGoveeDriver subclass would have had to override exactly this one call anyway, across
-    six construction sites plus a StripDriver that is built inside SceneEngine.__init__ and
-    never injected: strictly more code for strictly less fidelity."""
-    if _SIM_WIRE is not None and ip in _SIM_IPS:
-        if _SIM_WIRE == "drop":
-            return True
-        # "loopback": do a REAL sendto to a discard port. The syscall, the buffer copy and the
-        # kernel path are genuinely part of the load being measured, so keeping them keeps
-        # tx_pps honest. Failures here are swallowed rather than routed to _diag_tx_fail: a
-        # kernel that surfaces the ICMP port-unreachable asynchronously would otherwise
-        # manufacture a TXFAIL storm and poison the very telemetry this exists to gather.
-        try:
-            sock.sendto(pkt, ("127.0.0.1", 9))
-        except OSError:
-            pass
-        return True
-    try:
-        sock.sendto(pkt, (ip, port))
-        return True
-    except OSError as e:
-        try:
-            sock.sendto(pkt, (ip, port))
-            return True
-        except OSError as e2:
-            _diag_tx_fail(ip, kind, str(e2))
-            return False
 
 
 class GoveeDriver:
@@ -4016,264 +3949,6 @@ class GoveeDriver:
                               min_delta=0 if final else self.NUDGE_MIN_DELTA)
 
 
-class StripDriver:
-    """Per-segment AND whole-device color for Govee RGBIC strips over LAN. Keyed by IP — one
-    instance drives every strip.
-
-    Per-segment uses RAZER STREAMING (DreamView/Chroma mode): activate once, then each UDP packet
-    carries the WHOLE strip as one raw RGB frame (`BB 00 FA B0 00 <count> <r,g,b × count> <XOR>`,
-    base64 in a `razer` cmd). Frames are replace-latest — the firmware renders the newest frame and
-    a dropped packet self-heals on the next one. HARDWARE-PROVEN on the H618F at 40 FPS (2026-07-07).
-    The old `ptReal 33 05 15 01` opcode path was removed: the MCU services those from a tiny buffer
-    and silently DROPS commands under burst (measured: 60-opcode burst lost its final marker), which
-    was the root cause of the multi-segment lag/desync.
-
-    A whole-device `fill` is the universal fallback (one colorwc/frame) used by every non-segment
-    scene — never send colorwc while razer mode is active (unknown interaction); exit razer first
-    (razer_exit). Every send is try/except-wrapped: a strip error can never take down the show."""
-    PORT = 4003
-    MIN_SEND_S = 0.07   # rate-cap for fill() only; frame() paces itself (flush loop 25ms = throttle)
-    # Re-send an unchanged fill/frame at most this often (heals drops).
-    KEEPALIVE_S = 1.0
-    # Tightened resend for strips reached over a wifi bridge (e.g. HomeNet) only — added
-    # 2026-08-28 after the HomeNet strip sat frozen through a real, sustained bout of packet
-    # loss on a contended wifi hop (see _strip_watchdog_loop's docstring). A bridge hop is the
-    # only population that actually needs faster healing; applying 0.35s to every strip
-    # (including strips with zero wifi contention, the common case) measurably raised
-    # _strip_flush_loop's idle CPU cost (~3x more razer resends/sec across every strip, all the
-    # time) — see [[chronic-cpu-load-strip-flush-beat-pulse]]. Callers pass this in via
-    # frame()'s `keepalive` override for ips under settings.bridge_prefixes; local strips keep
-    # the plain KEEPALIVE_S above.
-    BRIDGE_KEEPALIVE_S = 0.35
-    # Defensive periodic re-assertion of the razer-ON bit, for bridge strips only — added
-    # 2026-08-29 after root-causing the "HomeNet strip stuck on one color, ignoring every
-    # command, until a fresh deploy" recurrence (happening ~1-2x/week, 5GHz move alone didn't
-    # fully fix it). Root cause: the physical strip can silently exit streaming mode (trigger
-    # not fully pinned down — link tested clean this time via ping, so likely a brief bridge-hop
-    # blip too short to show in a snapshot) while our _razer_t bookkeeping still believes it's
-    # armed; frame() only sends razer-ON once per arming BY DESIGN (a redundant one visibly
-    # re-inits streaming on the H61D3 rope), and the only watchdog (_strip_watchdog_loop) probes
-    # discovery (port 4001/4002), which stays reachable the whole time — it can never detect a
-    # device that dropped streaming while staying otherwise alive. Confirmed live: manually
-    # replaying razer-OFF/ON re-synced a stuck strip instantly with zero restart. Confirmed via
-    # a live A/B (4 redundant razer-ON pulses, 5s apart, strip solid-on) that THIS strip's SKU
-    # (H618F) — unlike the H61D3 — shows no visible blink on a redundant activation. So unlike a
-    # blind global re-arm (rejected for the H61D3 case), a periodic defensive resend scoped to
-    # ONLY bridge strips is safe here and bounds how long a silent drop can persist instead of
-    # requiring a manual restart. See _strip_watchdog_loop for where this fires.
-    BRIDGE_RAZER_REARM_S = 10.0
-    # Send-rate cap for CHANGED frames to bridge strips only — added 2026-09-02 to test a live
-    # report ("strip goes green a LOT during active play, never during Auto Dim/pulse, briefly
-    # correct right after a scene change"). Root-cause theory: _strip_flush_loop sends a fresh
-    # razer frame to EVERY strip on EVERY 40Hz tick whenever its color changed (frame()'s dirty
-    # check only throttles UNCHANGED frames, via `keepalive` above) — during colorful/animated
-    # scenes that's ~40 UDP packets/sec continuously to this one device over the HomeNet
-    # double-hop bridge, vs. ~3/sec (BRIDGE_KEEPALIVE_S) during Auto Dim's near-static pulse
-    # color. That 13x traffic swing lines up exactly with when the symptom appears/disappears —
-    # the strip's own onboard fallback (looked green) kicking in when it hasn't gotten a valid
-    # frame in a while, which fits a bridge link overloaded by our own send rate better than a
-    # true silent razer-mode exit (the thing BRIDGE_RAZER_REARM_S above already guards). Capped
-    # to 12Hz here — still smooth for a strip animation, ~70% less traffic to this one ip.
-    BRIDGE_MIN_SEND_S = 1.0 / 12.0
-    # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
-    # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
-    # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).
-    # Power-cycle recovery is handled by the engine's strip watchdog (_strip_watchdog_loop), which
-    # probes armed strips and calls rearm() when one drops and returns. A power-cycled strip drops out of
-                         # streaming mode and would otherwise ignore frames until a mode change
-    RAZER_ON_PT = "uwABsQEK"    # BB 00 01 B1 01 0A — enter streaming mode
-    RAZER_OFF_PT = "uwABsQAL"   # BB 00 01 B1 00 0B — leave streaming mode
-
-    def __init__(self):
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._lock = threading.Lock()
-        # Both caches hold the TRUE requested target (pre pulse_blend transform), not whatever was
-        # actually transmitted — dirty-tracking compares against the true target (so a scene
-        # repeating the same true color still dedupes normally), and Beat Light's pulse_reassert()
-        # re-sends from these so it always re-derives from the real target, never from its own
-        # previous boosted output, and is never stomped by a scene's concurrent write (both paths
-        # go through fill()/frame(), which apply whatever pulse_blend currently is).
-        self._last_frame = {}  # ip -> [(r,g,b) per segment] last razer frame requested
-        self._last_fill = {}   # ip -> (r,g,b,on) last whole-device color requested
-        # ...and the POST-pulse_blend bytes actually transmitted, which is what the dirty checks
-        # compare: a Beat Light blend change makes an otherwise-unchanged frame/fill genuinely
-        # dirty (so the 40 Hz flush loop propagates the blend by itself, no extra resends), and a
-        # true-color change that doesn't alter the wire bytes sends nothing.
-        self._last_wire = {}       # ip -> [(r,g,b) per segment] last razer frame TRANSMITTED
-        self._last_fill_wire = {}  # ip -> (r,g,b) last whole-device color TRANSMITTED
-        self._last_t = {}      # ip -> monotonic time of last actual send
-        self._razer_t = {}     # ip -> monotonic time razer activation was last sent
-        self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
-        self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
-
-    def _send_razer(self, ip, pt_b64):
-        msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
-        # Counted separately from the bulbs' _TX_PKTS: strip frames were never counted at all,
-        # and they are exactly the traffic the "Sparkle defeats the _last_wire dedupe, so every
-        # 40Hz flush emits a full frame instead of throttling to the 1Hz keepalive" theory is
-        # about. Without this the theory is untestable. Plain += under the GIL, no lock — this
-        # is per-strip-per-flush-tick.
-        global _TX_STRIP_FRAMES
-        _TX_STRIP_FRAMES += 1
-        _sendto_safe(self._sock, msg, ip, self.PORT, "razer")
-
-    @staticmethod
-    def frame_packet(colors):
-        """One razer frame: the whole strip's colors in a single packet (LedFx 'pre_dreams' header)."""
-        pkt = [0xBB, 0x00, 0xFA, 0xB0, 0x00, len(colors)]
-        for (r, g, b) in colors:
-            pkt += [int(r) & 0xFF, int(g) & 0xFF, int(b) & 0xFF]
-        c = 0
-        for x in pkt:
-            c ^= x
-        pkt.append(c)
-        return bytes(pkt)
-
-    def fill(self, ip, r, g, b, on=True, force=False):
-        """Whole-device single color (the universal fallback). on=False → near-black (keeps the
-        strip powered, like the floods). Dirty-tracked + rate-capped, mirroring GoveeDriver."""
-        if ip is None:
-            return
-        if not on:
-            r, g, b = 1, 1, 1
-        r, g, b = int(r), int(g), int(b)
-        now = time.monotonic()
-        with self._lock:
-            sr, sg, sb = (r, g, b)
-            if on and self.pulse_blend != 1.0:
-                sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
-            sr, sg, sb = int(sr), int(sg), int(sb)
-            same = self._last_fill_wire.get(ip) == (sr, sg, sb)   # wire bytes — see __init__ note
-            since = now - self._last_t.get(ip, 0.0)
-            if not force:
-                if same and since < self.KEEPALIVE_S:
-                    return
-                if not same and since < self.MIN_SEND_S:
-                    return
-            pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
-                "color": {"r": sr, "g": sg, "b": sb},
-                "colorTemInKelvin": 0}}}).encode()
-            if not _sendto_safe(self._sock, pkt, ip, self.PORT, "colorwc"):
-                return
-            self._last_fill[ip] = (r, g, b, on)   # true target — see __init__ note
-            self._last_fill_wire[ip] = (sr, sg, sb)
-            self._last_frame.pop(ip, None)   # a whole-device fill invalidates the frame cache
-            self._last_wire.pop(ip, None)
-            self._last_t[ip] = now
-
-    def frame(self, ip, colors, force=False, keepalive=None, min_interval=None):
-        """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
-        segment (its length IS the device's segment count — never hardcoded). Activates razer
-        mode on the first frame after arming only: brightness → activate → brief settle, the
-        LedFx wake ritual. Never re-sent mid-stream — a redundant razer-ON visibly re-inits
-        streaming on some SKUs (H61D3 blinked once per re-send); a strip that power-cycles is
-        re-armed by the engine's strip watchdog via rearm(). Identical frames are skipped until
-        `keepalive` seconds (default KEEPALIVE_S; callers pass BRIDGE_KEEPALIVE_S for strips
-        reached over a wifi bridge), then re-sent once — an idempotent refresh that heals any
-        dropped frame (no per-segment dirty tracking needed). `min_interval` additionally caps
-        how often CHANGED frames may send at all (normally uncapped, up to the flush loop's own
-        40Hz) — callers pass BRIDGE_MIN_SEND_S for bridge strips, see that constant."""
-        if ip is None or not colors:
-            return 0
-        if keepalive is None:
-            keepalive = self.KEEPALIVE_S
-        now = time.monotonic()
-        with self._lock:
-            if ip not in self._razer_t:
-                # pin firmware brightness before activating — dimming is done in color math,
-                # so the strip's own brightness must stay 100 no matter what the Govee app did
-                msg = json.dumps({"msg": {"cmd": "brightness", "data": {"value": 100}}}).encode()
-                _sendto_safe(self._sock, msg, ip, self.PORT, "brightness")
-                # The settle exists to let real firmware wake without flickering. There is no
-                # firmware in sim, and paying it there would be actively harmful: these sleeps
-                # are held UNDER self._lock, so N simulated strips serialize 0.2s x N on the
-                # first flush tick — 8 strips = 1.6s of wedged flush loop, which would show up
-                # as a fake stall and discredit the very telemetry being validated.
-                # (Holding the global lock across these is arguably wrong for real hardware
-                # too — the ritual only needs per-IP serialization — but that is a separate
-                # change, and frame_late_flush spiking on every real re-arm is now visible
-                # evidence for it rather than a hunch.)
-                _settle = 0.0 if _SIM_WIRE else 0.1
-                if _settle:
-                    time.sleep(_settle)
-                self._send_razer(ip, self.RAZER_ON_PT)
-                self._razer_t[ip] = now
-                if _settle:
-                    time.sleep(_settle)
-            colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
-            send_colors = colors
-            if self.pulse_blend != 1.0:
-                send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
-                               for (r, g, b) in colors]
-            same = self._last_wire.get(ip) == send_colors   # wire bytes — see __init__ note
-            since = now - self._last_t.get(ip, 0.0)
-            if not force and same and since < keepalive:
-                return 0
-            if not force and min_interval and since < min_interval:
-                return 0
-            self._send_razer(ip, base64.b64encode(self.frame_packet(send_colors)).decode())
-            self._last_frame[ip] = colors   # true target — see __init__ note
-            self._last_wire[ip] = send_colors
-            self._last_fill[ip] = None   # a razer frame invalidates the whole-device cache
-            self._last_fill_wire.pop(ip, None)
-            self._last_t[ip] = now
-        return 1
-
-    def rearm(self, ip):
-        """Forget an ip's razer-activation state so the next frame() redoes the full first-time
-        activation (brightness pin → razer ON → settle → repaint). Called by the engine's strip
-        watchdog when an armed strip was observed to drop and come back (power cycle / Wi-Fi
-        drop) — its razer mode died with it, and blind periodic re-activation is not an option
-        (it visibly blinks some SKUs mid-stream, see frame())."""
-        with self._lock:
-            self._razer_t.pop(ip, None)
-            self._last_frame.pop(ip, None)
-            self._last_wire.pop(ip, None)
-            self._last_t.pop(ip, None)
-
-    def razer_exit(self, ip):
-        """Leave streaming mode (so colorwc works again) and forget razer state. Harmless if the
-        strip was never in razer mode — used when a strip stops being driven per-segment (e.g. its
-        SKU toggles out of sku_per_segment) and after scans as restart insurance (a server restart
-        must not strand a strip ignoring colorwc)."""
-        if ip is None:
-            return
-        with self._lock:
-            self._send_razer(ip, self.RAZER_OFF_PT)
-            self._razer_t.pop(ip, None)
-            self._last_frame.pop(ip, None)
-            self._last_wire.pop(ip, None)
-
-    def invalidate(self, ip):
-        """Forget all cached per-segment / whole-device state for an ip so the next send repaints
-        it from scratch. Used when a strip stops being driven per-segment so a later return to
-        strip mode can't be silently skipped by a stale dirty cache."""
-        with self._lock:
-            self._last_frame.pop(ip, None)
-            self._last_fill.pop(ip, None)
-            self._last_wire.pop(ip, None)
-            self._last_fill_wire.pop(ip, None)
-            self._last_t.pop(ip, None)
-
-    def pulse_reassert(self, final=False):
-        """Beat Light: nudge strips toward the current pulse_blend. Razer-frame strips are
-        deliberately NOT resent mid-ramp — the 40 Hz flush loop re-derives every frame under the
-        live blend by itself (frame()'s dirty check compares post-blend wire bytes), so an extra
-        resend per blend step only pushed the frame rate past the hardware-proven 40 FPS (55+ fps
-        with back-to-back sub-4ms doubles, measured — part of the packet-burst overload that made
-        soft mode strobe; see GoveeDriver.pulse_reassert). Fills have no flush loop, so they're
-        re-sent here through fill()'s own dirty check + rate cap. `final=True` (a ramp's last
-        step, hard mode's edges) forces both paths so the peak/true-color restore lands
-        immediately instead of waiting out a flush tick or a rate-cap window."""
-        if final:
-            for ip, colors in list(self._last_frame.items()):
-                if colors:
-                    self.frame(ip, colors, force=True)
-        for ip, last in list(self._last_fill.items()):
-            if last:
-                r, g, b, on = last
-                self.fill(ip, r, g, b, on, force=final)
-
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
 _last_scan_ids: dict = {}      # {ip: govee_device_id} stable hardware ID, survives IP drift
@@ -4323,27 +3998,17 @@ def _rearm_all_strips(reason):
 # build and the send. The audio capture was moved out for exactly this reason already (see
 # router-is-4-core-multiprocessing-plan) — this is the same trick applied to the other half.
 #
-# Transport is plain shared memory (RawArray), not a queue: at 100 strips x 15 segments x 40Hz
-# a queue would be 4000 pickled messages/sec and would cost more than the work it carries.
-# Main writes target colors into a flat byte array; workers read their own slots. Writes are
-# single-byte ctypes stores, atomic under the GIL, so no lock is needed on the frame data —
-# the worst case is one frame showing a half-updated colour, which is invisible at 40Hz.
+# A worker is a SPAWNED subprocess running strip_worker.py, not a fork of this process, and
+# that distinction is the entire second attempt at this feature. A fork looks free and is not:
+# CPython refcounts every object it touches, so a forked worker private-copies the interpreter
+# page by page and drifts from ~1MB toward ~28MB over minutes — live, two of them ran 35Hz for
+# several minutes and then took the router to load average 47 with nothing having crashed.
+# strip_worker.py imports no part of this file and measures 6.6MB, flat. Its header has the
+# numbers, the bus layout, and why the control channel is a pipe.
 #
 # Everything here is inert unless workers are enabled; the original in-process
 # _strip_flush_loop is kept intact and is still the default fallback, so this whole path can
 # be turned off at runtime if it ever misbehaves during a set.
-STRIP_MAX_DEVICES = 128        # ceiling on simultaneously-driven strips
-STRIP_MAX_SEGS = 64            # >= SEG_MAX (56), so any real strip fits
-_STRIP_FRAME_BYTES = STRIP_MAX_DEVICES * STRIP_MAX_SEGS * 3
-# Per-strip control block, 4 doubles: slew seconds, entry-fade deadline, dim deadline, dim
-# fraction. The dim ease (STRIP_ENTRY_FROM_BLACK) targets a dimmed copy of what the strip is
-# CURRENTLY SHOWING, and that displayed state lives in whichever process runs the slew — so we
-# send the fraction and let the worker apply it to its own wire, rather than shipping a whole
-# target frame the main process would first have to reconstruct.
-_STRIP_CTL_N = 4
-# Per-worker stats, 6 doubles: ticks, frames sent, late ticks, worst lateness ms, cpu seconds,
-# heartbeat (monotonic) so the parent can tell a wedged worker from an idle one.
-_STRIP_STAT_N = 6
 
 # --- Memory-pressure guard ---------------------------------------------------------------
 # Death-counting alone is NOT enough to keep the workers safe on this box, and that is a
@@ -4364,357 +4029,103 @@ _STRIP_STAT_N = 6
 STRIP_WORKER_MEM_FLOOR_MB = 6.0   # w0 idle measured ~13MB; healthy w2 measured ~8MB
 STRIP_WORKER_LOAD_CEILING = 12.0  # w0 idle load1 ~2.8; the live failure reached 47
 STRIP_WORKER_PRESSURE_TICKS = 5   # consecutive 2s watchdog checks, so ~10s of sustained bad
-# What one worker costs at fork, for the pre-fork startup check. Deliberately NOT the ~28MB a
-# worker reports as RSS: forked children share the parent's pages, so summing RSS triple-counts
-# the interpreter. Measured on the router, going from 0 to 2 workers added 42MB of summed RSS
-# and cost 2MB of real available memory. 4MB per worker is that number with room for the
-# divergence that follows.
-STRIP_WORKER_MEM_PER_FORK_MB = 4.0
+# What one worker costs, for the startup check below. Now a real, whole number rather than the
+# estimate the forked design needed: a spawned worker is a separate interpreter that shares
+# nothing, so its RSS IS its cost — measured at 6.6MB on the router with strip_worker.py
+# imported, plus headroom for its sockets and per-strip state.
+#
+# The forked figure used to be 4.0MB and that was not wrong, it was the wrong QUESTION: a fork
+# genuinely only costs ~1MB at the moment it happens, which is why the check passed and the
+# box died twenty minutes later. This number does not move after startup.
+STRIP_WORKER_MEM_PER_PROC_MB = 8.0
+
+# Where the shared frame mapping lives. /tmp is tmpfs on the router — RAM-backed, so this is
+# never a flash write — and an ordinary file elsewhere, which works identically for the sim and
+# the tests. The pid keeps two instances (a restart overlapping its predecessor) from adopting
+# each other's frame data.
+STRIP_BUS_DIR = "/tmp" if os.path.isdir("/tmp") else "."
 
 
-class _StripBus:
-    """Shared-memory frame bus between the main process and the strip output workers.
-
-    Slot-indexed rather than ip-keyed: an ip is assigned a fixed slot on attach, and every
-    array is indexed by that slot. Keeping the layout fixed means a remap does not have to
-    reallocate or re-synchronise anything — it just rewrites the ip->slot map and bumps the
-    config generation.
-
-    Only the shared arrays cross the process boundary, and they cross as a plain tuple of
-    handles rather than as this object: the instance carries a threading.Lock, which is
-    unpicklable, so passing `self` to a Process works under fork (Linux, the router) and fails
-    under spawn (macOS, where the tests run). `handles()` / `from_handles()` keep one code path
-    working on both. `slot_of` is an ordinary dict for the same reason a fork's copy would go
-    stale — workers get the live ip->slot map through their config queue instead."""
-
-    def __init__(self, _handles=None):
-        if _handles is not None:
-            (self.frame, self.outg, self.segn, self.gen,
-             self.ctl, self.pulse) = _handles
-            self.slot_of, self._free, self._lock = {}, [], None
-            return
-        self.frame = mp_sharedctypes.RawArray(ctypes.c_ubyte, _STRIP_FRAME_BYTES)
-        self.outg = mp_sharedctypes.RawArray(ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS)
-        self.segn = mp_sharedctypes.RawArray(ctypes.c_int, STRIP_MAX_DEVICES)
-        self.gen = mp_sharedctypes.RawArray(ctypes.c_int, STRIP_MAX_DEVICES)
-        self.ctl = mp_sharedctypes.RawArray(ctypes.c_double, STRIP_MAX_DEVICES * _STRIP_CTL_N)
-        # [blend, cap, seq] — seq bumped on every Beat Light reassert so a worker can tell a
-        # new flash from the one it already sent.
-        self.pulse = mp_sharedctypes.RawArray(ctypes.c_double, 3)
-        self.pulse[0], self.pulse[1], self.pulse[2] = 1.0, 5.0, 0.0
-        self.slot_of = {}          # ip -> slot (main process only)
-        self._free = list(range(STRIP_MAX_DEVICES))
-        self._lock = threading.Lock()
-
-    def handles(self):
-        """The shared arrays alone — what gets handed to a worker Process."""
-        return (self.frame, self.outg, self.segn, self.gen, self.ctl, self.pulse)
-
-    @classmethod
-    def from_handles(cls, handles):
-        return cls(_handles=handles)
-
-    # ── main-process writers ────────────────────────────────────────────────
-    def attach(self, ip, n_seg):
-        """Give `ip` a slot (idempotent). Returns the slot, or None if we're full."""
-        with self._lock:
-            slot = self.slot_of.get(ip)
-            if slot is None:
-                if not self._free:
-                    return None
-                slot = self._free.pop(0)
-                self.slot_of[ip] = slot
-            self.segn[slot] = min(int(n_seg), STRIP_MAX_SEGS)
-            return slot
-
-    def detach(self, ip):
-        with self._lock:
-            slot = self.slot_of.pop(ip, None)
-            if slot is None:
-                return
-            self.segn[slot] = 0
-            self._free.append(slot)
-
-    def write_seg(self, slot, seg, col):
-        o = (slot * STRIP_MAX_SEGS + (seg - 1)) * 3
-        self.frame[o] = col[0] & 255
-        self.frame[o + 1] = col[1] & 255
-        self.frame[o + 2] = col[2] & 255
-        self.gen[slot] += 1
-
-    def write_all(self, slot, col, n):
-        o = slot * STRIP_MAX_SEGS * 3
-        r, g, b = col[0] & 255, col[1] & 255, col[2] & 255
-        self.frame[o:o + n * 3] = bytes((r, g, b)) * n
-        self.gen[slot] += 1
-
-    def read(self, slot, n):
-        o = slot * STRIP_MAX_SEGS * 3
-        raw = bytes(self.frame[o:o + n * 3])
-        return [(raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]) for i in range(n)]
-
-    def set_ctl(self, slot, slew_s=None, entry_until=None, dim_until=None, dim_frac=None):
-        b = slot * _STRIP_CTL_N
-        if slew_s is not None:
-            self.ctl[b] = slew_s
-        if entry_until is not None:
-            self.ctl[b + 1] = entry_until
-        if dim_until is not None:
-            self.ctl[b + 2] = dim_until
-        if dim_frac is not None:
-            self.ctl[b + 3] = dim_frac
-
-    def set_ctl_all(self, **kw):
-        """Same, applied to every attached slot — the scene-switch case, where slew/entry/dim are
-        engine-wide scalars rather than per-strip values."""
-        for slot in list(self.slot_of.values()):
-            self.set_ctl(slot, **kw)
-
-    def set_outgoing(self, slot, seg, on):
-        self.outg[slot * STRIP_MAX_SEGS + (seg - 1)] = 1 if on else 0
-
-    def clear_outgoing(self):
-        self.outg[:] = bytes(len(self.outg))
-
-    def set_pulse(self, blend, cap, bump=False):
-        self.pulse[0] = blend
-        self.pulse[1] = -1.0 if cap is None else cap
-        if bump:
-            self.pulse[2] += 1
-
-
-def _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now):
-    """Per-segment ease toward `target` — the worker-process twin of SceneEngine._slew_toward.
-
-    Same shape and same arithmetic, reading the shared control block instead of engine
-    attributes, with `wire` (currently-displayed float color) and `dim_snap` passed in as the
-    caller's own state. Module-level rather than a closure so the two implementations can be run
-    against each other directly — see hil/test_strip_slew_parity.py, which exists because a
-    silent divergence here would show up as "the strips look slightly wrong sometimes", which is
-    close to undebuggable after the fact.
-
-    Plain RGB lerp, NOT an HSV blend: this runs for every segment of every strip on every tick,
-    and two colorsys conversions per segment here previously spiked the router's load from ~3
-    to 18+."""
-    b = slot * _STRIP_CTL_N
-    slew_s, entry_until = bus.ctl[b], bus.ctl[b + 1]
-    dim_until, dim_frac = bus.ctl[b + 2], bus.ctl[b + 3]
-    cur = wire.get(slot)
-    if cur is None or len(cur) != len(target):
-        wire[slot] = [(float(r), float(g), float(b_)) for (r, g, b_) in target]
-        return target
-    if now < dim_until:
-        # Snapshot the displayed color the first tick of each dim window and ease toward a
-        # dimmed copy of THAT, not of the live (already-easing) wire — otherwise the target
-        # chases the value it's being lerped into and the ease never lands.
-        snap = dim_snap.get(slot)
-        if snap is None or snap[0] != dim_until:
-            snap = (dim_until, [(r * dim_frac, g * dim_frac, b_ * dim_frac)
-                                for (r, g, b_) in cur])
-            dim_snap[slot] = snap
-        tgt = snap[1]
-        out = []
-        alpha = min(1.0, (dt / SceneEngine.STRIP_DIM_EASE_S) * 3.0)
-        for i in range(len(target)):
-            cr, cg, cb = cur[i]
-            dr, dg, db = tgt[i] if i < len(tgt) else (0.0, 0.0, 0.0)
-            cr += (dr - cr) * alpha
-            cg += (dg - cg) * alpha
-            cb += (db - cb) * alpha
-            cur[i] = (cr, cg, cb)
-            out.append((int(round(cr)), int(round(cg)), int(round(cb))))
-        return out
-    entry_active = now < entry_until
-    if not entry_active and slew_s <= 0:
-        wire[slot] = [(float(r), float(g), float(b_)) for (r, g, b_) in target]
-        return target
-    obase = slot * STRIP_MAX_SEGS
-    out = []
-    for i, (tr, tg, tb) in enumerate(target):
-        if entry_active and not bus.outg[obase + i]:
-            s = max(slew_s, SceneEngine.STRIP_ENTRY_FADE_S)
-        else:
-            s = slew_s
-        cr, cg, cb = cur[i]
-        if s <= 0:
-            cr, cg, cb = float(tr), float(tg), float(tb)
-        else:
-            alpha = min(1.0, (dt / s) * 3.0)
-            cr += (tr - cr) * alpha
-            cg += (tg - cg) * alpha
-            cb += (tb - cb) * alpha
-        cur[i] = (cr, cg, cb)
-        out.append((int(round(cr)), int(round(cg)), int(round(cb))))
-    return out
-
-
-def _strip_worker_main(handles, wid, n_workers, cfg_q, stats, pulse_evt, stop_evt):
-    """One strip output worker. Owns every strip whose slot satisfies slot %% n_workers == wid.
-
-    Runs the identical pipeline the in-process flush loop ran — read targets, ease them
-    (_slew), honour disabled segments and per-device delay, hand to StripDriver — but on its
-    own core, with its own socket, for its own shard. Nothing here touches the scene engine;
-    the only inputs are the shared arrays and the config queue.
-
-    Deliberately defensive: this process must never be able to take down the show. Every
-    iteration is wrapped, and a crash is left to the parent's watchdog to relaunch."""
-    try:
-        os.nice(-2)                      # output pacing matters more than background work
-    except Exception:
-        pass
-    bus = _StripBus.from_handles(handles)
-    drv = StripDriver()
-    cfg = {"ips": {}, "delay": {}, "bridge": set(), "disabled": {}, "suppress": set()}
-    wire = {}                            # slot -> [(r,g,b) floats] currently displayed
-    dim_snap = {}                        # slot -> (dim_until, [target floats]) for the dim ease
-    delay_hist = {}
-    last_pulse_seq = -1.0
-    sbase = wid * _STRIP_STAT_N
-    prev_t = time.monotonic()
-    next_tick = prev_t + 0.025
-    # Config is slow-moving by definition (map changes, settings edits, a razer re-arm), but a
-    # Queue.get_nowait() is a real lock + pipe poll + raised exception. At 40Hz x N workers that
-    # was a measurable slice of a weak core spent almost always finding nothing. 4Hz is far
-    # faster than any of these facts actually change.
-    CFG_POLL_S = 0.25
-    next_cfg = 0.0
-
-    def _slew(slot, target, dt, now):
-        return _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now)
-
-    while not stop_evt.is_set():
-        try:
-            rearm, forget = [], []
-            while time.monotonic() >= next_cfg:      # drain config without blocking
-                try:
-                    msg = cfg_q.get_nowait()
-                except queue.Empty:
-                    next_cfg = time.monotonic() + CFG_POLL_S
-                    break
-                # "rearm"/"forget" are events, not state, so they're collected out of the message
-                # rather than merged into cfg. rearm exists because the razer-activation handshake
-                # lives in each process's own StripDriver: the main process's watchdog is the thing
-                # that detects a strip having power-cycled, so it has to forward that here or this
-                # worker goes on streaming frames at a strip that stopped listening.
-                rearm.extend(msg.pop("rearm", ()))
-                forget.extend(msg.pop("forget", ()))
-                if "sim_wire" in msg:
-                    global _SIM_WIRE, _SIM_IPS
-                    _SIM_WIRE, _SIM_IPS = msg.pop("sim_wire"), msg.pop("sim_ips", set())
-                cfg.update(msg)
-            for ip in rearm:
-                try:
-                    drv.rearm(ip)
-                except Exception:
-                    pass
-                forget.append(cfg["ips"].get(ip, -1))
-            for slot in forget:
-                wire.pop(slot, None)
-                dim_snap.pop(slot, None)
-            now = time.monotonic()
-            dt = now - prev_t
-            prev_t = now
-            blend, cap, pseq = bus.pulse[0], bus.pulse[1], bus.pulse[2]
-            drv.pulse_blend = blend
-            drv.pulse_cap = None if cap < 0 else cap
-            forced = (pseq != last_pulse_seq)
-            last_pulse_seq = pseq
-            sent = 0
-            for ip, slot in cfg["ips"].items():
-                if slot % n_workers != wid or ip in cfg["suppress"]:
-                    continue
-                n = bus.segn[slot]
-                if n <= 0:
-                    continue
-                colors = _slew(slot, bus.read(slot, n), dt, now)
-                off_idx = cfg["disabled"].get(ip)
-                if off_idx:
-                    for k in off_idx:
-                        if 0 <= k < len(colors):
-                            colors[k] = (0, 0, 0)
-                is_bridge = ip in cfg["bridge"]
-                keepalive = StripDriver.BRIDGE_KEEPALIVE_S if is_bridge else None
-                min_interval = StripDriver.BRIDGE_MIN_SEND_S if is_bridge else None
-                delay = cfg["delay"].get(ip, 0.0)
-                if delay <= 0:
-                    delay_hist.pop(ip, None)
-                    sent += drv.frame(ip, colors, force=forced, keepalive=keepalive,
-                                      min_interval=min_interval) or 0
-                    continue
-                dq = delay_hist.setdefault(ip, deque())
-                dq.append((now, colors))
-                send = None
-                while dq and dq[0][0] <= now - delay:
-                    send = dq.popleft()
-                while len(dq) > 200:
-                    dq.popleft()
-                if send is not None:
-                    sent += drv.frame(ip, send[1], force=forced, keepalive=keepalive,
-                                      min_interval=min_interval) or 0
-            stats[sbase] += 1
-            stats[sbase + 1] += sent
-            try:
-                stats[sbase + 4] = time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID)
-            except (AttributeError, OSError):
-                pass
-            stats[sbase + 5] = now
-        except Exception as e:
-            try:
-                _crash_log("strip worker %d error (continuing): %r" % (wid, e))
-            except Exception:
-                pass
-        now = time.monotonic()
-        if now - next_tick > 0.025:
-            stats[sbase + 2] += 1
-            stats[sbase + 3] = max(stats[sbase + 3], (now - next_tick) * 1000.0)
-            next_tick = now + 0.025
-        else:
-            next_tick += 0.025
-        # Event rather than a poll: Beat Light needs a strip flash to go out immediately, not
-        # on the next 25ms boundary, and a tight sub-poll would burn a real slice of a MIPS
-        # core doing nothing 99% of the time.
-        if pulse_evt.wait(max(0.0, next_tick - time.monotonic())):
-            pulse_evt.clear()
-
-
-def _strip_worker_launch(bus, wid, n, cfg_q, stats, pulse_evt, stop_evt):
+def _strip_worker_launch(bus_path, wid, n):
     """Start one worker process. Module level, and taking everything explicitly, because it is
-    called from two very different places: the pre-fork at the top of main() (no engine exists
-    yet) and the engine's watchdog relaunch."""
-    p = multiprocessing.Process(
-        target=_strip_worker_main,
-        args=(bus.handles(), wid, n, cfg_q, stats, pulse_evt, stop_evt),
-        daemon=True, name="strip-worker-%d" % wid)
-    p.start()
+    called from two very different places: startup (no engine exists yet) and the engine's
+    watchdog relaunch.
+
+    stdin is the control channel — config, Beat Light wakes, and (by closing) the stop signal.
+    stdout/stderr are deliberately left attached to ours so a worker's traceback lands in the
+    service log like everything else.
+
+    `-u` matters: without it a worker's output sits in a 4KB buffer and is lost when it is
+    killed, which is exactly the moment the output was worth having."""
+    p = subprocess.Popen(
+        [sys.executable, "-u", str(Path(__file__).parent / "strip_worker.py"),
+         bus_path, str(wid), str(n), str(CRASH_LOG)],
+        stdin=subprocess.PIPE)
+    # The parent must never block writing to a worker: a wedged worker that stops reading would
+    # otherwise fill the pipe buffer and take the scene thread down with it. Non-blocking turns
+    # that into a dropped message, which _strip_worker_cfg_push is built to retry.
+    try:
+        os.set_blocking(p.stdin.fileno(), False)
+    except (AttributeError, OSError):
+        pass
     return p
 
 
-def _strip_workers_fork(n):
-    """Fork N strip workers and return the bundle the engine adopts. None if n <= 0.
+_STRIP_BUS_PREFIX = "stage_lighting_strip_bus."
 
-    Nothing here needs the engine — a worker's entire input is the shared arrays plus a config
-    queue — which is why it can be forked at whatever point in startup is cheapest.
 
-    Measured 2026-09-08, and worth recording because it is counter-intuitive: forking these
-    EARLY (top of main(), before settings/scenes/drivers/audio) does NOT make them cheaper.
-    A worker's RSS came out at ~28MB either way. CPython refcounts every object it touches, so
-    a forked child privately copies the interpreter pages it uses no matter how small the parent
-    was at fork time — copy-on-write buys almost nothing here. So this stays where it belongs:
-    after the map exists, so workers start already knowing what they own."""
+def _sweep_stale_strip_buses():
+    """Remove mapping files left by instances that are gone.
+
+    _strip_workers_giveup unlinks ours on a clean stop, but the case that matters here is the
+    unclean one: a SIGKILL or an OOM-kill runs no cleanup at all, and procd then respawns us.
+    Each orphan is only ~38KB on tmpfs, so this is tidiness rather than a memory fix — but a
+    router that crash-loops overnight would otherwise accumulate them with nothing ever
+    reaping them, and a directory full of stale bus files is a confusing thing to walk into
+    when diagnosing the next problem.
+
+    Keyed on the pid in the name: if that process is gone, so is any claim on the file."""
+    try:
+        names = os.listdir(STRIP_BUS_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(_STRIP_BUS_PREFIX):
+            continue
+        try:
+            pid = int(name[len(_STRIP_BUS_PREFIX):])
+        except ValueError:
+            continue
+        if pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)          # still running — not ours to remove
+            continue
+        except OSError as e:
+            if e.errno == errno.EPERM:
+                continue             # alive, just not ours
+        try:
+            os.unlink(os.path.join(STRIP_BUS_DIR, name))
+        except OSError:
+            pass
+
+
+def _strip_workers_spawn(n):
+    """Spawn N strip workers and return the bundle the engine adopts. None if n <= 0.
+
+    Nothing here needs the engine — a worker's entire input is the shared mapping plus its
+    control pipe — so this can run at whatever point in startup is cheapest."""
     if n <= 0:
         return None
-    bus = _StripBus()
-    stats = mp_sharedctypes.RawArray(ctypes.c_double, n * _STRIP_STAT_N)
-    stop_evt = multiprocessing.Event()
-    qs, evts, procs, born = [], [], [], []
+    n = min(n, STRIP_MAX_WORKERS)
+    _sweep_stale_strip_buses()
+    bus_path = os.path.join(STRIP_BUS_DIR, "stage_lighting_strip_bus.%d" % os.getpid())
+    bus = StripBus(bus_path, create=True)
+    procs, born = [], []
     for wid in range(n):
-        q, evt = multiprocessing.Queue(), multiprocessing.Event()
-        qs.append(q)
-        evts.append(evt)
-        procs.append(_strip_worker_launch(bus, wid, n, q, stats, evt, stop_evt))
+        procs.append(_strip_worker_launch(bus_path, wid, n))
         born.append(time.monotonic())
-    return dict(bus=bus, n=n, stats=stats, stop=stop_evt,
-                qs=qs, evts=evts, procs=procs, born=born)
+    return dict(bus=bus, n=n, procs=procs, born=born)
 
 
 # ── Bulb forensics (drop-cause diagnostics) ───────────────────────────────────
@@ -4756,6 +4167,11 @@ def _diag_tx_fail(ip, kind, reason):
         _TX_FAIL_LAST[ip] = now
     _diag_record("TXFAIL", f"{ip} {kind}: {reason}", {"ip": ip, "kind": kind, "reason": reason})
     _tm_event("TXFAIL", f"{ip} {kind}: {reason}", sev=2)
+
+# strip_worker owns the send path but must not know about the diagnostics ring — it has to stay
+# importable in a 6.6MB process. So the reporting is handed to it as a hook, set here and left
+# None in a worker, where there is no ring to record into.
+sw.tx_fail_hook = _diag_tx_fail
 
 def _diag_write(line):
     """Append one line to the on-disk forensic log; rotate at the cap; never raises."""
@@ -5006,7 +4422,7 @@ def _metrics_sampler(engine):
     Wrapped so that no single bad sample can end telemetry for the session."""
     at = engine.audio_tempo
     tx_prev = float(sum(_TX_PKTS.values()))
-    strip_prev = float(_TX_STRIP_FRAMES)
+    strip_prev = float(sw._TX_STRIP_FRAMES)
     cpu_prev, wall_prev = time.process_time(), time.monotonic()
     loop_prev = dict(_LOOP_CPU)
     shed_prev = float(getattr(at, "shed_s", 0.0) or 0.0)
@@ -5021,7 +4437,7 @@ def _metrics_sampler(engine):
             next_tick = now + TM_SAMPLE_S
         try:
             tx_now = float(sum(_TX_PKTS.values()))
-            strip_now = float(_TX_STRIP_FRAMES)
+            strip_now = float(sw._TX_STRIP_FRAMES)
             cpu_now, wall_now = time.process_time(), time.monotonic()
             loop_now = dict(_LOOP_CPU)
             wall_dt = max(1e-6, wall_now - wall_prev)
@@ -5127,7 +4543,7 @@ def _metrics_payload(since=0, events_only=False):
         "sample_s": _TM.sample_s if _TM else TM_SAMPLE_S,
         "window_s": _TM.window_s if _TM else TM_WINDOW_S,
         "names": list(TM_SERIES),
-        "sim_devices": bool(_SIM_WIRE),
+        "sim_devices": bool(sw._SIM_WIRE),
     }
     with _TM_LOCK:
         # Open intervals are serialized with their duration SO FAR, flagged so the UI can
@@ -6450,7 +5866,10 @@ class SceneEngine:
     # (Was silently shadowed 0.8s by a same-named Fireworks-local constant lower in this class,
     # cutting the real window to 0.8s everywhere and causing Mirror's 3-phase entry glitch — fixed
     # 2026-08-26 by renaming that one to FIREWORKS_STRIP_ENTRY_FADE_S; 2.0s is now the real value.)
-    STRIP_ENTRY_FADE_S = 2.0
+    # Defined in strip_worker, because the worker's copy of the slew needs it and cannot
+    # import this class. Aliased rather than duplicated: two numbers that must agree, kept in
+    # two files, is exactly how the in-process and worker slews would drift apart.
+    STRIP_ENTRY_FADE_S = sw.STRIP_ENTRY_FADE_S
     # Mirror/Subdivide paint per-slot color VARIANCE from frame one, but the generic entry ease
     # above starts every segment from whatever flat color the PREVIOUS scene left on the strip —
     # so for a while, small per-segment deltas away from that shared, already-bright starting
@@ -6474,7 +5893,7 @@ class SceneEngine:
     # register almost immediately (only its previous incarnation was an literal same-tick snap,
     # visible as an instant hardware "flash to low light" the moment the button was pressed) — see
     # the dim-ease block in _set_scene_locked and _slew_toward.
-    STRIP_DIM_EASE_S = 0.15
+    STRIP_DIM_EASE_S = sw.STRIP_DIM_EASE_S    # also strip_worker's — see STRIP_ENTRY_FADE_S
     # How EVERY scene ENTERS (its spatial rollout), independent of the previous scene — ONE
     # place naming the rollout for every scene that has one, so "how does X roll in" always has
     # a single spot to look at and tune. Two families still EXECUTE differently, though:
@@ -6865,17 +6284,20 @@ class SceneEngine:
                                         # segments (True) or leave them always-live (False)? — see
                                         # SCENE_ROLLOUT's "gate_strips" key and _build_entry_gate
         self._strip_wire = {}          # ip -> [(r,g,b) floats]  currently-displayed color (flush-thread)
-        # Multi-core strip output (see _StripBus). None = the original single-process path, which
-        # stays the default and the fallback; set up by _strip_workers_start when --strip-workers
-        # is non-zero. Everything that writes strip colors mirrors into the bus when it exists,
-        # so the two paths never diverge and the switch is a restart, not a rewrite.
+        # Multi-core strip output (see strip_worker.StripBus). None = the original
+        # single-process path, which stays the default and the fallback; set up by
+        # _strip_workers_start when --strip-workers is non-zero. Everything that writes strip
+        # colors mirrors into the bus when it exists, so the two paths never diverge and the
+        # switch is a restart, not a rewrite.
         self._strip_bus = None
-        self._strip_worker_stop = None
+        # A plain threading.Event, not a multiprocessing one: with spawned workers nothing
+        # across a process boundary waits on this — a worker stops when its control pipe closes
+        # — so its only job is to stop the watchdog thread promptly, and to be waitable so the
+        # 2s cadence can be driven at test speed.
+        self._strip_worker_stop = threading.Event()
+        self._strip_worker_stop.set()
         self._strip_worker_n = 0
-        self._strip_worker_procs = []
-        self._strip_worker_qs = []
-        self._strip_worker_evts = []
-        self._strip_worker_stats = None
+        self._strip_worker_procs = []   # one subprocess.Popen per worker; stdin is its control pipe
         self._strip_worker_born = []   # per-worker launch monotonic, for the relaunch cooldown
         self._strip_worker_deaths = []  # per-worker recent death times, for the give-up rule
         self._strip_cfg_dirty = True   # push the ip/delay/bridge/disabled config on the next tick
@@ -8149,17 +7571,36 @@ class SceneEngine:
         slot = bus.slot_of.get(ip)
         bus.detach(ip)
         if slot is not None:
-            for q in self._strip_worker_qs:
-                self._q_put(q, {"forget": [slot]})
+            self._worker_send_all({"forget": [slot]})
         self._strip_cfg_dirty = True
 
-    @staticmethod
-    def _q_put(q, msg):
-        """Never let a full or broken worker queue raise into a scene thread."""
+    def _worker_send(self, p, msg):
+        """One control message to one worker. Returns True if it went out whole.
+
+        Never raises into a scene thread, and never blocks one either: the pipe is non-blocking,
+        so a wedged worker that has stopped reading gets its message dropped rather than
+        stalling whoever is writing. Dropping is safe because everything sent here is either
+        idempotent (a rearm, a forget) or re-derived and re-sent by _strip_worker_cfg_push —
+        which is why that function only records a config as delivered once every worker took it.
+
+        A partial write would corrupt the newline framing, so it counts as a failure and the
+        message is re-sent whole rather than resumed."""
+        if p is None or p.stdin is None:
+            return False
+        data = (json.dumps(msg) + "\n").encode() if msg else b"\n"
         try:
-            q.put_nowait(msg)
-        except Exception:
-            pass
+            # os.write, not p.stdin.write: the pipe is non-blocking, and Python's buffered
+            # writer answers a would-block with a BlockingIOError that may have already consumed
+            # part of the data. The raw syscall reports exactly how many bytes landed.
+            return os.write(p.stdin.fileno(), data) == len(data)
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def _worker_send_all(self, msg):
+        ok = True
+        for p in self._strip_worker_procs:
+            ok = self._worker_send(p, msg) and ok
+        return ok
 
     def _bus_write_all(self, ip, col, n):
         bus = self._strip_bus
@@ -8196,27 +7637,32 @@ class SceneEngine:
 
     def _strip_worker_cfg(self):
         """The slow-moving state workers need but can't derive: which ips they own, and the
-        per-ip delay / bridge / disabled-segment facts that live in settings."""
+        per-ip delay / bridge / disabled-segment facts that live in settings.
+
+        Every value here has to survive json.dumps — the control channel is a pipe, not a
+        pickling Queue — so the two ip SETS go over as sorted lists. Sorted, because this dict
+        is also compared against the last one to decide whether a push is needed at all, and an
+        unordered set would serialise differently on each rebuild and push forever."""
         bus = self._strip_bus
         suppress = (self._strip_mapping_suppress | self._disabled_row_ips
                     | self._disabled_sku_ips)
         return {
             "ips": dict(bus.slot_of),
             "delay": dict(self._strip_delay),
-            "bridge": set(self._bridge_strip_ips),
+            "bridge": sorted(self._bridge_strip_ips),
             "disabled": {ip: list(v) for ip, v in self._seg_disabled.items()},
-            "suppress": set(suppress),
-            # Simulation is a module global set by --sim or POST /sim, so a worker forked before
-            # (or independently of) that call would go on really transmitting to the fake 10.99
-            # addresses. Carried in the config instead of relying on fork timing.
-            "sim_wire": _SIM_WIRE,
-            "sim_ips": set(_SIM_IPS),
+            "suppress": sorted(suppress),
+            # Simulation is a module global set by --sim or POST /sim, so a worker started
+            # before (or independently of) that call would go on really transmitting to the
+            # fake 10.99 addresses. Carried in the config instead of relying on launch timing.
+            "sim_wire": sw._SIM_WIRE,
+            "sim_ips": sorted(sw._SIM_IPS),
         }
 
     def _strip_worker_cfg_push(self, force=False):
         """Push config to every worker, but only when something actually changed — this is called
-        from the flush tick, so an unconditional push would be 40 pickled dicts/sec forever."""
-        if self._strip_bus is None or not self._strip_worker_qs:
+        from the flush tick, so an unconditional push would be 40 serialised dicts/sec forever."""
+        if self._strip_bus is None or not self._strip_worker_procs:
             return
         now = time.monotonic()
         if not (force or self._strip_cfg_dirty or now >= self._strip_cfg_next_check):
@@ -8235,9 +7681,14 @@ class SceneEngine:
             return
         if not force and cfg == self._strip_cfg_last:
             return
-        self._strip_cfg_last = cfg
-        for q in self._strip_worker_qs:
-            self._q_put(q, dict(cfg))
+        # Only record it as delivered if every worker actually took it. A non-blocking pipe can
+        # refuse the write, and a worker left believing it owns strips it no longer owns is the
+        # black-strip failure mode all over again — so a dropped push stays dirty and is retried
+        # on the next tick rather than being remembered as sent.
+        if self._worker_send_all(cfg):
+            self._strip_cfg_last = cfg
+        else:
+            self._strip_cfg_dirty = True
 
     def _strips_razer_exit(self, ip):
         """Take a strip out of razer streaming mode AND tell the workers it happened.
@@ -8258,28 +7709,23 @@ class SceneEngine:
         self._strip_worker_rearm(ip)
 
     def _strip_worker_rearm(self, ip):
-        for q in self._strip_worker_qs:
-            self._q_put(q, {"rearm": [ip]})
+        self._worker_send_all({"rearm": [ip]})
 
     def _strip_workers_adopt(self, bundle):
-        """Take ownership of workers already forked by _strip_workers_fork.
+        """Take ownership of workers already started by _strip_workers_spawn.
 
         Mirrors AudioTempoDetector's pattern (construct → start → assign, watchdog relaunch on a
         cooldown) for the same reason: this is the second process split in the program and the
         failure modes — a child OOM-killed under the router's ~118MB, a child wedged — are
-        identical. Shared arrays are passed as explicit Process args so this behaves the same
-        under fork (the router) and spawn (macOS)."""
+        identical."""
         if not bundle:
             return
         self._strip_bus = bundle["bus"]
         self._strip_worker_n = bundle["n"]
-        self._strip_worker_stats = bundle["stats"]
-        self._strip_worker_stop = bundle["stop"]
-        self._strip_worker_qs = bundle["qs"]
-        self._strip_worker_evts = bundle["evts"]
         self._strip_worker_procs = bundle["procs"]
         self._strip_worker_born = bundle["born"]
         self._strip_worker_deaths = [[] for _ in range(self._strip_worker_n)]
+        self._strip_worker_stop.clear()
         for ip, cnt in self._strip_n.items():        # adopt whatever the map already resolved
             self._bus_attach(ip, cnt)
         self._strip_worker_cfg_push(force=True)
@@ -8288,17 +7734,20 @@ class SceneEngine:
               % (self._strip_worker_n, len(self._strip_bus.slot_of)))
 
     def _strip_workers_start(self, n):
-        """Fork and adopt in one step — the normal path. They are separate calls underneath so
-        the fork can be moved earlier in startup without dragging the engine along with it."""
-        self._strip_workers_adopt(_strip_workers_fork(n))
+        """Spawn and adopt in one step — the normal path. They are separate calls underneath so
+        the spawn can be moved earlier in startup without dragging the engine along with it."""
+        self._strip_workers_adopt(_strip_workers_spawn(n))
 
     def _strip_worker_spawn(self, wid):
         self._strip_worker_procs[wid] = _strip_worker_launch(
-            self._strip_bus, wid, self._strip_worker_n, self._strip_worker_qs[wid],
-            self._strip_worker_stats, self._strip_worker_evts[wid], self._strip_worker_stop)
+            self._strip_bus.path, wid, self._strip_worker_n)
         self._strip_worker_born[wid] = time.monotonic()
-        # A relaunched worker has no idea what it owns until it's told.
+        # A relaunched worker has no idea what it owns until it's told, and it starts with an
+        # empty StripDriver — so its strips also need re-arming, or it streams razer frames at
+        # hardware that is still in whatever mode the dead worker left it in.
         self._strip_cfg_dirty = True
+        self._worker_send(self._strip_worker_procs[wid],
+                          {"rearm": sorted(self._strip_bus.slot_of)})
 
     def _strip_workers_giveup(self, why):
         """Shut the workers down for good and hand the strips back to the in-process flush loop.
@@ -8311,18 +7760,38 @@ class SceneEngine:
         _tm_event("STRIP-WORKER", "workers disabled (%s), strips back on the main process" % why,
                   sev=4)
         print("[Strips] %s — falling back to the in-process flush loop" % why)
-        try:
-            self._strip_worker_stop.set()
-            for p in self._strip_worker_procs:
-                if p is not None and p.is_alive():
+        self._strip_worker_stop.set()
+        procs, self._strip_worker_procs = self._strip_worker_procs, []
+        for p in procs:
+            if p is None:
+                continue
+            try:
+                # Closing stdin is the polite stop and the one a healthy worker acts on within a
+                # tick. SIGTERM is the backstop for a wedged one; SIGKILL for a worker wedged in
+                # uninterruptible state, because leaving one alive would mean two processes
+                # streaming to the same strips — visibly worse than anything else here.
+                if p.stdin is not None:
+                    p.stdin.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                p.wait(timeout=1.0)
+            except Exception:
+                try:
                     p.terminate()
-                    p.join(1.0)
-        except Exception:
-            pass
-        # Order matters: the flush loop resumes SENDING the instant this is None, so the workers
-        # must already be stopped or two processes would stream to the same strips.
-        self._strip_bus = None
-        self._strip_worker_stats = None
+                    p.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+        # Order matters: the flush loop resumes SENDING the instant the bus is None, so the
+        # workers must already be stopped — which they now are — or two processes would stream
+        # to the same strips. Only once nothing is reading the mapping is it safe to unmap it.
+        bus, self._strip_bus = self._strip_bus, None
+        if bus is not None:
+            bus.close()
+            bus.unlink()
 
     def _strip_worker_pressure(self):
         """Is the box going under? Returns a human-readable reason, or None if it looks fine.
@@ -8360,8 +7829,8 @@ class SceneEngine:
 
         But relaunching *unconditionally* is worse than not relaunching at all. On this 118MB
         router a worker that gets OOM-killed is a worker whose replacement will also be
-        OOM-killed, and each attempt asks the kernel for another ~28MB interpreter. That turns
-        one dead worker into a permanent respawn storm — measured live at load average 33 with
+        OOM-killed, and each attempt asks the kernel for another interpreter. That turns one
+        dead worker into a permanent respawn storm — measured live at load average 33 with
         `/state` taking ten seconds. So repeated deaths back off, and enough of them in a row
         means this box cannot carry this many workers: give up and let the strips run on the
         main process, which is merely slower rather than a rig that stops answering."""
@@ -8397,8 +7866,10 @@ class SceneEngine:
                     cooldown = WEDGE_S * (2 ** len(deaths))
                     if now - self._strip_worker_born[wid] < cooldown:
                         continue          # give a fresh worker time to draw its first breath
-                    beat = self._strip_worker_stats[wid * _STRIP_STAT_N + 5]
-                    dead = (p is None or not p.is_alive())
+                    beat = self._strip_bus.stats[wid * _STRIP_STAT_N + 5]
+                    # poll() reaps as it checks, which is the point: an unreaped worker would
+                    # sit as a zombie and still answer "alive".
+                    dead = (p is None or p.poll() is not None)
                     wedged = (beat > 0.0 and now - beat > WEDGE_S)
                     if not (dead or wedged):
                         continue
@@ -8412,9 +7883,17 @@ class SceneEngine:
                                % (wid, "died" if dead else "wedged", len(deaths)))
                     _tm_event("STRIP-WORKER", "worker %d %s, relaunched (%d)"
                               % (wid, "died" if dead else "wedged", len(deaths)), sev=3)
-                    if p is not None and p.is_alive():
+                    if p is not None and p.poll() is None:
+                        try:
+                            if p.stdin is not None:
+                                p.stdin.close()   # EOF first; a wedged worker gets SIGTERM
+                        except (OSError, ValueError):
+                            pass
                         p.terminate()
-                        p.join(1.0)
+                        try:
+                            p.wait(timeout=1.0)
+                        except Exception:
+                            p.kill()
                     self._strip_worker_spawn(wid)
                     self._strip_worker_cfg_push(force=True)
                 except Exception:
@@ -8424,13 +7903,15 @@ class SceneEngine:
         """Fold the workers' own counters into the same shape the in-process flush loop reports,
         so the Health panel, the metrics series and the hil/ thresholds keep working unchanged
         whichever path is driving the strips."""
-        st = self._strip_worker_stats
-        # Gated on the bus, not just on stats: if worker startup failed we fall back to the
-        # in-process flush loop, and reporting the workers' (all-zero, never-incremented)
-        # counters instead of that loop's real ones would silently blank out flush_hz and
-        # strip_fps — telemetry claiming the strips had stopped while they were running fine.
-        if st is None or self._strip_bus is None:
+        # Gated on the bus: if worker startup failed we fall back to the in-process flush loop,
+        # and reporting the workers' (all-zero, never-incremented) counters instead of that
+        # loop's real ones would silently blank out flush_hz and strip_fps — telemetry claiming
+        # the strips had stopped while they were running fine. Read once into a local, because
+        # the watchdog thread can set it to None underneath us mid-fold.
+        bus = self._strip_bus
+        if bus is None:
             return None
+        st = bus.stats
         n = self._strip_worker_n
         out = {"ticks": 0.0, "frames": 0.0, "late": 0.0, "worst_ms": 0.0, "cpu_s": 0.0}
         for wid in range(n):
@@ -9561,8 +9042,9 @@ class SceneEngine:
         if bus is not None:
             bus.set_pulse(self.strips.pulse_blend, self.strips.pulse_cap, bump=force)
             if force:
-                for e in self._strip_worker_evts:
-                    e.set()
+                # A bare newline on the control pipe is the wake — it interrupts the worker's
+                # select() the same way the Event it replaced interrupted a wait().
+                self._worker_send_all(None)
 
     def _clear_strip_pulse_queue(self):
         """Drop every pending strip blend change — Beat Light going off must not be followed by
@@ -15580,7 +15062,6 @@ class SceneEngine:
 
         Addresses come from 10.99.0.x: RFC1918, off the router's own subnet, so a stray packet
         can never reach somebody's real bulb."""
-        global _SIM_WIRE, _SIM_IPS
         groups = []
         for part in str(spec).split(","):
             part = part.strip()
@@ -15609,8 +15090,10 @@ class SceneEngine:
                 new_map.append(ip)
                 sim_ips.add(ip)
 
-        _SIM_IPS = sim_ips
-        _SIM_WIRE = wire if wire in ("loopback", "drop") else "loopback"
+        # The one writer of the simulation globals, which live in strip_worker because the
+        # send path does. Workers are told separately, through their config — see
+        # _strip_worker_cfg — since they are separate processes and share no globals at all.
+        sw.sim_set(wire if wire in ("loopback", "drop") else "loopback", sim_ips)
         self.light_map = new_map
         self.real = GoveeDriver(new_map)
         self.virtual.resize(len(new_map))
@@ -15622,18 +15105,17 @@ class SceneEngine:
         n_seg = sum(c * s for c, s in groups if s > 1)
         print("[Sim] %d device(s): %d strip(s) / %d segments, %d bulb(s), wire=%s"
               % (len(new_map), n_strip, n_seg,
-                 sum(c for c, s in groups if s == 1), _SIM_WIRE))
+                 sum(c for c, s in groups if s == 1), sw._SIM_WIRE))
         _tm_event("SIM", "simulating %d devices (%d strip segments), wire=%s"
-                  % (len(new_map), n_seg, _SIM_WIRE), sev=1, gap=0)
+                  % (len(new_map), n_seg, sw._SIM_WIRE), sev=1, gap=0)
         self.set_scene("disco", reason="sim-start")
         return {"devices": len(new_map), "strips": n_strip, "segments": n_seg,
-                "wire": _SIM_WIRE}
+                "wire": sw._SIM_WIRE}
 
     def sim_off(self):
         """Drop the simulated rig. Does not attempt to re-adopt real lights — the startup
         retry loop does that on its own once _sim_devices is clear."""
-        global _SIM_WIRE, _SIM_IPS
-        _SIM_WIRE, _SIM_IPS = None, set()
+        sw.sim_set(None, ())
         self._sim_devices = False
         self.light_map = []
         self.real = None
@@ -16623,7 +16105,13 @@ def _terminate_own_children(why):
 
     At w0 there was always just enough slack to absorb the orphan, which is why this went
     unnoticed for months. It is a restart bug, not a worker bug — the workers only made it
-    expensive enough to see."""
+    expensive enough to see.
+
+    Strip workers no longer DEPEND on this — their control pipe closes when this process dies
+    however it dies, and they exit on that EOF by themselves, which is the one shutdown path a
+    SIGKILLed parent can still offer. This stays because it is faster and tidier (it also
+    removes the mapping file), not because it is the only thing standing between us and an
+    orphan."""
     eng = _engine_ref[0]
     if eng is None:
         return
@@ -16849,16 +16337,16 @@ def main():
             engine.sim_devices(args.sim, args.sim_wire)
         except (ValueError, TypeError) as e:
             print(f"[Sim] bad --sim spec {args.sim!r}: {e}")
-    # After the map (and --sim) exist, so the workers fork with the real slot table and the
-    # right wire mode rather than adopting them a config push later.
+    # After the map (and --sim) exist, so the workers start with the real slot table and the
+    # right wire mode in their first config rather than adopting them a push later.
     if args.strip_workers > 0:
         # The runtime guard in _strip_worker_watchdog cannot help here: it protects workers that
         # are already running, and startup is when the box is at its most crowded (discovery,
         # the audio child coming up, and — if a previous instance was killed rather than exited
         # — possibly its orphans). The live w1 attempt died in exactly this window. So check the
-        # room BEFORE forking, and come up on the in-process path if it isn't there.
+        # room BEFORE spawning, and come up on the in-process path if it isn't there.
         _mem_kb = _mem_available_kb()
-        _need_mb = STRIP_WORKER_MEM_FLOOR_MB + STRIP_WORKER_MEM_PER_FORK_MB * args.strip_workers
+        _need_mb = STRIP_WORKER_MEM_FLOOR_MB + STRIP_WORKER_MEM_PER_PROC_MB * args.strip_workers
         if _mem_kb is not None and (_mem_kb / 1024.0) < _need_mb:
             print("[Strips] only %.1fMB available, need %.1fMB for %d worker(s) — staying on "
                   "the in-process flush loop" % (_mem_kb / 1024.0, _need_mb, args.strip_workers))
