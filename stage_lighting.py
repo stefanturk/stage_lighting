@@ -4532,6 +4532,12 @@ def _strip_worker_main(handles, wid, n_workers, cfg_q, stats, pulse_evt, stop_ev
     sbase = wid * _STRIP_STAT_N
     prev_t = time.monotonic()
     next_tick = prev_t + 0.025
+    # Config is slow-moving by definition (map changes, settings edits, a razer re-arm), but a
+    # Queue.get_nowait() is a real lock + pipe poll + raised exception. At 40Hz x N workers that
+    # was a measurable slice of a weak core spent almost always finding nothing. 4Hz is far
+    # faster than any of these facts actually change.
+    CFG_POLL_S = 0.25
+    next_cfg = 0.0
 
     def _slew(slot, target, dt, now):
         return _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now)
@@ -4539,10 +4545,11 @@ def _strip_worker_main(handles, wid, n_workers, cfg_q, stats, pulse_evt, stop_ev
     while not stop_evt.is_set():
         try:
             rearm, forget = [], []
-            while True:                              # drain config without blocking
+            while time.monotonic() >= next_cfg:      # drain config without blocking
                 try:
                     msg = cfg_q.get_nowait()
                 except queue.Empty:
+                    next_cfg = time.monotonic() + CFG_POLL_S
                     break
                 # "rearm"/"forget" are events, not state, so they're collected out of the message
                 # rather than merged into cfg. rearm exists because the razer-activation handshake
@@ -4628,6 +4635,46 @@ def _strip_worker_main(handles, wid, n_workers, cfg_q, stats, pulse_evt, stop_ev
         # core doing nothing 99% of the time.
         if pulse_evt.wait(max(0.0, next_tick - time.monotonic())):
             pulse_evt.clear()
+
+
+def _strip_worker_launch(bus, wid, n, cfg_q, stats, pulse_evt, stop_evt):
+    """Start one worker process. Module level, and taking everything explicitly, because it is
+    called from two very different places: the pre-fork at the top of main() (no engine exists
+    yet) and the engine's watchdog relaunch."""
+    p = multiprocessing.Process(
+        target=_strip_worker_main,
+        args=(bus.handles(), wid, n, cfg_q, stats, pulse_evt, stop_evt),
+        daemon=True, name="strip-worker-%d" % wid)
+    p.start()
+    return p
+
+
+def _strip_workers_fork(n):
+    """Fork N strip workers and return the bundle the engine adopts. None if n <= 0.
+
+    Nothing here needs the engine — a worker's entire input is the shared arrays plus a config
+    queue — which is why it can be forked at whatever point in startup is cheapest.
+
+    Measured 2026-09-08, and worth recording because it is counter-intuitive: forking these
+    EARLY (top of main(), before settings/scenes/drivers/audio) does NOT make them cheaper.
+    A worker's RSS came out at ~28MB either way. CPython refcounts every object it touches, so
+    a forked child privately copies the interpreter pages it uses no matter how small the parent
+    was at fork time — copy-on-write buys almost nothing here. So this stays where it belongs:
+    after the map exists, so workers start already knowing what they own."""
+    if n <= 0:
+        return None
+    bus = _StripBus()
+    stats = mp_sharedctypes.RawArray(ctypes.c_double, n * _STRIP_STAT_N)
+    stop_evt = multiprocessing.Event()
+    qs, evts, procs, born = [], [], [], []
+    for wid in range(n):
+        q, evt = multiprocessing.Queue(), multiprocessing.Event()
+        qs.append(q)
+        evts.append(evt)
+        procs.append(_strip_worker_launch(bus, wid, n, q, stats, evt, stop_evt))
+        born.append(time.monotonic())
+    return dict(bus=bus, n=n, stats=stats, stop=stop_evt,
+                qs=qs, evts=evts, procs=procs, born=born)
 
 
 # ── Bulb forensics (drop-cause diagnostics) ───────────────────────────────────
@@ -8155,44 +8202,40 @@ class SceneEngine:
         for q in self._strip_worker_qs:
             self._q_put(q, {"rearm": [ip]})
 
-    def _strip_workers_start(self, n):
-        """Spawn N strip output workers and the supervisor that keeps them alive.
+    def _strip_workers_adopt(self, bundle):
+        """Take ownership of workers already forked by _strip_workers_fork.
 
         Mirrors AudioTempoDetector's pattern (construct → start → assign, watchdog relaunch on a
         cooldown) for the same reason: this is the second process split in the program and the
         failure modes — a child OOM-killed under the router's ~118MB, a child wedged — are
         identical. Shared arrays are passed as explicit Process args so this behaves the same
         under fork (the router) and spawn (macOS)."""
-        if n <= 0:
+        if not bundle:
             return
-        bus = _StripBus()
-        stats = mp_sharedctypes.RawArray(ctypes.c_double, n * _STRIP_STAT_N)
-        self._strip_bus = bus
-        self._strip_worker_n = n
-        self._strip_worker_stats = stats
-        self._strip_worker_stop = multiprocessing.Event()
+        self._strip_bus = bundle["bus"]
+        self._strip_worker_n = bundle["n"]
+        self._strip_worker_stats = bundle["stats"]
+        self._strip_worker_stop = bundle["stop"]
+        self._strip_worker_qs = bundle["qs"]
+        self._strip_worker_evts = bundle["evts"]
+        self._strip_worker_procs = bundle["procs"]
+        self._strip_worker_born = bundle["born"]
         for ip, cnt in self._strip_n.items():        # adopt whatever the map already resolved
             self._bus_attach(ip, cnt)
-        for wid in range(n):
-            self._strip_worker_qs.append(multiprocessing.Queue())
-            self._strip_worker_evts.append(multiprocessing.Event())
-            self._strip_worker_procs.append(None)
-            self._strip_worker_born.append(0.0)
-            self._strip_worker_spawn(wid)
         self._strip_worker_cfg_push(force=True)
         threading.Thread(target=self._strip_worker_watchdog, daemon=True).start()
         print("[Strips] multi-core output: %d worker process(es), %d strip(s) attached"
-              % (n, len(bus.slot_of)))
+              % (self._strip_worker_n, len(self._strip_bus.slot_of)))
+
+    def _strip_workers_start(self, n):
+        """Fork and adopt in one step — the normal path. They are separate calls underneath so
+        the fork can be moved earlier in startup without dragging the engine along with it."""
+        self._strip_workers_adopt(_strip_workers_fork(n))
 
     def _strip_worker_spawn(self, wid):
-        p = multiprocessing.Process(
-            target=_strip_worker_main,
-            args=(self._strip_bus.handles(), wid, self._strip_worker_n, self._strip_worker_qs[wid],
-                  self._strip_worker_stats, self._strip_worker_evts[wid],
-                  self._strip_worker_stop),
-            daemon=True, name="strip-worker-%d" % wid)
-        p.start()
-        self._strip_worker_procs[wid] = p
+        self._strip_worker_procs[wid] = _strip_worker_launch(
+            self._strip_bus, wid, self._strip_worker_n, self._strip_worker_qs[wid],
+            self._strip_worker_stats, self._strip_worker_evts[wid], self._strip_worker_stop)
         self._strip_worker_born[wid] = time.monotonic()
         # A relaunched worker has no idea what it owns until it's told.
         self._strip_cfg_dirty = True
