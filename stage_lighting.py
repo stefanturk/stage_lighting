@@ -6888,7 +6888,13 @@ class SceneEngine:
             buf = bufs.get(ip)
             if not buf:
                 continue
-            out[str(dev)] = [list(c) if c is not None else [0, 0, 0] for c in buf]
+            # Spatial order, not wire order: _strip_buf is indexed by PHYSICAL segment, so on a
+            # flipped strip a straight dump paints the UI square's blur running the opposite way
+            # to the real stage. Walk the device's slots (already spatial) and pull each one's own
+            # segment out of the buffer instead.
+            out[str(dev)] = [list(buf[sg - 1]) if 0 < sg <= len(buf) and buf[sg - 1] is not None
+                             else [0, 0, 0]
+                             for sg in (self._slots[s][1] for s in self._dev_slot_list(dev))]
         return out
 
     def _build_slots(self):
@@ -7923,7 +7929,7 @@ class SceneEngine:
             else:
                 self._dispatch_real(index, r, g, b, on, force=force)
 
-    def _location_entry(self, ordered, r, g, b, base_step_beats):
+    def _location_entry(self, ordered, r, g, b, base_step_beats, reverse_segments=False):
         """Entry for a location scene: reveal the active zone (`ordered`, device indices in reveal
         order) as a beat-synced cascade while SIMULTANEOUSLY fading every OTHER light from its prior
         color down to the dim rest level — so the off-zone darkens DURING the roll-out, not after it.
@@ -7962,7 +7968,15 @@ class SceneEngine:
         sched, total = self._flyby_slots(bulb_devs, base_step_beats)
         beat_s = self.tap.beat_seconds
         for dev in strip_devs:
+            # _cell_slots is spatial (near the mapped cell first). When the CALLER reversed its
+            # device order to sweep the other way, a strip must reveal its own segments the other
+            # way too, or the rope fills left-to-right inside a right-to-left cascade — the same
+            # backwards-at-the-boundary look Split had. Only the two genuinely directional callers
+            # ("front", "right", which reverse to roll a fixed way) pass this; the others sweep in
+            # a random or non-directional order where it doesn't read as anything.
             slots = self._cell_slots(dev)
+            if reverse_segments:
+                slots = slots[::-1]
             strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
             for j, s in enumerate(slots):
                 sched.append((strip_t * j / len(slots), s))
@@ -9424,7 +9438,7 @@ class SceneEngine:
                 # (SCENE_ROLLOUT) means reveal the front-most row first, so reverse it. Fixed,
                 # not random.choice([1, -1]) — front always rolls the same way now.
                 if not self._location_entry(front[::-1], r2, g2, b2,
-                                            self.SPEED_LOCATION[spd]):
+                                            self.SPEED_LOCATION[spd], reverse_segments=True):
                     return
                 if self.drift_amount > 0:
                     self._restart_drift()
@@ -9482,7 +9496,8 @@ class SceneEngine:
                 r2, g2, b2 = self.staged_color
                 # Entry pace fixed at Slow — see the matching comment in "front" above.
                 spd = 0
-                if not self._location_entry(right[::-1], r2, g2, b2, self.SPEED_LOCATION[spd]):
+                if not self._location_entry(right[::-1], r2, g2, b2, self.SPEED_LOCATION[spd],
+                                            reverse_segments=True):
                     return
                 if self.drift_amount > 0:
                     self._restart_drift()
@@ -11317,12 +11332,28 @@ class SceneEngine:
         back R→L), one of the 4 corner orientations; one row → either end. The color fills
         along this track and recedes back along it, so a 2×4 reads e.g. 5-8,4-1 then 1-4,8-5.
         `prev` (the last track) is excluded so two consecutive cycles never start at the same
-        corner."""
+        corner.
+
+        Returns SLOT indices, not device indices. Every strip is expanded into the track BEFORE
+        any reversal — that ordering is the whole point. This used to hand back a DEVICE track
+        which _split_loop expanded afterwards, so a right-to-left leg visited the devices 4,3,2,1
+        but still walked each strip's own segments near-end-first. On a row of ropes that means
+        the wipe reaches the far end of a strip and then jumps back to its near end to start the
+        next one: the color crosses one boundary smoothly and the next one backwards, which is
+        the 2026-09-07 report ("spreads the color from one rope to another the correct way
+        sometimes, but not when the color is going the other way"). Reversing the already-flat
+        slot list instead makes a leg run backwards THROUGH each strip as well as between them,
+        so the color travels the row continuously in both directions."""
+        def exp(devs):
+            if not self._strip_indices:
+                return list(devs)
+            return [s for dev in devs for s in self._cell_slots(dev)]
+
         if self._multi_row():
             # One continuous boustrophedon snake over ALL rows. The primary fills along it and
             # recedes back (the ping-pong in _split_loop is unchanged); the faded complement fills
             # behind. Four corner orientations so consecutive cycles start at different corners.
-            rows = self._rows()
+            rows = [exp(row) for row in self._rows()]
 
             def snake(rows_order, flip_first):
                 out = []
@@ -11337,8 +11368,8 @@ class SceneEngine:
                 tracks = [t for t in tracks if t[0] != prev[0]] or tracks
             return random.choice(tracks) if tracks else []
 
-        front = self._front()
-        back  = self._back()
+        front = exp(self._front())
+        back  = exp(self._back())
         if back:
             tracks = [
                 front + back[::-1],     # front-left  start (e.g. 5-8, 4-1)
@@ -11364,13 +11395,20 @@ class SceneEngine:
         strip later. Simpler alternatives that also tried to slow/rebalance the ongoing wipe's
         pace (see git history) made it in various ways glitchy/unpredictable; this is the
         minimal fix for the one actual complaint (rollout blocking on the next device)."""
-        def _expand(dev_track):
-            if self._strip_indices:
-                return [s for dev in dev_track for s in self._dev_slot_list(dev)]
-            return dev_track
+        def _devs_of(slot_track):
+            """The devices the track visits, in first-appearance order — the entry rollout below
+            still paces by DEVICE turn (a strip flies by in one step). Derived from the slot track
+            rather than kept alongside it, so there is exactly one source of truth for direction."""
+            out, seen = [], set()
+            for s in slot_track:
+                d = self._slots[s][0] if s < len(self._slots) else s
+                if d not in seen:
+                    seen.add(d)
+                    out.append(d)
+            return out
 
-        dev_track = self._split_corner_track()
-        all_lights = _expand(dev_track)
+        all_lights = self._split_corner_track()
+        dev_track = _devs_of(all_lights)
         n = len(all_lights)
         if n == 0:
             return
@@ -11405,8 +11443,12 @@ class SceneEngine:
         strip_devs = [d for d in dev_track if len(self._cell_slots(d)) > 1]
         sched, _ = self._flyby_slots(bulb_devs, base_step_beats)
         beat_s = self.tap.beat_seconds
+        # A strip's own segments reveal in the order THIS track walks them, not always near-end
+        # first — otherwise a right-to-left cycle's entry ran every strip left-to-right internally,
+        # the same backwards-at-the-boundary look the steady-state wave had.
+        track_pos = {slot: i for i, slot in enumerate(all_lights)}
         for dev in strip_devs:
-            slots = self._cell_slots(dev)
+            slots = sorted(self._cell_slots(dev), key=lambda s: track_pos.get(s, 0))
             strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
             for j, slot in enumerate(slots):
                 sched.append((strip_t * j / len(slots), slot))
@@ -11444,8 +11486,8 @@ class SceneEngine:
             # starting corner, so every cycle the U-turn can begin at a different corner.
             if cyc < prev_cyc:
                 rv, gv, bv = self._live_color_eased()
-                dev_track = self._split_corner_track(prev=dev_track)
-                all_lights = _expand(dev_track)
+                all_lights = self._split_corner_track(prev=all_lights)
+                dev_track = _devs_of(all_lights)
                 n = len(all_lights)
                 period = 2 * n
                 # Do NOT reset bulb_sec here: every slot is currently showing the OLD secondary
