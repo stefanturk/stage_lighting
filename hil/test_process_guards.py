@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""The strip workers' memory-pressure guard: does it stand them down, and only when it should?
+"""The guards that keep this program's extra OS processes from killing the router.
+
+Two of them, both added after live failures on 2026-09-08:
+  · the strip workers' memory-pressure guard (does it stand them down, and only when it should)
+  · the audio watchdog's shutdown flag (does it stay out of the way while we kill the child)
 
 Why this exists. The workers' original safety net counted worker *deaths* and gave up after
 three. Live on the router that net never fired: with 2 workers the rig held ~35Hz for minutes
@@ -87,6 +91,52 @@ def run(name, readings, expect_giveup):
     return ok
 
 
+class _FakeProc(object):
+    """A Process that is dead and counts anyone trying to replace it."""
+
+    def __init__(self):
+        self.alive = True
+        self.exitcode = -15
+
+    def is_alive(self):
+        return self.alive
+
+    def start(self):
+        self.alive = True
+
+    def terminate(self):
+        self.alive = False
+
+    def join(self, timeout=None):
+        return None
+
+
+def _audio_watchdog_case(shutting_down):
+    """Drive AudioTempoDetector._watchdog against a child that has just been killed.
+
+    The live failure this pins down: terminate_child() kills the capture child, the watchdog
+    runs ~100ms later on the beat-pulse loop, sees a dead child, and helpfully starts a
+    replacement — which os.execv then orphans. Two ~26MB children on a 118MB box, and the new
+    instance gets OOM-killed during startup."""
+    det = sl.AudioTempoDetector.__new__(sl.AudioTempoDetector)
+    det._proc = _FakeProc()
+    det._last_restart_attempt = 0.0
+    det._shutting_down = False
+    det.shared = det.cmd_q = det.diag_q = det.device = det.snare_device = None
+    if shutting_down:
+        det.terminate_child()      # the real thing: sets the flag, then kills
+    else:
+        det._proc.alive = False    # child died on its own (OOM) — must be relaunched
+    relaunched = []
+    real_process = sl.multiprocessing.Process
+    sl.multiprocessing.Process = lambda *a, **k: relaunched.append(1) or _FakeProc()
+    try:
+        det._watchdog()
+    finally:
+        sl.multiprocessing.Process = real_process
+    return bool(relaunched)
+
+
 def main():
     n = sl.STRIP_WORKER_PRESSURE_TICKS
     healthy = (13.0, 2.8)          # measured w0 idle on the live router
@@ -111,6 +161,16 @@ def main():
         run("pressure resets after recovering",
             [thrash] * (n - 1) + [healthy] + [thrash] * (n - 1), False),
     ]
+
+    print("audio capture watchdog vs. a deliberate shutdown")
+    for name, shutting, expect in (
+            ("child died on its own -> relaunch", False, True),
+            ("we killed it (execv/SIGTERM) -> no relaunch", True, False)):
+        got = _audio_watchdog_case(shutting)
+        results.append(got == expect)
+        print("  %-3s %-38s %s" % ("ok" if got == expect else "FAIL", name,
+                                   "relaunched" if got else "left alone"))
+
     print("PASS" if all(results) else "FAIL")
     return 0 if all(results) else 1
 

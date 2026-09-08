@@ -2078,6 +2078,9 @@ class AudioTempoDetector:
         self._proc = None
         self._last_confirm_count = 0   # edge tracker for the confirmed-bpm poll, see poll()
         self._last_restart_attempt = 0.0   # watchdog cooldown, see poll()
+        # Set once we are deliberately killing the child (deploy execv, SIGTERM). One-way: the
+        # process is on its way out either way, and a stale False here is what orphans a child.
+        self._shutting_down = False
         self._poll_tick = 0   # see poll()'s POLL_SLOW_EVERY
 
     # ── published fields, all backed by shared memory ──────────────────────────────────────
@@ -2228,7 +2231,16 @@ class AudioTempoDetector:
         """Called right before the deploy-restart os.execv (see the /deploy handler) — os.execv
         replaces THIS process's image but does nothing to a separate child process, which would
         otherwise be silently orphaned still holding /dev/dsp open (OSS capture devices are
-        exclusive-open) and block the freshly execv'd process from ever capturing again."""
+        exclusive-open) and block the freshly execv'd process from ever capturing again.
+
+        Sets _shutting_down FIRST, and that ordering is the whole point: _watchdog() runs on the
+        beat-pulse loop and exists to relaunch a dead capture child, so without the flag it
+        races us — we terminate the child, the watchdog sees it dead ~100ms later and starts a
+        replacement, and THEN execv fires and orphans the replacement. Observed live
+        2026-09-08: exactly that sequence put a second ~26MB child on the box during a deploy
+        and OOM-killed the new instance. Terminating a child is not the same as one dying, and
+        the watchdog cannot tell the difference on its own."""
+        self._shutting_down = True
         proc = self._proc
         if proc is not None and proc.is_alive():
             proc.terminate()
@@ -2268,6 +2280,8 @@ class AudioTempoDetector:
         is the only thing that notices. 2s cooldown between attempts so a crash-loop (e.g.
         genuinely out of memory system-wide) retries at a sane rate instead of hammering fork()
         every ~20ms tick."""
+        if self._shutting_down:
+            return          # we killed it on purpose — see terminate_child()
         if self._proc is None or self._proc.is_alive():
             return
         now = time.time()
@@ -7851,7 +7865,7 @@ class SceneEngine:
                 if ip is None or ip in strip_n:
                     continue
                 if device_segments(_last_scan_devices.get(ip, "")) > 1:
-                    self.strips.razer_exit(ip)
+                    self._strips_razer_exit(ip)
                     if ip not in dropped:
                         continue
                     self.strips.invalidate(ip)
@@ -8224,6 +8238,24 @@ class SceneEngine:
         self._strip_cfg_last = cfg
         for q in self._strip_worker_qs:
             self._q_put(q, dict(cfg))
+
+    def _strips_razer_exit(self, ip):
+        """Take a strip out of razer streaming mode AND tell the workers it happened.
+
+        Razer state is per-StripDriver, and with workers there are two of them: the engine's
+        (which sends the razer_exit) and the worker's (which is actually streaming). The strip
+        itself only has one state. So a razer_exit issued here silently invalidates the worker's
+        belief that the strip is armed — the worker keeps streaming razer frames at a strip that
+        has stopped listening, and the strip sits BLACK with nothing logged anywhere.
+
+        Found live 2026-09-08: strips went dark after a remap with one worker running, because
+        the mapping identify loop razer_exits every strip it touches. In the single-process path
+        this was self-healing — one driver, so popping _razer_t made the very next frame re-arm.
+        Anything that changes a strip's physical razer state must go through here."""
+        if ip is None:
+            return
+        self.strips.razer_exit(ip)
+        self._strip_worker_rearm(ip)
 
     def _strip_worker_rearm(self, ip):
         for q in self._strip_worker_qs:
@@ -14584,7 +14616,15 @@ class SceneEngine:
         self._mapping_stop.clear()
         self._mapping_thread = None
         with self._strip_lock:
+            touched = list(self._strip_mapping_suppress)
             self._strip_mapping_suppress.clear()
+        # A mapping session leaves every strip it touched out of razer mode (razer_exit above,
+        # plus its own raw colorwc sends). The engine's own driver knows that — it did it — but
+        # the workers do not, and a worker that still thinks a strip is armed streams frames it
+        # will never act on: the strip stays BLACK after a remap that mapped perfectly. Re-arm
+        # them all, which just makes each worker redo the activation handshake on its next frame.
+        for ip in touched:
+            self._strip_worker_rearm(ip)
 
     def _light_mapping_bulb(self, disc_idx):
         """Continuous loop: active light = bright white, all others = near-black. If the active
@@ -14650,8 +14690,15 @@ class SceneEngine:
                     continue
                 self._strip_buf.pop(ip, None)
                 self._strip_mapping_suppress.add(ip)
-                if i != disc_idx and ip in self.strips._razer_t:
-                    self.strips.razer_exit(ip)
+                # `_razer_t` is only populated by whichever driver actually streamed the strip.
+                # With workers that is the WORKER's driver, so the engine's copy is empty and
+                # this check would skip the exit entirely, leaving the strip in razer mode where
+                # it ignores the identify loop's raw colorwc sends. razer_exit on an unarmed
+                # strip is harmless (see StripDriver.razer_exit), so when workers are driving,
+                # send it unconditionally rather than consult state this process doesn't have.
+                if i != disc_idx and (ip in self.strips._razer_t
+                                      or self._strip_bus is not None):
+                    self._strips_razer_exit(ip)
 
         TRAIL_S = 0.45   # hold each segment fully ON this long after the head passes (time-based, so
                          # the comet stays bright at any chase speed — physical LEDs need ~0.5s to ramp)
