@@ -5984,6 +5984,7 @@ class SceneEngine:
         self._slots = []               # list of (device_idx, seg)  seg=0 flood, 1..N strip segment
         self._slot_xy = []             # parallel (x, y) per slot
         self._dev_anchor = {}          # device_idx -> its representative slot (for the UI square)
+        self._slot_seg_pos = {}        # strip slot_idx -> spatial index within its device
         self._dev_slot_lists = {}      # device_idx -> [slot_idx, ...] (filled by _build_slots; empty
                                        # pre-map so _dev_slot_list's device-space fallback works)
         self._per_seg_cell_slot = {}   # stage cell -> render slot, for per-segment placed segments —
@@ -6896,7 +6897,7 @@ class SceneEngine:
         matching (x, y). Also caches per-strip segment count (_strip_n, keyed by IP) and each
         device's anchor slot (the seg-1 slot whose color mirrors to the UI square)."""
         slots, xy, anchor, strip_n = [], [], {}, {}
-        per_seg_cell_slot, per_seg_dev_cells = {}, {}
+        per_seg_cell_slot, per_seg_dev_cells, seg_pos = {}, {}, {}
         for dev, ip in enumerate(self.light_map):
             n = self._seg_counts.get(dev, 1)
             if dev in self._strip_indices and n > 1 and ip is not None:
@@ -6904,6 +6905,12 @@ class SceneEngine:
                 # strip is a grid-extension square marching outward from its mapped cell.
                 placed = self._dev_seg_placement(dev, ip, n)
                 coords = placed if placed is not None else self._strip_coords(dev, n)
+                # Which physical segment each spatial point drives. Per-segment placement is 1..N
+                # by construction (the operator placed each segment individually, so there is
+                # nothing to flip — and the UI hides Flip ⇄ for those); a grid-extension strip
+                # takes the flip here. See _strip_seg_order.
+                seg_nums = (list(range(1, n + 1)) if placed is not None
+                            else self._strip_seg_order(dev, n))
                 strip_n[ip] = n
                 mapped = self._cell(dev)   # the UI square mirrors whichever segment sits on the cell
                 anchor_k = 0 if placed is not None else next(
@@ -6916,7 +6923,11 @@ class SceneEngine:
                 for k in range(n):
                     if k == anchor_k:
                         anchor[dev] = len(slots)
-                    slots.append((dev, k + 1))
+                    # k is the SPATIAL index along the strip (0 = nearest the mapped cell). Kept
+                    # separately from the segment number because a flip makes them differ, and the
+                    # hold/rollout wave below wants to travel across the STAGE, not along the wire.
+                    seg_pos[len(slots)] = k
+                    slots.append((dev, seg_nums[k]))
                     xy.append(coords[k])
             else:
                 anchor[dev] = len(slots)
@@ -6929,7 +6940,10 @@ class SceneEngine:
         self._slot_xy = xy
         self._dev_anchor = anchor
         self._strip_n = strip_n
-        self._dev_slot_lists = dev_lists   # device_idx -> [slot_idx, ...] in segment order
+        # device_idx -> [slot_idx, ...] in SPATIAL order along the strip (nearest the mapped cell
+        # first). Equals physical segment order only on an unflipped strip — see _strip_seg_order.
+        self._dev_slot_lists = dev_lists
+        self._slot_seg_pos = seg_pos       # strip slot_idx -> its spatial index within the device
         self._per_seg_cell_slot = per_seg_cell_slot
         self._per_seg_dev_cells = per_seg_dev_cells
         # Drop any strip that is no longer rendered per-segment (e.g. its manual sku_segments
@@ -6983,6 +6997,15 @@ class SceneEngine:
         min_y, max_y = min(ys), max(ys)
         max_d = max((max_x - min_x) + (max_y - min_y), 1)
         return min_x, min_y, max_x, max_y, max_d, max(max_x - min_x, 1)
+
+    def _dev_seg_slot(self, dev, seg):
+        """The render slot driving PHYSICAL segment `seg` (1-based) of `dev`, or None. Position
+        within _dev_slot_list is spatial order, which equals segment order only on an unflipped
+        grid-extension strip — so a per-segment tap/hold must look the segment up, not index it."""
+        for s in self._dev_slot_list(dev):
+            if s < len(self._slots) and self._slots[s][1] == seg:
+                return s
+        return None
 
     def _dev_slot_list(self, dev):
         """Slot indices for a device in segment order. One entry for a flood; N entries (seg 1..N)
@@ -7477,7 +7500,9 @@ class SceneEngine:
         roll = self._strip_roll.get(dev)
         held = False
         if roll is not None:
-            if self._roll_seg_boosted(roll, seg - 1, time.monotonic()):
+            # Spatial index, not seg - 1: on a flipped strip the two run opposite ways, and the
+            # rollout's bright/dark wave should sweep across the STAGE, not backwards along the wire.
+            if self._roll_seg_boosted(roll, self._slot_seg_pos.get(slot, seg - 1), time.monotonic()):
                 r, g, b, on = self._highlight_color(r, g, b)
                 held = True
         elif (dev, seg) in self._highlight_segs:
@@ -7486,7 +7511,8 @@ class SceneEngine:
         elif (dev, seg) in self._highlight_fade:
             r, g, b, on = self._highlight_blend((dev, seg), r, g, b, on)
             held = True
-        elif (dev in self._highlight or dev in self._highlight_fade) and seg == 1:
+        elif ((dev in self._highlight or dev in self._highlight_fade)
+              and self._slot_seg_pos.get(slot, seg - 1) == 0):
             r, g, b, on = self._highlight_blend(dev, r, g, b, on)
             held = True
         if seg == 1:
@@ -7620,18 +7646,31 @@ class SceneEngine:
         return self._strip_dir.get(idx, 1) < 0
 
     def _strip_coords(self, idx, n_seg=None):
-        """The N (x, y) render points indexed by physical segment (k=0 → segment 1 … k=n-1 → seg N).
-        The strip occupies the mapped cell plus (n-1) cells marching OUTWARD in its positional arrow
-        direction (see _strip_arrow) — the arrow never moves. The FLIP only chooses which physical
-        end is segment 1: default → segment 1 sits on the mapped cell; flipped → segment 1 is the far
-        end (same cells, reversed numbering)."""
+        """The N (x, y) render points of a grid-extension strip in SPATIAL order: the mapped cell
+        plus (n-1) cells marching OUTWARD in its positional arrow direction (see _strip_arrow).
+        Purely positional — the arrow never moves, and this list is never reversed. Which physical
+        segment each of these points drives is _strip_seg_order's job."""
         col, row = self._cell(idx)
         n = n_seg if n_seg is not None else self._seg_counts.get(idx, 1)
         axis, d = self._strip_arrow(idx)
-        cells = [((col + j * d, row) if axis == 'h' else (col, row + j * d)) for j in range(n)]
-        if self._strip_flipped(idx):
-            cells.reverse()
-        return cells
+        return [((col + j * d, row) if axis == 'h' else (col, row + j * d)) for j in range(n)]
+
+    def _strip_seg_order(self, idx, n):
+        """The physical segment number (1..N) driven by each of _strip_coords' spatial points, i.e.
+        which end of the real strip is nearest the mapped cell. Default 1..N; flipped N..1.
+
+        This is where the FLIP lives, and it is deliberately NOT a reversal of _strip_coords.
+        Root cause of "Flip ⇄ doesn't change the strip's segment order" (2026-09-07, found after an
+        earlier ordering fix in _finish_mapping turned out not to be the whole story): the flip used
+        to reverse the COORDINATE list while _build_slots kept appending slots in physical segment
+        order, so the flip was only ever visible to scenes that read _slot_xy. Scenes that walk
+        _slot_rows() never saw it at all — and on a ONE-ROW rig _slot_rows() returns
+        `list(range(len(self._slots)))`, raw slot build order, ignoring _slot_xy completely. This
+        rig is one row of 5, so on it the flip was a total no-op for every row-ordered scene (chase,
+        sparkle, split, shift, mirror, subdivide...). Reversing the segment NUMBERS instead keeps
+        slot build order equal to spatial order for everyone, and reverses the thing the operator
+        actually asked to reverse: which physical LED the point nearest the mapped cell lights."""
+        return list(range(n, 0, -1)) if self._strip_flipped(idx) else list(range(1, n + 1))
 
     def _rows_for(self, slots):
         """Row index-lists whose named slot is in `slots`, back → front order."""
@@ -10231,12 +10270,10 @@ class SceneEngine:
         from_color = self._highlight_color(*self.live_color)[:3]
         self._highlight_fade[key] = {'mode': 'out', 't0': now, 'from': from_color, 'dur': self.TAP_FADE_S}
         off_scene = self.current == 'off'
-        slots = self._dev_slot_list(dev)
-        k = seg - 1
-        if k < 0 or k >= len(slots):
+        slot = self._dev_seg_slot(dev, seg)
+        if slot is None:
             del self._highlight_fade[key]
             return
-        slot = slots[k]
 
         def _pump(slot=slot, off_scene=off_scene, t0=now):
             t_end = t0 + self.TAP_FADE_S
@@ -10713,11 +10750,9 @@ class SceneEngine:
         """Force-write one held/released per-segment segment now (static scenes don't repaint). The
         boost/restore decision lives in _set_slot via self._highlight_segs (already updated by the
         caller); here we just push a frame. Off restores → dark, else the scene color."""
-        slots = self._dev_slot_list(dev)
-        k = seg - 1
-        if k < 0 or k >= len(slots):
+        slot = self._dev_seg_slot(dev, seg)
+        if slot is None:
             return
-        slot = slots[k]
         if not boost and self.current == 'off':
             raw = (0, 0, 0, False)
         else:
@@ -13537,6 +13572,11 @@ class SceneEngine:
             return
         new_dir = -self._mapping_dir
         self._mapping_dirs[self._mapping_current] = new_dir
+        # Logged because the 2026-09-07 "Flip does nothing" report came with a settings.json whose
+        # strip_dir was +1 for every strip, which could mean either "the operator didn't flip" or
+        # "the flip isn't being recorded" — and there was no way to tell the two apart after the
+        # fact. Pairs with the [Map] line _finish_mapping prints for the committed result.
+        print(f"[Map] Flip: device {self._mapping_current} dir {self._mapping_dir} -> {new_dir}")
         self._light_mapping_bulb(self._mapping_current)
 
     def _mapping_current_sku(self):
@@ -14093,7 +14133,8 @@ class SceneEngine:
                            device_id_map=device_id_map,
                            seg_placements=seg_placements,
                            seg_disabled=seg_disabled)
-        print(f"[Map] Mapping complete: {new_map}  strips={sorted(self._strip_indices)}")
+        print(f"[Map] Mapping complete: {new_map}  strips={sorted(self._strip_indices)}"
+              f"  strip_dir={self._strip_dir}  mapping_dirs={self._mapping_dirs}")
         self.start_health_monitor()  # keep offline/LAN-off state fresh post-calibration
 
         # Go straight to Pulse on a fresh map (no disco intro), starting on red.
