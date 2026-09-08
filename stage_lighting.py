@@ -4391,6 +4391,9 @@ TM_SERIES = (
     "audio_capture_busy", "audio_level", "frame_late_flush", "frame_late_pulse",
     "frame_late_scene", "late_ms_max", "tx_pps", "strip_fps", "flush_hz", "threads", "http_reqs",
     "state_build_ms", "scene_switch_ms", "sample_slip_ms",
+    # Per-loop CPU, as a percent of one core. These are what turn "the process is at 112%"
+    # into "and here is the loop responsible".
+    "cpu_flush", "cpu_scene", "cpu_pulse", "cpu_roll",
 )
 # Series where a decimation bucket must report its MAX, not its mean: these are spike
 # detectors, and averaging a 400ms stall across a 20-sample bucket erases the thing we
@@ -4428,6 +4431,24 @@ _PACE = {
     "flush_late": 0, "pulse_late": 0, "scene_late": 0, "late_ms": 0.0,
     "http_reqs": 0, "state_build_ms": 0.0, "scene_switch_ms": 0.0, "flush_ticks": 0,
 }
+
+# Per-LOOP CPU attribution: name -> cumulative CPU seconds burned by that loop's own thread.
+#
+# proc_cpu_pct says the process is using 112% of a core; it cannot say WHICH loop. Reading
+# /proc/<pid>/task/*/stat over SSH gets per-thread numbers but no names — CPython doesn't set
+# OS thread names — so a hot thread can only be identified by guessing at creation order.
+# CLOCK_THREAD_CPUTIME_ID answers it directly from inside the loop that owns the thread. It is
+# a vDSO read (tens of ns), called once per iteration at 40-50Hz, so the instrument costs
+# nothing measurable against what it measures.
+_LOOP_CPU = {}
+
+
+def _loop_cpu(name):
+    """Stamp the calling thread's cumulative CPU against `name`. Call once per loop iteration."""
+    try:
+        _LOOP_CPU[name] = time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID)
+    except (AttributeError, OSError):
+        pass
 
 
 def _tm_rel(now=None):
@@ -4565,6 +4586,7 @@ def _metrics_sampler(engine):
     tx_prev = float(sum(_TX_PKTS.values()))
     strip_prev = float(_TX_STRIP_FRAMES)
     cpu_prev, wall_prev = time.process_time(), time.monotonic()
+    loop_prev = dict(_LOOP_CPU)
     shed_prev = float(getattr(at, "shed_s", 0.0) or 0.0)
     next_tick = time.monotonic() + TM_SAMPLE_S
     while True:
@@ -4578,6 +4600,16 @@ def _metrics_sampler(engine):
             tx_now = float(sum(_TX_PKTS.values()))
             strip_now = float(_TX_STRIP_FRAMES)
             cpu_now, wall_now = time.process_time(), time.monotonic()
+            loop_now = dict(_LOOP_CPU)
+            wall_dt = max(1e-6, wall_now - wall_prev)
+
+            def _loop_pct(name):
+                a, b = loop_prev.get(name), loop_now.get(name)
+                if a is None or b is None:
+                    return 0.0
+                # A scene thread is replaced on every switch, and its successor's clock starts
+                # at 0 — so a negative delta means "new thread", not "negative CPU".
+                return max(0.0, (b - a)) / wall_dt * 100.0
             shed_now = float(getattr(at, "shed_s", 0.0) or 0.0)
             mem_kb = _mem_available_kb()
             # Read-and-zero: each sample reports the interval since the last one.
@@ -4619,9 +4651,14 @@ def _metrics_sampler(engine):
                 "state_build_ms": pace["state_build_ms"],
                 "scene_switch_ms": pace["scene_switch_ms"],
                 "sample_slip_ms": slip_ms,
+                "cpu_flush": _loop_pct("flush"),
+                "cpu_scene": _loop_pct("scene"),
+                "cpu_pulse": _loop_pct("pulse"),
+                "cpu_roll": _loop_pct("roll"),
             })
             tx_prev, strip_prev, shed_prev = tx_now, strip_now, shed_now
             cpu_prev, wall_prev = cpu_now, wall_now
+            loop_prev = loop_now
         except Exception:
             pass
 
@@ -7001,6 +7038,10 @@ class SceneEngine:
         `self._tls.stop.wait(self._frame_dt())` call site: same signature, just pass this instead.
         Resets its own deadline (rather than trying to catch up) if a caller falls more than one
         frame behind — e.g. a genuine stall — so a bad tick doesn't trigger a rapid-fire burst."""
+        # Every scene render loop funnels through here once per frame, so this one call
+        # attributes whatever scene is currently running. They are separate threads over time,
+        # but only one is live at once, so a single "scene" bucket is the right granularity.
+        _loop_cpu("scene")
         period = self._frame_dt()
         now = time.monotonic()
         next_tick = getattr(self._tls, 'next_tick', None)
@@ -7621,6 +7662,7 @@ class SceneEngine:
                 # (flush_hz falls) versus a loop keeping pace but sending nothing because
                 # StripDriver.frame is deduping or throttling (flush_hz holds, strip_fps falls).
                 _PACE["flush_ticks"] += 1
+                _loop_cpu("flush")
                 with self._strip_lock:
                     suppress = self._strip_mapping_suppress | self._disabled_row_ips | self._disabled_sku_ips
                     snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
@@ -9310,6 +9352,7 @@ class SceneEngine:
         next_tick = time.monotonic() + 0.02
         while True:
           try:
+            _loop_cpu("pulse")
             beat_s = max(0.05, self.tap.beat_seconds)
             bi = self._beat_index(beat_s)
             audio_active = self.tempo_source == "audio"
@@ -11228,6 +11271,7 @@ class SceneEngine:
         """Persistent daemon: while any strip is mid-rollout, drive a frame every ~30 ms so the
         bright/dark waves advance even on a static scene; idle-polls cheaply the rest of the time."""
         while True:
+            _loop_cpu("roll")
             if self._strip_roll:
                 try:
                     self._roll_tick()
