@@ -4295,6 +4295,272 @@ def _rearm_all_strips(reason):
     for ip in ips:
         engine.strips.rearm(ip)
 
+# ── Strip output workers (multi-core) ─────────────────────────────────────────
+# Why this exists: the lighting process is GIL-bound, so it can only ever use about ONE of
+# the router's four cores. Measured on the live rig, it sits pinned near 110% of a core under
+# every workload — scene render ~49%, strip flush ~27%, beat/Auto-Dim ~10% — and dropping the
+# animation frame rate by 70% freed only 8%, because the remaining threads simply absorb the
+# slack. The consequence is that the 40Hz strip flush actually achieves ~20Hz with ~11 late
+# ticks/sec and stalls to 300-500ms. No amount of tuning inside one core fixes that.
+#
+# So the strip output pipeline moves OUT of the main process: N worker processes, each owning
+# a shard of the strips, each with its own socket, doing the per-segment slew, the packet
+# build and the send. The audio capture was moved out for exactly this reason already (see
+# router-is-4-core-multiprocessing-plan) — this is the same trick applied to the other half.
+#
+# Transport is plain shared memory (RawArray), not a queue: at 100 strips x 15 segments x 40Hz
+# a queue would be 4000 pickled messages/sec and would cost more than the work it carries.
+# Main writes target colors into a flat byte array; workers read their own slots. Writes are
+# single-byte ctypes stores, atomic under the GIL, so no lock is needed on the frame data —
+# the worst case is one frame showing a half-updated colour, which is invisible at 40Hz.
+#
+# Everything here is inert unless workers are enabled; the original in-process
+# _strip_flush_loop is kept intact and is still the default fallback, so this whole path can
+# be turned off at runtime if it ever misbehaves during a set.
+STRIP_MAX_DEVICES = 128        # ceiling on simultaneously-driven strips
+STRIP_MAX_SEGS = 64            # >= SEG_MAX (56), so any real strip fits
+_STRIP_FRAME_BYTES = STRIP_MAX_DEVICES * STRIP_MAX_SEGS * 3
+# Per-strip control block, 4 doubles: slew seconds, entry-fade deadline, dim deadline, spare.
+_STRIP_CTL_N = 4
+# Per-worker stats, 6 doubles: ticks, frames sent, late ticks, worst lateness ms, cpu seconds,
+# heartbeat (monotonic) so the parent can tell a wedged worker from an idle one.
+_STRIP_STAT_N = 6
+
+
+class _StripBus:
+    """Shared-memory frame bus between the main process and the strip output workers.
+
+    Slot-indexed rather than ip-keyed: an ip is assigned a fixed slot on attach, and every
+    array is indexed by that slot. Keeping the layout fixed means a remap does not have to
+    reallocate or re-synchronise anything — it just rewrites the ip->slot map and bumps the
+    config generation."""
+
+    def __init__(self):
+        self.frame = mp_sharedctypes.RawArray(ctypes.c_ubyte, _STRIP_FRAME_BYTES)
+        self.dim = mp_sharedctypes.RawArray(ctypes.c_ubyte, _STRIP_FRAME_BYTES)
+        self.outg = mp_sharedctypes.RawArray(ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS)
+        self.segn = mp_sharedctypes.RawArray(ctypes.c_int, STRIP_MAX_DEVICES)
+        self.gen = mp_sharedctypes.RawArray(ctypes.c_int, STRIP_MAX_DEVICES)
+        self.ctl = mp_sharedctypes.RawArray(ctypes.c_double, STRIP_MAX_DEVICES * _STRIP_CTL_N)
+        # [blend, cap, seq] — seq bumped on every Beat Light reassert so a worker can tell a
+        # new flash from the one it already sent.
+        self.pulse = mp_sharedctypes.RawArray(ctypes.c_double, 3)
+        self.pulse[0], self.pulse[1], self.pulse[2] = 1.0, 5.0, 0.0
+        self.slot_of = {}          # ip -> slot (main process only)
+        self._free = list(range(STRIP_MAX_DEVICES))
+        self._lock = threading.Lock()
+
+    # ── main-process writers ────────────────────────────────────────────────
+    def attach(self, ip, n_seg):
+        """Give `ip` a slot (idempotent). Returns the slot, or None if we're full."""
+        with self._lock:
+            slot = self.slot_of.get(ip)
+            if slot is None:
+                if not self._free:
+                    return None
+                slot = self._free.pop(0)
+                self.slot_of[ip] = slot
+            self.segn[slot] = min(int(n_seg), STRIP_MAX_SEGS)
+            return slot
+
+    def detach(self, ip):
+        with self._lock:
+            slot = self.slot_of.pop(ip, None)
+            if slot is None:
+                return
+            self.segn[slot] = 0
+            self._free.append(slot)
+
+    def write_seg(self, slot, seg, col):
+        o = (slot * STRIP_MAX_SEGS + (seg - 1)) * 3
+        self.frame[o] = col[0] & 255
+        self.frame[o + 1] = col[1] & 255
+        self.frame[o + 2] = col[2] & 255
+        self.gen[slot] += 1
+
+    def write_all(self, slot, col, n):
+        o = slot * STRIP_MAX_SEGS * 3
+        r, g, b = col[0] & 255, col[1] & 255, col[2] & 255
+        self.frame[o:o + n * 3] = bytes((r, g, b)) * n
+        self.gen[slot] += 1
+
+    def read(self, slot, n):
+        o = slot * STRIP_MAX_SEGS * 3
+        raw = bytes(self.frame[o:o + n * 3])
+        return [(raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]) for i in range(n)]
+
+    def set_ctl(self, slot, slew_s=None, entry_until=None, dim_until=None):
+        b = slot * _STRIP_CTL_N
+        if slew_s is not None:
+            self.ctl[b] = slew_s
+        if entry_until is not None:
+            self.ctl[b + 1] = entry_until
+        if dim_until is not None:
+            self.ctl[b + 2] = dim_until
+
+    def set_dim_target(self, slot, cols):
+        o = slot * STRIP_MAX_SEGS * 3
+        flat = bytearray()
+        for (r, g, b) in cols[:STRIP_MAX_SEGS]:
+            flat += bytes((int(r) & 255, int(g) & 255, int(b) & 255))
+        self.dim[o:o + len(flat)] = bytes(flat)
+
+    def set_outgoing(self, slot, seg, on):
+        self.outg[slot * STRIP_MAX_SEGS + (seg - 1)] = 1 if on else 0
+
+    def clear_outgoing(self):
+        self.outg[:] = bytes(len(self.outg))
+
+    def set_pulse(self, blend, cap, bump=False):
+        self.pulse[0] = blend
+        self.pulse[1] = -1.0 if cap is None else cap
+        if bump:
+            self.pulse[2] += 1
+
+
+def _strip_worker_main(bus, wid, n_workers, cfg_q, stats, pulse_evt, stop_evt):
+    """One strip output worker. Owns every strip whose slot satisfies slot %% n_workers == wid.
+
+    Runs the identical pipeline the in-process flush loop ran — read targets, ease them
+    (_slew), honour disabled segments and per-device delay, hand to StripDriver — but on its
+    own core, with its own socket, for its own shard. Nothing here touches the scene engine;
+    the only inputs are the shared arrays and the config queue.
+
+    Deliberately defensive: this process must never be able to take down the show. Every
+    iteration is wrapped, and a crash is left to the parent's watchdog to relaunch."""
+    try:
+        os.nice(-2)                      # output pacing matters more than background work
+    except Exception:
+        pass
+    drv = StripDriver()
+    cfg = {"ips": {}, "delay": {}, "bridge": set(), "disabled": {}, "suppress": set()}
+    wire = {}                            # slot -> [(r,g,b) floats] currently displayed
+    delay_hist = {}
+    last_pulse_seq = -1.0
+    sbase = wid * _STRIP_STAT_N
+    prev_t = time.monotonic()
+    next_tick = prev_t + 0.025
+
+    def _slew(slot, target, dt, now):
+        """Per-segment ease toward `target`. Same shape as the engine's _slew_toward, using the
+        control block instead of engine attributes. Plain RGB lerp, NOT an HSV blend: this runs
+        for every segment of every strip on every tick, and two colorsys conversions per
+        segment here previously spiked the router's load from ~3 to 18+."""
+        b = slot * _STRIP_CTL_N
+        slew_s, entry_until, dim_until = bus.ctl[b], bus.ctl[b + 1], bus.ctl[b + 2]
+        cur = wire.get(slot)
+        if cur is None or len(cur) != len(target):
+            wire[slot] = [(float(r), float(g), float(b_)) for (r, g, b_) in target]
+            return target
+        if now < dim_until:
+            o = slot * STRIP_MAX_SEGS * 3
+            raw = bytes(bus.dim[o:o + len(target) * 3])
+            out = []
+            alpha = min(1.0, (dt / SceneEngine.STRIP_DIM_EASE_S) * 3.0)
+            for i in range(len(target)):
+                cr, cg, cb = cur[i]
+                cr += (raw[i * 3] - cr) * alpha
+                cg += (raw[i * 3 + 1] - cg) * alpha
+                cb += (raw[i * 3 + 2] - cb) * alpha
+                cur[i] = (cr, cg, cb)
+                out.append((int(round(cr)), int(round(cg)), int(round(cb))))
+            return out
+        entry_active = now < entry_until
+        if not entry_active and slew_s <= 0:
+            wire[slot] = [(float(r), float(g), float(b_)) for (r, g, b_) in target]
+            return target
+        obase = slot * STRIP_MAX_SEGS
+        out = []
+        for i, (tr, tg, tb) in enumerate(target):
+            if entry_active and not bus.outg[obase + i]:
+                s = max(slew_s, SceneEngine.STRIP_ENTRY_FADE_S)
+            else:
+                s = slew_s
+            cr, cg, cb = cur[i]
+            if s <= 0:
+                cr, cg, cb = float(tr), float(tg), float(tb)
+            else:
+                alpha = min(1.0, (dt / s) * 3.0)
+                cr += (tr - cr) * alpha
+                cg += (tg - cg) * alpha
+                cb += (tb - cb) * alpha
+            cur[i] = (cr, cg, cb)
+            out.append((int(round(cr)), int(round(cg)), int(round(cb))))
+        return out
+
+    while not stop_evt.is_set():
+        try:
+            while True:                              # drain config without blocking
+                try:
+                    cfg.update(cfg_q.get_nowait())
+                except queue.Empty:
+                    break
+            now = time.monotonic()
+            dt = now - prev_t
+            prev_t = now
+            blend, cap, pseq = bus.pulse[0], bus.pulse[1], bus.pulse[2]
+            drv.pulse_blend = blend
+            drv.pulse_cap = None if cap < 0 else cap
+            forced = (pseq != last_pulse_seq)
+            last_pulse_seq = pseq
+            sent = 0
+            for ip, slot in cfg["ips"].items():
+                if slot % n_workers != wid or ip in cfg["suppress"]:
+                    continue
+                n = bus.segn[slot]
+                if n <= 0:
+                    continue
+                colors = _slew(slot, bus.read(slot, n), dt, now)
+                off_idx = cfg["disabled"].get(ip)
+                if off_idx:
+                    for k in off_idx:
+                        if 0 <= k < len(colors):
+                            colors[k] = (0, 0, 0)
+                is_bridge = ip in cfg["bridge"]
+                keepalive = StripDriver.BRIDGE_KEEPALIVE_S if is_bridge else None
+                min_interval = StripDriver.BRIDGE_MIN_SEND_S if is_bridge else None
+                delay = cfg["delay"].get(ip, 0.0)
+                if delay <= 0:
+                    delay_hist.pop(ip, None)
+                    sent += drv.frame(ip, colors, force=forced, keepalive=keepalive,
+                                      min_interval=min_interval) or 0
+                    continue
+                dq = delay_hist.setdefault(ip, deque())
+                dq.append((now, colors))
+                send = None
+                while dq and dq[0][0] <= now - delay:
+                    send = dq.popleft()
+                while len(dq) > 200:
+                    dq.popleft()
+                if send is not None:
+                    sent += drv.frame(ip, send[1], force=forced, keepalive=keepalive,
+                                      min_interval=min_interval) or 0
+            stats[sbase] += 1
+            stats[sbase + 1] += sent
+            try:
+                stats[sbase + 4] = time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID)
+            except (AttributeError, OSError):
+                pass
+            stats[sbase + 5] = now
+        except Exception as e:
+            try:
+                _crash_log("strip worker %d error (continuing): %r" % (wid, e))
+            except Exception:
+                pass
+        now = time.monotonic()
+        if now - next_tick > 0.025:
+            stats[sbase + 2] += 1
+            stats[sbase + 3] = max(stats[sbase + 3], (now - next_tick) * 1000.0)
+            next_tick = now + 0.025
+        else:
+            next_tick += 0.025
+        # Event rather than a poll: Beat Light needs a strip flash to go out immediately, not
+        # on the next 25ms boundary, and a tight sub-poll would burn a real slice of a MIPS
+        # core doing nothing 99% of the time.
+        if pulse_evt.wait(max(0.0, next_tick - time.monotonic())):
+            pulse_evt.clear()
+
+
 # ── Bulb forensics (drop-cause diagnostics) ───────────────────────────────────
 # Records what we SAY to each bulb (UDP packet rate) next to what the AP HEARS from
 # it (SNR, Wi-Fi lease, association) — sampled every few seconds and flushed to disk
