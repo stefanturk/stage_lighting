@@ -2275,6 +2275,10 @@ class AudioTempoDetector:
             return
         self._last_restart_attempt = now
         _crash_log(f"AUDIO-CAPTURE-DIED exitcode={self._proc.exitcode} — relaunching")
+        # Until now a relaunch left no counted trace anywhere — the child would die (OOM is the
+        # usual cause on this box) and come back with only a crash.log line to show for it.
+        _tm_event("AUDIO-RESTART",
+                  f"capture child died (exit {self._proc.exitcode}) — relaunched", sev=3, gap=0)
         # Same start()-before-assign ordering as start() above, for the same reason.
         proc = multiprocessing.Process(
             target=_audio_capture_entry,
@@ -2307,6 +2311,12 @@ class AudioTempoDetector:
                     break
                 with _DIAG_LOCK:
                     _DIAG_RING.append({"ts": ts, "kind": kind, "text": text, "data": data})
+                # Mirror the ones that mean "the audio path was hurting" onto the session
+                # timeline. This reuses the queue the child already writes to — the drain
+                # costs 2-3ms per call even when empty (which is why POLL_SLOW_EVERY exists),
+                # so a second IPC channel for this would be a real regression.
+                if kind in _TM_AUDIO_EVENT_KINDS:
+                    _tm_event(kind, text, sev=_TM_AUDIO_EVENT_KINDS[kind])
                 n += 1
 
         confirm_count = self.shared.confirm_count
@@ -3810,6 +3820,14 @@ _PULSE_KEEP = object()
 pulse_cap=None is itself a meaningful value (uncapped peak, Beat Light "hard" mode)."""
 
 
+# Device simulation: None = off (normal operation), "loopback" or "drop" = on. Set once at
+# startup (--sim) or by POST /sim, and read on every packet — see _sendto_safe below and the
+# _SIM_IPS/_sim_enable machinery. Deliberately a module global rather than engine state: the
+# interception point is a module-level function that has no engine reference.
+_SIM_WIRE = None
+_SIM_IPS: set = set()
+
+
 def _sendto_safe(sock, pkt, ip, port, kind):
     """Send one UDP packet with one immediate retry on OSError, then log-and-drop.
     Used by every Govee send site so failures are visible in bulb_diag.log instead
@@ -4271,6 +4289,7 @@ def _diag_tx_fail(ip, kind, reason):
             return
         _TX_FAIL_LAST[ip] = now
     _diag_record("TXFAIL", f"{ip} {kind}: {reason}", {"ip": ip, "kind": kind, "reason": reason})
+    _tm_event("TXFAIL", f"{ip} {kind}: {reason}", sev=2)
 
 def _diag_write(line):
     """Append one line to the on-disk forensic log; rotate at the cap; never raises."""
@@ -4296,6 +4315,283 @@ def _diag_record(kind, text, data=None, to_disk=True):
         _DIAG_RING.append({"ts": ts, "kind": kind, "text": text, "data": data or {}})
     if to_disk:
         _diag_write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} {kind} {text}")
+
+# ── Session metrics ───────────────────────────────────────────────────────────
+# A memory-only, fixed-size record of how this session has been running: one numeric sample
+# per second plus discrete events (audio drops, stalls, slow scene switches, user actions),
+# served to the UI's Health panel by GET /metrics. Reset on every restart by design — this
+# answers "what broke during tonight's set", not "what happened last week".
+#
+# THIS CODE NEVER TOUCHES FLASH, and _tm_event deliberately has no disk code path at all —
+# not even a to_disk=False call into _diag_record. That is not paranoia: temporary
+# instrumentation that called _diag_record() at ~4Hz WITH its default to_disk=True once drove
+# this router's load average to 23 and wedged the HTTP server in D-state I/O wait, and the fix
+# could not be pushed over HTTP because /deploy was part of what had stopped answering
+# (recovery needed SSH scp). A future edit can flip a default back; it cannot invent a code
+# path that was never written. Keep it that way.
+#
+# It also keeps its own lock. _DIAG_LOCK is taken by _diag_tx on EVERY outbound packet, so
+# sharing it would put telemetry bookkeeping behind the hottest lock in the program.
+TM_SAMPLE_S = 1.0                 # audio backlog/shed move on ~1s timescales; finer buys nothing
+TM_WINDOW_S = 6 * 3600            # default ring depth (see _metrics_init for the 12h upgrade)
+TM_WINDOW_S_MAX = 12 * 3600
+TM_WINDOW_MEM_KB = 40_000         # MemAvailable needed before taking the full 12h window
+TM_EVENTS_MAX = 2000
+TM_EVENT_GAP_S = 1.0              # default min gap between same-kind events (storms collapse)
+TM_MAX_POINTS = 2000              # server-side decimation ceiling for a full history dump
+
+# Series names, in payload order. All are already-computed numbers; this is plumbing, not
+# new measurement — except frame_late_*/late_ms_max, see _PACE below.
+TM_SERIES = (
+    "cpu_load1", "mem_avail_mb", "audio_backlog_s", "audio_shed_rate", "audio_skew",
+    "audio_capture_busy", "audio_level", "frame_late_flush", "frame_late_pulse",
+    "frame_late_scene", "late_ms_max", "tx_pps", "threads", "http_reqs",
+    "state_build_ms", "scene_switch_ms", "sample_slip_ms",
+)
+# Series where a decimation bucket must report its MAX, not its mean: these are spike
+# detectors, and averaging a 400ms stall across a 20-sample bucket erases the thing we
+# built the panel to find.
+TM_SERIES_MAX = frozenset((
+    "audio_shed_rate", "frame_late_flush", "frame_late_pulse", "frame_late_scene",
+    "late_ms_max", "state_build_ms", "scene_switch_ms", "sample_slip_ms",
+))
+
+# Diag kinds from the audio capture CHILD that belong on the timeline, and their severity.
+# Everything else the child emits stays in _DIAG_RING only — this panel is for "what broke",
+# not for the full DSP trace.
+_TM_AUDIO_EVENT_KINDS = {
+    "AUDIO-DROP": 3, "AUDIO-LAG": 3, "AUDIO-LAG-SNARE": 2, "AUDIO-WARMUP": 2,
+    "AUDIO-ERR": 3, "AUDIO-HEAL": 1, "AUDIO-SILENCE": 1, "AUDIO-LOCK": 1,
+}
+
+# POST routes the action recorder skips, because they are already represented on the timeline
+# as INTERVALS (a hold that lasts 20s must read as one bar, not as the 14 keepalive POSTs the
+# browser happens to send during it — see set_highlight / _tapchase).
+_TM_QUIET_ROUTES = frozenset(("/highlight", "/tapchase/start", "/tapchase/stop"))
+
+_TM_LOCK = threading.Lock()
+_TM_T0_MONO = time.monotonic()
+_TM_T0_WALL = time.time()
+_TM_EVENTS: deque = deque(maxlen=TM_EVENTS_MAX)
+_TM_EVENT_LAST: dict = {}         # kind -> (t_rel, entry) for storm collapsing
+_TM = None                        # the _SessionMetrics ring; None until _metrics_init()
+
+# Lock-free counters written from hot paths. Plain int/float updates on a plain dict: a lost
+# increment under the GIL is irrelevant, a lock in the 40Hz strip flush loop is not (I4).
+# The frame_late_* ones are incremented ONLY inside branches that had already decided the tick
+# was late, so the steady-state cost of this instrumentation is exactly zero.
+_PACE = {
+    "flush_late": 0, "pulse_late": 0, "scene_late": 0, "late_ms": 0.0,
+    "http_reqs": 0, "state_build_ms": 0.0, "scene_switch_ms": 0.0,
+}
+
+
+def _tm_rel(now=None):
+    """Seconds since telemetry start, on the MONOTONIC clock. Everything on the timeline uses
+    this. _DIAG_RING uses time.time(), which is wrong here — the router's wall clock steps
+    when NTP lands, and a timeline that jumps is worse than no timeline."""
+    return (now if now is not None else time.monotonic()) - _TM_T0_MONO
+
+
+def _tm_event(kind, text, sev=1, dur=0.0, gap=TM_EVENT_GAP_S):
+    """Record one timeline event. Returns the entry (a LIST, so callers holding an open
+    interval — a hold, a tapchase — can patch its duration in place when it ends).
+
+    Never writes to disk. Never raises. See the module comment above for why both matter.
+
+    A repeat of the same `kind` within `gap` seconds bumps the previous entry's count instead
+    of appending, so a burst of 47 TXFAILs reads as one row saying x47 rather than flooding
+    the ring and pushing out the events that explain it. Pass gap=0 for kinds where every
+    occurrence is individually meaningful (actions, scene switches)."""
+    t = _tm_rel()
+    entry = [round(t, 3), kind, sev, text, dur, 1, 0]
+    with _TM_LOCK:
+        if gap > 0:
+            prev = _TM_EVENT_LAST.get(kind)
+            if prev is not None and t - prev[0] < gap:
+                prev[1][5] += 1
+                return prev[1]
+        _TM_EVENTS.append(entry)
+        _TM_EVENT_LAST[kind] = (t, entry)
+    return entry
+
+
+def _tm_close(entry, now=None):
+    """Close an open interval event (hold, tapchase, mapping): stamp its real duration."""
+    if entry is None:
+        return
+    entry[4] = round(max(0.0, _tm_rel(now) - entry[0]), 3)
+    entry[6] = 0
+
+
+class _SessionMetrics:
+    """Fixed-size numeric history: one array.array('f') ring per series.
+
+    Deliberately NOT a list of tuples or a deque of dicts. A boxed Python float costs ~24
+    bytes plus an 8-byte pointer, so a full-window store built that way runs to several MB —
+    on a box that was measured with 12-14MB of MemAvailable and no swap. array('f') is a flat
+    4 bytes per value and its __setitem__ is a C-level store.
+
+    There is no per-sample timestamp. Samples live on a fixed grid (t = i * sample_s); when
+    the sampler thread can't run on time, that lateness is recorded AS A SERIES
+    (sample_slip_ms) instead. That is both cheaper and strictly more useful: "the 1Hz sampler
+    itself couldn't get scheduled" is the single best whole-box health signal available, and
+    it tells the reader which seconds of every OTHER series to distrust."""
+
+    def __init__(self, window_s, sample_s=TM_SAMPLE_S):
+        self.sample_s = float(sample_s)
+        self.n = max(60, int(window_s / self.sample_s))
+        self.window_s = self.n * self.sample_s
+        self.names = TM_SERIES
+        # array * n allocates the whole ring once, up front, with no big temporary list —
+        # important on a no-swap box where a late large allocation is an OOM, not a slowdown.
+        self._buf = {name: array.array('f', [0.0]) * self.n for name in self.names}
+        self.seq = 0          # total samples ever written; index = seq % n
+        self._lock = threading.Lock()
+
+    def bytes_used(self):
+        return len(self.names) * self.n * 4
+
+    def add_sample(self, vals):
+        i = self.seq % self.n
+        with self._lock:
+            for name in self.names:
+                v = vals.get(name)
+                # -1.0 is the explicit "not available" marker (e.g. MemAvailable off Linux).
+                # A None reaching array.__setitem__ raises, and an exception here would kill
+                # the sampler thread and silently end telemetry for the session.
+                self._buf[name][i] = float(v) if isinstance(v, (int, float)) else -1.0
+            self.seq += 1
+
+    def snapshot(self, since=0, max_points=TM_MAX_POINTS):
+        """Samples with global index in [since, seq) — i.e. `since` is the first index the
+        caller has NOT seen, which is exactly the `next` value handed back last time. Passing
+        `next` straight back therefore yields no overlap and no gap.
+
+        `since=0` means the whole ring: the only expensive call, and the only one decimated."""
+        with self._lock:
+            seq, n = self.seq, self.n
+            first = max(int(since), seq - n, 0)
+            count = seq - first
+            if count <= 0:
+                return {"first": seq, "next": seq, "stride": 1,
+                        "series": {name: [] for name in self.names}}
+            idx = [(first + k) % n for k in range(count)]
+            raw = {name: [buf[j] for j in idx] for name, buf in self._buf.items()}
+        stride = 1
+        if count > max_points:
+            stride = int(math.ceil(count / float(max_points)))
+            for name in self.names:
+                vals = raw[name]
+                pick = max if name in TM_SERIES_MAX else (lambda b: sum(b) / len(b))
+                raw[name] = [pick(vals[k:k + stride]) for k in range(0, count, stride)]
+        return {"first": first, "next": seq, "stride": stride,
+                "series": {k: [round(x, 4) for x in v] for k, v in raw.items()}}
+
+
+def _metrics_init():
+    """Allocate the ring, sized against real free memory.
+
+    12h at 1Hz is 2.94MB across 17 series. The live rig was measured at 12-14MB MemAvailable
+    with no swap, so taking a quarter of the headroom by default is not a reasonable thing to
+    do to a machine that is also running the show — hence 6h (1.47MB) unless there is room to
+    spare. The chosen window ships in every payload, so the UI never has to assume."""
+    global _TM
+    if _TM is not None:
+        return _TM
+    window = TM_WINDOW_S
+    avail = _mem_available_kb()
+    if avail is not None and avail >= TM_WINDOW_MEM_KB:
+        window = TM_WINDOW_S_MAX
+    _TM = _SessionMetrics(window)
+    print("[metrics] session ring: %.0fh @ %.0fs, %d series, %.2f MB"
+          % (_TM.window_s / 3600.0, _TM.sample_s, len(_TM.names),
+             _TM.bytes_used() / 1048576.0))
+    return _TM
+
+
+def _metrics_sampler(engine):
+    """One sample per second. Budget is under 1ms — getloadavg, one small procfs read, a
+    handful of free shared-memory loads off the audio child's ctypes struct, and 17 array
+    stores. Deliberately NOT merged into _diag_sampler, which runs at 5s and does per-bulb
+    work: coupling them would either slow this to 5s or make that five times more expensive.
+
+    Wrapped so that no single bad sample can end telemetry for the session."""
+    at = engine.audio_tempo
+    tx_prev = float(sum(_TX_PKTS.values()))
+    shed_prev = float(getattr(at, "shed_s", 0.0) or 0.0)
+    next_tick = time.monotonic() + TM_SAMPLE_S
+    while True:
+        time.sleep(max(0.0, next_tick - time.monotonic()))
+        now = time.monotonic()
+        slip_ms = max(0.0, (now - next_tick) * 1000.0)
+        next_tick += TM_SAMPLE_S
+        if now - next_tick > TM_SAMPLE_S:      # fell more than a full period behind; re-anchor
+            next_tick = now + TM_SAMPLE_S
+        try:
+            tx_now = float(sum(_TX_PKTS.values()))
+            shed_now = float(getattr(at, "shed_s", 0.0) or 0.0)
+            mem_kb = _mem_available_kb()
+            # Read-and-zero: each sample reports the interval since the last one.
+            pace = dict(_PACE)
+            _PACE["flush_late"] = _PACE["pulse_late"] = _PACE["scene_late"] = 0
+            _PACE["late_ms"] = 0.0
+            _PACE["http_reqs"] = 0
+            _PACE["state_build_ms"] = 0.0
+            _PACE["scene_switch_ms"] = 0.0
+            _TM.add_sample({
+                "cpu_load1": os.getloadavg()[0],
+                "mem_avail_mb": (mem_kb / 1024.0) if mem_kb is not None else -1.0,
+                "audio_backlog_s": getattr(at, "backlog_s", 0.0),
+                # A RATE, not the cumulative counter: seconds of audio dropped per second is
+                # the number that plots meaningfully and reads as "are we losing audio NOW".
+                "audio_shed_rate": max(0.0, shed_now - shed_prev) / TM_SAMPLE_S,
+                "audio_skew": getattr(at, "clock_skew", 0.0),
+                "audio_capture_busy": getattr(at, "_capture_busy_s", 0.0),
+                "audio_level": getattr(at, "level", 0.0),
+                "frame_late_flush": pace["flush_late"],
+                "frame_late_pulse": pace["pulse_late"],
+                "frame_late_scene": pace["scene_late"],
+                "late_ms_max": pace["late_ms"],
+                "tx_pps": max(0.0, tx_now - tx_prev) / TM_SAMPLE_S,
+                "threads": threading.active_count(),
+                "http_reqs": pace["http_reqs"],
+                "state_build_ms": pace["state_build_ms"],
+                "scene_switch_ms": pace["scene_switch_ms"],
+                "sample_slip_ms": slip_ms,
+            })
+            tx_prev, shed_prev = tx_now, shed_now
+        except Exception:
+            pass
+
+
+def _metrics_payload(since=0, events_only=False):
+    """The GET /metrics body. Incremental by default — at 1Hz sampling and a 2s poll this is
+    two samples of 17 floats, regardless of how deep the ring is."""
+    now = time.monotonic()
+    out = {
+        "t0_wall": round(_TM_T0_WALL, 3),
+        "now_rel": round(_tm_rel(now), 3),
+        "uptime_s": round(_tm_rel(now), 1),
+        "sample_s": _TM.sample_s if _TM else TM_SAMPLE_S,
+        "window_s": _TM.window_s if _TM else TM_WINDOW_S,
+        "names": list(TM_SERIES),
+        "sim_devices": bool(_SIM_WIRE),
+    }
+    with _TM_LOCK:
+        # Open intervals are serialized with their duration SO FAR, flagged so the UI can
+        # draw them as still running rather than as a finished bar of the wrong length.
+        events = []
+        for e in _TM_EVENTS:
+            if e[6]:
+                events.append(e[:4] + [round(max(0.0, _tm_rel(now) - e[0]), 3), e[5], 1])
+            else:
+                events.append(list(e))
+    out["events"] = events
+    if not events_only and _TM is not None:
+        out.update(_TM.snapshot(since))
+    return out
+
 
 def _diag_bulb_trend(ip, n=8):
     """Compact 'last n samples' trend for one bulb pulled from the ring: SNR history
@@ -5885,6 +6181,10 @@ class SceneEngine:
         # pins them to full brightness (hue preserved) so they spotlight whatever the
         # scene is painting, without dimming/strobing/going off with the rest.
         self._highlight = set()
+        self._tm_hold = None       # open HOLD timeline interval, if any (see _tm_track_hold)
+        self._tm_hold_peak = 0
+        self._tm_hold_changes = 0
+        self._tm_tapchase = None   # open TAPCHASE timeline interval, if any
         self._highlight_ts = 0.0   # monotonic time of the last non-empty highlight refresh
         self._highlight_fade = {}  # dev -> {'mode': 'in'|'out', 't0': monotonic, 'from': (r,g,b)}
         # Per-segment ("Strip" unchecked) holds: (dev, seg 1-based) tuples the user is pressing on
@@ -6638,7 +6938,11 @@ class SceneEngine:
         period = self._frame_dt()
         now = time.monotonic()
         next_tick = getattr(self._tls, 'next_tick', None)
-        if next_tick is None or now - next_tick > period:
+        if next_tick is None:
+            next_tick = now + period            # first tick of a scene thread — not lateness
+        elif now - next_tick > period:
+            _PACE["scene_late"] += 1            # see _PACE — zero cost unless already late
+            _PACE["late_ms"] = max(_PACE["late_ms"], (now - next_tick) * 1000.0)
             next_tick = now + period
         else:
             next_tick += period
@@ -7296,6 +7600,12 @@ class SceneEngine:
             # doesn't trigger a rapid-fire burst.
             now = time.monotonic()
             if now - next_tick > 0.025:
+                # This tick was already late enough to give up catching up. Until now that
+                # fact was discarded; record it (see _PACE) — for a held strip under Sparkle
+                # this loop is the thing that actually falls behind, so this counter is the
+                # direct measurement of "how behind are we".
+                _PACE["flush_late"] += 1
+                _PACE["late_ms"] = max(_PACE["late_ms"], (now - next_tick) * 1000.0)
                 next_tick = now + 0.025
             else:
                 next_tick += 0.025
@@ -9174,6 +9484,8 @@ class SceneEngine:
             # tick falls more than one period behind (a genuine stall).
             now = time.monotonic()
             if now - next_tick > 0.02:
+                _PACE["pulse_late"] += 1        # see _PACE — zero cost unless already late
+                _PACE["late_ms"] = max(_PACE["late_ms"], (now - next_tick) * 1000.0)
                 next_tick = now + 0.02
             else:
                 next_tick += 0.02
@@ -9197,6 +9509,12 @@ class SceneEngine:
         _diag_record("SCENE-T", f"{name} lock={1000*(t_lock-t_req):.0f}ms "
                                 f"switch={1000*(t_done-t_lock):.0f}ms ({reason})",
                      to_disk=False)
+        # Same numbers onto the session timeline. The series always gets the cost; only a
+        # genuinely slow switch earns an event, so a normal set doesn't crowd out the drops.
+        total_ms = 1000 * (t_done - t_req)
+        _PACE["scene_switch_ms"] = max(_PACE["scene_switch_ms"], total_ms)
+        if total_ms > 150:
+            _tm_event("SCENE-SLOW", f"{name} took {total_ms:.0f}ms ({reason})", sev=1, gap=0)
 
     def _set_scene_locked(self, name, instant=False, reason="?"):
         # Refuse rather than freeze. Every caller funnels through here, so this catches an HTTP
@@ -10185,11 +10503,18 @@ class SceneEngine:
         self._tapchase_pos = 0
         self._tapchase_last_half = None
         self._tapchase_active = True
+        # An interval, not a point: holding the scene button is a gesture with a duration, and
+        # the whole reason it's on the timeline is to line it up against what happened during it.
+        self._tm_tapchase = _tm_event("TAPCHASE", "scene-button hold (%s)" % self.current,
+                                      sev=0, gap=0)
+        self._tm_tapchase[6] = 1
 
     def tapchase_stop(self):
         """Stop advancing. The in-flight tap (bulb fade-out / strip release wave) is left to
         finish on its own — no need to force-clear it, it's short and self-cleaning."""
         self._tapchase_active = False
+        _tm_close(self._tm_tapchase)
+        self._tm_tapchase = None
 
     def _tapchase_order(self):
         """Stage positions to sweep, in light_map's authoritative left-to-right order (or its
@@ -10632,6 +10957,38 @@ class SceneEngine:
             self.bri_min_bulb, self.bri_max_bulb = self.bri_min_bulb_target, self.bri_max_bulb_target
             self._apply_drift_to_scene(from_color_change=False)
 
+    def _tm_track_hold(self, held, now):
+        """Collapse a hold gesture into ONE timeline interval.
+
+        The browser dedupes /highlight on the union key and re-POSTs every 1.5s while any
+        finger is down (see _updateHeartbeat in the UI), so a 20-second hold arrives as ~14
+        requests and five fingers cost exactly as many requests as one. Recorded per-request,
+        one gesture would scatter a dozen marks across the timeline and bury the audio drop it
+        caused. So: start an interval when the held set goes empty -> non-empty, keep the peak
+        size and a change count while it lives, and stamp its duration when it empties.
+
+        This lives in the engine rather than the HTTP handler because the engine is what knows
+        a rollout is genuinely live — /highlight also arrives from _tapchase_step, not just
+        from a finger."""
+        try:
+            if held and self._tm_hold is None:
+                self._tm_hold = _tm_event("HOLD", "hold %d" % len(held), sev=0, gap=0)
+                self._tm_hold[6] = 1          # open — the UI draws it as a running bar
+                self._tm_hold_peak = len(held)
+                self._tm_hold_changes = 0
+            elif held and self._tm_hold is not None:
+                self._tm_hold_changes += 1
+                self._tm_hold_peak = max(self._tm_hold_peak, len(held))
+            elif not held and self._tm_hold is not None:
+                self._tm_hold[3] = ("hold %d cell%s · %d changes · %s"
+                                    % (self._tm_hold_peak,
+                                       "" if self._tm_hold_peak == 1 else "s",
+                                       self._tm_hold_changes, self.current))
+                _tm_close(self._tm_hold, now)
+                self._tm_hold = None
+        except Exception:
+            pass
+
     def set_highlight(self, indices, roll_step=None):
         """Set which grid cells are being held. Three kinds of hold, resolved per incoming cell:
           • a continuous ("Strip" checked) strip → fire / release its brightness ROLLOUT;
@@ -10697,6 +11054,7 @@ class SceneEngine:
             hr, hg, hb, _ = self._highlight_color(*self.live_color)
             self._highlight_fade[i] = {'mode': 'out', 't0': now, 'from': (hr, hg, hb)}
         self._highlight = new
+        self._tm_track_hold(new | {d for d, _ in seg_new}, now)
         if new or seg_new:
             self._highlight_ts = now   # keepalive: see _highlight_check
         # Force the push: in a static scene no frame follows, so a rate-capped drop here would
@@ -13873,6 +14231,7 @@ class SceneEngine:
         self._stall_count += 1
         self._last_stall = time.strftime("%Y-%m-%d %H:%M:%S")
         _crash_log(f"SCENE-STALL scene={self.current} no frame for {age:.1f}s — auto-restarting")
+        _tm_event("STALL", f"{self.current}: no frame for {age:.1f}s — auto-restarted", sev=3, gap=0)
         threading.Thread(target=lambda: self.set_scene(self.current, reason="stall-restart"), daemon=True).start()
 
     def start_health_monitor(self):
@@ -14262,6 +14621,8 @@ STATE_CACHE_S = 0.1    # cap /state's recomputation rate to ~10Hz. The iPad poll
                        # per-request I/O regression) will cost proportionally more at 10Hz than
                        # it did at 4Hz, so re-measure if cpu_load1 ever climbs unexpectedly.
 
+METRICS_CACHE_S = 1.0        # delta responses — matches the sampler's own cadence
+METRICS_FULL_CACHE_S = 5.0   # the one expensive response: a decimated full-history dump
 DIAG_CACHE_S = 0.5     # /diag has no built-in caller-side throttling (unlike the iPad's /state
                        # polling) — it's a manual debugging endpoint, so nothing stopped a repeat-
                        # curl polling loop from re-serializing the WHOLE ring (up to 900 entries,
@@ -14277,6 +14638,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     ui_file = Path(__file__).parent / "ui" / "index.html"
     _state_cache = {"t": 0.0, "body": None}
     _diag_cache = {"t": 0.0, "body": None}
+    # Two tiers, and both matter. The delta tier matches the sampler's own 1Hz cadence, so a
+    # client polling faster than that literally cannot obtain new data — it just re-serves
+    # bytes. The full-history tier is slower still, because that response is the only
+    # expensive one. Between them, no client (including a `while true; do curl; done`) can
+    # make /metrics cost what /diag was once measured costing: polling it every 0.3-0.5s drove
+    # audio_skew from ~1s to 99s in two minutes.
+    _metrics_cache = {"t": 0.0, "body": None}
+    _metrics_full_cache = {"t": 0.0, "body": None}
 
     class Handler(BaseHTTPRequestHandler):
         # Bound every blocking socket op (header readline + body rfile.read). Originally written
@@ -14304,6 +14673,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self.close_connection = True
 
         def do_GET(self):
+            _PACE["http_reqs"] += 1   # counted, not recorded — /state alone is ~30Hz
             if self.path == "/":
                 self._file(ui_file, "text/html")
             elif self.path == "/devices":
@@ -14379,12 +14749,42 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     _diag_cache["t"] = _now_d
                     _diag_cache["body"] = body
                     self._json_bytes(body)
+            elif self.path.startswith("/metrics"):
+                # Read-only session telemetry for the UI's Health panel. UNAUTHENTICATED, and
+                # deliberately so: the UI carries no token (that's why it never calls /diag),
+                # and every NUMBER here is already published by unauthenticated /state — load,
+                # memory, audio backlog/shed/skew, stalls, last_exit. Event text is scene and
+                # route names, not network topology. /diag stays gated because it sits beside
+                # /deploy and can dump the raw log and ARP/lease tables; this can't do either.
+                _qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                try:
+                    _since = int(_qs.get("since", ["0"])[0])
+                except ValueError:
+                    _since = 0
+                _events_only = _qs.get("events", ["0"])[0] == "1"
+                _full = (_since <= 0) and not _events_only
+                _cache = _metrics_full_cache if _full else _metrics_cache
+                _ttl = METRICS_FULL_CACHE_S if _full else METRICS_CACHE_S
+                _now_m = time.monotonic()
+                if _cache["body"] is not None and _now_m - _cache["t"] < _ttl:
+                    self._json_bytes(_cache["body"])
+                    return
+                try:
+                    body = json.dumps(_metrics_payload(_since, _events_only)).encode()
+                except Exception as e:
+                    body = json.dumps({"error": repr(e)}).encode()
+                _cache["t"] = _now_m
+                _cache["body"] = body
+                self._json_bytes(body)
             elif self.path == "/state":
                 _now_c = time.monotonic()
                 if (_state_cache["body"] is not None
                         and _now_c - _state_cache["t"] < STATE_CACHE_S):
                     self._json_bytes(_state_cache["body"])
                     return
+                # Rebuild cost, measured only on a genuine cache MISS — inside the early
+                # return above it would record 0 and tell us nothing.
+                _t_build = time.monotonic()
                 sc = engine.staged_color
                 _seg_cells = engine._segment_occupied_cells()
                 _seg_lights = engine._segment_lights_state()
@@ -14560,11 +14960,39 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 }).encode()
                 _state_cache["t"] = _now_c
                 _state_cache["body"] = _state_body
+                _PACE["state_build_ms"] = max(_PACE["state_build_ms"],
+                                              (time.monotonic() - _t_build) * 1000.0)
                 self._json_bytes(_state_body)
             else:
                 self.send_response(404); self.end_headers()
 
         def do_POST(self):
+            """Thin wrapper: time every user action and put it on the session timeline.
+
+            One choke point rather than ~30 call sites, so it cannot drift out of sync as
+            routes get added — and the concept already lived here alone (_USER_ACTIONS below).
+            The `handled_ms` this yields for free is the number that says whether a lag is in
+            the request or somewhere downstream of it.
+
+            GETs are deliberately not recorded: /state alone is 30Hz and would bury everything."""
+            _PACE["http_reqs"] += 1
+            self._tm_payload = None
+            _t0 = time.monotonic()
+            try:
+                return self._do_POST_inner()
+            finally:
+                try:
+                    _route = self.path.split("?")[0]
+                    if _route not in _TM_QUIET_ROUTES:
+                        _ms = (time.monotonic() - _t0) * 1000.0
+                        _extra = (" " + self._tm_payload) if self._tm_payload else ""
+                        _tm_event("ACT", "%s%s [%s] %.0fms"
+                                  % (_route, _extra, engine.current, _ms),
+                                  sev=0, gap=0)
+                except Exception:
+                    pass
+
+        def _do_POST_inner(self):
             # Any genuine user action resets the auto-cycler's idle countdown, so
             # auto won't change scene/color a moment after the user just did. (Auto
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
@@ -14761,6 +15189,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 engine._update_staged_color(body["r"], body["g"], body["b"])
                 engine._apply_drift_to_scene(from_color_change=True)
+                # The wrapper can't read the body itself (this handler already consumed it),
+                # so hand the summary back to it. Three such handoffs beats 30 call sites.
+                self._tm_payload = "rgb(%s,%s,%s)" % (body["r"], body["g"], body["b"])
                 sc = engine.staged_color
                 self._json({"staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]}})
             elif self.path == "/speed":
@@ -15118,6 +15549,16 @@ def main():
         _install_crash_hooks()
         record_startup()
         _ensure_supervision()
+        # First entry on the session timeline, carrying why the LAST session ended — so an
+        # OOM or a crash-restart is the first thing visible in the panel rather than something
+        # you have to go read crash.log over SSH to discover.
+        _le = _LAST_EXIT or {}
+        _tm_event("BOOT",
+                  "started (prior exit: %s%s, restarts %s)"
+                  % (_le.get("reason") or "none recorded",
+                     ", OOM" if _le.get("oom") else "",
+                     _le.get("restarts", "?")),
+                  sev=(3 if _le.get("oom") else 1), gap=0)
     except Exception as _e:
         print(f"[selfheal] non-fatal init error, continuing: {_e}")
 
@@ -15136,6 +15577,11 @@ def main():
 
     engine = SceneEngine(virtual, real, tap)
     _engine_ref[0] = engine
+    # Session telemetry starts here, unconditionally — NOT from start_health_monitor(), which
+    # is skipped entirely in sim/mapping states. A performance record that stops existing in
+    # exactly the configurations you'd want to stress-test is worse than none.
+    _metrics_init()
+    threading.Thread(target=_metrics_sampler, args=(engine,), daemon=True).start()
     try:
         _pruned = prune_dead_settings()
         if _pruned:
