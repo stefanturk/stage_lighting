@@ -494,8 +494,13 @@
       transition: opacity 0.15s;
     }
     .pulse-style-block.disabled {
+      /* Greyed to show Beat Light is off, but still fully interactive — 2026-09-07 user
+         request. `pointer-events: none` used to be here, which meant the flash-style and
+         rate buttons could only be set up while Beat Light was already ON: you had to
+         enable it, dial the settings in (watching the stage flash), then turn it back off.
+         Opacity alone communicates "this isn't doing anything right now" without making
+         the settings unreachable. */
       opacity: 0.35;
-      pointer-events: none;
     }
     .pulse-style-btns {
       display: grid;

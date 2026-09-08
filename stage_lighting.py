@@ -9206,24 +9206,6 @@ class SceneEngine:
             self._handoff_gen = self._gen + 1   # the incoming gen _start() is about to create
         else:
             self._kill()
-        # A newly chosen scene starts from the CHOSEN palette color, not from wherever hue
-        # drift had wandered to (2026-09-07 user request: "the new scene seems to be based on
-        # the drifted color instead of resetting to the chosen color"). The outgoing scene
-        # keeps the drifted color it was actually showing — that was frozen into
-        # _outgoing_live_color just above, before this reset — so a soft handoff still looks
-        # continuous; only the incoming scene snaps back to the swatch. Drift then re-anchors
-        # on the chosen hue and wanders out from there again, instead of compounding on top of
-        # the offset it had already accumulated under the previous scene.
-        if self.live_color != self.staged_color or self._gliding:
-            self.live_color = self.staged_color
-            # No mid-scene reapply ease across a scene change — the whole scene is changing,
-            # so _live_color_eased should be a straight passthrough from the first frame.
-            self._prev_live = None
-            self._color_changed_at = None
-            if self.drift_amount > 0.0:
-                self._restart_drift()   # zeroes the wander offset, re-anchors on staged_color
-            else:
-                self._stop_drift()      # cancels a drift→0 return glide still easing back
         self._reveal_claimed = set()
         self._reveal_claimed_at = {}
         self._strip_seg_outgoing = set()
@@ -9328,6 +9310,18 @@ class SceneEngine:
         saved_drift = self.scene_drifts.get(name, 0.5)
         self.drift_amount = saved_drift
         self.live_color = self.staged_color
+        # ...and drop the mid-scene color-reapply ease along with it (2026-09-07). The reset
+        # above already put live_color back on the chosen swatch, but _live_color_eased would
+        # keep interpolating from _prev_live — the DRIFTED color captured at the last /color
+        # POST — for up to COLOR_REAPPLY_FADE_S, so the incoming scene still opened on the
+        # drifted hue and only slid to the chosen one afterwards ("the new scene is based on
+        # the drifted color instead of the chosen one"). That ease exists to melt a swatch
+        # press into a scene that is already running; across a scene change there is nothing
+        # to melt from, so it should be a straight passthrough from the very first frame.
+        # Note the outgoing scene is unaffected: a soft handoff froze its own color into
+        # _outgoing_live_color further up, before any of this ran.
+        self._prev_live = None
+        self._color_changed_at = None
         if saved_drift > 0:
             self._restart_drift()
         else:
@@ -9620,7 +9614,15 @@ class SceneEngine:
                 # brightness jump — "glitchy like a strobe" on the wide-swing strip trace, not seen on
                 # bulbs. Settles to the target in ~STRIP_BRI_TAU seconds; hue/color is untouched.
                 STRIP_BRI_TAU = 0.18
-                _strip_v_ema = {}
+                # Bulbs get the same treatment now, with a shorter tau (2026-09-07). They were
+                # left raw originally because the producer/consumer beat that motivated the strip
+                # EMA doesn't apply to them — but "sudden and glitchy" is also just what a raw
+                # multi-sine sum looks like when Speed drives it fast, and a bulb's own 20Hz send
+                # cap decimates that into visible steps. Kept well under the strip's tau so the
+                # wave still arrives on the bulbs promptly; this rounds the corners off the peaks
+                # rather than slowing the swell down.
+                BULB_BRI_TAU = 0.09
+                _v_ema = {}
 
                 # Ocean-only strip floor: the shared STRIP_REF_MIN (1%, see _bri_apply) is every
                 # other strip scene's trough too, so raising it globally would brighten Chase/
@@ -9639,21 +9641,49 @@ class SceneEngine:
                     w = 0.5 + 0.5 * hh
                     if slot in strip_slots:
                         target = OCEAN_STRIP_MIN + (1.0 - OCEAN_STRIP_MIN) * (w ** 1.4)
-                        prev = _strip_v_ema.get(slot, target)
-                        alpha = min(1.0, (dt / STRIP_BRI_TAU) * 3.0) if dt > 0 else 1.0
-                        v = prev + (target - prev) * alpha
-                        _strip_v_ema[slot] = v
-                        return v
-                    return DIM_BASE + swing * w
+                        tau = STRIP_BRI_TAU
+                    else:
+                        target = DIM_BASE + swing * w
+                        tau = BULB_BRI_TAU
+                    prev = _v_ema.get(slot, target)
+                    alpha = min(1.0, (dt / tau) * 3.0) if dt > 0 else 1.0
+                    v = prev + (target - prev) * alpha
+                    _v_ema[slot] = v
+                    return v
 
-                def _wave(x, t):
+                # How much of the CHOP (the two faster components in _wave) survives, per Speed
+                # button. Added 2026-09-07: "Ocean's brightness dynamics feel sudden and glitchy,
+                # especially at higher speeds like fast and ultra." The whole wave field is
+                # advanced by dt/beat_s, so Speed scales every component's TEMPORAL frequency
+                # together — at Ultra (SPEED_BEATS 1.0) the 1.05-cycle component alone swings a
+                # slot through the full 30%->100% band about 2-3 times a second, and summing three
+                # sines makes those peaks steeper than any one sine's. That is genuinely sudden
+                # rather than a rendering artifact: bulbs are capped at 20 packets/sec each
+                # (GoveeDriver.MIN_SEND_S), so lowering the frame rate would only decimate the
+                # same fast wave further, not calm it. Rolling the chop off instead keeps Ultra a
+                # fast SWELL — the fundamental still travels at full speed, it just stops carrying
+                # sharp ripple on top.
+                WAVE_CHOP = [1.0, 1.0, 0.55, 0.30]   # slow, med, fast, ultra
+
+                def _wave(x, t, chop=1.0):
                     # Three traveling components at different wavelength/speed/amplitude, summed —
                     # reads as real chop riding a slow swell instead of one metronomic sine pulse.
-                    # Amplitudes sum to 1.0 so the result is always in [-1, 1]. Coefficients are all
-                    # multiples of 0.05 so t can wrap every 20.0 with zero phase discontinuity.
+                    # Coefficients are all multiples of 0.05 so t can wrap every 20.0 with zero
+                    # phase discontinuity. At chop 1.0 the amplitudes sum to 1.0, so the result is
+                    # in [-1, 1] and the full 30%->100% band is used, exactly as before.
+                    #
+                    # `chop` scales the two faster components WITHOUT renormalizing, and that is
+                    # deliberate. Renormalizing (the first attempt at this) restored the fundamental
+                    # to full swing, which put the peak slope straight back where it started —
+                    # measured 4.23 -> 3.96 per wave-unit, a 6% improvement for a completely
+                    # rebuilt waveform. Letting the total amplitude fall is what actually calms the
+                    # dynamics: the sum stays centred on 0, so the brightness band compresses
+                    # symmetrically about its midpoint rather than skewing dark or bright, and the
+                    # swell keeps travelling at full Speed — it just stops slamming the whole
+                    # 30%->100% range 2-3 times a second.
                     h  = 0.55 * math.sin(2 * math.pi * (1.0 * x - 0.60 * t))
-                    h += 0.30 * math.sin(2 * math.pi * (1.8 * x - 1.05 * t) + 1.7)
-                    h += 0.15 * math.sin(2 * math.pi * (3.1 * x - 0.35 * t) + 4.1)
+                    h += 0.30 * chop * math.sin(2 * math.pi * (1.8 * x - 1.05 * t) + 1.7)
+                    h += 0.15 * chop * math.sin(2 * math.pi * (3.1 * x - 0.35 * t) + 4.1)
                     return h
 
                 # Strip segments are ordinary render slots with real (x, y) coords, so they flow
@@ -9663,14 +9693,14 @@ class SceneEngine:
                     # A rolling wave along the depth axis: each row samples _wave at its own depth
                     # position, so a crest visibly travels from the back row to the front (and a strip
                     # mounted along that axis continues the same wavefront through its segments).
-                    def _depth_frame_slots(rv, gv, bv, t, spread, dt=0.0):
+                    def _depth_frame_slots(rv, gv, bv, t, spread, dt=0.0, chop=1.0):
                         h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                         sr = self._rows_slots()
                         out = {}
                         for ri, row in enumerate(sr):
                             x = ri / max(len(sr) - 1, 1)
                             n_r = max(len(row) - 1, 1)
-                            hh = _wave(x, t)
+                            hh = _wave(x, t, chop)
                             for ci, slot in enumerate(row):
                                 hue = (h + (ci / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
                                 r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
@@ -9691,7 +9721,8 @@ class SceneEngine:
                         prev_t = now
                         rv, gv, bv = self._live_color_eased()
                         spread = 0.05 + self.drift_amount * 0.15
-                        for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt).items():
+                        for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt,
+                                                            WAVE_CHOP[speed]).items():
                             self._set_slot(slot, *rgb)
                         self._tls.stop.wait(self._frame_wait_dt())
                     return
@@ -9701,14 +9732,14 @@ class SceneEngine:
                 # multi-component shape above instead of a fixed quarter-cycle sine offset.
                 X_BACK, X_FRONT = 0.15, 0.85
 
-                def _row_colors(row, x_row, t, spread, rv, gv, bv, dt=0.0):
+                def _row_colors(row, x_row, t, spread, rv, gv, bv, dt=0.0, chop=1.0):
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                     n_r = max(len(row) - 1, 1)
                     out = {}
                     for si, slot in enumerate(row):
                         # Small per-slot spatial jitter breaks up synchronized pulsing
                         stagger = (si / n_r - 0.5) * 0.08
-                        hh = _wave(x_row + stagger, t)
+                        hh = _wave(x_row + stagger, t, chop)
                         hue = (h + (si / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
                         r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                         out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
@@ -9740,10 +9771,11 @@ class SceneEngine:
 
                     rv, gv, bv = self._live_color_eased()
                     spread = 0.05 + self.drift_amount * 0.15
-                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt).items():
+                    chop = WAVE_CHOP[speed]
+                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt, chop).items():
                         self._set_slot(slot, *rgb)
                     if back_slots is not None:
-                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt).items():
+                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt, chop).items():
                             self._set_slot(slot, *rgb)
                     self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
@@ -10973,7 +11005,13 @@ class SceneEngine:
         # diagonally across the yard; on 1–2 rows it's the original flat-index spread.
         multi = self._multi_row()
         C = self._cols() if multi else max(n, 1)
-        SPREAD = 0.85 if multi else 0.22
+        # How much of the hue wheel the stage spans at one instant. >1.0 means MORE than a full
+        # 360°, so the stage always shows a complete rainbow with the ends wrapping past each
+        # other — e.g. blue at the left, orange in the middle, blue again at the right. Raised
+        # 2026-09-07 (was 0.22 flat / 0.85 multi): 0.22 is only ~79° of the wheel, so a 1-2 row
+        # rig showed a single red->green ramp rather than a rainbow. This is purely the SPATIAL
+        # span — the roam wave, the hue-change rate and the drift slider are all untouched.
+        SPREAD = 1.15
         # Normalize the diagonal by the FULL slot field (bulbs + strip segments), so the total
         # span is always exactly SPREAD — one rainbow across everything, never a second wrap
         # where a strip extends the grid. Bulbs-only rigs: identical to the old stage-extents
@@ -11647,11 +11685,13 @@ class SceneEngine:
         # dot alike) everywhere, which read as flat compared to every other scene. Each slot keeps
         # a fixed random UNIT direction (picked once, so a given cell's tint doesn't change scene-
         # to-scene-frame), scaled live each frame by Color Drift like every other scene's variance
-        # knob — small even at drift 0 so it's never perfectly flat. MAX end tripled (2026-08, user
-        # request) from 0.06 to 0.18 so Chase's instantaneous color spread at high drift is
-        # comparable to Sparkle's (which also has a much wider per-comet hue offset on top of this
-        # same small per-slot jitter — see SPARKLE_COMET_HUE_VARIANCE).
-        CHASE_HUE_VARIANCE_BASE, CHASE_HUE_VARIANCE_MAX = 0.02, 0.18
+        # knob — small even at drift 0 so it's never perfectly flat. History: 0.06 -> 0.18 in
+        # 2026-08 (tripled on request, to match the Sparkle of the day, which back then stacked a
+        # wide per-comet hue offset on top of this same jitter). Sparkle has since been rewritten
+        # without that comet offset, and 0.18 read as too much color spread on Chase specifically
+        # — halved to 0.09 (both ends, so the whole drift curve scales down together) on 2026-09-07
+        # request, "Chase needs half as much instantaneous color variance."
+        CHASE_HUE_VARIANCE_BASE, CHASE_HUE_VARIANCE_MAX = 0.01, 0.09
         slot_hue_unit = {s: random.uniform(-1.0, 1.0) for s in range(len(self._slots))}
         for slot in range(len(self._slots)):
             if slot not in seen:
@@ -12181,9 +12221,23 @@ class SceneEngine:
         else:
             bulb_slots, strip_slots = live, []
 
-        # Per-slot hue jitter — same trick Chase uses, so Sparkle doesn't read as one flat color
-        # everywhere.
-        SPARKLE_HUE_VARIANCE_BASE, SPARKLE_HUE_VARIANCE_MAX = 0.02, 0.06
+        # Per-twinkle hue jitter. Two changes on 2026-09-07 ("Sparkle needs more instantaneous
+        # color variance, it seems to have none"):
+        #   1. Range widened 0.02-0.06 -> 0.03-0.14. The old ceiling was ±0.06 hue (~±21°), which
+        #      on a saturated color is barely a tint.
+        #   2. More importantly, the offset is now RE-ROLLED every time a slot lights up, instead
+        #      of being drawn once per slot for the whole life of the scene. That fixed-per-slot
+        #      version (copied from Chase, where cells are a continuous travelling surface and a
+        #      stable tint is the point) is why this read as having NO variance despite the knob:
+        #      each fixture always came back at the exact same tint, so the stage looked like a
+        #      set of statically-tinted lamps blinking rather than a field of differently-colored
+        #      sparks. Re-rolling on each light-up is what makes the variance read as
+        #      "instantaneous" — the thing actually asked for.
+        # MAX end raised again the same day on request: 0.14 -> 0.3, i.e. ±108° at the top of the
+        # Color Drift slider, so max drift scatters genuinely different colors rather than tints
+        # of one. (Tried 0.42 first — a full 3x — and settled here.) Only the MAX moves; the BASE
+        # is what you get at drift 0, and that stays subtle.
+        SPARKLE_HUE_VARIANCE_BASE, SPARKLE_HUE_VARIANCE_MAX = 0.03, 0.30
         slot_hue_unit = {s: random.uniform(-1.0, 1.0) for s in live}
         # Aim a bit above the requested "~1/4 or more" so ordinary random variance rarely dips
         # below 25%.
@@ -12215,6 +12269,7 @@ class SceneEngine:
                 s = draw_slot(pool)
                 tries += 1
                 pool["lit"].add(s)
+                slot_hue_unit[s] = random.uniform(-1.0, 1.0)   # fresh tint per light-up
                 pool["off_at"][s] = now0 + random.uniform(0.0, 1.0)
 
         def step_pool(pool, on_span, tm):
@@ -12233,6 +12288,7 @@ class SceneEngine:
                 if s in lit:
                     continue
                 lit.add(s)
+                slot_hue_unit[s] = random.uniform(-1.0, 1.0)   # fresh tint per light-up
                 off_at[s] = tm + random.uniform(0.7, 1.3) * on_span
 
         pools = [p for p in (make_pool(bulb_slots), make_pool(strip_slots)) if p]
@@ -12665,6 +12721,20 @@ class SceneEngine:
         live = [s for u in units for s in u]
 
         CLUSTER_FRAC = 0.25   # ~1/4 of all light-units flash together each beat
+        # ...which means a full sweep of every unit is ALWAYS exactly 4 ticks, whatever the rig
+        # size — so deal the units into 4 stages per sweep instead of rounding a per-tick count.
+        # Rounding was the bug (2026-09-07 report, "1/4 selected means sometimes two are
+        # selected to light"): round(5 * 0.25) is 1 on every tick, so a 5-light rig flashed one
+        # unit four times and then a lone fifth on a stubby remainder tick — visibly lopsided,
+        # and never the 1.25 average the fraction asks for. Dealing gives 5 -> [2,1,1,1] and
+        # 13 -> [4,3,3,3], shuffled so the fuller stage lands in a different place each sweep.
+        HEARTBEAT_STAGES = 4
+
+        def stage_sizes(n):
+            base, rem = divmod(n, HEARTBEAT_STAGES)
+            sizes = [s for s in ([base + 1] * rem + [base] * (HEARTBEAT_STAGES - rem)) if s > 0]
+            random.shuffle(sizes)
+            return sizes or [n]   # n == 0 can't happen (units is non-empty), but never return []
         FLOOR_FRAC_MIN, FLOOR_FRAC_MAX = 0.15, 0.35
         FLOOR_BREATHE_S = 4.0       # shared floor brightness cycle, independent of beat/speed
         HEARTBEAT_DECAY_FRACTION = 0.92   # of the flash interval — same margin as medium Beat Light pulse
@@ -12675,6 +12745,8 @@ class SceneEngine:
         order = list(range(len(units)))
         random.shuffle(order)
         pos = 0
+        sizes = stage_sizes(len(units))
+        stage = 0
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('heartbeat', 1)
@@ -12695,8 +12767,10 @@ class SceneEngine:
                 if pos >= len(order):
                     random.shuffle(order)
                     pos = 0
-                k = max(1, round(len(units) * CLUSTER_FRAC))
-                take = min(k, len(order) - pos)
+                    sizes = stage_sizes(len(units))   # re-deal the 4 stages for the new sweep
+                    stage = 0
+                take = min(sizes[stage] if stage < len(sizes) else 1, len(order) - pos)
+                stage += 1
                 picked = []
                 for _ in range(take):
                     picked.extend(units[order[pos]])
