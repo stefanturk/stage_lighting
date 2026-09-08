@@ -4350,6 +4350,12 @@ _STRIP_STAT_N = 6
 STRIP_WORKER_MEM_FLOOR_MB = 6.0   # w0 idle measured ~13MB; healthy w2 measured ~8MB
 STRIP_WORKER_LOAD_CEILING = 12.0  # w0 idle load1 ~2.8; the live failure reached 47
 STRIP_WORKER_PRESSURE_TICKS = 5   # consecutive 2s watchdog checks, so ~10s of sustained bad
+# What one worker costs at fork, for the pre-fork startup check. Deliberately NOT the ~28MB a
+# worker reports as RSS: forked children share the parent's pages, so summing RSS triple-counts
+# the interpreter. Measured on the router, going from 0 to 2 workers added 42MB of summed RSS
+# and cost 2MB of real available memory. 4MB per worker is that number with room for the
+# divergence that follows.
+STRIP_WORKER_MEM_PER_FORK_MB = 4.0
 
 
 class _StripBus:
@@ -16459,7 +16465,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # is silently orphaned still holding /dev/dsp open (OSS capture devices
                         # are exclusive-open) and the freshly execv'd process would never be able
                         # to capture again.
-                        engine.audio_tempo.terminate_child()
+                        # Strip workers are orphaned by execv for exactly the same reason, and
+                        # an orphan keeps streaming to strips the new instance also owns — two
+                        # processes fighting over one strip, which reads as "the strip glitches
+                        # after a deploy" with nothing in any log.
+                        _terminate_own_children("deploy restart")
                         try:
                             os.execv(sys.executable, [sys.executable] + sys.argv)
                         except OSError as e:
@@ -16552,6 +16562,57 @@ def _kill_port(port):
         pass
 
 
+def _terminate_own_children(why):
+    """Kill this process's OS children — the audio capture child and any strip workers.
+
+    Python's default SIGTERM disposition kills the interpreter outright: no atexit, no
+    multiprocessing cleanup. `daemon=True` on a Process only reaps the child on a *clean*
+    interpreter exit, so every `/etc/init.d/stage_lighting stop|restart` was leaving a full
+    ~26MB audio child running with nobody to notice — procd starts the replacement, the orphan
+    keeps its memory and its exclusive open on /dev/dsp, and the box briefly carries two of
+    everything. On this 118MB router that overlap is enough to OOM-kill the new instance during
+    startup: seen live 2026-09-08 on the very first `--strip-workers 1` attempt, which died
+    before it drove a single frame and then crash-looped at load 18.
+
+    At w0 there was always just enough slack to absorb the orphan, which is why this went
+    unnoticed for months. It is a restart bug, not a worker bug — the workers only made it
+    expensive enough to see."""
+    eng = _engine_ref[0]
+    if eng is None:
+        return
+    try:
+        at = getattr(eng, "audio_tempo", None)
+        if at is not None:
+            at.terminate_child()
+    except Exception:
+        pass
+    try:
+        # Same reason, one level out: os.execv and SIGTERM both leave strip workers running,
+        # and an orphaned worker keeps streaming to strips the new instance also owns.
+        if getattr(eng, "_strip_bus", None) is not None:
+            eng._strip_workers_giveup(why)
+    except Exception:
+        pass
+
+
+def _install_child_reaping_signal_handlers():
+    """Make SIGTERM/SIGINT take our children with us. procd's `stop` sends SIGTERM and then
+    SIGKILLs what is left, so the handler has to be fast and must not try to shut the show down
+    gracefully — reap, then re-raise the default disposition so the exit code stays honest."""
+    def _handler(signum, _frame):
+        _terminate_own_children("received signal %d" % signum)
+        try:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+        except Exception:
+            os._exit(0)
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _handler)
+        except (ValueError, OSError, AttributeError):
+            pass          # not the main thread, or a platform without it — never fatal
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bulbs", default="",
@@ -16624,6 +16685,7 @@ def main():
 
     engine = SceneEngine(virtual, real, tap)
     _engine_ref[0] = engine
+    _install_child_reaping_signal_handlers()
     # Session telemetry starts here, unconditionally — NOT from start_health_monitor(), which
     # is skipped entirely in sim/mapping states. A performance record that stops existing in
     # exactly the configurations you'd want to stress-test is worse than none.
@@ -16742,6 +16804,20 @@ def main():
             print(f"[Sim] bad --sim spec {args.sim!r}: {e}")
     # After the map (and --sim) exist, so the workers fork with the real slot table and the
     # right wire mode rather than adopting them a config push later.
+    if args.strip_workers > 0:
+        # The runtime guard in _strip_worker_watchdog cannot help here: it protects workers that
+        # are already running, and startup is when the box is at its most crowded (discovery,
+        # the audio child coming up, and — if a previous instance was killed rather than exited
+        # — possibly its orphans). The live w1 attempt died in exactly this window. So check the
+        # room BEFORE forking, and come up on the in-process path if it isn't there.
+        _mem_kb = _mem_available_kb()
+        _need_mb = STRIP_WORKER_MEM_FLOOR_MB + STRIP_WORKER_MEM_PER_FORK_MB * args.strip_workers
+        if _mem_kb is not None and (_mem_kb / 1024.0) < _need_mb:
+            print("[Strips] only %.1fMB available, need %.1fMB for %d worker(s) — staying on "
+                  "the in-process flush loop" % (_mem_kb / 1024.0, _need_mb, args.strip_workers))
+            _crash_log("strip workers not started: %.1fMB available < %.1fMB needed"
+                       % (_mem_kb / 1024.0, _need_mb))
+            args.strip_workers = 0
     if args.strip_workers > 0:
         try:
             engine._strip_workers_start(args.strip_workers)
