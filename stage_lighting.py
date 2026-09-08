@@ -4029,15 +4029,25 @@ def _rearm_all_strips(reason):
 STRIP_WORKER_MEM_FLOOR_MB = 6.0   # w0 idle measured ~13MB; healthy w2 measured ~8MB
 STRIP_WORKER_LOAD_CEILING = 12.0  # w0 idle load1 ~2.8; the live failure reached 47
 STRIP_WORKER_PRESSURE_TICKS = 5   # consecutive 2s watchdog checks, so ~10s of sustained bad
-# What one worker costs, for the startup check below. Now a real, whole number rather than the
-# estimate the forked design needed: a spawned worker is a separate interpreter that shares
-# nothing, so its RSS IS its cost — measured at 6.6MB on the router with strip_worker.py
-# imported, plus headroom for its sockets and per-strip state.
+# What one worker actually costs the box, for the startup check below. The question this
+# answers is "will we still be above the floor once it is running?", so it is the MARGINAL
+# cost, not the worker's RSS.
 #
-# The forked figure used to be 4.0MB and that was not wrong, it was the wrong QUESTION: a fork
-# genuinely only costs ~1MB at the moment it happens, which is why the check passed and the
-# box died twenty minutes later. This number does not move after startup.
-STRIP_WORKER_MEM_PER_PROC_MB = 8.0
+# Measured on the router 2026-09-08 by holding one real worker open against a real bus:
+# MemAvailable 15.1MB -> 11.6MB, so **3.5MB marginal**, while the worker itself reports 6.7MB
+# RSS. The ~3.2MB gap is the python3 text it shares with the main process — real sharing, not
+# the copy-on-write kind that breaks, because a spawned worker never writes to those pages.
+# 5.0 is that measurement with room for its sockets and per-strip state.
+#
+# Sized so it does not block startup at the router's normal ~13-15MB available: an earlier,
+# hand-picked 8.0 needed 14.0MB free and would have quietly refused to spawn on a healthy box,
+# which is a worse failure than being slightly optimistic — the runtime guard is what catches
+# the box going under, and this check only exists to avoid starting into a hole.
+#
+# Unlike the forked design's figure, this number does not move after startup. That was the
+# whole problem: a fork genuinely only cost ~1MB at the moment it happened, which is why its
+# check passed and the box died twenty minutes later.
+STRIP_WORKER_MEM_PER_PROC_MB = 5.0
 
 # Where the shared frame mapping lives. /tmp is tmpfs on the router — RAM-backed, so this is
 # never a flash write — and an ordinary file elsewhere, which works identically for the sim and
