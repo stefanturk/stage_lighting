@@ -5031,29 +5031,40 @@ def _mem_available_kb():
     return None
 
 def _stage_lighting_process_count():
-    """How many /proc entries are actually running this script — should be exactly 2 (this
-    process + its one audio-capture child) once fully started. A count of 3+ is the direct,
-    HTTP-visible signature of the start()/_watchdog() race that used to double-spawn the audio
-    capture child on every boot (see AudioTempoDetector.start(), [[audio-capture-double-spawn-
-    race-fixed]] — already fixed). NOT cheap on this router despite the old assumption here:
-    listing /proc and opening every PID's cmdline measured ~180-320ms live (once 1044ms) — the
-    same category of mistake as StripDriver's old "iwinfo is local/free" comment. Called from
-    SceneEngine._signal_monitor at its own slow cadence, cached in engine._cached_proc_count;
-    /state reads the cache instead of calling this inline."""
-    n = 0
+    """(main_processes, strip_workers) actually running, counted from /proc.
+
+    main_processes should be exactly 2 once fully started (this process + its one audio-capture
+    child). A count of 3+ is the direct, HTTP-visible signature of the start()/_watchdog() race
+    that used to double-spawn the audio capture child on every boot (see AudioTempoDetector.
+    start(), [[audio-capture-double-spawn-race-fixed]] — already fixed).
+
+    strip_workers is counted separately because a spawned worker's cmdline is strip_worker.py,
+    NOT stage_lighting.py — so it was invisible here, and /state reported a flat 2 with a
+    perfectly healthy worker running. That matters because "check the process count after a
+    restart" is the standing way to confirm a deploy came up clean, and it was silently unable to
+    see a third of what is running.
+
+    NOT cheap on this router despite the old assumption here: listing /proc and opening every
+    PID's cmdline measured ~180-320ms live (once 1044ms) — the same category of mistake as
+    StripDriver's old "iwinfo is local/free" comment. Called from SceneEngine._signal_monitor at
+    its own slow cadence and cached; /state reads the cache instead of calling this inline."""
+    n = w = 0
     try:
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
                 continue
             try:
                 with open(f"/proc/{entry}/cmdline", "rb") as f:
-                    if b"stage_lighting.py" in f.read():
-                        n += 1
+                    cmd = f.read()
             except OSError:
                 continue
+            if b"strip_worker.py" in cmd:
+                w += 1
+            elif b"stage_lighting.py" in cmd:
+                n += 1
     except OSError:
-        return None
-    return n
+        return None, None
+    return n, w
 
 
 def _crash_log(line):
@@ -6366,6 +6377,7 @@ class SceneEngine:
         # per-request freshness was never actually needed — _signal_monitor (runs every
         # SIGNAL_SAMPLE_S) refreshes this instead; /state just reads it.
         self._cached_proc_count = 2
+        self._cached_worker_count = 0
         # signal_levels() used to call _ip_to_mac() (reads DHCP leases + /proc/net/arp) fresh on
         # every /state rebuild — measured 2026-08-29 at 18-50ms per call, the new dominant cost
         # once the KEEPALIVE_S/poll/proc-scan fixes landed. Same fix shape as _cached_proc_count
@@ -14907,7 +14919,8 @@ class SceneEngine:
                 time.sleep(self.SIGNAL_SAMPLE_S)
                 self._stall_check()       # catch a dead/wedged scene loop and auto-restart
                 self._highlight_check()   # release a stranded hold (dropped release POST)
-                self._cached_proc_count = _stage_lighting_process_count()   # see __init__
+                self._cached_proc_count, self._cached_worker_count = \
+                    _stage_lighting_process_count()                          # see __init__
                 self._cached_ip_to_mac = _ip_to_mac()   # see __init__ and signal_levels()
                 if self._simulated:
                     continue
@@ -15477,6 +15490,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # under exactly the load conditions these are meant to diagnose.
                     "mem_available_kb": _mem_available_kb(),
                     "stage_lighting_process_count": engine._cached_proc_count,
+                    # Counted separately: a strip worker's cmdline is strip_worker.py, so it is
+                    # invisible to the count above (which read a flat 2 with a healthy worker).
+                    "strip_worker_process_count": engine._cached_worker_count,
                     "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
