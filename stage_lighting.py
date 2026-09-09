@@ -4435,7 +4435,7 @@ TM_SERIES = (
     "cpu_load1", "proc_cpu_pct", "mem_avail_mb", "audio_backlog_s", "audio_shed_rate", "audio_skew",
     "audio_capture_busy", "audio_level", "frame_late_flush", "frame_late_pulse",
     "frame_late_scene", "late_ms_max", "tx_pps", "strip_fps", "flush_hz", "threads", "http_reqs",
-    "state_build_ms", "scene_switch_ms", "sample_slip_ms",
+    "state_build_ms", "scene_switch_ms", "sample_slip_ms", "scene_hz",
     # Per-loop CPU, as a percent of one core. These are what turn "the process is at 112%"
     # into "and here is the loop responsible".
     "cpu_flush", "cpu_workers", "cpu_scene", "cpu_pulse", "cpu_roll",
@@ -4475,6 +4475,11 @@ _TM = None                        # the _SessionMetrics ring; None until _metric
 _PACE = {
     "flush_late": 0, "pulse_late": 0, "scene_late": 0, "late_ms": 0.0,
     "http_reqs": 0, "state_build_ms": 0.0, "scene_switch_ms": 0.0, "flush_ticks": 0,
+    # Scene-loop iterations. The ONLY way to tell "rendered 40 frames and deduped 32" from
+    # "only ever rendered 8" — which matters because those two have opposite fixes (dither vs.
+    # make the frame cheaper), and strip_fps cannot distinguish them. Added 2026-09-09 when the
+    # rig was measured delivering 8.5 fps per strip against a 40Hz target.
+    "scene_ticks": 0,
 }
 
 # Per-LOOP CPU attribution: name -> cumulative CPU seconds burned by that loop's own thread.
@@ -4485,15 +4490,51 @@ _PACE = {
 # CLOCK_THREAD_CPUTIME_ID answers it directly from inside the loop that owns the thread. It is
 # a vDSO read (tens of ns), called once per iteration at 40-50Hz, so the instrument costs
 # nothing measurable against what it measures.
+#
+# Keyed name -> {thread ident: cumulative}, NOT name -> cumulative. A crossfade runs two scene
+# threads at once (see _is_current: the outgoing generation keeps rendering for the whole
+# rollout window, up to ~3s). Each has its own independent CLOCK_THREAD_CPUTIME_ID starting at
+# 0, so with one slot per name they overwrote each other and the sampler differenced one
+# thread's clock against another's — garbage, usually negative, and silently clamped to 0.0 by
+# the very guard added to paper over it. cpu_scene therefore could not show the one window we
+# most needed to see: the ~3s per scene change when the rig renders TWO scenes at once.
 _LOOP_CPU = {}
 
 
 def _loop_cpu(name):
     """Stamp the calling thread's cumulative CPU against `name`. Call once per loop iteration."""
     try:
-        _LOOP_CPU[name] = time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID)
+        _LOOP_CPU.setdefault(name, {})[threading.get_ident()] = \
+            time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID)
     except (AttributeError, OSError):
         pass
+
+
+def _loop_cpu_snapshot():
+    """A copy deep enough to difference against later — the inner dicts are mutated in place."""
+    return {name: dict(m) for name, m in _LOOP_CPU.items()}
+
+
+def _loop_cpu_delta(prev, now, name):
+    """CPU seconds burned under `name` between two snapshots, SUMMED over every thread.
+
+    A thread absent from `prev` counts from zero, which is correct: a thread's CPU clock starts
+    at 0 when the thread does, so its whole life so far belongs to this window."""
+    pm, nm = prev.get(name) or {}, now.get(name) or {}
+    total = 0.0
+    for ident, cur in nm.items():
+        total += max(0.0, cur - pm.get(ident, 0.0))
+    return total
+
+
+def _loop_cpu_prune(live_idents):
+    """Drop entries for threads that have exited. Scene threads are replaced on every switch, so
+    without this the table grows by one entry per scene change for the life of the process.
+    Called AFTER the delta is taken, so a thread that died this window still contributes its
+    final slice."""
+    for m in _LOOP_CPU.values():
+        for ident in [i for i in m if i not in live_idents]:
+            del m[ident]
 
 
 def _tm_rel(now=None):
@@ -4631,7 +4672,7 @@ def _metrics_sampler(engine):
     tx_prev = float(sum(_TX_PKTS.values()))
     strip_prev = float(sw._TX_STRIP_FRAMES)
     cpu_prev, wall_prev = time.process_time(), time.monotonic()
-    loop_prev = dict(_LOOP_CPU)
+    loop_prev = _loop_cpu_snapshot()
     shed_prev = float(getattr(at, "shed_s", 0.0) or 0.0)
     wk_prev = {}
     next_tick = time.monotonic() + TM_SAMPLE_S
@@ -4646,16 +4687,13 @@ def _metrics_sampler(engine):
             tx_now = float(sum(_TX_PKTS.values()))
             strip_now = float(sw._TX_STRIP_FRAMES)
             cpu_now, wall_now = time.process_time(), time.monotonic()
-            loop_now = dict(_LOOP_CPU)
+            loop_now = _loop_cpu_snapshot()
             wall_dt = max(1e-6, wall_now - wall_prev)
 
             def _loop_pct(name):
-                a, b = loop_prev.get(name), loop_now.get(name)
-                if a is None or b is None:
-                    return 0.0
-                # A scene thread is replaced on every switch, and its successor's clock starts
-                # at 0 — so a negative delta means "new thread", not "negative CPU".
-                return max(0.0, (b - a)) / wall_dt * 100.0
+                # Summed over every thread in the bucket — during a crossfade "scene" holds two,
+                # and their total is exactly the number that was missing (see _LOOP_CPU).
+                return _loop_cpu_delta(loop_prev, loop_now, name) / wall_dt * 100.0
             shed_now = float(getattr(at, "shed_s", 0.0) or 0.0)
             mem_kb = _mem_available_kb()
             # With strip workers running, the numbers that describe strip output live in the
@@ -4678,6 +4716,7 @@ def _metrics_sampler(engine):
             _PACE["state_build_ms"] = 0.0
             _PACE["scene_switch_ms"] = 0.0
             _PACE["flush_ticks"] = 0
+            _PACE["scene_ticks"] = 0
             if wk_now is not None:
                 def _wk(k):
                     return max(0.0, wk_now[k] - wk_prev.get(k, 0.0))
@@ -4716,6 +4755,9 @@ def _metrics_sampler(engine):
                 # defeats StripDriver's unchanged-frame throttle.
                 "strip_fps": max(0.0, strip_now - strip_prev) / TM_SAMPLE_S,
                 "flush_hz": pace["flush_ticks"] / TM_SAMPLE_S,
+                # Frames the scene loop actually RENDERED, against target_fps. The gap between
+                # this and strip_fps is dedupe; the gap between this and target_fps is starvation.
+                "scene_hz": pace["scene_ticks"] / TM_SAMPLE_S,
                 "threads": threading.active_count(),
                 "http_reqs": pace["http_reqs"],
                 "state_build_ms": pace["state_build_ms"],
@@ -4735,6 +4777,9 @@ def _metrics_sampler(engine):
                 wk_prev = wk_now
             cpu_prev, wall_prev = cpu_now, wall_now
             loop_prev = loop_now
+            # After the delta, never before — a thread that exited this window still owed its
+            # final slice.
+            _loop_cpu_prune({t.ident for t in threading.enumerate()})
         except Exception:
             pass
 
@@ -7261,6 +7306,7 @@ class SceneEngine:
         # attributes whatever scene is currently running. They are separate threads over time,
         # but only one is live at once, so a single "scene" bucket is the right granularity.
         _loop_cpu("scene")
+        _PACE["scene_ticks"] += 1       # see _PACE — one increment per rendered scene frame
         period = self._frame_dt()
         now = time.monotonic()
         next_tick = getattr(self._tls, 'next_tick', None)
