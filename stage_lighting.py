@@ -6416,6 +6416,11 @@ class SceneEngine:
                                   # Event once, in thread-local storage, at start time (see
                                   # _start), and _retire_outgoing signals THIS one directly.
         self._handoff_gen = -1          # the incoming gen a soft handoff was performed for
+        # Per-frame render caches. Both exist because their contents are invariant across the
+        # slots of one frame but were being recomputed per slot — together 40% of the scene
+        # loop in the 2026-09-09 profile. See _bri_new_v_table / _dark_breathe_rgb.
+        self._bri_tbl = {}              # strip(bool) -> (slider key, 256-entry table, ceiling)
+        self._breathe_cache = None      # (20ms bucket, ceiling, rgb)
         self._reveal_claimed = set()    # slots the incoming scene has claimed this switch
         self._reveal_claimed_at = {}    # slot -> monotonic time of claim, for the blend window
         self._outgoing_live_color = (180, 0, 255)   # outgoing scene's frozen live_color/drift_amount
@@ -8583,7 +8588,7 @@ class SceneEngine:
         color EXACTLY (bypasses the brightness window) — the location rest floor is authored raw,
         same as _set_raw does for bulbs; only strip segments honor it (floods go through _set_raw)."""
         my_gen = getattr(self._tls, 'gen', -1)
-        if self._stale_writer():
+        if self._stale_writer(my_gen):
             return          # a superseded scene's frame — see _stale_writer
         dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
         # Strip-segment gate exemption (see SCENE_ROLLOUT's gate_strips / _gateable_slots): most
@@ -11676,6 +11681,43 @@ class SceneEngine:
                     strip=dev not in self._bulb_string_indices)
                 self._strip_write_seg(ip, seg, wr, wg, wb, won)
 
+    def _bri_new_v_table(self, strip):
+        """256-entry table: m (= max(r,g,b)) -> the remapped brightness `new_v`, or -1.0 for
+        "this pixel goes dark". Rebuilt only when a brightness thumb actually moves.
+
+        This is NOT an approximation. The old code computed v = m/255.0 from the same integer m
+        and pushed it through window arithmetic that depends on nothing else, so tabulating it by
+        m reproduces the identical float — see hil/test_bri_lut_parity.py, which pins every
+        colour x window x scene combination byte-for-byte.
+
+        Why it matters: _bri_apply runs once per SLOT per frame and was 24% of the scene loop
+        (cumulative) in the 2026-09-09 router profile, nearly all of it recomputing eff_min /
+        eff_max / span / win — four values that are constant across every slot of a frame."""
+        key = ((self.bri_min_strip, self.bri_max_strip) if strip
+               else (self.bri_min_bulb, self.bri_max_bulb))
+        hit = self._bri_tbl.get(strip)
+        if hit is not None and hit[0] == key:
+            return hit[1], hit[2]
+        if strip:
+            ceiling = self.bri_max_strip
+            eff_min = self.STRIP_REF_MIN + self.STRIP_MIN_GAIN * self.bri_min_strip
+            eff_max = max(ceiling, eff_min)
+            tbl = [eff_min + (eff_max - eff_min) * (m / 255.0) for m in range(256)]
+        else:
+            ceiling = self.BRI_REF_MIN + (1.0 - self.BRI_REF_MIN) * self.bri_max_bulb
+            span = 1.0 - self.BRI_REF_MIN
+            win = 1.0 - self.BRI_REF_MIN
+            eff_min = self.BRI_REF_MIN + win * self.bri_min_bulb
+            tbl = []
+            for m in range(256):
+                v = m / 255.0
+                norm = (v - self.BRI_REF_MIN) / span if span > 0 else 0.0
+                norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
+                tbl.append(eff_min + (ceiling - eff_min) * norm)
+        tbl = [(-1.0 if nv <= 0.001 else nv) for nv in tbl]
+        self._bri_tbl[strip] = (key, tbl, ceiling)
+        return tbl, ceiling
+
     def _bri_apply(self, r, g, b, on, strip=False):
         """Remap a frame pixel's brightness (value) into the live global window
         [bri_min, bri_max] — the final transform before the real driver, so the window
@@ -11699,13 +11741,10 @@ class SceneEngine:
         this is the identity [0.05→1.0] — today's look is unchanged until the knob moves."""
         if self.current == 'off':
             return r, g, b, on
-        # The current brightness CEILING for this device type — needed for the normal remap
-        # below, and ALSO for DARK_BREATHE_SCENES' "don't go fully black" substitution, so it's
-        # computed once up front regardless of which path this cell takes.
-        if strip:
-            eff_max_ceiling = self.bri_max_strip
-        else:
-            eff_max_ceiling = self.BRI_REF_MIN + (1.0 - self.BRI_REF_MIN) * self.bri_max_bulb
+        # The table carries the CEILING alongside it — needed for the normal remap below and
+        # ALSO for DARK_BREATHE_SCENES' "don't go fully black" substitution, so both paths get
+        # it from one lookup instead of recomputing per slot.
+        _tbl, eff_max_ceiling = self._bri_new_v_table(strip)
         # A cell the scene explicitly turned OFF is normally truly dark — this is what lets
         # strobe off-beats and chase gaps go fully black no matter where the min thumb sits.
         # (Location scenes light their off-zone via _set_raw at the window floor, so it never
@@ -11717,33 +11756,12 @@ class SceneEngine:
                 br, bg, bb = self._dark_breathe_rgb(eff_max_ceiling)
                 return br, bg, bb, bool(br or bg or bb)
             return 0, 0, 0, False
+        # Strips author 0..1 directly (no BRI_REF_MIN crush, floor at STRIP_REF_MIN lifted
+        # gently by the min thumb); bulbs remap both thumbs into the [BRI_REF_MIN..1] band first
+        # so the lows can never be driven below 5%. Both curves now live in _bri_new_v_table.
         m = max(r, g, b)
-        v = m / 255.0
-        if strip:
-            # Strips author 0..1 directly — no BRI_REF_MIN crush. Map the authored value straight
-            # into [eff_min, eff_max]: a lit pixel floors at STRIP_REF_MIN (5%) lifted gently by
-            # the min thumb, and the ceiling follows the max thumb (full at 1.0). eff_min is
-            # decoupled from eff_max so lows stay low while the top still reaches 100%.
-            eff_min = self.STRIP_REF_MIN + self.STRIP_MIN_GAIN * self.bri_min_strip
-            eff_max = max(eff_max_ceiling, eff_min)
-            new_v = eff_min + (eff_max - eff_min) * v
-        else:
-            # Bulbs: remap the two thumbs (0..1) into the [BRI_REF_MIN..1] band, THEN scale the
-            # authored band [BRI_REF_MIN..1] onto that window. So min thumb 0 → a 5% floor (not
-            # black), min thumb 1 → 100%; the lows can never be driven below 5%.
-            span = 1.0 - self.BRI_REF_MIN
-            norm = (v - self.BRI_REF_MIN) / span if span > 0 else 0.0
-            norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
-            win = 1.0 - self.BRI_REF_MIN
-            # Bulbs now have their OWN slider (2026-09 — was a shared strip/bulb control, where
-            # this branch deliberately reduced bulbs at HALF the rate the shared thumb reduced
-            # strips, since physical bulbs read disproportionately dimmer than strips at the same
-            # nominal level). With independent sliders that compensation is no longer needed —
-            # the bulb max thumb now maps straight to bulbs' own ceiling, same as strips do.
-            eff_min = self.BRI_REF_MIN + win * self.bri_min_bulb
-            eff_max = eff_max_ceiling
-            new_v = eff_min + (eff_max - eff_min) * norm
-        if new_v <= 0.001:
+        new_v = _tbl[m]
+        if new_v < 0.0:
             if self.current in self.DARK_BREATHE_SCENES:
                 br, bg, bb = self._dark_breathe_rgb(eff_max_ceiling)
                 return br, bg, bb, bool(br or bg or bb)
@@ -11770,11 +11788,22 @@ class SceneEngine:
         dips low enough for Beat Light's _pulse_peak to exclude it — every dark segment stays
         eligible for the normal per-beat flash the whole time, not just near the breathe's own
         (beat-unrelated) crest."""
+        # Memoised on a 20ms bucket. This is a function of wall-clock time and the ceiling
+        # ONLY — nothing about it varies from slot to slot — yet it ran once per dark slot per
+        # frame and cost 16% of the scene loop in the 2026-09-09 router profile, plus a
+        # live_color property call (which itself does a generation check) every time. The
+        # breathe period is measured in seconds, so 20ms of staleness is far below anything
+        # visible, and at the rig's real frame rate this collapses to one evaluation per frame.
+        bucket = int(time.time() * 50.0)
+        hit = self._breathe_cache
+        if hit is not None and hit[0] == bucket and hit[1] == eff_max_ceiling:
+            return hit[2]
         phase = (time.time() % self.DARK_BREATHE_PERIOD_S) / self.DARK_BREATHE_PERIOD_S
         frac = 0.5 - 0.5 * math.cos(2 * math.pi * phase)   # 0 -> 1 -> 0, smooth
         level = eff_max_ceiling * self.DARK_BREATHE_PEAK * frac
         level = max(level, eff_max_ceiling * self.DARK_BREATHE_FLOOR)
         if level <= 0.001:
+            self._breathe_cache = (bucket, eff_max_ceiling, (0, 0, 0))
             return 0, 0, 0
         r, g, b = self.live_color
         m = max(r, g, b)
@@ -11782,7 +11811,9 @@ class SceneEngine:
             r = g = b = 255
             m = 255
         scale = (level * 255.0) / m
-        return int(r * scale), int(g * scale), int(b * scale)
+        out = (int(r * scale), int(g * scale), int(b * scale))
+        self._breathe_cache = (bucket, eff_max_ceiling, out)
+        return out
 
     def set_brightness(self, bmin, bmax, kind="strip"):
         """Set one device type's brightness-window targets (kind: 'strip' or 'bulb') and ease
@@ -12270,7 +12301,7 @@ class SceneEngine:
         self._outgoing_thread = None
         self._outgoing_stop = None
 
-    def _stale_writer(self):
+    def _stale_writer(self, gen=None):
         """True when the CALLING thread is an abandoned scene generation — neither the current
         scene nor a crossfade's live outgoing one — and so must not paint the stage.
 
@@ -12289,7 +12320,8 @@ class SceneEngine:
         Threads that never captured a generation (gen -1: mapping, holds, Beat Light, the idle
         reassert, HTTP handlers) are NOT scene generations and always pass. Only a thread that
         once WAS a scene, and has since been superseded, is silenced."""
-        gen = getattr(self._tls, 'gen', -1)
+        if gen is None:
+            gen = getattr(self._tls, 'gen', -1)
         if gen < 0 or gen == self._gen:
             return False
         return not (gen == self._outgoing_gen and time.monotonic() < self._outgoing_deadline)
