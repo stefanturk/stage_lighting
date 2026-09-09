@@ -82,17 +82,24 @@ def main():
         check("...so the bulb is stranded on its old color", drv._last.get(BULB) == (1, 1, 1))
 
         print("the fix")
-        drv.reassert_idle()
-        check("an idle reassert re-sends the true color", wire.count(BULB) == before + 1)
+        drv.reassert_stale(0.0)
+        check("a staleness sweep re-sends the true color", wire.count(BULB) == before + 1)
         check("...and it is the OFF color, not the stale green",
               wire.sent[BULB][-1] == sl.GoveeDriver._pkt(1, 1, 1))
 
         print("what it must not do")
         n_strip = wire.count(STRIP)
         drv.set_light(1, 5, 6, 7, True, force=True)            # strip touched via the bulb path
-        drv.reassert_idle(skip_ips={STRIP})
+        drv.reassert_stale(0.0, skip_ips={STRIP})
         check("a strip gets no colorwc from the reassert", wire.count(STRIP) == n_strip + 1,
               "razer streaming must not be interrupted")
+
+        # The bulb the scene IS painting must cost nothing — that is what bounds this sweep to
+        # one packet per UNPAINTED bulb per interval however big the rig gets.
+        drv.set_light(0, 9, 9, 9, True, force=True)
+        n = wire.count(BULB)
+        drv.reassert_stale(5.0)
+        check("a bulb written moments ago is not swept", wire.count(BULB) == n)
 
         # Beat Light shares _reassert now; its unforced/min_delta behaviour must be unchanged.
         drv.set_light(0, 200, 200, 200, True, force=True)
@@ -111,18 +118,23 @@ def main():
         eng._mapping_active = False
         eng._idle_reassert_stop = sl.threading.Event()
         eng.IDLE_REASSERT_S = 0.15
-        eng._last_frame_t = time.monotonic()
-        n = wire.count(BULB)
         t = sl.threading.Thread(target=sl.SceneEngine._idle_reassert_loop, args=(eng,), daemon=True)
         t.start()
-        # An animating scene stamps _last_frame_t on every frame — that is what has to hold the
-        # reassert off, so the test has to actually keep stamping it.
-        for _ in range(45):
-            eng._last_frame_t = time.monotonic()
-            time.sleep(0.01)
-        check("an animating scene is never re-asserted", wire.count(BULB) == n,
-              "%d unwanted packets" % (wire.count(BULB) - n))
-        eng._last_frame_t = time.monotonic() - 10.0            # the stage went static
+        # A scene actively painting this bulb must cost it nothing extra. "Painting" means real
+        # packets, so the test has to move the color — a repeated identical write is deduped and
+        # is, correctly, indistinguishable from silence as far as the bulb is concerned.
+        # Paced slower than MIN_SEND_S so every frame is a real packet and the count is exact —
+        # at a faster frame rate the driver's own rate cap, not this loop, sets the number.
+        n = wire.count(BULB)
+        for i in range(8):
+            drv.set_light(0, 10 + i, 20, 30, True)
+            time.sleep(0.06)
+        painted = wire.count(BULB) - n
+        # <= rather than == : the driver's rate cap may still swallow a frame if one lands early.
+        # The direction that matters is that the sweep never ADDS to what the scene sent.
+        check("a bulb the scene is painting gets no extra packets", painted <= 8,
+              "%d packets for 8 frames" % painted)
+        n = wire.count(BULB)                                   # the scene stopped painting it
         time.sleep(0.45)
         healed = wire.count(BULB) - n
         check("a static stage IS re-asserted, repeatedly", healed >= 2, "%d packets" % healed)

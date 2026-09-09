@@ -3943,8 +3943,9 @@ class GoveeDriver:
         peak/true-color restore is always guaranteed to land."""
         self._reassert(force=final, min_delta=0 if final else self.NUDGE_MIN_DELTA)
 
-    def reassert_idle(self, skip_ips=()):
-        """Re-send every bulb's true target, forced past both the dirty check and the rate cap.
+    def reassert_stale(self, older_than, skip_ips=()):
+        """Re-send the true target of every bulb that has not had a packet in `older_than`
+        seconds, forced past both the dirty check and the rate cap.
 
         The heal for a bulb that missed a write with no frame coming to correct it. Dirty-tracking
         assumes a sent packet arrived: once self._last says a bulb is black, nothing more is sent
@@ -3954,20 +3955,44 @@ class GoveeDriver:
         lasts. Observed 2026-09-08 as two bulbs stuck green through 32 minutes of a silent Off,
         with the engine and the driver both certain the whole rig was black.
 
+        Per-BULB staleness rather than "the whole stage is idle" (which is what this was until
+        2026-09-08) because idleness is not the real condition. A scene that animates some bulbs
+        and leaves others alone — a chase down one row, anything that only writes the slots it
+        changes — keeps the stage busy while those untouched bulbs go just as unheard as they do
+        under Off. Keying off each bulb's own last packet covers that case and still behaves
+        exactly as before on a static stage, where every bulb is stale at once.
+
+        Cost is bounded by construction: a bulb the scene IS painting is never stale, so it never
+        gets an extra packet, and the worst case is one packet per bulb per interval.
+
         KEEPALIVE_S cannot cover this by itself — it is a rate limit inside _send_ip, so it only
         heals while something is already sending. This is the caller that turns it into a
-        schedule. See SceneEngine._idle_reassert_loop for when it runs (idle only, never while a
-        scene is animating).
+        schedule. See SceneEngine._idle_reassert_loop for when it runs.
 
         `skip_ips` is the strips: they are driven as razer frames by the flush loop, which has its
         own keepalive, and a colorwc packet arriving at a strip mid-stream is one of the ways a
         strip silently falls out of streaming mode and goes black. Bulbs only."""
+        cutoff = time.monotonic() - older_than
+        with self._lock:
+            stale = [ip for ip, t in self._last_t.items() if t <= cutoff]
+            # A bulb that has never been sent to at all has no _last_t entry, but it does have a
+            # true color the moment any caller has set one — include it, or a bulb whose very
+            # first write was the one that got lost is the one case this never heals.
+            stale += [ip for ip in self._last_true if ip not in self._last_t]
+        self._reassert(force=True, min_delta=0, skip_ips=skip_ips, only_ips=set(stale))
+
+    def reassert_idle(self, skip_ips=()):
+        """reassert_stale with no staleness requirement: repaint the whole fleet, forced.
+        Same guarantee, no waiting — for the moments we already know the stage may be wrong
+        (a device rejoining, a scene wedge) rather than the steady background sweep."""
         self._reassert(force=True, min_delta=0, skip_ips=skip_ips)
 
-    def _reassert(self, force, min_delta, skip_ips=()):
+    def _reassert(self, force, min_delta, skip_ips=(), only_ips=None):
         with self._lock:
             for ip, (r, g, b, on) in list(self._last_true.items()):
                 if ip not in self._ips or ip in skip_ips:
+                    continue
+                if only_ips is not None and ip not in only_ips:
                     continue
                 self._send_ip(ip, r, g, b, on, force=force, min_delta=min_delta)
 
@@ -3998,7 +4023,7 @@ def _rearm_all_strips(reason):
     if engine is None:
         return
     try:
-        ips = list(engine.strips._razer_t)
+        ips = engine._armed_strip_ips()   # worker-aware — see SceneEngine._armed_strip_ips
     except Exception:
         return
     if not ips:
@@ -7759,6 +7784,26 @@ class SceneEngine:
     def _strip_worker_rearm(self, ip):
         self._worker_send_all({"rearm": [ip]})
 
+    def _armed_strip_ips(self):
+        """The strips this rig is currently streaming — whichever process is doing the streaming.
+
+        `StripDriver._razer_t` is populated by the driver that actually put the razer-ON on the
+        wire. With strip workers running that is the WORKER's driver, in another process, so this
+        process's copy is permanently EMPTY. Anything that asks `self.strips._razer_t` "which
+        strips are armed?" therefore answers "none" the moment workers are enabled, and silently
+        stops doing its job (found 2026-09-08: two strips were unplugged, came back, answered
+        discovery so `offline` stayed clean, and sat dark forever — _strip_watchdog_loop had been
+        short-circuiting on an empty armed list on every tick since STRIP_WORKERS went to 1).
+
+        When workers own the wire the bus's attachment table is the equivalent truth: a strip is
+        attached exactly when a worker is streaming it. Re-arming a strip that turns out not to
+        need it costs one redundant activation, so erring toward the full attached set is safe —
+        erring toward the empty set is what broke."""
+        if self._strip_bus is not None:
+            return sorted(self._strip_bus.slot_of)
+        with self.strips._lock:
+            return list(self.strips._razer_t)
+
     def _strip_workers_adopt(self, bundle):
         """Take ownership of workers already started by _strip_workers_spawn.
 
@@ -8124,8 +8169,7 @@ class SceneEngine:
                 if self._simulated or self._mapping_active or self._sim_devices:
                     misses.clear()
                     continue
-                with self.strips._lock:
-                    armed = list(self.strips._razer_t)
+                armed = self._armed_strip_ips()   # worker-aware — see _armed_strip_ips
                 if not armed:
                     misses.clear()
                     continue
@@ -8193,24 +8237,26 @@ class SceneEngine:
                 pass
             self._delay_flush_stop.wait(0.03)
 
-    IDLE_REASSERT_S = 4.0   # no bulb write for this long -> re-push the whole fleet's true color
+    IDLE_REASSERT_S = 4.0   # every bulb hears its true color at least this often, whatever the scene
 
     def _idle_reassert_loop(self):
-        """Repaint the stage from the driver's own record whenever nothing else is painting it.
+        """Guarantee that every bulb hears its true color at least every IDLE_REASSERT_S.
 
-        Every animating scene heals a dropped packet for free, because another frame is always
-        coming. A STATIC scene — Off, All, a held solid — sends one write per bulb and then goes
-        quiet indefinitely, and dirty-tracking guarantees it stays quiet. So the only bulb writes
-        with no retry behind them are the ones at a scene transition, which is exactly when a bulb
-        that is briefly off the air (Govee bulbs do drop and rejoin on their own) misses one and
-        keeps its old color until the operator happens to change scenes.
+        Every bulb an animating scene paints heals a dropped packet for free, because another
+        frame is always coming. The bulbs with no retry behind them are the ones nothing is
+        writing: the whole stage under a STATIC scene (Off, All, a held solid — one write per
+        bulb and then silence, which dirty-tracking guarantees stays silence), and the untouched
+        bulbs of a scene that only writes the slots it changes. Both look identical from the
+        bulb's side, and both are exactly when a bulb that was briefly off the air — Govee bulbs
+        drop and rejoin on their own, and someone unplugs one now and then — misses its write and
+        keeps the old color until the operator happens to change scenes.
 
-        This closes that by making "nothing has been sent lately" the trigger rather than a
-        transition: after IDLE_REASSERT_S of silence, re-push every bulb's true target forced, and
-        keep doing it. ~10 packets every 4s on this rig, and only while the stage is static — an
-        animating scene keeps _last_frame_t fresh and this never fires. Deliberately driven off
-        the same _last_frame_t the stall watchdog uses, so a scene thread that has wedged (frames
-        stopped but the scene still "current") also gets the stage repainted rather than frozen.
+        So the trigger is per-bulb silence, not stage-wide idleness (which was the 2026-09-08
+        first cut and missed the second case entirely). A bulb the scene is painting is never
+        stale and never gets an extra packet; worst case is one packet per unpainted bulb per
+        interval. That also means a wedged scene thread — frames stopped, scene still "current" —
+        gets the stage repainted rather than frozen, without this loop having to reason about
+        _last_frame_t at all.
 
         Suppressed while Map is open, for the same reason the strip re-arm probe is (see
         _strip_rearm_loop): mapping drives bulbs with its own direct UDP sends that deliberately
@@ -8220,11 +8266,10 @@ class SceneEngine:
         A transient exception must never kill it — same pattern as _tapchase_loop."""
         while not self._idle_reassert_stop.is_set():
             try:
-                if (self.real and not self._mapping_active
-                        and (time.monotonic() - self._last_frame_t) >= self.IDLE_REASSERT_S):
+                if self.real and not self._mapping_active:
                     strip_ips = {self.light_map[i] for i in self._strip_indices
                                  if i < len(self.light_map) and self.light_map[i] is not None}
-                    self.real.reassert_idle(skip_ips=strip_ips)
+                    self.real.reassert_stale(self.IDLE_REASSERT_S, skip_ips=strip_ips)
             except Exception as e:
                 _crash_log(f"idle_reassert tick error (continuing): {e!r}")
             self._idle_reassert_stop.wait(self.IDLE_REASSERT_S)
@@ -14267,20 +14312,18 @@ class SceneEngine:
         # Both done once here (not per-tick) so this identify loop can't re-trigger the razer_exit
         # blink repeatedly; _strip_mapping_suppress is cleared wholesale by _stop_mapping_loop, so
         # marking every strip now is safe for the rest of this mapping session.
+        armed_strips = set(self._armed_strip_ips())   # resolved before taking _strip_lock
         with self._strip_lock:
             for i, ip in enumerate(ips):
                 if device_segments(_last_scan_devices.get(ip, "")) <= 1:
                     continue
                 self._strip_buf.pop(ip, None)
                 self._strip_mapping_suppress.add(ip)
-                # `_razer_t` is only populated by whichever driver actually streamed the strip.
-                # With workers that is the WORKER's driver, so the engine's copy is empty and
-                # this check would skip the exit entirely, leaving the strip in razer mode where
-                # it ignores the identify loop's raw colorwc sends. razer_exit on an unarmed
-                # strip is harmless (see StripDriver.razer_exit), so when workers are driving,
-                # send it unconditionally rather than consult state this process doesn't have.
-                if i != disc_idx and (ip in self.strips._razer_t
-                                      or self._strip_bus is not None):
+                # A strip left in razer mode ignores the identify loop's raw colorwc sends, so
+                # every OTHER strip has to be taken out of streaming first. Which strips those
+                # are has to come from _armed_strip_ips, not this process's own _razer_t — see
+                # that method for why the local copy is empty whenever workers are driving.
+                if i != disc_idx and ip in armed_strips:
                     self._strips_razer_exit(ip)
 
         TRAIL_S = 0.45   # hold each segment fully ON this long after the head passes (time-based, so
