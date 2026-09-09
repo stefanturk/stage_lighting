@@ -12102,16 +12102,33 @@ class SceneEngine:
                 self._set_slot(slot, *sec)
         return True
 
+    def _checker_groups(self, rows):
+        """Split render slots into the two alternating checkerboard groups.
+
+        Parity comes from each slot's REAL (x, y) on the stage, never from its index within its
+        row. Those stop being the same thing the moment a strip is involved: _rows_slots buckets
+        slots by y, so a VERTICAL strip puts its 15 segments into 15 DIFFERENT rows, and a slot's
+        index within a row is merely its rank among whatever else happens to share that y. A row
+        that also contains a bulb shifts every later index by one, so the alternation broke at
+        that boundary — this rig showed two adjacent segments the same color on all four strips
+        ("the 15th segment is the same as the 14th", 2026-09-08).
+
+        Stage coordinates are immune to row membership: a vertical strip has one x and
+        consecutive y, so it alternates cleanly down its whole length no matter what shares its
+        rows, and neighbouring strips stay in counter-phase because their x differs."""
+        group_a, group_b = [], []
+        for slot in (s for row in rows for s in row):
+            x, y = self._cell_slot(slot)
+            (group_a if (int(round(x)) + int(round(y))) % 2 == 0 else group_b).append(slot)
+        return group_a, group_b
+
     def _checkers_loop(self, r, g, b):
         if self._multi_row():
             # True checkerboard: primary / faded-complement by (row + col) parity, swapping each
             # 2-beat cycle. Uses slot rows so strip segments alternate within the strip.
             rows = self._rows_slots()
             C = self._cols()
-            group_a, group_b = [], []
-            for ri, row in enumerate(rows):
-                for ci, slot in enumerate(row):
-                    (group_a if (ri + ci) % 2 == 0 else group_b).append(slot)
+            group_a, group_b = self._checker_groups(rows)
             r, g, b = self.staged_color
             sec = self._faded_complement((r, g, b))
             # Entry: sweep device-columns, revealing each slot's final alternating color as it lands.
