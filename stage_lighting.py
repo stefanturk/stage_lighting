@@ -15272,6 +15272,35 @@ STATE_CACHE_S = 0.1    # cap /state's recomputation rate to ~10Hz. The iPad poll
                        # before trusting this value; a rebuild that's slow again (e.g. a future
                        # per-request I/O regression) will cost proportionally more at 10Hz than
                        # it did at 4Hz, so re-measure if cpu_load1 ever climbs unexpectedly.
+                       #
+                       # That warning came true on 2026-09-08 — and is now ENFORCED rather than
+                       # just written down. The rig grew (four 15-segment strips + 10 bulbs) and
+                       # a rebuild measured 96ms MEDIAN on the router, well past the 30-80ms this
+                       # 10Hz value was chosen for. At 10Hz that is ~1000ms of work per second:
+                       # /state alone would eat a whole core whenever the iPad is open (the UI
+                       # polls at ~30Hz, so this cache rate IS the rebuild rate), stolen straight
+                       # from the scene and flush loops — the "laggy when I was doing a lot on the
+                       # iPad" report. No single fixed rate can be right for both a 5-light rig
+                       # and a 100-strip one, so this is now the FLOOR, and the interval actually
+                       # used is derived from what a rebuild really costs (see STATE_CACHE_DUTY).
+STATE_CACHE_DUTY = 4.0     # Rebuild at most once per (4 x its own measured cost), so /state is
+                           # capped near 25% of one core however big the rig gets. A cheap 20ms
+                           # rebuild stays at the 10Hz floor; the measured 96ms one settles around
+                           # 2.6Hz, still live-feeling for a display explicitly allowed to lag.
+STATE_CACHE_MAX_S = 1.0    # ...but never slower than 1Hz however expensive things get. Past this
+                           # the UI stops feeling connected to the lights, and a rebuild costing
+                           # 250ms+ is a bug to fix rather than a rate to keep backing off from.
+
+
+
+def _state_cache_interval(build_s):
+    """How long to serve a cached /state, given what the last rebuild actually cost.
+
+    The policy in one line: never spend more than 1/STATE_CACHE_DUTY of a core describing the
+    rig. Held between a floor (STATE_CACHE_S — no point going faster than the UI can use) and a
+    ceiling (STATE_CACHE_MAX_S — below 1Hz the UI stops feeling connected to the lights)."""
+    return min(STATE_CACHE_MAX_S, max(STATE_CACHE_S, build_s * STATE_CACHE_DUTY))
+
 
 METRICS_CACHE_S = 1.0        # delta responses — matches the sampler's own cadence
 METRICS_FULL_CACHE_S = 5.0   # the one expensive response: a decimated full-history dump
@@ -15288,7 +15317,9 @@ DIAG_DEFAULT_ENTRIES = 200  # default cap on entries serialized per call, same r
 
 def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     ui_file = Path(__file__).parent / "ui" / "index.html"
-    _state_cache = {"t": 0.0, "body": None}
+    # "every" is the live rebuild interval, re-derived from each rebuild's own cost so a bigger
+    # rig automatically polls itself less rather than starving the lights — see STATE_CACHE_DUTY.
+    _state_cache = {"t": 0.0, "body": None, "every": STATE_CACHE_S}
     _diag_cache = {"t": 0.0, "body": None}
     # Two tiers, and both matter. The delta tier matches the sampler's own 1Hz cadence, so a
     # client polling faster than that literally cannot obtain new data — it just re-serves
@@ -15431,7 +15462,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/state":
                 _now_c = time.monotonic()
                 if (_state_cache["body"] is not None
-                        and _now_c - _state_cache["t"] < STATE_CACHE_S):
+                        and _now_c - _state_cache["t"] < _state_cache["every"]):
                     self._json_bytes(_state_cache["body"])
                     return
                 # Rebuild cost, measured only on a genuine cache MISS — inside the early
@@ -15615,8 +15646,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 }).encode()
                 _state_cache["t"] = _now_c
                 _state_cache["body"] = _state_body
-                _PACE["state_build_ms"] = max(_PACE["state_build_ms"],
-                                              (time.monotonic() - _t_build) * 1000.0)
+                _build_s = time.monotonic() - _t_build
+                # Self-tune the cache so /state can never eat more than 1/STATE_CACHE_DUTY of a
+                # core, whatever the rig costs to describe. See STATE_CACHE_S.
+                _state_cache["every"] = _state_cache_interval(_build_s)
+                _PACE["state_build_ms"] = max(_PACE["state_build_ms"], _build_s * 1000.0)
                 self._json_bytes(_state_body)
             else:
                 self.send_response(404); self.end_headers()
