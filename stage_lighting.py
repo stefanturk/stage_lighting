@@ -711,6 +711,11 @@ AUDIO_LOUD_DECAY_S = 6.0       # time constant of the "recent music level" envel
 AUDIO_SIGNAL_RECHECK_S = 30.0  # once no_signal has held this long, re-apply the mixer gain (and at
                                # 2x this, reopen the device) once each, in case the dongle's gain
                                # collapsed or the capture went deaf. See _capture_loop's self-heal.
+AUDIO_HEAL_MAX_INTERVAL_S = 600.0  # ceiling on the self-heal's escalating retry gap. A quiet room
+                               # and a dead dongle are indistinguishable from inside the process, so
+                               # the heal must never stop entirely — but it must not run at its
+                               # opening cadence all night either: measured 66 AUDIO-HEAL records in
+                               # 56 minutes in an empty room. See _SilenceHeal.
 AUDIO_REOPEN_SETTLE_S = 0.75   # after (re)opening the capture device, ignore level readings for
                                # this long before letting them register as "sound" for Auto Dim.
                                # Live-confirmed 2026-08-24: the self-heal's "silent 60s, reopening"
@@ -2058,6 +2063,76 @@ class _AudioShared(ctypes.Structure):
     ]
 
 
+class _SilenceHeal:
+    """Bounded, escalating self-heal for a capture stream that has gone deaf.
+
+    A dongle whose mixer gain collapsed, and a capture stream alive but delivering zeros, are
+    indistinguishable from a genuinely quiet room from inside this process. So there are two
+    cheap recoveries — re-apply the mixer gain, then reopen the device — and the question is
+    only how often to keep trying them.
+
+    THIS STATE MUST NOT LIVE IN THE CAPTURE LOOP. It used to: `healed_gain` / `healed_reopen` /
+    `silence_started` were locals of _capture_loop, guarded by a comment promising each step
+    fired "at most once per silence". The reopen step's own `break` returns to _run, which calls
+    _capture_loop again — so the heal reset the flags that were supposed to bound it, and an
+    empty room produced a gain re-apply every 30s and a reopen every 60s all night (measured:
+    66 records in 56 minutes). The counter meant to stop the loop was reset by the loop. Exactly
+    the same trap the granule learning fell into, and for exactly the same reason — see
+    _capture_loop's `self._lag_max_chunks` comment.
+
+    So: escalate rather than latch off. The first pass is fast, because a dongle that dies
+    mid-set has to be caught in about a minute. Each further pass through an unbroken silence
+    doubles the wait, capped at AUDIO_HEAL_MAX_INTERVAL_S. Any real sound clears everything, so
+    the next failure is caught at full speed again — which is what makes the slow tail safe.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """Forget the current silence. Called when real sound is heard."""
+        self._t0 = None
+        self._gain_at = None
+        self._reopen_at = None
+        self._cycles = 0
+        self._quiet_for = 0.0
+
+    def step(self, now, no_signal):
+        """Advance the heal clock. Returns "gain", "reopen", or None.
+
+        "reopen" is the caller's cue to break out and let its _run reopen the device; because
+        this object outlives that call, the escalation survives it."""
+        if not no_signal:
+            self.reset()
+            return None
+        if self._t0 is None:
+            self._t0 = now
+            self._gain_at = AUDIO_SIGNAL_RECHECK_S
+            self._reopen_at = 2 * AUDIO_SIGNAL_RECHECK_S
+        quiet_for = self._quiet_for = now - self._t0
+        if self._gain_at is not None and quiet_for > self._gain_at:
+            self._gain_at = None
+            return "gain"
+        if self._reopen_at is not None and quiet_for > self._reopen_at:
+            self._cycles += 1
+            # Schedule the NEXT pass relative to now, so the gap grows even though the silence
+            # clock itself is never restarted — restarting it is what the old code did wrong.
+            gap = min(AUDIO_HEAL_MAX_INTERVAL_S,
+                      AUDIO_SIGNAL_RECHECK_S * (2 ** self._cycles))
+            self._gain_at = quiet_for + gap
+            self._reopen_at = quiet_for + 2 * gap
+            return "reopen"
+        return None
+
+    @property
+    def quiet_for(self):
+        """Seconds of unbroken silence as of the last step(), SPANNING reopens — which is the
+        number the AUDIO-HEAL log line should carry. The old locals restarted this clock on
+        every reopen, so the log always read "silent 30s" no matter how long the room had
+        actually been quiet, which is part of why the loop went unnoticed for so long."""
+        return self._quiet_for
+
+
 class AudioTempoDetector:
     """Main-process handle for the audio capture subsystem, which runs in its own OS process
     (see _audio_capture_entry/_AudioCaptureWorker below) instead of a thread — this is what gets
@@ -2478,6 +2553,11 @@ class _AudioCaptureWorker:
                                   # never for a real capture error — lets _run preserve
                                   # heard_sound_ever across it instead of wiping it (see _run).
         self._snare = None        # live _SnarePattern while capturing
+        # Self-heal clocks, one per capture stream. On the INSTANCE, not in the capture loops,
+        # because the reopen step ends those loops — see _SilenceHeal's docstring for the bug
+        # this caused (66 heals in 56 minutes in an empty room).
+        self._heal = _SilenceHeal()
+        self._heal_snare = _SilenceHeal()
         self._lag_max_chunks = None   # learned capture-backlog threshold; see _capture_loop
         self._learn_bursts = []       # partial granule-learning progress (see _capture_loop) —
                                   # an instance attribute, not a function-local, so a device
@@ -2719,7 +2799,6 @@ class _AudioCaptureWorker:
             snare_raw_per_bin = max(1, int(round(capture_rate / AUDIO_ODF_RATE)))
             loud_ema = 0.0
             silence_started = None
-            healed_gain = healed_reopen = False
             settle_until = t0 + AUDIO_REOPEN_SETTLE_S   # see AUDIO_REOPEN_SETTLE_S / _capture_loop
 
             while self._enabled:
@@ -2811,7 +2890,6 @@ class _AudioCaptureWorker:
                 gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
                 if peak > gate:
                     silence_started = None
-                    healed_gain = healed_reopen = False
                 elif silence_started is None:
                     silence_started = wall
 
@@ -2832,18 +2910,15 @@ class _AudioCaptureWorker:
 
                 samples_seen += len(raw_buf)
 
-                if silence_started is not None:
-                    quiet_for = wall - silence_started
-                    if not healed_gain and quiet_for > AUDIO_SIGNAL_RECHECK_S:
-                        healed_gain = True
-                        _diag_record("AUDIO-HEAL-SNARE",
-                                     f"silent {quiet_for:.0f}s, re-applying mixer gain -> "
-                                     f"{self._apply_mixer_gain(device)}")
-                    elif not healed_reopen and quiet_for > 2 * AUDIO_SIGNAL_RECHECK_S:
-                        healed_reopen = True
-                        _diag_record("AUDIO-HEAL-SNARE",
-                                     f"silent {quiet_for:.0f}s, reopening {device}")
-                        break   # _run_snare reopens the device on the next pass
+                _act = self._heal_snare.step(wall, silence_started is not None)
+                if _act == "gain":
+                    _diag_record("AUDIO-HEAL-SNARE",
+                                 f"silent {self._heal_snare.quiet_for:.0f}s, re-applying mixer "
+                                 f"gain -> {self._apply_mixer_gain(device)}")
+                elif _act == "reopen":
+                    _diag_record("AUDIO-HEAL-SNARE",
+                                 f"silent {self._heal_snare.quiet_for:.0f}s, reopening {device}")
+                    break   # _run_snare reopens the device on the next pass
         finally:
             self._snare_proc = None
             try:
@@ -2945,10 +3020,8 @@ class _AudioCaptureWorker:
             # AUDIO-LEVEL accumulators, reset each log window.
             lvl_peak = lvl_sum = lvl_sumsq = 0.0
             lvl_chunks = lvl_above = lvl_clipped = 0
-            # Bounded self-heal for a capture that has gone deaf (see AUDIO_SIGNAL_RECHECK_S): each
-            # step fires at most once per silence, and both are logged so the log says which worked.
-            healed_gain = healed_reopen = False
-            silence_started = None
+            # The self-heal's state deliberately does NOT live here — it is self._heal, because
+            # its reopen step ends this function. See _SilenceHeal.
             cpu0 = time.process_time()
             # Per-window clock health. The cumulative realtime figure below averages away exactly
             # the thing that hurts: a BURST of dropped samples splices the stream, and because
@@ -3725,27 +3798,20 @@ class _AudioCaptureWorker:
                                  f"no sound for {quiet_after:.1f}s (gate={gate:.0f} "
                                  f"peak={peak} loud_ema={loud_ema:.0f})")
 
-                # Bounded self-heal for a capture that has gone deaf. A dongle whose mixer gain has
-                # collapsed, or a capture stream that is alive but delivering zeros, is
-                # indistinguishable from a genuinely quiet room from the outside — so try the two
-                # cheap recoveries once each, log both, and let the log say which one worked. Both
-                # re-arm as soon as any sound is heard.
-                if self.shared.no_signal:
-                    if silence_started is None:
-                        silence_started = t_now
-                    quiet_for = t_now - silence_started
-                    if not healed_gain and quiet_for > AUDIO_SIGNAL_RECHECK_S:
-                        healed_gain = True
-                        _diag_record("AUDIO-HEAL", f"silent {quiet_for:.0f}s, re-applying mixer "
-                                                   f"gain -> {self._apply_mixer_gain()}")
-                    elif not healed_reopen and quiet_for > 2 * AUDIO_SIGNAL_RECHECK_S:
-                        healed_reopen = True
-                        self._benign_reopen = True   # tell _run this wasn't a real error
-                        _diag_record("AUDIO-HEAL", f"silent {quiet_for:.0f}s, reopening {device}")
-                        break   # _run reopens the device on the next pass
-                else:
-                    silence_started = None
-                    healed_gain = healed_reopen = False
+                # Bounded self-heal for a capture that has gone deaf — gain re-apply, then a
+                # device reopen, escalating while the silence lasts and reset by any real sound.
+                # The clock is self._heal (instance, not local) precisely because the reopen
+                # below ends this function; see _SilenceHeal for what that cost.
+                _act = self._heal.step(t_now, self.shared.no_signal)
+                if _act == "gain":
+                    _diag_record("AUDIO-HEAL",
+                                 f"silent {self._heal.quiet_for:.0f}s, re-applying mixer "
+                                 f"gain -> {self._apply_mixer_gain()}")
+                elif _act == "reopen":
+                    self._benign_reopen = True   # tell _run this wasn't a real error
+                    _diag_record("AUDIO-HEAL",
+                                 f"silent {self._heal.quiet_for:.0f}s, reopening {device}")
+                    break   # _run reopens the device on the next pass
 
                 if AUDIO_LEVEL_LOG_S and wall - last_level_log >= AUDIO_LEVEL_LOG_S and lvl_chunks:
                     # The only window into what the mic is actually hearing. peak/mean/rms are raw
