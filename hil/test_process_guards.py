@@ -129,6 +129,7 @@ def _audio_watchdog_case(shutting_down):
     det = sl.AudioTempoDetector.__new__(sl.AudioTempoDetector)
     det._proc = _FakeProc()
     det._last_restart_attempt = 0.0
+    det._restart_times = []
     det._shutting_down = False
     det.shared = det.cmd_q = det.diag_q = det.device = det.snare_device = None
     if shutting_down:

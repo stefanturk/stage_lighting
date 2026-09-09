@@ -2095,6 +2095,7 @@ class AudioTempoDetector:
         self._proc = None
         self._last_confirm_count = 0   # edge tracker for the confirmed-bpm poll, see poll()
         self._last_restart_attempt = 0.0   # watchdog cooldown, see poll()
+        self._restart_times = []   # recent respawn times -> escalating backoff, see _watchdog
         # Set once we are deliberately killing the child (deploy execv, SIGTERM). One-way: the
         # process is on its way out either way, and a stale False here is what orphans a child.
         self._shutting_down = False
@@ -2289,6 +2290,11 @@ class AudioTempoDetector:
         self.tap.set_external_bpm(round(self.shared.pll_bpm, 1))
         self.engine._rephase_on_tempo_change(old_beat_s, self.tap.beat_seconds)
 
+    RESTART_WINDOW_S = 300.0        # respawns inside this window drive the backoff below
+    RESTART_COOLDOWN_MAX_S = 60.0   # ...capped here: a box under memory pressure gets a minute
+                                    # to recover between fork attempts, instead of being asked
+                                    # for another 26MB child every 2 seconds.
+
     def _watchdog(self):
         """Relaunch the capture child if it dies unexpectedly (e.g. OOM-killed — the router's
         ~118MB RAM is tight enough that this happens for real) instead of leaving kick/snare
@@ -2302,10 +2308,36 @@ class AudioTempoDetector:
         if self._proc is None or self._proc.is_alive():
             return
         now = time.time()
-        if now - self._last_restart_attempt < 2.0:
+        # Escalating backoff, not a flat 2s. The flat retry was fine for a one-off death and
+        # actively harmful for the case that actually happens on this box: when the child is
+        # OOM-killed, the system is out of memory, and forking a fresh ~26MB child every 2s is
+        # the worst possible response — each attempt competes for the memory whose absence
+        # caused the kill. Observed 2026-09-08 as a spiral: repeated kills, load average 36,
+        # HTTP dead, SSH timing out. Strip workers already had this lesson (see
+        # _strip_worker_watch's cooldown); the audio child never got it.
+        # Deliberately backs off rather than giving up like the strip workers do — kick/snare IS
+        # the rig, so it keeps trying forever, just at a rate the box can survive.
+        self._restart_times = [t for t in self._restart_times
+                               if now - t <= self.RESTART_WINDOW_S][-16:]
+        cooldown = min(self.RESTART_COOLDOWN_MAX_S,
+                       2.0 * (2 ** len(self._restart_times)))
+        if now - self._last_restart_attempt < cooldown:
             return
         self._last_restart_attempt = now
-        _crash_log(f"AUDIO-CAPTURE-DIED exitcode={self._proc.exitcode} — relaunching")
+        self._restart_times.append(now)
+        _crash_log(f"AUDIO-CAPTURE-DIED exitcode={self._proc.exitcode} — relaunching "
+                   f"(attempt {len(self._restart_times)} in {self.RESTART_WINDOW_S:.0f}s, "
+                   f"next backoff {cooldown:.0f}s)")
+        # Reap it before dropping the reference. multiprocessing does not do this for us here:
+        # the dead Process object is about to be overwritten, and nothing ever calls join() or
+        # is_alive() on it again, so the kernel keeps the entry as a ZOMBIE — holding its pid and
+        # pipe fds. One is harmless; one per OOM kill is the spiral's fuel (5 zombies and 29 fds
+        # in the parent when the rig froze, against 16 fds healthy). join() on an
+        # already-exited child returns immediately; the timeout is pure paranoia.
+        try:
+            self._proc.join(timeout=1.0)
+        except Exception:
+            pass
         # Until now a relaunch left no counted trace anywhere — the child would die (OOM is the
         # usual cause on this box) and come back with only a crash.log line to show for it.
         _tm_event("AUDIO-RESTART",
@@ -5094,7 +5126,7 @@ def _mem_available_kb():
     return None
 
 def _stage_lighting_process_count():
-    """(main_processes, strip_workers) actually running, counted from /proc.
+    """(main_processes, strip_workers, zombies) actually running, counted from /proc.
 
     main_processes should be exactly 2 once fully started (this process + its one audio-capture
     child). A count of 3+ is the direct, HTTP-visible signature of the start()/_watchdog() race
@@ -5111,7 +5143,7 @@ def _stage_lighting_process_count():
     PID's cmdline measured ~180-320ms live (once 1044ms) — the same category of mistake as
     StripDriver's old "iwinfo is local/free" comment. Called from SceneEngine._signal_monitor at
     its own slow cadence and cached; /state reads the cache instead of calling this inline."""
-    n = w = 0
+    n = w = z = 0
     try:
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
@@ -5121,13 +5153,26 @@ def _stage_lighting_process_count():
                     cmd = f.read()
             except OSError:
                 continue
+            if not cmd:
+                # An empty cmdline is a process with no image left — our own unreaped children
+                # are the ones that matter here. Zombies were completely invisible until the
+                # 2026-09-08 freeze, where 5 of them were the clearest single symptom on a box
+                # whose parent had gone from 18MB to 44MB. Counted so it never has to be found
+                # by hand over ssh again. See AudioTempoDetector._watchdog for the leak itself.
+                try:
+                    with open(f"/proc/{entry}/stat", "rb") as f:
+                        if b") Z" in f.read(200):
+                            z += 1
+                except OSError:
+                    pass
+                continue
             if b"strip_worker.py" in cmd:
                 w += 1
             elif b"stage_lighting.py" in cmd:
                 n += 1
     except OSError:
-        return None, None
-    return n, w
+        return None, None, None
+    return n, w, z
 
 
 def _crash_log(line):
@@ -6441,6 +6486,7 @@ class SceneEngine:
         # SIGNAL_SAMPLE_S) refreshes this instead; /state just reads it.
         self._cached_proc_count = 2
         self._cached_worker_count = 0
+        self._cached_zombie_count = 0
         # signal_levels() used to call _ip_to_mac() (reads DHCP leases + /proc/net/arp) fresh on
         # every /state rebuild — measured 2026-08-29 at 18-50ms per call, the new dominant cost
         # once the KEEPALIVE_S/poll/proc-scan fixes landed. Same fix shape as _cached_proc_count
@@ -15087,8 +15133,8 @@ class SceneEngine:
                 time.sleep(self.SIGNAL_SAMPLE_S)
                 self._stall_check()       # catch a dead/wedged scene loop and auto-restart
                 self._highlight_check()   # release a stranded hold (dropped release POST)
-                self._cached_proc_count, self._cached_worker_count = \
-                    _stage_lighting_process_count()                          # see __init__
+                (self._cached_proc_count, self._cached_worker_count,
+                 self._cached_zombie_count) = _stage_lighting_process_count()  # see __init__
                 self._cached_ip_to_mac = _ip_to_mac()   # see __init__ and signal_levels()
                 if self._simulated:
                     continue
@@ -15692,6 +15738,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Counted separately: a strip worker's cmdline is strip_worker.py, so it is
                     # invisible to the count above (which read a flat 2 with a healthy worker).
                     "strip_worker_process_count": engine._cached_worker_count,
+                    "zombie_process_count": engine._cached_zombie_count,
                     "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
