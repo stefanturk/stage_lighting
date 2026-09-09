@@ -5108,6 +5108,16 @@ CRASH_LOG   = Path(__file__).parent / "crash.log"
 INIT_SCRIPT = "/etc/init.d/stage_lighting"
 _TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ")
 _LAST_EXIT = {"ts": None, "reason": None, "detail": None, "oom": False, "restarts": 0}
+# The log is an operational record, not an archive. Left unbounded it reached 2.3MB / 20945
+# lines in two weeks, and _refresh_last_exit() re-read and re-parsed ALL of it on every single
+# write — including the audio watchdog's write on every respawn, which is to say once every two
+# seconds during an OOM spiral, allocating the whole file each time at the exact moment the box
+# had no memory. Rotate it, and never read more than the tail.
+CRASH_LOG_MAX_B  = 256 * 1024
+CRASH_LOG_TAIL_B = 96 * 1024
+# "restarts" answers "is this thing flapping *now*". Counted over all time it only ever grows
+# and is dominated by ordinary deploys, so it can never answer that.
+CRASH_RESTART_WINDOW_S = 24 * 3600.0
 
 def _on_router():
     """True only on the OpenWrt router (root + procd init present). Everything
@@ -5187,6 +5197,13 @@ def _crash_log(line):
     first line carries the timestamp; embedded newlines (tracebacks) do not."""
     try:
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            if CRASH_LOG.stat().st_size > CRASH_LOG_MAX_B:
+                # Keep exactly one generation: enough to look back at what led up to a crash,
+                # bounded enough that a flapping service can't fill /overlay.
+                os.replace(str(CRASH_LOG), str(CRASH_LOG) + ".1")
+        except OSError:
+            pass
         with open(CRASH_LOG, "a") as f:
             f.write(f"{ts} {line}\n")
     except OSError:
@@ -5197,7 +5214,14 @@ def _refresh_last_exit():
     """Parse the crash log into the cached /state.last_exit summary. Called only
     when something is logged (not on every poll), so it's cheap."""
     try:
-        text = CRASH_LOG.read_text()
+        # Tail only. This runs on EVERY _crash_log() write, so it must cost the same whether the
+        # log is 2KB or 2MB — see CRASH_LOG_TAIL_B. A tail can start mid-record; the leading
+        # fragment is dropped below by requiring a timestamp to open a record.
+        with open(CRASH_LOG, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - CRASH_LOG_TAIL_B))
+            text = f.read().decode("utf-8", "replace")
     except OSError:
         return
     records, cur = [], None
@@ -5210,12 +5234,35 @@ def _refresh_last_exit():
             cur += "\n" + ln
     if cur is not None:
         records.append(cur)
-    _LAST_EXIT["restarts"] = sum(1 for r in records if r[20:].startswith("STARTED"))
+
+    now = time.time()
+    def _age(r):
+        """Seconds since a record was written, or None if its stamp won't parse."""
+        try:
+            return now - time.mktime(time.strptime(r[:19], "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, OverflowError):
+            return None
+
+    # Only restarts inside the window: a start a month ago says nothing about right now, and
+    # counting it made the figure grow forever and read as a crash loop that wasn't happening.
+    _LAST_EXIT["restarts"] = sum(
+        1 for r in records
+        if r[20:].startswith("STARTED")
+        and (_age(r) is None or _age(r) <= CRASH_RESTART_WINDOW_S))
     _LAST_EXIT.update({"ts": None, "reason": None, "detail": None, "oom": False})
     # Only genuine failures count — STARTED and informational records (e.g. the
     # init.d patch note) must never mask the real last crash.
     FAIL = ("EXIT", "THREAD-DEATH", "OOM")
-    for r in reversed(records):           # most recent failure wins
+    # ...and only failures belonging to THIS session or the one right before it. A clean
+    # shutdown writes no record, so an unscoped backwards scan latches onto the last crash
+    # ever recorded and reports it as "prior exit" forever after: the live rig spent nine days
+    # and dozens of restarts insisting its previous session had died of a traceback from
+    # 2026-08-31. The second-most-recent STARTED is the boundary — anything at or after it
+    # ended either the previous session or this one.
+    starts = [i for i, r in enumerate(records) if r[20:].startswith("STARTED")]
+    boundary = starts[-2] if len(starts) >= 2 else -1
+    for i in range(len(records) - 1, boundary, -1):    # most recent qualifying failure wins
+        r = records[i]
         body = r[20:]
         if not body.startswith(FAIL):
             continue
