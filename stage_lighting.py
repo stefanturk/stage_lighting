@@ -4375,6 +4375,7 @@ def _diag_write(line):
 def _diag_writer_loop():
     """Drain _DIAG_Q to disk in batches; rotate at the cap; never raises."""
     while True:
+        _loop_cpu("diagwrite")
         _DIAG_Q_EV.wait(DIAG_FLUSH_S)
         _DIAG_Q_EV.clear()
         batch = []
@@ -4436,9 +4437,31 @@ TM_SERIES = (
     "audio_capture_busy", "audio_level", "frame_late_flush", "frame_late_pulse",
     "frame_late_scene", "late_ms_max", "tx_pps", "strip_fps", "flush_hz", "threads", "http_reqs",
     "state_build_ms", "scene_switch_ms", "sample_slip_ms", "scene_hz",
+    # Frame-phase accounting (see _PHASE). scene_body_ms is the mean wall cost of one scene
+    # frame EXCLUDING its pacing sleep — the "is the frame too expensive" number, against a
+    # 25ms budget at 40Hz. seg_dedupe_pct is the share of segment writes a scene offered that
+    # were already showing that exact colour, i.e. how much of the output path a scene is
+    # spending on repainting what is already there.
+    #
+    # There was a strip_lock_ms series here for one afternoon, reporting time blocked on
+    # _strip_lock. It is gone because it did its job: the answer was zero, measured, and a
+    # series that can only ever report zero is the latched-telemetry bug this codebase has
+    # already been bitten by twice (see _refresh_last_exit, the strip re-arm watchdog).
+    "scene_body_ms", "seg_dedupe_pct",
     # Per-loop CPU, as a percent of one core. These are what turn "the process is at 112%"
     # into "and here is the loop responsible".
     "cpu_flush", "cpu_workers", "cpu_scene", "cpu_pulse", "cpu_roll",
+    # The rest of the main process. Added 2026-09-09 after the scene loop was measured taking
+    # 446ms of wall clock per frame while receiving only 40.6% of one core — proc_cpu_pct said
+    # 117%, and scene+pulse+roll accounted for barely half of it. Everything the main process
+    # burns that ISN'T the render competes with the render for the same GIL, so "who else is
+    # running" is a first-class number here, not housekeeping.
+    "cpu_metrics", "cpu_diagwrite", "cpu_drift", "cpu_wkwatch", "cpu_stripwatch",
+    "cpu_bulbdelay", "cpu_idlereassert", "cpu_pulsedelay", "cpu_auto", "cpu_tapchase",
+    "cpu_sigmon", "cpu_diagsample", "cpu_monitor",
+    # proc_cpu_pct minus every attributed bucket: what is still unaccounted for. A residual
+    # series is the only guard against an attribution table that quietly stops adding up.
+    "cpu_unattributed",
 )
 # Series where a decimation bucket must report its MAX, not its mean: these are spike
 # detectors, and averaging a 400ms stall across a 20-sample bucket erases the thing we
@@ -4481,6 +4504,93 @@ _PACE = {
     # rig was measured delivering 8.5 fps per strip against a 40Hz target.
     "scene_ticks": 0,
 }
+
+# ── Frame-phase accounting (Phase 0 of the render-split work, 2026-09-09) ────────
+#
+# This exists because cProfile LIED about this exact code path. It named _bri_apply at 24% and
+# _dark_breathe_rgb at 16%; removing essentially all of both moved scene_hz by 0.00x (6ffaf2d).
+# Its per-call bookkeeping is charged to whatever is called most, and the scene loop makes
+# ~16.7k tiny calls per frame, so the small frequent things absorbed time they never spent.
+# DO NOT cProfile the scene loop. Everything here is built to avoid that failure in two ways:
+#
+#   · **Per FRAME, never per slot.** Two time.monotonic() reads per frame is a rounding error
+#     against a 250ms frame. Two per *slot* would be 3000 reads/frame and would reproduce
+#     exactly the bias this replaces.
+#   · **Zero cost when there is nothing to report.** The lock counters below only take a
+#     timestamp on a contended acquire — an uncontended one is a bare acquire(False) and is
+#     never timed. Same discipline as _PACE's frame_late_* counters.
+#
+# The within-frame breakdown deliberately does NOT live here. It comes from the stack sampler
+# (_stack_sampler_loop), which is unbiased by call count by construction.
+_PHASE = {
+    # Wall seconds the scene loop spent in its own body, i.e. between _frame_wait_dt returning
+    # a sleep duration and the next call arriving. Excludes the pacing sleep itself, so
+    # body_ms/frame against the 25ms budget is the "is the frame too expensive" number, while
+    # scene_hz stays the "did it hit the rate" number.
+    "scene_body_s": 0.0,
+    "scene_body_n": 0,
+    # Wall seconds BLOCKED waiting for _strip_lock, and how often that happened at all. The
+    # whole point: ~90ms of every 250ms frame is unaccounted for by cpu_scene, and one
+    # candidate is 1500 per-segment lock acquisitions per frame fighting /state rebuilds that
+    # hold the same lock while copying the entire buffer.
+    "lock_wait_s": 0.0,
+    "lock_blocked_n": 0,
+    "lock_acq_n": 0,
+    # Segment writes offered by scenes vs. those skipped as already-showing-that-colour (see
+    # _strip_write_seg). Counted because the first live measurement of the dedupe showed no
+    # change in scene_hz at all, and "it must be helping" is exactly the reasoning that
+    # produced the falsified cProfile conclusion. A scene whose every segment genuinely
+    # changes every frame — Disco, whose sawtooth envelope re-derives all of them — cannot
+    # benefit, and this is what says so out loud instead of leaving it to be argued.
+    "seg_offered": 0,
+    "seg_skipped": 0,
+}
+
+
+class _WaitLock:
+    """threading.Lock that measures ONLY contention, and costs nothing when there is none.
+
+    The uncontended path is a single acquire(False) — no clock reads, no try/finally beyond
+    what `with` already does. Only when that non-blocking attempt FAILS do we take a timestamp
+    and block, so the instrument's cost is proportional to the problem it is looking for
+    rather than to how often the lock is used. That distinction is the entire lesson of
+    6ffaf2d: an instrument that scales with call count will find whatever is called most,
+    which is not the same thing as finding what is slow.
+
+    Drop-in for threading.Lock: supports the context-manager protocol plus acquire/release, so
+    anything already written as `with self._strip_lock:` needs no change.
+    """
+    __slots__ = ("_lk",)
+
+    def __init__(self):
+        self._lk = threading.Lock()
+
+    def acquire(self, blocking=True, timeout=-1):
+        _PHASE["lock_acq_n"] += 1
+        if self._lk.acquire(False):
+            return True
+        if not blocking:
+            return False
+        # Contended. NOW it is worth two clock reads — this is the branch we are hunting.
+        t0 = time.monotonic()
+        got = self._lk.acquire(True) if timeout < 0 else self._lk.acquire(True, timeout)
+        _PHASE["lock_wait_s"] += time.monotonic() - t0
+        _PHASE["lock_blocked_n"] += 1
+        return got
+
+    def release(self):
+        self._lk.release()
+
+    def locked(self):
+        return self._lk.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._lk.release()
+        return False
 
 # Per-LOOP CPU attribution: name -> cumulative CPU seconds burned by that loop's own thread.
 #
@@ -4527,6 +4637,17 @@ def _loop_cpu_delta(prev, now, name):
     return total
 
 
+# Every _loop_cpu bucket that lives in THIS process. "flush" is excluded: with strip workers
+# running, cpu_flush is substituted with the workers' own CPU (see the sampler), which is by
+# definition not competing for this process's GIL — including it would make the residual
+# negative and hide the thing the residual exists to reveal.
+_CPU_BUCKETS_IN_PROC = (
+    "scene", "pulse", "roll", "metrics", "diagwrite", "drift", "wkwatch", "stripwatch",
+    "bulbdelay", "idlereassert", "pulsedelay", "auto", "tapchase", "sigmon", "diagsample",
+    "monitor",
+)
+
+
 def _loop_cpu_prune(live_idents):
     """Drop entries for threads that have exited. Scene threads are replaced on every switch, so
     without this the table grows by one entry per scene change for the life of the process.
@@ -4535,6 +4656,144 @@ def _loop_cpu_prune(live_idents):
     for m in _LOOP_CPU.values():
         for ident in [i for i in m if i not in live_idents]:
             del m[ident]
+
+
+# ── Stack sampler: the unbiased within-frame breakdown ───────────────────────────
+#
+# The replacement for cProfile on the scene path (see _PHASE). A background thread wakes at
+# ~50Hz, reads sys._current_frames(), and tallies which function the SCENE thread is standing
+# in at that instant. Where a deterministic profiler charges per call — and therefore finds
+# whatever is called most often — this charges per unit of TIME, which is the thing we
+# actually want to divide up.
+#
+# Two honest caveats, both stated rather than papered over:
+#   · It is a plain thread, not a SIGPROF handler. A signal handler would interrupt syscalls in
+#     a 17k-line live server that drives real hardware; that is not a trade worth making to
+#     profile a render loop. The cost is that the sampler must itself take the GIL to run, so
+#     it wakes slightly more readily when the scene thread has RELEASED the GIL (blocking on a
+#     lock, a socket, a sleep). The bias therefore runs TOWARD over-reporting blocked time —
+#     which is the direction that cannot fool us here, because blocked time is the hypothesis
+#     under test and an over-report is a falsifiable one.
+#   · It only samples the scene thread. Everything else already has cpu_* attribution.
+#
+# OFF unless explicitly switched on (--stack-sample / STAGE_STACK_SAMPLE=1). It is a diagnostic
+# for a bring-up session, not something to leave running on a 118MB box.
+_STACK_SAMPLES: dict = {}          # "root | file:line func" -> hits
+_STACK_SAMPLER_ON = False
+_STACK_SAMPLE_HZ = 50.0
+# A sample is IDLE when its innermost Python frame is inside threading.py — i.e. the thread is
+# parked in Event.wait/Condition.wait. That test is reliable for the scene loop, whose pacer is
+# `self._tls.stop.wait(self._frame_wait_dt())`, and reliable is the only kind of test worth
+# having here.
+#
+# It is deliberately NOT generalised into a cross-loop "who is busy" chart. A thread parked in
+# time.sleep() has no Python frame for the sleep at all — the leaf is the loop function itself,
+# sitting on the time.sleep line — so an idle/busy split across all threads silently counts
+# every sleeping loop as busy. The first attempt did exactly that and reported five parked
+# loops at 18.6% each. Which loop burns CPU is already answered correctly and cheaply by
+# _LOOP_CPU / the cpu_* series; this sampler exists for the breakdown WITHIN one loop, and that
+# is the only claim it makes.
+def _stack_is_idle(leaf):
+    return leaf.startswith("threading.py:")
+
+
+def _stack_sampler_loop(stop_evt):
+    """Tally EVERY thread's stack position at ~50Hz. Never raises; a diagnostic that can take
+    down the show is worse than no diagnostic.
+
+    Keyed by the thread's ROOT frame, not by its ident. Idents are recycled by CPython once a
+    thread exits, and scene threads are replaced on every scene change — the first version of
+    this sampler watched the idents registered under _LOOP_CPU["scene"] and promptly attributed
+    8.6% of the scene loop to strip_worker._sendto_safe, which the scene thread never calls. A
+    dead scene thread's ident had been handed to the flush thread. The root frame is the
+    thread's entry point (_disco_loop, _strip_flush_loop, …), so it identifies the loop from the
+    sample itself and cannot go stale.
+    """
+    period = 1.0 / _STACK_SAMPLE_HZ
+    while not stop_evt.is_set():
+        try:
+            for ident, f in sys._current_frames().items():
+                if ident == threading.get_ident():
+                    continue                      # don't profile the profiler
+                leaf = "%s:%d %s" % (os.path.basename(f.f_code.co_filename),
+                                     f.f_lineno, f.f_code.co_name)
+                # The OUTERMOST frame that is not threading's own bootstrap. A plain
+                # walk-to-the-top lands on Thread._bootstrap for every thread in the process
+                # and buckets all of them together, which is what the first run did.
+                root = f
+                node = f
+                while node is not None:
+                    if os.path.basename(node.f_code.co_filename) != "threading.py":
+                        root = node
+                    node = node.f_back
+                key = "%s | %s" % (root.f_code.co_name, leaf)
+                _STACK_SAMPLES[key] = _STACK_SAMPLES.get(key, 0) + 1
+        except Exception:
+            pass
+        stop_evt.wait(period)
+
+
+def _qs_one(path, key):
+    """One query-string value from a request path, or None. urllib.parse is already imported for
+    the UI's own form handling; this is just the single-value convenience the /diag routes want."""
+    try:
+        return urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get(key, [None])[0]
+    except Exception:
+        return None
+
+
+def _stack_sampler_start():
+    """Turn the sampler on. A function rather than an assignment at the call site because
+    _STACK_SAMPLER_ON is module state and main() would otherwise bind a local."""
+    global _STACK_SAMPLER_ON
+    if _STACK_SAMPLER_ON:
+        return
+    _STACK_SAMPLER_ON = True
+    threading.Thread(target=_stack_sampler_loop, args=(threading.Event(),),
+                     daemon=True).start()
+
+
+def _stack_sample_report(top=25, root=None):
+    """Sorted hit counts. Read via GET /diag?stack=1; never resets itself, so two reads can be
+    differenced to scope a window.
+
+    `loops` is the per-thread-entry-point rollup — "how much of all sampled time is this loop"
+    — and `rows` is the leaf breakdown, optionally filtered to one loop via ?root=<name>, which
+    is how you get the scene loop's own pie chart without every other thread's sleep dominating
+    it."""
+    loops = {}
+    for k, n in _STACK_SAMPLES.items():
+        rt = k.split(" | ", 1)[0]
+        loops[rt] = loops.get(rt, 0) + n
+    items = [(k.split(" | ", 1)[-1], n) for k, n in _STACK_SAMPLES.items()
+             if root is None or k.split(" | ", 1)[0] == root]
+    idle = sum(n for leaf, n in items if _stack_is_idle(leaf))
+    work = sum(n for leaf, n in items if not _stack_is_idle(leaf))
+    rows = sorted((kv for kv in items if not _stack_is_idle(kv[0])),
+                  key=lambda kv: -kv[1])[:top]
+    # Aggregated BY FUNCTION as well as by line. A render loop's cost is spread across every
+    # line of a long function, so a line-level view of a diffuse profile shows nothing above a
+    # few percent and invites the reader to conclude there is no hot spot when there may be a
+    # hot *function*. Rolled up here rather than client-side because the line list is
+    # truncated to `top` and summing a truncated list is how you get a confident wrong total.
+    by_fn = {}
+    for leaf, n in items:
+        if _stack_is_idle(leaf):
+            continue
+        fn = leaf.rsplit(" ", 1)[-1]
+        by_fn[fn] = by_fn.get(fn, 0) + n
+    return {"root": root,
+            # Raw sample counts per thread entry point. NOT a time share — every pass samples
+            # every thread, parked or not. Use it to find a root name to filter on.
+            "loops": sorted(loops.items(), key=lambda kv: -kv[1]),
+            # The actual pie chart: samples where the selected loop was running Python, with
+            # the pacing sleep separated out rather than folded in.
+            "idle_samples": idle,
+            "work_samples": work,
+            "idle_pct": round(100.0 * idle / max(1, idle + work), 1),
+            "rows": [[leaf, n, round(100.0 * n / max(1, work), 1)] for leaf, n in rows],
+            "by_fn": [[k, n, round(100.0 * n / max(1, work), 1)]
+                      for k, n in sorted(by_fn.items(), key=lambda kv: -kv[1])[:top]]}
 
 
 def _tm_rel(now=None):
@@ -4675,8 +4934,10 @@ def _metrics_sampler(engine):
     loop_prev = _loop_cpu_snapshot()
     shed_prev = float(getattr(at, "shed_s", 0.0) or 0.0)
     wk_prev = {}
+    phase_prev = dict(_PHASE)     # cumulative baseline; see the differencing note below
     next_tick = time.monotonic() + TM_SAMPLE_S
     while True:
+        _loop_cpu("metrics")
         time.sleep(max(0.0, next_tick - time.monotonic()))
         now = time.monotonic()
         slip_ms = max(0.0, (now - next_tick) * 1000.0)
@@ -4717,6 +4978,13 @@ def _metrics_sampler(engine):
             _PACE["scene_switch_ms"] = 0.0
             _PACE["flush_ticks"] = 0
             _PACE["scene_ticks"] = 0
+            # Differenced, NOT read-and-zeroed like _PACE. _PHASE has a second reader —
+            # GET /diag?stack=1 — and zeroing it here left that endpoint showing whatever
+            # fraction of a second had elapsed since the last sample, which is how the first
+            # local run reported 19 frames for a 30-second window.
+            phase_now = dict(_PHASE)
+            phase = {k: phase_now[k] - phase_prev.get(k, 0) for k in phase_now}
+            phase_prev = phase_now
             if wk_now is not None:
                 def _wk(k):
                     return max(0.0, wk_now[k] - wk_prev.get(k, 0.0))
@@ -4729,6 +4997,7 @@ def _metrics_sampler(engine):
                 wk_cpu_pct = 100.0 * _wk("cpu_s") / wall_dt
             else:
                 wk_cpu_pct = 0.0
+            proc_pct = 100.0 * (cpu_now - cpu_prev) / max(1e-6, wall_now - wall_prev)
             _TM.add_sample({
                 "cpu_load1": os.getloadavg()[0],
                 # THIS process's own CPU, as a percent of one core. cpu_load1 is a 1-minute
@@ -4736,7 +5005,7 @@ def _metrics_sampler(engine):
                 # during bring-up, it reported a difference between phases that was really
                 # just the tail of the previous one. Anything asking "did that gesture cost
                 # CPU?" must read this series, not load1.
-                "proc_cpu_pct": 100.0 * (cpu_now - cpu_prev) / max(1e-6, wall_now - wall_prev),
+                "proc_cpu_pct": proc_pct,
                 "mem_avail_mb": (mem_kb / 1024.0) if mem_kb is not None else -1.0,
                 "audio_backlog_s": getattr(at, "backlog_s", 0.0),
                 # A RATE, not the cumulative counter: seconds of audio dropped per second is
@@ -4758,6 +5027,12 @@ def _metrics_sampler(engine):
                 # Frames the scene loop actually RENDERED, against target_fps. The gap between
                 # this and strip_fps is dedupe; the gap between this and target_fps is starvation.
                 "scene_hz": pace["scene_ticks"] / TM_SAMPLE_S,
+                # Per FRAME, not per second: divided by the frames actually rendered in the
+                # window, so it stays comparable when scene_hz itself is moving.
+                "scene_body_ms": (1000.0 * phase["scene_body_s"] / phase["scene_body_n"]
+                                  if phase["scene_body_n"] else 0.0),
+                "seg_dedupe_pct": (100.0 * phase["seg_skipped"] / phase["seg_offered"]
+                                   if phase["seg_offered"] else 0.0),
                 "threads": threading.active_count(),
                 "http_reqs": pace["http_reqs"],
                 "state_build_ms": pace["state_build_ms"],
@@ -4771,6 +5046,21 @@ def _metrics_sampler(engine):
                 "cpu_scene": _loop_pct("scene"),
                 "cpu_pulse": _loop_pct("pulse"),
                 "cpu_roll": _loop_pct("roll"),
+                "cpu_metrics": _loop_pct("metrics"),
+                "cpu_diagwrite": _loop_pct("diagwrite"),
+                "cpu_drift": _loop_pct("drift"),
+                "cpu_wkwatch": _loop_pct("wkwatch"),
+                "cpu_stripwatch": _loop_pct("stripwatch"),
+                "cpu_bulbdelay": _loop_pct("bulbdelay"),
+                "cpu_idlereassert": _loop_pct("idlereassert"),
+                "cpu_pulsedelay": _loop_pct("pulsedelay"),
+                "cpu_auto": _loop_pct("auto"),
+                "cpu_tapchase": _loop_pct("tapchase"),
+                "cpu_sigmon": _loop_pct("sigmon"),
+                "cpu_diagsample": _loop_pct("diagsample"),
+                "cpu_monitor": _loop_pct("monitor"),
+                "cpu_unattributed": max(0.0, proc_pct - sum(
+                    _loop_pct(b) for b in _CPU_BUCKETS_IN_PROC)),
             })
             tx_prev, strip_prev, shed_prev = tx_now, strip_now, shed_now
             if wk_now is not None:
@@ -6676,7 +6966,17 @@ class SceneEngine:
         self._strip_cfg_last = None    # last pushed config, so we only send real changes
         self._strip_cfg_next_check = 0.0
         self._strip_n = {}             # ip -> resolved segment count (from _build_slots)
+        # A plain Lock. It was briefly a _WaitLock, to test the theory that this lock — taken
+        # once per SEGMENT per frame by _strip_write_seg, while /state rebuilds hold it to copy
+        # the whole buffer — was the ~90ms per frame that cpu_scene could not account for.
+        # Measured on the live rig: **0 contended acquires out of 15,271**. The theory is dead,
+        # and the wrapper's own per-acquire cost showed up in the sampler at a few percent of
+        # the scene loop, so it comes back out. _WaitLock stays in the module (with
+        # hil/test_frame_phase_instrument.py) as the instrument to swap back in if contention
+        # is ever suspected again — at 100x15 this becomes 1500 acquisitions per frame and the
+        # answer could change.
         self._strip_lock = threading.Lock()
+        self._bus_outg_last = {}       # (ip, seg) -> last pushed outgoing flag; see _bus_outgoing
         self._strip_mapping_suppress = set()  # IPs the flush loop must skip during the mapping chase
         self._strip_flush_stop = threading.Event()
         self._strip_flush_thread = threading.Thread(target=self._strip_flush_loop, daemon=True)
@@ -6937,6 +7237,7 @@ class SceneEngine:
         offset = 0.0
         direction = random.choice([-1.0, 1.0])
         while not self._drift_stop.is_set() and self._drift_gen == gen:
+            _loop_cpu("drift")
             self._drift_stop.wait(self.DRIFT_TICK_S)
             if self._drift_stop.is_set():
                 break
@@ -7314,6 +7615,22 @@ class SceneEngine:
         _PACE["scene_ticks"] += 1       # see _PACE — one increment per rendered scene frame
         period = self._frame_dt()
         now = time.monotonic()
+        # Frame BODY wall time: from the moment the previous call handed back a sleep duration
+        # to the moment this one arrives. Two clock reads per FRAME (not per slot — see _PHASE
+        # for why that distinction is the whole design), and it separates the two questions
+        # scene_hz alone cannot: "is the frame too expensive" (body_ms vs the 25ms budget) from
+        # "did the loop hit its rate". Kept per-thread like next_tick, so a crossfade's two
+        # concurrent scene threads each measure their own body rather than each other's.
+        body_t0 = getattr(self._tls, 'body_t0', None)
+        if body_t0 is not None:
+            # The caller's shape is `stop.wait(self._frame_wait_dt())`, so the span between our
+            # return and our next entry is (pacing sleep + the frame's own work). Subtracting
+            # the sleep we ourselves handed back leaves the work. Note the starved case — the
+            # one that matters here — needs no correction at all: once the loop is behind,
+            # _frame_wait_dt returns 0.0 and the whole span IS work.
+            _PHASE["scene_body_s"] += max(0.0, (now - body_t0)
+                                          - getattr(self._tls, 'body_slept', 0.0))
+            _PHASE["scene_body_n"] += 1
         next_tick = getattr(self._tls, 'next_tick', None)
         if next_tick is None:
             next_tick = now + period            # first tick of a scene thread — not lateness
@@ -7324,7 +7641,12 @@ class SceneEngine:
         else:
             next_tick += period
         self._tls.next_tick = next_tick
-        return max(0.0, next_tick - now)
+        # Stamped AFTER all of this call's own work; body_slept records what the caller is
+        # about to sleep for, so the next frame's body measurement can net it out.
+        slept = max(0.0, next_tick - now)
+        self._tls.body_slept = slept
+        self._tls.body_t0 = time.monotonic()
+        return slept
 
     def set_speed_controls(self, target_fps=None):
         """Live-tune the animation frame rate (CPU/sim only — does not affect bulb wire rate)."""
@@ -7820,18 +8142,39 @@ class SceneEngine:
             self._strip_raw_buf[slot] = (r, g, b, on)
 
     def _strip_write_seg(self, ip, seg, r, g, b, on=True):
-        """Buffer one segment's color (the per-segment field path: rainbow, fireworks, …)."""
+        """Buffer one segment's color (the per-segment field path: rainbow, fireworks, …).
+
+        Skips the write entirely when the segment is already showing this exact color. Scenes
+        repaint every slot every frame whether or not anything changed — Sparkle rewrites every
+        dark segment as black on every tick by design, a static scene rewrites all of it — so
+        for most scenes the majority of these calls carry no new information at all.
+
+        Deduping against `_strip_buf` itself rather than a side cache is deliberate: every other
+        writer (_strip_fill, _strip_reset, the mapping paths) also goes through that buffer, so
+        the comparison cannot go stale behind a writer that forgot to invalidate. The one place
+        it could is a slot being re-attached to the bus with the buffer unchanged — hence the
+        forced full repaint in _bus_attach.
+
+        Safe with respect to the wire: a skipped write means the bus keeps the identical bytes,
+        and the worker re-reads the bus every one of its own ticks regardless (bus.read in
+        worker_main), so nothing downstream can tell the difference between "written again with
+        the same value" and "not written".
+        """
         if ip is None:
             return
         n = self._strip_n.get(ip, 1)
         if seg < 1 or seg > n:
             return
         col = (int(r), int(g), int(b)) if on else (0, 0, 0)
+        _PHASE["seg_offered"] += 1
         with self._strip_lock:
             buf = self._strip_buf.get(ip)
             if buf is None or len(buf) != n:
                 buf = [(0, 0, 0)] * n
                 self._strip_buf[ip] = buf
+            elif buf[seg - 1] == col:
+                _PHASE["seg_skipped"] += 1
+                return                      # unchanged — see the docstring
             buf[seg - 1] = col
         self._bus_write_seg(ip, seg, col, n)
 
@@ -7940,12 +8283,25 @@ class SceneEngine:
             _crash_log("strip bus full at %d devices — %s stays on the in-process path"
                        % (STRIP_MAX_DEVICES, ip))
             return
+        # Force the current buffer onto the freshly-attached slot. Slots are recycled by
+        # StripBus.detach and the frame array is NOT cleared on attach, so a new tenant would
+        # otherwise start life showing the previous strip's last frame — and with
+        # _strip_write_seg now skipping unchanged writes, it would keep showing it until a
+        # scene happened to paint that segment a different color.
+        slot = bus.slot_of.get(ip)
+        if slot is not None:
+            with self._strip_lock:
+                buf = list(self._strip_buf.get(ip) or ())
+            for i, col in enumerate(buf[:min(n, STRIP_MAX_SEGS)]):
+                bus.write_seg(slot, i + 1, col or (0, 0, 0))
         self._strip_cfg_dirty = True
 
     def _bus_detach(self, ip):
         bus = self._strip_bus
         if bus is None:
             return
+        for key in [k for k in self._bus_outg_last if k[0] == ip]:
+            del self._bus_outg_last[key]     # slot is going away; see _bus_outgoing
         slot = bus.slot_of.get(ip)
         bus.detach(ip)
         if slot is not None:
@@ -8006,6 +8362,12 @@ class SceneEngine:
             bus.write_seg(slot, seg, col)
 
     def _bus_outgoing(self, ip, seg, on):
+        # Written once per segment per frame by _set_slot, and its value changes only when a
+        # crossfade rollout starts or ends — i.e. essentially never, relative to how often it
+        # is set. Cheap dict compare in place of a ctypes store.
+        if self._bus_outg_last.get((ip, seg)) == on:
+            return
+        self._bus_outg_last[(ip, seg)] = on
         bus = self._strip_bus
         if bus is None:
             return
@@ -8237,6 +8599,7 @@ class SceneEngine:
         DEATH_LIMIT = 3           # this many inside the window = it isn't going to work
         pressure = 0              # consecutive checks the box has looked like it's going under
         while not self._strip_worker_stop.is_set():
+            _loop_cpu("wkwatch")
             self._strip_worker_stop.wait(2.0)
             if self._strip_worker_stop.is_set():
                 return
@@ -8459,6 +8822,7 @@ class SceneEngine:
         misses = {}
         bridge_razer_last = {}
         while not self._strip_watch_stop.is_set():
+            _loop_cpu("stripwatch")
             self._strip_watch_stop.wait(self.STRIP_WATCH_S)
             try:
                 now = time.monotonic()
@@ -8530,6 +8894,7 @@ class SceneEngine:
         satisfy their device's delay. Nothing queues here at all unless a device's delay has been
         explicitly calibrated above 0 in the Devices menu."""
         while not self._delay_flush_stop.is_set():
+            _loop_cpu("bulbdelay")
             try:
                 now = time.monotonic()
                 for dev, dq in list(self._bulb_delay_buf.items()):
@@ -8572,6 +8937,7 @@ class SceneEngine:
 
         A transient exception must never kill it — same pattern as _tapchase_loop."""
         while not self._idle_reassert_stop.is_set():
+            _loop_cpu("idlereassert")
             try:
                 if self.real and not self._mapping_active:
                     strip_ips = {self.light_map[i] for i in self._strip_indices
@@ -9494,6 +9860,7 @@ class SceneEngine:
         """Companion to _apply_strip_pulse: applies each queued strip blend/cap once it's old
         enough to satisfy the strips' output delay. Idle (and empty) whenever no strip is mapped."""
         while not self._pulse_q_stop.is_set():
+            _loop_cpu("pulsedelay")
             try:
                 now = time.monotonic()
                 due = []
@@ -10472,6 +10839,10 @@ class SceneEngine:
         self._strip_seg_outgoing = set()
         if self._strip_bus is not None:
             self._strip_bus.clear_outgoing()
+            # clear_outgoing() zeroes the shared array behind _bus_outgoing's back, so its
+            # dedupe cache has to be dropped with it or every segment that was flagged outgoing
+            # would be remembered as still flagged and never re-pushed.
+            self._bus_outg_last.clear()
         self._instant = instant   # hold/preview → scenes skip their entry roll-out
         # Leaving Strobe: drop the per-bulb rate cap so the incoming scene's first frame lands at
         # once. Strobe is the only scene that ends its every half-period with a FORCED full-fleet
@@ -11313,6 +11684,7 @@ class SceneEngine:
         A transient exception must never kill it (would silently freeze auto), so the
         body is guarded and the loop keeps ticking."""
         while True:
+            _loop_cpu("auto")
             try:
                 if self.auto_on:
                     bi = self._beat_index(max(0.05, self.tap.beat_seconds))
@@ -11537,6 +11909,7 @@ class SceneEngine:
         beat-locked scene uses, so taps land in sync with tap tempo (and any live tempo change)
         rather than drifting within a poll window. A transient exception must never kill it."""
         while True:
+            _loop_cpu("tapchase")
             try:
                 if self._tapchase_active:
                     beat_s = max(0.05, self.tap.beat_seconds)
@@ -15259,6 +15632,7 @@ class SceneEngine:
 
         def _monitor():
             while True:
+                _loop_cpu("monitor")
                 time.sleep(30)
                 # _sim_devices: probing 10.99.0.x would just mark every simulated light offline.
                 if (not self.light_map or self._simulated or self._mapping_active
@@ -15378,6 +15752,7 @@ class SceneEngine:
             # swing the displayed level. iwinfo reads the existing association
             # list — no extra 2.4 GHz traffic.
             while True:
+                _loop_cpu("sigmon")
                 time.sleep(self.SIGNAL_SAMPLE_S)
                 self._stall_check()       # catch a dead/wedged scene loop and auto-restart
                 self._highlight_check()   # release a stranded hold (dropped release POST)
@@ -15415,6 +15790,7 @@ class SceneEngine:
             TX behaviour to the bulb's link health for post-mortem correlation."""
             prev_tx, prev_t = {}, time.monotonic()
             while True:
+                _loop_cpu("diagsample")
                 time.sleep(DIAG_SAMPLE_S)
                 try:
                     if self._simulated or not self.light_map:
@@ -15849,7 +16225,29 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # UI (dev/debug tool only), so gating it can't brick a live show.
                 if not _check_deploy_auth(self):
                     self.send_response(401); self.end_headers(); return
-                if "net=1" in self.path:
+                if "stack=1" in self.path:
+                    # The scene loop's time pie chart, sampled rather than counted. Two reads
+                    # differenced scope it to a window; it never self-resets.
+                    #
+                    # Asking for it STARTS it. This endpoint is auth-gated and dev-only, and the
+                    # alternative is editing the router's init.d command line — i.e. a config
+                    # change to the boot path of a live show, left behind for someone to find
+                    # later — to run a diagnostic that should outlive nothing. The sampler is
+                    # one 50Hz thread; stopping it is a restart, which a deploy does anyway.
+                    if "stack=off" not in self.path:
+                        _stack_sampler_start()
+                    if "reset=1" in self.path:
+                        # Scope a measurement to one window without differencing two reads.
+                        _STACK_SAMPLES.clear()
+                    try:
+                        _top = int(_qs_one(self.path, "top") or 30)
+                    except ValueError:
+                        _top = 30
+                    self._json({"on": _STACK_SAMPLER_ON, "hz": _STACK_SAMPLE_HZ,
+                                "phase": dict(_PHASE),
+                                "stack": _stack_sample_report(
+                                    max(1, min(500, _top)), _qs_one(self.path, "root"))})
+                elif "net=1" in self.path:
                     # Router ground truth: who's really on the AP (leases/ARP/assoclist).
                     self._json(_net_snapshot())
                 elif "file=1" in self.path:
@@ -16570,7 +16968,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 fname = ''
                 if '?f=' in self.path:
                     fname = self.path.split('?f=', 1)[1].split('&')[0]
-                ALLOWED = {'stage_lighting.py', 'ui/index.html'}
+                # strip_worker.py was missing here from the day it was split out, which made
+                # the worker half of the program the only part of it that could not be shipped
+                # over HTTP at all — it had to go by scp, i.e. by a path with none of this
+                # route's auth, size cap or restart handling.
+                ALLOWED = {'stage_lighting.py', 'strip_worker.py', 'ui/index.html'}
                 if fname not in ALLOWED:
                     self.send_response(400); self.end_headers(); return
                 content_length = int(self.headers.get('Content-Length', 0))
@@ -16581,7 +16983,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(body)
                 self._json({'ok': True, 'file': fname, 'bytes': len(body)})
-                if fname == 'stage_lighting.py':
+                # strip_worker.py restarts too: a worker only reads it when it is spawned, so
+                # a push with no restart leaves the running workers on the old code with no
+                # sign that anything is out of step — and the bus layout is shared between the
+                # two, which is the one kind of skew that paints the wrong strip the wrong
+                # colour instead of raising.
+                if fname in ('stage_lighting.py', 'strip_worker.py'):
                     def _restart():
                         time.sleep(1.5)
                         # The audio capture subsystem runs in its OWN OS process (see
@@ -16768,6 +17175,11 @@ def main():
                          "core, so this is what lets the router's other cores carry the "
                          "per-segment slew and packet build. 0 (default) keeps the original "
                          "single-process path.")
+    ap.add_argument("--stack-sample", action="store_true",
+                    help="Run the scene-thread stack sampler (see _stack_sampler_loop) and "
+                         "serve its tally at GET /diag?stack=1. A bring-up diagnostic: it is "
+                         "the unbiased replacement for cProfile on the render path, which was "
+                         "measured lying about it. Off by default — do not leave it on.")
     args = ap.parse_args()
 
     if args.discover:
@@ -16800,6 +17212,10 @@ def main():
                   sev=(3 if _le.get("oom") else 1), gap=0)
     except Exception as _e:
         print(f"[selfheal] non-fatal init error, continuing: {_e}")
+
+    if args.stack_sample or os.environ.get("STAGE_STACK_SAMPLE") == "1":
+        _stack_sampler_start()
+        print("[diag] scene stack sampler on (%gHz) — GET /diag?stack=1" % _STACK_SAMPLE_HZ)
 
     virtual = VirtualDriver(n=args.lights)
     tap = TapTempo()

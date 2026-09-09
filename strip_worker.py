@@ -454,6 +454,14 @@ _LAYOUT = (
     ("ctl", ctypes.c_double, STRIP_MAX_DEVICES * _STRIP_CTL_N),
     ("stats", ctypes.c_double, STRIP_MAX_WORKERS * _STRIP_STAT_N),
     ("segn", ctypes.c_int, STRIP_MAX_DEVICES),
+    # RESERVED, deliberately kept. This was a per-slot change counter bumped by write_seg /
+    # write_all — 60 ctypes increments per frame at the current rig size, 1500 at the 100x15
+    # target — and nothing ever read it: the worker re-reads bus.read(slot, n) unconditionally
+    # on every one of its own 40Hz ticks and decides about sending downstream, in
+    # StripDriver.frame's dirty check. The increments are gone; the FIELD stays, because every
+    # array after it is addressed by a running offset computed from this table and both
+    # processes index the same bytes — dropping it would silently shift `frame` and `outg`
+    # under any worker running an older build.
     ("gen", ctypes.c_int, STRIP_MAX_DEVICES),
     ("frame", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS * 3),
     ("outg", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
@@ -551,13 +559,11 @@ class StripBus:
         self.frame[o] = col[0] & 255
         self.frame[o + 1] = col[1] & 255
         self.frame[o + 2] = col[2] & 255
-        self.gen[slot] += 1
 
     def write_all(self, slot, col, n):
         o = slot * STRIP_MAX_SEGS * 3
         r, g, b = col[0] & 255, col[1] & 255, col[2] & 255
         self.frame[o:o + n * 3] = bytes((r, g, b)) * n
-        self.gen[slot] += 1
 
     def read(self, slot, n):
         o = slot * STRIP_MAX_SEGS * 3
