@@ -8212,10 +8212,16 @@ class SceneEngine:
         the same _last_frame_t the stall watchdog uses, so a scene thread that has wedged (frames
         stopped but the scene still "current") also gets the stage repainted rather than frozen.
 
+        Suppressed while Map is open, for the same reason the strip re-arm probe is (see
+        _strip_rearm_loop): mapping drives bulbs with its own direct UDP sends that deliberately
+        bypass the normal write path, so re-pushing the scene's color underneath an identify
+        blink would fight the operator for control of the very bulb they are trying to find.
+
         A transient exception must never kill it — same pattern as _tapchase_loop."""
         while not self._idle_reassert_stop.is_set():
             try:
-                if self.real and (time.monotonic() - self._last_frame_t) >= self.IDLE_REASSERT_S:
+                if (self.real and not self._mapping_active
+                        and (time.monotonic() - self._last_frame_t) >= self.IDLE_REASSERT_S):
                     strip_ips = {self.light_map[i] for i in self._strip_indices
                                  if i < len(self.light_map) and self.light_map[i] is not None}
                     self.real.reassert_idle(skip_ips=strip_ips)

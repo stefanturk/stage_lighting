@@ -108,6 +108,7 @@ def main():
         eng.real = drv
         eng.light_map = [BULB, STRIP]
         eng._strip_indices = {1}
+        eng._mapping_active = False
         eng._idle_reassert_stop = sl.threading.Event()
         eng.IDLE_REASSERT_S = 0.15
         eng._last_frame_t = time.monotonic()
@@ -125,6 +126,17 @@ def main():
         time.sleep(0.45)
         healed = wire.count(BULB) - n
         check("a static stage IS re-asserted, repeatedly", healed >= 2, "%d packets" % healed)
+        # Map drives bulbs with its own direct UDP sends; re-pushing the scene colour underneath
+        # an identify blink would fight the operator for the bulb they are trying to find.
+        eng._mapping_active = True
+        n = wire.count(BULB)
+        time.sleep(0.45)
+        check("nothing is re-asserted while Map is open", wire.count(BULB) == n,
+              "%d packets during mapping" % (wire.count(BULB) - n))
+        eng._mapping_active = False
+        time.sleep(0.35)
+        check("...and it resumes once Map closes", wire.count(BULB) > n)
+
         eng._idle_reassert_stop.set()
         t.join(timeout=1.0)
         check("the loop stops when asked", not t.is_alive())
