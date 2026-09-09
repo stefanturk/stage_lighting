@@ -47,6 +47,9 @@ class _Proc(object):
     def start(self):
         self.alive = True
 
+    def terminate(self):
+        self.alive = False
+
 
 def _detector():
     det = sl.AudioTempoDetector.__new__(sl.AudioTempoDetector)
@@ -126,6 +129,22 @@ def main():
                   "restarts immediately again after a quiet window")
         finally:
             sl.time.time = real_time
+
+        print("the deploy path")
+        # A child that was already dead when the deploy fired must still be reaped: os.execv
+        # keeps this PID, so nothing in the new image will ever wait on it, and the zombie is
+        # permanent. This is the OOM case — the state the box is in when a deploy is most
+        # likely to be someone rescuing it.
+        det = _detector()
+        dead = det._proc          # already dead (alive=False), the OOM case
+        det.terminate_child()
+        check("a child that died BEFORE the deploy is still reaped", dead.joined == 1,
+              "join() called %d time(s)" % dead.joined)
+        det = _detector()
+        det._proc.alive = True
+        live = det._proc
+        det.terminate_child()
+        check("...and a live one is still terminated and reaped", live.joined == 1)
 
         print("the deliberate-shutdown rule still holds")
         det = _detector()

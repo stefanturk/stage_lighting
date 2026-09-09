@@ -2260,8 +2260,15 @@ class AudioTempoDetector:
         the watchdog cannot tell the difference on its own."""
         self._shutting_down = True
         proc = self._proc
-        if proc is not None and proc.is_alive():
-            proc.terminate()
+        if proc is not None:
+            if proc.is_alive():
+                proc.terminate()
+            # Join whether or not it was still alive. The is_alive() guard used to cover this
+            # join too, so a child that had ALREADY died — the OOM case, i.e. exactly the state
+            # the box is in when a deploy is most likely to be a rescue — was never reaped, and
+            # os.execv then carried its zombie into the new image forever (the PID survives
+            # execv, so nothing else will ever wait on it). Two such zombies were still on the
+            # rig after the 2026-09-08 freeze. Reaping a dead child costs nothing.
             proc.join(timeout=2.0)
 
     # ── commands, run inside the capture process (see _AudioCaptureWorker._run_commands) ──────
