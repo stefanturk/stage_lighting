@@ -4231,16 +4231,54 @@ def _diag_tx_fail(ip, kind, reason):
 # None in a worker, where there is no ring to record into.
 sw.tx_fail_hook = _diag_tx_fail
 
+_DIAG_Q = deque(maxlen=2000)   # oldest lines drop rather than let a stall grow unbounded
+_DIAG_Q_EV = threading.Event()
+_DIAG_Q_STARTED = [False]
+DIAG_FLUSH_S = 0.25            # at most this much forensics is at risk on a hard kill
+
+
 def _diag_write(line):
-    """Append one line to the on-disk forensic log; rotate at the cap; never raises."""
-    try:
-        if DIAG_LOG.exists() and DIAG_LOG.stat().st_size > DIAG_MAX_BYTES:
-            tail = DIAG_LOG.read_bytes()[-(DIAG_MAX_BYTES // 2):]
-            DIAG_LOG.write_bytes(tail)
-        with open(DIAG_LOG, "a") as f:
-            f.write(line + "\n")
-    except OSError:
-        pass
+    """Queue one line for the on-disk forensic log. A writer thread does the flash I/O.
+
+    This used to stat + open + append + close inline, on the caller's thread. That put a
+    synchronous flash write in the middle of the scene lock: profiled across 40 scene switches in
+    the simulator it was 0.013s of the 0.048s remaining build time — 27%, and that is on an SSD.
+    The router writes to flash on a MIPS core, where the same call is proportionally far more
+    expensive, so the caller was paying an unbounded I/O wait to describe what it had just done.
+
+    Batching also cuts the flash wear the _diag_record docstring already worries about: a burst of
+    records becomes one append instead of one per line. The trade is that a hard kill (the OOM
+    killer, a power cut) loses at most DIAG_FLUSH_S of log — the ring in /diag and crash.log are
+    unaffected, and neither was ever this path.
+
+    The rolling cap is checked once per batch rather than once per line, so the file can now sit
+    up to one batch (bounded by the queue's maxlen, ~240KB against a 2MB cap) over it before the
+    next rotation trims it. It was never an exact cap — it always appended one line past."""
+    _DIAG_Q.append(line)
+    _DIAG_Q_EV.set()
+    if not _DIAG_Q_STARTED[0]:
+        _DIAG_Q_STARTED[0] = True
+        threading.Thread(target=_diag_writer_loop, daemon=True).start()
+
+
+def _diag_writer_loop():
+    """Drain _DIAG_Q to disk in batches; rotate at the cap; never raises."""
+    while True:
+        _DIAG_Q_EV.wait(DIAG_FLUSH_S)
+        _DIAG_Q_EV.clear()
+        batch = []
+        while _DIAG_Q:
+            batch.append(_DIAG_Q.popleft())
+        if not batch:
+            continue
+        try:
+            if DIAG_LOG.exists() and DIAG_LOG.stat().st_size > DIAG_MAX_BYTES:
+                tail = DIAG_LOG.read_bytes()[-(DIAG_MAX_BYTES // 2):]
+                DIAG_LOG.write_bytes(tail)
+            with open(DIAG_LOG, "a") as f:
+                f.write("\n".join(batch) + "\n")
+        except OSError:
+            pass
 
 def _diag_record(kind, text, data=None, to_disk=True):
     """Push a structured entry to the /diag ring AND the on-disk log (durable backup
@@ -10313,9 +10351,9 @@ class SceneEngine:
             # the previous scene's last frame (colorful, not dark) instead of going dark. The
             # alias is gone now — one name per scene — but the hazard is structural, so a name
             # added above without a branch here fails the same silent way.
-            self._set_all_reliable(0, 0, 0, on=False)
+            self._set_all_reliable(0, 0, 0, on=False, blocking=False)  # holds _scene_lock
         elif name == "all":
-            self._set_all_reliable(r, g, b)
+            self._set_all_reliable(r, g, b, blocking=False)             # holds _scene_lock
             def _all_thread():
                 while not self._tls.stop.is_set() and self._is_current():
                     self._repaint_or_sweep(list(range(self._n())),
@@ -11850,12 +11888,36 @@ class SceneEngine:
                 spread = 0.12 if (force and len(self.light_map) > 40) else 0.0
                 self.real.set_all(rr, rg, rb, ron, force=force, spread_s=spread)
 
-    def _set_all_reliable(self, r, g, b, on=True):
+    RESEND_GAP_S = 0.015
+
+    def _set_all_reliable(self, r, g, b, on=True, blocking=True):
         """Send twice with a short gap — for commands where a missed packet is visible.
-        force=True bypasses dirty-tracking so the redundant resend actually goes out."""
+        force=True bypasses dirty-tracking so the redundant resend actually goes out.
+
+        The gap matters (two packets back to back can be lost to the same collision), but WAITING
+        for it does not. `blocking=False` schedules the resend instead of sleeping through it, for
+        the callers that hold self._scene_lock: profiled across 40 switches in the simulator, this
+        one sleep was 0.101s of the 0.147s total — 69% of all scene-switch build time, spent doing
+        nothing, with the lock held and the stage mid-change.
+
+        Strobe keeps the blocking form: it runs on its own scene thread, where the gap is part of
+        its timing rather than a stall, and at speed it would otherwise spawn timers continuously.
+
+        The scheduled resend is dropped if another scene switch has happened in the meantime —
+        otherwise a fast double-switch could let the first scene's Off land 15ms into the second."""
         self._set_all(r, g, b, on, force=True)
-        time.sleep(0.015)
-        self._set_all(r, g, b, on, force=True)
+        if blocking:
+            time.sleep(self.RESEND_GAP_S)
+            self._set_all(r, g, b, on, force=True)
+            return
+        gen = self._gen
+
+        def _resend():
+            if self._gen == gen:
+                self._set_all(r, g, b, on, force=True)
+        t = threading.Timer(self.RESEND_GAP_S, _resend)
+        t.daemon = True
+        t.start()
 
     JOIN_COURTESY_S = 0.01
     """How long a scene switch will wait for the thread it is replacing. Short on purpose: a
