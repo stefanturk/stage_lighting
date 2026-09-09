@@ -3941,12 +3941,35 @@ class GoveeDriver:
         peaks late and skip decay steps, which reads as an on/off strobe for the whole decay
         window. `final=True` (a ramp's last step, hard mode's edges) forces past the caps so the
         peak/true-color restore is always guaranteed to land."""
+        self._reassert(force=final, min_delta=0 if final else self.NUDGE_MIN_DELTA)
+
+    def reassert_idle(self, skip_ips=()):
+        """Re-send every bulb's true target, forced past both the dirty check and the rate cap.
+
+        The heal for a bulb that missed a write with no frame coming to correct it. Dirty-tracking
+        assumes a sent packet arrived: once self._last says a bulb is black, nothing more is sent
+        for as long as the stage stays black — so a bulb that was off the air (or simply dropped
+        the packet) during the transition holds its old color indefinitely. That is not a
+        millisecond race; a static scene sends NOTHING, so the window is however long the scene
+        lasts. Observed 2026-09-08 as two bulbs stuck green through 32 minutes of a silent Off,
+        with the engine and the driver both certain the whole rig was black.
+
+        KEEPALIVE_S cannot cover this by itself — it is a rate limit inside _send_ip, so it only
+        heals while something is already sending. This is the caller that turns it into a
+        schedule. See SceneEngine._idle_reassert_loop for when it runs (idle only, never while a
+        scene is animating).
+
+        `skip_ips` is the strips: they are driven as razer frames by the flush loop, which has its
+        own keepalive, and a colorwc packet arriving at a strip mid-stream is one of the ways a
+        strip silently falls out of streaming mode and goes black. Bulbs only."""
+        self._reassert(force=True, min_delta=0, skip_ips=skip_ips)
+
+    def _reassert(self, force, min_delta, skip_ips=()):
         with self._lock:
             for ip, (r, g, b, on) in list(self._last_true.items()):
-                if ip not in self._ips:
+                if ip not in self._ips or ip in skip_ips:
                     continue
-                self._send_ip(ip, r, g, b, on, force=final,
-                              min_delta=0 if final else self.NUDGE_MIN_DELTA)
+                self._send_ip(ip, r, g, b, on, force=force, min_delta=min_delta)
 
 
 _discovery_lock = threading.Lock()
@@ -6353,6 +6376,9 @@ class SceneEngine:
         self._delay_flush_stop = threading.Event()
         self._delay_flush_thread = threading.Thread(target=self._bulb_delay_flush_loop, daemon=True)
         self._delay_flush_thread.start()
+        self._idle_reassert_stop = threading.Event()
+        self._idle_reassert_thread = threading.Thread(target=self._idle_reassert_loop, daemon=True)
+        self._idle_reassert_thread.start()
         # Beat Light rides that same delay line on strips — see _set_pulse_blend. Blend/cap
         # changes destined for self.strips queue here and land _pulse_strip_lag seconds late,
         # so the flash hits at the same instant as the scene color it's flashing.
@@ -8154,6 +8180,36 @@ class SceneEngine:
             except Exception:
                 pass
             self._delay_flush_stop.wait(0.03)
+
+    IDLE_REASSERT_S = 4.0   # no bulb write for this long -> re-push the whole fleet's true color
+
+    def _idle_reassert_loop(self):
+        """Repaint the stage from the driver's own record whenever nothing else is painting it.
+
+        Every animating scene heals a dropped packet for free, because another frame is always
+        coming. A STATIC scene — Off, All, a held solid — sends one write per bulb and then goes
+        quiet indefinitely, and dirty-tracking guarantees it stays quiet. So the only bulb writes
+        with no retry behind them are the ones at a scene transition, which is exactly when a bulb
+        that is briefly off the air (Govee bulbs do drop and rejoin on their own) misses one and
+        keeps its old color until the operator happens to change scenes.
+
+        This closes that by making "nothing has been sent lately" the trigger rather than a
+        transition: after IDLE_REASSERT_S of silence, re-push every bulb's true target forced, and
+        keep doing it. ~10 packets every 4s on this rig, and only while the stage is static — an
+        animating scene keeps _last_frame_t fresh and this never fires. Deliberately driven off
+        the same _last_frame_t the stall watchdog uses, so a scene thread that has wedged (frames
+        stopped but the scene still "current") also gets the stage repainted rather than frozen.
+
+        A transient exception must never kill it — same pattern as _tapchase_loop."""
+        while not self._idle_reassert_stop.is_set():
+            try:
+                if self.real and (time.monotonic() - self._last_frame_t) >= self.IDLE_REASSERT_S:
+                    strip_ips = {self.light_map[i] for i in self._strip_indices
+                                 if i < len(self.light_map) and self.light_map[i] is not None}
+                    self.real.reassert_idle(skip_ips=strip_ips)
+            except Exception as e:
+                _crash_log(f"idle_reassert tick error (continuing): {e!r}")
+            self._idle_reassert_stop.wait(self.IDLE_REASSERT_S)
 
     def _set_slot(self, slot, r, g, b, on=True, force=False, raw=False):
         """Paint ONE render slot (slot space). A flood slot delegates to _set_light (byte-for-byte —
