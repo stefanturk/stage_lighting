@@ -4136,6 +4136,12 @@ STRIP_WORKER_PRESSURE_TICKS = 5   # consecutive 2s watchdog checks, so ~10s of s
 # check passed and the box died twenty minutes later.
 STRIP_WORKER_MEM_PER_PROC_MB = 5.0
 
+# How much free swap counts toward the startup check — see _spawn_headroom_mb for why it is
+# discounted and capped rather than added straight on. The router carries 48MB of zram as of
+# 2026-09-09; the cap is sized so swap can pay for the workers themselves and nothing more.
+STRIP_WORKER_SWAP_CREDIT_FRAC   = 0.5
+STRIP_WORKER_SWAP_CREDIT_MAX_MB = 8.0
+
 # Where the shared frame mapping lives. /tmp is tmpfs on the router — RAM-backed, so this is
 # never a flash write — and an ordinary file elsewhere, which works identically for the sim and
 # the tests. The pid keeps two instances (a restart overlapping its predecessor) from adopting
@@ -5141,6 +5147,50 @@ def _mem_available_kb():
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+def _swap_free_kb():
+    """/proc/meminfo's SwapFree. Zero on a box with no swap, None if unreadable.
+
+    Added 2026-09-09 when zram was enabled on the router (48MB, lz4). Everything memory-related
+    in this file was written for a SWAPLESS box and several comments say so explicitly — this is
+    the one number that changes that assumption, so it is read separately rather than folded
+    into MemAvailable, which deliberately does not count it."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("SwapFree:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+def _spawn_headroom_mb():
+    """Memory available to start a strip worker into, in MB, or None if /proc is unreadable.
+
+    MemAvailable plus a DISCOUNTED, CAPPED credit for free swap. Both qualifiers matter:
+
+    Discounted, because swap is not RAM. A page that lands in zram costs a decompress the next
+    time it is touched, and the 40Hz flush loop cannot pay that on hot state. What free swap
+    genuinely buys is protection against the box *dying* — the OOM killer has somewhere to go —
+    which is precisely the risk this check exists to manage. Frame rate is the runtime guard's
+    problem, not this one's.
+
+    Capped, so that swap can cover the workers' own cost but never stand in for the base floor.
+    A box at 3MB MemAvailable is thrashing no matter how much zram is free, and must still be
+    refused; without the cap, 46MB of free swap would wave it through.
+
+    Before this existed the check read a healthy rig at ~15MB available as unable to afford two
+    workers (it wants 16MB), and fell back to the in-process flush loop at ~20Hz — slower than
+    the single worker it was replacing. Measured 2026-09-09: w2 holds 39-40Hz where w1 holds
+    31-39 and w3 only manages 14-24."""
+    mem_kb = _mem_available_kb()
+    if mem_kb is None:
+        return None
+    mem_mb = mem_kb / 1024.0
+    swap_kb = _swap_free_kb() or 0
+    credit = min(swap_kb / 1024.0 * STRIP_WORKER_SWAP_CREDIT_FRAC,
+                 STRIP_WORKER_SWAP_CREDIT_MAX_MB)
+    return mem_mb + credit
 
 def _stage_lighting_process_count():
     """(main_processes, strip_workers, zombies) actually running, counted from /proc.
@@ -16747,13 +16797,13 @@ def main():
         # the audio child coming up, and — if a previous instance was killed rather than exited
         # — possibly its orphans). The live w1 attempt died in exactly this window. So check the
         # room BEFORE spawning, and come up on the in-process path if it isn't there.
-        _mem_kb = _mem_available_kb()
+        _head_mb = _spawn_headroom_mb()
         _need_mb = STRIP_WORKER_MEM_FLOOR_MB + STRIP_WORKER_MEM_PER_PROC_MB * args.strip_workers
-        if _mem_kb is not None and (_mem_kb / 1024.0) < _need_mb:
-            print("[Strips] only %.1fMB available, need %.1fMB for %d worker(s) — staying on "
-                  "the in-process flush loop" % (_mem_kb / 1024.0, _need_mb, args.strip_workers))
-            _crash_log("strip workers not started: %.1fMB available < %.1fMB needed"
-                       % (_mem_kb / 1024.0, _need_mb))
+        if _head_mb is not None and _head_mb < _need_mb:
+            print("[Strips] only %.1fMB headroom, need %.1fMB for %d worker(s) — staying on "
+                  "the in-process flush loop" % (_head_mb, _need_mb, args.strip_workers))
+            _crash_log("strip workers not started: %.1fMB headroom < %.1fMB needed"
+                       % (_head_mb, _need_mb))
             args.strip_workers = 0
     if args.strip_workers > 0:
         try:
