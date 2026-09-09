@@ -8209,6 +8209,8 @@ class SceneEngine:
         bypass this entirely (by design — a disabled row still has to be usable for calibration)."""
         if index in self._disabled_row_indices or index in self._disabled_sku_indices:
             return
+        if self._stale_writer():
+            return          # a superseded scene's frame — see _stale_writer
         delay = self._dev_delay.get(index, 0.0)
         if delay <= 0:
             self.real.set_light(index, r, g, b, on, force=force)
@@ -8281,6 +8283,8 @@ class SceneEngine:
         color EXACTLY (bypasses the brightness window) — the location rest floor is authored raw,
         same as _set_raw does for bulbs; only strip segments honor it (floods go through _set_raw)."""
         my_gen = getattr(self._tls, 'gen', -1)
+        if self._stale_writer():
+            return          # a superseded scene's frame — see _stale_writer
         dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
         # Strip-segment gate exemption (see SCENE_ROLLOUT's gate_strips / _gateable_slots): most
         # scenes' strip animation is independent/continuous by design and was never meant to wait
@@ -10063,8 +10067,13 @@ class SceneEngine:
             t_done = time.monotonic()
         # Ring-only switch timing forensics: how long a button press actually spends waiting
         # for the scene lock vs inside the switch itself (joins, entry setup, first sends).
+        # stop= is the half spent shutting the OLD scene down (thread join); the remainder is
+        # building the new one. See _set_scene_locked's _switch_stop_ms stamp.
+        _switch_ms = 1000 * (t_done - t_lock)
+        _stop_ms = getattr(self, "_switch_stop_ms", 0.0)
         _diag_record("SCENE-T", f"{name} lock={1000*(t_lock-t_req):.0f}ms "
-                                f"switch={1000*(t_done-t_lock):.0f}ms ({reason})",
+                                f"switch={_switch_ms:.0f}ms "
+                                f"(stop={_stop_ms:.0f} build={_switch_ms-_stop_ms:.0f}) ({reason})",
                      to_disk=False)
         # Same numbers onto the session timeline. The series always gets the cost; only a
         # genuinely slow switch earns an event, so a normal set doesn't crowd out the drops.
@@ -10074,6 +10083,8 @@ class SceneEngine:
             _tm_event("SCENE-SLOW", f"{name} took {total_ms:.0f}ms ({reason})", sev=1, gap=0)
 
     def _set_scene_locked(self, name, instant=False, reason="?"):
+        t_switch0 = time.monotonic()
+        self._switch_stop_ms = 0.0
         # Refuse rather than freeze. Every caller funnels through here, so this catches an HTTP
         # request, a typo in AUTO_SCENES and a stale persisted name alike — and leaves the stage
         # on whatever it was already showing, which is always a better outcome than a dead scene.
@@ -10146,6 +10157,11 @@ class SceneEngine:
             self._handoff_gen = self._gen + 1   # the incoming gen _start() is about to create
         else:
             self._kill()
+        # Phase stamp for SCENE-T: how much of a switch is spent STOPPING the old scene (a
+        # thread join, i.e. waiting to be scheduled) versus building the new one. On the rig a
+        # switch costs 32-490ms while the identical code costs 0-2ms in the simulator, so the
+        # cost is wall time, not work — this is the split that says which half to attack.
+        self._switch_stop_ms = 1000 * (time.monotonic() - t_switch0)
         self._reveal_claimed = set()
         self._reveal_claimed_at = {}
         self._strip_seg_outgoing = set()
@@ -11841,14 +11857,29 @@ class SceneEngine:
         time.sleep(0.015)
         self._set_all(r, g, b, on, force=True)
 
+    JOIN_COURTESY_S = 0.01
+    """How long a scene switch will wait for the thread it is replacing. Short on purpose: a
+    thread parked at its stop-event wait exits well inside this, and one mid-frame is not worth
+    waiting for now that _stale_writer() makes its remaining writes no-ops."""
+
     def _kill(self):
         t = self._thread
         if t and t.is_alive():
             self._stop.set()
             t0 = time.monotonic()
-            t.join(timeout=2)
+            # Short, and no longer load-bearing: _stale_writer() silences this thread's writes
+            # the instant _start() bumps the generation, so nothing it does after this point can
+            # reach the stage. The brief join is now only a courtesy to a thread already sitting
+            # at its wait boundary (it exits in microseconds, and joining it keeps the common
+            # case tidy); one busy rendering a frame is simply left to finish into the void
+            # instead of holding the switch — and the whole stage — for 80-160ms.
+            t.join(timeout=self.JOIN_COURTESY_S)
             dt = time.monotonic() - t0
-            if dt > 0.1:
+            # 100ms was too coarse to see the thing it was measuring: on the rig every join came
+            # in UNDER it while switches still cost 32-166ms, so the line never printed and the
+            # join's real share stayed unknown. Ring-only and switches are rare, so log any join
+            # worth a millisecond.
+            if dt > 0.001:
                 _diag_record("SCENE-T", f"kill join {dt*1000:.0f}ms", to_disk=False)
         # Do not clear/reuse self._stop — _start swaps in a fresh event and bumps the
         # generation, so even a loop that didn't exit in time is now superseded and
@@ -11897,8 +11928,10 @@ class SceneEngine:
             if self._outgoing_stop is not None:
                 self._outgoing_stop.set()
             t0 = time.monotonic()
-            # Now genuinely just a safety-net join — the thread should already be exiting.
-            t.join(timeout=0.15)
+            # Same courtesy join as _kill's — see JOIN_COURTESY_S. Its writes are already
+            # silenced by _stale_writer() (the deadline above put this generation out of the
+            # crossfade window), so there is nothing left to wait for.
+            t.join(timeout=self.JOIN_COURTESY_S)
             dt = time.monotonic() - t0
             if dt > 0.1:
                 where = ""
@@ -11912,6 +11945,30 @@ class SceneEngine:
                 _diag_record("SCENE-T", f"retire join {dt*1000:.0f}ms{where}", to_disk=False)
         self._outgoing_thread = None
         self._outgoing_stop = None
+
+    def _stale_writer(self):
+        """True when the CALLING thread is an abandoned scene generation — neither the current
+        scene nor a crossfade's live outgoing one — and so must not paint the stage.
+
+        This is what lets a scene switch stop WAITING for the old thread. A switch used to join
+        the outgoing thread, and the join was load-bearing: nothing rejected a dead generation's
+        writes, so the only thing stopping the old scene's last frame from landing on top of the
+        new one was blocking until that thread finished. But a scene thread can only notice it
+        has been superseded at its next loop-top check, so the join's real cost is however long
+        the outgoing scene's CURRENT frame takes — measured on the rig at 80-160ms, with a
+        stack dump catching one thread mid-render at `_split_loop:12508`. That is most of a
+        switch: switches over 150ms all had a join over 100ms, while the cheap ones had none.
+
+        Dropping the write instead of waiting for it is the same outcome — that frame belongs to
+        a scene that no longer exists either way — reached without stalling the switch.
+
+        Threads that never captured a generation (gen -1: mapping, holds, Beat Light, the idle
+        reassert, HTTP handlers) are NOT scene generations and always pass. Only a thread that
+        once WAS a scene, and has since been superseded, is silenced."""
+        gen = getattr(self._tls, 'gen', -1)
+        if gen < 0 or gen == self._gen:
+            return False
+        return not (gen == self._outgoing_gen and time.monotonic() < self._outgoing_deadline)
 
     def _is_current(self):
         """A scene loop is current while its captured generation matches _gen, OR it's the
