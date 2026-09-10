@@ -17858,7 +17858,33 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # reach STARTED because a __main__ script is never bytecode-cached, so
                         # every start recompiles 1.13MB of source; that recompile is the window
                         # the process has been dying in.
-                        _crash_log("deploy: execv now (pid=%d)" % os.getpid())
+                        # Give the kernel a moment to actually reclaim what those children
+                        # were holding. This is not politeness: measured on the rig at 67
+                        # minutes uptime, the audio child alone held 14.9MB RSS and 16.0MB of
+                        # zram swap, with system MemAvailable down to 10.9MB. execv fired
+                        # immediately after the kill, i.e. potentially before any of that came
+                        # back, and the fresh interpreter then has to COMPILE 1.13MB of source
+                        # (a __main__ script is never bytecode-cached) which needs far more than
+                        # 10MB of peak. Deploys correlate perfectly with this: every one onto a
+                        # process running over an hour died, every one onto a process running a
+                        # few minutes survived, 7 for 7 on 2026-09-09/10.
+                        time.sleep(1.0)
+                        try:
+                            _mi = {}
+                            with open("/proc/meminfo") as _f:
+                                for _line in _f:
+                                    _k, _, _v = _line.partition(":")
+                                    _mi[_k] = _v.strip().split(" ")[0]
+                            _mem = "avail=%skB free=%skB swapfree=%skB" % (
+                                _mi.get("MemAvailable", "?"), _mi.get("MemFree", "?"),
+                                _mi.get("SwapFree", "?"))
+                        except (OSError, ValueError):
+                            _mem = "meminfo unavailable"
+                        # Logged at the moment it matters. If the next silent death shows a low
+                        # avail here and a healthy one on the deploys that survive, that closes
+                        # the question; if it does not, the memory theory is wrong and this says
+                        # so rather than letting it stand on a correlation.
+                        _crash_log("deploy: execv now (pid=%d) %s" % (os.getpid(), _mem))
                         try:
                             os.execv(sys.executable, [sys.executable] + sys.argv)
                         except OSError as e:
