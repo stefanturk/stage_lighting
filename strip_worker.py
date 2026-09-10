@@ -59,6 +59,29 @@ _STRIP_CTL_N = 4
 # heartbeat (monotonic) so the parent can tell a wedged worker from an idle one.
 _STRIP_STAT_N = 6
 
+# ── Segment recipes (Lever B) ────────────────────────────────────────────────────
+# A recipe says what a segment SHOULD BE DOING, rather than what colour it is this instant, so
+# a worker can evaluate its own 40Hz frames instead of waiting for the render loop to paint
+# every segment of every strip every frame. The render loop then writes only when a segment's
+# behaviour CHANGES.
+#
+# Modes:
+#   DESC_MODE_COLOUR (0) — no recipe; the `frame` array is authoritative. This is the
+#       pre-Lever-B behaviour and stays the default, so an un-described segment behaves
+#       exactly as it always has.
+#   DESC_MODE_SAW (1) — sawtooth brightness envelope: full at t0, falling linearly to the
+#       floor at t0+tau. The arithmetic is SceneEngine._saw_frac + _set_slot_env, ported.
+#
+# Stored struct-of-arrays rather than one interleaved block: each array is indexed
+# slot*STRIP_MAX_SEGS + (seg-1), and the hot path reads only the two or three it needs.
+#
+# t0 is a c_double and must stay one. It is an ABSOLUTE CLOCK_MONOTONIC reading, which on a
+# box that has been up a while is ~1e6 and rising; float32 carries ~7 significant digits, so a
+# c_float t0 would quantise to ~0.1s and the envelope would visibly stair-step. tau and peak
+# are bounded small values and are safe narrow.
+DESC_MODE_COLOUR = 0
+DESC_MODE_SAW = 1
+
 # Scene-entry timings. They live here because _strip_worker_slew needs them and this module
 # cannot import SceneEngine; SceneEngine takes its class attributes from these names, so there
 # is still exactly one value for each.
@@ -459,6 +482,15 @@ _LAYOUT = (
     ("gen", ctypes.c_int, STRIP_MAX_DEVICES),
     ("frame", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS * 3),
     ("outg", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
+    # Segment recipes — see DESC_MODE_* above. APPENDED, and new fields must keep being
+    # appended: every array here is addressed by a running offset summed from this table, so
+    # inserting anything above would silently shift `frame` and `outg` under a worker running
+    # an older build. ~139KB on tmpfs, taking the bus from 37KB to ~176KB.
+    ("dmode", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
+    ("dcol", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS * 3),
+    ("dpeak", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
+    ("dtau", ctypes.c_float, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
+    ("dt0", ctypes.c_double, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
 )
 
 
@@ -546,6 +578,10 @@ class StripBus:
             if slot is None:
                 return
             self.segn[slot] = 0
+            # A slot is recycled, so a stale recipe would otherwise be inherited by whatever
+            # strip lands here next — the same class of bug _bus_attach's force-repaint fixed
+            # for the frame bytes.
+            self.clear_desc_slot(slot)
             self._free.append(slot)
 
     def write_seg(self, slot, seg, col):
@@ -586,6 +622,47 @@ class StripBus:
 
     def clear_outgoing(self):
         self.outg[:] = bytes(len(self.outg))
+
+    # ── segment recipes ─────────────────────────────────────────────────────
+    def write_desc(self, slot, seg, col, t0, tau, peak=1.0):
+        """Describe one segment as a sawtooth envelope (see DESC_MODE_SAW).
+
+        `col` is the segment's colour at FULL freshness — the worker authors the value down
+        the envelope from there, so this is written once per behaviour change rather than once
+        per frame. peak is 0..1 and quantises to 1/255, which is finer than the 8-bit output
+        it ends up driving."""
+        i = slot * STRIP_MAX_SEGS + (seg - 1)
+        o = i * 3
+        self.dcol[o] = col[0] & 255
+        self.dcol[o + 1] = col[1] & 255
+        self.dcol[o + 2] = col[2] & 255
+        self.dt0[i] = float(t0)
+        self.dtau[i] = float(tau)
+        p = int(round(peak * 255.0))
+        self.dpeak[i] = 0 if p < 0 else (255 if p > 255 else p)
+        # Mode LAST: it is the flag the worker gates on, so every field it will read is
+        # already in place by the time the recipe becomes live. The two processes share these
+        # bytes with no lock, and this ordering is what makes that safe.
+        self.dmode[i] = DESC_MODE_SAW
+
+    def clear_desc(self, slot, seg):
+        """Drop one segment's recipe — the `frame` array becomes authoritative for it again."""
+        self.dmode[slot * STRIP_MAX_SEGS + (seg - 1)] = DESC_MODE_COLOUR
+
+    def clear_desc_slot(self, slot):
+        """Drop every recipe on one strip. Used on detach and on a scene switch, so a new
+        scene can never inherit the previous one's envelopes."""
+        o = slot * STRIP_MAX_SEGS
+        self.dmode[o:o + STRIP_MAX_SEGS] = bytes(STRIP_MAX_SEGS)
+
+    def clear_desc_all(self):
+        self.dmode[:] = bytes(len(self.dmode))
+
+    def has_desc(self, slot, n):
+        """Whether any of the first `n` segments of `slot` carries a recipe. Lets the worker
+        skip the whole envelope path for a strip that is still painted the old way."""
+        o = slot * STRIP_MAX_SEGS
+        return any(self.dmode[o:o + n])
 
     def set_pulse(self, blend, cap, bump=False):
         self.pulse[0] = blend
