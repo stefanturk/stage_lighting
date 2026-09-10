@@ -186,8 +186,15 @@ def run_scenario(host, sc, out_dir):
     print("\n=== %s (%ds) ===" % (sc["name"], sc["secs"]))
     print("    %s" % sc["why"].replace("%%", "%"))
 
-    base = _get(host, "/metrics")
+    # A cursor, NOT the history. `since` past the end of the ring returns empty series with a
+    # valid `next`, which is all this needs. A bare /metrics is the one expensive call on the
+    # server: snapshot() materialises the WHOLE ring into Python lists before decimating the
+    # output to TM_MAX_POINTS — ~48MB at a 12h ring depth, on a box with ~14MB free. Measured
+    # 2026-09-10 at 17s and 1.07MB for a ring only an hour deep. Asking for it once per scenario
+    # both risked the rig and perturbed the very CPU numbers this harness exists to measure.
+    base = _get(host, "/metrics?since=2000000000")
     since = base["next"]
+    # `?since=` still returns the full event list, so this cursor stays valid.
     n_events_before = len(base.get("events", []))
     if sc.get("scene"):
         _post(host, "/scene/" + sc["scene"])
@@ -299,7 +306,14 @@ def _guard(host, args):
     fine; this harness POSTs scenes and holds, which would seize the stage mid-set.
     """
     try:
-        m = _get(host, "/metrics", timeout=5)
+        # Same ?since= shape run_scenario uses, deliberately. sim_devices is in the payload
+        # header either way, and ?events=1 would be marginally cheaper — but the server's
+        # non-full metrics cache is keyed on TIME ONLY, not on the request shape, so an
+        # events-only body gets served to a ?since= request made inside the same 1s window and
+        # that body carries no `next`. Reproduced 2026-09-10: two differently-shaped requests a
+        # moment apart came back byte-identical. Using one shape here sidesteps it until the
+        # server-side cache key is fixed.
+        m = _get(host, "/metrics?since=2000000000", timeout=8)
     except Exception as e:
         print("Cannot reach %s: %s" % (host, e))
         return False
