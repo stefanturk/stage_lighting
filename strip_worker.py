@@ -761,7 +761,7 @@ def _bri_lut_apply(r, g, b, tbl, live_color):
     The branches left behind in the main process are the ones that need scene state:
       · current == 'off'              — the whole scene bypasses the window
       · on == False                   — a cell the scene turned off
-      · DARK_BREATHE_SCENES           — a time-varying glow, not a table entry
+      · DARK_REST_SCENES              — an off cell rests at the min floor, not a table entry
     Main only describes a segment when none of those apply (see the eligibility rule where
     recipes are written), so a described segment is always on this path.
 

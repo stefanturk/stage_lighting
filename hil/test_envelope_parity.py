@@ -44,7 +44,7 @@ def main():
         print("  %-3s %-56s %s" % ("ok" if ok else "FAIL", name, detail))
 
     eng = sl.SceneEngine(sl.VirtualDriver(4), None, sl.TapTempo())
-    eng.current = "disco"          # a real recipe scene: not 'off', not a DARK_BREATHE scene
+    eng.current = "disco"          # a real recipe scene: not 'off', not a DARK_REST scene
 
     print("the constant is shared, not copied")
     check("BRI_REF_MIN has one value", sl.SceneEngine.BRI_REF_MIN == sw.BRI_REF_MIN,
@@ -72,7 +72,7 @@ def main():
     for (bmin, bmax) in windows:
         eng.bri_min_strip, eng.bri_max_strip = bmin, bmax
         eng._bri_tbl = {}                      # force the table to rebuild for this window
-        tbl, ceiling = eng._bri_new_v_table(True)
+        tbl, ceiling, _eff_min = eng._bri_new_v_table(True)
         live = eng.live_color
         for col in colours:
             for frac in fracs:
@@ -104,7 +104,7 @@ def main():
     try:
         eng.bri_min_strip, eng.bri_max_strip = 0.0, 1.0
         eng._bri_tbl = {}
-        tbl, ceiling = eng._bri_new_v_table(True)
+        tbl, ceiling, _eff_min = eng._bri_new_v_table(True)
         bus.set_bri_table(tbl, ceiling, eng.live_color)
         got = bus.read_bri()
         check("the table crosses the bus intact", got is not None and got[1] == list(tbl))

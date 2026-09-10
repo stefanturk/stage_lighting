@@ -76,7 +76,7 @@ def main():
     cases = [
         ("the 'off' scene bypasses the brightness window",
          lambda: setattr(eng, "current", "off")),
-        ("a DARK_BREATHE scene substitutes a time-varying glow",
+        ("a DARK_REST scene substitutes a min-thumb floor for off cells",
          lambda: setattr(eng, "current", "sparkle")),
         ("a bulb/device hold is spotlighting something",
          lambda: eng._highlight.add(0)),

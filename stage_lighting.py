@@ -4517,7 +4517,8 @@ _PACE = {
 # ── Frame-phase accounting (Phase 0 of the render-split work, 2026-09-09) ────────
 #
 # This exists because cProfile LIED about this exact code path. It named _bri_apply at 24% and
-# _dark_breathe_rgb at 16%; removing essentially all of both moved scene_hz by 0.00x (6ffaf2d).
+# _dark_breathe_rgb (now _dark_rest_rgb) at 16%; removing essentially all of both moved
+# scene_hz by 0.00x (6ffaf2d).
 # Its per-call bookkeeping is charged to whatever is called most, and the scene loop makes
 # ~16.7k tiny calls per frame, so the small frequent things absorbed time they never spent.
 # DO NOT cProfile the scene loop. Everything here is built to avoid that failure in two ways:
@@ -6429,28 +6430,32 @@ class SceneEngine:
     # gaps (on=False) still go fully black. See _bri_apply(strip=True).
     STRIP_REF_MIN  = 0.01
     STRIP_MIN_GAIN = 0.50
-    # Completely-dark segments in these scenes breathe gently instead of sitting at true black
-    # (user request 2026-09) — Sparkle/Fireworks/Chase leave most segments unlit at any given
-    # instant by design, and total black there reads as dead rather than deliberate. Peaks at
-    # DARK_BREATHE_PEAK of the CURRENT brightness ceiling (not a flat 255), so it always tracks
-    # wherever the strip/bulb max thumb is set. Runs on a fixed wall-clock period, not tempo, so it
-    # still animates while unlocked/manual. See _bri_apply/_dark_breathe_rgb.
+    # Completely-dark segments in these scenes REST at the min-brightness floor instead of
+    # sitting at true black (user request 2026-09) — Sparkle/Fireworks/Chase leave most segments
+    # unlit at any given instant by design, and total black there reads as dead rather than
+    # deliberate. The rest level is the CURRENT min thumb's floor for that device type (eff_min,
+    # see _bri_new_v_table), so turning Min up genuinely lifts the dark segments and turning it
+    # to 0 puts them as dark as the rig allows. See _bri_apply/_dark_rest_rgb.
     #
-    # DARK_BREATHE_FLOOR (2026-09): this ISN'T just cosmetic. Beat Light's flash (_pulse_peak)
-    # deliberately skips pixels whose brightest channel is <=2/255 — real "off" bulbs are stored as
-    # (1,1,1), and boosting that would flash every dark bulb. Before this floor, the breathe's own
-    # cosine dipped to 0 for most of its cycle, so a dark segment only got caught by a beat flash
-    # by coincidence, whenever the breathe's own (beat-unrelated) crest happened to overlap. The
-    # floor guarantees every dark segment always sits just above that exclusion, so the EXISTING
+    # This replaced a 4-second cosine BREATHE (2026-09-10). The breathe scaled off the brightness
+    # CEILING and never looked at the min thumb at all, which is why the Min knob appeared dead
+    # while Max worked (user report) — and in Sparkle, where every segment is either full-bright
+    # or dark, that meant neither thumb could do anything. The user also asked for Sparkle's dark
+    # segments to sit still ("I want some segments to be completely off like chase") rather than
+    # pulse in unison across the whole stage on a beat-unrelated period.
+    #
+    # DARK_REST_MIN (inherited from the old DARK_BREATHE_FLOOR) ISN'T just cosmetic. Beat Light's
+    # flash (_pulse_peak) deliberately skips pixels whose brightest channel is <=2/255 — real
+    # "off" bulbs are stored as (1,1,1), and boosting that would flash every dark bulb. The floor
+    # guarantees every dark segment always sits just above that exclusion, so the EXISTING
     # per-beat pulse_blend wire transform (already correct, already active during
-    # chase/sparkle/fireworks) picks it up and flashes it in sync every time, same as any other lit
-    # pixel — no new beat-aware code needed. At DARK_BREATHE_FLOOR fraction of a typical brightness
-    # ceiling this peaks the wire channel around 7-8/255: safely above the mx<=2 cutoff, still
-    # imperceptible at rest.
-    DARK_BREATHE_SCENES = frozenset({"pulse", "sparkle", "fireworks", "chase"})
-    DARK_BREATHE_PERIOD_S = 4.0
-    DARK_BREATHE_PEAK = 0.50
-    DARK_BREATHE_FLOOR = 0.03
+    # chase/sparkle/fireworks) picks it up and flashes it in sync every time, same as any other
+    # lit pixel — no new beat-aware code needed. It matters most on STRIPS, whose eff_min at Min 0
+    # is only STRIP_REF_MIN (1%) and would otherwise fall under the cutoff. At DARK_REST_MIN
+    # fraction of a typical brightness ceiling this puts the wire channel around 7-8/255: safely
+    # above the mx<=2 cutoff, still imperceptible at rest.
+    DARK_REST_SCENES = frozenset({"pulse", "sparkle", "fireworks", "chase"})
+    DARK_REST_MIN = 0.03
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
     LOCATION_REST_MIN = 0.10
@@ -6798,9 +6803,9 @@ class SceneEngine:
         self._handoff_gen = -1          # the incoming gen a soft handoff was performed for
         # Per-frame render caches. Both exist because their contents are invariant across the
         # slots of one frame but were being recomputed per slot — together 40% of the scene
-        # loop in the 2026-09-09 profile. See _bri_new_v_table / _dark_breathe_rgb.
-        self._bri_tbl = {}              # strip(bool) -> (slider key, 256-entry table, ceiling)
-        self._breathe_cache = None      # (20ms bucket, ceiling, rgb)
+        # loop in the 2026-09-09 profile. See _bri_new_v_table / _dark_rest_rgb.
+        self._bri_tbl = {}              # strip(bool) -> (key, 256-entry table, ceiling, eff_min)
+        self._breathe_cache = None      # (20ms bucket, (ceiling, eff_min), rgb)
         self._reveal_claimed = set()    # slots the incoming scene has claimed this switch
         self._reveal_claimed_at = {}    # slot -> monotonic time of claim, for the blend window
         self._outgoing_live_color = (180, 0, 255)   # outgoing scene's frozen live_color/drift_amount
@@ -7240,13 +7245,15 @@ class SceneEngine:
         # of whatever scene is currently showing — see _beat_pulse_loop/flash_boost. Orthogonal
         # to tempo_source: works with manual tap-tempo or audio tempo, whichever is driving bpm.
         self.pulse_enabled = False
-        # Flash style: "soft" (long tail + a barely-there pre-rise before the beat), "medium"
-        # (default — eases each flash back down over the beat gap, peak capped at 3x a pixel's
-        # own brightness, see _pulse_peak), "hard" (old uncapped scale-to-255 peak, a single
-        # instant with no decay ramp at all), "reverse" (builds up across the beat gap instead of
-        # decaying from a peak, then snaps back with virtually no tail). Persisted independent of
-        # pulse_enabled so the choice survives Beat Light being toggled off/on — see
-        # _fire_pulse_flash.
+        # Flash style: "soft" (gentlest — rises to the peak across the tail of the previous beat
+        # gap and falls across the head of the next, so brightness moves for the whole beat and
+        # the onset has no snap at all), "medium" (the UI's `med` — a long, held-near-peak tail
+        # with a short partial pre-rise; this is what "soft" was before 2026-09-10, and the
+        # original medium is gone), "hard" (old uncapped scale-to-255 peak, a single instant with
+        # no decay ramp at all), "reverse" (builds up across the beat gap instead of decaying
+        # from a peak, then snaps back with virtually no tail). Every style's peak lands on the
+        # same instant — the beat itself. Persisted independent of pulse_enabled so the choice
+        # survives Beat Light being toggled off/on — see _fire_pulse_flash.
         self.pulse_style = "medium"
         # Rate multiplier on top of whatever stride _pulse_stride would otherwise return (the
         # fixed every-4th-beat fallback, or a detected snare pattern's own period) — 0.5 halves
@@ -7254,9 +7261,9 @@ class SceneEngine:
         # same confidence/lock gating. See _pulse_stride.
         self.pulse_rate = 1
         self._pulse_gen = 0   # ramp-generation token — see _fire_pulse_flash
-        # "soft" style's pre-rise claims _pulse_gen for the beat it's armed for, so the later
+        # The "soft"/"med" pre-rise claims _pulse_gen for the beat it's armed for, so the later
         # peak call knows to reuse that token instead of superseding it — see
-        # _fire_pulse_soft_rise/_fire_pulse_flash.
+        # _fire_pulse_pre_rise/_fire_pulse_flash.
         self._pulse_soft_rise_gen = 0
         self._pulse_soft_rise_bi = None
         # "reverse" style's build-up runs during the WHOLE gap leading up to the beat it's armed
@@ -9471,8 +9478,9 @@ class SceneEngine:
         what the rig did until now anyway and is by definition affordable.
 
         The two scene-level exclusions are not conservatism but correctness: 'off' bypasses the
-        brightness window entirely, and DARK_BREATHE_SCENES substitute a time-varying glow that
-        is not expressible as a table entry. Neither of the recipe scenes is in either set — see
+        brightness window entirely, and DARK_REST_SCENES substitute a min-thumb rest floor for
+        cells the scene turned off, which is not expressible as a table entry (the worker's
+        published table only carries the LIT path). Neither recipe scene is in either set — see
         hil/test_envelope_parity.py."""
         if not self.strip_recipes_enabled:
             self._desc_veto = "off"
@@ -9480,7 +9488,7 @@ class SceneEngine:
         if self._strip_bus is None:
             self._desc_veto = "no-bus"
             return False
-        if self.current == 'off' or self.current in self.DARK_BREATHE_SCENES:
+        if self.current == 'off' or self.current in self.DARK_REST_SCENES:
             self._desc_veto = "scene"
             return False
         if self._highlight or self._highlight_fade or self._highlight_segs or self._strip_roll:
@@ -9638,7 +9646,7 @@ class SceneEngine:
         key = (self.bri_min_strip, self.bri_max_strip, live)
         if key == self._desc_bri_key:
             return
-        tbl, ceiling = self._bri_new_v_table(True)
+        tbl, ceiling, _eff_min = self._bri_new_v_table(True)
         bus.set_bri_table(tbl, ceiling, live)
         self._desc_bri_key = key
 
@@ -10255,7 +10263,7 @@ class SceneEngine:
     # of our timed resends looked identical to the wire as a strobe, since neither side knew about
     # the other). blend=0 is the flash PEAK (every lit pixel snapped toward full brightness via
     # _pulse_peak, capped at pulse_cap in medium/soft mode), blend=1 is back to the scene's true
-    # color. Decay duration tracks the current beat interval (see _fire_pulse_medium) rather than
+    # color. Decay duration tracks the current beat interval (see _fire_pulse_decay) rather than
     # a fixed length — it fills almost the entire gap between beats, so a pixel only reaches its true
     # color right as the NEXT beat's peak hits, maximizing dynamic range at every tempo instead of
     # settling early and sitting flat until the next hit.
@@ -10293,20 +10301,43 @@ class SceneEngine:
     # instead of smearing into a constant on.
     PULSE_HARD_HOLD_BULB_S = 0.20
     PULSE_HARD_HOLD_BULB_MAX_FRAC = 0.4
-    # "Soft" mode: same ramp-thread mechanics as medium's decay, but fills virtually the whole
-    # beat gap (vs. medium's 0.92 margin) and eases MUCH more gently (low exponent: a
-    # 1-(1-x)**p curve gets slower/longer-held the LOWER p goes — see _fire_pulse_soft), so it
-    # stays close to peak brightness almost the whole gap and only gives way right at the very
-    # end — as long a tail as the gap between beats allows (it's still superseded the instant the
-    # NEXT beat's pre-rise claims the token, same as before, see _beat_pulse_loop).
-    PULSE_SOFT_DECAY_FRACTION = 0.995
-    PULSE_SOFT_DECAY_EXPONENT = 0.55
-    # Pre-rise: starts this far ahead of the beat, easing blend from 1.0 (true color) toward
-    # PULSE_SOFT_RISE_TARGET (not a full peak — "barely, gradual") so the flash has a dulled
-    # onset instead of medium/hard's instant snap-to-peak. Scheduled from _beat_pulse_loop (it
-    # has to start before the beat lands, so it can't live inside _fire_pulse_soft itself).
-    PULSE_SOFT_RISE_S = 0.10
-    PULSE_SOFT_RISE_TARGET = 0.75
+    # "Med" mode (the UI's `med` button, style id "medium"): what used to be the SOFT style.
+    # 2026-09-10, user request — "get rid of the current Medium level flash style algorithm. The
+    # current soft algorithm should be moved to be called Med". The old medium (instant capped
+    # peak, ease-out over 0.92 of the gap) is gone entirely.
+    #
+    # Same ramp-thread mechanics as any other decay, but it fills virtually the whole beat gap
+    # and eases MUCH more gently (low exponent: a 1-(1-x)**p curve gets slower/longer-held the
+    # LOWER p goes — see _fire_pulse_med), so it stays close to peak brightness almost the whole
+    # gap and only gives way right at the very end — as long a tail as the gap between beats
+    # allows (it's still superseded the instant the NEXT beat's pre-rise claims the token, see
+    # _beat_pulse_loop).
+    PULSE_MED_DECAY_FRACTION = 0.995
+    PULSE_MED_DECAY_EXPONENT = 0.55
+    # Med's pre-rise: starts this far ahead of the beat, easing blend from 1.0 (true color)
+    # toward PULSE_MED_RISE_TARGET (not a full peak — "barely, gradual") so the flash has a
+    # dulled onset instead of hard's instant snap-to-peak. Scheduled from _beat_pulse_loop (it
+    # has to start before the beat lands, so it can't live inside _fire_pulse_med itself).
+    PULSE_MED_RISE_S = 0.10
+    PULSE_MED_RISE_TARGET = 0.75
+    # "Soft" mode (2026-09-10, new): the gentlest of the four. Where Med snaps the last quarter
+    # of the way to peak at the beat, Soft has no snap at all — it rises ALL the way to peak
+    # across the tail of the previous gap and falls across the head of the next, so brightness is
+    # moving continuously for the whole beat and the peak still lands exactly ON the beat, the
+    # same instant as every other style. User request: "primarily be soft by having a longer
+    # intro/outro fade that basically rises and falls during the whole beat... The max brightness
+    # would be at the same spot in time as the others, but much longer fades."
+    #
+    # RISE_FRAC + DECAY_FRACTION sum to just UNDER 1.0 (0.95) so the fall's forced final restore
+    # has landed before the next beat's rise claims the token — the two halves tile the beat with
+    # a small margin rather than racing at the seam. Same reasoning as PULSE_DECAY_FRACTION's
+    # 0.92 margin, just tighter because Soft has a rise to fit in as well.
+    # RISE_TARGET 1.0 is the whole difference from Med: the rise reaches the full peak itself.
+    # EXPONENT 1.0 is a straight, unhurried fall rather than Med's held-near-peak plateau.
+    PULSE_SOFT_RISE_FRAC = 0.45      # of beat_seconds — rise window, NOT a fixed wall-clock time
+    PULSE_SOFT_RISE_TARGET = 1.0
+    PULSE_SOFT_DECAY_FRACTION = 0.50
+    PULSE_SOFT_DECAY_EXPONENT = 1.0
     # "Reverse" mode: builds UP across most of the beat gap (opposite of every other mode, which
     # decays FROM a peak) then snaps back near-instantly — reuses hard mode's snap-back mechanics
     # for that release, see _fire_pulse_reverse_build/_fire_pulse_reverse_release. FRACTION pushed
@@ -10663,11 +10694,12 @@ class SceneEngine:
         # beat fires, the newer one claims the token and the older one abandons its remaining
         # steps instead of the two racing to set pulse_blend out of order.
         #
-        # "soft" style is the one exception: its pre-rise (_fire_pulse_soft_rise, scheduled early
-        # from _beat_pulse_loop — see there) already claimed a token for THIS beat before we got
-        # here, and bumping again here would immediately supersede the rise ramp we just started.
-        # `bi` (passed only for style=="soft") lets us detect that and reuse its token instead.
-        if (self.pulse_style == "soft" and bi is not None
+        # "soft" and "med" are the exception: their pre-rise (_fire_pulse_pre_rise, scheduled
+        # early from _beat_pulse_loop — see there) already claimed a token for THIS beat before
+        # we got here, and bumping again here would immediately supersede the rise ramp we just
+        # started. `bi` (passed only for those two styles) lets us detect that and reuse its
+        # token instead.
+        if (self.pulse_style in ("soft", "medium") and bi is not None
                 and self._pulse_soft_rise_bi == bi):
             my_gen = self._pulse_soft_rise_gen
         else:
@@ -10679,7 +10711,7 @@ class SceneEngine:
         elif self.pulse_style == "soft":
             self._fire_pulse_soft(my_gen)
         else:
-            self._fire_pulse_medium(my_gen)
+            self._fire_pulse_med(my_gen)
 
     def _fire_pulse_hard(self, my_gen):
         # Hard mode: the old uncapped scale-to-255 peak, held for one instant with no decay ramp
@@ -10715,21 +10747,99 @@ class SceneEngine:
                 self.real.pulse_reassert(final=True)
         threading.Thread(target=_flash, daemon=True).start()
 
-    def _fire_pulse_medium(self, my_gen):
-        # A tempo-scaled ease-out: instant (capped) peak, then steps easing back to the true
-        # color over almost the whole beat gap (see PULSE_DECAY_* above). Each step sets the live
-        # blend on every driver, then nudges via pulse_reassert() — UNFORCED, so each driver's
-        # own dirty check / rate cap decides what actually goes on the wire (a bulb the scene
-        # just wrote, or whose post-blend bytes didn't change, gets no packet; razer strips get
-        # nothing at all mid-ramp — the 40 Hz flush loop carries the blend itself). Only the
-        # last step (blend=1.0) forces, guaranteeing every light lands back on its true color.
+    def _pulse_rise_s(self, beat_s):
+        """How far ahead of the beat this style's pre-rise starts. Med keeps a short fixed
+        window (a dulled onset on an otherwise snappy flash); Soft's window is a FRACTION of the
+        beat, because its whole point is that the rise spans a real part of the gap — a fixed
+        0.10s would be a snap at 60bpm and most of the gap at 200bpm. Returns 0 for styles with
+        no pre-rise at all."""
+        if self.pulse_style == "soft":
+            return beat_s * self.PULSE_SOFT_RISE_FRAC
+        if self.pulse_style == "medium":
+            return self.PULSE_MED_RISE_S
+        return 0.0
+
+    def _fire_pulse_pre_rise(self, bi, time_to_next):
+        """Pre-rise half of the "soft" and "med" styles, scheduled from _beat_pulse_loop
+        _pulse_rise_s() before beat `bi` lands (has to start before the beat, so it can't live in
+        the peak call, which only runs AT the beat). Eases blend from 1.0 (true color) toward
+        this style's rise target over the `time_to_next` seconds remaining. Claims _pulse_gen
+        itself so the PREVIOUS beat's tail is superseded right here, not later at this beat's
+        peak — i.e. the tail only ends when the next beat's rise comes on, per the request.
+
+        Med rises to PULSE_MED_RISE_TARGET (0.75) and covers the last quarter at the beat, which
+        still reads as a soft hit. Soft rises to PULSE_SOFT_RISE_TARGET (1.0), so the peak is
+        reached BY the rise and the beat itself introduces no discontinuity at all — that is the
+        entire difference between the two styles' onsets."""
+        self._pulse_gen += 1
+        my_gen = self._pulse_gen
+        self._pulse_soft_rise_gen = my_gen
+        self._pulse_soft_rise_bi = bi
+
+        target = (self.PULSE_SOFT_RISE_TARGET if self.pulse_style == "soft"
+                  else self.PULSE_MED_RISE_TARGET)
+        # Step count adapts to the window's real length, same rule the decay ramps use. This used
+        # to be a hardcoded n=4, which was fine for Med's 0.10s window but is visibly steppy
+        # across Soft's much longer rise (~0.22s at 120bpm and up).
+        n = max(4, min(self.PULSE_DECAY_STEPS,
+                       int(time_to_next / self.PULSE_STEP_MIN_S) + 1))
+        d = self._pulse_depth()
+        ramp = [(time_to_next * i / (n - 1),
+                 1.0 - d * (1.0 - target) * (i / (n - 1))) for i in range(n)]
+
+        def _ramp():
+            t0 = time.time()
+            for delay, blend in ramp:
+                wait = t0 + delay - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+                if not self.pulse_enabled:
+                    self._clear_strip_pulse_queue()
+                    self._strip_pulse_now(blend=1.0)
+                    self._set_pulse_blend(1.0, strips=False)
+                    if self.real is not None:
+                        self.real.pulse_reassert(final=True)
+                    self.strips.pulse_reassert(final=True)
+                    return
+                if my_gen != self._pulse_gen:
+                    return   # superseded — the beat's own peak call (or a later rise) owns it now
+                self._set_pulse_blend(blend)   # unforced — same dirty-check/rate-cap convention
+                if self.real is not None:      # as every other mid-ramp step in the file
+                    self.real.pulse_reassert(final=False)
+        threading.Thread(target=_ramp, daemon=True).start()
+
+    def _fire_pulse_soft(self, my_gen):
+        # Fall half of "soft" style. The rise (_fire_pulse_pre_rise) has already carried blend
+        # all the way to the peak by the time this runs, so this is a pure descent — no snap at
+        # the beat. PULSE_SOFT_DECAY_FRACTION leaves room for the NEXT beat's rise (the two
+        # halves tile the beat) and PULSE_SOFT_DECAY_EXPONENT 1.0 makes it a straight, unhurried
+        # fall rather than Med's held-near-peak plateau.
+        self._fire_pulse_decay(my_gen, self.PULSE_SOFT_DECAY_FRACTION,
+                               self.PULSE_SOFT_DECAY_EXPONENT)
+
+    def _fire_pulse_med(self, my_gen):
+        # Peak+decay half of "med" style (the UI's `med` button) — the pre-rise that leads into
+        # this is scheduled separately (_fire_pulse_pre_rise/_beat_pulse_loop). Tuned for a long,
+        # gentle tail: PULSE_MED_DECAY_FRACTION fills virtually the whole beat gap and
+        # PULSE_MED_DECAY_EXPONENT (well under 1) keeps it close to peak brightness almost the
+        # whole way, only dropping right at the very end.
+        self._fire_pulse_decay(my_gen, self.PULSE_MED_DECAY_FRACTION,
+                               self.PULSE_MED_DECAY_EXPONENT)
+
+    def _fire_pulse_decay(self, my_gen, fraction, exponent):
+        """The shared peak-then-ease-down ramp thread behind both "soft" and "med". `fraction`
+        is how much of the beat gap the fall occupies and `exponent` shapes it: a
+        1-(1-x)**p curve is held nearer the peak the LOWER p goes, so 0.55 plateaus and 1.0 is
+        a straight line. Factored out when the two styles were re-pointed on 2026-09-10 — they
+        had byte-identical ramp bodies differing only in these two constants."""
         beat_s = max(0.05, self.tap.beat_seconds)
-        decay_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_DECAY_FRACTION)
-        # Step count adapts so spacing stays ≥ PULSE_STEP_MIN_S (clears the bulbs' rate cap),
+        decay_s = max(self.PULSE_DECAY_MIN_S, beat_s * fraction)
+        # Step count adapts so spacing stays >= PULSE_STEP_MIN_S (clears the bulbs' rate cap),
         # capped at PULSE_DECAY_STEPS so slower tempos keep the original granularity.
         n = max(4, min(self.PULSE_DECAY_STEPS, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
-        d = self._pulse_depth()   # once per beat, never per step — see _pulse_depth
-        ramp = [(decay_s * i / (n - 1), 1.0 - d * (1.0 - i / (n - 1)) ** 2) for i in range(n)]
+        d = self._pulse_depth()
+        ramp = [(decay_s * i / (n - 1),
+                 1.0 - d * (1.0 - i / (n - 1)) ** exponent) for i in range(n)]
 
         def _ramp():
             t0 = time.time()
@@ -10757,81 +10867,6 @@ class SceneEngine:
                 # VirtualDriver needs no reassert — .state() applies pulse_blend live at read time.
         threading.Thread(target=_ramp, daemon=True).start()
 
-    def _fire_pulse_soft_rise(self, bi, time_to_next):
-        """Pre-rise half of "soft" style, scheduled from _beat_pulse_loop ~PULSE_SOFT_RISE_S
-        before beat `bi` lands (has to start before the beat, so it can't live in
-        _fire_pulse_soft, which only runs AT the beat). Eases blend from 1.0 (true color) toward
-        PULSE_SOFT_RISE_TARGET — barely, gradual, not a full peak — over the `time_to_next`
-        seconds remaining. Claims _pulse_gen itself so the PREVIOUS beat's long tail
-        (_fire_pulse_soft) is superseded right here, not later at this beat's peak — i.e. the
-        tail only ends when the next beat's rise comes on, per the request."""
-        self._pulse_gen += 1
-        my_gen = self._pulse_gen
-        self._pulse_soft_rise_gen = my_gen
-        self._pulse_soft_rise_bi = bi
-
-        n = 4
-        d = self._pulse_depth()
-        ramp = [(time_to_next * i / (n - 1),
-                 1.0 - d * (1.0 - self.PULSE_SOFT_RISE_TARGET) * (i / (n - 1))) for i in range(n)]
-
-        def _ramp():
-            t0 = time.time()
-            for delay, blend in ramp:
-                wait = t0 + delay - time.time()
-                if wait > 0:
-                    time.sleep(wait)
-                if not self.pulse_enabled:
-                    self._clear_strip_pulse_queue()
-                    self._strip_pulse_now(blend=1.0)
-                    self._set_pulse_blend(1.0, strips=False)
-                    if self.real is not None:
-                        self.real.pulse_reassert(final=True)
-                    self.strips.pulse_reassert(final=True)
-                    return
-                if my_gen != self._pulse_gen:
-                    return   # superseded — the beat's own peak call (or a later rise) owns it now
-                self._set_pulse_blend(blend)   # unforced — same dirty-check/rate-cap convention
-                if self.real is not None:      # as every other mid-ramp step in the file
-                    self.real.pulse_reassert(final=False)
-        threading.Thread(target=_ramp, daemon=True).start()
-
-    def _fire_pulse_soft(self, my_gen):
-        # Peak+decay half of "soft" style — the pre-rise that leads into this is scheduled
-        # separately (_fire_pulse_soft_rise/_beat_pulse_loop). Identical ramp-thread mechanics to
-        # _fire_pulse_medium, just tuned for a much longer, gentler tail: PULSE_SOFT_DECAY_FRACTION
-        # fills virtually the whole beat gap (vs. medium's 0.92 margin) and PULSE_SOFT_DECAY_EXPONENT
-        # (well under medium's 2) keeps it close to peak brightness almost the whole way, only
-        # dropping right at the very end.
-        beat_s = max(0.05, self.tap.beat_seconds)
-        decay_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_SOFT_DECAY_FRACTION)
-        n = max(4, min(self.PULSE_DECAY_STEPS, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
-        d = self._pulse_depth()
-        ramp = [(decay_s * i / (n - 1),
-                 1.0 - d * (1.0 - i / (n - 1)) ** self.PULSE_SOFT_DECAY_EXPONENT) for i in range(n)]
-
-        def _ramp():
-            t0 = time.time()
-            for k, (delay, blend) in enumerate(ramp):
-                wait = t0 + delay - time.time()
-                if wait > 0:
-                    time.sleep(wait)
-                if not self.pulse_enabled:
-                    self._clear_strip_pulse_queue()
-                    self._strip_pulse_now(blend=1.0)
-                    self._set_pulse_blend(1.0, strips=False)
-                    if self.real is not None:
-                        self.real.pulse_reassert(final=True)
-                    self.strips.pulse_reassert(final=True)
-                    return
-                if my_gen != self._pulse_gen:
-                    return
-                final = k == n - 1
-                self._set_pulse_blend(blend, force=final)
-                if self.real is not None:
-                    self.real.pulse_reassert(final=final)
-        threading.Thread(target=_ramp, daemon=True).start()
-
     def _fire_pulse_reverse_build(self, bi, time_to_next):
         """Build half of "reverse" style, scheduled from _beat_pulse_loop as soon as the PREVIOUS
         beat lands (so it has virtually the whole `time_to_next` gap to work with) rather than
@@ -10842,7 +10877,7 @@ class SceneEngine:
         flat at first. PULSE_REVERSE_RISE_FRACTION leaves a small margin so the peak (and the
         forced wire write that carries it) lands slightly BEFORE `bi`, not after. Reuses medium's
         safe step-thread mechanics (only the final step forces) rather than forcing every step,
-        which is the exact wire-overload mistake documented above _fire_pulse_medium's constants.
+        which is the exact wire-overload mistake documented above the PULSE_DECAY_* constants.
         Claims _pulse_gen itself so _fire_pulse_reverse_release can reuse the same token instead
         of racing it — see there."""
         self._pulse_gen += 1
@@ -11185,23 +11220,28 @@ class SceneEngine:
             # _pulse_stride's, which is stricter still.
             silent = self._pulse_fallback_active
 
-            # "soft" style's pre-rise has to start BEFORE the beat lands (see PULSE_SOFT_RISE_S),
-            # so it can't be scheduled from _fire_pulse_flash (which only runs AT the beat) — this
-            # loop already polls at 0.02s resolution and has beat_s/bi in scope, so it just checks
-            # how close the upcoming beat is (via _beat_frac, same phase reference as _beat_index)
-            # and fires the rise early once it's within the window. Only arms for beats that will
-            # actually fire (same stride/enabled/silent/scene gating as the real fire below) so
-            # a stride-skipped beat (lower confidence tiers) doesn't get a rise with no peak after it.
-            if (self.pulse_style == "soft" and self.pulse_enabled and not silent
+            # The "soft" and "med" styles' pre-rise has to start BEFORE the beat lands (see
+            # _pulse_rise_s), so it can't be scheduled from _fire_pulse_flash (which only runs AT
+            # the beat) — this loop already polls at 0.02s resolution and has beat_s/bi in scope,
+            # so it just checks how close the upcoming beat is (via _beat_frac, same phase
+            # reference as _beat_index) and fires the rise early once it's within the window.
+            # Only arms for beats that will actually fire (same stride/enabled/silent/scene gating
+            # as the real fire below) so a stride-skipped beat (lower confidence tiers) doesn't
+            # get a rise with no peak after it.
+            #
+            # Soft's window is a fraction of the beat rather than a fixed 0.10s (see
+            # _pulse_rise_s), so it can be a couple of hundred ms wide — well inside this loop's
+            # 0.02s polling resolution either way.
+            if (self.pulse_style in ("soft", "medium") and self.pulse_enabled and not silent
                     and self.current not in self.PULSE_MUTE_SCENES):
                 next_bi = bi + 1
                 stride = self._pulse_stride(audio_active)
                 if (stride and next_bi % stride == self._pulse_phase(stride)
                         and next_bi != soft_rise_armed_bi):
                     time_to_next = (1.0 - self._beat_frac(beat_s)) * beat_s
-                    if time_to_next <= self.PULSE_SOFT_RISE_S:
+                    if time_to_next <= self._pulse_rise_s(beat_s):
                         soft_rise_armed_bi = next_bi
-                        self._fire_pulse_soft_rise(next_bi, time_to_next)
+                        self._fire_pulse_pre_rise(next_bi, time_to_next)
 
             # "reverse" style's release also has to land BEFORE the beat now (PULSE_REVERSE_LEAD_S),
             # same reasoning as the soft-rise block above: the once-per-beat block below only
@@ -11276,7 +11316,8 @@ class SceneEngine:
                                 time_to_next = (nb - bi - self._beat_frac(beat_s)) * beat_s
                                 self._fire_pulse_reverse_build(nb, time_to_next)
                 elif should_fire:
-                    self._fire_pulse_flash(bi if self.pulse_style == "soft" else None)
+                    self._fire_pulse_flash(
+                        bi if self.pulse_style in ("soft", "medium") else None)
             # Deadline-based pacing (see _strip_flush_loop's identical fix, same session, for the
             # full rationale): a fixed sleep(0.02) lets each tick's own processing time add
             # directly to the period, so the real cadence drifts under load instead of holding
@@ -11826,7 +11867,10 @@ class SceneEngine:
                 front = self._front()
                 back  = self._back() or self._front()
                 HUE_SPREAD = 0.10   # base per-column hue spread; wave height adds a small extra shift
-                DIM_BASE   = 0.30   # minimum brightness fraction — sits on the 30% floor (scales with the min thumb)
+                DIM_BASE   = 0.45   # minimum brightness fraction — the wave's trough (scales with the min thumb)
+                                    # Raised 0.30 -> 0.45 on 2026-09-10 ("Ocean gets too dark"). The
+                                    # ceiling stays 1.0, so the wave keeps its shape and simply sits
+                                    # higher; only the swing narrows.
                 MAX_V      = 1.0    # ceiling — full brightness (the max fader caps it if you want less)
                 swing = MAX_V - DIM_BASE
 
@@ -11854,7 +11898,7 @@ class SceneEngine:
                 # low end is lifted before it ever reaches _bri_apply's window — troughs on a
                 # strip now bottom out around 30% instead of 1%, same as the bulb DIM_BASE floor,
                 # nothing else about the strip brightness pipeline changes (2026-07-16 request).
-                OCEAN_STRIP_MIN = 0.30
+                OCEAN_STRIP_MIN = 0.45
 
                 def _slot_v(slot, hh, dt=0.0):
                     """Brightness fraction fed to the hsv value for one slot at wave height hh.
@@ -11864,7 +11908,11 @@ class SceneEngine:
                     only the per-type floor differs."""
                     w = 0.5 + 0.5 * hh
                     if slot in strip_slots:
-                        target = OCEAN_STRIP_MIN + (1.0 - OCEAN_STRIP_MIN) * (w ** 1.4)
+                        # Gamma dropped 1.4 -> 1.0 on 2026-09-10, part of "Ocean gets too dark":
+                        # the exponent pulled the whole MIDDLE of the wave down (a wave-neutral
+                        # slot rendered at 0.56 on a strip against 0.65 on a bulb), so strips read
+                        # darker than bulbs everywhere except the crests. Linear now matches them.
+                        target = OCEAN_STRIP_MIN + (1.0 - OCEAN_STRIP_MIN) * w
                         tau = STRIP_BRI_TAU
                     else:
                         target = DIM_BASE + swing * w
@@ -12635,6 +12683,11 @@ class SceneEngine:
         """256-entry table: m (= max(r,g,b)) -> the remapped brightness `new_v`, or -1.0 for
         "this pixel goes dark". Rebuilt only when a brightness thumb actually moves.
 
+        Returns (table, ceiling, eff_min). The ceiling and the floor both ride along because
+        _bri_apply needs them for the DARK_REST_SCENES substitution (_dark_rest_rgb) and they
+        are already computed here — recomputing either per slot is exactly the per-frame cost
+        this table exists to remove.
+
         This is NOT an approximation. The old code computed v = m/255.0 from the same integer m
         and pushed it through window arithmetic that depends on nothing else, so tabulating it by
         m reproduces the identical float — see hil/test_bri_lut_parity.py, which pins every
@@ -12647,7 +12700,7 @@ class SceneEngine:
                else (self.bri_min_bulb, self.bri_max_bulb))
         hit = self._bri_tbl.get(strip)
         if hit is not None and hit[0] == key:
-            return hit[1], hit[2]
+            return hit[1], hit[2], hit[3]
         if strip:
             ceiling = self.bri_max_strip
             eff_min = self.STRIP_REF_MIN + self.STRIP_MIN_GAIN * self.bri_min_strip
@@ -12665,8 +12718,8 @@ class SceneEngine:
                 norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
                 tbl.append(eff_min + (ceiling - eff_min) * norm)
         tbl = [(-1.0 if nv <= 0.001 else nv) for nv in tbl]
-        self._bri_tbl[strip] = (key, tbl, ceiling)
-        return tbl, ceiling
+        self._bri_tbl[strip] = (key, tbl, ceiling, eff_min)
+        return tbl, ceiling, eff_min
 
     def _bri_apply(self, r, g, b, on, strip=False):
         """Remap a frame pixel's brightness (value) into the live global window
@@ -12691,19 +12744,19 @@ class SceneEngine:
         this is the identity [0.05→1.0] — today's look is unchanged until the knob moves."""
         if self.current == 'off':
             return r, g, b, on
-        # The table carries the CEILING alongside it — needed for the normal remap below and
-        # ALSO for DARK_BREATHE_SCENES' "don't go fully black" substitution, so both paths get
-        # it from one lookup instead of recomputing per slot.
-        _tbl, eff_max_ceiling = self._bri_new_v_table(strip)
+        # The table carries the CEILING and the FLOOR alongside it — needed for the normal remap
+        # below and ALSO for DARK_REST_SCENES' "don't go fully black" substitution, so both paths
+        # get them from one lookup instead of recomputing per slot.
+        _tbl, eff_max_ceiling, eff_min = self._bri_new_v_table(strip)
         # A cell the scene explicitly turned OFF is normally truly dark — this is what lets
-        # strobe off-beats and chase gaps go fully black no matter where the min thumb sits.
-        # (Location scenes light their off-zone via _set_raw at the window floor, so it never
-        # reaches here.) EXCEPT in Pulse/Sparkle/Fireworks (user request 2026-09): those scenes
+        # strobe off-beats go fully black no matter where the min thumb sits. (Location scenes
+        # light their off-zone via _set_raw at the window floor, so it never reaches here.)
+        # EXCEPT in Pulse/Sparkle/Fireworks/Chase (user request 2026-09): those scenes
         # deliberately leave most segments unlit at any instant, and total black there reads as
-        # dead rather than deliberate, so a completely-dark cell breathes gently instead.
+        # dead rather than deliberate, so a completely-dark cell rests at the min floor instead.
         if not on:
-            if self.current in self.DARK_BREATHE_SCENES:
-                br, bg, bb = self._dark_breathe_rgb(eff_max_ceiling)
+            if self.current in self.DARK_REST_SCENES:
+                br, bg, bb = self._dark_rest_rgb(eff_max_ceiling, eff_min)
                 return br, bg, bb, bool(br or bg or bb)
             return 0, 0, 0, False
         # Strips author 0..1 directly (no BRI_REF_MIN crush, floor at STRIP_REF_MIN lifted
@@ -12712,8 +12765,8 @@ class SceneEngine:
         m = max(r, g, b)
         new_v = _tbl[m]
         if new_v < 0.0:
-            if self.current in self.DARK_BREATHE_SCENES:
-                br, bg, bb = self._dark_breathe_rgb(eff_max_ceiling)
+            if self.current in self.DARK_REST_SCENES:
+                br, bg, bb = self._dark_rest_rgb(eff_max_ceiling, eff_min)
                 return br, bg, bb, bool(br or bg or bb)
             return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
         chroma = m - min(r, g, b)
@@ -12726,34 +12779,34 @@ class SceneEngine:
         scale = (new_v * 255.0) / m
         return int(r * scale), int(g * scale), int(b * scale), True
 
-    def _dark_breathe_rgb(self, eff_max_ceiling):
-        """The gentle ambient glow a completely-dark segment shows instead of true black, in
-        DARK_BREATHE_SCENES (see _bri_apply). A smooth 0→1→0 breathe on a fixed wall-clock
-        period (not tempo — this must keep animating even unlocked/manual), peaking at
-        DARK_BREATHE_PEAK of `eff_max_ceiling` (the CURRENT brightness ceiling for this device
-        type, so it always tracks wherever the strip/bulb max thumb is set). Uses live_color's
-        hue so the glow matches whatever the stage is actually showing.
+    def _dark_rest_rgb(self, eff_max_ceiling, eff_min):
+        """The dim ambient level a completely-dark segment shows instead of true black, in
+        DARK_REST_SCENES (see _bri_apply). Static — it does NOT animate. Uses live_color's hue
+        so the glow matches whatever the stage is actually showing.
 
-        Floored at DARK_BREATHE_FLOOR rather than 0 (see the constant's comment) so this never
-        dips low enough for Beat Light's _pulse_peak to exclude it — every dark segment stays
-        eligible for the normal per-beat flash the whole time, not just near the breathe's own
-        (beat-unrelated) crest."""
-        # Memoised on a 20ms bucket. This is a function of wall-clock time and the ceiling
-        # ONLY — nothing about it varies from slot to slot — yet it ran once per dark slot per
-        # frame and cost 16% of the scene loop in the 2026-09-09 router profile, plus a
-        # live_color property call (which itself does a generation check) every time. The
-        # breathe period is measured in seconds, so 20ms of staleness is far below anything
-        # visible, and at the rig's real frame rate this collapses to one evaluation per frame.
+        The level is the min thumb's own floor for this device type (`eff_min`, straight out of
+        _bri_new_v_table), clamped up to DARK_REST_MIN of the ceiling and down to the ceiling
+        itself. So the Min slider is what sets it: at 0 these segments sit as dark as the rig
+        allows, and raising Min lifts them together with every other dim pixel. See
+        DARK_REST_MIN for why the clamp is load-bearing rather than cosmetic (Beat Light).
+
+        Replaced a 4-second cosine breathe on 2026-09-10 — it scaled off the CEILING only, so
+        the Min thumb did nothing while Max worked, and its unison pulse across every dark
+        segment was the "background lighting that seems to pulse" the user asked to remove from
+        Sparkle."""
+        # Memoised on a 20ms bucket. This is a function of the window and live_color ONLY —
+        # nothing about it varies from slot to slot — yet it runs once per dark slot per frame
+        # and the breathe it replaces cost 16% of the scene loop in the 2026-09-09 router
+        # profile, most of it the live_color property call (which itself does a generation
+        # check). Now that the level is static the bucket is purely a live_color cache; keep it
+        # short anyway so a colour change still lands within a frame.
         bucket = int(time.time() * 50.0)
         hit = self._breathe_cache
-        if hit is not None and hit[0] == bucket and hit[1] == eff_max_ceiling:
+        if hit is not None and hit[0] == bucket and hit[1] == (eff_max_ceiling, eff_min):
             return hit[2]
-        phase = (time.time() % self.DARK_BREATHE_PERIOD_S) / self.DARK_BREATHE_PERIOD_S
-        frac = 0.5 - 0.5 * math.cos(2 * math.pi * phase)   # 0 -> 1 -> 0, smooth
-        level = eff_max_ceiling * self.DARK_BREATHE_PEAK * frac
-        level = max(level, eff_max_ceiling * self.DARK_BREATHE_FLOOR)
+        level = min(eff_max_ceiling, max(eff_min, eff_max_ceiling * self.DARK_REST_MIN))
         if level <= 0.001:
-            self._breathe_cache = (bucket, eff_max_ceiling, (0, 0, 0))
+            self._breathe_cache = (bucket, (eff_max_ceiling, eff_min), (0, 0, 0))
             return 0, 0, 0
         r, g, b = self.live_color
         m = max(r, g, b)
@@ -12762,7 +12815,7 @@ class SceneEngine:
             m = 255
         scale = (level * 255.0) / m
         out = (int(r * scale), int(g * scale), int(b * scale))
-        self._breathe_cache = (bucket, eff_max_ceiling, out)
+        self._breathe_cache = (bucket, (eff_max_ceiling, eff_min), out)
         return out
 
     def set_brightness(self, bmin, bmax, kind="strip"):
@@ -14425,7 +14478,13 @@ class SceneEngine:
         ARRIVAL_SPAN  = 0.30   # the shockwave reaches the rim by 30% of the cycle → middle-first, short delay to sides
         LINGER_CENTER = 2.0    # center decay length — core fades slowly (sustained bright core)
         LINGER_EDGE   = 0.6    # outer cells decay fast — a quick flash as the shockwave passes
-        EXPLODE_FLOOR = 0.30   # cells never fall below this — an always-on ember glow between blasts
+        EXPLODE_FLOOR = 0.0    # 2026-09-10 (was 0.30, an always-on 30% ember): the user asked for
+                               # real darkness between blasts. Authoring 0 does NOT produce true
+                               # black — a bulb at m=0 lands on _bri_new_v_table's tbl[0], which IS
+                               # the min thumb's floor (eff_min). So the resting level between
+                               # blasts is now whatever Min is set to: ~5% at Min 0, lifting with
+                               # the slider. Same floor every other dark segment gets, no second
+                               # code path — see DARK_REST_SCENES/_dark_rest_rgb.
         EDGE_MAX      = 1.0    # every bulb peaks at full brightness (no center→edge taper; the center-out timing still reads as a blast)
         BACK_DELAY    = 0.0    # front & back blast together (no trailing offset)
         SWEEP_FIXED   = 0.07   # core→rim hue sweep at drift=0 — outer cells shift further off the core
@@ -14608,7 +14667,7 @@ class SceneEngine:
                     linger = LINGER_EDGE + (LINGER_CENTER - LINGER_EDGE) * (1.0 - d) ** 2
                     inten = _fall(row_phase - arrival, linger)
                     cap = 1.0 - (1.0 - EDGE_MAX) * d        # peak tapers center→edge (1.0 … EDGE_MAX)
-                    inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten   # floor 30% … cap, never fully dark
+                    inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten   # floor … cap (floor is the min thumb now)
                     h = (base_h + sweep * d) % 1.0
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                     self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
@@ -14629,7 +14688,10 @@ class SceneEngine:
     # frame between the less-frequent blasts) and shorter at Ultra (keeps fast cadence crisp
     # instead of smearing into a blur). Ultra is exactly 1/4 of Slow (user request 2026-08-26: "4x
     # more of them" at Ultra than Slow).
-    STRIP_COMET_TAIL_LEN = [12, 9, 6, 3]
+    # Shortened 2026-09-10 from [12, 9, 6, 3] ("the strips can have shorter tails, they are pretty
+    # long") — on the rig's 15-segment strips the old Slow tail covered 80% of the strip, so the
+    # comet read as a moving gradient rather than a streak. Ultra is still exactly Slow/4.
+    STRIP_COMET_TAIL_LEN = [8, 6, 4, 2]
     # Fireworks-comet-local entry fade — NOT the generic strip entry-fade window (that one is
     # STRIP_ENTRY_FADE_S at :4941; this used to shadow that exact class attribute name, silently
     # cutting the real generic window from 2.0s to 0.8s everywhere, which was the root cause of
@@ -14781,8 +14843,8 @@ class SceneEngine:
         stretches with nothing to do, reading as bulbs "pausing" (user report 2026-09).
 
         A dark slot is repainted every frame as true black with on=False (never just left stale)
-        so it flows through _bri_apply's DARK_BREATHE_SCENES substitution like every other scene's
-        dark cells — see DARK_BREATHE_FLOOR for why that also makes it flash with Beat Light."""
+        so it flows through _bri_apply's DARK_REST_SCENES substitution like every other scene's
+        dark cells — see DARK_REST_MIN for why that also makes it flash with Beat Light."""
         live = self._live_slot_list()
         if not live:
             return
@@ -15289,7 +15351,6 @@ class SceneEngine:
             units = list(dev_slots.values())
         if not units:
             return
-        live = [s for u in units for s in u]
 
         CLUSTER_FRAC = 0.25   # ~1/4 of all light-units flash together each beat
         # ...which means a full sweep of every unit is ALWAYS exactly 4 ticks, whatever the rig
@@ -15308,8 +15369,21 @@ class SceneEngine:
             return sizes or [n]   # n == 0 can't happen (units is non-empty), but never return []
         FLOOR_FRAC_MIN, FLOOR_FRAC_MAX = 0.15, 0.35
         FLOOR_BREATHE_S = 4.0       # shared floor brightness cycle, independent of beat/speed
+        # Per-UNIT hue variance (2026-09-10). Until now this loop never read drift_amount at all:
+        # every light got the identical floor colour and every flash the identical complementary
+        # accent, so the only drift visible was the global hue walk moving live_color — which
+        # moves the WHOLE stage together and reads as "pretty tame" no matter where the knob sits
+        # (user report). Same shape and same range as Sparkle's SPARKLE_HUE_VARIANCE_*, which the
+        # user has already approved by eye: +-108 degrees at full drift, a subtle tint at zero.
+        # The offset is applied to a unit's floor AND its accent, so the complementary
+        # relationship between the two — the thing that makes a flash read as "the opposite of
+        # what's showing" — survives the spread instead of being scrambled by it.
+        HEARTBEAT_HUE_VARIANCE_BASE, HEARTBEAT_HUE_VARIANCE_MAX = 0.03, 0.30
         HEARTBEAT_DECAY_FRACTION = 0.92   # of the flash interval — same margin as medium Beat Light pulse
-        HEARTBEAT_STRIDE_BEATS = [4.0, 2.0, 1.0, 0.5]   # Slow/Med/Fast/Ultra: beats per flash
+        # Slow/Med/Fast/Ultra: beats per flash. Doubled from [4, 2, 1, 0.5] on 2026-09-10 (user
+        # request: "Slow down Heartbeat by 2x, all speed levels, slow-ultra"). decay_s is derived
+        # from stride_s below, so every fade lengthens to match automatically.
+        HEARTBEAT_STRIDE_BEATS = [8.0, 4.0, 2.0, 1.0]
         active = {}   # slot -> fire_time
         cur_bi = -1
         cur_cluster = []
@@ -15318,6 +15392,16 @@ class SceneEngine:
         pos = 0
         sizes = stage_sizes(len(units))
         stage = 0
+        # Per-unit hue offsets, re-rolled once per SWEEP (not per frame, and not per tick): a unit
+        # holds its tint for the whole time it takes every other unit to get a turn, so a flash
+        # can't change colour part-way through its own decay. Unlike Sparkle — where re-rolling on
+        # every light-up is what makes the variance read as "instantaneous" — Heartbeat's flashes
+        # are long and its floor is always visible, so a stable tint is what reads as colourful
+        # rather than noisy.
+        unit_hue_unit = [random.uniform(-1.0, 1.0) for _ in units]
+        # Units flashed on the PREVIOUS tick, so the next sweep's first stage can be kept clear of
+        # them — see the reshuffle block below.
+        prev_picked = set()
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('heartbeat', 1)
@@ -15341,12 +15425,38 @@ class SceneEngine:
                     pos = 0
                     sizes = stage_sizes(len(units))   # re-deal the 4 stages for the new sweep
                     stage = 0
+                    unit_hue_unit = [random.uniform(-1.0, 1.0) for _ in units]
+                    # A sweep never repeats a unit within itself, but nothing used to stop the
+                    # LAST stage of one sweep and the FIRST stage of the next from sharing units
+                    # — so a light could flash on two consecutive ticks across the boundary (user
+                    # request 2026-09-10: "make sure heartbeat cant beat on the same 1/4 two times
+                    # in a row, even after the quad gets reshuffled"). Push any offender out of
+                    # the opening stage by swapping it with a clean unit further back.
+                    #
+                    # This can always find one: prev_picked holds at most a quarter of the units
+                    # and the opening stage is at most a quarter, so at least half of `order` is
+                    # available to swap in. `swap_from` only ever moves forward, so this is one
+                    # linear pass, once per sweep — nothing per frame.
+                    head = sizes[0] if sizes else len(order)
+                    swap_from = head
+                    for i in range(min(head, len(order))):
+                        if order[i] not in prev_picked:
+                            continue
+                        while swap_from < len(order) and order[swap_from] in prev_picked:
+                            swap_from += 1
+                        if swap_from >= len(order):
+                            break     # nothing clean left (a rig with <= 4 units) — accept it
+                        order[i], order[swap_from] = order[swap_from], order[i]
+                        swap_from += 1
                 take = min(sizes[stage] if stage < len(sizes) else 1, len(order) - pos)
                 stage += 1
                 picked = []
+                picked_units = []
                 for _ in range(take):
+                    picked_units.append(order[pos])
                     picked.extend(units[order[pos]])
                     pos += 1
+                prev_picked = set(picked_units)
                 cur_cluster = picked
                 for slot in cur_cluster:
                     active[slot] = now
@@ -15355,21 +15465,31 @@ class SceneEngine:
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             breathe = 0.5 + 0.5 * math.sin(2 * math.pi * (now - t0) / FLOOR_BREATHE_S)
             floor_frac = FLOOR_FRAC_MIN + (FLOOR_FRAC_MAX - FLOOR_FRAC_MIN) * breathe
-            floor_col = colorsys.hsv_to_rgb(h, s, v * floor_frac)
-            floor_col = (floor_col[0] * 255, floor_col[1] * 255, floor_col[2] * 255)
-            accent_col = colorsys.hsv_to_rgb((h + 0.5) % 1.0, s, v)
-            accent_col = (accent_col[0] * 255, accent_col[1] * 255, accent_col[2] * 255)
+            hue_variance = (HEARTBEAT_HUE_VARIANCE_BASE + self.drift_amount
+                            * (HEARTBEAT_HUE_VARIANCE_MAX - HEARTBEAT_HUE_VARIANCE_BASE))
 
+            # The floor/accent pair is now computed per UNIT rather than once for the whole stage,
+            # so each light sits at its own tint of the live colour and flashes to the complement
+            # OF THAT TINT. Cost is two hsv_to_rgb per unit per frame — units are whole bulbs and
+            # whole strips, so on this rig that is ~10, not one per segment.
             cluster_set = set(cur_cluster)
-            for slot in live:
-                if slot in cluster_set:
-                    f = self._flash_decay(now - active.get(slot, now), decay_s)
-                    col = (floor_col[0] + (accent_col[0] - floor_col[0]) * f,
-                           floor_col[1] + (accent_col[1] - floor_col[1]) * f,
-                           floor_col[2] + (accent_col[2] - floor_col[2]) * f)
-                    self._set_slot(slot, int(col[0]), int(col[1]), int(col[2]))
-                else:
-                    self._set_slot(slot, int(floor_col[0]), int(floor_col[1]), int(floor_col[2]))
+            for ui, unit in enumerate(units):
+                ofs = unit_hue_unit[ui] * hue_variance
+                uh = (h + ofs) % 1.0
+                fc = colorsys.hsv_to_rgb(uh, s, v * floor_frac)
+                floor_col = (fc[0] * 255, fc[1] * 255, fc[2] * 255)
+                ac = colorsys.hsv_to_rgb((uh + 0.5) % 1.0, s, v)
+                accent_col = (ac[0] * 255, ac[1] * 255, ac[2] * 255)
+                for slot in unit:
+                    if slot in cluster_set:
+                        f = self._flash_decay(now - active.get(slot, now), decay_s)
+                        col = (floor_col[0] + (accent_col[0] - floor_col[0]) * f,
+                               floor_col[1] + (accent_col[1] - floor_col[1]) * f,
+                               floor_col[2] + (accent_col[2] - floor_col[2]) * f)
+                        self._set_slot(slot, int(col[0]), int(col[1]), int(col[2]))
+                    else:
+                        self._set_slot(slot, int(floor_col[0]), int(floor_col[1]),
+                                       int(floor_col[2]))
             self._tls.stop.wait(self._frame_wait_dt(stride_s))
 
     def _shift_loop(self, r, g, b):

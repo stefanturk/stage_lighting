@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""The brightness window and the dark-breathe glow must survive being made cheap.
+"""The brightness window and the dark-rest floor must survive being made cheap.
 
 Profiled on the router 2026-09-09 (sparkle, 70 slots, 59s): _set_slot is 74% of the whole scene
-loop, and inside it _bri_apply is 24% cumulative and _dark_breathe_rgb another 16%. Both run once
-per SLOT per frame, and both spend nearly all of that recomputing values that do not vary across
-the slots of a single frame — the brightness window is a function of four sliders, and the breathe
-is a function of wall-clock time.
+loop, and inside it _bri_apply is 24% cumulative and the dark-cell substitution another 16%. Both
+run once per SLOT per frame, and both spend nearly all of that recomputing values that do not vary
+across the slots of a single frame — the brightness window is a function of four sliders.
 
-So the window becomes a 256-entry table rebuilt only when a slider actually moves, and the breathe
-is memoised on a 20ms bucket. Neither is an approximation: the table is indexed by the exact
-integer m = max(r,g,b) the old code divided by 255, so it produces the SAME float, and this test
-pins that byte-for-byte across the whole input space rather than trusting the arithmetic to have
-been copied correctly.
+So the window becomes a 256-entry table rebuilt only when a slider actually moves, and the dark
+substitution is memoised on a 20ms bucket. Neither is an approximation: the table is indexed by
+the exact integer m = max(r,g,b) the old code divided by 255, so it produces the SAME float, and
+this test pins that byte-for-byte across the whole input space rather than trusting the arithmetic
+to have been copied correctly.
+
+Updated 2026-09-10: the substitution used to be a 4-second cosine BREATHE scaled off the
+brightness ceiling. It ignored the min thumb entirely, which is why Min appeared dead while Max
+worked, and its stage-wide unison pulse was the "background lighting that seems to pulse" the user
+asked to remove from Sparkle. It is now a STATIC rest at the min thumb's own floor — so the last
+section below pins the opposite property to the one it used to: this must NOT move over time, and
+it MUST move when the min thumb does.
 
     python3 hil/test_bri_lut_parity.py
 """
@@ -27,12 +33,10 @@ class _Eng:
     BRI_REF_MIN = sl.SceneEngine.BRI_REF_MIN
     STRIP_REF_MIN = sl.SceneEngine.STRIP_REF_MIN
     STRIP_MIN_GAIN = sl.SceneEngine.STRIP_MIN_GAIN
-    DARK_BREATHE_SCENES = sl.SceneEngine.DARK_BREATHE_SCENES
-    DARK_BREATHE_PERIOD_S = sl.SceneEngine.DARK_BREATHE_PERIOD_S
-    DARK_BREATHE_PEAK = sl.SceneEngine.DARK_BREATHE_PEAK
-    DARK_BREATHE_FLOOR = sl.SceneEngine.DARK_BREATHE_FLOOR
+    DARK_REST_SCENES = sl.SceneEngine.DARK_REST_SCENES
+    DARK_REST_MIN = sl.SceneEngine.DARK_REST_MIN
     _bri_apply = sl.SceneEngine._bri_apply
-    _dark_breathe_rgb = sl.SceneEngine._dark_breathe_rgb
+    _dark_rest_rgb = sl.SceneEngine._dark_rest_rgb
     _bri_new_v_table = sl.SceneEngine._bri_new_v_table
 
     def __init__(self, scene="sparkle"):
@@ -56,29 +60,28 @@ def _reference(eng, r, g, b, on, strip):
         return r, g, b, on
     if strip:
         ceil_ = eng.bri_max_strip
+        eff_min = eng.STRIP_REF_MIN + eng.STRIP_MIN_GAIN * eng.bri_min_strip
     else:
         ceil_ = eng.BRI_REF_MIN + (1.0 - eng.BRI_REF_MIN) * eng.bri_max_bulb
+        eff_min = eng.BRI_REF_MIN + (1.0 - eng.BRI_REF_MIN) * eng.bri_min_bulb
     if not on:
-        if eng.current in eng.DARK_BREATHE_SCENES:
-            br, bg, bb = eng._dark_breathe_rgb(ceil_)
+        if eng.current in eng.DARK_REST_SCENES:
+            br, bg, bb = eng._dark_rest_rgb(ceil_, eff_min)
             return br, bg, bb, bool(br or bg or bb)
         return 0, 0, 0, False
     m = max(r, g, b)
     v = m / 255.0
     if strip:
-        eff_min = eng.STRIP_REF_MIN + eng.STRIP_MIN_GAIN * eng.bri_min_strip
         eff_max = max(ceil_, eff_min)
         new_v = eff_min + (eff_max - eff_min) * v
     else:
         span = 1.0 - eng.BRI_REF_MIN
         norm = (v - eng.BRI_REF_MIN) / span if span > 0 else 0.0
         norm = 0.0 if norm < 0.0 else (1.0 if norm > 1.0 else norm)
-        win = 1.0 - eng.BRI_REF_MIN
-        eff_min = eng.BRI_REF_MIN + win * eng.bri_min_bulb
         new_v = eff_min + (ceil_ - eff_min) * norm
     if new_v <= 0.001:
-        if eng.current in eng.DARK_BREATHE_SCENES:
-            br, bg, bb = eng._dark_breathe_rgb(ceil_)
+        if eng.current in eng.DARK_REST_SCENES:
+            br, bg, bb = eng._dark_rest_rgb(ceil_, eff_min)
             return br, bg, bb, bool(br or bg or bb)
         return 0, 0, 0, False
     chroma = m - min(r, g, b)
@@ -115,9 +118,10 @@ def main():
             for strip in (False, True):
                 for (r, g, b) in COLORS:
                     for on in (True, False):
-                        # Freeze the breathe so both paths see the same instant.
+                        # Stub the dark-rest substitution so this section tests ONLY the
+                        # window arithmetic — the rest floor gets its own section below.
                         frozen = (7, 3, 1)
-                        eng._dark_breathe_rgb = lambda _c, _f=frozen: _f
+                        eng._dark_rest_rgb = lambda _c, _m, _f=frozen: _f
                         got = eng._bri_apply(r, g, b, on, strip=strip)
                         want = _reference(eng, r, g, b, on, strip)
                         n += 1
@@ -148,21 +152,29 @@ def main():
           s_out == eng._bri_apply(180, 90, 20, True, strip=True)
           and b_out == eng._bri_apply(180, 90, 20, True, strip=False))
 
-    print("the memoised breathe still breathes")
+    print("the dark-rest floor sits still and follows the MIN thumb")
     eng = _Eng("sparkle")
-    seen = set()
     real_time = sl.time.time
     try:
+        seen = set()
         for i in range(40):
             sl.time.time = lambda t=i * 0.35: t
-            seen.add(eng._dark_breathe_rgb(0.43))
-        check("it still moves across a breathe period", len(seen) > 5,
+            seen.add(eng._dark_rest_rgb(0.43, 0.05))
+        # The old breathe deliberately moved here. That was the defect: an unpromptable pulse
+        # across every dark segment on the stage.
+        check("it does NOT animate over time", len(seen) == 1,
               "%d distinct levels over %.1fs" % (len(seen), 40 * 0.35))
         sl.time.time = lambda: 100.0
-        one = eng._dark_breathe_rgb(0.43)
-        check("...and is stable within one frame", one == eng._dark_breathe_rgb(0.43))
-        check("...but still tracks the brightness ceiling",
-              eng._dark_breathe_rgb(0.43) != eng._dark_breathe_rgb(1.0))
+        check("raising the min floor lifts it",
+              eng._dark_rest_rgb(0.43, 0.30) != eng._dark_rest_rgb(0.43, 0.05),
+              "%r -> %r" % (eng._dark_rest_rgb(0.43, 0.05), eng._dark_rest_rgb(0.43, 0.30)))
+        check("...and it never exceeds the ceiling",
+              max(eng._dark_rest_rgb(0.20, 0.90)) <= max(eng._dark_rest_rgb(1.0, 0.90)))
+        # DARK_REST_MIN is what keeps a dark segment above Beat Light's mx<=2 exclusion, which
+        # matters most on strips (eff_min is only STRIP_REF_MIN = 1% at Min 0).
+        check("a floor below DARK_REST_MIN is clamped up to it",
+              max(eng._dark_rest_rgb(0.43, 0.001)) > 2,
+              "%r" % (eng._dark_rest_rgb(0.43, 0.001),))
     finally:
         sl.time.time = real_time
 
