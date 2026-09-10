@@ -6512,6 +6512,27 @@ class SceneEngine:
     SLEW_SCENES = {"all", "off", "front", "back", "left", "right",
                    "center", "centerfront", "checkers", "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
+    # Inter-frame smoothing for the ANIMATED scenes — the ones that used to snap.
+    #
+    # The strip workers tick at 40Hz and always did. The scene loop that decides what those
+    # ticks should show measures 4Hz on the router (see scene_body_ms: ~232ms of work against a
+    # 25ms budget). With slew 0 the worker snaps to the last thing the scene wrote, so 36 of
+    # every 40 frames it sends are byte-identical duplicates and the eye sees 4 discrete steps
+    # per second — the "looks discrete as hell" report. A small slew makes the worker
+    # INTERPOLATE between those steps, at its own 40Hz, on a core that is sitting at ~54%.
+    # It costs the render loop nothing: the arithmetic runs in the other process.
+    #
+    # This does not raise scene_hz — the number of genuinely new decisions per second is
+    # unchanged. It converts them into continuous motion instead of a staircase.
+    #
+    # Value: the worker's ease is alpha = min(1, (dt/s) * 3) per tick, so at dt=25ms, s=0.25
+    # gives alpha≈0.3 — most of the way to the target in ~3 ticks (~75ms), comfortably inside
+    # the ~250ms between real frames. Smaller snaps harder (s=0.12 -> alpha 0.63, barely any
+    # smoothing); larger reads as laggy and starts smearing fast motion. Live-tunable via
+    # POST /fps {"motion_slew_s": …} so it can be judged by eye rather than argued about.
+    STRIP_MOTION_SLEW_S = 0.25
+    # Scenes whose strips must land hard, whatever the motion slew is set to. See _scene_slew_s.
+    SNAP_SCENES = {"strobe", "checkers"}
     # Scene ENTRY is smoothed separately from steady state: for the first window after most scene
     # switches the flush loop eases each strip from whatever is physically on its LEDs toward the
     # new scene, then the per-scene steady-state slew above takes over (0 again for sawtooth/
@@ -6745,6 +6766,8 @@ class SceneEngine:
         # stayed ~2.8-3.0 at both 24 and 40, audio_backlog_s/shed_rate unchanged — 40 costs nothing
         # measurable on this hardware, so it's now the default instead of something to manually crank.
         self.target_fps = 40.0
+        # See STRIP_MOTION_SLEW_S. 0 restores the old hard-snap behaviour exactly.
+        self.strip_motion_slew_s = self.STRIP_MOTION_SLEW_S
         # Brightness windows — live (eased) values + their ease targets. See BRI_REF_MIN /
         # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
         # Split into independent strip/bulb pairs (2026-09 request, was one shared pair) — each
@@ -7648,11 +7671,54 @@ class SceneEngine:
         self._tls.body_t0 = time.monotonic()
         return slept
 
-    def set_speed_controls(self, target_fps=None):
-        """Live-tune the animation frame rate (CPU/sim only — does not affect bulb wire rate)."""
+    def _scene_slew_s(self, name, instant=False):
+        """How hard this scene's strips should ease toward each new target, in seconds.
+
+        Three populations, and the middle one is the 2026-09-09 change:
+
+          · the abrupt all-at-once scenes (SLEW_SCENES) ease over STRIP_SLEW_S, as before —
+            that is a TRANSITION softness, not motion smoothing;
+          · every other animated scene now gets strip_motion_slew_s instead of a hard snap.
+            The workers tick at 40Hz; the scene loop that decides what to show measures 4Hz on
+            the router, so a snap means the eye sees four discrete steps a second. Interpolating
+            between them happens in the worker process, on a core with headroom, and costs the
+            render nothing. See STRIP_MOTION_SLEW_S;
+          · the ones that must land hard, which is now an explicit list rather than a side
+            effect. Strobe is a square wave and any slew turns its edges into ramps. Checkers
+            flashes on the beat and wants the beat sharp.
+
+        The old rule said EVERY sawtooth scene snaps, because "a sawtooth scene authors its own
+        per-frame envelope". That was right when a frame was 25ms. At 232ms per frame the
+        envelope is a staircase, and smoothing it is the whole point — so split and disco come
+        off that list and only checkers stays.
+
+        Hold/preview (`instant`) snaps regardless, so a held-colour preview lands immediately.
+        strip_motion_slew_s = 0 restores the previous behaviour exactly.
+        """
+        if instant or name in self.SNAP_SCENES:
+            return 0.0
+        if name in self.SLEW_SCENES:
+            return self.STRIP_SLEW_S
+        return self.strip_motion_slew_s
+
+    def set_speed_controls(self, target_fps=None, motion_slew_s=None):
+        """Live-tune the animation frame rate and the strip motion slew.
+
+        (CPU/sim only — neither affects the bulb wire rate.) motion_slew_s is pushed to the
+        workers immediately rather than at the next scene switch, because its whole point is to
+        be dialled in by eye against a scene that is already running."""
         if target_fps is not None:
             self.target_fps = min(self.FPS_MAX, max(self.FPS_MIN, float(target_fps)))
-        return self.target_fps
+        if motion_slew_s is not None:
+            self.strip_motion_slew_s = min(2.0, max(0.0, float(motion_slew_s)))
+            # Only re-aim scenes that are actually on the motion slew. A SLEW_SCENES transition
+            # (0.5s) or a deliberate snap (strobe, checkers) must not be overwritten mid-scene.
+            want = self._scene_slew_s(self.current, self._instant)
+            if want != self._strip_slew_s:
+                self._strip_slew_s = want
+                if self._strip_bus is not None:
+                    self._strip_bus.set_ctl_all(slew_s=want)
+        return self.target_fps, self.strip_motion_slew_s
 
     def _two_rows(self):
         """Whether the stage is exactly a 2-row (front/back) layout. Driven by the explicit,
@@ -10872,12 +10938,7 @@ class SceneEngine:
         # (the flush loop ramps toward the buffer); everything else snaps. Hold/preview also snaps
         # so the held-color preview lands instantly. Set before the scene branches so the very first
         # frames of the new scene fade in from what the strip was already showing.
-        self._strip_slew_s = 0.0 if instant else (self.STRIP_SLEW_S if name in self.SLEW_SCENES else 0.0)
-        # A sawtooth scene authors its own per-frame envelope, so the flush-loop slew would only
-        # smear the flash and blunt the beat — snap instead (checkers is the only sawtooth scene in
-        # SLEW_SCENES; split/disco are already 0).
-        if name in self.SAWTOOTH_SCENES:
-            self._strip_slew_s = 0.0
+        self._strip_slew_s = self._scene_slew_s(name, instant)
         # Every scene switch (hold/preview excepted) opens the ENTRY fade window: the flush loop
         # eases strips from what they physically show into the new scene, regardless of the scene's
         # steady-state slew above. This is what keeps Off→Checkers / Disco→Checkers (slew 0) and
@@ -16420,6 +16481,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "row_variant": engine.row_variant,
                     "grid_cols": engine.grid_cols,
                     "target_fps": round(engine.target_fps, 1),
+                    "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
@@ -16855,9 +16917,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/fps":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
-                fps = engine.set_speed_controls(target_fps=body.get("target_fps"))
-                save_settings_keys(target_fps=fps)
-                self._json({"target_fps": round(fps, 1)})
+                fps, slew = engine.set_speed_controls(
+                    target_fps=body.get("target_fps"),
+                    motion_slew_s=body.get("motion_slew_s"))
+                save_settings_keys(target_fps=fps, motion_slew_s=slew)
+                self._json({"target_fps": round(fps, 1),
+                            "motion_slew_s": round(slew, 3)})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -17279,7 +17344,9 @@ def main():
         if isinstance(settings.get("strip_dir"), dict):
             engine._strip_dir = {int(k): (1 if int(v) >= 0 else -1)
                                  for k, v in settings["strip_dir"].items()}
-        engine.set_speed_controls(target_fps=settings.get("target_fps", engine.target_fps))
+        engine.set_speed_controls(
+            target_fps=settings.get("target_fps", engine.target_fps),
+            motion_slew_s=settings.get("motion_slew_s", engine.strip_motion_slew_s))
         if "beat_latency_s" in settings:
             engine.beat_latency = max(0.0, min(0.5, float(settings.get("beat_latency_s", 0.10))))
         # Split strip/bulb brightness (2026-09, was one shared bri_min/bri_max pair). Prefer the
