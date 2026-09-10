@@ -82,6 +82,26 @@ _STRIP_STAT_N = 6
 DESC_MODE_COLOUR = 0
 DESC_MODE_SAW = 1
 
+# BRI_REF_MIN, duplicated from SceneEngine for the same reason STRIP_ENTRY_FADE_S is: the
+# envelope arithmetic needs it and this module cannot import SceneEngine. SceneEngine takes its
+# value from here, so there is exactly one.
+BRI_REF_MIN = 0.05
+
+# The brightness window, as the 256-entry lookup table SceneEngine._bri_new_v_table already
+# reduces it to (m = max(r,g,b) -> remapped value, or -1.0 for "this pixel goes dark"), plus
+# the ceiling, live_color, and a generation counter.
+#
+# The table rather than bri_min/bri_max, because _bri_apply is a NONLINEAR remap: a worker
+# given the two thumbs would have to re-derive the curve AND know scene state it deliberately
+# does not have, and a worker given the envelope's two endpoint colours already corrected
+# would have to lerp between them, which is a different curve and therefore a visible change.
+# Passing the table makes parity exact by construction.
+#
+# On the bus rather than the config channel because the thumbs are EASED (BRI_EASE_S), so the
+# table moves every frame for the length of an ease — that is a shared array, not a message.
+_BRI_TBL_N = 256
+_BRI_META_N = 5          # ceiling, live r, live g, live b, generation
+
 # Scene-entry timings. They live here because _strip_worker_slew needs them and this module
 # cannot import SceneEngine; SceneEngine takes its class attributes from these names, so there
 # is still exactly one value for each.
@@ -491,6 +511,8 @@ _LAYOUT = (
     ("dpeak", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
     ("dtau", ctypes.c_float, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
     ("dt0", ctypes.c_double, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
+    ("britbl", ctypes.c_double, _BRI_TBL_N),
+    ("brimeta", ctypes.c_double, _BRI_META_N),
 )
 
 
@@ -664,11 +686,131 @@ class StripBus:
         o = slot * STRIP_MAX_SEGS
         return any(self.dmode[o:o + n])
 
+    def set_bri_table(self, tbl, ceiling, live_color):
+        """Publish the strip brightness table for the workers (main process only).
+
+        Cheap and rare: SceneEngine._bri_new_v_table already caches on the thumb positions, so
+        this is called when the table is genuinely rebuilt, not per frame.
+
+        The generation is bumped LAST and read by the worker on both sides of its copy — a
+        seqlock. Without it a worker can copy half of an old table and half of a new one during
+        a brightness ease, and the resulting colour belongs to neither."""
+        self.britbl[:_BRI_TBL_N] = tbl[:_BRI_TBL_N]
+        self.brimeta[0] = float(ceiling)
+        self.brimeta[1] = float(live_color[0])
+        self.brimeta[2] = float(live_color[1])
+        self.brimeta[3] = float(live_color[2])
+        self.brimeta[4] += 1
+
+    def read_bri(self):
+        """(generation, table, ceiling, live_color) — or None if nothing has been published yet.
+
+        Returns None rather than a default table on purpose: a worker that evaluates recipes
+        against a made-up brightness window would paint plausible-looking wrong colours, which
+        is exactly the failure this whole design is trying not to have. No table means fall
+        back to the frame bytes."""
+        gen = self.brimeta[4]
+        if gen <= 0:
+            return None
+        tbl = list(self.britbl)
+        ceiling = self.brimeta[0]
+        live = (self.brimeta[1], self.brimeta[2], self.brimeta[3])
+        if self.brimeta[4] != gen:
+            return None                  # torn read; the caller keeps what it had
+        return gen, tbl, ceiling, live
+
     def set_pulse(self, blend, cap, bump=False):
         self.pulse[0] = blend
         self.pulse[1] = -1.0 if cap is None else cap
         if bump:
             self.pulse[2] += 1
+
+
+def _saw_frac(t0, tau, now):
+    """Sawtooth freshness: 1.0 at t0, falling linearly to 0.0 at t0+tau, clamped.
+
+    Transcribed from SceneEngine._saw_frac. Kept character-for-character rather than
+    "equivalent", because the two run in different processes against the same clock and any
+    difference shows up as strips that look subtly wrong sometimes."""
+    if tau <= 0:
+        return 1.0
+    x = (now - t0) / tau
+    if x <= 0.0:
+        return 1.0
+    return 0.0 if x >= 1.0 else (1.0 - x)
+
+
+def _env_rgb(r, g, b, frac, peak):
+    """SceneEngine._set_slot_env's value authoring: put the colour's VALUE at `frac` along
+    [BRI_REF_MIN .. peak], hue preserved. Returns ints, same truncation as the original."""
+    m = r if r > g else g
+    if b > m:
+        m = b
+    if m > 0:
+        f = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
+        target_v = BRI_REF_MIN + (peak - BRI_REF_MIN) * f
+        scale = (target_v * 255.0) / m
+        return int(r * scale), int(g * scale), int(b * scale)
+    return r, g, b
+
+
+def _bri_lut_apply(r, g, b, tbl, live_color):
+    """SceneEngine._bri_apply's LIT path, driven by the published table.
+
+    Only the lit path exists here, and that is a load-bearing restriction, not an omission.
+    The branches left behind in the main process are the ones that need scene state:
+      · current == 'off'              — the whole scene bypasses the window
+      · on == False                   — a cell the scene turned off
+      · DARK_BREATHE_SCENES           — a time-varying glow, not a table entry
+    Main only describes a segment when none of those apply (see the eligibility rule where
+    recipes are written), so a described segment is always on this path.
+
+    Returns (r, g, b, on)."""
+    m = r if r > g else g
+    if b > m:
+        m = b
+    new_v = tbl[m if 0 <= m <= 255 else (0 if m < 0 else 255)]
+    if new_v < 0.0:
+        return 0, 0, 0, False            # min thumb pulled to 0 -> genuine off stays off
+    lo = r if r < g else g
+    if b < lo:
+        lo = b
+    if m <= 0 or (m - lo) <= 2:          # off, or greyscale (no hue) — borrow the scene colour
+        r, g, b = live_color
+        m = r if r > g else g
+        if b > m:
+            m = b
+        if m <= 0:
+            r = g = b = 255
+            m = 255
+    scale = (new_v * 255.0) / m
+    return int(r * scale), int(g * scale), int(b * scale), True
+
+
+def _desc_target(bus, slot, n, now, bri, frame):
+    """The target colours for one strip, evaluating any segments that carry a recipe.
+
+    `frame` is what bus.read(slot, n) gave — the authority for every segment still in
+    DESC_MODE_COLOUR, so a strip can be half-described without anything special happening at
+    the boundary. `bri` is (tbl, live_color) from read_bri(); with no table published this is
+    never called and the frame bytes stand.
+
+    This is the whole point of Lever B: these colours change on every one of the worker's own
+    40Hz ticks without the render loop touching them."""
+    tbl, live_color = bri
+    base = slot * STRIP_MAX_SEGS
+    out = frame
+    for i in range(n):
+        if bus.dmode[base + i] != DESC_MODE_SAW:
+            continue
+        j = base + i
+        o = j * 3
+        frac = _saw_frac(bus.dt0[j], bus.dtau[j], now)
+        r, g, b = _env_rgb(bus.dcol[o], bus.dcol[o + 1], bus.dcol[o + 2],
+                           frac, bus.dpeak[j] / 255.0)
+        r, g, b, on = _bri_lut_apply(r, g, b, tbl, live_color)
+        out[i] = (r, g, b) if on else (0, 0, 0)
+    return out
 
 
 def _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now):
@@ -857,6 +999,7 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
     wire = {}                            # slot -> [(r,g,b) floats] currently displayed
     dim_snap = {}                        # slot -> (dim_until, [target floats]) for the dim ease
     delay_hist = {}
+    bri = None                           # (generation, table, ceiling, live_color)
     last_pulse_seq = -1.0
     sbase = wid * _STRIP_STAT_N
     stats = bus.stats
@@ -874,6 +1017,13 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
             drv.pulse_cap = None if cap < 0 else cap
             forced = (pseq != last_pulse_seq)
             last_pulse_seq = pseq
+            # Refresh the brightness table only when its generation moves. A torn read returns
+            # None and we keep the copy we had — one tick of a slightly-stale window is
+            # invisible, half of two windows is not.
+            if bri is None or bus.brimeta[4] != bri[0]:
+                fresh = bus.read_bri()
+                if fresh is not None:
+                    bri = fresh
             sent = 0
             for ip, slot in cfg["ips"].items():
                 if slot % n_workers != wid or ip in cfg["suppress"]:
@@ -881,8 +1031,13 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 n = bus.segn[slot]
                 if n <= 0:
                     continue
-                colors = _strip_worker_slew(bus, wire, dim_snap, slot,
-                                            bus.read(slot, n), dt, now)
+                target = bus.read(slot, n)
+                # Lever B: segments carrying a recipe are evaluated HERE, on this worker's own
+                # 40Hz tick, instead of being repainted by the render loop every frame. With no
+                # recipes (or no published brightness table) this is exactly the old path.
+                if bri is not None and bus.has_desc(slot, n):
+                    target = _desc_target(bus, slot, n, now, (bri[1], bri[3]), target)
+                colors = _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now)
                 off_idx = cfg["disabled"].get(ip)
                 if off_idx:
                     for k in off_idx:

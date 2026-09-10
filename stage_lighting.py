@@ -6385,7 +6385,11 @@ class SceneEngine:
     # thumb 1 → 100%, max thumb 1 → 100% (the ceiling). The default window (min=0, max=1) is the
     # identity [0.05→1.0] — today's look unchanged. Scenes that need true black do it via on=False
     # cells (strobe off-beats, location inactive zones, the off scene), which bypass the remap.
-    BRI_REF_MIN = 0.05
+    # Taken from strip_worker, not defined here, for the same reason STRIP_ENTRY_FADE_S is:
+    # the worker's envelope arithmetic needs it (Lever B), and two copies of a constant that
+    # must agree across a process boundary is exactly the kind of skew that raises nothing and
+    # paints slightly wrong colours. Pinned by hil/test_envelope_parity.py.
+    BRI_REF_MIN = sw.BRI_REF_MIN
     # Strips live OFF-stage and author 0..1 directly (NO BRI_REF_MIN crush — a strip scene's dim end IS 0):
     # a lit strip pixel floors at STRIP_REF_MIN (1%, vs the bulbs' 5%) and the min-brightness knob
     # lifts that floor only gently (STRIP_MIN_GAIN). Strips read brighter than bulbs at low level by
@@ -6806,6 +6810,27 @@ class SceneEngine:
         self.target_fps = 40.0
         # See STRIP_MOTION_SLEW_S. 0 restores the old hard-snap behaviour exactly.
         self.strip_motion_slew_s = self.STRIP_MOTION_SLEW_S
+        # Lever B master switch, OFF by default and persisted. On, a strip segment running a
+        # sawtooth envelope is described to the workers ONCE per behaviour change and evaluated
+        # on their own 40Hz ticks, instead of being repainted by the render loop every frame.
+        # Off, every strip is driven exactly as it was. Deliberately a switch rather than a
+        # migration: the arithmetic is proven byte-for-byte identical
+        # (hil/test_envelope_parity.py), but nobody has yet LOOKED at the rig with it on, and
+        # flipping one setting is a far better answer to "that looks wrong" than a rollback.
+        self.strip_recipes_enabled = False
+        # Whether recipes were live on the previous frame — the edge matters, because turning
+        # them off has to SCRUB them, or the workers keep evaluating stale envelopes while the
+        # render loop paints over the top and the two fight.
+        self._desc_live = False
+        # Last (bri_min_strip, bri_max_strip, live_color) published to the workers — see
+        # _desc_publish_bri. None means nothing has been published, which read_bri() reports
+        # honestly rather than defaulting to a made-up window.
+        self._desc_bri_key = None
+        # Monotonic time of the newest slot claim — see _set_slot / _desc_active.
+        self._reveal_last_claim = 0.0
+        # (ip, seg) -> the recipe currently on the bus for it. Main's own copy of what it told
+        # the workers, so /state can re-evaluate it for the UI — see _desc_ui_color.
+        self._desc_state = {}
         # Brightness windows — live (eased) values + their ease targets. See BRI_REF_MIN /
         # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
         # Split into independent strip/bulb pairs (2026-09 request, was one shared pair) — each
@@ -7745,7 +7770,7 @@ class SceneEngine:
             return self.STRIP_SLEW_S
         return self.strip_motion_slew_s
 
-    def set_speed_controls(self, target_fps=None, motion_slew_s=None):
+    def set_speed_controls(self, target_fps=None, motion_slew_s=None, strip_recipes=None):
         """Live-tune the animation frame rate and the strip motion slew.
 
         (CPU/sim only — neither affects the bulb wire rate.) motion_slew_s is pushed to the
@@ -7762,7 +7787,11 @@ class SceneEngine:
                 self._strip_slew_s = want
                 if self._strip_bus is not None:
                     self._strip_bus.set_ctl_all(slew_s=want)
-        return self.target_fps, self.strip_motion_slew_s
+        if strip_recipes is not None:
+            self.strip_recipes_enabled = bool(strip_recipes)
+            if not self.strip_recipes_enabled:
+                self._desc_clear_all()     # see _desc_live — leaving them live would fight
+        return self.target_fps, self.strip_motion_slew_s, self.strip_recipes_enabled
 
     def _two_rows(self):
         """Whether the stage is exactly a 2-row (front/back) layout. Driven by the explicit,
@@ -7969,6 +7998,7 @@ class SceneEngine:
         segment as its own circle showing its own live color. { cell_idx(str): {r,g,b,on} } sourced
         from the strip output buffer (_strip_buf[ip], per-segment (r,g,b))."""
         out = {}
+        desc_live = self._desc_live
         with self._strip_lock:
             bufs = {ip: list(buf) for ip, buf in self._strip_buf.items()}
         for dev, ip in enumerate(self.light_map):
@@ -7980,6 +8010,12 @@ class SceneEngine:
             buf = bufs.get(ip)
             for k, cell in enumerate(placement):
                 col = buf[k] if (buf and k < len(buf) and buf[k] is not None) else (0, 0, 0)
+                # A described segment is drawn by a worker, so _strip_buf is not tracking it —
+                # re-evaluate the recipe instead of showing a frozen colour (see _desc_ui_color).
+                if desc_live:
+                    live = self._desc_ui_color(ip, k + 1)
+                    if live is not None:
+                        col = live
                 r, g, b = col
                 out[str(cell)] = {"r": r, "g": g, "b": b, "on": bool(r or g or b)}
         return out
@@ -7989,6 +8025,7 @@ class SceneEngine:
         so the UI can paint the square as a blur of its N segments instead of one flat color.
         { dev_idx(str): [[r,g,b], ...] } sourced from the same _strip_buf the physical strip gets."""
         out = {}
+        desc_live = self._desc_live
         with self._strip_lock:
             bufs = {ip: list(buf) for ip, buf in self._strip_buf.items()}
         for dev in self._strip_indices:
@@ -8005,9 +8042,19 @@ class SceneEngine:
             # flipped strip a straight dump paints the UI square's blur running the opposite way
             # to the real stage. Walk the device's slots (already spatial) and pull each one's own
             # segment out of the buffer instead.
-            out[str(dev)] = [list(buf[sg - 1]) if 0 < sg <= len(buf) and buf[sg - 1] is not None
-                             else [0, 0, 0]
-                             for sg in (self._slots[s][1] for s in self._dev_slot_list(dev))]
+            segs = [self._slots[s][1] for s in self._dev_slot_list(dev)]
+            row = []
+            for sg in segs:
+                # Described segments are drawn by a worker and are not in _strip_buf; see the
+                # note in _segment_lights_state.
+                live = self._desc_ui_color(ip, sg) if desc_live else None
+                if live is not None:
+                    row.append(list(live))
+                elif 0 < sg <= len(buf) and buf[sg - 1] is not None:
+                    row.append(list(buf[sg - 1]))
+                else:
+                    row.append([0, 0, 0])
+            out[str(dev)] = row
         return out
 
     def _rig_map(self):
@@ -9187,6 +9234,10 @@ class SceneEngine:
                 t0 = time.monotonic()
                 self._reveal_claimed.add(slot)
                 self._reveal_claimed_at[slot] = t0
+                # Newest claim, tracked here rather than max()'d out of the dict per frame —
+                # Lever B's _desc_active needs it every frame and the dict is one entry per
+                # slot (1500 at the 100x15 target).
+                self._reveal_last_claim = t0
             elapsed = time.monotonic() - t0
             blend_s = self.CHASE_SPARKLE_BLEND_S if self.current in ("chase", "sparkle") else self.BLEND_S
             if elapsed < blend_s:
@@ -9299,6 +9350,133 @@ class SceneEngine:
             scale = (target_v * 255.0) / m
             r = int(r * scale); g = int(g * scale); b = int(b * scale)
         self._set_slot(slot, r, g, b, on)
+
+    # ── Lever B: segment recipes ────────────────────────────────────────────
+    def _desc_active(self):
+        """Whether the workers may own envelope evaluation on THIS frame.
+
+        Deliberately conservative, and it says no to a whole frame rather than reasoning per
+        segment. Everything listed below is machinery that lives in the main process and
+        overrides a segment's plain colour inside _set_slot — holds, the rollout wave,
+        crossfade blends, the scene-entry reveal gate. A described segment is one nothing else
+        is touching; the moment anything is, we simply pay the old per-frame cost, which is
+        what the rig did until now anyway and is by definition affordable.
+
+        The two scene-level exclusions are not conservatism but correctness: 'off' bypasses the
+        brightness window entirely, and DARK_BREATHE_SCENES substitute a time-varying glow that
+        is not expressible as a table entry. Neither of the recipe scenes is in either set — see
+        hil/test_envelope_parity.py."""
+        if not self.strip_recipes_enabled or self._strip_bus is None:
+            return False
+        if self.current == 'off' or self.current in self.DARK_BREATHE_SCENES:
+            return False
+        if self._highlight or self._highlight_fade or self._highlight_segs or self._strip_roll:
+            return False                    # a hold or rollout owns some segment
+        if self._entry_gate is not None:
+            return False                    # scene-entry reveal is still pacing writes
+        if self._gen != self._handoff_gen or time.monotonic() < self._outgoing_deadline:
+            return False                    # a crossfade has two writers
+        # A slot claimed within BLEND_S is still being eased FROM the outgoing scene's colour
+        # by _set_slot itself. That blend is per-slot state in the main process and cannot be
+        # expressed as a recipe, so no frame is described until the newest one has landed.
+        if (time.monotonic() - self._reveal_last_claim) < self.BLEND_S:
+            return False
+        return True
+
+    def _desc_clear_all(self):
+        """Hand every segment back to the frame array. Idempotent and cheap."""
+        was_live = self._desc_live
+        self._desc_live = False
+        self._desc_state.clear()
+        bus = self._strip_bus
+        if bus is not None:
+            bus.clear_desc_all()
+        if was_live:
+            # While the workers owned these segments, _strip_buf stopped tracking what they
+            # were actually showing — it still holds whatever main last wrote, which may be
+            # many seconds and many frames stale. _strip_write_seg dedupes against exactly that
+            # buffer, so without this the first repaint of a segment whose colour happens to
+            # match the stale entry is SKIPPED, and it sticks on the worker's last frame
+            # forever. That is [[stuck-light-dirty-tracking-2026-09-08]] again, from the other
+            # direction: a buffer that records what was SENT is only true while sends continue.
+            with self._strip_lock:
+                self._strip_buf.clear()
+
+    def _desc_ui_color(self, ip, seg, now=None):
+        """What a described segment is showing RIGHT NOW, evaluated for the UI.
+
+        The workers own these segments' frames, so nothing in this process paints them and
+        _strip_buf goes stale the moment a recipe goes live — /state would show a frozen strip
+        while the real one animated perfectly. Rather than have the workers write their output
+        back across the bus at 40Hz purely so a display can read it, main re-evaluates the
+        recipe it wrote, at /state's own few-Hz rate.
+
+        Same arithmetic the worker runs, called through strip_worker so there is one
+        implementation and not a third — see hil/test_envelope_parity.py. Returns None if this
+        segment is not described, and the caller falls back to _strip_buf as before."""
+        rec = self._desc_state.get((ip, seg))
+        if rec is None:
+            return None
+        r, g, b, t0, tau, peak = rec
+        tbl = self._bri_tbl.get(True)
+        if tbl is None:
+            return None
+        frac = sw._saw_frac(t0, tau, time.monotonic() if now is None else now)
+        er, eg, eb = sw._env_rgb(r, g, b, frac, peak)
+        cr, cg, cb, on = sw._bri_lut_apply(er, eg, eb, tbl[1], self.live_color)
+        return (cr, cg, cb) if on else (0, 0, 0)
+
+    def _desc_write(self, slot, r, g, b, t0_wall, tau, peak=1.0):
+        """Describe one render slot's segment as a sawtooth envelope.
+
+        t0 arrives on the WALL clock, because that is what the scene loops keep their
+        change-times on (time.time()), and leaves on CLOCK_MONOTONIC, because that is the only
+        clock shared with the worker process and the only one that cannot step. Converted here,
+        once per behaviour change, rather than at either end — the scene loops should not have
+        to know a second clock exists, and the worker must never see anything but monotonic.
+
+        Returns False if this slot cannot be described (not a strip segment, unmapped, or a
+        bulb-string device, which uses the bulb brightness curve and not the strip table the
+        worker was given); the caller then paints it the old way."""
+        bus = self._strip_bus
+        if bus is None:
+            return False
+        dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
+        if seg == 0 or dev in self._bulb_string_indices:
+            return False
+        ip = self.light_map[dev] if dev < len(self.light_map) else None
+        if ip is None:
+            return False
+        bus_slot = bus.slot_of.get(ip)
+        if bus_slot is None:
+            return False
+        t0_mono = time.monotonic() - (time.time() - t0_wall)
+        bus.write_desc(bus_slot, seg, (r, g, b), t0_mono, tau, peak)
+        # Kept so /state can show what this segment is doing without the workers having to
+        # write their frames back across the bus — see _desc_ui_color.
+        self._desc_state[(ip, seg)] = (r, g, b, t0_mono, tau, peak)
+        return True
+
+    def _desc_publish_bri(self):
+        """Make sure the workers hold the CURRENT strip brightness table. Safe to call per frame.
+
+        Two things can invalidate what they hold, and only one of them is the table: the thumb
+        positions (which _bri_new_v_table already caches on) and live_color, which _bri_apply
+        borrows for a greyscale pixel and which moves independently of any thumb. Both are in
+        the key, so a stale window can outlive at most the frame it changed on.
+
+        The publish itself is 256 doubles and a generation bump — rare, because the key only
+        moves when a thumb is dragged (eased, so a short burst) or the scene colour changes."""
+        bus = self._strip_bus
+        if bus is None:
+            return
+        live = self.live_color
+        key = (self.bri_min_strip, self.bri_max_strip, live)
+        if key == self._desc_bri_key:
+            return
+        tbl, ceiling = self._bri_new_v_table(True)
+        bus.set_bri_table(tbl, ceiling, live)
+        self._desc_bri_key = key
 
     def _cell(self, i):
         """Grid cell (col, row) of a flood index. Multi-row uses divmod(i, C); 2-row is the real
@@ -11046,6 +11224,10 @@ class SceneEngine:
             # dedupe cache has to be dropped with it or every segment that was flagged outgoing
             # would be remembered as still flagged and never re-pushed.
             self._bus_outg_last.clear()
+            # Lever B: a new scene must never inherit the last one's envelopes. The incoming
+            # scene re-describes what it owns on its first frame; anything it does not own is
+            # back on the frame array immediately, which is the safe direction to fail.
+            self._desc_clear_all()
         self._instant = instant   # hold/preview → scenes skip their entry roll-out
         # Leaving Strobe: drop the per-bulb rate cap so the incoming scene's first frame lands at
         # once. Strobe is the only scene that ends its every half-period with a FORCED full-fleet
@@ -15032,6 +15214,12 @@ class SceneEngine:
         variation = 0.1 + self.drift_amount * 0.4
         now = time.time()
         slot_t0 = [now] * n          # when each slot last got a new hue (sawtooth reset point)
+        recolored = []               # slots given a new hue on THIS beat tick — with recipes on
+                                     # (see _desc_active) these are the only ones that need
+                                     # re-describing, because nothing else about the envelope
+                                     # changes between ticks except the clock the worker reads.
+        desc_tau = None              # the tau the live recipes were written with
+        described = set()            # slots whose recipe currently stands on the bus
 
         # Entry: NO separate blocking cascade phase — slots are revealed by the exact same shuffled
         # per-tick recolor that drives ongoing motion below (light_hues starts all-None, dark, and
@@ -15100,19 +15288,57 @@ class SceneEngine:
                         continue
                     light_hues[target] = _hue_for(target, h)
                     slot_t0[target] = now
+                    recolored.append(target)
                     changed += 1
             # Each slot decays from its last recolor toward the floor over the time it takes the
             # shuffle to come back around to it (~n/per_tick ticks) — "fade until replaced". 2x'd
             # so a slot lingers well past its next scheduled recolor instead of hitting true black
             # right before the shuffle reaches it again.
             tau = 2.0 * max(interval, (n_live / max(1, per_tick)) * interval)
+            # Lever B. Disco's envelope is a pure function of (hue, t0, tau) — nothing about it
+            # varies from frame to frame except the clock — so with recipes on, the workers are
+            # told what each segment is DOING and evaluate it on their own 40Hz ticks. The loop
+            # below then runs only for the handful of slots recoloured on a beat tick (or for
+            # all of them when tau moves), instead of every slot every frame. Bulb slots and
+            # anything a hold or crossfade owns still go through _set_slot_env exactly as
+            # before — see _desc_active, which says no to the whole frame rather than guessing
+            # per segment.
+            desc = self._desc_active()
+            if desc:
+                self._desc_publish_bri()
+                if not self._desc_live or tau != desc_tau:
+                    # First described frame, or the decay time moved: every recipe is restated.
+                    skip = ()
+                    self._desc_live, desc_tau = True, tau
+                    described.clear()
+                else:
+                    # Steady state, and this is the whole of Lever B: a segment whose recipe
+                    # still stands is not touched at all. No hue conversion, no _set_slot, no
+                    # brightness pass, no bus write — the worker is already drawing its frames.
+                    skip = described.difference(recolored)
+            else:
+                if self._desc_live:
+                    self._desc_clear_all()   # hand every segment back before repainting it
+                    described.clear()
+                    desc_tau = None
+                skip = ()
             for slot in range(n):
                 hue = light_hues[slot]
                 if hue is None:
                     continue
+                if slot in skip:
+                    continue
                 dr, dg, db = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
                 cr, cg, cb = int(dr * 255), int(dg * 255), int(db * 255)
+                # Bulbs are never describable (the recipe carries the STRIP brightness curve,
+                # and a flood slot has no segment), so they keep being painted every frame
+                # exactly as before — skipping them would freeze their envelope mid-decay.
+                if desc and self._desc_write(slot, cr, cg, cb, slot_t0[slot], tau):
+                    described.add(slot)
+                    continue
+                described.discard(slot)
                 self._set_slot_env(slot, cr, cg, cb, self._saw_frac(slot_t0[slot], tau, now))
+            del recolored[:]
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _strobe_loop(self):
@@ -16644,6 +16870,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "grid_cols": engine.grid_cols,
                     "target_fps": round(engine.target_fps, 1),
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
+                    # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.
+                    "strip_recipes": engine.strip_recipes_enabled,
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
@@ -17104,12 +17332,15 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/fps":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
-                fps, slew = engine.set_speed_controls(
+                fps, slew, recipes = engine.set_speed_controls(
                     target_fps=body.get("target_fps"),
-                    motion_slew_s=body.get("motion_slew_s"))
-                save_settings_keys(target_fps=fps, motion_slew_s=slew)
+                    motion_slew_s=body.get("motion_slew_s"),
+                    strip_recipes=body.get("strip_recipes"))
+                save_settings_keys(target_fps=fps, motion_slew_s=slew,
+                                   strip_recipes=recipes)
                 self._json({"target_fps": round(fps, 1),
-                            "motion_slew_s": round(slew, 3)})
+                            "motion_slew_s": round(slew, 3),
+                            "strip_recipes": recipes})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -17549,7 +17780,8 @@ def main():
                                  for k, v in settings["strip_dir"].items()}
         engine.set_speed_controls(
             target_fps=settings.get("target_fps", engine.target_fps),
-            motion_slew_s=settings.get("motion_slew_s", engine.strip_motion_slew_s))
+            motion_slew_s=settings.get("motion_slew_s", engine.strip_motion_slew_s),
+            strip_recipes=settings.get("strip_recipes", engine.strip_recipes_enabled))
         if "beat_latency_s" in settings:
             engine.beat_latency = max(0.0, min(0.5, float(settings.get("beat_latency_s", 0.10))))
         # Split strip/bulb brightness (2026-09, was one shared bri_min/bri_max pair). Prefer the

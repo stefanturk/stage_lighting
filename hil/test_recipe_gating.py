@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Recipes may only be live when nothing else in the main process owns the segment.
+
+Lever B's parity arithmetic is proven byte-for-byte elsewhere (hil/test_envelope_parity.py).
+What this file pins is the OTHER half of the risk: WHEN a worker is allowed to own a segment's
+frames at all. Everything _desc_active() refuses on is machinery that overrides a segment's
+plain colour inside _set_slot — a hold, the rollout wave, a crossfade's second writer, the
+scene-entry reveal gate. If a recipe stayed live through any of those, the worker and the render
+loop would both be driving the same segment and the strip would flicker between two answers.
+
+Also pins the master switch, which is the whole reason this can ship unwatched: it is OFF by
+default, and turning it off must SCRUB live recipes, not merely stop writing new ones.
+
+    python3 hil/test_recipe_gating.py
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import stage_lighting as sl                                        # noqa: E402
+
+
+def main():
+    results = []
+
+    def check(name, ok, detail=""):
+        results.append(ok)
+        print("  %-3s %-58s %s" % ("ok" if ok else "FAIL", name, detail))
+
+    eng = sl.SceneEngine(sl.VirtualDriver(4), None, sl.TapTempo())
+
+    print("the switch is off until someone turns it on")
+    check("defaults to off", eng.strip_recipes_enabled is False,
+          "nobody has looked at the rig with this on yet")
+    check("...and _desc_active refuses", not eng._desc_active())
+
+    class _Bus(object):
+        def __init__(self):
+            self.slot_of = {}
+            self.cleared = 0
+            self.written = []
+        def clear_desc_all(self):
+            self.cleared += 1
+        def write_desc(self, slot, seg, col, t0, tau, peak=1.0):
+            self.written.append((slot, seg, col, t0, tau, peak))
+        def set_bri_table(self, tbl, ceiling, live):
+            pass
+
+    bus = _Bus()
+    eng._strip_bus = bus
+    eng.strip_recipes_enabled = True
+    eng.current = "disco"
+    check("a scene that has never started is still refused", not eng._desc_active(),
+          "_handoff_gen is -1 until a scene actually runs")
+    eng._gen = eng._handoff_gen = 1
+    eng._reveal_last_claim = time.monotonic() - eng.BLEND_S - 1.0
+    check("on, with a bus and a settled plain scene, it allows them", eng._desc_active())
+
+    print("every main-process owner of a segment vetoes the whole frame")
+    cases = [
+        ("the 'off' scene bypasses the brightness window",
+         lambda: setattr(eng, "current", "off")),
+        ("a DARK_BREATHE scene substitutes a time-varying glow",
+         lambda: setattr(eng, "current", "sparkle")),
+        ("a bulb/device hold is spotlighting something",
+         lambda: eng._highlight.add(0)),
+        ("a hold is fading out",
+         lambda: eng._highlight_fade.__setitem__(0, (time.monotonic(), (1, 1, 1), True))),
+        ("a per-segment hold is spotlighting something",
+         lambda: eng._highlight_segs.add((0, 1))),
+        ("the rollout wave owns a strip",
+         lambda: eng._strip_roll.__setitem__(0, object())),
+        ("the scene-entry reveal gate is still pacing writes",
+         lambda: setattr(eng, "_entry_gate", {"until": time.monotonic() + 5, "reveal": {}})),
+        ("a crossfade has a second writer",
+         lambda: setattr(eng, "_outgoing_deadline", time.monotonic() + 5)),
+        ("a slot is still easing from the outgoing scene's colour",
+         lambda: setattr(eng, "_reveal_last_claim", time.monotonic())),
+    ]
+    for label, arm in cases:
+        # reset to the permissive state
+        eng.current = "disco"
+        eng._highlight = set()
+        eng._highlight_fade = {}
+        eng._highlight_segs = set()
+        eng._strip_roll = {}
+        eng._entry_gate = None
+        eng._outgoing_deadline = 0.0
+        eng._gen = eng._handoff_gen = 1
+        eng._reveal_last_claim = time.monotonic() - eng.BLEND_S - 1.0
+        assert eng._desc_active(), "permissive baseline broken before: %s" % label
+        arm()
+        check(label, not eng._desc_active())
+
+    # back to permissive
+    eng.current = "disco"
+    eng._highlight = set()
+    eng._highlight_fade = {}
+    eng._highlight_segs = set()
+    eng._strip_roll = {}
+    eng._entry_gate = None
+    eng._outgoing_deadline = 0.0
+    eng._gen = eng._handoff_gen = 1
+    eng._reveal_last_claim = time.monotonic() - eng.BLEND_S - 1.0
+
+    print("no bus, no recipes")
+    eng._strip_bus = None
+    check("a rig with no workers never describes anything", not eng._desc_active())
+    eng._strip_bus = bus
+
+    print("turning the switch off scrubs what is already live")
+    eng._desc_live = True
+    before = bus.cleared
+    eng.set_speed_controls(strip_recipes=False)
+    check("the switch is off", eng.strip_recipes_enabled is False)
+    check("live recipes were cleared, not just left to rot", bus.cleared > before,
+          "otherwise the workers keep drawing stale envelopes under the repaint")
+    check("_desc_live is reset", eng._desc_live is False)
+
+    print("a scene switch cannot leave the last scene's envelopes behind")
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "..", "stage_lighting.py")).read()
+    head = src[src.index("def _set_scene_locked"):]
+    head = head[:head.index("\n    def ", 10)]
+    check("_set_scene_locked clears them", "_desc_clear_all()" in head)
+
+    print("only a real strip segment can be described")
+    eng.strip_recipes_enabled = True
+    eng.light_map = ["10.0.0.1"]
+    eng._slots = [(0, 0)]               # a flood slot: device 0, seg 0
+    bus.slot_of = {"10.0.0.1": 0}
+    check("a bulb slot is refused", not eng._desc_write(0, 1, 2, 3, time.time(), 1.0),
+          "the recipe carries the STRIP brightness curve")
+    eng._slots = [(0, 1)]               # now a strip segment
+    eng._bulb_string_indices = {0}
+    check("a bulb-string device is refused",
+          not eng._desc_write(0, 1, 2, 3, time.time(), 1.0),
+          "it uses the bulb curve, not the table the worker was given")
+    eng._bulb_string_indices = set()
+    check("a strip segment is accepted", eng._desc_write(0, 1, 2, 3, time.time(), 1.0))
+
+    print("t0 crosses the boundary on the clock the worker actually reads")
+    bus.written = []
+    t_wall = time.time()
+    eng._desc_write(0, 1, 2, 3, t_wall, 1.0)
+    sent_t0 = bus.written[-1][3]
+    check("wall-clock t0 is converted to monotonic",
+          abs(sent_t0 - time.monotonic()) < 0.5 and abs(sent_t0 - t_wall) > 1000,
+          "sent %.3f, wall was %.3f — a wall t0 would decode as an ancient envelope" % (
+              sent_t0, t_wall))
+
+    print("PASS" if all(results) else "FAIL")
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
