@@ -4438,6 +4438,9 @@ TM_SERIES = (
     "frame_late_scene", "late_ms_max", "tx_pps", "strip_fps", "flush_hz", "threads", "http_reqs",
     "state_build_ms", "state_cpu_ms", "state_json_ms", "scene_switch_ms", "sample_slip_ms",
     "scene_hz",
+    # Worst gap this sample between a beat-grid boundary and the frame that acted on it. The
+    # scene-side companion to Beat Light's pulse_off_ms; see SceneEngine._beat_edge.
+    "scene_beat_off_ms",
     # Frame-phase accounting (see _PHASE). scene_body_ms is the mean wall cost of one scene
     # frame EXCLUDING its pacing sleep — the "is the frame too expensive" number, against a
     # 25ms budget at 40Hz. seg_dedupe_pct is the share of segment writes a scene offered that
@@ -4471,6 +4474,9 @@ TM_SERIES_MAX = frozenset((
     "audio_shed_rate", "frame_late_flush", "frame_late_pulse", "frame_late_scene",
     "late_ms_max", "state_build_ms", "state_cpu_ms", "state_json_ms", "scene_switch_ms",
     "sample_slip_ms",
+    # A spike detector: the complaint is that the error VARIES, so a decimation bucket that
+    # averaged a 300ms miss across 20 samples would erase the thing the series exists to find.
+    "scene_beat_off_ms",
 ))
 
 # Diag kinds from the audio capture CHILD that belong on the timeline, and their severity.
@@ -5037,6 +5043,11 @@ def _metrics_sampler(engine):
                 "frame_late_flush": pace["flush_late"],
                 "frame_late_pulse": pace["pulse_late"],
                 "frame_late_scene": pace["scene_late"],
+                # Drained, not read: a running max that is never reset reports the worst edge
+                # since boot forever, which is the same latched-telemetry failure the /state
+                # field above is written to avoid. Reads 0.0 whenever no beat-locked scene
+                # reported an edge during the sample.
+                "scene_beat_off_ms": engine._drain_beat_off() * 1000.0,
                 "late_ms_max": pace["late_ms"],
                 "tx_pps": max(0.0, tx_now - tx_prev) / TM_SAMPLE_S,
                 # Strip frames/sec, kept separate from bulb packets: this is the one that
@@ -6818,6 +6829,12 @@ class SceneEngine:
         # (hil/test_envelope_parity.py), but nobody has yet LOOKED at the rig with it on, and
         # flipping one setting is a far better answer to "that looks wrong" than a rollback.
         self.strip_recipes_enabled = False
+        # Wake a beat-locked scene loop ON the grid boundary instead of at whatever frame happens
+        # to follow it (see _frame_wait_dt's beat_s argument). ON by default — an edge that lands
+        # late is a defect, not a look — but live-switchable and persisted so the rig can be A/B'd
+        # against the old behaviour in one deploy, and so "that looks wrong" is one POST to undo
+        # rather than a rollback. Same reasoning as strip_recipes above.
+        self.beat_edge_snap = True
         # Whether recipes were live on the previous frame — the edge matters, because turning
         # them off has to SCRUB them, or the workers keep evaluating stale envelopes while the
         # render loop paints over the top and the two fight.
@@ -7251,6 +7268,16 @@ class SceneEngine:
         # lamps are really doing, which is exactly the thing worth being able to see.
         self._pulse_firing = False
         self._pulse_fire_seq = 0
+        # The scene-side twin of _pulse_fire_off (see _beat_edge). Beat Light polls the beat grid
+        # at a fixed 50Hz and lands ~11ms past each tick; a scene loop polls the SAME grid once
+        # per rendered frame, and the render loop was MEASURED on the rig at 10.3Hz under Strobe
+        # and 7.0Hz under Checkers (2026-09-09) — so a scene's edge landed ~48ms and ~71ms late
+        # respectively, and by a different amount every frame. That is why Checkers and Beat
+        # Light visibly disagreed while both were "on the beat". Until this field existed only
+        # one half of that pair was measured, so the gap could be argued about but not seen.
+        self._scene_beat_off = 0.0
+        self._scene_beat_off_t = 0.0    # monotonic stamp; /state reports None once it goes stale
+        self._scene_beat_off_max = 0.0  # drained per sample by the metrics loop
         # "On Silence": when the room goes genuinely quiet (nothing above the level gate for
         # AUDIO_DIM_QUIET_S/_ENTER_S), fall back to the Pulse scene until sound returns —
         # armed from boot, with no requirement that the mic has ever heard anything first (see
@@ -7694,7 +7721,12 @@ class SceneEngine:
         fps = min(self.FPS_MAX, max(self.FPS_MIN, float(self.target_fps or 24.0)))
         return 1.0 / fps
 
-    def _frame_wait_dt(self):
+    EDGE_SNAP_OVERSHOOT_S = 0.002
+    """How far PAST a beat boundary an edge-snapped wake aims. Small enough to be invisible
+    against Beat Light's own ~11ms, large enough that the wake cannot land on the wrong side of
+    the boundary and need a second one."""
+
+    def _frame_wait_dt(self, beat_s=None):
         """Same target rate as _frame_dt(), but tracks a running deadline (per-thread, via
         self._tls) instead of hanging every loop iteration off a fixed sleep duration. A fixed
         `wait(period)` lets each frame's own processing time add directly to the period, so under
@@ -7740,6 +7772,29 @@ class SceneEngine:
         # Stamped AFTER all of this call's own work; body_slept records what the caller is
         # about to sleep for, so the next frame's body measurement can net it out.
         slept = max(0.0, next_tick - now)
+        # Beat-locked callers pass the period they quantize to, and get woken ON the grid
+        # boundary instead of at whatever frame happens to fall after it. Without this a scene
+        # discovers its beat edge only at its next RENDERED frame, so on this router's 3-18Hz
+        # render loop the edge lands 55-320ms late and by a different amount each time --
+        # while Beat Light, polling the identical grid on a fixed 50Hz tick, lands ~11ms late
+        # (see _pulse_fire_off). That gap is the whole of "Checkers and Beat Light are both on
+        # the beat but visibly disagree", and on Strobe -- a 135ms square wave at speed 3 --
+        # the varying part of it is the uneven on/off.
+        #
+        # Bounded on purpose: this can only ever move a wake EARLIER, and only when a boundary
+        # falls inside the sleep we were about to take, so it adds at most one extra wake per
+        # boundary (~7/s on Strobe, ~0.5/s on Checkers). Wake RATE is the thing that costs on
+        # this CPU, so that ceiling is the point. Where the frame period is already shorter
+        # than the gap to the edge, min() picks the frame period and this is inert.
+        #
+        # The running deadline above is untouched: sleeping short means the next entry arrives
+        # before next_tick, so `next_tick += period` marches on and the loop sleeps the
+        # remainder. No drift and no catch-up burst -- that was already designed for.
+        if beat_s and beat_s > 0 and self.beat_edge_snap:
+            elapsed = time.time() - (self.phase_origin - self.beat_latency)
+            # +EDGE_SNAP_OVERSHOOT_S so we land just PAST the boundary and the very next poll
+            # sees the new index. Landing just short would cost a second, tiny wake per edge.
+            slept = min(slept, (beat_s - (elapsed % beat_s)) + self.EDGE_SNAP_OVERSHOOT_S)
         self._tls.body_slept = slept
         self._tls.body_t0 = time.monotonic()
         return slept
@@ -7774,7 +7829,8 @@ class SceneEngine:
             return self.STRIP_SLEW_S
         return self.strip_motion_slew_s
 
-    def set_speed_controls(self, target_fps=None, motion_slew_s=None, strip_recipes=None):
+    def set_speed_controls(self, target_fps=None, motion_slew_s=None, strip_recipes=None,
+                           beat_edge_snap=None):
         """Live-tune the animation frame rate and the strip motion slew.
 
         (CPU/sim only — neither affects the bulb wire rate.) motion_slew_s is pushed to the
@@ -7795,7 +7851,15 @@ class SceneEngine:
             self.strip_recipes_enabled = bool(strip_recipes)
             if not self.strip_recipes_enabled:
                 self._desc_clear_all()     # see _desc_live — leaving them live would fight
-        return self.target_fps, self.strip_motion_slew_s, self.strip_recipes_enabled
+        if beat_edge_snap is not None:
+            # No scrub needed on the way off, unlike recipes: this only changes how long a loop
+            # sleeps, so the next frame simply paces the old way. The stamp is cleared so the
+            # first reading after a flip is this mode's, not the previous one's.
+            self.beat_edge_snap = bool(beat_edge_snap)
+            self._scene_beat_off_t = 0.0
+            self._scene_beat_off_max = 0.0
+        return (self.target_fps, self.strip_motion_slew_s, self.strip_recipes_enabled,
+                self.beat_edge_snap)
 
     def _two_rows(self):
         """Whether the stage is exactly a 2-row (front/back) layout. Driven by the explicit,
@@ -10058,6 +10122,29 @@ class SceneEngine:
         elapsed = time.time() - (self.phase_origin - self.beat_latency)
         return (elapsed / beat_s) % 1.0
 
+    def _drain_beat_off(self):
+        """Worst edge lateness since the last call, in seconds, and reset. Read once per
+        metrics sample. Draining rather than reading is deliberate: a running max that is never
+        reset reports the worst edge since BOOT forever, which is a series that can only move
+        one way -- the defect pattern this project has now shipped three times."""
+        v = self._scene_beat_off_max
+        self._scene_beat_off_max = 0.0
+        return v
+
+    def _beat_edge(self, beat_s):
+        """Stamp how late this frame is discovering a beat-grid edge, in seconds.
+
+        The scene-side twin of _pulse_fire_off (_beat_pulse_loop), computed identically and
+        against the same grid so the two are directly comparable -- which is the entire point.
+        Beat Light already published its own lateness; the scenes it is supposed to agree with
+        published nothing, so "Beat Light and Checkers disagree" could only ever be argued
+        about rather than measured. Call this at the instant the edge is ACTED ON, not when it
+        is computed."""
+        self._scene_beat_off = self._beat_frac(beat_s) * beat_s
+        self._scene_beat_off_t = time.monotonic()
+        if self._scene_beat_off > self._scene_beat_off_max:
+            self._scene_beat_off_max = self._scene_beat_off
+
     def _next_beat_wait(self, beat_s):
         """Wait until the next multiple of beat_s from phase_origin.
         Exits early if the scene stops or the speed for the current scene changes."""
@@ -11626,9 +11713,10 @@ class SceneEngine:
                         self._set_cell(i, pr, pg, pb)
 
                     if tick == last_tick:
-                        self._tls.stop.wait(self._frame_wait_dt())
+                        self._tls.stop.wait(self._frame_wait_dt(interval))
                         continue
                     last_tick = tick
+                    self._beat_edge(interval)
 
                     # Switch: advance to next step in cycle
                     cur_loc = CYCLE[seq_idx % len(CYCLE)]
@@ -13414,7 +13502,14 @@ class SceneEngine:
                 bi = self._beat_index(beat_s)
                 if bi != phase:                 # new beat → swap groups (refresh color each 2 beats)
                     phase = bi
-                    swap_t = time.time()
+                    self._beat_edge(beat_s)
+                    # The GRID's boundary for this beat, not the wall clock of the frame that
+                    # happened to notice it. _saw_frac decays from swap_t, so anchoring it to
+                    # detection time started the white group's ramp as late as the frame was --
+                    # and a scene loop can be a whole frame period late (10.3Hz measured on the
+                    # rig under Strobe). This is the same reference _beat_index itself uses, so
+                    # the ramp is correct even on a frame the loop genuinely missed.
+                    swap_t = (self.phase_origin - self.beat_latency) + bi * beat_s
                     if phase % 2 == 0:
                         r, g, b = self.live_color
                 sec = self._faded_complement((r, g, b))
@@ -13428,7 +13523,7 @@ class SceneEngine:
                 frac = self._saw_frac(swap_t, beat_s, time.time())
                 for slot in comp:
                     self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
-                self._tls.stop.wait(self._frame_wait_dt())
+                self._tls.stop.wait(self._frame_wait_dt(beat_s))
             return
 
         # 1–2 row: even/odd slot positions alternate, strip segments counted individually.
@@ -13461,7 +13556,8 @@ class SceneEngine:
             bi = self._beat_index(beat_s)
             if bi != phase:                     # new beat → swap groups (refresh color each 2 beats)
                 phase = bi
-                swap_t = time.time()
+                self._beat_edge(beat_s)
+                swap_t = (self.phase_origin - self.beat_latency) + bi * beat_s   # see multi-row
                 if phase % 2 == 0:
                     r, g, b = self.live_color
             sec = self._faded_complement((r, g, b))
@@ -13471,7 +13567,7 @@ class SceneEngine:
             frac = self._saw_frac(swap_t, beat_s, time.time())
             for slot in comp:
                 self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)   # white caps at 70% (see multi-row note)
-            self._tls.stop.wait(self._frame_wait_dt())
+            self._tls.stop.wait(self._frame_wait_dt(beat_s))
 
     def _split_corner_track(self, prev=None):
         """A boustrophedon ("U-turn") track over the stage starting from a random corner.
@@ -14086,6 +14182,8 @@ class SceneEngine:
                     self._set_slot(slot, cr, cg, cb, on)
 
             bi = self._beat_index(beat_s)
+            if bi != last_beat:
+                self._beat_edge(beat_s)
             for _ in range(min(4, max(0, bi - last_beat))):   # step on each beat boundary crossed
                 for ti, track in enumerate(tracks):
                     for d in dots[ti]:
@@ -14095,7 +14193,7 @@ class SceneEngine:
                         d[2] = random.uniform(0.75, 1.25)
                     self._disperse(dots[ti], len(track))
             last_beat = bi
-            self._tls.stop.wait(self._frame_wait_dt())
+            self._tls.stop.wait(self._frame_wait_dt(beat_s))
 
     def _fireworks_loop(self, r, g, b):
         # A blast IGNITES at the dead center of each row and a shockwave races outward to both
@@ -14945,7 +15043,7 @@ class SceneEngine:
                             B = int(pb + (B - pb) * e)
                     self._set_slot(slot, R, G, B)
 
-            self._tls.stop.wait(self._frame_wait_dt())
+            self._tls.stop.wait(self._frame_wait_dt(period))
 
     def _heartbeat_loop(self, r, g, b):
         """Each beat-tick, ~1/4 of all LIGHT UNITS flash together — a unit is one whole bulb OR
@@ -15014,6 +15112,7 @@ class SceneEngine:
             now = time.monotonic()
             if bi != cur_bi:
                 cur_bi = bi
+                self._beat_edge(stride_s)
                 # Never split a tick's draw across a reshuffle boundary — that used to risk
                 # picking the same unit twice within one pass (the last unit of the old order
                 # landing early in a freshly reshuffled one). Reshuffling happens strictly BETWEEN
@@ -15055,7 +15154,7 @@ class SceneEngine:
                     self._set_slot(slot, int(col[0]), int(col[1]), int(col[2]))
                 else:
                     self._set_slot(slot, int(floor_col[0]), int(floor_col[1]), int(floor_col[2]))
-            self._tls.stop.wait(self._frame_wait_dt())
+            self._tls.stop.wait(self._frame_wait_dt(stride_s))
 
     def _shift_loop(self, r, g, b):
         front = self._front()
@@ -15291,6 +15390,7 @@ class SceneEngine:
             tick = self._beat_index(interval)
             if tick != last_tick:        # scatter the next batch of new hues on the beat-tick
                 last_tick = tick
+                self._beat_edge(interval)
                 # If this is the OUTGOING generation of a live crossfade rollout, some of `order`
                 # has been claimed by the incoming scene (see _set_slot) — those _set_slot calls
                 # are silent no-ops now, so counting them against per_tick would quietly starve
@@ -15365,7 +15465,7 @@ class SceneEngine:
                 described.discard(slot)
                 self._set_slot_env(slot, cr, cg, cb, self._saw_frac(slot_t0[slot], tau, now))
             del recolored[:]
-            self._tls.stop.wait(self._frame_wait_dt())
+            self._tls.stop.wait(self._frame_wait_dt(interval))
 
     def _strobe_loop(self):
         # Phase-locked to the shared beat grid via _beat_index (same idiom Checkers/Disco use)
@@ -15403,6 +15503,7 @@ class SceneEngine:
                 lit_parity = tick % 2
             if tick != last_tick:
                 last_tick = tick
+                self._beat_edge(half)
                 if tick % 2 == lit_parity:
                     d = self.drift_amount
                     if d > 0:
@@ -15418,7 +15519,7 @@ class SceneEngine:
                     self._set_all_reliable(r, g, b)
                 else:
                     self._set_all_reliable(0, 0, 0, on=False)
-            self._tls.stop.wait(self._frame_wait_dt())
+            self._tls.stop.wait(self._frame_wait_dt(half))
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 
@@ -16862,6 +16963,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "strip_worker_process_count": engine._cached_worker_count,
                     "zombie_process_count": engine._cached_zombie_count,
                     "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
+                    # How late the SCENE found the same beat grid, so the two can be compared in
+                    # one sample. None (not 0, and not the last value) once no beat-locked scene
+                    # has reported for 3s: a health field that keeps publishing a stale verdict
+                    # forever is the latched-telemetry bug this codebase has already shipped
+                    # three times -- _refresh_last_exit's "restarts 214", the strip re-arm
+                    # watchdog, and desc_veto reading '' on a scene that never asked.
+                    "scene_beat_off_ms": (
+                        round(engine._scene_beat_off * 1000, 1)
+                        if (engine._scene_beat_off_t
+                            and time.monotonic() - engine._scene_beat_off_t < 3.0) else None),
                     "pulse_enabled": engine.pulse_enabled,
                     "pulse_style": engine.pulse_style,
                     "pulse_rate": engine.pulse_rate,
@@ -16898,6 +17009,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.
                     "strip_recipes": engine.strip_recipes_enabled,
+                    # In the SAME sample as scene_beat_off_ms on purpose -- otherwise an A/B
+                    # reading cannot say which leg it belongs to.
+                    "beat_edge_snap": engine.beat_edge_snap,
                     # How many strip segments the WORKERS are currently drawing, and why not
                     # more — the headline number for Lever B. See _desc_active/_desc_veto.
                     "desc_segs": len(engine._desc_state),
@@ -17362,15 +17476,17 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/fps":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
-                fps, slew, recipes = engine.set_speed_controls(
+                fps, slew, recipes, snap = engine.set_speed_controls(
                     target_fps=body.get("target_fps"),
                     motion_slew_s=body.get("motion_slew_s"),
-                    strip_recipes=body.get("strip_recipes"))
+                    strip_recipes=body.get("strip_recipes"),
+                    beat_edge_snap=body.get("beat_edge_snap"))
                 save_settings_keys(target_fps=fps, motion_slew_s=slew,
-                                   strip_recipes=recipes)
+                                   strip_recipes=recipes, beat_edge_snap=snap)
                 self._json({"target_fps": round(fps, 1),
                             "motion_slew_s": round(slew, 3),
-                            "strip_recipes": recipes})
+                            "strip_recipes": recipes,
+                            "beat_edge_snap": snap})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -17811,7 +17927,8 @@ def main():
         engine.set_speed_controls(
             target_fps=settings.get("target_fps", engine.target_fps),
             motion_slew_s=settings.get("motion_slew_s", engine.strip_motion_slew_s),
-            strip_recipes=settings.get("strip_recipes", engine.strip_recipes_enabled))
+            strip_recipes=settings.get("strip_recipes", engine.strip_recipes_enabled),
+            beat_edge_snap=settings.get("beat_edge_snap", engine.beat_edge_snap))
         if "beat_latency_s" in settings:
             engine.beat_latency = max(0.0, min(0.5, float(settings.get("beat_latency_s", 0.10))))
         # Split strip/bulb brightness (2026-09, was one shared bri_min/bri_max pair). Prefer the
