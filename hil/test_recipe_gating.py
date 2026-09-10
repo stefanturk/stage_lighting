@@ -140,6 +140,18 @@ def main():
     eng._bulb_string_indices = set()
     check("a strip segment is accepted", eng._desc_write(0, 1, 2, 3, time.time(), 1.0))
 
+    print("a superseded scene cannot leave a recipe behind")
+    # A late COLOUR is overwritten by the next frame; a late RECIPE is evaluated forever. Seen
+    # on the rig: 2 segments still carrying disco's envelope after the switch to pulse.
+    eng._gen = 5
+    eng._handoff_gen = 5
+    eng._tls.gen = 4                     # this thread belongs to an abandoned generation
+    bus.written = []
+    check("a stale generation's recipe is rejected",
+          not eng._desc_write(0, 1, 2, 3, time.time(), 1.0) and not bus.written)
+    eng._tls.gen = 5
+    check("the live generation's is accepted", eng._desc_write(0, 1, 2, 3, time.time(), 1.0))
+
     print("t0 crosses the boundary on the clock the worker actually reads")
     bus.written = []
     t_wall = time.time()

@@ -6831,6 +6831,10 @@ class SceneEngine:
         # (ip, seg) -> the recipe currently on the bus for it. Main's own copy of what it told
         # the workers, so /state can re-evaluate it for the UI — see _desc_ui_color.
         self._desc_state = {}
+        # Why the last frame was NOT described, or "" if it was. A boolean switch plus a
+        # flat result is not diagnosable: "recipes are on but nothing got faster" has half a
+        # dozen possible causes and they are all invisible from outside the process.
+        self._desc_veto = "off"
         # Brightness windows — live (eased) values + their ease targets. See BRI_REF_MIN /
         # BRI_EASE_S and _bri_apply(). Persisted as top-level keys in settings.json.
         # Split into independent strip/bulb pairs (2026-09 request, was one shared pair) — each
@@ -9366,21 +9370,31 @@ class SceneEngine:
         brightness window entirely, and DARK_BREATHE_SCENES substitute a time-varying glow that
         is not expressible as a table entry. Neither of the recipe scenes is in either set — see
         hil/test_envelope_parity.py."""
-        if not self.strip_recipes_enabled or self._strip_bus is None:
+        if not self.strip_recipes_enabled:
+            self._desc_veto = "off"
+            return False
+        if self._strip_bus is None:
+            self._desc_veto = "no-bus"
             return False
         if self.current == 'off' or self.current in self.DARK_BREATHE_SCENES:
+            self._desc_veto = "scene"
             return False
         if self._highlight or self._highlight_fade or self._highlight_segs or self._strip_roll:
+            self._desc_veto = "hold" if not self._strip_roll else "roll"
             return False                    # a hold or rollout owns some segment
         if self._entry_gate is not None:
+            self._desc_veto = "entry-gate"
             return False                    # scene-entry reveal is still pacing writes
         if self._gen != self._handoff_gen or time.monotonic() < self._outgoing_deadline:
+            self._desc_veto = "crossfade"
             return False                    # a crossfade has two writers
         # A slot claimed within BLEND_S is still being eased FROM the outgoing scene's colour
         # by _set_slot itself. That blend is per-slot state in the main process and cannot be
         # expressed as a recipe, so no frame is described until the newest one has landed.
         if (time.monotonic() - self._reveal_last_claim) < self.BLEND_S:
+            self._desc_veto = "blend"
             return False
+        self._desc_veto = ""
         return True
 
     def _desc_clear_all(self):
@@ -9440,6 +9454,13 @@ class SceneEngine:
         worker was given); the caller then paints it the old way."""
         bus = self._strip_bus
         if bus is None:
+            return False
+        # Same gate _set_slot opens with, and for a sharper reason. A superseded scene thread
+        # only notices at its next loop top, so it can still be mid-frame when the switch
+        # happens — and a COLOUR that lands late is overwritten by the new scene's next frame,
+        # while a RECIPE that lands late keeps being evaluated by a worker forever. Measured on
+        # the rig: 2 segments were still carrying disco's envelope after a switch to pulse.
+        if self._stale_writer(getattr(self._tls, 'gen', -1)):
             return False
         dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
         if seg == 0 or dev in self._bulb_string_indices:
@@ -16872,6 +16893,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.
                     "strip_recipes": engine.strip_recipes_enabled,
+                    # How many strip segments the WORKERS are currently drawing, and why not
+                    # more — the headline number for Lever B. See _desc_active/_desc_veto.
+                    "desc_segs": len(engine._desc_state),
+                    "desc_veto": engine._desc_veto,
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
