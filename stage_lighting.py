@@ -9509,6 +9509,45 @@ class SceneEngine:
         cr, cg, cb, on = sw._bri_lut_apply(er, eg, eb, tbl[1], self.live_color)
         return (cr, cg, cb) if on else (0, 0, 0)
 
+    def _desc_target(self, slot):
+        """Resolve a render slot to the (bus_slot, seg) a recipe would address, or None.
+
+        None means "paint this one the old way": a flood/bulb slot, an unmapped device, a
+        bulb-string device (it uses the bulb brightness curve, not the strip table the worker
+        holds), or a rig with no workers. Factored out of _desc_write because a scene that
+        skips repainting in the steady state has to know which of its slots the workers are
+        covering WITHOUT writing anything -- the bulbs in the same group still need painting
+        every frame or their envelope freezes mid-decay."""
+        bus = self._strip_bus
+        if bus is None:
+            return None
+        dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
+        if seg == 0 or dev in self._bulb_string_indices:
+            return None
+        ip = self.light_map[dev] if dev < len(self.light_map) else None
+        if ip is None:
+            return None
+        bus_slot = bus.slot_of.get(ip)
+        if bus_slot is None:
+            return None
+        return bus_slot, seg, ip
+
+    def _desc_clear(self, slot):
+        """Drop ONE slot's recipe, handing that segment back to the frame array.
+
+        Checkers needs this and Disco never did: its two groups TRADE roles every beat, so a
+        segment that was running the complement's decay envelope becomes a flat primary-colour
+        cell on the next swap. Without a per-segment clear the worker would keep evaluating the
+        old envelope underneath the new flat colour and the cell would keep pulsing -- the
+        "a recipe outlives a stale frame" hazard, which is permanent precisely because nothing
+        overwrites a recipe the way the next frame overwrites a colour."""
+        t = self._desc_target(slot)
+        if t is None:
+            return
+        bus_slot, seg, ip = t
+        self._strip_bus.clear_desc(bus_slot, seg)
+        self._desc_state.pop((ip, seg), None)
+
     def _desc_write(self, slot, r, g, b, t0_wall, tau, peak=1.0):
         """Describe one render slot's segment as a sawtooth envelope.
 
@@ -9531,15 +9570,10 @@ class SceneEngine:
         # the rig: 2 segments were still carrying disco's envelope after a switch to pulse.
         if self._stale_writer(getattr(self._tls, 'gen', -1)):
             return False
-        dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
-        if seg == 0 or dev in self._bulb_string_indices:
+        t = self._desc_target(slot)
+        if t is None:
             return False
-        ip = self.light_map[dev] if dev < len(self.light_map) else None
-        if ip is None:
-            return False
-        bus_slot = bus.slot_of.get(ip)
-        if bus_slot is None:
-            return False
+        bus_slot, seg, ip = t
         t0_mono = time.monotonic() - (time.time() - t0_wall)
         bus.write_desc(bus_slot, seg, (r, g, b), t0_mono, tau, peak)
         # Kept so /state can show what this segment is doing without the workers having to
@@ -13496,6 +13530,8 @@ class SceneEngine:
                 return
             phase = -1
             swap_t = time.time()
+            desc_key = None          # what the live recipes encode; see the Lever B block below
+            desc_slots = frozenset()  # slots the workers cover; rebuilt on each restate
             while not self._tls.stop.is_set() and self._is_current():
                 speed = self.scene_speeds.get('checkers', 1)
                 beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
@@ -13518,11 +13554,71 @@ class SceneEngine:
                 # peaks at 70%, not full: near-white drives all three RGB channels, so at 100% it
                 # visibly outshone the colored cells.
                 prim, comp = (group_a, group_b) if phase % 2 == 0 else (group_b, group_a)
-                for slot in prim:
-                    self._set_slot(slot, r, g, b)
+
+                # Lever B for Checkers. Everything on a strip here is constant BETWEEN swaps --
+                # the primary group is a flat colour and the complement group is a pure
+                # sawtooth from swap_t -- so with recipes on, both are stated once per swap and
+                # the workers draw every frame in between on their own 40Hz ticks. Checkers was
+                # the worst scene on the rig for this: 60 slots repainted every frame put the
+                # frame BODY at 131ms against a 25ms budget, which made it body-bound
+                # (frame_late_scene 6.6 == scene_hz 6.6, i.e. every frame already late) and
+                # therefore immune to the beat-edge snap that fixed Strobe. Cutting the body is
+                # the only lever that moves it.
+                #
+                # Bulbs in either group are NOT describable and keep being painted every frame,
+                # or their envelope would freeze mid-decay -- hence _desc_target rather than
+                # "did _desc_write succeed", since the steady state writes nothing at all.
+                desc = self._desc_active()
+                # Everything the live recipes encode, so any change to any of it restates
+                # them. swap_t and beat_s are in here because they ARE the recipe's t0 and tau:
+                # a tempo change moves tau, and _align_to_audio_beat moving phase_origin moves
+                # t0, neither of which advances `phase`. Without them the workers would keep
+                # decaying on the old grid after a re-align. Rounded to 1ms so ordinary
+                # float noise in the tracked tempo doesn't restate every frame.
+                key = (phase, r, g, b, round(swap_t, 3), round(beat_s, 3))
+                if desc:
+                    self._desc_publish_bri()
+                    restate = (not self._desc_live) or key != desc_key
+                    if restate:
+                        self._desc_live, desc_key = True, key
+                        # Which slots the workers cover, resolved ONCE per swap rather than per
+                        # slot per frame. _desc_target is only a few dict/list lookups, but the
+                        # steady state runs it for all 60 slots at 20Hz to answer a question
+                        # whose answer is fixed by the rig's geometry — and after the body came
+                        # down to 35ms that was a visible share of what remained.
+                        desc_slots = frozenset(
+                            sl for sl in (group_a + group_b)
+                            if self._desc_target(sl) is not None)
+                else:
+                    if self._desc_live:
+                        self._desc_clear_all()   # hand every segment back before repainting
+                    desc_key = None
+                    restate = True
+
                 frac = self._saw_frac(swap_t, beat_s, time.time())
-                for slot in comp:
-                    self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
+                if desc and not restate:
+                    # The whole of the win: strip segments are already being drawn by the
+                    # workers (complement) or standing in the frame array (primary), so they
+                    # are not touched at all. Only the bulbs cost anything.
+                    for slot in prim:
+                        if slot not in desc_slots:
+                            self._set_slot(slot, r, g, b)
+                    for slot in comp:
+                        if slot not in desc_slots:
+                            self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
+                else:
+                    for slot in prim:
+                        # The groups TRADE roles every swap, so a slot that was running the
+                        # complement's envelope is now a flat cell: drop its recipe or the
+                        # worker keeps decaying it underneath the colour written here.
+                        if desc:
+                            self._desc_clear(slot)
+                        self._set_slot(slot, r, g, b)
+                    for slot in comp:
+                        if desc and self._desc_write(slot, sec[0], sec[1], sec[2],
+                                                     swap_t, beat_s, peak=0.70):
+                            continue
+                        self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
                 self._tls.stop.wait(self._frame_wait_dt(beat_s))
             return
 

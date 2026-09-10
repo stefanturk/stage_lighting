@@ -167,6 +167,44 @@ def main():
     eng._tls.gen = 5
     check("the live generation's is accepted", eng._desc_write(0, 1, 2, 3, time.time(), 1.0))
 
+    print("a recipe can be handed back one segment at a time")
+    # Checkers needs this and Disco never did: its two groups TRADE roles every beat, so a
+    # segment running the complement's decay envelope becomes a flat primary-colour cell on the
+    # next swap. Nothing overwrites a recipe the way the next frame overwrites a colour, so
+    # without a per-segment clear the worker keeps decaying that cell forever underneath the
+    # flat colour written over it -- visible as "some checkers cells pulse and some don't".
+    class _ClearBus(_Bus):
+        def __init__(self):
+            _Bus.__init__(self)
+            self.cleared_segs = []
+        def clear_desc(self, slot, seg):
+            self.cleared_segs.append((slot, seg))
+
+    cb = _ClearBus()
+    cb.slot_of = {"10.0.0.1": 0}
+    eng._strip_bus = cb
+    eng.strip_recipes_enabled = True
+    eng.light_map = ["10.0.0.1"]
+    eng._slots = [(0, 1), (0, 2), (0, 0)]     # two strip segments, then a flood slot
+    eng._bulb_string_indices = set()
+    eng._tls.gen = eng._gen
+    check("_desc_target agrees with _desc_write on what is describable",
+          (eng._desc_target(0) is not None) and (eng._desc_target(2) is None)
+          and eng._desc_write(0, 1, 2, 3, time.time(), 1.0)
+          and not eng._desc_write(2, 1, 2, 3, time.time(), 1.0),
+          "the steady state writes NOTHING, so it needs to know this without writing")
+    eng._desc_state[("10.0.0.1", 1)] = "sentinel"
+    eng._desc_clear(0)
+    check("clearing one slot releases exactly that segment",
+          cb.cleared_segs == [(0, 1)], "got %r" % (cb.cleared_segs,))
+    check("...and forgets its cached state", ("10.0.0.1", 1) not in eng._desc_state,
+          "a stale entry would keep showing the old envelope in /state")
+    cb.cleared_segs = []
+    eng._desc_clear(2)
+    check("clearing a bulb slot is a no-op, not an error", cb.cleared_segs == [])
+    eng._strip_bus = bus
+    eng._slots = [(0, 1)]
+
     print("t0 crosses the boundary on the clock the worker actually reads")
     bus.written = []
     t_wall = time.time()
