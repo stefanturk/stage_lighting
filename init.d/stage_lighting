@@ -63,8 +63,16 @@ start_service() {
     procd_set_param command python3 "$SCRIPT" --strip-workers "$STRIP_WORKERS"
     procd_set_param stdout 1
     procd_set_param stderr 1
-    # retry 0 = respawn forever. Never permanently give up on a long-running
-    # show server — a few crashes must not leave it dead until a manual reboot.
-    procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-0}
+    # THIS LINE DOES NOTHING ON THIS ROUTER. Kept because it is correct everywhere else and
+    # costs nothing, but do not rely on it: measured 2026-09-09, SIGKILL the main pid and procd
+    # marks the instance {"running": false} and leaves it there. `ubus call service list` shows
+    # no respawn key at all, with retry 0, retry 100, or literal values in place of the ${}
+    # expansions — it is a vendor siflower procd build that does not implement respawn.
+    #
+    # That is why a /deploy restart which fails to come back left the rig dead until someone
+    # SSHed in (three times on 2026-09-09). The actual safety net is init.d/watchdog.sh on a
+    # one-minute cron; see that file. If you change anything here, test it by SIGKILLing the
+    # pid and watching whether it comes back on its own — not by reading the config.
+    procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-100}
     procd_close_instance
 }
