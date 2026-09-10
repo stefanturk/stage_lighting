@@ -6525,12 +6525,19 @@ class SceneEngine:
     # This does not raise scene_hz — the number of genuinely new decisions per second is
     # unchanged. It converts them into continuous motion instead of a staircase.
     #
-    # Value: the worker's ease is alpha = min(1, (dt/s) * 3) per tick, so at dt=25ms, s=0.25
-    # gives alpha≈0.3 — most of the way to the target in ~3 ticks (~75ms), comfortably inside
-    # the ~250ms between real frames. Smaller snaps harder (s=0.12 -> alpha 0.63, barely any
-    # smoothing); larger reads as laggy and starts smearing fast motion. Live-tunable via
-    # POST /fps {"motion_slew_s": …} so it can be judged by eye rather than argued about.
-    STRIP_MOTION_SLEW_S = 0.25
+    # Value: 0.2, CHOSEN BY EYE on the real rig 2026-09-09, not derived. The user walked the
+    # whole range live — 0, 0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 1.0, returning to 0 three times
+    # as a reference — and settled on 0.2 after bracketing it against 0.1 and 0.3 back to back.
+    # It is deliberately at the sharp end of the useful band: enough to turn a step into motion,
+    # not enough to round off Sparkle's pops or blunt Chase's leading edge.
+    #
+    # For context on the mechanism: the worker's ease is alpha = min(1, (dt/s) * 3) per tick, so
+    # at dt=25ms, s=0.2 gives alpha≈0.37 — most of the way to the target in 2-3 ticks, well
+    # inside the ~250ms between real scene frames. Above ~0.5 it reads as lag rather than
+    # smoothness; at 1.0 a colour change takes over half a second and Sparkle stops reading as
+    # sparks at all. Live-tunable via POST /fps {"motion_slew_s": …}, so this constant is only
+    # the default for a rig with no saved setting — judge it by eye, don't re-derive it.
+    STRIP_MOTION_SLEW_S = 0.2
     # Scenes whose strips must land hard, whatever the motion slew is set to. See _scene_slew_s.
     SNAP_SCENES = {"strobe", "checkers"}
     # Scene ENTRY is smoothed separately from steady state: for the first window after most scene
