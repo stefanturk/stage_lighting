@@ -5317,6 +5317,65 @@ def _ensure_bridge_prefixes_detected():
         data['bridge_prefixes'] = existing + new
     mutate_settings(_merge)
 
+# Cached (SSID, SSID) for the two networks a light can be reached over, plus the monotonic time
+# it was read. SSIDs change roughly never — only when the router is re-bridged to a different
+# venue's wifi — so a long TTL is right and the uci subprocess never lands in a hot path.
+_WIFI_NAMES_CACHE = None
+_WIFI_NAMES_TTL_S = 300.0
+
+def _wifi_names():
+    """Human names for the two networks the rig's lights can sit on, for the Devices panel.
+
+    Returns {"local": <ap ssid>, "bridged": <upstream ssid or None>}. "Local" is the router's own
+    access point — the one the rig hosts, normally "travel router". "Bridged" is the network the
+    router is joined to as a client (wireless.*.mode='sta'), e.g. a house wifi whose bulbs are
+    reachable through settings.bridge_prefixes.
+
+    Read from OpenWrt's uci, because that is where the SSIDs actually live and there is no API
+    for them. Every failure mode — no uci (running on a laptop or in --sim), a vendor build that
+    names its sections differently, a router with no upstream at all — falls back to None, and
+    the caller shows "Local"/"Bridged" instead. Never raises."""
+    global _WIFI_NAMES_CACHE
+    hit = _WIFI_NAMES_CACHE
+    if hit is not None and time.monotonic() - hit[0] < _WIFI_NAMES_TTL_S:
+        return hit[1]
+    names = {"local": None, "bridged": None}
+    try:
+        out = subprocess.run(["uci", "-q", "show", "wireless"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=3.0).stdout.decode("utf-8", "replace")
+        # uci prints one flat "wireless.<section>.<option>='value'" line per option, so collect
+        # each section's options and then pick sections by role rather than by section NAME —
+        # names are vendor-specific (default_radio0, guest2g, sta, ...) and can't be relied on.
+        secs = {}
+        for line in out.splitlines():
+            key, _, val = line.partition('=')
+            parts = key.split('.')
+            if len(parts) != 3 or parts[0] != 'wireless':
+                continue
+            secs.setdefault(parts[1], {})[parts[2]] = val.strip().strip("'")
+        for opts in secs.values():
+            if opts.get('disabled') == '1' or not opts.get('ssid'):
+                continue
+            mode = opts.get('mode')
+            # The guest AP is a real enabled AP too, so require the LAN network — that is the one
+            # the lights are actually on.
+            if mode == 'ap' and opts.get('network') == 'lan' and not names["local"]:
+                names["local"] = opts['ssid']
+            elif mode == 'sta' and not names["bridged"]:
+                names["bridged"] = opts['ssid']
+    except Exception:
+        pass                      # not an OpenWrt box, or uci is unavailable — fall back to labels
+    _WIFI_NAMES_CACHE = (time.monotonic(), names)
+    return names
+
+def _device_net(ip, bridge_prefixes=None):
+    """Which network a light's ip sits on: 'bridged' if it falls under one of
+    settings.bridge_prefixes, otherwise 'local' (the rig's own AP). Same test the scanner and the
+    strip watchdog already use — see discover_govee / _strip_watchdog_loop."""
+    if bridge_prefixes is None:
+        bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+    return "bridged" if any(ip.startswith(p) for p in bridge_prefixes) else "local"
+
 def _arp_ips():
     """Return IPs of complete ARP entries (flags=0x2) — recently-seen LAN devices."""
     ips = []
@@ -7032,7 +7091,7 @@ class SceneEngine:
         # sku_per_segment isn't a single grid-extension square — each segment is an individually
         # mapped light (N circles). _seg_placements[ip] = [cell per segment] (seg 1 first); the
         # device still streams ONE ordered razer frame, only each segment's (x,y) is user-chosen.
-        self._per_segment_skus = set() # SKUs placed per-segment (loaded in _resolve_seg_counts)
+        self._per_segment_skus = set() # retired 2026-09-10, always empty — see _resolve_seg_counts
         # A "string of discrete bulbs" SKU (permanent outdoor eave lights, pathway stake lights,
         # etc. — physically separate fixtures on one addressable line, not a continuous flexible
         # strip) still anchors/places and comets like any other strip, but its brightness should
@@ -8009,12 +8068,19 @@ class SceneEngine:
         to report 1 segment and be driven as one whole-device color — was removed 2026-09)."""
         counts, strips = {}, set()
         s = load_settings()
-        # "Strip" unchecked → per-segment placement. A per-segment SKU stays MULTI-segment (still
-        # razer-streamed per segment), just user-placed at independent stage positions instead of
-        # marching outward as one continuous fixture — see _dev_seg_placement/_comet_strip_indices
-        # below. Load both the SKU set and the ip→[cells] placements once so _build_slots can read
-        # them without disk hits.
-        self._per_segment_skus = set(s.get("sku_per_segment", []))
+        # PER-SEGMENT PLACEMENT IS RETIRED (2026-09-10, user request: "get rid of the strip
+        # checkbox... make it always a strip"). It let a strip's segments be placed individually
+        # instead of marching outward as one continuous fixture. There is no longer any way to
+        # turn it on: the Devices panel's "Strip" checkbox is gone, /settings neither reads nor
+        # writes sku_per_segment, and this is hardcoded empty so a value left in an old
+        # settings.json can't silently keep a strip in the retired mode.
+        #
+        # The downstream plumbing (_dev_seg_placement, _seg_placements, _comet_strip_indices'
+        # per-segment branch, _apply_per_segment_toggle_to_mapping) is left in place rather than
+        # surgically removed — it threads through mapping, _build_slots and the map overlay, and
+        # unreachable code is a smaller risk here than a wide refactor of the slot table. It is
+        # dead as long as this set stays empty.
+        self._per_segment_skus = set()
         self._seg_placements = {ip: list(cells)
                                 for ip, cells in (s.get("seg_placements", {}) or {}).items()}
         # ip -> {0-based segment indices "don't use this light" excluded} — those cells in
@@ -16116,7 +16182,12 @@ class SceneEngine:
                 self._light_mapping_bulb(self._mapping_current)
 
     def _apply_per_segment_toggle_to_mapping(self):
-        """The Devices panel's per-SKU "Strip" toggle (sku_per_segment) changed — that panel is
+        """RETIRED 2026-09-10 and no longer called from anywhere — the "Strip" checkbox that drove
+        it is gone and _per_segment_skus is hardcoded empty (see _resolve_seg_counts for why the
+        plumbing was left in place rather than cut out). Kept for the record; the description
+        below is of the behaviour as it was.
+
+        The Devices panel's per-SKU "Strip" toggle (sku_per_segment) changed — that panel is
         reachable via a button in the mapping overlay's own footer specifically so it can be
         adjusted mid-session. is_strip/per_seg/segment-count are all resolved LIVE from
         _per_segment_skus/device_segments on every _light_mapping_bulb call — nothing about them
@@ -17097,7 +17168,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             if self.path == "/":
                 self._file(ui_file, "text/html")
             elif self.path == "/devices":
-                self._json({ip: {"sku": sku} for ip, sku in _last_scan_devices.items()})
+                # `net` is which wifi the light is reachable over ('local' = the rig's own AP,
+                # 'bridged' = the network the router joined as a client). The Devices panel shows
+                # it instead of an IP address — an SSID is something the operator recognises, a
+                # 10.x/192.168.x is not. Prefixes are loaded once for the whole response.
+                _bp = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+                self._json({ip: {"sku": sku, "net": _device_net(ip, _bp)}
+                            for ip, sku in _last_scan_devices.items()})
             elif self.path == "/settings":
                 s = load_settings()
                 self._json({"sku_whitelist": s.get("sku_whitelist", []),
@@ -17107,9 +17184,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # Devices menu can show + edit them). The Govee API key is baked in.
                             "sku_segments": s.get("sku_segments", {}),
                             "seed_segments": SKU_SEGMENTS,
-                            # SKUs placed per-segment ("Strip" checkbox unchecked): each segment is
-                            # an individually mapped circle instead of one grid-extension square.
-                            "sku_per_segment": s.get("sku_per_segment", []),
+                            # Real SSIDs for the two networks a light can be on, so the Devices
+                            # panel can label a light with the wifi the operator knows it by
+                            # rather than Local/Bridged. Either may be None — see _wifi_names.
+                            "wifi_names": _wifi_names(),
                             # Physical rows (front/back/audience, per _rows()) flagged to stop
                             # receiving runtime updates — frozen at their last color, not remapped.
                             "disabled_rows": sorted(engine._disabled_rows),
@@ -17708,16 +17786,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
-                if any(k in body for k in ("sku_segments", "sku_per_segment")):
+                if "sku_segments" in body:
                     # Plug-and-play segment discovery: manual per-SKU count override (the offline
                     # path — read the count off the Govee app, type it once, learned for that SKU).
                     # The Govee Developer API key for zero-touch cloud auto-discovery is baked in.
-                    # sku_per_segment is the per-SKU "Strip" toggle (unchecked = per-segment circles).
+                    # sku_per_segment is deliberately NOT accepted here any more — per-segment
+                    # placement is retired, see _per_segment_skus.
                     def _merge_skus(data):
-                        if "sku_per_segment" in body and isinstance(body["sku_per_segment"], list):
-                            # SKUs mapped per-segment (Strip unchecked). Deduped, non-empty.
-                            data["sku_per_segment"] = sorted({
-                                str(s) for s in body["sku_per_segment"] if str(s).strip()})
                         if "sku_segments" in body and isinstance(body["sku_segments"], dict):
                             seg = dict(data.get("sku_segments", {}))
                             for k, v in body["sku_segments"].items():
@@ -17729,12 +17804,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     mutate_settings(_merge_skus)
                     # Re-resolve so a changed count takes effect on the live rig immediately.
                     engine._resolve_seg_counts()
-                    if "sku_per_segment" in body:
-                        # Live-refresh an in-progress mapping session (Devices is reachable from
-                        # the mapping overlay's own footer button, precisely so a strip's "Strip"
-                        # box can be unchecked mid-session instead of needing a cancel+remap — see
-                        # _apply_per_segment_toggle_to_mapping).
-                        engine._apply_per_segment_toggle_to_mapping()
                 if any(k in body for k in
                        ("sku_whitelist", "sku_names", "bridge_prefixes")):
                     def _merge_devices(data):

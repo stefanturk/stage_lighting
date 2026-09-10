@@ -1246,21 +1246,22 @@
       color: #888;
       white-space: nowrap;
     }
-    /* "Strip" toggle (sku_per_segment): only shown for strips (multi-segment devices). Checked =
-       one square on the map, segments extend under the hood. Unchecked = each segment mapped as
-       its own circle. Applies live on change, no remap. (This class predates that meaning — it
-       was originally the now-removed Single Light mode toggle, repurposed rather than renamed.) */
-    .device-single {
-      display: flex;
-      align-items: center;
-      gap: 5px;
+    /* Which wifi a device type is reachable over. Replaced the "Strip" checkbox here on
+       2026-09-10 — a strip is always a strip now, and the network is the thing worth knowing at
+       a glance. Shows the real SSID when the router can tell us (see _wifi_names server-side),
+       otherwise the plain words Local/Bridged. Bridged gets its own colour because it's the one
+       with no local-radio guarantee — see the strip watchdog's bridged-miss handling. */
+    .device-net {
       flex-shrink: 0;
-      cursor: pointer;
       font-size: 10px;
-      color: #888;
+      color: #7a9;
       white-space: nowrap;
+      max-width: 120px;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
-    .device-single input { accent-color: #4a9; }
+    .device-net.bridged { color: #b96; }
+    .device-net.mixed { color: #888; }
     .device-ips {
       font-size: 10px;
       color: #555;
@@ -4370,7 +4371,10 @@
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
       const seedSeg = setResp.seed_segments || {};
-      const perSegment = new Set(setResp.sku_per_segment || []);
+      // Real SSIDs when the router could read them, else the plain words. "Local" is the rig's
+      // own access point; "Bridged" is the network the router joined as a client.
+      const wifi = setResp.wifi_names || {};
+      const netLabel = { local: wifi.local || 'Local', bridged: wifi.bridged || 'Bridged' };
       const entries = Object.entries(devResp);
       if (!entries.length) {
         list.innerHTML = '<div class="device-filter-empty">No devices found yet — run a scan (hold Map) first.</div>';
@@ -4378,10 +4382,14 @@
       }
       // Group by SKU
       const bySku = {};
+      const netsBySku = {};
       for (const [ip, info] of entries) {
         const sku = info.sku || 'Unknown';
         if (!bySku[sku]) bySku[sku] = [];
         bySku[sku].push(ip);
+        // A type can straddle both networks (the same model on the rig's AP and on the house
+        // wifi), so collect the set rather than assuming one answer per SKU.
+        (netsBySku[sku] = netsBySku[sku] || new Set()).add(info.net || 'local');
       }
       const allSkus = Object.keys(bySku).sort();
       list.innerHTML = allSkus.map(sku => {
@@ -4393,8 +4401,16 @@
         // see (e.g. registered to someone else's Govee account). Nothing to type here — just show
         // the resulting count as a badge when it's a real strip (>1).
         const seg = learnedSeg[sku] ?? seedSeg[sku] ?? 1;
-        // "Strip" checked = one grid-extension square (default); unchecked = per-segment circles.
-        const isStrip = !perSegment.has(sku);
+        // Network badge, where the "Strip" checkbox used to sit. One label when every light of
+        // this type is on the same wifi; both, joined, when they straddle.
+        const nets = [...(netsBySku[sku] || new Set(['local']))].sort();
+        const netText = nets.map(n => netLabel[n] || n).join(' + ');
+        const netCls = nets.length > 1 ? 'mixed' : (nets[0] === 'bridged' ? 'bridged' : '');
+        const netTitle = nets.length > 1
+          ? 'These lights are split across two wifi networks.'
+          : (nets[0] === 'bridged'
+              ? 'Reached over the wifi the rig is bridged to, not the rig\u2019s own network.'
+              : 'On the rig\u2019s own wifi.');
         return `<div class="device-item">
           <label class="device-check">
             <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
@@ -4404,7 +4420,7 @@
                  value="${escAttr(name)}" placeholder="name this type…">
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
           ${seg > 1 ? `<span class="device-seg" title="Addressable segments on this device — resolved automatically (cloud API, built-in table, or an auto-guess for devices we can't see in our own Govee account).">${seg} segs</span>` : ''}
-          ${seg > 1 ? `<label class="device-single" title="Checked: one square on the map (segments extend under the hood). Unchecked: map each segment as its own circle."><input type="checkbox" class="strip-check" data-sku="${sku}" ${isStrip ? 'checked' : ''} onchange="applyStrip()">Strip</label>` : ''}
+          <span class="device-net ${netCls}" title="${escAttr(netTitle)}">${escAttr(netText)}</span>
         </div>`;
       }).join('');
     } catch (e) {
@@ -4412,28 +4428,9 @@
     }
   }
 
-  // Collect the SKUs whose "Strip" box is UNCHECKED — i.e. mapped per-segment. Shared by the
-  // live apply-on-toggle handler and the Save button.
-  function collectPerSegment() {
-    return [...document.querySelectorAll('#device-filter-list .strip-check')]
-      .filter(c => !c.checked).map(c => c.dataset.sku);
-  }
-
-  // Apply the Strip toggle the moment it changes. Toggling to per-segment (unchecked) needs a
-  // remap to place the individual segments — the server rebuilds the slot table immediately, but
-  // until the strip is remapped it falls back to the grid-extension square. Applying on change
-  // (not only on Save) means the choice sticks even if the user backs out with Cancel.
-  async function applyStrip() {
-    await fetch('/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sku_per_segment: collectPerSegment() }),
-    }).catch(() => {});
-  }
-
   async function saveDeviceFilter() {
-    // Only the per-type whitelist checkboxes (.device-check) — NOT the Strip toggles, which live
-    // in the same list but carry their own semantics (collected via collectPerSegment).
+    // Only the per-type whitelist checkboxes (.device-check). This used to have to exclude the
+    // "Strip" toggles that shared the list; those are gone (a strip is always a strip now).
     const checkboxes = [...document.querySelectorAll('#device-filter-list .device-check input[type=checkbox]')];
     const all = checkboxes.map(c => c.value);
     const selected = checkboxes.filter(c => c.checked).map(c => c.value);
@@ -4445,10 +4442,7 @@
       const v = inp.value.trim();
       if (v) sku_names[inp.dataset.sku] = v;
     }
-    const body = {
-      sku_whitelist: whitelist, sku_names,
-      sku_per_segment: collectPerSegment(),
-    };
+    const body = { sku_whitelist: whitelist, sku_names };
     await fetch('/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -4479,9 +4473,9 @@
     }
   }
 
-  // Live-apply the moment a checkbox changes — same immediate pattern as applyStrip(), and for the
-  // same reason: this is a runtime freeze, not part of the mapping/remap transaction, so it must
-  // stick even if the user backs out of the mapping overlay with Cancel.
+  // Live-apply the moment a checkbox changes: this is a runtime freeze, not part of the
+  // mapping/remap transaction, so it must stick even if the user backs out of the mapping
+  // overlay with Cancel.
   async function applyRowToggle() {
     const disabledRows = [...document.querySelectorAll('#row-panel-list .row-check')]
       .filter(c => !c.checked).map(c => parseInt(c.dataset.row, 10));
