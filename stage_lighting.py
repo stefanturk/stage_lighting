@@ -13862,6 +13862,16 @@ class SceneEngine:
         pos_f = float(n)   # continuous position, starts at full-color (== old step=n)
         prev_cyc = pos_f % period
         prev_t = time.time()
+        # Lever B state. desc_prim holds the slots the workers are currently decaying for us;
+        # desc_beat_s is the step time their tau was derived from, since tau scales with it.
+        desc_prim = set()
+        desc_beat_s = None
+        # What each SETTLED secondary slot was last painted. Once its revert ramp finishes,
+        # bulb_sec[idx] is final and constant (the code below deletes bulb_dim_since to say so),
+        # yet the old loop kept re-sending that same colour every frame for every dim slot --
+        # and for most of a cycle most slots are dim. Nothing else writes them, so remembering
+        # what was sent is enough to stop repainting it.
+        sec_written = {}
 
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('split', 1)
@@ -13890,6 +13900,7 @@ class SceneEngine:
                 # not the instant this new cycle starts. setdefault only seeds slots with no entry
                 # yet; bulb_sec is keyed by physical light index, which _split_corner_track just
                 # reorders, so existing entries stay valid across the re-pick.
+                sec_written.clear()   # new primary colour → every cached secondary is stale
                 for idx in all_lights:
                     bulb_sec.setdefault(idx, self._faded_complement((rv, gv, bv)))
                     bulb_sec_base.setdefault(idx, (rv, gv, bv))
@@ -13902,6 +13913,39 @@ class SceneEngine:
             b_frac = boundary - b_int
 
             ramp_s = SPLIT_SEC_RAMP_BEATS * max(0.05, self.tap.beat_seconds)
+
+            # Lever B for Split. The comet trail behind the wipe front is ALREADY a sawtooth,
+            # exactly the shape a recipe describes -- it just never looked like one because it
+            # is written in terms of wipe position rather than time:
+            #
+            #     frac = 1 - (cyc - j) / (2*(n - j))          and cyc advances 1 per beat_s
+            #
+            # so with tau = 2*(n - j)*beat_s and t0 = now - (cyc - j)*beat_s, _saw_frac reduces
+            # to the identical expression. No per-slot bookkeeping of "when did the front pass
+            # this slot" is needed: t0 is recoverable from the CURRENT cyc, which is what makes
+            # this tractable at all given the cycle re-pick reshuffles the track underneath.
+            #
+            # Split measured 5.2Hz / 186ms of frame body (scratchpad/survey.py, 2026-09-10),
+            # comfortably body-bound. Everything behind the front is now stated once as the
+            # front passes it; only the single edge slot is repainted per frame.
+            desc = self._desc_active()
+            if desc:
+                self._desc_publish_bri()
+                # tau is proportional to beat_s, so a material tempo move invalidates every live
+                # recipe at once. Same relative tolerance as Checkers, and for the same reason:
+                # an absolute one is far tighter than the tracker's own wobble.
+                if desc_beat_s is None or abs(desc_beat_s - beat_s) > beat_s * self.DESC_TAU_TOL:
+                    for _li in desc_prim:
+                        self._desc_clear(_li)
+                    desc_prim.clear()
+                    desc_beat_s = beat_s
+                    self._desc_restates += 1
+                self._desc_live = True
+            elif self._desc_live:
+                self._desc_clear_all()      # hand every segment back before repainting it
+                desc_prim.clear()
+                desc_beat_s = None
+
             for j, light_idx in enumerate(all_lights):
                 is_secondary_now = j > b_int
                 if is_secondary_now and not was_secondary.get(light_idx, False):
@@ -13913,13 +13957,28 @@ class SceneEngine:
                         # Freshness = time since the wipe front passed this slot (cyc==j) over how long
                         # it stays primary before the returning front reverts it (cyc==2n-j): a comet
                         # trail brightest just behind the front, decaying to the floor by revert.
-                        frac = 1.0 - (cyc - j) / (2.0 * (n - j))
-                        self._set_slot_env(light_idx, rv, gv, bv, frac)
+                        if light_idx in desc_prim:
+                            pass                      # the worker is drawing this one
+                        elif desc and self._desc_write(light_idx, rv, gv, bv,
+                                                       now - (cyc - j) * beat_s,
+                                                       2.0 * (n - j) * beat_s):
+                            desc_prim.add(light_idx)  # stated once, as the front passes
+                        else:
+                            frac = 1.0 - (cyc - j) / (2.0 * (n - j))
+                            self._set_slot_env(light_idx, rv, gv, bv, frac)
                     else:
                         self._set_slot(light_idx, rv, gv, bv)
                     bulb_sec[light_idx] = sec   # overwritten by primary → adopt new complement
                     bulb_sec_base[light_idx] = (rv, gv, bv)
-                elif j == b_int:
+                    sec_written.pop(light_idx, None)   # it will need repainting when it reverts
+                    continue
+                if light_idx in desc_prim:
+                    # The returning front has reverted this slot, or the cycle wrapped. Release
+                    # the recipe before painting the secondary over it, or the worker keeps
+                    # decaying the old primary underneath.
+                    self._desc_clear(light_idx)
+                    desc_prim.discard(light_idx)
+                if j == b_int:
                     # Anti-alias the wipe edge: blend primary/secondary by the fractional position
                     # instead of a hard per-segment snap — this is what makes the wipe glide.
                     s_r, s_g, s_b = bulb_sec.get(light_idx, sec)
@@ -13937,7 +13996,13 @@ class SceneEngine:
                             bulb_sec[light_idx] = self._faded_complement(base, value=value)
                         else:
                             del bulb_dim_since[light_idx]   # ramp done — cached bulb_sec is final
-                    self._set_slot(light_idx, *bulb_sec.get(light_idx, sec))
+                    col = bulb_sec.get(light_idx, sec)
+                    # Mid-ramp the colour genuinely changes every frame, so it is always sent.
+                    # Settled, it cannot change until this slot goes primary again (which clears
+                    # the entry above) or the cycle re-picks the colour (which clears them all).
+                    if light_idx in bulb_dim_since or sec_written.get(light_idx) != col:
+                        self._set_slot(light_idx, *col)
+                        sec_written[light_idx] = col
 
             self._tls.stop.wait(self._frame_wait_dt())
 
