@@ -7299,6 +7299,12 @@ class SceneEngine:
         self._scene_beat_off = 0.0
         self._scene_beat_off_t = 0.0    # monotonic stamp; /state reports None once it goes stale
         self._scene_beat_off_max = 0.0  # drained per sample by the metrics loop
+        # Recipe restates. A restate is a FULL repaint of every slot -- the old per-frame cost --
+        # so a scene that restates every frame has silently lost the whole benefit of recipes
+        # while still reporting a healthy desc_segs. That is exactly what happened to Checkers
+        # under music, and nothing in the telemetry said so; scene_hz dropping was the only
+        # hint, and only because there was a silent-room number to compare it against.
+        self._desc_restates = 0
         # "On Silence": when the room goes genuinely quiet (nothing above the level gate for
         # AUDIO_DIM_QUIET_S/_ENTER_S), fall back to the Pulse scene until sound returns —
         # armed from boot, with no requirement that the mic has ever heard anything first (see
@@ -7742,13 +7748,18 @@ class SceneEngine:
         fps = min(self.FPS_MAX, max(self.FPS_MIN, float(self.target_fps or 24.0)))
         return 1.0 / fps
 
-    DESC_T0_TOL_S = 0.010
-    """How far a live recipe's t0 may drift from the grid before it is restated. Beat Light's
-    own scheduling error is 11-23ms, so a 10ms stale envelope start is below what anything else
-    in the system achieves."""
-    DESC_TAU_TOL = 0.01
-    """...and how far its tau may drift, as a fraction. 1% of a 2-3s decay is tens of ms at the
-    very tail of the ramp, where the envelope is flattest and the eye is least able to see it."""
+    DESC_T0_TOL = 0.02
+    """How far a live recipe's t0 may drift before it is restated, AS A FRACTION of the interval
+    it describes -- not an absolute time. The first version of this was a flat 10ms, which on
+    Checkers' 4-beat interval (~2.96s at the tracked tempo) is 0.3%: far tighter than the tempo
+    tracker's own frame-to-frame wobble, so it restated constantly anyway and scene_hz under
+    music sat at 8.7 against 22.2 in a silent room. A tolerance on a periodic quantity has to
+    scale with the period. Floored by DESC_T0_TOL_MIN_S so a fast interval keeps a sane bound."""
+    DESC_T0_TOL_MIN_S = 0.010
+    DESC_TAU_TOL = 0.02
+    """...and how far its tau may drift, as a fraction. A real re-anchor (_align_to_audio_beat
+    moves phase_origin up to half a beat) is far outside this and still restates immediately;
+    what this ignores is the continuous sub-percent fine-tuning that carries no visual weight."""
 
     EDGE_SNAP_OVERSHOOT_S = 0.002
     """How far PAST a beat boundary an edge-snapped wake aims. Small enough to be invisible
@@ -13618,8 +13629,11 @@ class SceneEngine:
                     restate = (not self._desc_live) or desc_key is None
                     if not restate:
                         restate = (desc_key[0] != phase or desc_key[1] != key[1]
-                                   or abs(desc_key[2] - swap_t) > self.DESC_T0_TOL_S
+                                   or abs(desc_key[2] - swap_t) > max(self.DESC_T0_TOL_MIN_S,
+                                                                      beat_s * self.DESC_T0_TOL)
                                    or abs(desc_key[3] - beat_s) > beat_s * self.DESC_TAU_TOL)
+                    if restate:
+                        self._desc_restates += 1
                     if restate:
                         self._desc_live, desc_key = True, key
                         # Which slots the workers cover, resolved ONCE per swap rather than per
@@ -17106,6 +17120,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # forever is the latched-telemetry bug this codebase has already shipped
                     # three times -- _refresh_last_exit's "restarts 214", the strip re-arm
                     # watchdog, and desc_veto reading '' on a scene that never asked.
+                    "desc_restates": engine._desc_restates,
                     "scene_beat_off_ms": (
                         round(engine._scene_beat_off * 1000, 1)
                         if (engine._scene_beat_off_t
