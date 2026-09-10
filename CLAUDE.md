@@ -1,5 +1,25 @@
 # Claude Code Instructions
 
+## Talking to me
+
+Explain things like I'm five. This is the default for every answer, not something
+I have to ask for.
+
+- **Short first.** Give me the answer in a few sentences. Stop there.
+- **Details only on request.** Don't dump everything you found. If there's more
+  worth knowing, say so in one line and let me ask.
+- **Plain words.** Avoid jargon. When a technical word is genuinely the only one
+  that fits, teach it to me in a few words *before* you use it, then use it.
+- **Comparisons help.** An everyday analogy beats a precise definition.
+- **Be accurate anyway.** Simple is not the same as vague or wrong. Don't round
+  off a real finding to make it sound tidy. If something is a guess, say it's a
+  guess. If a test failed, say it failed.
+- **Say what you'd do.** When there's a choice, recommend one instead of listing
+  every option.
+
+This is about how you talk to me in chat. Code comments and commit messages keep
+their normal technical detail — see below.
+
 ## Git Commits
 
 Structure commit messages in two parts:
