@@ -4911,15 +4911,26 @@ class _SessionMetrics:
             if count <= 0:
                 return {"first": seq, "next": seq, "stride": 1,
                         "series": {name: [] for name in self.names}}
-            idx = [(first + k) % n for k in range(count)]
-            raw = {name: [buf[j] for j in idx] for name, buf in self._buf.items()}
-        stride = 1
-        if count > max_points:
-            stride = int(math.ceil(count / float(max_points)))
-            for name in self.names:
-                vals = raw[name]
+            # DECIMATE WHILE READING, never after. This used to build the full-depth lists
+            # first and shrink them afterwards, so peak memory scaled with RING DEPTH rather
+            # than with the response: at the 12h depth this ring can take, 43200 samples x 46
+            # series is ~2M Python floats, tens of MB, on a box that runs at ~12MB free.
+            # Measured 2026-09-10 before this fix: 17.2s and 1.07MB of response for a ring only
+            # an HOUR deep, and the projection to full depth is an OOM. Peak is now bounded by
+            # the OUTPUT size (max_points) plus one stride-sized chunk.
+            stride = 1 if count <= max_points else int(math.ceil(count / float(max_points)))
+            raw = {}
+            for name, buf in self._buf.items():
+                if stride == 1:
+                    raw[name] = [buf[(first + k) % n] for k in range(count)]
+                    continue
                 pick = max if name in TM_SERIES_MAX else (lambda b: sum(b) / len(b))
-                raw[name] = [pick(vals[k:k + stride]) for k in range(0, count, stride)]
+                out = []
+                for k in range(0, count, stride):
+                    chunk = [buf[(first + j) % n]
+                             for j in range(k, min(k + stride, count))]
+                    out.append(pick(chunk))
+                raw[name] = out
         return {"first": first, "next": seq, "stride": stride,
                 "series": {k: [round(x, 4) for x in v] for k, v in raw.items()}}
 
@@ -17212,8 +17223,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     # expensive one. Between them, no client (including a `while true; do curl; done`) can
     # make /metrics cost what /diag was once measured costing: polling it every 0.3-0.5s drove
     # audio_skew from ~1s to 99s in two minutes.
-    _metrics_cache = {"t": 0.0, "body": None}
-    _metrics_full_cache = {"t": 0.0, "body": None}
+    # "key" is (since, events_only) — see the /metrics handler for why the request shape has to
+    # be part of the cache identity, not just the timestamp.
+    _metrics_cache = {"t": 0.0, "body": None, "key": None}
+    _metrics_full_cache = {"t": 0.0, "body": None, "key": None}
 
     class Handler(BaseHTTPRequestHandler):
         # Bound every blocking socket op (header readline + body rfile.read). Originally written
@@ -17363,7 +17376,15 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 _cache = _metrics_full_cache if _full else _metrics_cache
                 _ttl = METRICS_FULL_CACHE_S if _full else METRICS_CACHE_S
                 _now_m = time.monotonic()
-                if _cache["body"] is not None and _now_m - _cache["t"] < _ttl:
+                # Keyed on WHAT WAS ASKED as well as when. Keying on time alone served an
+                # events-only body (which carries no `next` cursor) to a ?since= request made
+                # inside the same 1s window — reproduced 2026-09-10, two differently-shaped
+                # requests a moment apart came back byte-identical, and the HIL harness died on
+                # the missing cursor. Distinct `since` values are distinct responses too, so
+                # they belong in the key for the same reason.
+                _key = (_since, _events_only)
+                if (_cache["body"] is not None and _cache.get("key") == _key
+                        and _now_m - _cache["t"] < _ttl):
                     self._json_bytes(_cache["body"])
                     return
                 try:
@@ -17371,6 +17392,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 except Exception as e:
                     body = json.dumps({"error": repr(e)}).encode()
                 _cache["t"] = _now_m
+                _cache["key"] = _key
                 _cache["body"] = body
                 self._json_bytes(body)
             elif self.path == "/state":
@@ -18156,19 +18178,40 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                 _mi.get("SwapFree", "?"))
                         except (OSError, ValueError):
                             _mem = "meminfo unavailable"
-                        # Logged at the moment it matters. If the next silent death shows a low
-                        # avail here and a healthy one on the deploys that survive, that closes
-                        # the question; if it does not, the memory theory is wrong and this says
-                        # so rather than letting it stand on a correlation.
-                        _crash_log("deploy: execv now (pid=%d) %s" % (os.getpid(), _mem))
-                        try:
-                            os.execv(sys.executable, [sys.executable] + sys.argv)
-                        except OSError as e:
-                            # execv failed — never leave this half-updated process alive
-                            # (its scene threads would keep driving the bulbs). Exit hard so
-                            # procd respawns one clean instance.
-                            _crash_log(f"EXIT execv restart failed: {e}")
-                            os._exit(1)
+                        # EXIT AND LET THE SUPERVISOR START US, rather than os.execv'ing in
+                        # place (which this did until 2026-09-10).
+                        #
+                        # Why: startup has to compile 1.16MB of source whenever a deploy has just
+                        # replaced it, and that peaks around 46MB. execv restarts IN PLACE, so the
+                        # fresh interpreter only ever gets whatever was free at that instant —
+                        # measured across four trials at 27MB (died), 33MB (lived), 36MB (lived)
+                        # and, before the settle delay existed, 20MB (died). A coin flip on a
+                        # margin of a few MB.
+                        #
+                        # Exiting first hands the whole process image back before the new one
+                        # starts. Measured by doing exactly this by hand: MemAvailable at the
+                        # moment of a supervisor start is ~49MB, comfortably clear of the compile.
+                        # That is the same procedure that has shipped every large change today
+                        # without a single failure.
+                        #
+                        # This is only safe because procd genuinely respawns this service, which
+                        # was RE-TESTED 2026-09-10 the way the watchdog comment demands: watchdog
+                        # stood down via wd.off, SIGKILL the pid procd itself reports as the
+                        # instance (NOT the first ps match — the audio child shares the cmdline
+                        # and killing it proves nothing), and a new pid was serving 33s later.
+                        # An older note in this file claimed procd here has no respawn at all;
+                        # the instance now reports {threshold 3600, timeout 5, retry 100} and
+                        # demonstrably acts on it. The 1-minute watchdog remains the backstop if
+                        # that ever regresses — it is what makes this change recoverable rather
+                        # than a gamble.
+                        #
+                        # NOTE FOR ANYONE READING crash.log: the pid CHANGES across a deploy now.
+                        # It used to stay the same (execv preserves it), and "STARTED pid == the
+                        # restarting pid" was the test for whether a deploy survived. That test is
+                        # inverted now — see scratchpad/zram_trial.sh.
+                        _crash_log("deploy: exiting for supervisor restart (pid=%d) %s"
+                                   % (os.getpid(), _mem))
+                        os._exit(0)
                     threading.Thread(target=_restart, daemon=True).start()
             else:
                 self.send_response(404); self.end_headers()
