@@ -4436,7 +4436,8 @@ TM_SERIES = (
     "cpu_load1", "proc_cpu_pct", "mem_avail_mb", "audio_backlog_s", "audio_shed_rate", "audio_skew",
     "audio_capture_busy", "audio_level", "frame_late_flush", "frame_late_pulse",
     "frame_late_scene", "late_ms_max", "tx_pps", "strip_fps", "flush_hz", "threads", "http_reqs",
-    "state_build_ms", "scene_switch_ms", "sample_slip_ms", "scene_hz",
+    "state_build_ms", "state_cpu_ms", "state_json_ms", "scene_switch_ms", "sample_slip_ms",
+    "scene_hz",
     # Frame-phase accounting (see _PHASE). scene_body_ms is the mean wall cost of one scene
     # frame EXCLUDING its pacing sleep — the "is the frame too expensive" number, against a
     # 25ms budget at 40Hz. seg_dedupe_pct is the share of segment writes a scene offered that
@@ -4458,7 +4459,7 @@ TM_SERIES = (
     # running" is a first-class number here, not housekeeping.
     "cpu_metrics", "cpu_diagwrite", "cpu_drift", "cpu_wkwatch", "cpu_stripwatch",
     "cpu_bulbdelay", "cpu_idlereassert", "cpu_pulsedelay", "cpu_auto", "cpu_tapchase",
-    "cpu_sigmon", "cpu_diagsample", "cpu_monitor",
+    "cpu_sigmon", "cpu_diagsample", "cpu_monitor", "cpu_http",
     # proc_cpu_pct minus every attributed bucket: what is still unaccounted for. A residual
     # series is the only guard against an attribution table that quietly stops adding up.
     "cpu_unattributed",
@@ -4468,7 +4469,8 @@ TM_SERIES = (
 # built the panel to find.
 TM_SERIES_MAX = frozenset((
     "audio_shed_rate", "frame_late_flush", "frame_late_pulse", "frame_late_scene",
-    "late_ms_max", "state_build_ms", "scene_switch_ms", "sample_slip_ms",
+    "late_ms_max", "state_build_ms", "state_cpu_ms", "state_json_ms", "scene_switch_ms",
+    "sample_slip_ms",
 ))
 
 # Diag kinds from the audio capture CHILD that belong on the timeline, and their severity.
@@ -4497,7 +4499,8 @@ _TM = None                        # the _SessionMetrics ring; None until _metric
 # was late, so the steady-state cost of this instrumentation is exactly zero.
 _PACE = {
     "flush_late": 0, "pulse_late": 0, "scene_late": 0, "late_ms": 0.0,
-    "http_reqs": 0, "state_build_ms": 0.0, "scene_switch_ms": 0.0, "flush_ticks": 0,
+    "http_reqs": 0, "state_build_ms": 0.0, "state_cpu_ms": 0.0, "state_json_ms": 0.0,
+    "scene_switch_ms": 0.0, "flush_ticks": 0,
     # Scene-loop iterations. The ONLY way to tell "rendered 40 frames and deduped 32" from
     # "only ever rendered 8" — which matters because those two have opposite fixes (dither vs.
     # make the frame cheaper), and strip_fps cannot distinguish them. Added 2026-09-09 when the
@@ -4620,6 +4623,17 @@ def _loop_cpu(name):
         pass
 
 
+def _thread_cpu_s():
+    """This thread's own CPU seconds, or None where the clock isn't available.
+
+    Same clock _loop_cpu stamps with; broken out so a one-off measurement (a request handler,
+    say) can take it without owning a _LOOP_CPU bucket."""
+    try:
+        return time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID)
+    except (AttributeError, OSError):
+        return None
+
+
 def _loop_cpu_snapshot():
     """A copy deep enough to difference against later — the inner dicts are mutated in place."""
     return {name: dict(m) for name, m in _LOOP_CPU.items()}
@@ -4645,6 +4659,10 @@ _CPU_BUCKETS_IN_PROC = (
     "scene", "pulse", "roll", "metrics", "diagwrite", "drift", "wkwatch", "stripwatch",
     "bulbdelay", "idlereassert", "pulsedelay", "auto", "tapchase", "sigmon", "diagsample",
     "monitor",
+    # Not a loop: the thread-per-request HTTP server (see ThreadingHTTPServerImpl). It belongs
+    # here anyway — it is real CPU in this process competing for the same GIL as the render
+    # loop, and leaving it out is what made cpu_unattributed sit at ~5% unexplained.
+    "http",
 )
 
 
@@ -4975,6 +4993,8 @@ def _metrics_sampler(engine):
             _PACE["late_ms"] = 0.0
             _PACE["http_reqs"] = 0
             _PACE["state_build_ms"] = 0.0
+            _PACE["state_cpu_ms"] = 0.0
+            _PACE["state_json_ms"] = 0.0
             _PACE["scene_switch_ms"] = 0.0
             _PACE["flush_ticks"] = 0
             _PACE["scene_ticks"] = 0
@@ -5036,6 +5056,11 @@ def _metrics_sampler(engine):
                 "threads": threading.active_count(),
                 "http_reqs": pace["http_reqs"],
                 "state_build_ms": pace["state_build_ms"],
+                # The same rebuild in CPU terms. build_ms >> cpu_ms means the handler is
+                # starving for the GIL, not doing too much work — see the /state handler.
+                "state_cpu_ms": pace["state_cpu_ms"],
+                # ...and how much of that CPU was json.dumps alone.
+                "state_json_ms": pace["state_json_ms"],
                 "scene_switch_ms": pace["scene_switch_ms"],
                 "sample_slip_ms": slip_ms,
                 "cpu_flush": wk_cpu_pct if wk_now is not None else _loop_pct("flush"),
@@ -5059,6 +5084,7 @@ def _metrics_sampler(engine):
                 "cpu_sigmon": _loop_pct("sigmon"),
                 "cpu_diagsample": _loop_pct("diagsample"),
                 "cpu_monitor": _loop_pct("monitor"),
+                "cpu_http": _loop_pct("http"),
                 "cpu_unattributed": max(0.0, proc_pct - sum(
                     _loop_pct(b) for b in _CPU_BUCKETS_IN_PROC)),
             })
@@ -6765,6 +6791,11 @@ class SceneEngine:
         # Columns per row for a true R×C grid (R ≥ 3). 0 → derive from the light count (n // rows).
         # Required for column-aligned waves once there are 3–4 rows; set when the grid is mapped.
         self.grid_cols = 0
+        # Bumped once per _build_slots(). The rig's SHAPE only changes when the map does, so
+        # /state's rig_map is built against this and then served from cache — a description of
+        # the configuration must never become a per-poll cost the way a live colour list is.
+        self._map_gen = 0
+        self._rig_map_cache = (-1, None)
         # Smoothness controls (live-tunable via /fps, persisted). target_fps = how fast the animation
         # loops compute frames (sim smoothness + sampling resolution; CPU-only, no bulb risk).
         # Was 24 (a conservative original default, never actually measured against real CPU
@@ -6906,6 +6937,9 @@ class SceneEngine:
         # whatever scene is already running — never kills/restarts it. Direction is chosen fresh
         # each time the hold starts and held constant for the whole press.
         self._tapchase_active = False
+        # Set by tapchase_start(). Lets the loop park on a long wait while no hold is engaged
+        # instead of waking 50x/second to read one boolean — see _tapchase_loop.
+        self._tapchase_wake = threading.Event()
         self._tapchase_dir = 1
         self._tapchase_pos = 0
         self._tapchase_last_half = None
@@ -7056,6 +7090,9 @@ class SceneEngine:
         self._pulse_q = deque()        # (due_monotonic, blend, cap, force)
         self._pulse_q_lock = threading.Lock()
         self._pulse_q_stop = threading.Event()
+        # Signalled whenever something is queued (or the loop must re-evaluate). Without it the
+        # delay loop woke at 40Hz around an empty deque forever — see _pulse_delay_loop.
+        self._pulse_q_wake = threading.Event()
         self._pulse_q_thread = threading.Thread(target=self._pulse_delay_loop, daemon=True)
         self._pulse_q_thread.start()
         # In-progress mapping of a multi-zone device (only meaningful while mapping that bulb):
@@ -7973,6 +8010,80 @@ class SceneEngine:
                              for sg in (self._slots[s][1] for s in self._dev_slot_list(dev))]
         return out
 
+    def _rig_map(self):
+        """What the rig IS — the shape of the map, not the state of the lights.
+
+        /state has always published `lights` (a live colour per device), so the only answer it
+        could give to "what is out there" was a COUNT, and a count is not a configuration:
+        4 strips of 15 plus 8 bulbs and 12 loose bulbs both read as 12. That made a real
+        difference (a device dropping out of the map, a strip's segment count changing) look
+        identical to a cosmetic one, and it is the reason a 16 -> 12 change sat on a watch list
+        instead of being read straight off the endpoint.
+
+        `spec` is deliberately in --sim syntax ("4x15,8x1"), so the live rig's shape can be
+        pasted into `python3 stage_lighting.py --sim <spec>` and simulated exactly.
+
+        CONFIGURATION ONLY — nothing here changes between remaps, which is what lets it be
+        cached against _map_gen. Live state stays where it already is: `offline` for what is
+        currently unreachable, `lights`/`strip_colors` for colour, `signal` for radio health.
+        Device IPs are deliberately left out; /state does not publish them today and this is
+        not the place to start.
+        """
+        gen, cached = self._rig_map_cache
+        if gen == self._map_gen and cached is not None:
+            return cached
+
+        devices, shapes = [], {}
+        n_strips = n_bulbs = n_segments = 0
+        for dev, ip in enumerate(self.light_map):
+            if ip is None:
+                continue
+            n = self._seg_counts.get(dev, 1)
+            col, row, cols, rows = self._grid_pos(dev)
+            sku = _last_scan_devices.get(ip, "")
+            entry = {"idx": dev, "col": col, "row": row,
+                     "kind": "strip" if n > 1 else "bulb", "segments": n, "sku": sku}
+            if n > 1:
+                axis, direction = self._strip_arrow(dev)
+                entry["axis"] = axis
+                entry["direction"] = direction
+                entry["flipped"] = self._strip_flipped(dev)
+                placement = self._seg_placements.get(ip)
+                if placement and sku in self._per_segment_skus:
+                    # Per-segment strip: the operator placed each segment on its own cell, so
+                    # the strip occupies N cells rather than extending from one.
+                    entry["per_segment"] = True
+                    entry["cells"] = list(placement)
+                else:
+                    entry["per_segment"] = False
+                n_strips += 1
+                n_segments += n
+            else:
+                n_bulbs += 1
+            shapes[n] = shapes.get(n, 0) + 1
+            devices.append(entry)
+
+        # "4x15,8x1" — widest device first, which is how a rig is described out loud.
+        spec = ",".join("%dx%d" % (cnt, seg)
+                        for seg, cnt in sorted(shapes.items(), key=lambda kv: -kv[0]))
+        _, _, cols, rows = self._grid_pos(0)
+        out = {
+            "gen": self._map_gen,
+            "spec": spec,
+            # cols/rows are EFFECTIVE (what the grid actually is right now);
+            # cols_configured is the persisted override, 0 meaning "derive from the count".
+            "grid": {"cols": cols, "rows": rows,
+                     "layout": self.row_layout, "variant": self.row_variant,
+                     "cols_configured": self.grid_cols},
+            "counts": {"devices": len(devices), "strips": n_strips, "bulbs": n_bulbs,
+                       "segments": n_segments, "slots": len(self._slots),
+                       "cells": len(self.light_map),
+                       "empty": len(self.light_map) - len(devices)},
+            "devices": devices,
+        }
+        self._rig_map_cache = (self._map_gen, out)
+        return out
+
     def _build_slots(self):
         """Build the slot table from the current light_map + resolved segment counts. Each slot is
         (device_idx, seg) where seg=0 is a flood and seg∈[1..N] a strip segment; _slot_xy holds the
@@ -8069,6 +8180,9 @@ class SceneEngine:
                     # immediately. The next flood frame (GoveeDriver colorwc) refines it.
                     r, g, b = self.live_color
                     self.strips.fill(ip, r, g, b, on=True, force=True)
+        # Last, and unconditionally: everything above may have changed the rig's shape, and
+        # _rig_map() serves a cached description until this moves.
+        self._map_gen += 1
 
     def _n_slots(self):
         # Falls back to device space before the slot table is first built (e.g. the pre-map idle
@@ -9903,6 +10017,7 @@ class SceneEngine:
             return
         with self._pulse_q_lock:
             self._pulse_q.append((time.monotonic() + self._pulse_strip_lag, blend, cap, force))
+        self._pulse_q_wake.set()           # outside the lock: the loop takes it on the way in
 
     def _strip_pulse_now(self, blend=_PULSE_KEEP, cap=_PULSE_KEEP, force=False):
         # cap before blend: the peak edge raises the cap first, so a frame sent between the two
@@ -9946,12 +10061,26 @@ class SceneEngine:
                 # Sleep to the next due entry (hard mode's ~40ms strip window can't afford a
                 # fixed coarse tick at both edges), but idle cheaply when nothing is queued.
                 nap = 0.025
+                queued = True
                 with self._pulse_q_lock:
                     if self._pulse_q:
                         nap = min(nap, max(0.001, self._pulse_q[0][0] - time.monotonic()))
+                    else:
+                        queued = False
             except Exception:
-                nap = 0.025
-            self._pulse_q_stop.wait(nap)
+                nap, queued = 0.025, True
+            if queued:
+                self._pulse_q_stop.wait(nap)
+            else:
+                # Nothing pending, and nothing arrives here except via _apply_strip_pulse, which
+                # signals. The comment above always claimed this idled cheaply; it did not — the
+                # nap stayed 0.025 when the deque was empty, so the loop woke 40x/second around
+                # an empty container whenever Beat Light wasn't firing. Measured 5.2% of a core.
+                self._pulse_q_wake.wait(PULSE_QUEUE_IDLE_POLL_S)
+                self._pulse_q_wake.clear()
+                # NB if _pulse_q_stop ever gains a caller (nothing sets it today; this is a
+                # daemon thread for the server's lifetime), it must set _pulse_q_wake too, or
+                # shutdown blocks here for up to PULSE_QUEUE_IDLE_POLL_S.
 
     def _enter_pulse_fallback(self):
         """Genuine silence (nothing above the level gate, on a mic that has heard something at some
@@ -11835,6 +11964,7 @@ class SceneEngine:
         self._tapchase_pos = 0
         self._tapchase_last_half = None
         self._tapchase_active = True
+        self._tapchase_wake.set()          # AFTER the flag, so the loop can never see a stale False
         # An interval, not a point: holding the scene button is a gesture with a duration, and
         # the whole reason it's on the timeline is to line it up against what happened during it.
         self._tm_tapchase = _tm_event("TAPCHASE", "scene-button hold (%s)" % self.current,
@@ -11991,7 +12121,15 @@ class SceneEngine:
                     self._tapchase_last_half = None
             except Exception as e:
                 _crash_log(f"tapchase_loop tick error (continuing): {e!r}")
-            time.sleep(0.02)
+            if self._tapchase_active:
+                time.sleep(0.02)          # engaged: unchanged, the sweep needs this resolution
+            else:
+                # Parked. This loop is idle in every scene except during a button hold, and a
+                # wake is not free on this hardware: measured 3.6% of a core doing nothing but
+                # reacquiring the GIL 50x/second, taken straight out of the render loop's share.
+                # tapchase_start() sets the event, so engaging a hold is still immediate.
+                self._tapchase_wake.wait(TAPCHASE_IDLE_POLL_S)
+                self._tapchase_wake.clear()
 
     def _set_light(self, index, r, g, b, on=True, force=False):
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
@@ -16161,6 +16299,15 @@ class SceneEngine:
 
 # ── HTTP Server ───────────────────────────────────────────────────────────────
 
+# How often a PARKED loop wakes anyway, as a backstop against a missed signal. Both loops below
+# are signalled the instant they have work, so this is not a latency budget — it is the interval
+# at which a lost wake-up would be noticed, and it is why neither can deadlock if one is dropped.
+# Half a second costs ~2 wakes/second each; the 50Hz and 40Hz they replaced cost 3.6% and 5.2% of
+# a core respectively, at idle, forever. See [[render-loop-measured-2026-09-09]] for why a bare
+# wake is expensive here: on this CPU the GIL handoff, not the loop body, is the cost.
+TAPCHASE_IDLE_POLL_S = 0.5
+PULSE_QUEUE_IDLE_POLL_S = 0.5
+
 STATE_CACHE_S = 0.1    # cap /state's recomputation rate to ~10Hz. The iPad polls at ~30Hz
                        # (_pollIntervalMs in ui/index.html), and the UI is a reference display
                        # allowed to lag — the real lights are not. This protects the audio
@@ -16391,10 +16538,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # Rebuild cost, measured only on a genuine cache MISS — inside the early
                 # return above it would record 0 and tell us nothing.
                 _t_build = time.monotonic()
+                _c_build = _thread_cpu_s()
                 sc = engine.staged_color
                 _seg_cells = engine._segment_occupied_cells()
                 _seg_lights = engine._segment_lights_state()
-                _state_body = json.dumps({
+                # Hoisted out of the json.dumps() call it used to sit inside, purely so the two
+                # halves can be timed apart. They have completely different fixes: gathering is
+                # engine work (make the passes cheaper), encoding is the serializer (make the
+                # payload smaller). On a Mac sim the whole rebuild is 0.2ms and dumps() is HALF
+                # of it, which is why this split had to be measured on the router rather than
+                # assumed — and note sys.float_repr_style is 'legacy' there, so every float in
+                # this document encodes to 17 digits. See [[router-python-legacy-float-repr]].
+                _state_doc = {
                     "scene": engine.current,
                     # Monotonic, incremented once per real scene switch (see _start()) —
                     # synchronously true the instant a switch becomes real, well before the new
@@ -16525,6 +16680,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                             and _last_scan_devices.get(engine.light_map[i], "")
                                                 in engine._per_segment_skus}
                                for i in engine._strip_indices},
+                    # What the rig IS, as opposed to what it is currently doing: grid shape,
+                    # every mapped device's kind/segments/position, and a --sim-syntax `spec`
+                    # summarising the whole thing. Cached against the map generation, so this is
+                    # free on every poll that isn't the first after a remap. See _rig_map().
+                    "rig_map": engine._rig_map(),
                     # Per-segment device circles: cell -> its segment's live color (see above).
                     "segment_lights": _seg_lights,
                     # Grid-extension ("Strip" checked) devices: dev_idx -> every segment's live
@@ -16568,14 +16728,34 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                        and engine._mapping_current_sku() in engine._per_segment_skus,
                         "seg_index": engine._mapping_current_seg,
                     },
-                }).encode()
+                }
+                _c_encode = _thread_cpu_s()
+                _state_body = json.dumps(_state_doc).encode()
                 _state_cache["t"] = _now_c
                 _state_cache["body"] = _state_body
                 _build_s = time.monotonic() - _t_build
                 # Self-tune the cache so /state can never eat more than 1/STATE_CACHE_DUTY of a
                 # core, whatever the rig costs to describe. See STATE_CACHE_S.
+                #
+                # Deliberately still driven by WALL time, even though state_cpu_ms below proves
+                # the CPU cost is a small fraction of it. The gap is this thread being descheduled
+                # while the render loop holds the GIL, and backing /state off exactly when the box
+                # is busiest is the behaviour we want: the lights outrank the iPad, which is a
+                # reference display explicitly allowed to lag. Switching this to CPU time would
+                # quadruple the rebuild rate precisely when there is least room for it.
                 _state_cache["every"] = _state_cache_interval(_build_s)
                 _PACE["state_build_ms"] = max(_PACE["state_build_ms"], _build_s * 1000.0)
+                # ...and the same rebuild in CPU terms. Published because the wall number alone
+                # cannot tell "this rebuild is expensive" from "this rebuild kept losing the GIL",
+                # and those have opposite fixes: make it cheaper vs. take load off the process.
+                if _c_build is not None:
+                    _cpu_now = _thread_cpu_s()
+                    if _cpu_now is not None:
+                        _PACE["state_cpu_ms"] = max(_PACE["state_cpu_ms"],
+                                                    (_cpu_now - _c_build) * 1000.0)
+                        if _c_encode is not None:
+                            _PACE["state_json_ms"] = max(_PACE["state_json_ms"],
+                                                         (_cpu_now - _c_encode) * 1000.0)
                 self._json_bytes(_state_body)
             else:
                 self.send_response(404); self.end_headers()
@@ -17132,6 +17312,22 @@ class ThreadingHTTPServerImpl(socketserver.ThreadingMixIn, HTTPServer):
     path already goes through _settings_write_lock (save_settings/save_presets/save_brightness/
     save_settings_keys/mutate_settings) for exactly this kind of race, predating this change."""
     daemon_threads = True
+
+    def process_request_thread(self, request, client_address):
+        """Charge every request's CPU to an "http" bucket, so the per-loop table adds up.
+
+        The 16 named buckets all belong to long-lived loops; nothing covered the thread-per-
+        request server, which is where /state's rebuild and every POST actually run. That was
+        the whole of cpu_unattributed — a residual series exists precisely so an unexplained 5%
+        cannot sit there indefinitely being assumed to be interpreter overhead.
+
+        Stamped AFTER the request, not before: _loop_cpu records the calling thread's CUMULATIVE
+        CPU, and one of these threads only runs once, so a stamp on the way in would record ~0
+        and attribute nothing. _loop_cpu_prune drops the entry once the thread exits."""
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            _loop_cpu("http")
 
 
 def _kill_port(port):
