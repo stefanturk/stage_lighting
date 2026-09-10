@@ -5801,25 +5801,46 @@ def _install_crash_hooks():
     except (AttributeError, TypeError):
         pass
 
+WATCHDOG_SCRIPT = "/root/stage_lighting/watchdog.sh"
+WATCHDOG_CRON = "/etc/crontabs/root"
+
+
 def _ensure_supervision():
-    """Make procd respawn us forever (retry=0) instead of giving up after 5
-    crashes. Patches the live init script in place; no-op off-router or if already
-    patched. Takes effect on the next service restart/reboot."""
+    """Keep the one-minute watchdog cron installed. No-op off-router.
+
+    THIS USED TO PATCH THE INIT SCRIPT to set procd's respawn retry to 0, believing that meant
+    "never give up". Measured 2026-09-09: it means the opposite on this router, and in fact
+    procd does not implement respawn here AT ALL -- SIGKILL the main pid and the instance goes
+    {"running": false} and stays there, with no respawn key in the ubus dump at retry 0, 100 or
+    literal values. So the old code was, at best, writing a setting nothing reads, and at worst
+    re-introducing the exact value that guarantees a dead rig. It is gone.
+
+    What replaces it is maintenance of the thing that does work: init.d/watchdog.sh on a cron.
+    That matters because this router has been fully wiped by a firmware update before, and the
+    recovery checklist is easy to complete without noticing the rig no longer restarts itself.
+    Only the cron LINE is written here -- the script itself ships in the repo, and if it is
+    missing that is said out loud rather than silently reconstructed from a second copy that
+    could drift from the first."""
     if not _on_router():
         return
     try:
-        with open(INIT_SCRIPT) as f:
-            content = f.read()
-    except OSError:
-        return
-    if "respawn_retry:-5" not in content:
-        return
-    try:
-        with open(INIT_SCRIPT, "w") as f:
-            f.write(content.replace("respawn_retry:-5", "respawn_retry:-0"))
-        _crash_log("init.d patched: procd respawn retry 5 -> 0 (never give up)")
-    except OSError:
-        pass
+        if not os.path.exists(WATCHDOG_SCRIPT):
+            _crash_log("SUPERVISION: %s missing — nothing will restart this process if it "
+                       "dies (procd does not respawn on this router)" % WATCHDOG_SCRIPT)
+            return
+        try:
+            with open(WATCHDOG_CRON) as f:
+                crontab = f.read()
+        except OSError:
+            crontab = ""
+        if WATCHDOG_SCRIPT in crontab:
+            return
+        with open(WATCHDOG_CRON, "w") as f:
+            f.write(crontab.rstrip("\n") + ("\n" if crontab.strip() else "")
+                    + "* * * * * %s\n" % WATCHDOG_SCRIPT)
+        _crash_log("SUPERVISION: installed watchdog cron (was absent)")
+    except OSError as e:
+        _crash_log("SUPERVISION: could not install watchdog cron: %s" % e)
 
 def record_startup():
     """Note this start, then scan for prior-death OOM evidence OFF the critical
@@ -17748,6 +17769,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # processes fighting over one strip, which reads as "the strip glitches
                         # after a deploy" with nothing in any log.
                         _terminate_own_children("deploy restart")
+                        # Bracket the restart. A deploy has repeatedly left NOTHING running,
+                        # and the only trace was "workers giving up" followed by silence: no
+                        # STARTED line, no execv error, no OOM in dmesg. That silence spans two
+                        # very different failures -- execv never returning at all, versus the
+                        # fresh image dying during startup -- and without a line here they are
+                        # indistinguishable after the fact. Note the new image takes ~11s to
+                        # reach STARTED because a __main__ script is never bytecode-cached, so
+                        # every start recompiles 1.13MB of source; that recompile is the window
+                        # the process has been dying in.
+                        _crash_log("deploy: execv now (pid=%d)" % os.getpid())
                         try:
                             os.execv(sys.executable, [sys.executable] + sys.argv)
                         except OSError as e:
