@@ -191,16 +191,22 @@ class StripDriver:
     MIN_SEND_S = 0.07   # rate-cap for fill() only; frame() paces itself (flush loop 25ms = throttle)
     # Re-send an unchanged fill/frame at most this often (heals drops).
     KEEPALIVE_S = 1.0
-    # Tightened resend for strips reached over a wifi bridge (e.g. HomeNet) only — added
-    # 2026-08-28 after the HomeNet strip sat frozen through a real, sustained bout of packet
-    # loss on a contended wifi hop (see _strip_watchdog_loop's docstring). A bridge hop is the
-    # only population that actually needs faster healing; applying 0.35s to every strip
-    # (including strips with zero wifi contention, the common case) measurably raised
-    # _strip_flush_loop's idle CPU cost (~3x more razer resends/sec across every strip, all the
-    # time) — see [[chronic-cpu-load-strip-flush-beat-pulse]]. Callers pass this in via
-    # frame()'s `keepalive` override for ips under settings.bridge_prefixes; local strips keep
-    # the plain KEEPALIVE_S above.
-    BRIDGE_KEEPALIVE_S = 0.35
+    # There is deliberately NO separate keepalive or send-rate cap for bridge strips any more.
+    #
+    # There were two, both added on theories about the HomeNet strip: BRIDGE_KEEPALIVE_S =
+    # 0.35 (2026-08-28, "a bridge hop needs faster healing" after the strip sat frozen through
+    # sustained packet loss) and BRIDGE_MIN_SEND_S = 1/12 s (2026-09-02, "40 UDP frames/sec over
+    # a double-hop bridge is overloading the link and tripping the strip's onboard green
+    # fallback"). Removed 2026-09-09 at the user's direction — they never accepted the
+    # send-rate root cause, and they want every strip driven identically.
+    #
+    # The real, confirmed fix for the freeze is not either of these: it is
+    # BRIDGE_RAZER_REARM_S below, which re-asserts the razer-ON bit periodically because the
+    # strip can silently drop out of streaming mode while staying pingable. That one STAYS.
+    # So what comes back if the bridged strip misbehaves again is the 12Hz cap
+    # (min_interval=1/12.0) or a 0.35s keepalive, passed per-ip at the two frame() call sites —
+    # here in worker_main and in SceneEngine._strip_flush_loop. Do not re-add them globally:
+    # 0.35s across every strip measurably raised idle CPU (~3x more resends/sec, all the time).
     # Defensive periodic re-assertion of the razer-ON bit, for bridge strips only — added
     # 2026-08-29 after root-causing the "HomeNet strip stuck on one color, ignoring every
     # command, until a fresh deploy" recurrence (happening ~1-2x/week, 5GHz move alone didn't
@@ -218,19 +224,6 @@ class StripDriver:
     # ONLY bridge strips is safe here and bounds how long a silent drop can persist instead of
     # requiring a manual restart. See _strip_watchdog_loop for where this fires.
     BRIDGE_RAZER_REARM_S = 10.0
-    # Send-rate cap for CHANGED frames to bridge strips only — added 2026-09-02 to test a live
-    # report ("strip goes green a LOT during active play, never during Auto Dim/pulse, briefly
-    # correct right after a scene change"). Root-cause theory: _strip_flush_loop sends a fresh
-    # razer frame to EVERY strip on EVERY 40Hz tick whenever its color changed (frame()'s dirty
-    # check only throttles UNCHANGED frames, via `keepalive` above) — during colorful/animated
-    # scenes that's ~40 UDP packets/sec continuously to this one device over the HomeNet
-    # double-hop bridge, vs. ~3/sec (BRIDGE_KEEPALIVE_S) during Auto Dim's near-static pulse
-    # color. That 13x traffic swing lines up exactly with when the symptom appears/disappears —
-    # the strip's own onboard fallback (looked green) kicking in when it hasn't gotten a valid
-    # frame in a while, which fits a bridge link overloaded by our own send rate better than a
-    # true silent razer-mode exit (the thing BRIDGE_RAZER_REARM_S above already guards). Capped
-    # to 12Hz here — still smooth for a strip animation, ~70% less traffic to this one ip.
-    BRIDGE_MIN_SEND_S = 1.0 / 12.0
     # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
     # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
     # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).
@@ -324,11 +317,12 @@ class StripDriver:
         LedFx wake ritual. Never re-sent mid-stream — a redundant razer-ON visibly re-inits
         streaming on some SKUs (H61D3 blinked once per re-send); a strip that power-cycles is
         re-armed by the engine's strip watchdog via rearm(). Identical frames are skipped until
-        `keepalive` seconds (default KEEPALIVE_S; callers pass BRIDGE_KEEPALIVE_S for strips
-        reached over a wifi bridge), then re-sent once — an idempotent refresh that heals any
-        dropped frame (no per-segment dirty tracking needed). `min_interval` additionally caps
-        how often CHANGED frames may send at all (normally uncapped, up to the flush loop's own
-        40Hz) — callers pass BRIDGE_MIN_SEND_S for bridge strips, see that constant."""
+        `keepalive` seconds (default KEEPALIVE_S), then re-sent once — an idempotent refresh
+        that heals any dropped frame (no per-segment dirty tracking needed). `min_interval`
+        additionally caps how often CHANGED frames may send at all; every caller currently
+        leaves it None (uncapped, up to the flush loop's own 40Hz). Both overrides are kept
+        because they are how a single misbehaving ip would be throttled again without
+        penalising the rest — see the note above where the bridge constants used to live."""
         if ip is None or not colors:
             return 0
         if keepalive is None:
@@ -817,9 +811,11 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                     for k in off_idx:
                         if 0 <= k < len(colors):
                             colors[k] = (0, 0, 0)
-                is_bridge = ip in cfg["bridge"]
-                keepalive = StripDriver.BRIDGE_KEEPALIVE_S if is_bridge else None
-                min_interval = StripDriver.BRIDGE_MIN_SEND_S if is_bridge else None
+                # Every strip is driven identically now — no bridge special case. See the
+                # note where BRIDGE_KEEPALIVE_S/BRIDGE_MIN_SEND_S used to live for what was
+                # removed and how to put it back per-ip if the bridged strip misbehaves.
+                keepalive = None            # -> StripDriver.frame's KEEPALIVE_S default
+                min_interval = None         # -> uncapped, i.e. the flush loop's own 40Hz
                 delay = cfg["delay"].get(ip, 0.0)
                 if delay <= 0:
                     delay_hist.pop(ip, None)

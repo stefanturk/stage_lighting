@@ -8743,10 +8743,11 @@ class SceneEngine:
                         for k in off_idx:
                             if 0 <= k < len(colors):
                                 colors[k] = (0, 0, 0)
-                    is_bridge = ip in self._bridge_strip_ips
-                    keepalive = (StripDriver.BRIDGE_KEEPALIVE_S if is_bridge
-                                 else None)   # None -> StripDriver.frame's own KEEPALIVE_S default
-                    min_interval = StripDriver.BRIDGE_MIN_SEND_S if is_bridge else None
+                    # No bridge special case: every strip gets the same keepalive and no send
+                    # cap. See strip_worker.StripDriver, where the two bridge constants used to
+                    # be, for what was removed and why.
+                    keepalive = None         # -> StripDriver.frame's own KEEPALIVE_S default
+                    min_interval = None      # -> uncapped, i.e. this loop's own 40Hz
                     delay = self._strip_delay.get(ip, 0.0)
                     if delay <= 0:
                         delay_hist.pop(ip, None)
