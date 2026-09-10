@@ -1446,6 +1446,27 @@
     .signal-val.snr-hella     { color: #3ddc84; font-weight: 600; }
     .signal-val.snr-yooo      { color: #4ea1ff; font-weight: 700; }
     .signal-val.snr-legendary { color: #ffd54a; font-weight: 700; text-shadow: 0 0 8px #ffd54a88; }
+    /* Which wifi this light is on. Per row, because the two networks behave differently:
+       only lights on the rig's own AP have a real SNR at all (see signal_levels server-side). */
+    .signal-net {
+      font-size: 9px;
+      color: #7a9;
+      margin-left: 6px;
+      white-space: nowrap;
+    }
+    .signal-net.bridged { color: #b96; }
+    .signal-val.bridged { color: #b96; font-size: 11px; }
+    /* Uplink to the bridged wifi — one shared number for every bridged light, shown only when
+       something is actually on that network. */
+    .signal-uplink {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid #222;
+      font-size: 11px;
+      color: #b96;
+      text-align: center;
+    }
+    .signal-uplink .u-note { color: #555; display: block; margin-top: 3px; font-size: 10px; }
     .signal-hint { margin-top: 14px; font-size: 11px; color: #555; text-align: center; }
     /* Empty (null) position in stage map — invisible placeholder, preserves grid alignment */
     .light.light-placeholder {
@@ -2215,6 +2236,8 @@
   let stripGridEls = {};           // {dev_idx: [16 sub-cell divs]} for the current stage map
   let _lastStripGridSig = {};      // diff cache for strip squares (dev_idx -> joined color string)
   let _lastSignal = [];            // latest per-position signal levels from /state
+  let _wifiNames = {};             // {local, bridged} SSIDs, or empty — see _wifi_names server-side
+  let _uplink = null;              // health of the rig's uplink to the bridged wifi, or null
   let _lastRGB = [];               // diffing cache: last "r,g,b" (or '') written per bulb; skip unchanged
 
   // Sim-only glow tuning: the lush double box-shadow is gorgeous but blurred shadows are the most
@@ -3161,6 +3184,8 @@
       }
     }
     if (data.offline !== undefined) applyOffline(data.offline);
+    if (data.wifi_names !== undefined) _wifiNames = data.wifi_names || {};
+    if (data.uplink !== undefined) _uplink = data.uplink;
     if (data.signal !== undefined) applySignal(data.signal, data.offline);
     if (data.mapping !== undefined) {
       applyMappingState(data.mapping);
@@ -4792,7 +4817,17 @@
     return { label: 'LEGENDARY', cls: 'snr-legendary' };
   }
 
+  function netName(net) {
+    return net === 'bridged' ? (_wifiNames.bridged || 'Bridged')
+                             : (_wifiNames.local || 'Local');
+  }
+
   // One name+value row. `num` is the 1-based position within its column.
+  //
+  // A light on the BRIDGED wifi shows "no SNR here" rather than a blank or a number: its signal
+  // figure lives in the other router's station table and is genuinely unreachable from the rig,
+  // so a placeholder would read as a bug that could be fixed. The shared uplink figure for those
+  // lights is rendered once at the bottom instead (renderSignalRows).
   function makeSignalRow(i, num) {
     const s = _lastSignal[i];
     const row = document.createElement('div');
@@ -4801,10 +4836,17 @@
     pos.className = 'signal-pos';
     pos.textContent = num;
     const val = document.createElement('span');
-    if (s && s.status === 'lost') {
+    const st = s && s.status;
+    if (st === 'lost') {
       val.className = 'signal-val lost';
       val.textContent = 'lost';
-    } else if (s) {
+    } else if (st === 'bridged') {
+      val.className = 'signal-val bridged';
+      val.textContent = 'no SNR here';
+      val.title = 'This light is on another wifi, so its signal reading lives in that '
+                + 'router, not this one. Move it onto ' + (_wifiNames.local || 'the rig\u2019s wifi')
+                + ' to get a real number.';
+    } else if (s && typeof s.snr === 'number') {
       const t = snrTier(s.snr);
       val.className = 'signal-val ' + t.cls;
       val.textContent = `${s.snr} dB · ${t.label}`;
@@ -4814,6 +4856,12 @@
     }
     row.appendChild(pos);
     row.appendChild(val);
+    if (s && s.net) {
+      const tag = document.createElement('span');
+      tag.className = 'signal-net' + (s.net === 'bridged' ? ' bridged' : '');
+      tag.textContent = netName(s.net);
+      row.appendChild(tag);
+    }
     return row;
   }
 
@@ -4851,6 +4899,37 @@
     cols.appendChild(makeCol('Front', frontIdx));   // Front on the left
     if (twoRow) cols.appendChild(makeCol('Back', backIdx));   // Back on the right
     container.appendChild(cols);
+
+    // Uplink line: the ONE signal figure that says anything about the bridged lights, since
+    // none of them can report their own. Only rendered when something is actually bridged.
+    const anyBridged = [...frontIdx, ...backIdx]
+      .some(i => _lastSignal[i] && _lastSignal[i].net === 'bridged');
+    if (anyBridged) {
+      const up = document.createElement('div');
+      up.className = 'signal-uplink';
+      const name = _wifiNames.bridged || 'the bridged wifi';
+      // Built as DOM nodes with textContent rather than innerHTML: an SSID is arbitrary text
+      // from the air, and there is no escHtml here (escAttr is for attributes).
+      const note = document.createElement('span');
+      note.className = 'u-note';
+      if (_uplink) {
+        const bits = [];
+        // This radio reports Signal and Link Quality but usually no noise floor, so snr is
+        // normally absent — show whatever the driver actually gave us, never a made-up number.
+        if (typeof _uplink.quality === 'number' && typeof _uplink.quality_max === 'number') {
+          bits.push(`link ${_uplink.quality}/${_uplink.quality_max}`);
+        }
+        if (typeof _uplink.signal_dbm === 'number') bits.push(`${_uplink.signal_dbm} dBm`);
+        if (typeof _uplink.snr === 'number') bits.push(`SNR ${_uplink.snr} dB`);
+        up.textContent = `Rig\u2019s link to ${name}: ${bits.join(' \u00b7 ') || '\u2026'}`;
+        note.textContent = `Shared by every light on ${name} \u2014 they can\u2019t report their own.`;
+      } else {
+        note.textContent = `Lights on ${name} can\u2019t report a signal \u2014 that reading `
+                         + `lives in the other router.`;
+      }
+      up.appendChild(note);
+      container.appendChild(up);
+    }
   }
 
   // ── Health panel ───────────────────────────────────────────────────────────────

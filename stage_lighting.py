@@ -5455,6 +5455,53 @@ def read_wifi_signal(iface=None):
         sig[mac.lower()] = snr_db
     return sig
 
+# `iwinfo <sta-iface> info` header, e.g.
+#   sta1      ESSID: "HomeNet"
+#             Tx-Power: 0 dBm  Link Quality: 60/70
+#             Signal: -50 dBm  Noise: unknown
+_UPLINK_QUAL_RE = re.compile(r'Link Quality:\s*(\d+)\s*/\s*(\d+)')
+_UPLINK_SIG_RE = re.compile(r'Signal:\s*(-?\d+)\s*dBm')
+_UPLINK_NOISE_RE = re.compile(r'Noise:\s*(-?\d+)\s*dBm')
+
+def _sta_iface():
+    """The interface the router joins the upstream wifi with (override settings.sta_iface).
+    'sta1' on this hardware; `iwinfo` lists it with Mode: Client."""
+    return load_settings().get('sta_iface', 'sta1')
+
+def read_uplink_signal(iface=None):
+    """Health of the rig's own uplink to the BRIDGED wifi — the shared path every bridged light
+    is reached through. Returns {"ssid", "signal_dbm", "snr", "quality", "quality_max"} with any
+    field None when the driver doesn't report it, or None off-router.
+
+    Why this exists: a bridged light is associated to SOMEBODY ELSE'S access point, so its
+    per-light SNR lives in that router's station table and is not obtainable from here at any
+    price — see signal_levels. This is the closest honest substitute: it is one number for the
+    whole bridged path, not per light, and it moves for reasons that affect every bridged light
+    at once. On this hardware the client radio reports Signal and Link Quality but NOT a noise
+    floor, so `snr` is usually None and `quality` is the number worth showing."""
+    iface = iface or _sta_iface()
+    try:
+        out = subprocess.check_output(['iwinfo', iface, 'info'], universal_newlines=True,
+                                      stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if 'Mode: Client' not in out:
+        return None               # not a client interface — nothing is bridged through it
+    def _one(rx, cast=int):
+        m = rx.search(out)
+        try:
+            return cast(m.group(1)) if m else None
+        except ValueError:
+            return None
+    m = re.search(r'ESSID:\s*"([^"]*)"', out)
+    sig, noise = _one(_UPLINK_SIG_RE), _one(_UPLINK_NOISE_RE)
+    q = _UPLINK_QUAL_RE.search(out)
+    return {"ssid": m.group(1) if m else None,
+            "signal_dbm": sig,
+            "snr": (sig - noise) if (sig is not None and noise is not None) else None,
+            "quality": int(q.group(1)) if q else None,
+            "quality_max": int(q.group(2)) if q else None}
+
 def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
     """Discover Govee bulbs on the travel router LAN via UDP scan. Returns list of IPs.
     hint_ips: previously known IPs to unicast in addition to the broadcast/ARP scan.
@@ -7254,6 +7301,8 @@ class SceneEngine:
         self._sim_devices = False
         self._health_started = False   # guards start_health_monitor() (idempotent)
         self.signal_ema = {}           # mac_lower -> smoothed SNR (dB margin); see signal monitor
+        self._cached_uplink = None     # read_uplink_signal(), refreshed by _signal_monitor
+        self._cached_bridge_prefixes = None   # ditto — keeps signal_levels off the disk
 
         # Calibration state (only valid while _mapping_active is True)
         self._mapping_active = False
@@ -16726,8 +16775,17 @@ class SceneEngine:
                 (self._cached_proc_count, self._cached_worker_count,
                  self._cached_zombie_count) = _stage_lighting_process_count()  # see __init__
                 self._cached_ip_to_mac = _ip_to_mac()   # see __init__ and signal_levels()
+                # Refreshed BEFORE the simulated bail-out: signal_levels() reads it on every
+                # /state rebuild to label each light's network, and a None here sends that call
+                # back to load_settings() instead.
+                self._cached_bridge_prefixes = [
+                    p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
                 if self._simulated:
                     continue
+                # Uplink to the bridged wifi. Sampled HERE rather than in signal_levels() for the
+                # same reason the station table is: iwinfo's fork cost scales with this process's
+                # RSS (~30-40ms/call) and /state rebuilds far more often than every 4s.
+                self._cached_uplink = read_uplink_signal()
                 raw = read_wifi_signal()
                 if not raw:
                     continue
@@ -16806,8 +16864,20 @@ class SceneEngine:
         parallel to light_map: None where unmapped or no reading yet,
         {"snr": None, "status": "lost"} where the bulb is offline (so we report
         the loss instead of a stale last-known level), else
-        {"snr": dB margin, "status": good|fair|weak}."""
+        {"snr": dB margin, "status": good|fair|weak}. Every entry for a mapped light also
+        carries "net" ('local' or 'bridged') so the panel can say which wifi it is on.
+
+        A BRIDGED light gets status 'bridged' and no snr, and that is a permanent property of
+        where it sits, not a missing reading. SNR comes from `iwinfo <ap> assoclist` — OUR access
+        point's station table. A bridged light is associated to somebody else's access point, so
+        its signal figure lives in THAT router's table and there is no way to reach it from here:
+        not a different command, not a longer timeout. The two ways to actually get a number for
+        such a light are to move it onto the rig's own wifi, or to read the uplink health that
+        every bridged light shares (see read_uplink_signal, published as `uplink`)."""
         offline = self.offline_indices
+        bridge_prefixes = self._cached_bridge_prefixes
+        if bridge_prefixes is None:
+            bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
         # Resolve IP→MAC via leases AND ARP: a bulb associated to the AP with a healthy
         # signal but holding no current DHCP lease must still show its level (was a
         # blind spot — lease-only keying hid half the rig from the signal display).
@@ -16820,18 +16890,25 @@ class SceneEngine:
             if ip is None:
                 out.append(None)
                 continue
+            net = _device_net(ip, bridge_prefixes)
             if idx in offline:
                 # Completely lost — don't keep showing the last good reading.
-                out.append({"snr": None, "status": "lost"})
+                out.append({"snr": None, "status": "lost", "net": net})
+                continue
+            if net == "bridged":
+                # Structural, not a pending reading — see the docstring. Reported as its own
+                # status so the panel can explain it instead of showing a blank that looks like
+                # a bug, and so it never decays into a fake "lost".
+                out.append({"snr": None, "status": "bridged", "net": net})
                 continue
             ema = self.signal_ema.get(ip_to_mac.get(ip))
             if ema is None:
-                out.append(None)
+                out.append({"snr": None, "status": "pending", "net": net})
                 continue
             snr = int(round(ema))
             status = ("weak" if snr < self.SIGNAL_WEAK_DB
                       else "fair" if snr < self.SIGNAL_FAIR_DB else "good")
-            out.append({"snr": snr, "status": status})
+            out.append({"snr": snr, "status": status, "net": net})
         return out
 
     def _finish_mapping(self):
@@ -17443,6 +17520,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "lan_off": engine.lan_off,
                     "dropped": engine.dropped,
                     "signal": engine.signal_levels(),
+                    # Names for the two networks a light can sit on, and the health of the
+                    # uplink to the bridged one (the shared path every bridged light rides, and
+                    # the only signal figure obtainable for them — see signal_levels).
+                    "wifi_names": _wifi_names(),
+                    "uplink": engine._cached_uplink,
                     "last_exit": _LAST_EXIT,
                     "last_frame_age": round(time.monotonic() - engine._last_frame_t, 1),
                     "stalls": engine._stall_count,
