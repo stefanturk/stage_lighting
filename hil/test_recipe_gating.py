@@ -51,11 +51,26 @@ def main():
     eng._strip_bus = bus
     eng.strip_recipes_enabled = True
     eng.current = "disco"
-    check("a scene that has never started is still refused", not eng._desc_active(),
-          "_handoff_gen is -1 until a scene actually runs")
-    eng._gen = eng._handoff_gen = 1
+    eng._gen, eng._handoff_gen = 1, 1
     eng._reveal_last_claim = time.monotonic() - eng.BLEND_S - 1.0
     check("on, with a bus and a settled plain scene, it allows them", eng._desc_active())
+
+    # REGRESSION (2026-09-09): the gate used to also demand `_gen == _handoff_gen`, on the
+    # belief that a mismatch meant "a crossfade is in play". It means the opposite.
+    # _handoff_gen is assigned in exactly one place -- the SOFT-HANDOFF branch of
+    # _set_scene_locked, as `self._gen + 1` -- and starts at -1, so `==` is the crossfade
+    # case and `!=` is every ordinary scene. Recipes were therefore refused whenever nothing
+    # was crossfading, and stayed refused for good after any hard switch: the rig sat at
+    # desc_segs 0 / desc_veto 'crossfade' indefinitely. The two checks that bracket it are
+    # the real ones -- _outgoing_deadline for the two-writer window, _reveal_last_claim for
+    # a slot still easing. This case is the one the old test never covered, because it set
+    # _gen = _handoff_gen = 1 everywhere, which is the crossfade case.
+    eng._gen, eng._handoff_gen = 7, -1
+    check("a HARD switch (no soft handoff) still describes", eng._desc_active(),
+          "_gen != _handoff_gen is the ORDINARY case, not a crossfade")
+    eng._gen, eng._handoff_gen = 7, 8
+    check("...and so does a generation mid-soft-handoff, absent a deadline",
+          eng._desc_active(), "only _outgoing_deadline says a second writer is live")
 
     print("every main-process owner of a segment vetoes the whole frame")
     cases = [
@@ -87,7 +102,7 @@ def main():
         eng._strip_roll = {}
         eng._entry_gate = None
         eng._outgoing_deadline = 0.0
-        eng._gen = eng._handoff_gen = 1
+        eng._gen, eng._handoff_gen = 7, -1   # a hard switch: the ordinary case
         eng._reveal_last_claim = time.monotonic() - eng.BLEND_S - 1.0
         assert eng._desc_active(), "permissive baseline broken before: %s" % label
         arm()
@@ -101,7 +116,7 @@ def main():
     eng._strip_roll = {}
     eng._entry_gate = None
     eng._outgoing_deadline = 0.0
-    eng._gen = eng._handoff_gen = 1
+    eng._gen, eng._handoff_gen = 7, -1
     eng._reveal_last_claim = time.monotonic() - eng.BLEND_S - 1.0
 
     print("no bus, no recipes")

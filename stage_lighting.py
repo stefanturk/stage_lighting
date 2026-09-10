@@ -9385,7 +9385,7 @@ class SceneEngine:
         if self._entry_gate is not None:
             self._desc_veto = "entry-gate"
             return False                    # scene-entry reveal is still pacing writes
-        if self._gen != self._handoff_gen or time.monotonic() < self._outgoing_deadline:
+        if time.monotonic() < self._outgoing_deadline:
             self._desc_veto = "crossfade"
             return False                    # a crossfade has two writers
         # A slot claimed within BLEND_S is still being eased FROM the outgoing scene's colour
@@ -9401,6 +9401,11 @@ class SceneEngine:
         """Hand every segment back to the frame array. Idempotent and cheap."""
         was_live = self._desc_live
         self._desc_live = False
+        # Nothing evaluates the gate outside a recipe scene's own loop, so leaving the last
+        # verdict standing pairs desc_segs 0 with desc_veto "" — "allowed, and yet none" —
+        # which reads like a bug in the engine rather than "not asked". Say so instead; the
+        # next described frame overwrites this within one tick.
+        self._desc_veto = "n/a"
         self._desc_state.clear()
         bus = self._strip_bus
         if bus is not None:
