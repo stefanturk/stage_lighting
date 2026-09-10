@@ -18090,7 +18090,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # the worker half of the program the only part of it that could not be shipped
                 # over HTTP at all — it had to go by scp, i.e. by a path with none of this
                 # route's auth, size cap or restart handling.
-                ALLOWED = {'stage_lighting.py', 'strip_worker.py', 'ui/index.html'}
+                ALLOWED = {'stage_lighting.py', 'strip_worker.py', 'run.py', 'ui/index.html'}
                 if fname not in ALLOWED:
                     self.send_response(400); self.end_headers(); return
                 content_length = int(self.headers.get('Content-Length', 0))
@@ -18106,7 +18106,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # sign that anything is out of step — and the bus layout is shared between the
                 # two, which is the one kind of skew that paints the wrong strip the wrong
                 # colour instead of raising.
-                if fname in ('stage_lighting.py', 'strip_worker.py'):
+                if fname in ('stage_lighting.py', 'strip_worker.py', 'run.py'):
                     def _restart():
                         time.sleep(1.5)
                         # The audio capture subsystem runs in its OWN OS process (see
@@ -18125,20 +18125,25 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # STARTED line, no execv error, no OOM in dmesg. That silence spans two
                         # very different failures -- execv never returning at all, versus the
                         # fresh image dying during startup -- and without a line here they are
-                        # indistinguishable after the fact. Note the new image takes ~11s to
-                        # reach STARTED because a __main__ script is never bytecode-cached, so
-                        # every start recompiles 1.13MB of source; that recompile is the window
-                        # the process has been dying in.
+                        # indistinguishable after the fact.
+                        #
+                        # The window it dies in is the RECOMPILE. Since 2026-09-10 the service is
+                        # launched via run.py so stage_lighting is IMPORTED and its bytecode
+                        # caches — but a deploy has just replaced the source, so this one restart
+                        # still finds the cache stale and pays the full ~41MB compile. Every
+                        # restart after it (watchdog, reboot, crash) loads 1.7MB of cached
+                        # bytecode instead. See run.py for the measurements.
                         # Give the kernel a moment to actually reclaim what those children
                         # were holding. This is not politeness: measured on the rig at 67
                         # minutes uptime, the audio child alone held 14.9MB RSS and 16.0MB of
                         # zram swap, with system MemAvailable down to 10.9MB. execv fired
                         # immediately after the kill, i.e. potentially before any of that came
-                        # back, and the fresh interpreter then has to COMPILE 1.13MB of source
-                        # (a __main__ script is never bytecode-cached) which needs far more than
-                        # 10MB of peak. Deploys correlate perfectly with this: every one onto a
-                        # process running over an hour died, every one onto a process running a
-                        # few minutes survived, 7 for 7 on 2026-09-09/10.
+                        # back, and the fresh interpreter then has to COMPILE 1.16MB of source
+                        # (the cache is stale the moment a deploy replaces it), which peaks at
+                        # ~41MB — measured, and linear in file size. Deploys correlate perfectly
+                        # with this: every one onto a process running over an hour died, every
+                        # one onto a process running a few minutes survived, 7 for 7 on
+                        # 2026-09-09/10, and the avail= figures below straddle that 41MB.
                         time.sleep(1.0)
                         try:
                             _mi = {}

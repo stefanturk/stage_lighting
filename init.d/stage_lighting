@@ -4,7 +4,11 @@ START=99
 STOP=10
 USE_PROCD=1
 
-SCRIPT=/root/stage_lighting/stage_lighting.py
+# run.py, NOT stage_lighting.py. A module run as __main__ is never bytecode-cached, so
+# launching the big file directly re-parsed 1.16MB of source on every single start —
+# ~41MB of transient memory against 20-41MB free, which is what killed deploys. The
+# launcher imports it instead, so the bytecode caches. See run.py's docstring.
+SCRIPT=/root/stage_lighting/run.py
 
 # The main process is GIL-bound to about one core, and on this 4-core router the per-segment
 # slew and packet build were what saturated it. One output worker took the rig from ~20Hz with
