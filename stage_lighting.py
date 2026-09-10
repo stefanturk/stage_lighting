@@ -7721,6 +7721,14 @@ class SceneEngine:
         fps = min(self.FPS_MAX, max(self.FPS_MIN, float(self.target_fps or 24.0)))
         return 1.0 / fps
 
+    DESC_T0_TOL_S = 0.010
+    """How far a live recipe's t0 may drift from the grid before it is restated. Beat Light's
+    own scheduling error is 11-23ms, so a 10ms stale envelope start is below what anything else
+    in the system achieves."""
+    DESC_TAU_TOL = 0.01
+    """...and how far its tau may drift, as a fraction. 1% of a 2-3s decay is tens of ms at the
+    very tail of the ramp, where the envelope is flattest and the eye is least able to see it."""
+
     EDGE_SNAP_OVERSHOOT_S = 0.002
     """How far PAST a beat boundary an edge-snapped wake aims. Small enough to be invisible
     against Beat Light's own ~11ms, large enough that the wake cannot land on the wrong side of
@@ -13569,16 +13577,28 @@ class SceneEngine:
                 # or their envelope would freeze mid-decay -- hence _desc_target rather than
                 # "did _desc_write succeed", since the steady state writes nothing at all.
                 desc = self._desc_active()
-                # Everything the live recipes encode, so any change to any of it restates
-                # them. swap_t and beat_s are in here because they ARE the recipe's t0 and tau:
-                # a tempo change moves tau, and _align_to_audio_beat moving phase_origin moves
-                # t0, neither of which advances `phase`. Without them the workers would keep
-                # decaying on the old grid after a re-align. Rounded to 1ms so ordinary
-                # float noise in the tracked tempo doesn't restate every frame.
-                key = (phase, r, g, b, round(swap_t, 3), round(beat_s, 3))
+                # What the live recipes encode. swap_t and beat_s ARE the recipe's t0 and tau,
+                # so they belong here -- a tempo change moves tau and an _align_to_audio_beat
+                # re-align moves t0, neither of which advances `phase`, and the workers would
+                # otherwise keep decaying on the old grid.
+                #
+                # But they are compared with a TOLERANCE, not for equality, and that is the
+                # whole difference between this working and not. Under real music the tracked
+                # tempo is continuously fine-tuned every ODF window, so an exact (or even
+                # 1ms-rounded) comparison changed on almost every frame and forced a full
+                # 60-slot restate each time -- which put Checkers straight back to body-bound.
+                # Measured with a 118.8 BPM file playing: 11.8ms late in a silent room, 113.9ms
+                # under music, entirely because of this. A recipe whose tau is 1% stale or whose
+                # t0 is 10ms stale is visually indistinguishable; a scene that repaints every
+                # frame is not.
+                key = (phase, (r, g, b), swap_t, beat_s)
                 if desc:
                     self._desc_publish_bri()
-                    restate = (not self._desc_live) or key != desc_key
+                    restate = (not self._desc_live) or desc_key is None
+                    if not restate:
+                        restate = (desc_key[0] != phase or desc_key[1] != key[1]
+                                   or abs(desc_key[2] - swap_t) > self.DESC_T0_TOL_S
+                                   or abs(desc_key[3] - beat_s) > beat_s * self.DESC_TAU_TOL)
                     if restate:
                         self._desc_live, desc_key = True, key
                         # Which slots the workers cover, resolved ONCE per swap rather than per
