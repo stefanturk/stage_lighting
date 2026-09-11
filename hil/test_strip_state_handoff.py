@@ -103,6 +103,7 @@ def _engine(tmp, n_workers=2):
     eng._strip_delay = {}
     eng._seg_disabled = {}
     eng._bridge_strip_ips = set()
+    eng.strip_flush_hz = 40.0
     eng._strip_mapping_suppress = set()
     eng._disabled_row_ips = set()
     eng._disabled_sku_ips = set()

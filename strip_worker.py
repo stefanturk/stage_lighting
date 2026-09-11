@@ -995,7 +995,11 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
         pass
     bus = StripBus(bus_path)
     drv = StripDriver()
-    cfg = {"ips": {}, "delay": {}, "bridge": set(), "disabled": {}, "suppress": set()}
+    cfg = {"ips": {}, "delay": {}, "bridge": set(), "disabled": {}, "suppress": set(),
+           # Wire rate, pushed from the parent (SceneEngine.strip_flush_hz). Defaulted
+           # here so a worker that somehow ticks before its first config still streams at
+           # the rate every other part of this file assumes.
+           "flush_hz": 1.0 / _TICK_S}
     wire = {}                            # slot -> [(r,g,b) floats] currently displayed
     dim_snap = {}                        # slot -> (dim_until, [target floats]) for the dim ease
     delay_hist = {}
@@ -1075,12 +1079,17 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
             _worker_log(log_path, "strip worker %d error (continuing): %r" % (wid, e))
 
         now = time.monotonic()
-        if now - next_tick > _TICK_S:
+        # Live from config, so turning the knob takes effect on the next tick. Lateness is
+        # judged against the CURRENT period too — at a lower rate a tick 25ms behind is simply
+        # not late, and counting it would make frame_late_flush fire because someone turned a
+        # dial rather than because anything went wrong.
+        tick_s = 1.0 / max(1.0, float(cfg.get("flush_hz") or (1.0 / _TICK_S)))
+        if now - next_tick > tick_s:
             stats[sbase + 2] += 1
             stats[sbase + 3] = max(stats[sbase + 3], (now - next_tick) * 1000.0)
-            next_tick = now + _TICK_S
+            next_tick = now + tick_s
         else:
-            next_tick += _TICK_S
+            next_tick += tick_s
 
         try:
             msgs, _woken, eof = _read_msgs(stdin_fd, inbuf,

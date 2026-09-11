@@ -7051,6 +7051,7 @@ class SceneEngine:
         # stayed ~2.8-3.0 at both 24 and 40, audio_backlog_s/shed_rate unchanged — 40 costs nothing
         # measurable on this hardware, so it's now the default instead of something to manually crank.
         self.target_fps = 40.0
+        self.strip_flush_hz = 40.0
         # See STRIP_MOTION_SLEW_S. 0 restores the old hard-snap behaviour exactly.
         self.strip_motion_slew_s = self.STRIP_MOTION_SLEW_S
         # Lever B master switch, OFF by default and persisted. On, a strip segment running a
@@ -7958,6 +7959,19 @@ class SceneEngine:
         return len(self.virtual._lights)
 
     FPS_MIN, FPS_MAX = 6.0, 40.0
+    # How often each strip is handed a whole-strip razer frame. Separate from target_fps, which
+    # paces the SCENE loop: the motion slew interpolates between scene frames, so the scene rate
+    # and the wire rate are genuinely independent — a 6Hz scene still streams at 40Hz and still
+    # looks smooth (measured 2026-09-10 on a descending target_fps ladder: scene_hz walked 40->6
+    # while the per-strip rate never moved off ~35). This is the knob that actually changes what
+    # the strips receive.
+    #
+    # Capped AT 40, not above it: one frame is one UDP packet for the whole strip, the format is
+    # LedFx's `pre_dreams` header, and LedFx's own docs call 40 a default from "very limited
+    # testing" rather than a measured ceiling. Govee publishes no spec. Raising it is therefore
+    # an experiment against unknown hardware limits and wants its own session; lowering it is
+    # safe, and lowering it is what tells us how much machine this rig actually needs.
+    STRIP_FLUSH_HZ_MIN, STRIP_FLUSH_HZ_MAX = 5.0, 40.0
 
     def _frame_dt(self):
         """Source frame interval for the free-running animation loops. Driven by the user's
@@ -8088,7 +8102,7 @@ class SceneEngine:
         return self.strip_motion_slew_s
 
     def set_speed_controls(self, target_fps=None, motion_slew_s=None, strip_recipes=None,
-                           beat_edge_snap=None):
+                           beat_edge_snap=None, strip_flush_hz=None):
         """Live-tune the animation frame rate and the strip motion slew.
 
         (CPU/sim only — neither affects the bulb wire rate.) motion_slew_s is pushed to the
@@ -8096,6 +8110,13 @@ class SceneEngine:
         be dialled in by eye against a scene that is already running."""
         if target_fps is not None:
             self.target_fps = min(self.FPS_MAX, max(self.FPS_MIN, float(target_fps)))
+        if strip_flush_hz is not None:
+            # Read fresh by the flush loop (and pushed to the workers in _strip_worker_cfg), so
+            # this takes effect on the very next tick — it is meant to be dialled by eye against
+            # a scene that is already running, exactly like motion_slew_s below.
+            self.strip_flush_hz = min(self.STRIP_FLUSH_HZ_MAX,
+                                      max(self.STRIP_FLUSH_HZ_MIN, float(strip_flush_hz)))
+            self._strip_cfg_dirty = True
         if motion_slew_s is not None:
             self.strip_motion_slew_s = min(2.0, max(0.0, float(motion_slew_s)))
             # Only re-aim scenes that are actually on the motion slew. A SLEW_SCENES transition
@@ -8117,7 +8138,7 @@ class SceneEngine:
             self._scene_beat_off_t = 0.0
             self._scene_beat_off_max = 0.0
         return (self.target_fps, self.strip_motion_slew_s, self.strip_recipes_enabled,
-                self.beat_edge_snap)
+                self.beat_edge_snap, self.strip_flush_hz)
 
     def _two_rows(self):
         """Whether the stage is exactly a 2-row (front/back) layout. Driven by the explicit,
@@ -8964,6 +8985,10 @@ class SceneEngine:
             # fake 10.99 addresses. Carried in the config instead of relying on launch timing.
             "sim_wire": sw._SIM_WIRE,
             "sim_ips": sorted(sw._SIM_IPS),
+            # The wire rate. Workers own the wire whenever they are running, so the knob has to
+            # reach them or it would silently do nothing on the router (which runs 2 workers)
+            # while appearing to work on a workers-off machine.
+            "flush_hz": round(float(self.strip_flush_hz), 3),
         }
 
     def _strip_worker_cfg_push(self, force=False):
@@ -8985,6 +9010,11 @@ class SceneEngine:
         try:
             cfg = self._strip_worker_cfg()
         except Exception:
+            # Put the flag back. Clearing it above and returning here recorded a push that was
+            # never even BUILT, let alone delivered — the same "remembered as sent" failure the
+            # undelivered-write path below is careful to avoid, just one step earlier. Latent
+            # until 2026-09-10, when adding a field to _strip_worker_cfg made it reachable.
+            self._strip_cfg_dirty = True
             return
         if not force and cfg == self._strip_cfg_last:
             return
@@ -9272,7 +9302,10 @@ class SceneEngine:
         queue entirely and sends straight through, unchanged from before this existed."""
         delay_hist = {}   # ip -> deque[(monotonic_ts, colors)]
         prev_t = time.monotonic()
-        next_tick = prev_t + 0.025
+        # Re-read from self every tick rather than captured once: the whole point of the knob is
+        # to be turned while a scene is running and judged by eye.
+        period = 1.0 / max(1.0, self.strip_flush_hz)
+        next_tick = prev_t + period
         while not self._strip_flush_stop.is_set():
             try:
                 # Iterations/sec, so "the strips update less often" can be split into its two
@@ -9340,16 +9373,20 @@ class SceneEngine:
             # catch up if a tick falls more than one period behind (a genuine stall), so a bad tick
             # doesn't trigger a rapid-fire burst.
             now = time.monotonic()
-            if now - next_tick > 0.025:
+            # Lateness is judged against the CURRENT period, not a hardcoded 40Hz one: at a
+            # lower flush rate a tick 25ms behind is not late at all, and counting it as late
+            # would make frame_late_flush fire purely because the operator turned the knob.
+            period = 1.0 / max(1.0, self.strip_flush_hz)
+            if now - next_tick > period:
                 # This tick was already late enough to give up catching up. Until now that
                 # fact was discarded; record it (see _PACE) — for a held strip under Sparkle
                 # this loop is the thing that actually falls behind, so this counter is the
                 # direct measurement of "how behind are we".
                 _PACE["flush_late"] += 1
                 _PACE["late_ms"] = max(_PACE["late_ms"], (now - next_tick) * 1000.0)
-                next_tick = now + 0.025
+                next_tick = now + period
             else:
-                next_tick += 0.025
+                next_tick += period
             self._strip_flush_stop.wait(max(0.0, next_tick - time.monotonic()))
 
     def _strip_watchdog_loop(self):
@@ -17672,6 +17709,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "row_variant": engine.row_variant,
                     "grid_cols": engine.grid_cols,
                     "target_fps": round(engine.target_fps, 1),
+                    # The WIRE rate for strips, which target_fps above does not control
+                    # (see SceneEngine.STRIP_FLUSH_HZ_MIN). Published so "the strips look
+                    # chunky" can be checked against the dial before anything is profiled.
+                    "strip_flush_hz": round(engine.strip_flush_hz, 1),
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.
                     "strip_recipes": engine.strip_recipes_enabled,
@@ -18138,17 +18179,20 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/fps":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
-                fps, slew, recipes, snap = engine.set_speed_controls(
+                fps, slew, recipes, snap, sflush = engine.set_speed_controls(
                     target_fps=body.get("target_fps"),
                     motion_slew_s=body.get("motion_slew_s"),
                     strip_recipes=body.get("strip_recipes"),
-                    beat_edge_snap=body.get("beat_edge_snap"))
+                    beat_edge_snap=body.get("beat_edge_snap"),
+                    strip_flush_hz=body.get("strip_flush_hz"))
                 save_settings_keys(target_fps=fps, motion_slew_s=slew,
-                                   strip_recipes=recipes, beat_edge_snap=snap)
+                                   strip_recipes=recipes, beat_edge_snap=snap,
+                                   strip_flush_hz=sflush)
                 self._json({"target_fps": round(fps, 1),
                             "motion_slew_s": round(slew, 3),
                             "strip_recipes": recipes,
-                            "beat_edge_snap": snap})
+                            "beat_edge_snap": snap,
+                            "strip_flush_hz": round(sflush, 1)})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -18659,6 +18703,7 @@ def main():
             engine._strip_dir = {int(k): (1 if int(v) >= 0 else -1)
                                  for k, v in settings["strip_dir"].items()}
         engine.set_speed_controls(
+            strip_flush_hz=settings.get("strip_flush_hz", engine.strip_flush_hz),
             target_fps=settings.get("target_fps", engine.target_fps),
             motion_slew_s=settings.get("motion_slew_s", engine.strip_motion_slew_s),
             strip_recipes=settings.get("strip_recipes", engine.strip_recipes_enabled),
