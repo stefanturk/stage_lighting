@@ -321,9 +321,11 @@ class StripDriver:
         pkt.append(c)
         return bytes(pkt)
 
-    def fill(self, ip, r, g, b, on=True, force=False):
+    def fill(self, ip, r, g, b, on=True, force=False, resting=False):
         """Whole-device single color (the universal fallback). on=False -> near-black (keeps the
-        strip powered, like the floods). Dirty-tracked + rate-capped, mirroring GoveeDriver."""
+        strip powered, like the floods). Dirty-tracked + rate-capped, mirroring GoveeDriver.
+        `resting` (Beat Light): this is a DARK_REST_SCENES background-rest color, not the
+        scene's own hero pixel — never boost it on a beat, see frame()'s `resting`."""
         if ip is None:
             return
         if not on:
@@ -332,7 +334,7 @@ class StripDriver:
         now = time.monotonic()
         with self._lock:
             sr, sg, sb = (r, g, b)
-            if on and self.pulse_blend != 1.0:
+            if on and self.pulse_blend != 1.0 and not resting:
                 sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
             sr, sg, sb = int(sr), int(sg), int(sb)
             same = self._last_fill_wire.get(ip) == (sr, sg, sb)   # wire bytes — see __init__ note
@@ -353,7 +355,7 @@ class StripDriver:
             self._last_wire.pop(ip, None)
             self._last_t[ip] = now
 
-    def frame(self, ip, colors, force=False, keepalive=None, min_interval=None):
+    def frame(self, ip, colors, force=False, keepalive=None, min_interval=None, resting=None):
         """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
         segment (its length IS the device's segment count — never hardcoded). Activates razer
         mode on the first frame after arming only: brightness -> activate -> brief settle, the
@@ -365,7 +367,12 @@ class StripDriver:
         additionally caps how often CHANGED frames may send at all; every caller currently
         leaves it None (uncapped, up to the flush loop's own 40Hz). Both overrides are kept
         because they are how a single misbehaving ip would be throttled again without
-        penalising the rest — see the note above where the bridge constants used to live."""
+        penalising the rest — see the note above where the bridge constants used to live.
+
+        `resting` (Beat Light): an optional list, same length as `colors`, of "this segment is a
+        DARK_REST_SCENES background-rest pixel, not the scene's actual hero pixel — never boost
+        it on a beat" flags. A segment's own true color is unaffected either way; only whether
+        the live pulse_blend transform touches it before it goes on the wire."""
         if ip is None or not colors:
             return 0
         if keepalive is None:
@@ -396,8 +403,13 @@ class StripDriver:
             colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
             send_colors = colors
             if self.pulse_blend != 1.0:
-                send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
-                               for (r, g, b) in colors]
+                if resting:
+                    send_colors = [c if (i < len(resting) and resting[i]) else
+                                    _pulse_blend(c, _pulse_peak(*c, self.pulse_cap), self.pulse_blend)
+                                    for i, c in enumerate(colors)]
+                else:
+                    send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
+                                   for (r, g, b) in colors]
             same = self._last_wire.get(ip) == send_colors   # wire bytes — see __init__ note
             since = now - self._last_t.get(ip, 0.0)
             if not force and same and since < keepalive:
@@ -513,6 +525,10 @@ _LAYOUT = (
     ("dt0", ctypes.c_double, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
     ("britbl", ctypes.c_double, _BRI_TBL_N),
     ("brimeta", ctypes.c_double, _BRI_META_N),
+    # Beat Light: per-segment "this is a DARK_REST_SCENES background-rest pixel, not the scene's
+    # actual hero pixel (comet head, spark, chase dot) — never boost it on a beat" marker. Same
+    # shape as `outg` on purpose (one byte per slot*seg), appended per the rule above.
+    ("rest", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
 )
 
 
@@ -604,6 +620,7 @@ class StripBus:
             # strip lands here next — the same class of bug _bus_attach's force-repaint fixed
             # for the frame bytes.
             self.clear_desc_slot(slot)
+            self.clear_rest_slot(slot)
             self._free.append(slot)
 
     def write_seg(self, slot, seg, col):
@@ -644,6 +661,22 @@ class StripBus:
 
     def clear_outgoing(self):
         self.outg[:] = bytes(len(self.outg))
+
+    def write_rest(self, slot, seg, resting):
+        self.rest[slot * STRIP_MAX_SEGS + (seg - 1)] = 1 if resting else 0
+
+    def clear_rest_slot(self, slot):
+        """Drop every rest marker on one strip — same lifecycle as clear_desc_slot, so a scene
+        switch can't leave a stale exemption pinned on a segment the new scene never revisits."""
+        o = slot * STRIP_MAX_SEGS
+        self.rest[o:o + STRIP_MAX_SEGS] = bytes(STRIP_MAX_SEGS)
+
+    def read_rest(self, slot, n):
+        o = slot * STRIP_MAX_SEGS
+        return [bool(x) for x in self.rest[o:o + n]]
+
+    def clear_rest_all(self):
+        self.rest[:] = bytes(len(self.rest))
 
     # ── segment recipes ─────────────────────────────────────────────────────
     def write_desc(self, slot, seg, col, t0, tau, peak=1.0):
@@ -1042,6 +1075,7 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 if bri is not None and bus.has_desc(slot, n):
                     target = _desc_target(bus, slot, n, now, (bri[1], bri[3]), target)
                 colors = _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now)
+                resting = bus.read_rest(slot, n)   # Beat Light: exempt background-rest segments
                 off_idx = cfg["disabled"].get(ip)
                 if off_idx:
                     for k in off_idx:
@@ -1056,10 +1090,10 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 if delay <= 0:
                     delay_hist.pop(ip, None)
                     sent += drv.frame(ip, colors, force=forced, keepalive=keepalive,
-                                      min_interval=min_interval) or 0
+                                      min_interval=min_interval, resting=resting) or 0
                     continue
                 dq = delay_hist.setdefault(ip, deque())
-                dq.append((now, colors))
+                dq.append((now, colors, resting))
                 send = None
                 while dq and dq[0][0] <= now - delay:
                     send = dq.popleft()
@@ -1067,6 +1101,7 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                     dq.popleft()
                 if send is not None:
                     sent += drv.frame(ip, send[1], force=forced, keepalive=keepalive,
+                                      resting=send[2],
                                       min_interval=min_interval) or 0
             stats[sbase] += 1
             stats[sbase + 1] += sent

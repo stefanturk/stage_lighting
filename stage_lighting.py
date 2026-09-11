@@ -4026,32 +4026,37 @@ class VirtualDriver:
         # whatever's currently mid-ramp, rather than racing a separately-boosted cached copy.
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
         self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        self._resting = [False] * n   # Beat Light: see GoveeDriver._resting
 
     def set_all(self, r, g, b, on=True):
         with self._lock:
             self._lights = [{"r": r, "g": g, "b": b, "on": on}] * len(self._lights)
+            self._resting = [False] * len(self._lights)
 
-    def set_light(self, index, r, g, b, on=True):
+    def set_light(self, index, r, g, b, on=True, resting=False):
         with self._lock:
             if 0 <= index < len(self._lights):
                 self._lights[index] = {"r": r, "g": g, "b": b, "on": on}
+                self._resting[index] = resting
 
     def apply_frame(self, states):
         """Replace entire light state atomically. states: list of {r,g,b,on} dicts."""
         with self._lock:
             self._lights = list(states)
+            self._resting = [False] * len(self._lights)
 
     def resize(self, n):
         with self._lock:
             self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
+            self._resting = [False] * n
 
     def state(self):
         with self._lock:
             if self.pulse_blend == 1.0:
                 return list(self._lights)
             out = []
-            for d in self._lights:
-                if d["on"]:
+            for i, d in enumerate(self._lights):
+                if d["on"] and not (i < len(self._resting) and self._resting[i]):
                     orig = (d["r"], d["g"], d["b"])
                     r, g, b = _pulse_blend(orig, _pulse_peak(*orig, self.pulse_cap), self.pulse_blend)
                     out.append({"r": r, "g": g, "b": b, "on": True})
@@ -4093,6 +4098,12 @@ class GoveeDriver:
         self._last_true = {}   # ip -> (r, g, b, on)
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
         self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        # Beat Light: ip -> "this bulb's current true color is a DARK_REST_SCENES background-rest
+        # substitution, not the scene's own hero pixel — never boost it on a beat" (see
+        # _bri_apply). Persisted (not a per-call arg to _send_ip) so it's honored by every path
+        # that resends _last_true — pulse_reassert's ramp, reassert_stale's heal — not just the
+        # original scene write.
+        self._resting = {}
 
     @property
     def bulb_ips(self):
@@ -4116,7 +4127,7 @@ class GoveeDriver:
         self._last_true[ip] = (r, g, b, on)
         if not on:
             r, g, b = 1, 1, 1
-        elif self.pulse_blend != 1.0:
+        elif self.pulse_blend != 1.0 and not self._resting.get(ip):
             r, g, b = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
         r, g, b = int(r), int(g), int(b)
         now = time.monotonic()
@@ -4151,19 +4162,24 @@ class GoveeDriver:
             gap = spread_s / len(live)
             for ip in self._ips:
                 with self._lock:
+                    self._resting[ip] = False   # whole-fleet write has no rest pixels
                     self._send_ip(ip, r, g, b, on, force)
                 if gap:
                     time.sleep(gap)
             return
         with self._lock:
             for ip in self._ips:
+                self._resting[ip] = False
                 self._send_ip(ip, r, g, b, on, force)
 
-    def set_light(self, index, r, g, b, on=True, force=False):
-        """Set one light. on=False dims to near-black to keep bulb powered."""
+    def set_light(self, index, r, g, b, on=True, force=False, resting=False):
+        """Set one light. on=False dims to near-black to keep bulb powered. `resting` (Beat
+        Light): this is a DARK_REST_SCENES background-rest color, not the scene's own hero pixel
+        — never boost it on a beat, see _send_ip."""
         if index < 0 or index >= len(self._ips) or self._ips[index] is None:
             return
         with self._lock:
+            self._resting[self._ips[index]] = resting
             self._send_ip(self._ips[index], r, g, b, on, force)
 
     def clear_rate_cap(self):
@@ -6960,6 +6976,13 @@ class SceneEngine:
     # above the mx<=2 cutoff, still imperceptible at rest.
     DARK_REST_SCENES = frozenset({"pulse", "sparkle", "fireworks", "chase"})
     DARK_REST_MIN = 0.03
+    # Beat Light exemption (2026-09-11 request): of DARK_REST_SCENES, which ones actually have a
+    # "hero" pixel distinct from their background rest (a comet head, a spark, a chase dot) that
+    # the flash should keep hitting while the rest stays dark. Pulse/"Dim" has no such
+    # distinction — it's one breathing whole-device color, nothing to single out — so it keeps
+    # today's behavior (DARK_REST_MIN's floor flashes in sync, same as any other lit pixel) and
+    # is deliberately left out here.
+    BEAT_LIGHT_HERO_SCENES = frozenset({"sparkle", "fireworks", "chase"})
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
     LOCATION_REST_MIN = 0.10
@@ -7586,6 +7609,11 @@ class SceneEngine:
         # the old per-call StripDriver.fill (1 s keepalive + rate cap) produced when a scene touched
         # the strip index only intermittently.
         self._strip_buf = {}           # ip -> [(r,g,b) | None per segment]  latest pending colors
+        # Beat Light: ip -> [bool per segment] parallel to _strip_buf — True where that segment is
+        # currently a DARK_REST_SCENES background-rest pixel (see _bri_apply), so the non-worker
+        # flush loop can tell StripDriver.frame/fill not to boost it on a beat. Same shape and
+        # lifecycle as _strip_buf (resized/reset alongside it), never read on its own.
+        self._strip_rest_buf = {}
         self._strip_raw_buf = {}       # slot -> (r,g,b,on) RAW pre-_bri_apply target, for entry blends
         # Strip slew (soft transition): on the abrupt all-at-once scenes (all/checkers/everywhere/
         # location) a strip should EASE to its new colors over ~_strip_slew_s instead of hard-cutting.
@@ -7634,6 +7662,7 @@ class SceneEngine:
         # answer could change.
         self._strip_lock = threading.Lock()
         self._bus_outg_last = {}       # (ip, seg) -> last pushed outgoing flag; see _bus_outgoing
+        self._bus_rest_last = {}       # (ip, seg) -> last pushed resting flag; see _bus_write_rest
         self._strip_mapping_suppress = set()  # IPs the flush loop must skip during the mapping chase
         self._strip_flush_stop = threading.Event()
         self._strip_flush_thread = threading.Thread(target=self._strip_flush_loop, daemon=True)
@@ -9020,19 +9049,26 @@ class SceneEngine:
         return [list(range(len(self._slots)))]
 
     # ── Strip output buffer + flush thread ───────────────────────────────────────
-    def _strip_fill(self, ip, r, g, b, on=True):
+    def _strip_fill(self, ip, r, g, b, on=True, resting=False):
         """Buffer a whole-device color for a strip (every segment the same) — the universal path
         for every scene that treats the strip as one coherent color. off → genuinely black: unlike
         the bulb driver's near-black-keeps-it-powered trick (there's no real power opcode either
         way — colorwc is always what's sent, see GoveeDriver._send_ip), a strip's many LEDs made
         (1,1,1) visibly glow as a line of light even though a single flood bulb at the same value
-        read as off — so Off (and any other on=False write) goes to true (0,0,0) here."""
+        read as off — so Off (and any other on=False write) goes to true (0,0,0) here.
+
+        `resting` (Beat Light): this whole-device color is a DARK_REST_SCENES substitution, not
+        a scene's own hero pixel — never boost it on a beat. Only reaches the non-worker flush
+        loop's _strip_rest_buf read today; a worker-mode rig still boosts this rare combination
+        (a bulb-string device that's also a DARK_REST_SCENES rest cell) until it's seen to matter
+        in practice, bounded by clear_rest_all() on every scene switch either way."""
         if ip is None:
             return
         n = self._strip_n.get(ip, 1)
         col = (int(r), int(g), int(b)) if on else (0, 0, 0)
         with self._strip_lock:
             self._strip_buf[ip] = [col] * n
+            self._strip_rest_buf[ip] = [resting] * n
         self._bus_write_all(ip, col, n)
 
     def _note_fill_raw(self, dev, r, g, b, on):
@@ -9045,19 +9081,21 @@ class SceneEngine:
         for slot in self._dev_slot_list(dev):
             self._strip_raw_buf[slot] = (r, g, b, on)
 
-    def _strip_write_seg(self, ip, seg, r, g, b, on=True):
+    def _strip_write_seg(self, ip, seg, r, g, b, on=True, resting=False):
         """Buffer one segment's color (the per-segment field path: rainbow, fireworks, …).
 
-        Skips the write entirely when the segment is already showing this exact color. Scenes
+        Skips the write entirely when the segment is already showing this exact color AND its
+        `resting` flag (Beat Light: "this is a DARK_REST_SCENES background pixel, not the
+        scene's hero pixel — never boost it on a beat", see _bri_apply) is unchanged. Scenes
         repaint every slot every frame whether or not anything changed — Sparkle rewrites every
         dark segment as black on every tick by design, a static scene rewrites all of it — so
         for most scenes the majority of these calls carry no new information at all.
 
-        Deduping against `_strip_buf` itself rather than a side cache is deliberate: every other
-        writer (_strip_fill, _strip_reset, the mapping paths) also goes through that buffer, so
-        the comparison cannot go stale behind a writer that forgot to invalidate. The one place
-        it could is a slot being re-attached to the bus with the buffer unchanged — hence the
-        forced full repaint in _bus_attach.
+        Deduping against `_strip_buf`/`_strip_rest_buf` themselves rather than a side cache is
+        deliberate: every other writer (_strip_fill, _strip_reset, the mapping paths) also goes
+        through that buffer, so the comparison cannot go stale behind a writer that forgot to
+        invalidate. The one place it could is a slot being re-attached to the bus with the
+        buffer unchanged — hence the forced full repaint in _bus_attach.
 
         Safe with respect to the wire: a skipped write means the bus keeps the identical bytes,
         and the worker re-reads the bus every one of its own ticks regardless (bus.read in
@@ -9073,14 +9111,21 @@ class SceneEngine:
         _PHASE["seg_offered"] += 1
         with self._strip_lock:
             buf = self._strip_buf.get(ip)
-            if buf is None or len(buf) != n:
+            fresh = buf is None or len(buf) != n
+            if fresh:
                 buf = [(0, 0, 0)] * n
                 self._strip_buf[ip] = buf
-            elif buf[seg - 1] == col:
+            rbuf = self._strip_rest_buf.get(ip)
+            if rbuf is None or len(rbuf) != n:
+                rbuf = [False] * n
+                self._strip_rest_buf[ip] = rbuf
+            if not fresh and buf[seg - 1] == col and rbuf[seg - 1] == resting:
                 _PHASE["seg_skipped"] += 1
                 return                      # unchanged — see the docstring
             buf[seg - 1] = col
+            rbuf[seg - 1] = resting
         self._bus_write_seg(ip, seg, col, n)
+        self._bus_write_rest(ip, seg, resting)
 
     def _strip_reset(self):
         """Snap every mapped strip to dark for a clean scene handoff: overwrite its buffer with black
@@ -9097,6 +9142,7 @@ class SceneEngine:
                     continue
                 n = self._strip_n.get(ip, 1)
                 self._strip_buf[ip] = [(0, 0, 0)] * n
+                self._strip_rest_buf[ip] = [False] * n
                 reset.append((ip, n))
         for ip, n in reset:
             self._bus_write_all(ip, (0, 0, 0), n)
@@ -9264,6 +9310,20 @@ class SceneEngine:
                 return
         if 1 <= seg <= STRIP_MAX_SEGS:
             bus.write_seg(slot, seg, col)
+
+    def _bus_write_rest(self, ip, seg, resting):
+        # Beat Light: mirrors _bus_outgoing's shape — written once per segment per frame, value
+        # changes only when a DARK_REST_SCENES segment crosses in/out of "resting", so the dict
+        # compare skips a ctypes store on every one of the many frames where nothing moved.
+        if self._bus_rest_last.get((ip, seg)) == resting:
+            return
+        self._bus_rest_last[(ip, seg)] = resting
+        bus = self._strip_bus
+        if bus is None:
+            return
+        slot = bus.slot_of.get(ip)
+        if slot is not None and 1 <= seg <= STRIP_MAX_SEGS:
+            bus.write_rest(slot, seg, resting)
 
     def _bus_outgoing(self, ip, seg, on):
         # Written once per segment per frame by _set_slot, and its value changes only when a
@@ -9643,12 +9703,19 @@ class SceneEngine:
                     suppress = self._strip_mapping_suppress | self._disabled_row_ips | self._disabled_sku_ips
                     snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
                             if ip not in suppress}
+                    # Beat Light: parallel snapshot of which segments are DARK_REST_SCENES
+                    # background pixels right now — not slewed (a boolean gate, not a continuous
+                    # value), just resized to match `colors` below.
+                    rest_snap = {ip: list(self._strip_rest_buf.get(ip) or ()) for ip in snap}
                 now = time.monotonic()
                 dt = now - prev_t
                 prev_t = now
                 for ip, buf in snap.items():
                     colors = [c if c is not None else (0, 0, 0) for c in buf]
                     colors = self._slew_toward(ip, colors, dt)   # soft fade on abrupt scenes (0 = snap)
+                    resting = rest_snap.get(ip) or []
+                    if len(resting) != len(colors):
+                        resting = (resting + [False] * len(colors))[:len(colors)]
                     off_idx = self._seg_disabled.get(ip)
                     if off_idx:
                         # "Don't use this light" on one segment of this strip — its cell in the
@@ -9667,17 +9734,19 @@ class SceneEngine:
                     delay = self._strip_delay.get(ip, 0.0)
                     if delay <= 0:
                         delay_hist.pop(ip, None)
-                        self.strips.frame(ip, colors, keepalive=keepalive, min_interval=min_interval)
+                        self.strips.frame(ip, colors, keepalive=keepalive, min_interval=min_interval,
+                                          resting=resting)
                         continue
                     dq = delay_hist.setdefault(ip, deque())
-                    dq.append((now, colors))
+                    dq.append((now, colors, resting))
                     send = None
                     while dq and dq[0][0] <= now - delay:
                         send = dq.popleft()
                     while len(dq) > 200:   # safety cap if delay is set very large
                         dq.popleft()
                     if send is not None:
-                        self.strips.frame(ip, send[1], keepalive=keepalive, min_interval=min_interval)
+                        self.strips.frame(ip, send[1], keepalive=keepalive, min_interval=min_interval,
+                                          resting=send[2])
             except Exception:
                 pass
             # Deadline-based pacing, not a fixed wait(0.025): a fixed sleep lets each tick's own
@@ -9787,7 +9856,7 @@ class SceneEngine:
             except Exception:
                 pass
 
-    def _dispatch_real(self, index, r, g, b, on, force=False):
+    def _dispatch_real(self, index, r, g, b, on, force=False, resting=False):
         """Write to the real driver, honoring this device's fixed output delay (resolved per-SKU
         into self._dev_delay — see _resolve_device_delays). delay==0 — the default for every
         device except a multi-segment strip — writes straight through with no added latency.
@@ -9796,17 +9865,20 @@ class SceneEngine:
         in the Devices panel (see _resolve_disabled_skus) is frozen at whatever it was last
         showing — every further write is dropped here, the single common sink every bulb write
         (_set_light, _set_indices, _set_all) funnels through. Mapping's own direct UDP sends
-        bypass this entirely (by design — a disabled row still has to be usable for calibration)."""
+        bypass this entirely (by design — a disabled row still has to be usable for calibration).
+
+        `resting` (Beat Light): this is a DARK_REST_SCENES background-rest color, not the
+        scene's own hero pixel — never boost it on a beat, see GoveeDriver._resting."""
         if index in self._disabled_row_indices or index in self._disabled_sku_indices:
             return
         if self._stale_writer():
             return          # a superseded scene's frame — see _stale_writer
         delay = self._dev_delay.get(index, 0.0)
         if delay <= 0:
-            self.real.set_light(index, r, g, b, on, force=force)
+            self.real.set_light(index, r, g, b, on, force=force, resting=resting)
             return
         dq = self._bulb_delay_buf.setdefault(index, deque())
-        dq.append((time.monotonic(), r, g, b, on, force))
+        dq.append((time.monotonic(), r, g, b, on, force, resting))
         while len(dq) > 400:
             dq.popleft()
 
@@ -9824,8 +9896,8 @@ class SceneEngine:
                     while dq and dq[0][0] <= now - delay:
                         send = dq.popleft()
                     if send is not None:
-                        _, r, g, b, on, force = send
-                        self.real.set_light(dev, r, g, b, on, force=force)
+                        _, r, g, b, on, force, resting = send
+                        self.real.set_light(dev, r, g, b, on, force=force, resting=resting)
             except Exception:
                 pass
             self._delay_flush_stop.wait(0.03)
@@ -9983,14 +10055,14 @@ class SceneEngine:
             self._last_frame_t = time.monotonic()
             self._strip_raw_buf[slot] = pre   # pre-boost scene color (see note above)
             if held:
-                rr, rg, rb, ron = r, g, b, on   # spotlight bypasses the brightness cap → full 100%
+                rr, rg, rb, ron, rrest = r, g, b, on, False   # spotlight bypasses the brightness cap → full 100%
             elif raw:
-                rr, rg, rb, ron = r, g, b, on   # location rest floor: exact authored level
+                rr, rg, rb, ron, rrest = r, g, b, on, False   # location rest floor: exact authored level
             else:
                 # A bulb-string device (discrete fixtures, e.g. eave/pathway lights) uses the
                 # bulb brightness floor/curve instead of the strip one — see _bulb_string_indices.
-                rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=dev not in self._bulb_string_indices)
-            self._strip_write_seg(ip, seg, rr, rg, rb, ron)
+                rr, rg, rb, ron, rrest = self._bri_apply(r, g, b, on, strip=dev not in self._bulb_string_indices)
+            self._strip_write_seg(ip, seg, rr, rg, rb, ron, resting=rrest)
 
     def _slot_last_color(self, slot):
         """What this slot is showing RIGHT NOW, for the crossfade rollout's blend source —
@@ -10521,7 +10593,7 @@ class SceneEngine:
                     # STRIP_REF_MIN instead of silently inheriting the bulb floor (see _bri_apply).
                     # A bulb-string device is excluded — it wants the bulb floor/curve, not the
                     # strip one (see _bulb_string_indices).
-                    cr, cg, cb, con = self._bri_apply(r, g, b, on,
+                    cr, cg, cb, con, _c_rest = self._bri_apply(r, g, b, on,
                         strip=i in self._strip_indices and i not in self._bulb_string_indices)
                 else:
                     cr, cg, cb, con = rr, rg, rb, rest_on                 # rest: raw, bypasses window
@@ -12079,6 +12151,10 @@ class SceneEngine:
             # dedupe cache has to be dropped with it or every segment that was flagged outgoing
             # would be remembered as still flagged and never re-pushed.
             self._bus_outg_last.clear()
+            # Beat Light: a new scene must never inherit a "don't flash me" marker the old scene
+            # left on a segment it no longer touches — same failure shape clear_outgoing exists
+            # to prevent, for the rest-exemption bitmap instead of the outgoing one.
+            self._strip_bus.clear_rest_all()
             # Lever B: a new scene must never inherit the last one's envelopes. The incoming
             # scene re-describes what it owns on its first frame; anything it does not own is
             # back on the frame array immediately, which is the safe direction to fail.
@@ -12564,6 +12640,18 @@ class SceneEngine:
                 # sharp ripple on top.
                 WAVE_CHOP = [1.0, 1.0, 0.55, 0.30]   # slow, med, fast, ultra
 
+                # More/smaller waves rolling through (2026-09-11 request) — deliberately a HUE-only
+                # ripple, not another brightness component: an added brightness term reintroduces
+                # exactly the "sudden and glitchy" dynamics WAVE_CHOP above exists to calm. Higher
+                # spatial frequency than any _wave component (5.5 cycles vs the top component's 3.1),
+                # so several small crests of COLOR are visible across the stage at once, independent
+                # of the slower/wider brightness swell. Scales per-Speed like WAVE_CHOP, own tuning.
+                HUE_RIPPLE_FREQ = 5.5
+                HUE_RIPPLE_SPREAD = [0.0, 0.03, 0.06, 0.10]   # hue units of peak ripple, slow..ultra
+
+                def _hue_ripple(x, t):
+                    return math.sin(2 * math.pi * (HUE_RIPPLE_FREQ * x - 1.3 * t) + 2.3)
+
                 def _wave(x, t, chop=1.0):
                     # Three traveling components at different wavelength/speed/amplitude, summed —
                     # reads as real chop riding a slow swell instead of one metronomic sine pulse.
@@ -12592,7 +12680,7 @@ class SceneEngine:
                     # A rolling wave along the depth axis: each row samples _wave at its own depth
                     # position, so a crest visibly travels from the back row to the front (and a strip
                     # mounted along that axis continues the same wavefront through its segments).
-                    def _depth_frame_slots(rv, gv, bv, t, spread, dt=0.0, chop=1.0):
+                    def _depth_frame_slots(rv, gv, bv, t, spread, dt=0.0, chop=1.0, hue_ripple=0.0):
                         h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                         sr = self._rows_slots()
                         out = {}
@@ -12600,8 +12688,9 @@ class SceneEngine:
                             x = ri / max(len(sr) - 1, 1)
                             n_r = max(len(row) - 1, 1)
                             hh = _wave(x, t, chop)
+                            hr = _hue_ripple(x, t) * hue_ripple
                             for ci, slot in enumerate(row):
-                                hue = (h + (ci / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
+                                hue = (h + (ci / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5 + hr) % 1.0
                                 r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                                 out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                         return out
@@ -12621,7 +12710,8 @@ class SceneEngine:
                         rv, gv, bv = self._live_color_eased()
                         spread = 0.05 + self.drift_amount * 0.15
                         for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt,
-                                                            WAVE_CHOP[speed]).items():
+                                                            WAVE_CHOP[speed],
+                                                            HUE_RIPPLE_SPREAD[speed]).items():
                             self._set_slot(slot, *rgb)
                         self._tls.stop.wait(self._frame_wait_dt())
                     return
@@ -12631,7 +12721,7 @@ class SceneEngine:
                 # multi-component shape above instead of a fixed quarter-cycle sine offset.
                 X_BACK, X_FRONT = 0.15, 0.85
 
-                def _row_colors(row, x_row, t, spread, rv, gv, bv, dt=0.0, chop=1.0):
+                def _row_colors(row, x_row, t, spread, rv, gv, bv, dt=0.0, chop=1.0, hue_ripple=0.0):
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                     n_r = max(len(row) - 1, 1)
                     out = {}
@@ -12639,7 +12729,8 @@ class SceneEngine:
                         # Small per-slot spatial jitter breaks up synchronized pulsing
                         stagger = (si / n_r - 0.5) * 0.08
                         hh = _wave(x_row + stagger, t, chop)
-                        hue = (h + (si / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
+                        hr = _hue_ripple(x_row + stagger, t) * hue_ripple
+                        hue = (h + (si / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5 + hr) % 1.0
                         r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                         out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                     return out
@@ -12671,10 +12762,11 @@ class SceneEngine:
                     rv, gv, bv = self._live_color_eased()
                     spread = 0.05 + self.drift_amount * 0.15
                     chop = WAVE_CHOP[speed]
-                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt, chop).items():
+                    ripple = HUE_RIPPLE_SPREAD[speed]
+                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt, chop, ripple).items():
                         self._set_slot(slot, *rgb)
                     if back_slots is not None:
-                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt, chop).items():
+                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt, chop, ripple).items():
                             self._set_slot(slot, *rgb)
                     self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
@@ -13249,11 +13341,11 @@ class SceneEngine:
         if self.real:
             self._last_frame_t = time.monotonic()
             if held:
-                rr, rg, rb, ron = r, g, b, on   # hold bypasses the brightness cap → full 100%
+                rr, rg, rb, ron, rrest = r, g, b, on, False   # hold bypasses the brightness cap → full 100%
             else:
                 # A bulb-string device wants the bulb floor/curve, not the strip one — see
                 # _bulb_string_indices.
-                rr, rg, rb, ron = self._bri_apply(r, g, b, on,
+                rr, rg, rb, ron, rrest = self._bri_apply(r, g, b, on,
                     strip=index in self._strip_indices and index not in self._bulb_string_indices)
             # A strip/multi-zone device renders as one coherent whole-device color here (the
             # universal fallback for every scene except Rainbow, which paints it per-segment) —
@@ -13264,9 +13356,9 @@ class SceneEngine:
                 if held or index in self._strip_roll:
                     self._strip_highlight_write(index, rr, rg, rb, ron)
                 else:
-                    self._strip_fill(self.light_map[index], rr, rg, rb, ron)
+                    self._strip_fill(self.light_map[index], rr, rg, rb, ron, resting=rrest)
             else:
-                self._dispatch_real(index, rr, rg, rb, ron, force=force)
+                self._dispatch_real(index, rr, rg, rb, ron, force=force, resting=rrest)
 
     def _highlight_color(self, r, g, b, warm=False):
         """Full-brightness version of a frame's color: hue/saturation preserved, value
@@ -13359,9 +13451,9 @@ class SceneEngine:
                 br, bg, bb, bon = self._highlight_color(nr, ng, nb)
                 self._strip_write_seg(ip, seg, br, bg, bb, bon)
             else:
-                wr, wg, wb, won = self._bri_apply(nr, ng, nb, non,
+                wr, wg, wb, won, wrest = self._bri_apply(nr, ng, nb, non,
                     strip=dev not in self._bulb_string_indices)
-                self._strip_write_seg(ip, seg, wr, wg, wb, won)
+                self._strip_write_seg(ip, seg, wr, wg, wb, won, resting=wrest)
 
     def _bri_new_v_table(self, strip):
         """256-entry table: m (= max(r,g,b)) -> the remapped brightness `new_v`, or -1.0 for
@@ -13425,9 +13517,17 @@ class SceneEngine:
         the lows can't be driven below 5% no matter where the slider sits. That's exactly
         "every scene except strobe/off keeps a 5% floor" with no per-scene code — strobe's
         off-beats and Off go dark via on=False above. At the default window (min=0, max=1)
-        this is the identity [0.05→1.0] — today's look is unchanged until the knob moves."""
+        this is the identity [0.05→1.0] — today's look is unchanged until the knob moves.
+
+        Returns (r, g, b, on, resting) — `resting` (Beat Light, 2026-09-11) is True exactly when
+        this pixel is the DARK_REST_SCENES substitution below AND the current scene is one of
+        BEAT_LIGHT_HERO_SCENES (sparkle/fireworks/chase have a real hero pixel distinct from
+        their background; pulse/"Dim" doesn't, so it's never marked resting and keeps flashing
+        the floor in sync, unchanged). Callers thread it to _strip_write_seg/_set_light so the
+        per-beat flash transform can skip exactly this pixel without needing to know anything
+        about scenes itself."""
         if self.current == 'off':
-            return r, g, b, on
+            return r, g, b, on, False
         # The table carries the CEILING and the FLOOR alongside it — needed for the normal remap
         # below and ALSO for DARK_REST_SCENES' "don't go fully black" substitution, so both paths
         # get them from one lookup instead of recomputing per slot.
@@ -13441,8 +13541,8 @@ class SceneEngine:
         if not on:
             if self.current in self.DARK_REST_SCENES:
                 br, bg, bb = self._dark_rest_rgb(eff_max_ceiling, eff_min)
-                return br, bg, bb, bool(br or bg or bb)
-            return 0, 0, 0, False
+                return br, bg, bb, bool(br or bg or bb), self.current in self.BEAT_LIGHT_HERO_SCENES
+            return 0, 0, 0, False, False
         # Strips author 0..1 directly (no BRI_REF_MIN crush, floor at STRIP_REF_MIN lifted
         # gently by the min thumb); bulbs remap both thumbs into the [BRI_REF_MIN..1] band first
         # so the lows can never be driven below 5%. Both curves now live in _bri_new_v_table.
@@ -13451,8 +13551,8 @@ class SceneEngine:
         if new_v < 0.0:
             if self.current in self.DARK_REST_SCENES:
                 br, bg, bb = self._dark_rest_rgb(eff_max_ceiling, eff_min)
-                return br, bg, bb, bool(br or bg or bb)
-            return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
+                return br, bg, bb, bool(br or bg or bb), self.current in self.BEAT_LIGHT_HERO_SCENES
+            return 0, 0, 0, False, False        # min pulled to 0 → genuine off stays off
         chroma = m - min(r, g, b)
         if m <= 0 or chroma <= 2:        # off, or greyscale (no hue) — borrow the scene color
             r, g, b = self.live_color
@@ -13461,7 +13561,7 @@ class SceneEngine:
                 r = g = b = 255
                 m = 255
         scale = (new_v * 255.0) / m
-        return int(r * scale), int(g * scale), int(b * scale), True
+        return int(r * scale), int(g * scale), int(b * scale), True, False
 
     def _dark_rest_rgb(self, eff_max_ceiling, eff_min):
         """The dim ambient level a completely-dark segment shows instead of true black, in
@@ -13840,8 +13940,8 @@ class SceneEngine:
                 # (held = rare/only during a touch; strips = whenever the rig has one). Two
                 # pre-windowed flavors so a strip floors at its own STRIP_REF_MIN instead of
                 # silently inheriting the bulb floor (see _bri_apply / _set_indices' same fix).
-                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
-                sr, sg, sb, son = self._bri_apply(r, g, b, on, strip=True)
+                rr, rg, rb, ron, _rest = self._bri_apply(r, g, b, on)
+                sr, sg, sb, son, _srest = self._bri_apply(r, g, b, on, strip=True)
                 for i, ip in enumerate(self.light_map):
                     if ip is None:
                         continue
@@ -13862,7 +13962,7 @@ class SceneEngine:
                     else:
                         self._dispatch_real(i, cr, cg, cb, con, force=force)
             else:
-                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
+                rr, rg, rb, ron, _rest = self._bri_apply(r, g, b, on)
                 # Spread a forced full-stage burst (zone change, on/off, reliable resend) across a
                 # short window on big rigs so we don't slam the AP with N simultaneous packets.
                 spread = 0.12 if (force and len(self.light_map) > 40) else 0.0

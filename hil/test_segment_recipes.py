@@ -33,7 +33,7 @@ def main():
           names[:7] == ["pulse", "ctl", "stats", "segn", "gen", "frame", "outg"],
           " ".join(names[:7]))
     check("recipes are appended after them",
-          names[7:] == ["dmode", "dcol", "dpeak", "dtau", "dt0", "britbl", "brimeta"],
+          names[7:] == ["dmode", "dcol", "dpeak", "dtau", "dt0", "britbl", "brimeta", "rest"],
           " ".join(names[7:]))
     # An older worker computes `frame`'s offset by summing the table up to it. If anything were
     # inserted above, that sum would differ and the two processes would disagree about which

@@ -79,7 +79,7 @@ def main():
     sent = []
 
     class _Real(object):
-        def set_light(self, i, r, g, b, on, force=False):
+        def set_light(self, i, r, g, b, on, force=False, resting=False):
             sent.append((i, r, g, b))
     eng2.real = _Real()
 
