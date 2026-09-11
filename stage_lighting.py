@@ -716,6 +716,15 @@ AUDIO_HEAL_MAX_INTERVAL_S = 600.0  # ceiling on the self-heal's escalating retry
                                # the heal must never stop entirely — but it must not run at its
                                # opening cadence all night either: measured 66 AUDIO-HEAL records in
                                # 56 minutes in an empty room. See _SilenceHeal.
+AUDIO_UI24_RETRY_S = 5.0       # cooldown between attempts to open the Ui24 desk feed, whether it
+                               # was never there at boot or died and got rebuilt -- mirrors
+                               # _find_device's own 5s poll for the plain /dev/dsp path.
+AUDIO_UI24_DEAD_S = 3.0        # how long Ui24Source.error may stay set before _ui24_source()
+                               # tears the source down and reopens it. A USB unplug leaves the
+                               # sounddevice stream raising on every read forever -- the same
+                               # object, bound to a device that is gone -- so nothing short of
+                               # discarding it and calling ui24_audio.open_source() again ever
+                               # recovers, even after the desk is replugged.
 AUDIO_REOPEN_SETTLE_S = 0.75   # after (re)opening the capture device, ignore level readings for
                                # this long before letting them register as "sound" for Auto Dim.
                                # Live-confirmed 2026-08-24: the self-heal's "silent 60s, reopening"
@@ -2591,7 +2600,12 @@ class _AudioCaptureWorker:
         self.cmd_q = cmd_q
         self.ui24_cfg = ui24_cfg or {}   # multichannel desk feed; see ui24_audio.open_source
         self._ui24 = None
-        self._ui24_tried = False
+        self._ui24_next_try = 0.0   # monotonic cooldown -- replaces a one-shot latch that never
+                                  # retried a failed open again for the rest of the process's
+                                  # life (see _ui24_source)
+        self._ui24_error_since = None   # wall time the live source started erroring, so a dead
+                                  # stream (desk unplugged) gets rebuilt instead of retried forever
+                                  # against the same broken sounddevice handle
         self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
         self.snare_device = snare_device  # optional dedicated snare dongle; None -> auto-detect
                                   # AUDIO_DSP_DEVICE_SNARE, and if that's absent too, snare stays
@@ -2732,15 +2746,40 @@ class _AudioCaptureWorker:
         return device if os.path.exists(device) else None
 
     def _ui24_source(self):
-        """The multichannel desk feed, opened once, or None.
+        """The multichannel desk feed, opened lazily and rebuilt on death, or None.
 
-        Tried ONCE per process, not once per poll: _run() calls _find_device every 5s forever
-        while no device is present, and retrying a missing interface at that rate would spam the
-        log and re-probe CoreAudio 12 times a minute for the life of the show. A desk that was
-        not there at startup is a restart, same as a dongle that needs plugging in."""
-        if self._ui24 is not None or self._ui24_tried:
-            return self._ui24
-        self._ui24_tried = True
+        A failed open is retried every AUDIO_UI24_RETRY_S (mirrors _find_device's own 5s poll
+        for the plain /dev/dsp path) rather than only once ever -- the old one-shot latch meant
+        a desk that wasn't up yet at boot, or a transient open failure, killed the feed for the
+        rest of the process's life.
+
+        A LIVE source can still go dead: unplugging the USB interface leaves Ui24Source._run()
+        raising on every stream.read() forever, against the same sounddevice handle -- replugging
+        the cable does nothing, because that handle is still bound to a device index that is
+        gone. See AUDIO_UI24_DEAD_S: once .error has stayed set that long, the source is closed
+        and reopened from scratch instead of being handed back broken forever."""
+        now = time.monotonic()
+        if self._ui24 is not None:
+            if self._ui24.error is None:
+                self._ui24_error_since = None
+                return self._ui24
+            if self._ui24_error_since is None:
+                self._ui24_error_since = now
+                return self._ui24   # first sighting of the error -- start the grace clock
+            if now - self._ui24_error_since < AUDIO_UI24_DEAD_S:
+                return self._ui24   # still within the grace period -- might just be a blip
+            _diag_record("AUDIO-HEAL", "ui24 source dead (%s), rebuilding"
+                         % self._ui24.error)
+            try:
+                self._ui24.close()
+            except Exception:
+                pass
+            self._ui24 = None
+            self._ui24_error_since = None
+            self._ui24_next_try = 0.0   # rebuild immediately, not after another cooldown
+        if now < self._ui24_next_try:
+            return None
+        self._ui24_next_try = now + AUDIO_UI24_RETRY_S
         if not self.ui24_cfg.get("enabled"):
             return None
         try:
@@ -7027,7 +7066,11 @@ class SceneEngine:
     # identifying a bulb by touch reads better as a plain, familiar "work light" than as its own
     # (possibly hard-to-place) scene color turned all the way up. Strips/segments are unaffected —
     # see the `warm=` param on _highlight_color/_highlight_blend and its call site in _set_light.
-    HIGHLIGHT_BULB_WARM_WHITE = (255, 196, 137)   # ~2700-3000K warm white
+    # 2026-09-11: was a fixed constant; now the WARM endpoint of the white_warmth knob (see
+    # _warm_white()) — a single slider blends every "white" in the rig between this and
+    # COOL_WHITE_RGB instead of there being two separate fixed white choices.
+    HIGHLIGHT_BULB_WARM_WHITE = (255, 196, 137)   # ~2700-3000K warm white — warmth knob's t=0 end
+    COOL_WHITE_RGB = (255, 255, 255)              # warmth knob's t=1 end
     # Hold-current-scene tap chase: holding the scene button that's ALREADY playing sweeps a
     # beat-synced tap down the stage (see _tapchase_loop) instead of the plain recolor-on-hold.
     TAP_FADE_S = 0.5   # bulb on-time per tap (peak-to-off)
@@ -7264,9 +7307,12 @@ class SceneEngine:
     # Rides INSIDE the brightness window (authors value in [BRI_REF_MIN..1] before _set_slot, so the
     # flash hits the max thumb and the floor hits the min thumb). Always on.
     SAWTOOTH_SCENES = {"split", "checkers", "disco"}
-    AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
-                   (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
-                   (180, 0, 255), (255, 0, 160)]
+    # 11 hues, pure 360/11-degree spacing (colorsys.hsv_to_rgb(i/11, 1.0, 1.0), i=0..10) — replaces
+    # the old unevenly-clustered 10 (2026-09-11, user request). Mirrors the non-noDrift swatch
+    # PRESETS in ui/index.html — keep in sync (see the comment above SCENE_GROUPS).
+    AUTO_COLORS = [(255, 0, 0), (255, 139, 0), (232, 255, 0), (93, 255, 0),
+                   (0, 255, 46), (0, 255, 185), (0, 185, 255), (0, 46, 255),
+                   (93, 0, 255), (232, 0, 255), (255, 0, 139)]
     # Color used to change on its OWN 32-beat cadence, independent of the 64-beat scene-switch
     # window — so a color change could land mid-scene instead of alongside a scene change. User
     # asked (2026-08-26) for color to change only when the scene does; _auto_pick_color() is now
@@ -7419,6 +7465,12 @@ class SceneEngine:
         self.bri_max_strip_target = 1.0
         self.bri_min_bulb_target = 0.0
         self.bri_max_bulb_target = 1.0
+        # White warmth knob: 0 = HIGHLIGHT_BULB_WARM_WHITE, 1 = COOL_WHITE_RGB. Eased alongside
+        # the brightness scalars by the same _brightness_ease_loop/thread (see _warm_white()).
+        # Default fully bright per user request (2026-09-11).
+        self.white_warmth = 1.0
+        self.white_warmth_target = 1.0
+        self._live_color_is_white = False
         self._bri_gen = 0
         self._bri_stop = threading.Event()
         self._bri_thread = None
@@ -7774,6 +7826,27 @@ class SceneEngine:
         # the overlay just to flip a Rows/Devices checkbox never sets this.
         self._mapping_touched_lights = False
 
+        # Remap (2026-09-11): fix a couple of wrongly-placed BULBS without redoing the whole rig.
+        # Deliberately separate from the _mapping_* state above — full Map and Remap never run at
+        # once, but Remap must NOT touch anything full Map owns. Unlike full Map, the rest of the
+        # stage keeps showing its normal running scene throughout — only the bulb currently "in
+        # play" (armed for decouple confirmation, or waiting to be placed) identifies, driven by
+        # direct UDP (see _remap_blink_loop), same technique _light_mapping_bulb uses. Never grows
+        # the grid — only existing light_map positions are ever valid targets, and bulb count is
+        # conserved by construction (every decoupled bulb sits in _remap_queue until re-placed).
+        self._remap_active = False
+        self._remap_map = []          # working copy of light_map, edited live; committed at Done
+        self._remap_old_map = []      # snapshot for Cancel
+        self._remap_queue = []        # [{'idx': orig_stage_idx, 'ip': ip}, ...] FIFO awaiting a home
+        self._remap_pending_confirm = None   # {'idx':, 'ip':} armed by tap 1, awaiting tap 2
+        # Positions self.real/light_map still thinks are live but are actually being hand-driven
+        # by the blink loop — the running scene's normal writes to these must be suppressed (see
+        # _dispatch_real) or they'd fight the identify blink for the same physical bulb.
+        self._remap_suppress = set()
+        self._remap_history = []      # [{'type': 'decouple'|'assign', ...}, ...] for Undo
+        self._remap_stop = threading.Event()
+        self._remap_thread = None
+
         # Row enable/disable (see _resolve_disabled_rows): a whole physical row (front/back/
         # audience) can be frozen at its last color without a remap — independent of the
         # mapping/calibration state machine entirely, so toggling it never touches light_map
@@ -7883,7 +7956,7 @@ class SceneEngine:
         self._beat_light_thread = threading.Thread(target=self._beat_light_loop, daemon=True)
         self._beat_light_thread.start()
 
-    def _update_staged_color(self, r, g, b):
+    def _update_staged_color(self, r, g, b, is_white=False):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
         # change — normal drift (>0) re-centers on the new color below without restarting.
         if self._gliding:
@@ -7895,6 +7968,9 @@ class SceneEngine:
         self.staged_color = (int(r), int(g), int(b))
         self._drift_anchor_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         self.live_color = self.staged_color
+        # White is the one swatch that isn't a fixed RGB — it tracks the white_warmth knob live.
+        # See _brightness_ease_loop, which re-stages _warm_white() every tick while this is set.
+        self._live_color_is_white = is_white
 
     def _live_color_eased(self):
         """live_color, eased from the color that was showing at the moment of the last color
@@ -9871,6 +9947,8 @@ class SceneEngine:
         scene's own hero pixel — never boost it on a beat, see GoveeDriver._resting."""
         if index in self._disabled_row_indices or index in self._disabled_sku_indices:
             return
+        if self._remap_active and index in self._remap_suppress:
+            return          # this bulb is being hand-driven by the Remap identify blink instead
         if self._stale_writer():
             return          # a superseded scene's frame — see _stale_writer
         delay = self._dev_delay.get(index, 0.0)
@@ -13373,7 +13451,7 @@ class SceneEngine:
         that and always returns HIGHLIGHT_BULB_WARM_WHITE instead: identifying a bulb by touch
         should read as a plain warm work light, not as its own color maxed out."""
         if warm:
-            wr, wg, wb = self.HIGHLIGHT_BULB_WARM_WHITE
+            wr, wg, wb = self._warm_white()
             return wr, wg, wb, True
         m = max(r, g, b)
         chroma = m - min(r, g, b)
@@ -13381,7 +13459,8 @@ class SceneEngine:
             r, g, b = self.live_color
             m = max(r, g, b)
         if m <= 0:
-            return 255, 255, 255, True   # nothing to scale from — white spotlight
+            wr, wg, wb = self._warm_white()
+            return wr, wg, wb, True   # nothing to scale from — warmth-knob white spotlight
         scale = 255.0 / m
         return int(r * scale), int(g * scale), int(b * scale), True
 
@@ -13604,6 +13683,21 @@ class SceneEngine:
         self._breathe_cache = (bucket, (eff_max_ceiling, eff_min), out)
         return out
 
+    def _warm_white(self):
+        """The live white_warmth-blended RGB — every "white" in the rig (palette swatch, bulb
+        hold-to-highlight, mapping/remap identify flash, Split/Checkers fade target) reads this
+        instead of a fixed literal, so dragging the warmth slider repaints all of them live."""
+        t = self.white_warmth
+        wr, wg, wb = self.HIGHLIGHT_BULB_WARM_WHITE
+        cr, cg, cb = self.COOL_WHITE_RGB
+        return (round(wr + (cr - wr) * t), round(wg + (cg - wg) * t), round(wb + (cb - wb) * t))
+
+    def set_white_warmth(self, warmth):
+        """Set the warmth knob's target and ease toward it (reuses _brightness_ease_loop — see
+        there). Clamps to [0,1]."""
+        self.white_warmth_target = max(0.0, min(1.0, float(warmth)))
+        self._start_brightness_ease()
+
     def set_brightness(self, bmin, bmax, kind="strip"):
         """Set one device type's brightness-window targets (kind: 'strip' or 'bulb') and ease
         its live scalars toward them over BRI_EASE_S. Clamps to [0,1] and keeps the thumbs
@@ -13646,7 +13740,8 @@ class SceneEngine:
         # scenes (location / all) each tick so they ease smoothly instead of stepping a beat at
         # a time. Own thread + generation guard so it never fights the drift/glide thread (which
         # owns _drift_thread).
-        start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb)
+        start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb,
+                  self.white_warmth)
         t0 = time.monotonic()
         while not self._bri_stop.is_set() and self._bri_gen == gen:
             frac = (time.monotonic() - t0) / self.BRI_EASE_S
@@ -13656,11 +13751,17 @@ class SceneEngine:
             self.bri_max_strip = start[1] + (self.bri_max_strip_target - start[1]) * frac
             self.bri_min_bulb  = start[2] + (self.bri_min_bulb_target  - start[2]) * frac
             self.bri_max_bulb  = start[3] + (self.bri_max_bulb_target  - start[3]) * frac
+            self.white_warmth  = start[4] + (self.white_warmth_target  - start[4]) * frac
+            if self._live_color_is_white:
+                self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
             self._bri_stop.wait(self.DRIFT_TICK_S)
         if self._bri_gen == gen and not self._bri_stop.is_set():
             self.bri_min_strip, self.bri_max_strip = self.bri_min_strip_target, self.bri_max_strip_target
             self.bri_min_bulb, self.bri_max_bulb = self.bri_min_bulb_target, self.bri_max_bulb_target
+            self.white_warmth = self.white_warmth_target
+            if self._live_color_is_white:
+                self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
 
     def _tm_track_hold(self, held, now):
@@ -14327,8 +14428,11 @@ class SceneEngine:
         FADE = 0.50             # pull 50% toward dim white (was 0.75 — read too close to plain
                                  # white/off-white; still softened, but the complement hue reads
                                  # clearly now) — shared by Split and Checkers
-        DIM_WHITE = 175        # dim-white target the complement fades into
-        mixed = [c * 255 * (1 - FADE) + DIM_WHITE * FADE for c in (cr, cg, cb)]
+        # Dim-white target the complement fades into — was a fixed grey (175,175,175); now
+        # follows the white_warmth knob like every other "white" in the rig (2026-09-11), scaled
+        # down to the same 175/255 brightness so the blend math below is unchanged.
+        dim_white = tuple(c * (175.0 / 255.0) for c in self._warm_white())
+        mixed = [c * 255 * (1 - FADE) + dw * FADE for c, dw in zip((cr, cg, cb), dim_white)]
         m = max(mixed) or 1.0
         scale = (value * 255.0) / m   # rescale the soft tint down to the target value, hue preserved
         return tuple(int(c * scale) for c in mixed)
@@ -16774,11 +16878,17 @@ class SceneEngine:
         # which physical segment/bulb to map to a cell. Still razer-driven, so is_strip stays True.
         per_seg = is_strip and sku in self._per_segment_skus
 
+        # Identify color follows the white_warmth knob (2026-09-11), scaled to the same 200/255
+        # brightness the fixed grey used to be — used by both full Map and Remap's identify blink.
+        _iwr, _iwg, _iwb = self._warm_white()
+        _iscale = 200.0 / 255.0
+        ir, ig, ib = round(_iwr * _iscale), round(_iwg * _iscale), round(_iwb * _iscale)
+
         n = len(ips)
         self.virtual.resize(n)
         for i in range(n):
             if i == disc_idx:
-                self.virtual.set_light(i, 200, 200, 200)
+                self.virtual.set_light(i, ir, ig, ib)
             else:
                 self.virtual.set_light(i, 0, 0, 0, on=False)
 
@@ -16786,7 +16896,7 @@ class SceneEngine:
             "color": {"r": 1, "g": 1, "b": 1}, "colorTemInKelvin": 0,
         }}}).encode()
         BRIGHT = json.dumps({"msg": {"cmd": "colorwc", "data": {
-            "color": {"r": 200, "g": 200, "b": 200}, "colorTemInKelvin": 0,
+            "color": {"r": ir, "g": ig, "b": ib}, "colorTemInKelvin": 0,
         }}}).encode()
         active_ip = ips[disc_idx]
 
@@ -16843,7 +16953,7 @@ class SceneEngine:
                     seg = max(1, self._mapping_seg)
                     k = min(max(1, self._mapping_current_seg), seg) - 1
                     cols = [(2, 2, 2)] * seg
-                    cols[k] = (255, 255, 255)
+                    cols[k] = self._warm_white()
                     self.strips.frame(active_ip, cols, force=True)
                 elif is_strip:
                     seg = max(1, self._mapping_seg)
@@ -16857,7 +16967,8 @@ class SceneEngine:
                     last_hit[order[pos % seg]] = now
                     # A segment is full-bright (255) while inside its trail window, else the (2,2,2)
                     # floor — so at speed the head + a couple of trailing segs glow, a clean comet.
-                    cols = [((255, 255, 255) if (t is not None and now - t < TRAIL_S) else (2, 2, 2))
+                    _wwhite = self._warm_white()
+                    cols = [(_wwhite if (t is not None and now - t < TRAIL_S) else (2, 2, 2))
                             for t in last_hit]
                     self.strips.frame(active_ip, cols, force=True)
                     pos += 1
@@ -17714,6 +17825,153 @@ class SceneEngine:
         self._update_staged_color(255, 0, 0)
         self.set_scene("pulse", reason="map-done")
 
+    # ── Remap: fix a couple of wrongly-placed bulbs without redoing the whole rig ──────────
+
+    def start_remap(self):
+        """Begin a Remap session. Refused while full Map is active/scanning — the two must
+        never run at once. Kicks off a background rescan (never grows the grid — only refreshes
+        which IP a light_map entry should now point at) purely so a bulb that changed DHCP IP
+        since the last full Map is still recognized."""
+        if self._remap_active or self._mapping_active or self._mapping_scanning:
+            return
+        self._remap_old_map = list(self.light_map)
+        self._remap_map = list(self.light_map)
+        self._remap_queue = []
+        self._remap_pending_confirm = None
+        self._remap_suppress = set()
+        self._remap_history = []
+        self._remap_active = True
+        self._remap_stop = threading.Event()
+        self._remap_thread = threading.Thread(target=self._remap_blink_loop, daemon=True)
+        self._remap_thread.start()
+        mapped = [ip for ip in self.light_map if ip]
+        threading.Thread(target=lambda: discover_govee(timeout=3.0, hint_ips=mapped, broadcast=True),
+                          daemon=True).start()
+
+    def _stop_remap_loop(self):
+        self._remap_stop.set()
+        if self._remap_thread and self._remap_thread.is_alive():
+            self._remap_thread.join(timeout=2)
+        self._remap_thread = None
+
+    def _remap_blink_loop(self):
+        """Identify whichever bulb(s) are currently 'in play' — the one armed for decouple
+        confirmation, and the front of the placement queue — by flashing them directly over UDP,
+        bypassing self.real entirely (same technique _light_mapping_bulb uses). Every OTHER
+        light is untouched by this loop and keeps showing the normal running scene — the
+        suppression that keeps THOSE two positions from also getting the scene's own writes
+        lives in _dispatch_real (self._remap_suppress), not here."""
+        on = True
+        while not self._remap_stop.is_set():
+            ips = set()
+            if self._remap_pending_confirm:
+                ips.add(self._remap_pending_confirm['ip'])
+            if self._remap_queue:
+                ips.add(self._remap_queue[0]['ip'])
+            if ips:
+                r, g, b = self._warm_white() if on else (2, 2, 2)
+                pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
+                    "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0,
+                }}}).encode()
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    for ip in ips:
+                        _sendto_safe(s, pkt, ip, GoveeDriver.PORT, "remap")
+                finally:
+                    s.close()
+            on = not on
+            self._remap_stop.wait(0.5)
+
+    def remap_tap(self, index):
+        """One tap on the Remap grid. Which of decouple-arm / decouple-confirm / assign it means
+        is entirely a function of current state — the UI doesn't need to know which:
+          - tapping the position already armed for decouple CONFIRMS it (frees the position,
+            queues its bulb);
+          - tapping any other FILLED position ARMS it (blinks; a second tap on the same one
+            confirms) — this also cancels a still-armed, unconfirmed arm elsewhere, since that
+            bulb was never actually freed;
+          - tapping an EMPTY position, while a bulb is queued, ASSIGNS the front of the queue
+            there (works identically whether the position was freshly freed or was already
+            empty before Remap started);
+          - tapping an empty position with nothing queued is a no-op."""
+        if not self._remap_active or index < 0 or index >= len(self._remap_map):
+            return
+        if self._remap_pending_confirm and self._remap_pending_confirm['idx'] == index:
+            ip = self._remap_pending_confirm['ip']
+            self._remap_map[index] = None
+            self._remap_queue.append({'idx': index, 'ip': ip})
+            self._remap_history.append({'type': 'decouple', 'idx': index, 'ip': ip})
+            self._remap_pending_confirm = None
+            return
+        if self._remap_pending_confirm:
+            self._remap_suppress.discard(self._remap_pending_confirm['idx'])
+            self._remap_pending_confirm = None
+        if index in self._strip_indices:
+            return   # Remap is bulbs-only this round — strip positions are shown but not tappable
+        if self._remap_map[index] is not None:
+            self._remap_pending_confirm = {'idx': index, 'ip': self._remap_map[index]}
+            self._remap_suppress.add(index)
+        elif self._remap_queue:
+            front = self._remap_queue.pop(0)
+            self._remap_map[index] = front['ip']
+            self._remap_history.append({'type': 'assign', 'idx': index,
+                                         'orig_idx': front['idx'], 'ip': front['ip']})
+
+    def remap_undo(self):
+        if not self._remap_active or not self._remap_history:
+            return
+        last = self._remap_history.pop()
+        if last['type'] == 'decouple':
+            self._remap_map[last['idx']] = last['ip']
+            if self._remap_queue and self._remap_queue[-1]['idx'] == last['idx']:
+                self._remap_queue.pop()
+            self._remap_suppress.discard(last['idx'])
+        else:   # 'assign' — return the bulb to the FRONT of the queue, not the back: it was
+                # already waiting ahead of whatever else is queued before this assign happened.
+            self._remap_map[last['idx']] = None
+            self._remap_queue.insert(0, {'idx': last['orig_idx'], 'ip': last['ip']})
+
+    def cancel_remap(self):
+        if not self._remap_active:
+            return
+        self._stop_remap_loop()
+        self._remap_active = False
+        self._remap_map = []
+        self._remap_queue = []
+        self._remap_pending_confirm = None
+        self._remap_suppress = set()
+        self._remap_history = []
+
+    def finish_remap(self):
+        """Commit the working map — same rebuild sequence _finish_mapping uses (rebuild
+        self.real/virtual, _build_slots(), persist). Refused (returns False, nothing changed)
+        while any decoupled bulb is still waiting to be placed, or one is still armed for
+        confirmation — bulb count is conserved by construction, so nothing can be silently
+        dropped on Done."""
+        if not self._remap_active or self._remap_queue or self._remap_pending_confirm:
+            return False
+        self._stop_remap_loop()
+        new_map = list(self._remap_map)
+        self.light_map = new_map
+        self.real = GoveeDriver(new_map)
+        self.virtual.resize(len(new_map))
+        self.offline_indices = set()
+        self._build_slots()
+        device_id_map = {str(i): _last_scan_ids[ip]
+                         for i, ip in enumerate(new_map)
+                         if ip and _last_scan_ids.get(ip)}
+        save_settings(new_map)
+        save_settings_keys(device_id_map=device_id_map)
+        print(f"[Remap] Remap complete: {new_map}")
+        self._remap_active = False
+        self._remap_map = []
+        self._remap_queue = []
+        self._remap_pending_confirm = None
+        self._remap_suppress = set()
+        self._remap_history = []
+        self.start_health_monitor()
+        return True
+
     def sim_devices(self, spec, wire="loopback"):
         """Build a rig out of simulated devices: real drivers, real packets, no hardware.
 
@@ -18219,6 +18477,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_max_strip": engine.bri_max_strip_target,
                     "bri_min_bulb": engine.bri_min_bulb_target,
                     "bri_max_bulb": engine.bri_max_bulb_target,
+                    "white_warmth": engine.white_warmth_target,
+                    "live_color_is_white": engine._live_color_is_white,
                     "row_layout": engine.row_layout,
                     "row_variant": engine.row_variant,
                     "grid_cols": engine.grid_cols,
@@ -18336,6 +18596,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                        and engine._mapping_current_sku() in engine._per_segment_skus,
                         "seg_index": engine._mapping_current_seg,
                     },
+                    "remap": {
+                        "active": engine._remap_active,
+                        "map": list(engine._remap_map) if engine._remap_active else None,
+                        "queue": [{"index": q['idx'], "ip": q['ip'],
+                                   "sku": _last_scan_devices.get(q['ip'], '')}
+                                  for q in engine._remap_queue],
+                        "pending_confirm": (engine._remap_pending_confirm['idx']
+                                            if engine._remap_pending_confirm else None),
+                        # Strip positions are shown on the grid but not tappable — Remap is
+                        # bulbs-only this round (see remap_tap).
+                        "strip_positions": sorted(engine._strip_indices) if engine._remap_active else [],
+                    },
                 }
                 _c_encode = _thread_cpu_s()
                 _state_body = json.dumps(_state_doc).encode()
@@ -18400,7 +18672,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
             _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed", "/tempo_source", "/pulse",
                              "/pulse_style", "/silence_fallback", "/favorites",
-                             "/drift", "/brightness", "/highlight", "/settings", "/tapchase/")
+                             "/drift", "/brightness", "/warmth", "/highlight", "/settings",
+                             "/tapchase/", "/remap/")
             if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
                 engine.note_user_activity()
             if self.path.startswith("/scene/"):
@@ -18427,7 +18700,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     pass
                 else:
                     if all(0 <= v <= 255 for v in (cr, cg, cb)):
-                        engine._update_staged_color(cr, cg, cb)
+                        engine._update_staged_color(cr, cg, cb, is_white=("is_white=1" in query))
                 # Answer honestly instead of accepting it and doing nothing. The engine refuses an
                 # unknown name too (see _set_scene_locked), but a 200 for a scene that will never
                 # appear is how a stale client stays broken quietly.
@@ -18589,7 +18862,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/color":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
-                engine._update_staged_color(body["r"], body["g"], body["b"])
+                engine._update_staged_color(body["r"], body["g"], body["b"],
+                                             is_white=bool(body.get("is_white")))
                 engine._apply_drift_to_scene(from_color_change=True)
                 # The wrapper can't read the body itself (this handler already consumed it),
                 # so hand the summary back to it. Three such handoffs beats 30 call sites.
@@ -18695,6 +18969,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "bri_max_strip": engine.bri_max_strip_target,
                             "bri_min_bulb": engine.bri_min_bulb_target,
                             "bri_max_bulb": engine.bri_max_bulb_target})
+            elif self.path == "/warmth":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                # Accept 0..1 floats or 0..100 ints, same convention as /brightness.
+                warmth = float(body["value"])
+                if warmth > 1.0:
+                    warmth /= 100.0
+                engine.set_white_warmth(warmth)
+                save_settings_keys(white_warmth=engine.white_warmth_target)
+                self._json({"white_warmth": engine.white_warmth_target})
             elif self.path == "/rows":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -18820,6 +19104,25 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({"ok": True})
             elif self.path == "/mapping/rescan":
                 engine.rescan_mapping()
+                self._json({"ok": True})
+            elif self.path == "/remap/start":
+                engine.start_remap()
+                self._json({"ok": True})
+            elif self.path == "/remap/tap":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                engine.remap_tap(int(body["index"]))
+                self._json({"ok": True})
+            elif self.path == "/remap/undo":
+                engine.remap_undo()
+                self._json({"ok": True})
+            elif self.path == "/remap/cancel":
+                engine.cancel_remap()
+                self._json({"ok": True})
+            elif self.path == "/remap/done":
+                ok = engine.finish_remap()
+                if not ok:
+                    self.send_response(400); self.end_headers(); return
                 self._json({"ok": True})
             elif self.path == "/mapping/grid":
                 length = int(self.headers.get("Content-Length", 0))
@@ -19297,6 +19600,9 @@ def main():
             engine.bri_max_strip = engine.bri_max_strip_target = bmax_s
             engine.bri_min_bulb = engine.bri_min_bulb_target = bmin_b
             engine.bri_max_bulb = engine.bri_max_bulb_target = bmax_b
+        if "white_warmth" in settings:
+            ww = max(0.0, min(1.0, float(settings.get("white_warmth", 1.0))))
+            engine.white_warmth = engine.white_warmth_target = ww
         if engine.scene_speeds or engine.scene_drifts:
             print(f"[settings] Restored presets: "
                   f"{len(engine.scene_speeds)} speed(s), "

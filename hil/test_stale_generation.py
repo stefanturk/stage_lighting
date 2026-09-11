@@ -75,6 +75,8 @@ def main():
     eng2 = _engine()
     eng2._disabled_row_indices = set()
     eng2._disabled_sku_indices = set()
+    eng2._remap_active = False
+    eng2._remap_suppress = set()
     eng2._dev_delay = {}
     sent = []
 

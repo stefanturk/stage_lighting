@@ -912,6 +912,16 @@
       background: radial-gradient(circle at center, #eee 0 11px, transparent 11px);
       box-shadow: 0 0 8px -11px #eee;   /* spread pulls the glow in to hug the dot — see .drift-slider */
     }
+    /* Warmth knob: single thumb, track itself shows the warm→cool gradient it's choosing between
+       (unlike the dual-thumb rails, there's no separate .range-fill here — the whole track IS
+       the legend). */
+    .warmth-rail .range-track {
+      background: linear-gradient(to right, #ffab52, #fff8ea 55%, #fff);
+    }
+    .warmth-thumb::-webkit-slider-thumb {
+      background: radial-gradient(circle at center, #ffd9ac 0 11px, transparent 11px);
+      box-shadow: 0 0 8px -11px #ffd9ac;   /* spread pulls the glow in to hug the dot — see .drift-slider */
+    }
 
     /* ── Speed row ── */
     .speed-row {
@@ -2058,6 +2068,20 @@
     </div>
   </div>
 
+  <!-- Remap: fix a couple of wrongly-placed bulbs without redoing the whole map. Rest of the
+       rig keeps playing its normal scene underneath — this overlay only shows the stage grid,
+       not a blackout, and reuses the same .mapping-dot visual language as full Map. -->
+  <div id="remap-overlay" class="mapping-overlay hidden">
+    <div class="mapping-instruction" id="remap-instruction">Tap a light's position to remove it from the map, or press Done.</div>
+    <div class="mapping-stage-area" id="remap-stage-area"></div>
+    <div class="mapping-progress" id="remap-progress"></div>
+    <div class="mapping-footer">
+      <button class="map-footer-btn" onclick="remapUndo()">Undo</button>
+      <button class="map-footer-btn" id="remap-done-btn" onclick="remapDone()">Done</button>
+      <button class="map-footer-btn map-footer-cancel" onclick="remapCancel()">Cancel</button>
+    </div>
+  </div>
+
   <!-- Left column: scene grid -->
   <div class="left-col">
     <div class="scenes" id="scenes"></div>
@@ -2226,6 +2250,10 @@
       </button>
       <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which chill/solid/crazy scenes Auto Scene is allowed to use">★ Favorites</button>
     </div>
+    <div class="view-row">
+      <button class="map-btn" id="remap-btn" onclick="openRemap()"
+              title="Fix a couple of swapped/wrong bulbs without redoing the whole map">Remap</button>
+    </div>
 
     <div class="divider"></div>
 
@@ -2246,6 +2274,16 @@
         <div class="range-fill" id="bri-bulb-fill"></div>
         <input type="range" id="bri-bulb-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
         <input type="range" id="bri-bulb-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
+    <!-- Single-thumb warmth knob: left = fully warm (~2700K), right = fully bright/cool white.
+         Drives the palette's white swatch, bulb hold-highlight, mapping/remap identify flash and
+         the Split/Checkers fade target live — see _warm_white() server-side. -->
+    <div class="brightness-row">
+      <span class="drift-label">white<br>warmth</span>
+      <div class="range-rail warmth-rail" id="warmth-rail">
+        <div class="range-track"></div>
+        <input type="range" id="warmth-slider" class="range-input warmth-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
 
@@ -2359,19 +2397,37 @@
   </div>
 
 <script>
+  // White is no longer a fixed swatch — it tracks the white_warmth knob live (2026-09-11; was
+  // two fixed swatches, pure white + warm beige). Mirrors the server's _warm_white() lerp exactly
+  // so the two never disagree about what "current white" is.
+  const WARM_WHITE_RGB = [255, 196, 137];
+  const COOL_WHITE_RGB = [255, 255, 255];
+  let whiteWarmth = 1.0;   // mirrors engine.white_warmth_target, updated from /state
+  function warmWhiteRGB() {
+    const t = whiteWarmth;
+    return [0, 1, 2].map(i => Math.round(WARM_WHITE_RGB[i] + (COOL_WHITE_RGB[i] - WARM_WHITE_RGB[i]) * t));
+  }
+
+  // 11 hues, pure 360/11-degree spacing (was 10, unevenly clustered) + the one warmth-driven
+  // white — mirrors AUTO_COLORS in stage_lighting.py, keep in sync (see the comment there).
   const PRESETS = [
-    { r: 204, g:   0, b:   0 },              // red
-    { r: 255, g:  60, b:   0 },              // orange-red
-    { r: 255, g: 140, b:   0 },              // orange
-    { r: 255, g: 220, b:   0 },              // yellow
-    { r:   0, g: 200, b:  60 },              // green
-    { r:   0, g: 110, b:  30 },              // dark green
-    { r:   0, g: 200, b: 200 },              // cyan
-    { r:   0, g:  68, b: 255 },              // blue
-    { r: 180, g:   0, b: 255 },              // purple
-    { r: 255, g:   0, b: 160 },              // magenta
-    { r: 255, g: 255, b: 255, noDrift: true }, // white
-    { r: 255, g: 200, b: 120, noDrift: true }, // warm bright (beige)
+    { r: 255, g:   0, b:   0 },              // hue 0
+    { r: 255, g: 139, b:   0 },              // hue 1
+    { r: 232, g: 255, b:   0 },              // hue 2
+    { r:  93, g: 255, b:   0 },              // hue 3
+    { r:   0, g: 255, b:  46 },              // hue 4
+    { r:   0, g: 255, b: 185 },              // hue 5
+    { r:   0, g: 185, b: 255 },              // hue 6
+    { r:   0, g:  46, b: 255 },              // hue 7
+    { r:  93, g:   0, b: 255 },              // hue 8
+    { r: 232, g:   0, b: 255 },              // hue 9
+    { r: 255, g:   0, b: 139 },              // hue 10
+    {
+      isWhite: true, noDrift: true,
+      get r() { return warmWhiteRGB()[0]; },
+      get g() { return warmWhiteRGB()[1]; },
+      get b() { return warmWhiteRGB()[2]; },
+    },
   ];
 
   const SCENES = [
@@ -2797,9 +2853,20 @@
         (i === selectedSwatch ? ' selected' : '') +
         (p.noDrift ? ' no-drift' : '');
       el.style.background = `rgb(${p.r},${p.g},${p.b})`;
-      el.onclick = () => { _pickedSinceRelease = true; selectColor(i, p.r, p.g, p.b); };
+      el.onclick = () => { _pickedSinceRelease = true; selectColor(i, p.r, p.g, p.b, !!p.isWhite); };
       sw.appendChild(el);
     });
+  }
+
+  // The white swatch's tile color is a getter (tracks the warmth knob), so unlike every other
+  // swatch it needs re-painting whenever whiteWarmth changes, not just when swatches are rebuilt.
+  function refreshWhiteSwatchTile() {
+    const idx = PRESETS.findIndex(p => p.isWhite);
+    const el = document.querySelectorAll('.swatch')[idx];
+    if (el) {
+      const [r, g, b] = warmWhiteRGB();
+      el.style.background = `rgb(${r},${g},${b})`;
+    }
   }
 
   function applyNoDriftState(preset) {
@@ -2844,7 +2911,7 @@
     });
   }
 
-  function selectColor(idx, r, g, b) {
+  function selectColor(idx, r, g, b, isWhite) {
     selectColorLocal(idx);
     const preset = PRESETS[idx];
     applyNoDriftState(preset);
@@ -2856,7 +2923,7 @@
       fetch('/color', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ r, g, b }),
+        body: JSON.stringify({ r, g, b, is_white: !!isWhite }),
       }).catch(() => {});
       setAppliedSwatch(idx);
     }
@@ -3341,7 +3408,12 @@
     // highlighted swatch matches what's actually playing.
     if (autoMode && data.staged_color !== undefined && !cmdHeld('color')) {
       const { r, g, b } = data.staged_color;
-      const idx = PRESETS.findIndex(p => p.r === r && p.g === g && p.b === b);
+      // White's RGB isn't fixed any more (it follows the warmth knob), so match on the server's
+      // explicit flag rather than RGB equality — avoids a rounding mismatch during the brief
+      // window the knob is easing toward a new value.
+      const idx = data.live_color_is_white
+        ? PRESETS.findIndex(p => p.isWhite)
+        : PRESETS.findIndex(p => p.r === r && p.g === g && p.b === b);
       if (idx >= 0 && idx !== selectedSwatch) {
         selectedSwatch = idx;
         setAppliedSwatch(idx);
@@ -3372,6 +3444,14 @@
       briBulb.min.value = Math.round(data.bri_min_bulb * 100);
       briBulb.max.value = Math.round(data.bri_max_bulb * 100);
       briBulb.updateFill();
+    }
+    if (data.white_warmth !== undefined
+        && !warmthCtl.state.isDragging && Date.now() - warmthCtl.state.commandedAt > 500) {
+      warmthCtl.el.value = Math.round(data.white_warmth * 100);
+      if (data.white_warmth !== whiteWarmth) {
+        whiteWarmth = data.white_warmth;
+        refreshWhiteSwatchTile();
+      }
     }
     if (data.phase_origin !== undefined) phaseOrigin = data.phase_origin;
     if (data.bpm !== undefined && data.bpm > 0) beatSeconds = 60 / data.bpm;
@@ -3410,6 +3490,9 @@
     if (data.signal !== undefined) applySignal(data.signal, data.offline);
     if (data.mapping !== undefined) {
       applyMappingState(data.mapping);
+    }
+    if (data.remap !== undefined) {
+      applyRemapState(data.remap);
     }
   }
 
@@ -3503,7 +3586,7 @@
             driftSlider.style.opacity = prev.noDrift ? '0.25' : '1';
           }
           setScene(_myPrevScene, true,
-                   prev ? { r: prev.r, g: prev.g, b: prev.b, idx: _myPrevSwatch } : null);
+                   prev ? { r: prev.r, g: prev.g, b: prev.b, idx: _myPrevSwatch, isWhite: !!prev.isWhite } : null);
         }
       } else {
         // Tap: a permanent change — fire it WITH its roll-out (hold is the only thing that
@@ -3579,7 +3662,7 @@
       await fetch('/color', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ r: p.r, g: p.g, b: p.b }),
+        body: JSON.stringify({ r: p.r, g: p.g, b: p.b, is_white: !!p.isWhite }),
       }).catch(() => {});
       setAppliedSwatch(selectedSwatch);
     }
@@ -3592,7 +3675,7 @@
     try {
       const q = [];
       if (instant) q.push('instant=1');
-      if (color) q.push(`r=${color.r}&g=${color.g}&b=${color.b}`);
+      if (color) q.push(`r=${color.r}&g=${color.g}&b=${color.b}${color.isWhite ? '&is_white=1' : ''}`);
       const sceneUrl = q.length ? `/scene/${name}?${q.join('&')}` : `/scene/${name}`;
       const data = await fetch(sceneUrl, { method: 'POST' }).then(r => r.json());
       // A newer tap already took over while this request was in flight — its own call will
@@ -3778,6 +3861,33 @@
   }
   const briStrip = makeBrightnessControl('strip', 'bri-strip-min', 'bri-strip-max', 'bri-strip-fill');
   const briBulb  = makeBrightnessControl('bulb',  'bri-bulb-min',  'bri-bulb-max',  'bri-bulb-fill');
+
+  // Single-thumb warmth knob — same debounced-commit shape as makeBrightnessControl, minus the
+  // dual-thumb gap enforcement (there's only one value here).
+  function makeWarmthControl() {
+    const el = document.getElementById('warmth-slider');
+    const state = { isDragging: false, commandedAt: 0, timer: null };
+    function commit() {
+      state.commandedAt = Date.now();
+      whiteWarmth = +el.value / 100;
+      refreshWhiteSwatchTile();
+      clearTimeout(state.timer);
+      state.timer = setTimeout(() => {
+        fetch('/warmth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ value: +el.value }),
+        }).catch(() => {});
+      }, 120);
+    }
+    el.addEventListener('input', commit);
+    el.addEventListener('mousedown',  () => { state.isDragging = true; });
+    el.addEventListener('touchstart', () => { state.isDragging = true; }, { passive: true });
+    el.addEventListener('mouseup',    () => { state.isDragging = false; });
+    el.addEventListener('touchend',   () => { state.isDragging = false; });
+    return { el, state };
+  }
+  const warmthCtl = makeWarmthControl();
 
   // ── Beat pulse ───────────────────────────────────────────────────────
   let phaseOrigin = Date.now() / 1000;
@@ -4592,6 +4702,125 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ index: stageIdx }),
     }).catch(() => {});
+  }
+
+  // ── Remap: fix a couple of wrongly-placed bulbs without redoing the whole map ──────────
+  // Unlike full Map, the rest of the stage keeps showing its normal running scene throughout —
+  // this overlay never blacks anything out, and every tap means whatever _remap_tap's state
+  // machine says it means (see its docstring): confirm an armed decouple, arm a new one, or
+  // assign the front of the queue to an empty position. The UI doesn't track which of those a
+  // tap will do — the server decides from state alone, so the client is a thin, stateless grid.
+  let _lastRemapRenderKey = null;
+
+  function openRemap() {
+    fetch('/remap/start', { method: 'POST' }).catch(() => {});
+    document.getElementById('remap-overlay').classList.remove('hidden');
+    _lastRemapRenderKey = null;
+  }
+
+  function remapTap(stageIdx) {
+    fetch('/remap/tap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index: stageIdx }),
+    }).catch(() => {});
+  }
+
+  function remapUndo() {
+    fetch('/remap/undo', { method: 'POST' }).catch(() => {});
+  }
+
+  function remapCancel() {
+    fetch('/remap/cancel', { method: 'POST' }).catch(() => {});
+    document.getElementById('remap-overlay').classList.add('hidden');
+  }
+
+  function remapDone() {
+    fetch('/remap/done', { method: 'POST' }).then(r => {
+      if (r.ok) document.getElementById('remap-overlay').classList.add('hidden');
+    }).catch(() => {});
+  }
+
+  function applyRemapState(remap) {
+    const overlay = document.getElementById('remap-overlay');
+    if (!remap.active) {
+      overlay.classList.add('hidden');
+      return;
+    }
+    overlay.classList.remove('hidden');
+    const n = remap.map ? remap.map.length : 0;
+    const queueLen = remap.queue.length;
+    const doneBtn = document.getElementById('remap-done-btn');
+    doneBtn.disabled = queueLen > 0;
+    doneBtn.style.opacity = queueLen > 0 ? '0.4' : '1';
+
+    let instruction;
+    if (remap.pending_confirm !== null) {
+      instruction = 'Tap that same light again to confirm removing it from the map.';
+    } else if (queueLen > 0) {
+      instruction = 'This light is now blinking. Tap where it belongs.';
+    } else {
+      instruction = "Tap a light's position to remove it from the map, or press Done.";
+    }
+    document.getElementById('remap-instruction').textContent = instruction;
+    document.getElementById('remap-progress').textContent =
+      queueLen > 0 ? `${queueLen} light${queueLen === 1 ? '' : 's'} waiting to be placed` : '';
+
+    const stripSet = new Set(remap.strip_positions || []);
+    const renderKey = `${n}/${(remap.map || []).join(',')}/${queueLen}/${remap.pending_confirm}/${[...stripSet].join(',')}`;
+    if (renderKey === _lastRemapRenderKey) return;
+    _lastRemapRenderKey = renderKey;
+
+    const area = document.getElementById('remap-stage-area');
+    area.innerHTML = '';
+    if (!n) return;
+
+    function makeRow(startIdx, count, label) {
+      const row = document.createElement('div');
+      row.className = 'mapping-row';
+      const lbl = document.createElement('div');
+      lbl.className = 'mapping-row-label';
+      lbl.textContent = label;
+      row.appendChild(lbl);
+      for (let i = 0; i < count; i++) {
+        const stageIdx = startIdx + i;
+        const dot = document.createElement('div');
+        const isStrip = stripSet.has(stageIdx);
+        dot.className = 'mapping-dot' + (isStrip ? '' : ' available');
+        const filled = remap.map[stageIdx] !== null;
+        if (isStrip) {
+          dot.classList.add('disabled-pos');   // shown, greyed, not tappable — bulbs only
+        } else if (stageIdx === remap.pending_confirm) {
+          dot.classList.add('current-target');
+        } else if (filled) {
+          dot.classList.add('assigned');
+        }
+        dot.textContent = stageIdx + 1;
+        if (!isStrip) {
+          dot.addEventListener('pointerdown', (e) => {
+            e.preventDefault();
+            remapTap(stageIdx);
+          });
+        }
+        row.appendChild(dot);
+      }
+      area.appendChild(row);
+    }
+    if (_rowLayout >= 3) {
+      const C = gridColsFor(n, _rowLayout);
+      const slots = rowSlots(_rowLayout, _rowVariant);
+      for (let r = 0; r < _rowLayout; r++) {
+        const count = Math.min(C, n - r * C);
+        if (count > 0) makeRow(r * C, count, slots[r].label);
+      }
+    } else if (_rowLayout === 1) {
+      makeRow(0, n, 'front');
+    } else {
+      const nBack = Math.floor(n / 2);
+      const nFront = n - nBack;
+      makeRow(0, nBack, 'back');
+      makeRow(nBack, nFront, 'front');
+    }
   }
 
   // Reverse the strip's traveling-light direction (which physical end is segment 1).
