@@ -1687,6 +1687,16 @@
        rows sit where they sit on stage -- a picker that looks different from the map is a picker
        you have to translate. */
     .mic-stage .light { cursor: pointer; }
+    /* The picker is always a compact modal-width copy of the map, never the full-width one --
+       so it needs the map's OWN "many rows" small-number scale (.map-multi-row .light-num,
+       9px) unconditionally, not just when the real stage happens to have 3-4 rows. Left at the
+       default 32px, the digits overflow their own small circle both ways and smear across
+       whichever row label is closest above/below (2026-09-11 bug report: "123456789 10"
+       bleeding straight through "background/back/front/audio"). overflow:hidden on the dot
+       itself is the second half -- clips the glyph to the circle instead of trusting the font
+       size alone to always be small enough. */
+    .mic-stage .light { overflow: hidden; }
+    .mic-stage .light-num { font-size: 9px; }
     .mic-stage .light.mic-pick { box-shadow: 0 0 0 2px #44e07a, 0 0 8px rgba(68,224,122,0.5); border-color: #44e07a; }
     /* Claimed by a DIFFERENT slot. Still tappable -- sharing a light is legitimate -- but it
        has to be visible, or you assign it twice and wonder why it lights up for something else. */

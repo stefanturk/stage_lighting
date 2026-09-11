@@ -12640,57 +12640,66 @@ class SceneEngine:
                 # sharp ripple on top.
                 WAVE_CHOP = [1.0, 1.0, 0.55, 0.30]   # slow, med, fast, ultra
 
-                # More/smaller waves rolling through (2026-09-11 request) — deliberately a HUE-only
-                # ripple, not another brightness component: an added brightness term reintroduces
-                # exactly the "sudden and glitchy" dynamics WAVE_CHOP above exists to calm. Higher
-                # spatial frequency than any _wave component (5.5 cycles vs the top component's 3.1),
-                # so several small crests of COLOR are visible across the stage at once, independent
-                # of the slower/wider brightness swell. Scales per-Speed like WAVE_CHOP, own tuning.
-                HUE_RIPPLE_FREQ = 5.5
-                HUE_RIPPLE_SPREAD = [0.0, 0.03, 0.06, 0.10]   # hue units of peak ripple, slow..ultra
+                # Small traveling bands, not one continuous swell (2026-09-11 request — replaces
+                # the earlier hue-only-ripple attempt at "more/smaller waves", which didn't
+                # actually move left-right: `x` used to be the ROW's depth position, so a whole
+                # row lit in near-unison and only traded brightness with the other row/rows over
+                # time). Now `x` is each slot's position ALONG its row (so a real strip's own
+                # segments each get their own sample, same as a bulb column would), and _wave
+                # returns 0 outside a soft-edged BAND_WIDTH_SEGS-wide band that travels along
+                # that axis — most of the stage sits at the flat baseline between bands (~1 -
+                # BAND_WIDTH_SEGS/BAND_SPACING_SEGS of it, i.e. ~75%) instead of the whole row
+                # breathing together.
+                BAND_WIDTH_SEGS = 6.0      # total band footprint including its soft falloff
+                BAND_SPACING_SEGS = 24.0   # gap between band centers -> ~6/24 = 25% of a row lit
+                # Exactly one full lap of the band pattern per t's 20.0 wrap, so nothing jumps
+                # the instant t resets (same zero-discontinuity reasoning as _wave's own comment).
+                BAND_SPEED_SEGS_PER_T = BAND_SPACING_SEGS / 20.0
+                # How far (in t-units, same clock as wave_t) the wave a row shows lags behind the
+                # row "ahead" of it in depth — keeps the old "crest visibly travels from the back
+                # row to the front" character even though the band's own axis is now along-row.
+                ROW_DEPTH_LAG_T = 1.2
 
-                def _hue_ripple(x, t):
-                    return math.sin(2 * math.pi * (HUE_RIPPLE_FREQ * x - 1.3 * t) + 2.3)
-
-                def _wave(x, t, chop=1.0):
-                    # Three traveling components at different wavelength/speed/amplitude, summed —
-                    # reads as real chop riding a slow swell instead of one metronomic sine pulse.
-                    # Coefficients are all multiples of 0.05 so t can wrap every 20.0 with zero
-                    # phase discontinuity. At chop 1.0 the amplitudes sum to 1.0, so the result is
-                    # in [-1, 1] and the full 30%->100% band is used, exactly as before.
-                    #
-                    # `chop` scales the two faster components WITHOUT renormalizing, and that is
-                    # deliberate. Renormalizing (the first attempt at this) restored the fundamental
-                    # to full swing, which put the peak slope straight back where it started —
-                    # measured 4.23 -> 3.96 per wave-unit, a 6% improvement for a completely
-                    # rebuilt waveform. Letting the total amplitude fall is what actually calms the
-                    # dynamics: the sum stays centred on 0, so the brightness band compresses
-                    # symmetrically about its midpoint rather than skewing dark or bright, and the
-                    # swell keeps travelling at full Speed — it just stops slamming the whole
-                    # 30%->100% range 2-3 times a second.
+                def _wave(x, t, chop=1.0, n_cols=1):
+                    """Value in [-1, 1] at along-row position x (0..1 across this row's REAL
+                    segment count n_cols) and time t: 0 except inside one soft-edged band."""
+                    segs = max(n_cols - 1, 1)
+                    xu = x * segs
+                    center = (t * BAND_SPEED_SEGS_PER_T) % BAND_SPACING_SEGS
+                    d = (xu - center + BAND_SPACING_SEGS / 2) % BAND_SPACING_SEGS - BAND_SPACING_SEGS / 2
+                    half_w = BAND_WIDTH_SEGS / 2.0
+                    u = abs(d) / half_w
+                    if u >= 1.0:
+                        return 0.0
+                    env = 0.5 * (1.0 + math.cos(math.pi * u))   # soft raised-cosine: 1 at center, 0 at the edge
+                    # Same three-component chop-riding-a-swell shape as before, just windowed by
+                    # `env` now instead of painting the whole row. Coefficients are still multiples
+                    # of 0.05 so t can wrap every 20.0 with zero phase discontinuity, and the sum
+                    # still tops out at 1.0 at chop=1 so `env * h` stays in [-1, 1].
                     h  = 0.55 * math.sin(2 * math.pi * (1.0 * x - 0.60 * t))
                     h += 0.30 * chop * math.sin(2 * math.pi * (1.8 * x - 1.05 * t) + 1.7)
                     h += 0.15 * chop * math.sin(2 * math.pi * (3.1 * x - 0.35 * t) + 4.1)
-                    return h
+                    return env * h
 
                 # Strip segments are ordinary render slots with real (x, y) coords, so they flow
                 # through the same wave field as bulbs — no separate strip render path. Razer
                 # streaming made per-segment repaint free (the old 4-block hack is gone).
                 if self._multi_row():
-                    # A rolling wave along the depth axis: each row samples _wave at its own depth
-                    # position, so a crest visibly travels from the back row to the front (and a strip
-                    # mounted along that axis continues the same wavefront through its segments).
-                    def _depth_frame_slots(rv, gv, bv, t, spread, dt=0.0, chop=1.0, hue_ripple=0.0):
+                    # Each row samples the band along ITS OWN segments (x = column position, not
+                    # row position); a per-row time lag keeps the old back-to-front travel feel on
+                    # top of that, so the band front sweeps diagonally across the whole grid.
+                    def _depth_frame_slots(rv, gv, bv, t, spread, dt=0.0, chop=1.0):
                         h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                         sr = self._rows_slots()
                         out = {}
+                        n_rows = max(len(sr) - 1, 1)
                         for ri, row in enumerate(sr):
-                            x = ri / max(len(sr) - 1, 1)
                             n_r = max(len(row) - 1, 1)
-                            hh = _wave(x, t, chop)
-                            hr = _hue_ripple(x, t) * hue_ripple
+                            t_row = t - (ri / n_rows) * ROW_DEPTH_LAG_T
                             for ci, slot in enumerate(row):
-                                hue = (h + (ci / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5 + hr) % 1.0
+                                x = ci / n_r
+                                hh = _wave(x, t_row, chop, len(row))
+                                hue = (h + (ci / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
                                 r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                                 out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                         return out
@@ -12710,27 +12719,21 @@ class SceneEngine:
                         rv, gv, bv = self._live_color_eased()
                         spread = 0.05 + self.drift_amount * 0.15
                         for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt,
-                                                            WAVE_CHOP[speed],
-                                                            HUE_RIPPLE_SPREAD[speed]).items():
+                                                            WAVE_CHOP[speed]).items():
                             self._set_slot(slot, *rgb)
                         self._tls.stop.wait(self._frame_wait_dt())
                     return
 
-                # 1–2 rows: back and front sample the same wave field at two fixed depth positions,
-                # so they still "trade" brightness as the wave passes through, but with the organic
-                # multi-component shape above instead of a fixed quarter-cycle sine offset.
-                X_BACK, X_FRONT = 0.15, 0.85
-
-                def _row_colors(row, x_row, t, spread, rv, gv, bv, dt=0.0, chop=1.0, hue_ripple=0.0):
+                # 1–2 rows: front and back are just two rows at their own depth lag now (see
+                # ROW_DEPTH_LAG_T) — the band's own axis is along each row's segments.
+                def _row_colors(row, t_row, spread, rv, gv, bv, dt=0.0, chop=1.0):
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                     n_r = max(len(row) - 1, 1)
                     out = {}
                     for si, slot in enumerate(row):
-                        # Small per-slot spatial jitter breaks up synchronized pulsing
-                        stagger = (si / n_r - 0.5) * 0.08
-                        hh = _wave(x_row + stagger, t, chop)
-                        hr = _hue_ripple(x_row + stagger, t) * hue_ripple
-                        hue = (h + (si / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5 + hr) % 1.0
+                        x = si / n_r
+                        hh = _wave(x, t_row, chop, len(row))
+                        hue = (h + (si / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
                         r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                         out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                     return out
@@ -12762,11 +12765,10 @@ class SceneEngine:
                     rv, gv, bv = self._live_color_eased()
                     spread = 0.05 + self.drift_amount * 0.15
                     chop = WAVE_CHOP[speed]
-                    ripple = HUE_RIPPLE_SPREAD[speed]
-                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt, chop, ripple).items():
+                    for slot, rgb in _row_colors(front_slots, wave_t, spread, rv, gv, bv, dt, chop).items():
                         self._set_slot(slot, *rgb)
                     if back_slots is not None:
-                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt, chop, ripple).items():
+                        for slot, rgb in _row_colors(back_slots, wave_t - ROW_DEPTH_LAG_T, spread, rv, gv, bv, dt, chop).items():
                             self._set_slot(slot, *rgb)
                     self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
