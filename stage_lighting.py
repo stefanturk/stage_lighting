@@ -7445,6 +7445,9 @@ class SceneEngine:
         # _fire_pulse_pre_rise/_fire_pulse_flash.
         self._pulse_soft_rise_gen = 0
         self._pulse_soft_rise_bi = None
+        # The gap between flashes (stride x beat) captured when a rise is armed, so the matching
+        # fall spans the same interval — see _fire_pulse_soft. None until the first armed rise.
+        self._pulse_flash_span_s = None
         # "reverse" style's build-up runs during the WHOLE gap leading up to the beat it's armed
         # for (so the peak lands exactly ON that beat, not after it — mirror of soft's rise, but
         # spanning virtually the whole gap instead of a short pre-rise window), claiming
@@ -10505,7 +10508,15 @@ class SceneEngine:
     # dulled onset instead of hard's instant snap-to-peak. Scheduled from _beat_pulse_loop (it
     # has to start before the beat lands, so it can't live inside _fire_pulse_med itself).
     PULSE_MED_RISE_S = 0.10
-    PULSE_MED_RISE_TARGET = 0.75
+    # How much of the FULL flash depth the pre-rise has reached by the time the beat lands.
+    # 0.25 = a quarter of the way up, so the beat itself still supplies the remaining snap.
+    #
+    # This replaced a PULSE_*_RISE_TARGET that meant the opposite (the blend VALUE to end on,
+    # where 1.0 is true colour and therefore NO flash). Soft was given RISE_TARGET = 1.0 meaning
+    # "rise all the way", which computed to a rise of exactly nothing followed by a full snap at
+    # the beat — soft came out HARDER than med, which is what the user reported. Depth-fraction
+    # is the same number stated so it cannot be read backwards: 0 = no rise, 1 = all the way.
+    PULSE_MED_RISE_DEPTH = 0.25
     # "Soft" mode (2026-09-10, new): the gentlest of the four. Where Med snaps the last quarter
     # of the way to peak at the beat, Soft has no snap at all — it rises ALL the way to peak
     # across the tail of the previous gap and falls across the head of the next, so brightness is
@@ -10520,8 +10531,14 @@ class SceneEngine:
     # 0.92 margin, just tighter because Soft has a rise to fit in as well.
     # RISE_TARGET 1.0 is the whole difference from Med: the rise reaches the full peak itself.
     # EXPONENT 1.0 is a straight, unhurried fall rather than Med's held-near-peak plateau.
-    PULSE_SOFT_RISE_FRAC = 0.45      # of beat_seconds — rise window, NOT a fixed wall-clock time
-    PULSE_SOFT_RISE_TARGET = 1.0
+    # Soft's rise and fall are fractions of the WHOLE GAP BETWEEN FLASHES (stride x beat), not
+    # of one beat. Beat Light commonly flashes every 4th beat, and spanning a single beat there
+    # left three beats of nothing either side — "ramps up from the bottom and comes back down
+    # over the course of the beat(s) it's allowed to" is the ask, and the gap is what it is
+    # allowed. They sum to 0.95, leaving a small margin so the fall's forced restore lands
+    # before the next rise claims the token.
+    PULSE_SOFT_RISE_FRAC = 0.45
+    PULSE_SOFT_RISE_DEPTH = 1.0      # all the way to peak BY the beat — no snap at all
     PULSE_SOFT_DECAY_FRACTION = 0.50
     PULSE_SOFT_DECAY_EXPONENT = 1.0
     # "Reverse" mode: builds UP across most of the beat gap (opposite of every other mode, which
@@ -10933,14 +10950,16 @@ class SceneEngine:
                 self.real.pulse_reassert(final=True)
         threading.Thread(target=_flash, daemon=True).start()
 
-    def _pulse_rise_s(self, beat_s):
-        """How far ahead of the beat this style's pre-rise starts. Med keeps a short fixed
-        window (a dulled onset on an otherwise snappy flash); Soft's window is a FRACTION of the
-        beat, because its whole point is that the rise spans a real part of the gap — a fixed
-        0.10s would be a snap at 60bpm and most of the gap at 200bpm. Returns 0 for styles with
-        no pre-rise at all."""
+    def _pulse_rise_s(self, span_s):
+        """How far ahead of the beat this style's pre-rise starts, given the gap between flashes.
+
+        Med keeps a short fixed window — a dulled onset on an otherwise snappy flash. Soft's
+        window is a FRACTION of the whole gap, because its whole point is that brightness is
+        moving the entire time: a fixed 0.10s would be a snap at any tempo, and one beat's worth
+        would still leave three beats dark whenever Beat Light is flashing every 4th beat.
+        Returns 0 for styles with no pre-rise at all."""
         if self.pulse_style == "soft":
-            return beat_s * self.PULSE_SOFT_RISE_FRAC
+            return span_s * self.PULSE_SOFT_RISE_FRAC
         if self.pulse_style == "medium":
             return self.PULSE_MED_RISE_S
         return 0.0
@@ -10962,16 +10981,18 @@ class SceneEngine:
         self._pulse_soft_rise_gen = my_gen
         self._pulse_soft_rise_bi = bi
 
-        target = (self.PULSE_SOFT_RISE_TARGET if self.pulse_style == "soft"
-                  else self.PULSE_MED_RISE_TARGET)
+        depth = (self.PULSE_SOFT_RISE_DEPTH if self.pulse_style == "soft"
+                 else self.PULSE_MED_RISE_DEPTH)
         # Step count adapts to the window's real length, same rule the decay ramps use. This used
         # to be a hardcoded n=4, which was fine for Med's 0.10s window but is visibly steppy
         # across Soft's much longer rise (~0.22s at 120bpm and up).
         n = max(4, min(self.PULSE_DECAY_STEPS,
                        int(time_to_next / self.PULSE_STEP_MIN_S) + 1))
         d = self._pulse_depth()
+        # blend 1.0 is true colour and (1.0 - d) is full peak, so `depth` is simply how far along
+        # that span the rise travels: 1.0 arrives AT the peak exactly as the beat lands.
         ramp = [(time_to_next * i / (n - 1),
-                 1.0 - d * (1.0 - target) * (i / (n - 1))) for i in range(n)]
+                 1.0 - d * depth * (i / (n - 1))) for i in range(n)]
 
         def _ramp():
             t0 = time.time()
@@ -10997,11 +11018,12 @@ class SceneEngine:
     def _fire_pulse_soft(self, my_gen):
         # Fall half of "soft" style. The rise (_fire_pulse_pre_rise) has already carried blend
         # all the way to the peak by the time this runs, so this is a pure descent — no snap at
-        # the beat. PULSE_SOFT_DECAY_FRACTION leaves room for the NEXT beat's rise (the two
-        # halves tile the beat) and PULSE_SOFT_DECAY_EXPONENT 1.0 makes it a straight, unhurried
-        # fall rather than Med's held-near-peak plateau.
+        # the beat. Spans the same flash GAP the rise did (not one beat), so the two halves tile
+        # the whole interval between flashes. EXPONENT 1.0 makes it a straight, unhurried fall
+        # rather than Med's held-near-peak plateau.
         self._fire_pulse_decay(my_gen, self.PULSE_SOFT_DECAY_FRACTION,
-                               self.PULSE_SOFT_DECAY_EXPONENT)
+                               self.PULSE_SOFT_DECAY_EXPONENT,
+                               span_s=self._pulse_flash_span_s)
 
     def _fire_pulse_med(self, my_gen):
         # Peak+decay half of "med" style (the UI's `med` button) — the pre-rise that leads into
@@ -11012,14 +11034,16 @@ class SceneEngine:
         self._fire_pulse_decay(my_gen, self.PULSE_MED_DECAY_FRACTION,
                                self.PULSE_MED_DECAY_EXPONENT)
 
-    def _fire_pulse_decay(self, my_gen, fraction, exponent):
+    def _fire_pulse_decay(self, my_gen, fraction, exponent, span_s=None):
         """The shared peak-then-ease-down ramp thread behind both "soft" and "med". `fraction`
         is how much of the beat gap the fall occupies and `exponent` shapes it: a
         1-(1-x)**p curve is held nearer the peak the LOWER p goes, so 0.55 plateaus and 1.0 is
         a straight line. Factored out when the two styles were re-pointed on 2026-09-10 — they
         had byte-identical ramp bodies differing only in these two constants."""
-        beat_s = max(0.05, self.tap.beat_seconds)
-        decay_s = max(self.PULSE_DECAY_MIN_S, beat_s * fraction)
+        # `span_s` is the gap between flashes when the caller knows it (Soft, which tiles that
+        # whole gap); everything else falls over one beat as it always has.
+        base_s = span_s if span_s else max(0.05, self.tap.beat_seconds)
+        decay_s = max(self.PULSE_DECAY_MIN_S, base_s * fraction)
         # Step count adapts so spacing stays >= PULSE_STEP_MIN_S (clears the bulbs' rate cap),
         # capped at PULSE_DECAY_STEPS so slower tempos keep the original granularity.
         n = max(4, min(self.PULSE_DECAY_STEPS, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
@@ -11420,14 +11444,24 @@ class SceneEngine:
             # 0.02s polling resolution either way.
             if (self.pulse_style in ("soft", "medium") and self.pulse_enabled and not silent
                     and self.current not in self.PULSE_MUTE_SCENES):
-                next_bi = bi + 1
                 stride = self._pulse_stride(audio_active)
-                if (stride and next_bi % stride == self._pulse_phase(stride)
-                        and next_bi != soft_rise_armed_bi):
-                    time_to_next = (1.0 - self._beat_frac(beat_s)) * beat_s
-                    if time_to_next <= self._pulse_rise_s(beat_s):
-                        soft_rise_armed_bi = next_bi
-                        self._fire_pulse_pre_rise(next_bi, time_to_next)
+                if stride:
+                    # The next beat that will ACTUALLY flash, which is not simply bi+1: at the
+                    # common stride of 4 only one beat in four fires. This used to look exactly
+                    # one beat ahead, which capped any pre-rise at a single beat no matter how
+                    # far apart the flashes really were — fine for Med's 0.10s window, useless
+                    # for Soft, whose whole shape is meant to fill the gap.
+                    phase = self._pulse_phase(stride)
+                    nb = bi + 1
+                    while nb % stride != phase:      # bounded by stride, which is small
+                        nb += 1
+                    span_s = stride * beat_s          # the real gap between flashes
+                    time_to_nb = ((nb - bi - 1) * beat_s
+                                  + (1.0 - self._beat_frac(beat_s)) * beat_s)
+                    if nb != soft_rise_armed_bi and time_to_nb <= self._pulse_rise_s(span_s):
+                        soft_rise_armed_bi = nb
+                        self._pulse_flash_span_s = span_s   # the fall reuses this, see _fire_pulse_soft
+                        self._fire_pulse_pre_rise(nb, time_to_nb)
 
             # "reverse" style's release also has to land BEFORE the beat now (PULSE_REVERSE_LEAD_S),
             # same reasoning as the soft-rise block above: the once-per-beat block below only
