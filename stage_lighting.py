@@ -996,6 +996,11 @@ AUDIO_CAPTURE_LEARN_MAX_S = 1.0    # clamp on what a granule may be learned to B
 AUDIO_CAPTURE_DRAIN_MAX_S = 15.0   # ceiling on how much backlog one iteration will even look at,
                                # so a wedged device cannot spin this loop instead of driving lights
 AUDIO_CAPTURE_LAG_LOG_S = 5.0  # min gap between AUDIO-LAG records, so a bad patch logs once
+# The OSS sample format we ask for, as a plain number. ossaudiodev is Linux-only, so reaching
+# through the module for its constant crashes anywhere it is absent — which is every machine
+# driving the rig off-router. The value is part of the OSS ABI and does not vary.
+AFMT_S16_LE = ossaudiodev.AFMT_S16_LE if ossaudiodev is not None else 0x00000010
+
 AUDIO_DSP_DEVICE = "/dev/dsp"  # OSS-compat node created by kmod-usb-audio + snd_pcm_oss
 AUDIO_DSP_DEVICE_KICK = AUDIO_DSP_DEVICE  # kick capture keeps the historical single-dongle
                                # default — unchanged when only one dongle is plugged in
@@ -2060,6 +2065,18 @@ class _AudioShared(ctypes.Structure):
         ("pll_period", ctypes.c_double),
         ("pll_bpm", ctypes.c_double),
         ("confirm_count", ctypes.c_ulong),
+        # Per-vocal-channel presence, 0..1, written by the Ui24 reader thread in this child and
+        # read by SceneEngine in the main process. Fixed at 8 rather than sized to the current
+        # vox_channels list: the struct layout has to be identical in both processes, and a
+        # length that moved with settings would mean a settings edit could silently mismatch
+        # them. Eight is more sources than the desk is ever likely to hand us.
+        ("vox_env", ctypes.c_double * 8),
+        # Raw peak per vocal channel in the same 0..32767 int16 units as kick_level_raw /
+        # snare_level_raw, and the open threshold in those units. Published so the vocal meters
+        # can be drawn on the SAME scale against the SAME kind of tick as kick and snare --
+        # a meter you cannot compare against the others is a meter you cannot read.
+        ("vox_level_raw", ctypes.c_double * 8),
+        ("vox_gate", ctypes.c_double),
     ]
 
 
@@ -2206,6 +2223,22 @@ class AudioTempoDetector:
         return self.shared.level_raw
 
     @property
+    def vox_env(self):
+        """Per-vocal-channel presence, 0..1, as a plain list. Written by the Ui24 reader thread
+        in the capture child; all zeros when there is no multichannel source."""
+        return [float(v) for v in self.shared.vox_env]
+
+    @property
+    def vox_level_raw(self):
+        """Raw peak per vocal channel, same units as kick_level_raw/snare_level_raw."""
+        return [float(v) for v in self.shared.vox_level_raw]
+
+    @property
+    def vox_gate(self):
+        """Open threshold for the vocal gates, in those same raw units. 0 with no source."""
+        return float(self.shared.vox_gate)
+
+    @property
     def kick_level_raw(self):
         return self.shared.kick_level_raw
 
@@ -2298,6 +2331,20 @@ class AudioTempoDetector:
                 if (self.shared.locked and self.shared.snare_period > 1) else None)
 
     # ── lifecycle ────────────────────────────────────────────────────────────────────────────
+    def _ui24_settings(self):
+        """Multichannel desk config for the capture child, read HERE in the parent.
+
+        Read in the parent and passed explicitly rather than letting the child read settings.json
+        itself: the child is SPAWNED on macOS (not forked), so it re-imports this module from
+        scratch, and two processes racing the same file for startup config is a bug waiting for a
+        deploy to expose it. Used by both spawn sites -- start() and the watchdog's relaunch --
+        so a relaunched child can never come back with different config from the one it replaced.
+        """
+        try:
+            return load_settings().get("ui24", {}) or {}
+        except Exception:
+            return {}
+
     def start(self):
         if self._proc is not None:
             return
@@ -2315,7 +2362,8 @@ class AudioTempoDetector:
         # the in-between state that fooled it.
         proc = multiprocessing.Process(
             target=_audio_capture_entry,
-            args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device),
+            args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device,
+                  self._ui24_settings()),
             daemon=True)
         proc.start()
         self._proc = proc
@@ -2427,7 +2475,8 @@ class AudioTempoDetector:
         # Same start()-before-assign ordering as start() above, for the same reason.
         proc = multiprocessing.Process(
             target=_audio_capture_entry,
-            args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device),
+            args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device,
+                  self._ui24_settings()),
             daemon=True)
         proc.start()
         self._proc = proc
@@ -2482,7 +2531,7 @@ class AudioTempoDetector:
                                              self.shared.confidence)
 
 
-def _audio_capture_entry(shared, cmd_q, diag_q, device, snare_device):
+def _audio_capture_entry(shared, cmd_q, diag_q, device, snare_device, ui24_cfg=None):
     """multiprocessing.Process target: runs _AudioCaptureWorker for the life of the child
     process. Rebinds this PROCESS's own copy of the module-level _diag_record so every existing
     _diag_record(...) call inside the worker (unchanged from before this refactor) transparently
@@ -2499,7 +2548,7 @@ def _audio_capture_entry(shared, cmd_q, diag_q, device, snare_device):
         if to_disk:
             _diag_write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} {kind} {text}")
     _diag_record = _child_diag_record
-    worker = _AudioCaptureWorker(shared, cmd_q, device, snare_device)
+    worker = _AudioCaptureWorker(shared, cmd_q, device, snare_device, ui24_cfg)
     worker.run_forever()
 
 
@@ -2519,9 +2568,12 @@ class _AudioCaptureWorker:
     way flipping Auto Tap on adopts a lock the detector has already had for the whole song
     (adopt_now) instead of bootstrapping from cold every time."""
 
-    def __init__(self, shared, cmd_q, device=None, snare_device=None):
+    def __init__(self, shared, cmd_q, device=None, snare_device=None, ui24_cfg=None):
         self.shared = shared
         self.cmd_q = cmd_q
+        self.ui24_cfg = ui24_cfg or {}   # multichannel desk feed; see ui24_audio.open_source
+        self._ui24 = None
+        self._ui24_tried = False
         self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
         self.snare_device = snare_device  # optional dedicated snare dongle; None -> auto-detect
                                   # AUDIO_DSP_DEVICE_SNARE, and if that's absent too, snare stays
@@ -2651,15 +2703,68 @@ class _AudioCaptureWorker:
     def _find_device(self):
         """Detect whether the USB audio dongle's OSS-compat /dev/dsp node is present (created by
         kmod-usb-audio + snd_pcm_oss once the dongle is plugged in)."""
+        src = self._ui24_source()
+        if src is not None:
+            return src.kick
         if ossaudiodev is None:
             return None
         device = self.device or AUDIO_DSP_DEVICE_KICK
         return device if os.path.exists(device) else None
 
+    def _ui24_source(self):
+        """The multichannel desk feed, opened once, or None.
+
+        Tried ONCE per process, not once per poll: _run() calls _find_device every 5s forever
+        while no device is present, and retrying a missing interface at that rate would spam the
+        log and re-probe CoreAudio 12 times a minute for the life of the show. A desk that was
+        not there at startup is a restart, same as a dongle that needs plugging in."""
+        if self._ui24 is not None or self._ui24_tried:
+            return self._ui24
+        self._ui24_tried = True
+        if not self.ui24_cfg.get("enabled"):
+            return None
+        try:
+            import ui24_audio
+        except Exception as e:
+            _diag_record("AUDIO-ERR", "ui24 module unavailable: %r" % (e,))
+            return None
+        src, err = ui24_audio.open_source(self.ui24_cfg)
+        if src is None:
+            _diag_record("AUDIO-ERR", "ui24 source not opened: %s" % err)
+            return None
+        shared = self.shared
+
+        def _publish(values, raws):
+            for i, v in enumerate(values[:8]):
+                shared.vox_env[i] = float(v)
+            for i, v in enumerate(raws[:8]):
+                shared.vox_level_raw[i] = float(v)
+
+        src.on_vox = _publish
+        shared.vox_gate = float(src.vox_gate_raw)
+        self._ui24 = src
+        _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s vox=%s"
+                     % (src.beat_channels, src.beat_mode, src.vox_channels))
+        return src
+
+    def _open_capture(self, device):
+        """A Ui24 consumer is already handle-shaped (see ui24_audio._Consumer) and is handed
+        back untouched; anything else is a /dev/dsp path to open. This is the ONLY place that
+        has to know the difference -- the capture loops below are unchanged."""
+        if not isinstance(device, str):
+            return device
+        return ossaudiodev.open(device, "r")
+
     def _find_snare_device(self):
         """Detect the optional dedicated snare dongle. Absent -> callers fall back to deriving
         the snare signal from the kick device's own buffer, exactly as before this dongle
         existed."""
+        src = self._ui24_source()
+        if src is not None:
+            # None in "mixed" mode (a stereo DJ feed, where the beat cannot be split out). The
+            # caller already handles an absent snare device by deriving the snare from the kick
+            # buffer, which is exactly right for a mixed source -- no new code for that case.
+            return src.snare
         if ossaudiodev is None:
             return None
         device = self.snare_device or AUDIO_DSP_DEVICE_SNARE
@@ -2737,6 +2842,8 @@ class _AudioCaptureWorker:
         few things that can silently turn a working capture deaf. Also used by the self-heal path
         in _capture_loop/_snare_capture_loop after a long silence. `dsp_device` picks which
         dongle's mixer to touch — omit for the kick dongle (matches the historical default)."""
+        if ossaudiodev is None or (dsp_device is not None and not isinstance(dsp_device, str)):
+            return None   # Ui24 feed (or no OSS at all): digital line level, nothing to trim
         try:
             mixer = ossaudiodev.openmixer(self._mixer_for_dsp(dsp_device))
             try:
@@ -2749,6 +2856,8 @@ class _AudioCaptureWorker:
 
     def _mixer_gain_readback(self, dsp_device=None):
         """What the mixer currently reports for MIC gain, without changing it. For AUDIO-LEVEL."""
+        if ossaudiodev is None or (dsp_device is not None and not isinstance(dsp_device, str)):
+            return None   # Ui24 feed (or no OSS at all): digital line level, nothing to trim
         try:
             mixer = ossaudiodev.openmixer(self._mixer_for_dsp(dsp_device))
             try:
@@ -2768,10 +2877,10 @@ class _AudioCaptureWorker:
         needs its own instance of that machinery to keep its bin timestamps on the same real-time
         basis the kick loop's PLL grid uses. No kick filter/onset/PLL/tempo-estimator work
         happens here — that stays exactly where it was, on the kick dongle."""
-        dsp = ossaudiodev.open(device, "r")
+        dsp = self._open_capture(device)
         self._snare_proc = dsp
         try:
-            dsp.setfmt(ossaudiodev.AFMT_S16_LE)
+            dsp.setfmt(AFMT_S16_LE)
             dsp.channels(1)
             capture_rate = float(dsp.speed(AUDIO_SAMPLE_RATE)) or float(AUDIO_SAMPLE_RATE)
             self._apply_mixer_gain(device)
@@ -2927,10 +3036,10 @@ class _AudioCaptureWorker:
                 pass
 
     def _capture_loop(self, device):
-        dsp = ossaudiodev.open(device, "r")
+        dsp = self._open_capture(device)
         self._proc = dsp
         try:
-            dsp.setfmt(ossaudiodev.AFMT_S16_LE)
+            dsp.setfmt(AFMT_S16_LE)
             dsp.channels(1)
             # The rate the driver actually GRANTED, not the one we asked for. Feeding a wrong rate
             # into the filters/clock scales every derived tempo and timeout by the same factor —
@@ -7307,6 +7416,18 @@ class SceneEngine:
         # pins them to full brightness (hue preserved) so they spotlight whatever the
         # scene is painting, without dimming/strobing/going off with the rest.
         self._highlight = set()
+        # device index -> [vox slot, ...]. Inverted from settings.ui24's {channel: [devices]} at
+        # load time, because the question asked on every light write is "which singers own THIS
+        # device" and answering that from the settings shape would be a scan per light per frame.
+        self._vox_lights = {}
+        # The mapping as CONFIGURED (channel -> devices), kept beside the inverted lookup table.
+        # The UI assigns by channel and the render path asks by device; publishing only the
+        # inverted form would make the picker reconstruct the operator's own input, which is how
+        # a UI and a server start disagreeing about what was set.
+        self._vox_lights_cfg = {}
+        self._vox_channels = []
+        self._vox_cache = None
+        self._vox_cache_t = 0.0
         self._tm_hold = None       # open HOLD timeline interval, if any (see _tm_track_hold)
         self._tm_hold_peak = 0
         self._tm_hold_changes = 0
@@ -10395,6 +10516,19 @@ class SceneEngine:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
             r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
+        # Singer overlay: blend toward WHITE at full brightness by how loudly whoever is
+        # assigned to this light is singing. Applied HERE rather than inside _highlight_blend
+        # because that only runs for a device being touch-held — wrapping it would mean a
+        # singer's light lit up only while someone also had a finger on it. Kept separate from
+        # _highlight for the same reason in reverse: a hold is binary and eases toward the scene
+        # colour maxed out, this is continuous and goes to white, and sharing one slot would have
+        # them fighting whenever a singer's light was also held.
+        vox = 0.0 if held else self._vox_boost(index)
+        if vox > 0.002:
+            r = int(r + (255 - r) * vox)
+            g = int(g + (255 - g) * vox)
+            b = int(b + (255 - b) * vox)
+            on = True
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
@@ -13014,6 +13148,52 @@ class SceneEngine:
                 self._tapchase_wake.wait(TAPCHASE_IDLE_POLL_S)
                 self._tapchase_wake.clear()
 
+    def _vox_boost(self, index):
+        """0..1 "a singer assigned to this light is singing" — loudest assigned singer wins.
+
+        Cached for 10ms rather than read per light: the envelope behind it only moves once per
+        8ms capture block, so re-reading shared memory for every light of every frame would cost
+        real work to learn nothing new. Deliberately shorter than a frame at 40Hz, so the cache
+        can never make a light less responsive than the audio driving it."""
+        if not self._vox_lights:
+            return 0.0
+        slots = self._vox_lights.get(index)
+        if not slots:
+            return 0.0
+        now = time.monotonic()
+        if self._vox_cache is None or now - self._vox_cache_t > 0.01:
+            try:
+                self._vox_cache = self.audio_tempo.vox_env
+            except Exception:
+                self._vox_cache = []
+            self._vox_cache_t = now
+        env = self._vox_cache
+        best = 0.0
+        for slot in slots:
+            if 0 <= slot < len(env) and env[slot] > best:
+                best = env[slot]
+        return best
+
+    def set_vox_lights(self, mapping, vox_channels):
+        """Rebuild the device -> vox-slot table from a {channel: [device indices]} mapping.
+
+        A channel with nobody assigned simply does not appear in the table — that is the "no main
+        singer on that mic tonight" case, and it costs nothing and lights nothing."""
+        self._vox_channels = [int(c) for c in (vox_channels or [])]
+        slot_of = {int(c): i for i, c in enumerate(vox_channels or [])}
+        table = {}
+        for ch, devs in (mapping or {}).items():
+            slot = slot_of.get(int(ch))
+            if slot is None:
+                continue
+            for d in devs or []:
+                table.setdefault(int(d), []).append(slot)
+        self._vox_lights = table
+        self._vox_lights_cfg = {str(int(ch)): [int(d) for d in (devs or [])]
+                                for ch, devs in (mapping or {}).items()}
+        self._vox_cache = None
+        return table
+
     def _set_light(self, index, r, g, b, on=True, force=False):
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
             self.virtual.set_light(index, 0, 0, 0, False)
@@ -13026,11 +13206,34 @@ class SceneEngine:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
             r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
+        # Singer overlay: blend toward WHITE at full brightness by how loudly whoever is
+        # assigned to this light is singing. Applied HERE rather than inside _highlight_blend
+        # because that only runs for a device being touch-held — wrapping it would mean a
+        # singer's light lit up only while someone also had a finger on it. Kept separate from
+        # _highlight for the same reason in reverse: a hold is binary and eases toward the scene
+        # colour maxed out, this is continuous and goes to white, and sharing one slot would have
+        # them fighting whenever a singer's light was also held.
+        vox = 0.0 if held else self._vox_boost(index)
+        if vox > 0.002:
+            r = int(r + (255 - r) * vox)
+            g = int(g + (255 - g) * vox)
+            b = int(b + (255 - b) * vox)
+            on = True
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
-            if held:
-                rr, rg, rb, ron = r, g, b, on   # hold bypasses the brightness cap → full 100%
+            if held or vox > 0.002:
+                # A hold bypasses the brightness cap outright. A singer does it PROPORTIONALLY:
+                # at full voice the light is white at 100%, exactly as asked for, and at the edge
+                # of the gate it is still close to whatever the scene's brightness window says —
+                # so the overlay fades in against the scene instead of stepping over it.
+                _cr, _cg, _cb, _con = self._bri_apply(r, g, b, on,
+                    strip=index in self._strip_indices and index not in self._bulb_string_indices)
+                _f = 1.0 if held else vox
+                rr = int(_cr + (r - _cr) * _f)
+                rg = int(_cg + (g - _cg) * _f)
+                rb = int(_cb + (b - _cb) * _f)
+                ron = on or _con
             else:
                 # A bulb-string device wants the bulb floor/curve, not the strip one — see
                 # _bulb_string_indices.
@@ -17906,6 +18109,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # (see SceneEngine.STRIP_FLUSH_HZ_MIN). Published so "the strips look
                     # chunky" can be checked against the dial before anything is profiled.
                     "strip_flush_hz": round(engine.strip_flush_hz, 1),
+                    # Live singer presence, 0..1 per configured vocal channel, and who they light.
+                    # All zeros with no multichannel source attached.
+                    "vox_env": [round(v, 3) for v in engine.audio_tempo.vox_env],
+                    "vox_level_raw": [int(v) for v in engine.audio_tempo.vox_level_raw],
+                    "vox_gate": int(engine.audio_tempo.vox_gate),
+                    "vox_channels": engine._vox_channels,
+                    "vox_lights": {str(k): v for k, v in engine._vox_lights.items()},
+                    "vox_lights_by_channel": engine._vox_lights_cfg,
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.
                     "strip_recipes": engine.strip_recipes_enabled,
@@ -18386,6 +18597,32 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "strip_recipes": recipes,
                             "beat_edge_snap": snap,
                             "strip_flush_hz": round(sflush, 1)})
+            elif self.path == "/vox":
+                # Assign lights to singers. Deliberately a plain endpoint for now: folding this
+                # into the mapping UI waits until remapping is discussed, and a prototype needs
+                # to be re-aimed at a different bulb in one command, not a restart.
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                _s = load_settings()
+                _cfg = dict(_s.get("ui24", {}) or {})
+                if "lights" in body:
+                    _cfg["vox_lights"] = {str(k): list(v or [])
+                                          for k, v in (body.get("lights") or {}).items()}
+                for _k in ("enabled", "device", "beat_channels", "beat_mode", "vox_channels",
+                           "vox_open_db", "vox_close_db", "vox_ref_db", "vox_hold_s",
+                           "vox_release_s"):
+                    if _k in body:
+                        _cfg[_k] = body[_k]
+                save_settings_keys(ui24=_cfg)
+                table = engine.set_vox_lights(_cfg.get("vox_lights", {}),
+                                              _cfg.get("vox_channels", [21, 22, 23, 24]))
+                # Channel/threshold changes only reach the capture child when it is (re)started,
+                # because that is where the config is handed over — say so rather than let a
+                # silent no-op look like a bug.
+                self._json({"ui24": _cfg,
+                            "device_to_vox_slots": {str(k): v for k, v in table.items()},
+                            "note": "light assignment applies immediately; channel and threshold "
+                                    "changes need an engine restart to reach the capture child"})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -18892,6 +19129,11 @@ def main():
         if "grid_cols" in settings:
             engine.grid_cols = max(0, int(settings.get("grid_cols", 0)))
         # Restore each strip's persisted traveling-light direction (keyed by stage index).
+        # Which lights belong to which singer. Lives under the same ui24 key as the channel
+        # numbers it refers to, so a re-patch at the desk moves both together.
+        _ui24 = settings.get("ui24", {}) or {}
+        engine.set_vox_lights(_ui24.get("vox_lights", {}),
+                              _ui24.get("vox_channels", [21, 22, 23, 24]))
         if isinstance(settings.get("strip_dir"), dict):
             engine._strip_dir = {int(k): (1 if int(v) >= 0 else -1)
                                  for k, v in settings["strip_dir"].items()}

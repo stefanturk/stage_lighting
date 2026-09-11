@@ -653,6 +653,9 @@
       background: #555;
     }
     .level-meter-fill.above { background: #44e07a; }
+    /* A vocal channel with no light assigned still meters -- you need to see it to decide where
+       to point it -- but it is dimmed so it never reads as "assigned and not working". */
+    .level-meter-row-label.unassigned { opacity: 0.45; }
     .level-meter-tick {
       position: absolute;
       top: -1px;
@@ -1564,6 +1567,39 @@
     .map-footer-cancel { border-color: #633; color: #c66; }
     .map-footer-cancel:active { background: #2a1a1a; }
     .map-footer-rescan { border-color: #2a5a2a; color: #6a6; }
+    /* ── Vox Lights panel ── */
+    .vox-tabs { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 4px 0 14px; }
+    .vox-tab {
+      padding: 8px 14px; border-radius: 9px; border: 1px solid #444;
+      background: #1a1a1a; color: #aaa; font-size: 12px; font-weight: 600;
+      cursor: pointer; -webkit-tap-highlight-color: transparent;
+      display: flex; flex-direction: column; align-items: center; gap: 5px; min-width: 72px;
+    }
+    .vox-tab.sel { border-color: #44e07a; color: #dfe; background: #14241a; }
+    .vox-tab-count { font-size: 10px; color: #666; font-weight: 500; }
+    .vox-tab.sel .vox-tab-count { color: #7c9; }
+    /* Live level inside the tab: singing into a mic is the fastest way to find out which
+       channel it actually is, which beats trusting a label on the desk. */
+    .vox-tab-meter { width: 100%; height: 3px; border-radius: 2px; background: #2a2a2a; overflow: hidden; }
+    .vox-tab-meter i { display: block; height: 100%; width: 0%; background: #555; transition: width 80ms linear; }
+    .vox-tab-meter i.live { background: #44e07a; }
+    .vox-stage { display: flex; flex-direction: column; gap: 10px; align-items: center; margin-bottom: 16px; }
+    .vox-row { display: flex; gap: 10px; align-items: center; }
+    .vox-row-label { color: #555; font-size: 10px; letter-spacing: 1px; text-transform: lowercase; width: 74px; text-align: right; }
+    .vox-dot {
+      width: 44px; height: 44px; border-radius: 10px; border: 1px solid #444;
+      background: #161616; color: #888; font-size: 12px; font-weight: 600;
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer; -webkit-tap-highlight-color: transparent; position: relative;
+    }
+    .vox-dot.strip { border-radius: 6px; width: 58px; }
+    .vox-dot.on { border-color: #44e07a; background: #14241a; color: #dfe; box-shadow: 0 0 0 1px #44e07a inset; }
+    /* A light already spoken for by a DIFFERENT singer. Still tappable -- two singers sharing a
+       light is legitimate -- but it has to be visible, or you would assign it twice and wonder
+       why it lights up for the wrong person. */
+    .vox-dot.other { border-color: #7a5a2a; color: #c9a; }
+    .vox-dot.empty { border-style: dashed; border-color: #2a2a2a; background: transparent; cursor: default; }
+    .vox-panel-empty { color: #666; font-size: 12px; text-align: center; padding: 18px; }
     /* Disabled position dot in mapping assign step (cross out with ✕) */
     .mapping-dot.disabled-pos {
       border-style: dashed;
@@ -1909,6 +1945,7 @@
       <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
       <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
       <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
+      <button class="map-footer-btn" onclick="openVoxPanel()">Vox Lights</button>
       <!-- Moved here from the main screen's view-row 2026-09 — only needed while mapping/checking
            reception, no reason to spend main-screen space on it permanently. -->
       <button id="signals-btn" class="map-footer-btn" onclick="openSignalModal()">SNR</button>
@@ -2003,7 +2040,7 @@
 
     <!-- Diagnostics + tempo/auto-scene status + tap tempo, all one row -->
     <div class="status-row">
-      <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold">
+      <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Vox rows show each vocal channel against its own open threshold, and appear only when a multichannel desk feed is attached.">
         <div class="level-meter-row">
           <span class="level-meter-row-label">Kick</span>
           <div class="level-meter" id="kick-level-meter">
@@ -2016,6 +2053,38 @@
           <div class="level-meter" id="snare-level-meter">
             <div class="level-meter-tick" id="snare-level-tick"></div>
             <div class="level-meter-fill" id="snare-level-fill"></div>
+          </div>
+        </div>
+        <!-- Vocal channels. Same component, same scale, same kind of threshold tick as Kick and
+             Snare above -- a meter you cannot compare against the others is a meter you cannot
+             read. Hidden entirely unless a multichannel source is publishing, so a rig on the
+             two-dongle path looks exactly as it did. -->
+        <div class="level-meter-row vox-meter-row" id="vox0-level-row" hidden>
+          <span class="level-meter-row-label" id="vox0-level-label">Vox 1</span>
+          <div class="level-meter" id="vox0-level-meter">
+            <div class="level-meter-tick" id="vox0-level-tick"></div>
+            <div class="level-meter-fill" id="vox0-level-fill"></div>
+          </div>
+        </div>
+        <div class="level-meter-row vox-meter-row" id="vox1-level-row" hidden>
+          <span class="level-meter-row-label" id="vox1-level-label">Vox 2</span>
+          <div class="level-meter" id="vox1-level-meter">
+            <div class="level-meter-tick" id="vox1-level-tick"></div>
+            <div class="level-meter-fill" id="vox1-level-fill"></div>
+          </div>
+        </div>
+        <div class="level-meter-row vox-meter-row" id="vox2-level-row" hidden>
+          <span class="level-meter-row-label" id="vox2-level-label">Vox 3</span>
+          <div class="level-meter" id="vox2-level-meter">
+            <div class="level-meter-tick" id="vox2-level-tick"></div>
+            <div class="level-meter-fill" id="vox2-level-fill"></div>
+          </div>
+        </div>
+        <div class="level-meter-row vox-meter-row" id="vox3-level-row" hidden>
+          <span class="level-meter-row-label" id="vox3-level-label">Vox 4</span>
+          <div class="level-meter" id="vox3-level-meter">
+            <div class="level-meter-tick" id="vox3-level-tick"></div>
+            <div class="level-meter-fill" id="vox3-level-fill"></div>
           </div>
         </div>
       </div>
@@ -2104,6 +2173,19 @@
       <div id="row-panel-list"></div>
       <div class="device-filter-actions">
         <button class="device-filter-cancel" onclick="closeRowPanel()" style="flex: 1;">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Vox Lights: which lights come up when which singer sings -->
+  <div id="vox-panel-modal" class="device-filter-modal hidden">
+    <div class="device-filter-inner">
+      <h3>Vox Lights</h3>
+      <p class="device-filter-hint">Pick a vocal channel, then tap the lights that should come up when that singer sings. Tap again to unassign. Sing into a mic to see which channel it is. A channel with no lights assigned simply does nothing.</p>
+      <div id="vox-panel-tabs" class="vox-tabs"></div>
+      <div id="vox-panel-stage" class="vox-stage"></div>
+      <div class="device-filter-actions">
+        <button class="device-filter-cancel" onclick="closeVoxPanel()" style="flex: 1;">Close</button>
       </div>
     </div>
   </div>
@@ -3086,6 +3168,13 @@
       audioSnareLevelRaw = data.audio_snare_level_raw ?? audioSnareLevelRaw;
       _updateAudioLevelGate();
     }
+    if (data.vox_level_raw !== undefined) {
+      voxLevelRaw = data.vox_level_raw ?? voxLevelRaw;
+      voxGate = data.vox_gate ?? voxGate;
+      voxChannels = data.vox_channels ?? voxChannels;
+      voxLights = data.vox_lights ?? voxLights;
+      _updateVoxMeters();
+    }
     if (data.auto_dim_manual_hold !== undefined) {
       const held = !!data.auto_dim_manual_hold;
       document.getElementById('silence-fallback-label')?.classList.toggle('held', held);
@@ -3649,6 +3738,7 @@
   // tuned from real numbers instead of guesswork.
   let audioLevelRaw = 0, audioGate = 1000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
+  let voxLevelRaw = [], voxGate = 0, voxChannels = [], voxLights = {};
   // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
   // volume changes and stay a stable reference to compare hits against over a set.
@@ -3861,7 +3951,7 @@
   // capture rate/data is untouched — this only changes what's drawn.
   const LEVEL_PEAK_HOLD_MS = 3000;
   const _levelPeak = {};  // prefix -> { val, t }
-  function _updateLevelMeterBar(prefix, raw) {
+  function _updateLevelMeterBar(prefix, raw, gate) {
     const now = Date.now();
     const st = _levelPeak[prefix] || (_levelPeak[prefix] = { val: 0, t: 0 });
     if (raw >= st.val || now - st.t > LEVEL_PEAK_HOLD_MS) {
@@ -3873,12 +3963,49 @@
     const tick = document.getElementById(prefix + '-level-tick');
     if (!fill || !tick) return;
     fill.style.width = `${Math.max(0, Math.min(100, (shown / LEVEL_METER_MAX) * 100))}%`;
-    fill.classList.toggle('above', shown >= audioGate);
-    tick.style.left = `${Math.max(0, Math.min(100, (audioGate / LEVEL_METER_MAX) * 100))}%`;
+    // Which threshold this bar is judged against is now a parameter: kick and snare share Auto
+    // Dim's silence gate, while the vocal channels have their own open threshold. Hard-coding
+    // audioGate here would have drawn the vox tick in a place that means nothing for vox.
+    const g = (gate === undefined) ? audioGate : gate;
+    fill.classList.toggle('above', shown >= g);
+    tick.style.left = `${Math.max(0, Math.min(100, (g / LEVEL_METER_MAX) * 100))}%`;
   }
   function _updateAudioLevelGate() {
     _updateLevelMeterBar('kick', audioKickLevelRaw);
     _updateLevelMeterBar('snare', audioSnareLevelRaw);
+  }
+  function _updateVoxMeters() {
+    for (let i = 0; i < 4; i++) {
+      const row = document.getElementById(`vox${i}-level-row`);
+      if (!row) continue;
+      const ch = voxChannels[i];
+      // A row exists only for a channel the desk is actually sending. With no multichannel
+      // source at all this hides every one of them, so the two-dongle rig looks untouched.
+      if (ch === undefined) { row.hidden = true; continue; }
+      row.hidden = false;
+      const label = document.getElementById(`vox${i}-level-label`);
+      // Name it by the DESK channel, not by an invented index -- that is the number written on
+      // the mixer, and the one to re-patch against.
+      const lit = (voxLights[String(ch)] || []).length;
+      if (label) {
+        label.textContent = `Ch ${ch}`;
+        label.title = lit ? `lights ${(voxLights[String(ch)] || []).join(', ')}`
+                          : 'no light assigned';
+        label.classList.toggle('unassigned', !lit);
+      }
+      _updateLevelMeterBar(`vox${i}`, voxLevelRaw[i] || 0, voxGate);
+    }
+    if (_voxPanelOpen) {
+      // Same numbers, drawn inside the picker's tabs: singing into a mic is the quickest way to
+      // find out which channel it really is, which beats trusting the label on the desk.
+      for (let i = 0; i < voxChannels.length; i++) {
+        const bar = document.getElementById(`vox-tab-meter-${i}`);
+        if (!bar) continue;
+        const raw = voxLevelRaw[i] || 0;
+        bar.style.width = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
+        bar.classList.toggle('live', raw >= voxGate);
+      }
+    }
   }
 
   function setTempoSource(on) {
@@ -4509,6 +4636,106 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ disabled_rows: disabledRows }),
     }).catch(() => {});
+  }
+
+  // ── Vox Lights ──────────────────────────────────────────────────────────────
+  // Assign lights to singers by tapping them on a picture of the stage, rather than by typing
+  // device indices. The grid is rebuilt from rig_map (which already knows every device's row and
+  // column), so it always matches the real stage without a second source of truth to drift.
+  let _voxSel = 0;            // which vocal channel is being assigned
+  let _voxMap = {};           // channel -> [device index, ...], mirrored from the server
+  let _voxPanelOpen = false;
+
+  async function openVoxPanel() {
+    document.getElementById('vox-panel-modal').classList.remove('hidden');
+    _voxPanelOpen = true;
+    const stage = document.getElementById('vox-panel-stage');
+    stage.innerHTML = '<div class="vox-panel-empty">Loading…</div>';
+    try {
+      const st = await fetch('/state').then(r => r.json());
+      voxChannels = st.vox_channels || [];
+      _voxMap = JSON.parse(JSON.stringify(st.vox_lights_by_channel || {}));
+      _voxRigMap = st.rig_map || null;
+      if (!voxChannels.length) {
+        stage.innerHTML = '<div class="vox-panel-empty">No vocal channels configured — attach a multichannel desk feed first.</div>';
+        document.getElementById('vox-panel-tabs').innerHTML = '';
+        return;
+      }
+      _renderVoxPanel();
+    } catch (e) {
+      stage.innerHTML = '<div class="vox-panel-empty">Failed to load the stage map.</div>';
+    }
+  }
+  let _voxRigMap = null;
+
+  function closeVoxPanel() {
+    _voxPanelOpen = false;
+    document.getElementById('vox-panel-modal').classList.add('hidden');
+  }
+
+  function selectVox(i) {
+    _voxSel = i;
+    _renderVoxPanel();
+  }
+
+  function _voxAssignedElsewhere(dev) {
+    // Every channel except the selected one. Two singers CAN share a light; the point is that
+    // you can see it rather than discover it on stage.
+    return voxChannels.some((ch, i) => i !== _voxSel && (_voxMap[String(ch)] || []).includes(dev));
+  }
+
+  async function toggleVoxLight(dev) {
+    const ch = String(voxChannels[_voxSel]);
+    const cur = new Set(_voxMap[ch] || []);
+    if (cur.has(dev)) cur.delete(dev); else cur.add(dev);
+    _voxMap[ch] = [...cur].sort((a, b) => a - b);
+    _renderVoxPanel();                       // optimistic: the tap must feel instant
+    await fetch('/vox', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lights: _voxMap }),
+    }).catch(() => {});
+  }
+
+  function _renderVoxPanel() {
+    // Tabs, one per configured vocal channel, labelled by DESK channel number — that is the
+    // number printed on the mixer and the one to re-patch against.
+    document.getElementById('vox-panel-tabs').innerHTML = voxChannels.map((ch, i) => {
+      const cnt = (_voxMap[String(ch)] || []).length;
+      return `<div class="vox-tab ${i === _voxSel ? 'sel' : ''}" onclick="selectVox(${i})">
+          <span>Ch ${ch}</span>
+          <span class="vox-tab-count">${cnt ? cnt + (cnt === 1 ? ' light' : ' lights') : 'none'}</span>
+          <span class="vox-tab-meter"><i id="vox-tab-meter-${i}"></i></span>
+        </div>`;
+    }).join('');
+
+    const stage = document.getElementById('vox-panel-stage');
+    const rm = _voxRigMap;
+    if (!rm || !rm.grid) { stage.innerHTML = '<div class="vox-panel-empty">No stage map yet.</div>'; return; }
+    const { cols, rows } = rm.grid;
+    const byCell = {};
+    (rm.devices || []).forEach(d => { byCell[`${d.row},${d.col}`] = d; });
+    const sel = new Set(_voxMap[String(voxChannels[_voxSel])] || []);
+    let labels = [];
+    try { labels = rowSlots(rm.grid.layout, rm.grid.variant) || []; } catch (e) { labels = []; }
+
+    let html = '';
+    for (let r = 0; r < rows; r++) {
+      html += '<div class="vox-row"><div class="vox-row-label">' +
+              ((labels[r] && labels[r].label) || '') + '</div>';
+      for (let c = 0; c < cols; c++) {
+        const d = byCell[`${r},${c}`];
+        if (!d) { html += '<div class="vox-dot empty"></div>'; continue; }
+        const cls = ['vox-dot'];
+        if (d.kind === 'strip') cls.push('strip');
+        if (sel.has(d.idx)) cls.push('on');
+        else if (_voxAssignedElsewhere(d.idx)) cls.push('other');
+        html += `<div class="${cls.join(' ')}" onclick="toggleVoxLight(${d.idx})"
+                      title="${d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
+      }
+      html += '</div>';
+    }
+    stage.innerHTML = html;
   }
 
   function closeRowPanel() {
