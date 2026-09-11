@@ -2,7 +2,7 @@
 """A loop with nothing to do must not wake 50 times a second.
 
 Measured on the router 2026-09-09: at idle, _tapchase_loop cost 3.6% of a core and
-_pulse_delay_loop 5.2%, between them ~9% of one CPU spent reading a boolean and looking at an
+_beat_light_delay_loop 5.2%, between them ~9% of one CPU spent reading a boolean and looking at an
 empty deque. On this hardware a bare wake is not free — the GIL handoff is the cost, and it comes
 straight out of the render loop's share (see [[render-loop-measured-2026-09-09]]).
 
@@ -30,8 +30,8 @@ def main():
     print("the idle poll is long enough to actually save the wakes")
     check("tapchase idle poll >= 0.25s", sl.TAPCHASE_IDLE_POLL_S >= 0.25,
           "%ss (was a 0.02s sleep)" % sl.TAPCHASE_IDLE_POLL_S)
-    check("pulse-queue idle poll >= 0.25s", sl.PULSE_QUEUE_IDLE_POLL_S >= 0.25,
-          "%ss (was a 0.025s wait)" % sl.PULSE_QUEUE_IDLE_POLL_S)
+    check("pulse-queue idle poll >= 0.25s", sl.BEAT_LIGHT_QUEUE_IDLE_POLL_S >= 0.25,
+          "%ss (was a 0.025s wait)" % sl.BEAT_LIGHT_QUEUE_IDLE_POLL_S)
 
     virtual = sl.VirtualDriver(4)
     eng = sl.SceneEngine(virtual, None, sl.TapTempo())
@@ -68,16 +68,16 @@ def main():
     # ---- pulse delay queue ----
     print("an idle pulse-delay loop parks, but applies a queued change on time")
     applied = []
-    eng._strip_pulse_now = lambda blend=None, cap=None, force=False: applied.append(time.monotonic())
-    eng._pulse_strip_lag = 0.05
-    p = threading.Thread(target=eng._pulse_delay_loop, daemon=True)
+    eng._strip_beat_light_now = lambda blend=None, cap=None, force=False: applied.append(time.monotonic())
+    eng._beat_light_strip_lag = 0.05
+    p = threading.Thread(target=eng._beat_light_delay_loop, daemon=True)
     p.start()
     time.sleep(0.30)
     check("parked: nothing applied from an empty queue", not applied,
           "%d apply/applies in 300ms" % len(applied))
 
     t0 = time.monotonic()
-    eng._apply_strip_pulse(blend=0.5, cap=1.0)
+    eng._apply_strip_beat_light(blend=0.5, cap=1.0)
     for _ in range(300):
         if applied:
             break
@@ -85,8 +85,8 @@ def main():
     lag = (applied[0] - t0) if applied else None
     check("a queued change is applied", bool(applied))
     check("...at its due time, not at the idle poll",
-          lag is not None and eng._pulse_strip_lag <= lag < eng._pulse_strip_lag + 0.10,
-          "%.1f ms for a %.0f ms lag" % ((lag or 0) * 1000, eng._pulse_strip_lag * 1000))
+          lag is not None and eng._beat_light_strip_lag <= lag < eng._beat_light_strip_lag + 0.10,
+          "%.1f ms for a %.0f ms lag" % ((lag or 0) * 1000, eng._beat_light_strip_lag * 1000))
 
     print("the wake flag is set after the state it advertises")
     # tapchase_start must set _tapchase_active BEFORE _tapchase_wake, or the loop can wake,

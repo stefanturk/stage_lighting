@@ -2,7 +2,7 @@
 """A beat-locked scene must find its beat edge on the GRID, not on its own frame boundary.
 
 Beat Light polls the beat grid on a fixed 50Hz tick and lands ~11ms past each boundary
-(measured on the rig: /state pulse_off_ms). Every beat-locked SCENE polled the identical grid
+(measured on the rig: /state beat_light_off_ms). Every beat-locked SCENE polled the identical grid
 once per RENDERED frame -- and the render loop runs at 7-10Hz on the router under Checkers and
 Strobe (measured 2026-09-09), so a scene's edge landed 70-140ms late and by a different amount
 each frame. Two consequences, both reported by the user before this was measured:

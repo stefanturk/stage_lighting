@@ -30,7 +30,7 @@ def main():
     print("the layout may only ever grow at the end")
     names = [n for n, _c, _k in sw._LAYOUT]
     check("the pre-recipe fields keep their order",
-          names[:7] == ["pulse", "ctl", "stats", "segn", "gen", "frame", "outg"],
+          names[:7] == ["beat_light", "ctl", "stats", "segn", "gen", "frame", "outg"],
           " ".join(names[:7]))
     check("recipes are appended after them",
           names[7:] == ["dmode", "dcol", "dpeak", "dtau", "dt0", "britbl", "brimeta", "rest"],
