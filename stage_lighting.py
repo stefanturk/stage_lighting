@@ -5748,6 +5748,66 @@ def _spawn_headroom_mb():
                  STRIP_WORKER_SWAP_CREDIT_MAX_MB)
     return mem_mb + credit
 
+def _reap_orphaned_instance(quiet=False):
+    """Kill leftovers from a PREVIOUS instance before this one starts, and say what was killed.
+
+    THE BUG THIS FIXES, observed live 2026-09-10: SIGKILL the main process (or let it segfault,
+    or let the OOM killer take it) and its AUDIO CAPTURE CHILD is not killed with it — it is
+    re-parented to init and keeps running, still holding /dev/dsp. OSS capture devices are
+    EXCLUSIVE-OPEN, so the freshly started instance can never open the microphone. Measured: the
+    restarted rig reported audio_level_raw 0 and audio_capture_busy_pct 0.0 — stone deaf, with
+    no beat detection at all — while `audio_no_signal` cheerfully read False and nothing in the
+    telemetry flagged it. Killing the orphan by hand restored audio within seconds.
+
+    That path is no longer exotic: /deploy exits and lets procd start a fresh process, and procd
+    respawns after a crash, so "the main process died abruptly and something restarted it" is now
+    the NORMAL recovery route rather than a rarity. A deliberate restart is unaffected — it calls
+    _terminate_own_children first, which is still the right thing and still runs.
+
+    Orphans are identified as: a process whose cmdline mentions THIS install directory, that is
+    not us, and whose parent is init (ppid 1). The ppid test is what makes this safe — an orphan
+    is re-parented to init by definition, whereas anything a human launched from a shell is not.
+    Strip workers are reaped for the same reason: an orphan keeps streaming to strips this
+    instance also owns, which reads as "the strip glitches after a restart" with nothing in any
+    log.
+
+    Note the deliberate consequence for two live instances: the NEWER one wins, because it is the
+    one running this. That is the desired resolution — two instances fighting over port 9000 and
+    the lights is strictly worse than either alone, and it is exactly the state the procd/watchdog
+    race produced on 2026-09-10."""
+    me = os.getpid()
+    here = os.path.dirname(os.path.abspath(__file__))
+    killed = []
+    try:
+        pids = [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return killed                      # not Linux, or no /proc — nothing to do
+    for d in pids:
+        pid = int(d)
+        if pid == me:
+            continue
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+            if here not in cmd:
+                continue
+            with open("/proc/%d/stat" % pid) as f:
+                ppid = int(f.read().split(") ")[-1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        if ppid != 1:
+            continue                       # not an orphan — a shell's child, or our own
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except OSError:
+            pass
+    if killed and not quiet:
+        _crash_log("reaped %d orphan(s) from a previous instance: %s"
+                   % (len(killed), ",".join(str(k) for k in killed)))
+    return killed
+
+
 def _stage_lighting_process_count():
     """(main_processes, strip_workers, zombies) actually running, counted from /proc.
 
@@ -18399,6 +18459,16 @@ def main():
                          "the unbiased replacement for cProfile on the render path, which was "
                          "measured lying about it. Off by default — do not leave it on.")
     args = ap.parse_args()
+
+    # BEFORE anything opens the sound card or the strips. A previous instance that died abruptly
+    # leaves its audio child holding /dev/dsp (exclusive-open), which makes this instance
+    # silently deaf — see _reap_orphaned_instance for the measurement. Skipped for --discover,
+    # which is a read-only scan that has no business killing a running show.
+    if not args.discover:
+        _reaped = _reap_orphaned_instance()
+        if _reaped:
+            print("[startup] reaped %d orphan(s) from a previous instance: %s"
+                  % (len(_reaped), ",".join(str(p) for p in _reaped)), flush=True)
 
     if args.discover:
         print("Scanning for Govee bulbs (3s)...")

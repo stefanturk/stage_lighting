@@ -67,16 +67,28 @@ start_service() {
     procd_set_param command python3 "$SCRIPT" --strip-workers "$STRIP_WORKERS"
     procd_set_param stdout 1
     procd_set_param stderr 1
-    # THIS LINE DOES NOTHING ON THIS ROUTER. Kept because it is correct everywhere else and
-    # costs nothing, but do not rely on it: measured 2026-09-09, SIGKILL the main pid and procd
-    # marks the instance {"running": false} and leaves it there. `ubus call service list` shows
-    # no respawn key at all, with retry 0, retry 100, or literal values in place of the ${}
-    # expansions — it is a vendor siflower procd build that does not implement respawn.
+    # THIS LINE WORKS — corrected 2026-09-10. It was recorded on 2026-09-09 as doing nothing on
+    # this router (SIGKILL the pid, instance goes {"running": false} and stays, no respawn key in
+    # the ubus dump at any retry value). Re-measured today it respawns reliably: a new pid was
+    # serving 33s after a SIGKILL with the watchdog stood down, and the instance now reports
+    # {threshold 3600, timeout 5, retry 100}.
     #
-    # That is why a /deploy restart which fails to come back left the rig dead until someone
-    # SSHed in (three times on 2026-09-09). The actual safety net is init.d/watchdog.sh on a
-    # one-minute cron; see that file. If you change anything here, test it by SIGKILLing the
-    # pid and watching whether it comes back on its own — not by reading the config.
+    # What most likely changed is that the instance was RE-REGISTERED. procd reads these params
+    # at `start`, and the long-running instance had been registered before this file's current
+    # respawn line ever reached the router; a clean stop/start today picked it up. Worth knowing
+    # generally: a service left RUNNING across an init.d edit is still on the OLD params —
+    # restart it, or the edit is theatre.
+    #
+    # /deploy now RELIES on this. It exits and lets procd start a fresh process instead of
+    # os.execv'ing in place, so startup gets the whole box's memory for its ~46MB compile
+    # instead of the 20-36MB that was left in place, which is what the deploy deaths were.
+    #
+    # init.d/watchdog.sh remains the backstop for the one case procd cannot cover — nothing
+    # running at all. It now stands down whenever a main process is alive, because on 2026-09-10
+    # the two of them raced into a three-minute restart loop. Read that file before changing
+    # either. Test any change here the only way that means anything: SIGKILL the pid PROCD
+    # REPORTS (not the first process-grep match — the audio child shares this cmdline) and watch
+    # whether it comes back on its own.
     procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-100}
     procd_close_instance
 }
