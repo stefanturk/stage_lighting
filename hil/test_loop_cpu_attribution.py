@@ -59,11 +59,20 @@ def main():
     time.sleep(0.6)
     after = sl._loop_cpu_snapshot()
     total = sl._loop_cpu_delta(before, after, "scene")
-    idents = len(sl._LOOP_CPU.get("scene", {}))
+    per = sl._LOOP_CPU.get("scene", {})
+    idents = len(per)
     check("both scene threads are tracked separately", idents >= 2,
           "%d thread(s) in the 'scene' bucket" % idents)
-    check("their CPU adds up instead of overwriting", total > 0.25,
-          "%.3fs summed across 2 threads that each spun 0.25s" % total)
+    # Compare the SUM against the single LARGEST contributor, not against an absolute number of
+    # seconds. The threads spin to a wall-clock deadline, so under the GIL they share one core and
+    # the combined CPU lands near 0.25s no matter how many of them there are — an absolute
+    # `total > 0.25` was sitting exactly on that value and flaked whenever the machine was busy
+    # (reproduced 1-in-3 with a simulator running alongside). The property under test is
+    # "summed, not overwritten", and sum-vs-max tests precisely that: overwriting would make them
+    # equal, whatever the absolute CPU happened to be.
+    biggest = max(per.values()) if per else 0.0
+    check("their CPU adds up instead of overwriting", total > biggest * 1.5,
+          "%.3fs summed vs %.3fs from the single busiest thread" % (total, biggest))
     go.set()
     for t in ts:
         t.join(timeout=5.0)

@@ -14767,7 +14767,15 @@ class SceneEngine:
             prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
 
             def _fall2(x, length):
-                return 0.0 if x < 0 else max(0.0, 1.0 - x / length)
+                # Smoothstep, not a straight line. Linear decay put a hard corner at every cell's
+                # peak — the instant the shockwave arrives the cell goes from rising-to-1 to
+                # falling-at-full-slope, which reads as a click rather than a burst. Smoothstep's
+                # derivative is 0 at both ends, so the peak is rounded and the tail settles into
+                # the floor instead of hitting it. Same curve _flash_decay uses (:14893).
+                if x < 0:
+                    return 0.0
+                u = 1.0 - x / length
+                return 0.0 if u <= 0.0 else u * u * (3.0 - 2.0 * u)
 
             phase = 0.0
             prev_t = time.time()
@@ -14775,10 +14783,16 @@ class SceneEngine:
                 now = time.time()
                 speed = self.scene_speeds.get('fireworks', 1)
                 spread_s = self.tap.beat_seconds * self.SPEED_EXPLODE[speed]
-                phase_prev = phase
-                phase = (phase + (now - prev_t) / spread_s) % 1.0
+                # Detect the wrap from the INTEGER part of the advance, not from
+                # `phase < phase_prev`. The comparison is only a proxy for "we crossed 1.0" and it
+                # is wrong whenever one frame is longer than a whole blast interval (easy at
+                # Ultra, where spread_s is 2 beats, against a scene loop that has measured 3.7fps):
+                # the phase lands PAST the old value and the blast is silently dropped — no
+                # re-ignition, no comet, a visible hole in the cadence.
+                raw = phase + (now - prev_t) / spread_s
+                phase = raw % 1.0
                 prev_t = now
-                wrapped = phase < phase_prev
+                wrapped = raw >= 1.0
                 if wrapped:                            # new blast → re-commit from center out
                     self._fw_blast_color = _next_blast_color()
                     for ri in range(len(rows)):
@@ -14838,7 +14852,11 @@ class SceneEngine:
         prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
 
         def _fall(x, length):
-            return 0.0 if x < 0 else max(0.0, 1.0 - x / length)
+            # Smoothstep — see _fall2 above for why the linear version clicked at each peak.
+            if x < 0:
+                return 0.0
+            u = 1.0 - x / length
+            return 0.0 if u <= 0.0 else u * u * (3.0 - 2.0 * u)
 
         phase = 0.0
         prev_t = time.time()
@@ -14846,10 +14864,12 @@ class SceneEngine:
             now = time.time()
             speed = self.scene_speeds.get('fireworks', 1)
             spread_s = self.tap.beat_seconds * self.SPEED_EXPLODE[speed]
-            phase_prev = phase
-            phase = (phase + (now - prev_t) / spread_s) % 1.0
+            # Integer-part wrap detection — see the grid loop above for why `phase < phase_prev`
+            # silently swallowed a blast on any frame longer than the interval.
+            raw = phase + (now - prev_t) / spread_s
+            phase = raw % 1.0
             prev_t = now
-            wrapped = phase < phase_prev   # a new blast ignites at center → re-commit from center out
+            wrapped = raw >= 1.0           # a new blast ignites at center → re-commit from center out
             if wrapped:
                 self._fw_blast_color = _next_blast_color()
                 for ri in (0, 1):
@@ -14924,6 +14944,10 @@ class SceneEngine:
     # long") — on the rig's 15-segment strips the old Slow tail covered 80% of the strip, so the
     # comet read as a moving gradient rather than a streak. Ultra is still exactly Slow/4.
     STRIP_COMET_TAIL_LEN = [8, 6, 4, 2]
+    # Fraction of one blast interval a comet takes to cross its whole strip. Under 1.0 so the
+    # strip is guaranteed dark for a moment before the next blast launches; near 1.0 so most of
+    # the interval has a lit comet in it. 0.85 sits inside the old random range's middle.
+    STRIP_COMET_CROSS_FRAC = 0.85
     # Fireworks-comet-local entry fade — NOT the generic strip entry-fade window (that one is
     # STRIP_ENTRY_FADE_S at :4941; this used to shadow that exact class attribute name, silently
     # cutting the real generic window from 2.0s to 0.8s everywhere, which was the root cause of
@@ -14996,12 +15020,16 @@ class SceneEngine:
                 # cadence, which read as "no space between comets" even once launches were on-beat
                 # (user request 2026-08-26). cross_frac keeps some of the old speed variety while
                 # guaranteeing the crossing uses well under the full interval.
-                cross_frac = random.uniform(0.45, 0.65)
-                # Slowed to 50-75% of that "just clears in time" speed (user request 2026-08-26,
-                # follow-up: still too much full-darkness time) — the comet now takes noticeably
-                # longer to cross, so more of the strip is lit at any moment, while the cross_frac
-                # margin above still keeps it clear of the next blast.
-                speed = max(1.0, n / max(0.05, spread_s * cross_frac)) * random.uniform(0.5, 0.75)
+                # CONSTANT, derived from the scene speed setting (user request 2026-09-10:
+                # "the same speed every time, depending on the speed of the scene"). It used to be
+                # random.uniform(0.45, 0.65) / random.uniform(0.5, 0.75), a ~2.2x spread between
+                # consecutive comets — the crossing took anywhere from 0.60x to 1.30x the blast
+                # interval, so one comet sauntered and the next tore across, and at the slow end it
+                # had not even cleared the strip before the next blast launched (the exact overlap
+                # the derived-speed change was meant to prevent). One fraction removes both:
+                # spread_s already carries the speed tier via SPEED_EXPLODE, so the comet is fast at
+                # Ultra and slow at Slow without any roll.
+                speed = max(1.0, n / max(0.05, spread_s * self.STRIP_COMET_CROSS_FRAC))
                 pool["list"].append({
                     "pos": 0.0, "dir": 1,
                     "speed": speed,
