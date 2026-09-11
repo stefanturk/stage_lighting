@@ -131,15 +131,49 @@ def main():
     eng.set_speed_controls(beat_edge_snap=True)
 
     print("the instrument reports, and does not latch")
-    eng._scene_beat_off = 0.0
-    eng._scene_beat_off_t = 0.0
-    eng._scene_beat_off_max = 0.0
+
+    def regrid():
+        """Back to a known grid, with this thread's edge key primed as a running scene's is."""
+        eng._scene_beat_off = 0.0
+        eng._scene_beat_off_t = 0.0
+        eng._scene_beat_off_max = 0.0
+        eng._tls.beat_edge_key = None
+        eng._beat_edge(0.5)          # first edge on a new grid: primes, records nothing
+
+    regrid()
+    check("the first edge after the grid moves records nothing",
+          eng._scene_beat_off_t == 0.0 and eng._drain_beat_off() == 0.0,
+          "it fires at an arbitrary point in the cycle, so it is not lateness")
     eng._beat_edge(0.5)
     check("an edge stamps a lateness and a time",
           eng._scene_beat_off_t > 0 and 0.0 <= eng._scene_beat_off < 0.5)
     check("the metrics max is drained, not accumulated",
           eng._drain_beat_off() > 0.0 and eng._drain_beat_off() == 0.0,
           "a max that only grows reports the worst edge since boot, forever")
+
+    # The three ways the grid moves under a running scene. Each must cost exactly ONE reading,
+    # not silence the instrument afterwards -- suppressing too much would hide a real miss.
+    # This is what made scene_beat_off_ms report max 2758ms while p95 was 10ms: the window
+    # contained taps and scene switches, and every one of them injected a bogus near-full-cycle
+    # reading. Measured 2026-09-10: five scenes held 150s each with the tempo set once produced
+    # exactly one reading over 100ms, at t+0s of a switch.
+    moves = (
+        ("a tap / tempo change moves phase_origin",
+         lambda: setattr(eng, "phase_origin", eng.phase_origin - 0.123), 0.5),
+        ("a scene switch bumps the generation",
+         lambda: setattr(eng, "_gen", eng._gen + 1), 0.5),
+        ("a per-scene speed change alters the stride",
+         lambda: None, 0.25),
+    )
+    for label, move, beat_s in moves:
+        regrid()
+        eng._beat_edge(0.5)          # settled on the old grid
+        eng._drain_beat_off()
+        move()
+        eng._beat_edge(beat_s)
+        check("...%s costs one reading" % label, eng._drain_beat_off() == 0.0)
+        eng._beat_edge(beat_s)
+        check("...and the very next edge is measured again", eng._drain_beat_off() > 0.0)
 
     print("every beat-locked scene loop passes its period")
     # A loop that computes a beat index but paces on a bare _frame_wait_dt() is exactly the bug.

@@ -10630,7 +10630,32 @@ class SceneEngine:
         Beat Light already published its own lateness; the scenes it is supposed to agree with
         published nothing, so "Beat Light and Checkers disagree" could only ever be argued
         about rather than measured. Call this at the instant the edge is ACTED ON, not when it
-        is computed."""
+        is computed.
+
+        THE FIRST EDGE AFTER THE GRID MOVES IS NOT MEASURABLE, AND IS SKIPPED. Every caller is
+        edge-triggered off a beat index (`if bi != cur_bi`), so in steady state the value below
+        really is lateness. But the index also jumps when the scene starts, when phase_origin
+        moves (any tap, any tempo change — see _rephase_on_tempo_change) or when the stride
+        changes with a per-scene speed; the very next frame then fires immediately, at whatever
+        arbitrary point in the cycle it happens to be standing, and records a number that is not
+        lateness at all. On a multi-beat interval that number can approach the whole interval.
+
+        This was reported as a real defect: scene_beat_off_ms read p50 0ms / p95 10ms but max
+        2758ms, on the router AND on a Mac 20x faster — and a defect indifferent to a 20x CPU
+        change is not a timing problem. Measured 2026-09-10 with the tempo set once and never
+        touched: five scenes held 150s each produced exactly ONE reading over 100ms, at t+0s of
+        a scene switch, against steady-state maxima of 8-28ms. The metric was the bug. The
+        window that produced 2758ms contained ten taps and a dozen switches.
+
+        Keyed per THREAD, in _tls, because a crossfade runs two scene threads at once against
+        the same engine and a single shared slot would have them clobbering each other's idea
+        of which grid they are on — which is the same class of bug as the stale-Event crossfade
+        freeze (a69a6ec). A brand-new thread has no key, so a scene start suppresses its first
+        edge for free."""
+        key = (round(beat_s, 6), self.phase_origin, self._gen)
+        if getattr(self._tls, "beat_edge_key", None) != key:
+            self._tls.beat_edge_key = key
+            return
         self._scene_beat_off = self._beat_frac(beat_s) * beat_s
         self._scene_beat_off_t = time.monotonic()
         if self._scene_beat_off > self._scene_beat_off_max:
