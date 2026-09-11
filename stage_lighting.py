@@ -4658,10 +4658,14 @@ def _loop_cpu_delta(prev, now, name):
     return total
 
 
-# Every _loop_cpu bucket that lives in THIS process. "flush" is excluded: with strip workers
-# running, cpu_flush is substituted with the workers' own CPU (see the sampler), which is by
-# definition not competing for this process's GIL — including it would make the residual
-# negative and hide the thing the residual exists to reveal.
+# Every _loop_cpu bucket that lives in THIS process. "flush" is excluded CONDITIONALLY, and the
+# condition is the whole point: with strip workers running, cpu_flush is substituted with the
+# workers' own CPU (see the sampler), which is by definition not competing for this process's
+# GIL — including it would make the residual negative and hide the thing the residual exists to
+# reveal. With workers OFF, the flush loop runs in this process like every other bucket here,
+# and leaving it out simply inflates the residual. The sampler and _thread_census both add it
+# back in that case; it is not listed here because membership of this tuple cannot depend on
+# runtime state.
 _CPU_BUCKETS_IN_PROC = (
     "scene", "pulse", "roll", "metrics", "diagwrite", "drift", "wkwatch", "stripwatch",
     "bulbdelay", "idlereassert", "pulsedelay", "auto", "tapchase", "sigmon", "diagsample",
@@ -4681,6 +4685,115 @@ def _loop_cpu_prune(live_idents):
     for m in _LOOP_CPU.values():
         for ident in [i for i in m if i not in live_idents]:
             del m[ident]
+
+
+def _task_cpu_s():
+    """Linux only: every thread in THIS process -> CPU seconds, keyed by kernel tid.
+
+    Python can only read CLOCK_THREAD_CPUTIME_ID for the thread doing the asking, so a thread
+    that never calls _loop_cpu is invisible to the attribution table — which is precisely the
+    population we are trying to name. /proc/self/task is the one source that sees all of them
+    from outside, and threading.Thread.native_id is the key that joins it back to a name.
+
+    Returns {} off Linux (a dev Mac), which is honest rather than empty-looking: the caller
+    reports the residual either way and simply cannot break it down there."""
+    out = {}
+    try:
+        ticks = float(os.sysconf("SC_CLK_TCK"))
+    except (ValueError, OSError, AttributeError):
+        return out
+    try:
+        tids = os.listdir("/proc/self/task")
+    except OSError:
+        return out
+    for tid in tids:
+        try:
+            with open("/proc/self/task/%s/stat" % tid) as f:
+                line = f.read()
+            # The comm field is parenthesised and may itself contain spaces and ')', so split
+            # AFTER the last one rather than on whitespace — the classic /proc/stat parsing bug.
+            rest = line[line.rindex(")") + 2:].split()
+            out[int(tid)] = (float(rest[11]) + float(rest[12])) / ticks   # utime + stime
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+
+def _thread_census(window_s=3.0, include_flush=False):
+    """Which threads burned this process's CPU, and which of them any bucket actually names.
+
+    cpu_unattributed has sat near 40% of proc_cpu_pct on both the router and a Mac 20x faster
+    — the same PROPORTION on both, which is the signature of an accounting gap rather than a
+    hidden workload. This measures the gap directly instead of reasoning about it: hold the
+    process's total against the sum of the buckets, and list every live thread beside the
+    bucket that claims it. A thread with real CPU and no bucket is the answer.
+
+    Costs one window_s sleep and two cheap snapshots; it is a dev diagnostic behind the same
+    auth as the rest of /diag, and it adds no permanent instrumentation."""
+    t0_proc, t0_wall = time.process_time(), time.monotonic()
+    t0_loop, t0_task = _loop_cpu_snapshot(), _task_cpu_s()
+    time.sleep(max(0.1, float(window_s)))
+    t1_proc, t1_wall = time.process_time(), time.monotonic()
+    t1_loop, t1_task = _loop_cpu_snapshot(), _task_cpu_s()
+
+    wall = max(1e-6, t1_wall - t0_wall)
+    pct = lambda s: round(100.0 * s / wall, 2)          # percent of ONE core, as proc_cpu_pct is
+    proc_s = t1_proc - t0_proc
+
+    # Same rule the sampler uses, passed in rather than guessed, so this endpoint and the
+    # cpu_unattributed series can never tell two different stories about the same process.
+    counted = tuple(_CPU_BUCKETS_IN_PROC) + (("flush",) if include_flush else ())
+    buckets = {}
+    for name in counted:
+        d = _loop_cpu_delta(t0_loop, t1_loop, name)
+        if d > 0:
+            buckets[name] = pct(d)
+    attributed_s = sum(_loop_cpu_delta(t0_loop, t1_loop, n) for n in counted)
+
+    # ident -> bucket, so a live thread can say which bucket (if any) is counting it.
+    owner = {}
+    for name, per in t1_loop.items():
+        for ident in per:
+            owner[ident] = name
+
+    threads = []
+    for th in threading.enumerate():
+        native = getattr(th, "native_id", None)
+        cpu = None
+        if native is not None and native in t1_task:
+            cpu = pct(t1_task[native] - t0_task.get(native, 0.0))
+        threads.append({"name": th.name, "ident": th.ident, "tid": native,
+                        "bucket": owner.get(th.ident), "cpu_pct": cpu,
+                        "daemon": th.daemon})
+    # Busiest first where we have the numbers; unmeasurable threads sort last rather than as 0,
+    # so "we could not measure this" never masquerades as "this was idle".
+    threads.sort(key=lambda r: (r["cpu_pct"] is None, -(r["cpu_pct"] or 0.0)))
+
+    unnamed = [r for r in threads if r["bucket"] is None and (r["cpu_pct"] or 0.0) > 0.05]
+    # Buckets that exist and are being stamped but are NOT summed into `attributed` — i.e. CPU
+    # the residual is charged for by construction. `flush` is the live one: it is excluded so
+    # that with strip workers running the workers' own CPU can be substituted for it, which is
+    # right for that case and wrong for every other, because with workers OFF this loop runs in
+    # THIS process and competes for THIS GIL. Reported rather than quietly folded in, because
+    # which answer is correct depends on a runtime condition and the reader needs to see it.
+    excluded = {}
+    for name in t1_loop:
+        if name not in counted:
+            d = _loop_cpu_delta(t0_loop, t1_loop, name)
+            if d > 0:
+                excluded[name] = pct(d)
+    return {
+        "excluded_buckets": dict(sorted(excluded.items(), key=lambda kv: -kv[1])),
+        "window_s": round(wall, 3),
+        "per_thread_cpu": bool(t1_task),   # False off Linux — see _task_cpu_s
+        "proc_cpu_pct": pct(proc_s),
+        "attributed_pct": pct(attributed_s),
+        "unattributed_pct": pct(proc_s - attributed_s),
+        "unattributed_share": round(100.0 * (proc_s - attributed_s) / max(1e-9, proc_s), 1),
+        "buckets": dict(sorted(buckets.items(), key=lambda kv: -kv[1])),
+        "unnamed_threads": [r["name"] for r in unnamed],
+        "threads": threads,
+    }
 
 
 # ── Stack sampler: the unbiased within-frame breakdown ───────────────────────────
@@ -4929,20 +5042,53 @@ class _SessionMetrics:
             # series is ~2M Python floats, tens of MB, on a box that runs at ~12MB free.
             # Measured 2026-09-10 before this fix: 17.2s and 1.07MB of response for a ring only
             # an HOUR deep, and the projection to full depth is an OOM. Peak is now bounded by
-            # the OUTPUT size (max_points) plus one stride-sized chunk.
+            # the OUTPUT size (max_points) plus one series' worth of raw samples.
             stride = 1 if count <= max_points else int(math.ceil(count / float(max_points)))
-            raw = {}
-            for name, buf in self._buf.items():
-                if stride == 1:
-                    raw[name] = [buf[(first + k) % n] for k in range(count)]
-                    continue
-                pick = max if name in TM_SERIES_MAX else (lambda b: sum(b) / len(b))
+            names = list(self.names)
+        # ONE SERIES AT A TIME, AND THE LOCK IS ONLY HELD FOR THE COPY.
+        #
+        # The whole read used to happen inside the lock, walking the ring element by element
+        # with a modulo per element — ~2M interpreted iterations at full depth, during which
+        # add_sample could not run. That is the 1Hz sampler, so opening the Health panel made
+        # sample_slip_ms spike, and on the router /metrics simply returned nothing for 30s+
+        # while `?events=1` (which never touches the ring) answered in 0.9s. The lock was the
+        # bug, not the byte count: measured here, the writer kept 3% of its own rate.
+        #
+        # Now each series is lifted out with an array slice (a memcpy, one or two of them
+        # depending on whether this window wraps the end of the buffer), the lock is dropped,
+        # and the decimation happens against that private copy. Slicing and the builtin
+        # max/sum also iterate in C instead of through a list comprehension, so it is both
+        # faster AND interruptible. Peak extra memory is ONE series (~170KB at full depth),
+        # not the whole ring — the constraint the in-place design existed to satisfy still
+        # holds, which is the only reason this is allowed to allocate at all.
+        raw = {}
+        start = first % n
+        stop_at = start + count
+        for name in names:
+            with self._lock:
+                buf = self._buf[name]
+                flat = buf[start:stop_at] if stop_at <= n else buf[start:] + buf[:stop_at - n]
+            if stride == 1:
+                raw[name] = flat.tolist()
+                continue
+            if name in TM_SERIES_MAX:
+                raw[name] = [max(flat[k:k + stride]) for k in range(0, count, stride)]
+            else:
                 out = []
                 for k in range(0, count, stride):
-                    chunk = [buf[(first + j) % n]
-                             for j in range(k, min(k + stride, count))]
-                    out.append(pick(chunk))
+                    chunk = flat[k:k + stride]
+                    out.append(sum(chunk) / len(chunk))
                 raw[name] = out
+        with self._lock:
+            # Dropping the lock between series means the ring could in principle advance far
+            # enough to overwrite samples already copied for earlier series, mixing two eras in
+            # one response. It takes a FULL ring of writes inside a single call to do that —
+            # over 11 hours at 1Hz — so this cannot fire in practice; it is here so the
+            # guarantee is checked rather than assumed, the way the torn brightness-table read
+            # in the strip workers is checked. Report the range that is actually still intact.
+            lost = max(0, (self.seq - n) - first)
+        if lost:
+            first += lost
         return {"first": first, "next": seq, "stride": stride,
                 "series": {k: [round(x, 4) for x in v] for k, v in raw.items()}}
 
@@ -5120,8 +5266,16 @@ def _metrics_sampler(engine):
                 "cpu_diagsample": _loop_pct("diagsample"),
                 "cpu_monitor": _loop_pct("monitor"),
                 "cpu_http": _loop_pct("http"),
-                "cpu_unattributed": max(0.0, proc_pct - sum(
-                    _loop_pct(b) for b in _CPU_BUCKETS_IN_PROC)),
+                # `flush` is added back in ONLY when the workers are off. The exclusion in
+                # _CPU_BUCKETS_IN_PROC is right when they are running (cpu_flush is then the
+                # workers' own CPU, off this process's clock, and subtracting it would drive the
+                # residual negative) and wrong the rest of the time, because with workers off
+                # the flush loop runs HERE and competes for THIS GIL. Measured 2026-09-10 via
+                # GET /diag?threads=1: flush was 2.61% of a 4.76% residual — 55% of the
+                # "unexplained 40%" was a bucket we were declining to count.
+                "cpu_unattributed": max(0.0, proc_pct
+                    - sum(_loop_pct(b) for b in _CPU_BUCKETS_IN_PROC)
+                    - (0.0 if wk_now is not None else _loop_pct("flush"))),
             })
             tx_prev, strip_prev, shed_prev = tx_now, strip_now, shed_now
             if wk_now is not None:
@@ -17486,7 +17640,21 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # UI (dev/debug tool only), so gating it can't brick a live show.
                 if not _check_deploy_auth(self):
                     self.send_response(401); self.end_headers(); return
-                if "stack=1" in self.path:
+                if "threads=1" in self.path:
+                    # Who is actually burning this process's CPU, and which bucket (if any)
+                    # counts them — the direct measurement behind cpu_unattributed. Costs one
+                    # `win` second sleep on this request's own thread; the server is threaded,
+                    # so nothing else waits on it.
+                    try:
+                        _win = float(_qs_one(self.path, "win") or 3.0)
+                    except ValueError:
+                        _win = 3.0
+                    self._json(_thread_census(
+                        max(0.5, min(30.0, _win)),
+                        # Workers off -> the flush loop is this process's own CPU. Read from
+                        # the bus the same way _strip_worker_metrics gates on it.
+                        include_flush=(engine._strip_bus is None)))
+                elif "stack=1" in self.path:
                     # The scene loop's time pie chart, sampled rather than counted. Two reads
                     # differenced scope it to a window; it never self-resets.
                     #
