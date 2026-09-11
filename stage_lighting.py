@@ -4704,6 +4704,13 @@ def _loop_cpu_prune(live_idents):
 # OFF unless explicitly switched on (--stack-sample / STAGE_STACK_SAMPLE=1). It is a diagnostic
 # for a bring-up session, not something to leave running on a 118MB box.
 _STACK_SAMPLES: dict = {}          # "root | file:line func" -> hits
+# The sampler thread writes _STACK_SAMPLES at 50Hz while /diag?stack=1 reads it. Without this
+# lock the reader raised RuntimeError("dictionary changed size during iteration") and the HTTP
+# thread died mid-response — the endpoint just closed the connection with zero bytes, which
+# reads as "the router dropped it" rather than as a crash. Reproduced 200/200 times against a
+# concurrent writer. It worked at first only because a freshly-started sampler has not added a
+# NEW key yet; once it is warm, every read races.
+_STACK_LOCK = threading.Lock()
 _STACK_SAMPLER_ON = False
 _STACK_SAMPLE_HZ = 50.0
 # A sample is IDLE when its innermost Python frame is inside threading.py — i.e. the thread is
@@ -4752,7 +4759,8 @@ def _stack_sampler_loop(stop_evt):
                         root = node
                     node = node.f_back
                 key = "%s | %s" % (root.f_code.co_name, leaf)
-                _STACK_SAMPLES[key] = _STACK_SAMPLES.get(key, 0) + 1
+                with _STACK_LOCK:
+                    _STACK_SAMPLES[key] = _STACK_SAMPLES.get(key, 0) + 1
         except Exception:
             pass
         stop_evt.wait(period)
@@ -4786,11 +4794,15 @@ def _stack_sample_report(top=25, root=None):
     — and `rows` is the leaf breakdown, optionally filtered to one loop via ?root=<name>, which
     is how you get the scene loop's own pie chart without every other thread's sleep dominating
     it."""
+    # ONE snapshot under the lock, then work off the copy. Reading the live dict twice (as this
+    # did) is both a race and a chance to report `loops` and `rows` from different instants.
+    with _STACK_LOCK:
+        snap = list(_STACK_SAMPLES.items())
     loops = {}
-    for k, n in _STACK_SAMPLES.items():
+    for k, n in snap:
         rt = k.split(" | ", 1)[0]
         loops[rt] = loops.get(rt, 0) + n
-    items = [(k.split(" | ", 1)[-1], n) for k, n in _STACK_SAMPLES.items()
+    items = [(k.split(" | ", 1)[-1], n) for k, n in snap
              if root is None or k.split(" | ", 1)[0] == root]
     idle = sum(n for leaf, n in items if _stack_is_idle(leaf))
     work = sum(n for leaf, n in items if not _stack_is_idle(leaf))
@@ -17405,7 +17417,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         _stack_sampler_start()
                     if "reset=1" in self.path:
                         # Scope a measurement to one window without differencing two reads.
-                        _STACK_SAMPLES.clear()
+                        with _STACK_LOCK:
+                            _STACK_SAMPLES.clear()
                     try:
                         _top = int(_qs_one(self.path, "top") or 30)
                     except ValueError:
