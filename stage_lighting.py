@@ -2739,9 +2739,13 @@ class _AudioCaptureWorker:
                 shared.vox_env[i] = float(v)
             for i, v in enumerate(raws[:8]):
                 shared.vox_level_raw[i] = float(v)
+            shared.vox_gate = float(shared.gate)
 
         src.on_vox = _publish
-        shared.vox_gate = float(src.vox_gate_raw)
+        # One threshold for the whole level-meter block: the vocal gates open at exactly the
+        # number the kick and snare rows are drawn against, so the four vox rows cannot end up
+        # on a different scale from the two directly above them.
+        src.gate_provider = lambda: shared.gate
         self._ui24 = src
         _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s vox=%s"
                      % (src.beat_channels, src.beat_mode, src.vox_channels))
@@ -4571,7 +4575,7 @@ TM_SERIES = (
     # running" is a first-class number here, not housekeeping.
     "cpu_metrics", "cpu_diagwrite", "cpu_drift", "cpu_wkwatch", "cpu_stripwatch",
     "cpu_bulbdelay", "cpu_idlereassert", "cpu_pulsedelay", "cpu_auto", "cpu_tapchase",
-    "cpu_sigmon", "cpu_diagsample", "cpu_monitor", "cpu_http",
+    "cpu_sigmon", "cpu_diagsample", "cpu_monitor", "cpu_http", "cpu_vox",
     # proc_cpu_pct minus every attributed bucket: what is still unaccounted for. A residual
     # series is the only guard against an attribution table that quietly stops adding up.
     "cpu_unattributed",
@@ -4778,7 +4782,7 @@ def _loop_cpu_delta(prev, now, name):
 _CPU_BUCKETS_IN_PROC = (
     "scene", "pulse", "roll", "metrics", "diagwrite", "drift", "wkwatch", "stripwatch",
     "bulbdelay", "idlereassert", "pulsedelay", "auto", "tapchase", "sigmon", "diagsample",
-    "monitor",
+    "monitor", "vox",
     # Not a loop: the thread-per-request HTTP server (see ThreadingHTTPServerImpl). It belongs
     # here anyway — it is real CPU in this process competing for the same GIL as the render
     # loop, and leaving it out is what made cpu_unattributed sit at ~5% unexplained.
@@ -5375,6 +5379,7 @@ def _metrics_sampler(engine):
                 "cpu_diagsample": _loop_pct("diagsample"),
                 "cpu_monitor": _loop_pct("monitor"),
                 "cpu_http": _loop_pct("http"),
+                "cpu_vox": _loop_pct("vox"),
                 # `flush` is added back in ONLY when the workers are off. The exclusion in
                 # _CPU_BUCKETS_IN_PROC is right when they are running (cpu_flush is then the
                 # workers' own CPU, off this process's clock, and subtracting it would drive the
@@ -7420,14 +7425,19 @@ class SceneEngine:
         # load time, because the question asked on every light write is "which singers own THIS
         # device" and answering that from the settings shape would be a scan per light per frame.
         self._vox_lights = {}
+        self._vox_held = set()     # devices currently held BY A SINGER
+        self._ui_highlight = []    # the operator's own touch-hold, kept so the two can be unioned
+        self._vox_stop = threading.Event()
         # The mapping as CONFIGURED (channel -> devices), kept beside the inverted lookup table.
         # The UI assigns by channel and the render path asks by device; publishing only the
         # inverted form would make the picker reconstruct the operator's own input, which is how
         # a UI and a server start disagreeing about what was set.
         self._vox_lights_cfg = {}
         self._vox_channels = []
-        self._vox_cache = None
-        self._vox_cache_t = 0.0
+        # Master switch for the singer overlay. Separate from "has anyone been assigned a light":
+        # an operator needs to be able to kill the effect mid-set without losing the assignment
+        # work, and get it back with one tap.
+        self.vox_enabled = True
         self._tm_hold = None       # open HOLD timeline interval, if any (see _tm_track_hold)
         self._tm_hold_peak = 0
         self._tm_hold_changes = 0
@@ -7636,6 +7646,8 @@ class SceneEngine:
         self._delay_flush_thread = threading.Thread(target=self._bulb_delay_flush_loop, daemon=True)
         self._delay_flush_thread.start()
         self._idle_reassert_stop = threading.Event()
+        self._vox_thread = threading.Thread(target=self._vox_loop, daemon=True)
+        self._vox_thread.start()
         self._idle_reassert_thread = threading.Thread(target=self._idle_reassert_loop, daemon=True)
         self._idle_reassert_thread.start()
         # Beat Light rides that same delay line on strips — see _set_pulse_blend. Blend/cap
@@ -10516,19 +10528,6 @@ class SceneEngine:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
             r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
-        # Singer overlay: blend toward WHITE at full brightness by how loudly whoever is
-        # assigned to this light is singing. Applied HERE rather than inside _highlight_blend
-        # because that only runs for a device being touch-held — wrapping it would mean a
-        # singer's light lit up only while someone also had a finger on it. Kept separate from
-        # _highlight for the same reason in reverse: a hold is binary and eases toward the scene
-        # colour maxed out, this is continuous and goes to white, and sharing one slot would have
-        # them fighting whenever a singer's light was also held.
-        vox = 0.0 if held else self._vox_boost(index)
-        if vox > 0.002:
-            r = int(r + (255 - r) * vox)
-            g = int(g + (255 - g) * vox)
-            b = int(b + (255 - b) * vox)
-            on = True
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
@@ -13148,31 +13147,42 @@ class SceneEngine:
                 self._tapchase_wake.wait(TAPCHASE_IDLE_POLL_S)
                 self._tapchase_wake.clear()
 
-    def _vox_boost(self, index):
-        """0..1 "a singer assigned to this light is singing" — loudest assigned singer wins.
+    def _apply_highlight_union(self):
+        """Hold whatever the operator is touching PLUS whatever the singers are holding.
 
-        Cached for 10ms rather than read per light: the envelope behind it only moves once per
-        8ms capture block, so re-reading shared memory for every light of every frame would cost
-        real work to learn nothing new. Deliberately shorter than a frame at 40Hz, so the cache
-        can never make a light less responsive than the audio driving it."""
-        if not self._vox_lights:
-            return 0.0
-        slots = self._vox_lights.get(index)
-        if not slots:
-            return 0.0
-        now = time.monotonic()
-        if self._vox_cache is None or now - self._vox_cache_t > 0.01:
+        Both sources have to go through one call because set_highlight owns the whole held set —
+        if each wrote it directly, the next /highlight poll from the iPad would erase the
+        singers' lights, and a singer's gate closing would drop a finger-held light."""
+        self.set_highlight(sorted(set(self._ui_highlight) | self._vox_held))
+
+    def _vox_loop(self):
+        """Turn "this singer is above the gate" into "these lights are held".
+
+        The singer effect IS the hold, deliberately: holding a bulb already gives it the warm
+        white spotlight and holding a strip already fires its rollout comet, and those are
+        exactly what was asked for. Reimplementing either as a colour overlay meant matching them
+        by hand — and the first attempt got it wrong in both directions at once, painting bulbs
+        pure white instead of HIGHLIGHT_BULB_WARM_WHITE and painting strips white instead of
+        running the comet. Reusing the hold makes them identical by construction.
+
+        Polls fast (the brief is "like an auto-mute") but only CALLS set_highlight when the held
+        set actually changes — that call pushes changed lights immediately, so running it every
+        tick would be a full stage write at 100Hz."""
+        while not self._vox_stop.is_set():
             try:
-                self._vox_cache = self.audio_tempo.vox_env
+                if self.vox_enabled and self._vox_lights:
+                    env = self.audio_tempo.vox_env
+                    want = {dev for dev, slots in self._vox_lights.items()
+                            if any(0 <= sl < len(env) and env[sl] > 0.0 for sl in slots)}
+                else:
+                    want = set()
+                if want != self._vox_held:
+                    self._vox_held = want
+                    self._apply_highlight_union()
             except Exception:
-                self._vox_cache = []
-            self._vox_cache_t = now
-        env = self._vox_cache
-        best = 0.0
-        for slot in slots:
-            if 0 <= slot < len(env) and env[slot] > best:
-                best = env[slot]
-        return best
+                pass
+            _loop_cpu("vox")
+            self._vox_stop.wait(0.01)
 
     def set_vox_lights(self, mapping, vox_channels):
         """Rebuild the device -> vox-slot table from a {channel: [device indices]} mapping.
@@ -13191,7 +13201,6 @@ class SceneEngine:
         self._vox_lights = table
         self._vox_lights_cfg = {str(int(ch)): [int(d) for d in (devs or [])]
                                 for ch, devs in (mapping or {}).items()}
-        self._vox_cache = None
         return table
 
     def _set_light(self, index, r, g, b, on=True, force=False):
@@ -13206,34 +13215,11 @@ class SceneEngine:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
             r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
-        # Singer overlay: blend toward WHITE at full brightness by how loudly whoever is
-        # assigned to this light is singing. Applied HERE rather than inside _highlight_blend
-        # because that only runs for a device being touch-held — wrapping it would mean a
-        # singer's light lit up only while someone also had a finger on it. Kept separate from
-        # _highlight for the same reason in reverse: a hold is binary and eases toward the scene
-        # colour maxed out, this is continuous and goes to white, and sharing one slot would have
-        # them fighting whenever a singer's light was also held.
-        vox = 0.0 if held else self._vox_boost(index)
-        if vox > 0.002:
-            r = int(r + (255 - r) * vox)
-            g = int(g + (255 - g) * vox)
-            b = int(b + (255 - b) * vox)
-            on = True
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
-            if held or vox > 0.002:
-                # A hold bypasses the brightness cap outright. A singer does it PROPORTIONALLY:
-                # at full voice the light is white at 100%, exactly as asked for, and at the edge
-                # of the gate it is still close to whatever the scene's brightness window says —
-                # so the overlay fades in against the scene instead of stepping over it.
-                _cr, _cg, _cb, _con = self._bri_apply(r, g, b, on,
-                    strip=index in self._strip_indices and index not in self._bulb_string_indices)
-                _f = 1.0 if held else vox
-                rr = int(_cr + (r - _cr) * _f)
-                rg = int(_cg + (g - _cg) * _f)
-                rb = int(_cb + (b - _cb) * _f)
-                ron = on or _con
+            if held:
+                rr, rg, rb, ron = r, g, b, on   # hold bypasses the brightness cap → full 100%
             else:
                 # A bulb-string device wants the bulb floor/curve, not the strip one — see
                 # _bulb_string_indices.
@@ -18117,6 +18103,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "vox_channels": engine._vox_channels,
                     "vox_lights": {str(k): v for k, v in engine._vox_lights.items()},
                     "vox_lights_by_channel": engine._vox_lights_cfg,
+                    "vox_enabled": engine.vox_enabled,
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.
                     "strip_recipes": engine.strip_recipes_enabled,
@@ -18605,6 +18592,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length)) if length else {}
                 _s = load_settings()
                 _cfg = dict(_s.get("ui24", {}) or {})
+                if "on" in body:
+                    engine.vox_enabled = bool(body.get("on"))
+                    _cfg["vox_enabled"] = engine.vox_enabled
                 if "lights" in body:
                     _cfg["vox_lights"] = {str(k): list(v or [])
                                           for k, v in (body.get("lights") or {}).items()}
@@ -18619,7 +18609,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # Channel/threshold changes only reach the capture child when it is (re)started,
                 # because that is where the config is handed over — say so rather than let a
                 # silent no-op look like a bug.
-                self._json({"ui24": _cfg,
+                self._json({"ui24": _cfg, "vox_enabled": engine.vox_enabled,
                             "device_to_vox_slots": {str(k): v for k, v in table.items()},
                             "note": "light assignment applies immediately; channel and threshold "
                                     "changes need an engine restart to reach the capture child"})
@@ -18633,7 +18623,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/highlight":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
-                engine.set_highlight(body.get("indices", []))
+                # Remembered rather than applied directly: the singers hold lights too, and
+                # set_highlight owns the whole held set — writing it straight from here would
+                # erase whatever a singer was holding on the iPad's very next poll.
+                engine._ui_highlight = list(body.get("indices", []))
+                engine._apply_highlight_union()
                 self._json({"highlight": sorted(engine._highlight)})
             elif self.path == "/sim":
                 # Auth-gated, unlike the rest of the control surface. This route can replace
@@ -19132,6 +19126,7 @@ def main():
         # Which lights belong to which singer. Lives under the same ui24 key as the channel
         # numbers it refers to, so a re-patch at the desk moves both together.
         _ui24 = settings.get("ui24", {}) or {}
+        engine.vox_enabled = bool(_ui24.get("vox_enabled", True))
         engine.set_vox_lights(_ui24.get("vox_lights", {}),
                               _ui24.get("vox_channels", [21, 22, 23, 24]))
         if isinstance(settings.get("strip_dir"), dict):

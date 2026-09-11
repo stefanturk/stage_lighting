@@ -47,41 +47,50 @@ def main():
           u.OUTPUT_RATE == 16000 and u.BLOCK_FRAMES % u.DECIM == 0,
           "%dHz, %d frames/block divides by %d" % (u.OUTPUT_RATE, u.BLOCK_FRAMES, u.DECIM))
 
-    print("the vocal gate behaves like an auto-mute, not a VU meter")
+    print("the vocal gate is an auto-mute: open or shut, never part-way")
+    GATE = 5000.0                       # the same number the kick and snare rows are drawn against
     g = u._VoxGate(hold_s=0.35, release_s=0.45)
     dt = u.BLOCK_FRAMES / float(u.CAPTURE_RATE)
     t = 0.0
 
-    def run(level_db, secs):
+    def run(peak_raw, secs):
         nonlocal t
         last = g.value
         for _ in range(max(1, int(secs / dt))):
-            last = g.update(level_db, t)
+            last = g.update(peak_raw, t, GATE)
             t += dt
         return last
 
-    run(-90.0, 0.2)
+    run(3.0, 0.2)
     check("silence reads zero", g.value == 0.0)
-    first = g.update(-18.0, t); t += dt
-    # Attack is the whole brief ("like how an auto mute works really fast"). One block is 8ms;
-    # anything that ramps over several blocks would be visibly late on stage.
-    check("a voice is at full value within ONE 8ms block", first > 0.8,
+
+    # Below the threshold is NOTHING, not a little bit. Measured on the live desk 2026-09-10: the
+    # loudest vocal peak was 2658 against a gate of 5000, so this is the difference between "the
+    # light does not come on" and "the light comes on dimly" -- and the operator needs the former,
+    # because it tells them to push more level rather than leaving them squinting at a faint bulb.
+    run(2658.0, 0.3)
+    check("a peak under the threshold does nothing at all", g.value == 0.0,
+          "2658 against a gate of %d" % GATE)
+
+    first = g.update(20000.0, t, GATE); t += dt
+    # Attack is the whole brief ("like how an auto mute works really fast"). One block is 8ms.
+    check("crossing the threshold is FULL value within one 8ms block", first == 1.0,
           "%.2f after %.0fms" % (first, dt * 1000))
-    peak = g.value
-    held = run(-90.0, 0.2)
-    check("it holds through a gap between words", held >= peak * 0.99,
-          "%.2f after 200ms of silence" % held)
-    mid = run(-90.0, 0.1)        # 300ms of silence total, still inside the 350ms hold
-    check("...and still holds to the end of the hold window", mid >= peak * 0.99,
+    held = run(3.0, 0.2)
+    check("it holds through a gap between words", held == 1.0, "%.2f after 200ms of silence" % held)
+    mid = run(3.0, 0.1)          # 300ms of silence total, still inside the 350ms hold
+    check("...and still holds to the end of the hold window", mid == 1.0,
           "%.2f at 300ms, hold is %.0fms" % (mid, g.hold_s * 1000))
-    just_after = run(-90.0, 0.12)   # 420ms total: past the hold, decay must have begun
-    check("decay begins once the hold expires, not before", just_after < peak * 0.99,
+    just_after = run(3.0, 0.12)  # 420ms total: past the hold, decay must have begun
+    check("decay begins once the hold expires, not before", just_after < 1.0,
           "%.2f at 420ms" % just_after)
-    late = run(-90.0, 1.2)
-    check("then decays once they have actually stopped", late < peak * 0.2,
+    late = run(3.0, 1.2)
+    check("then decays once they have actually stopped", late < 0.2,
           "%.2f after ~1.6s of silence" % late)
-    back = g.update(-18.0, t); t += dt
-    check("and snaps straight back for the next line", back > 0.8, "%.2f" % back)
+    back = g.update(20000.0, t, GATE); t += dt
+    check("and snaps straight back for the next line", back == 1.0, "%.2f" % back)
+    check("the meter's peak-hold tracks the loudest recent hit", g.level_raw >= 20000.0,
+          "%.0f raw" % g.level_raw)
 
     print("a consumer is shaped exactly like an ossaudiodev handle")
     c = u._Consumer("kick")

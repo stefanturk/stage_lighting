@@ -141,71 +141,57 @@ class _Consumer:
 
 
 class _VoxGate:
-    """Per-channel presence follower, tuned to feel like an automixer rather than a VU meter.
+    """Per-channel presence: OPEN or SHUT, not a VU meter.
 
-    Attack is INSTANT by construction -- the output jumps to any louder reading the moment it
-    is seen, which at an 8ms block is the fastest a light can honestly be told. Release is a
-    hold (so the light does not drop between words) followed by a smooth decay (so it does not
-    snap off mid-phrase). Open and close thresholds differ, because a single threshold chatters
-    for any voice sitting right on it.
+    The brief settled on binary -- "100% white when the threshold is crossed" -- so the output is
+    1.0 the instant the level clears the gate, with no level scaling. An earlier version scaled
+    brightness by how loud the voice was, and on a real mic that meant a full-throated singer
+    reached 41% white, because the "full voice" reference was set for a hot line feed.
+
+    Works in RAW int16 units (0..32767), the same units the kick and snare meters use, so the
+    threshold can literally BE their threshold rather than a second number that has to be kept in
+    agreement with it by hand.
+
+    Attack is instant by construction. Release is a hold (so a light does not drop between words)
+    then a smooth decay (so it does not snap off mid-phrase).
     """
 
-    def __init__(self, open_db=-42.0, close_db=-50.0, ref_db=-12.0,
-                 hold_s=0.35, release_s=0.45):
-        self.open_db = open_db
-        self.close_db = close_db
-        self.ref_db = ref_db
+    CLOSE_FRAC = 0.7    # shut below 70% of the open level -- one bare threshold chatters for any
+                        # voice sitting right on it
+
+    def __init__(self, hold_s=0.35, release_s=0.45):
         self.hold_s = hold_s
         self.release_s = release_s
         self.value = 0.0
-        # Raw peak in the SAME 0..32767 int16 units the kick and snare meters use, so a vox meter
-        # can be drawn on the same scale against the same kind of threshold tick rather than
-        # inventing a second, incomparable one.
-        self.level_raw = 0.0
+        self.level_raw = 0.0       # peak-held, for the meter
+        self.open_raw = 0.0        # last threshold used, published for the meter's tick
         self._open_until = 0.0
-        self._held = 0.0        # level the hold window sustains
+        self._gate = False
         self._last_t = None
+        self._raw_t = 0.0
 
-    @property
-    def open_raw(self):
-        """The open threshold in those same raw units -- where the meter's tick belongs."""
-        return (10.0 ** (self.open_db / 20.0)) * 32767.0
+    def update(self, peak_raw, now, open_raw):
+        self.open_raw = open_raw
+        # Peak-hold for the meter, same 3s idea the UI uses: a glance while playing should show
+        # the loudest recent hit, not whichever instant it happened to sample.
+        if peak_raw >= self.level_raw or now - self._raw_t > 3.0:
+            self.level_raw = peak_raw
+            self._raw_t = now
 
-    def update(self, level_db, now, peak=None):
-        if peak is not None:
-            # Peak-hold in raw units, same 3s idea the UI meter uses, so a glance at the meter
-            # while playing shows the loudest recent hit rather than whatever instant it sampled.
-            raw = peak * 32767.0
-            if raw >= self.level_raw or now - getattr(self, "_raw_t", 0.0) > 3.0:
-                self.level_raw = raw
-                self._raw_t = now
-        span = max(1e-6, self.ref_db - self.close_db)
-        lvl = min(1.0, max(0.0, (level_db - self.close_db) / span))
-
-        if level_db >= self.open_db:
-            # Singing. Sustain at the loudest reading of this phrase rather than tracking every
-            # syllable down -- a light that follows the waveform flickers on consonants.
-            self._held = max(self._held, lvl)
+        if peak_raw >= open_raw and open_raw > 0:
+            self._gate = True
             self._open_until = now + self.hold_s
-            target = self._held
-        elif now < self._open_until:
-            # Inside the hold. THE OUTPUT MUST STAY UP HERE. Deriving the target from the (now
-            # quiet) input instead would collapse it to zero and drop the light between words,
-            # which is the exact thing the hold exists to prevent.
-            target = self._held
-        else:
-            self._held = 0.0
-            target = 0.0
+        elif self._gate and now >= self._open_until and peak_raw < open_raw * self.CLOSE_FRAC:
+            self._gate = False
 
+        target = 1.0 if (self._gate or now < self._open_until) else 0.0
         if target >= self.value:
             self.value = target                      # attack: instant, on purpose
         else:
-            # Decay against REAL elapsed time, not a per-call constant. A per-call decay assumes
-            # blocks always arrive exactly on schedule, so a late or dropped block would silently
-            # change how fast a light falls.
+            # Decay against REAL elapsed time, not a per-call constant -- a per-call decay assumes
+            # blocks always arrive on schedule, so a late one would silently change the fade.
             dt = 0.0 if self._last_t is None else max(0.0, now - self._last_t)
-            k = dt / max(1e-6, self.release_s)
-            self.value += (target - self.value) * min(1.0, k)
+            self.value += (target - self.value) * min(1.0, dt / max(1e-6, self.release_s))
         self._last_t = now
         return self.value
 
@@ -222,12 +208,14 @@ class Ui24Source:
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
         self._gates = [
-            _VoxGate(open_db=float(cfg.get("vox_open_db", -42.0)),
-                     close_db=float(cfg.get("vox_close_db", -50.0)),
-                     ref_db=float(cfg.get("vox_ref_db", -12.0)),
-                     hold_s=float(cfg.get("vox_hold_s", 0.35)),
+            _VoxGate(hold_s=float(cfg.get("vox_hold_s", 0.35)),
                      release_s=float(cfg.get("vox_release_s", 0.45)))
             for _ in self.vox_channels]
+        # Where the open threshold comes from. Set by the capture worker to hand over the SAME
+        # gate the kick and snare meters are drawn against, so the vocal rows cannot drift onto a
+        # different scale from the two rows directly above them. Falls back to a fixed level only
+        # when nothing supplies one.
+        self.gate_provider = None
         self.vox = [0.0] * len(self.vox_channels)
         self.vox_raw = [0.0] * len(self.vox_channels)
         # Set by the capture worker to publish into shared memory; left None when this source is
@@ -246,6 +234,16 @@ class Ui24Source:
         """Open threshold in raw int16 units -- one number for every vocal channel, matching how
         kick and snare share a single gate tick rather than each carrying their own."""
         return self._gates[0].open_raw if self._gates else 0.0
+
+    def _open_threshold(self):
+        if self.gate_provider is not None:
+            try:
+                g = float(self.gate_provider())
+                if g > 0:
+                    return g
+            except Exception:
+                pass
+        return float(self.cfg.get("vox_gate_raw", 5000.0))
 
     # -- lifecycle ------------------------------------------------------------
     def open(self):
@@ -317,11 +315,11 @@ class Ui24Source:
         # Vocals first: this is the latency-critical half, and it is cheap -- one peak per
         # channel off the raw block, no filtering and no decimation. A presence gate needs to
         # know "is there a voice", which peak answers immediately; fidelity buys it nothing.
+        open_raw = self._open_threshold()
         for i, ch in enumerate(self.vox_channels):
             col = data[:, ch - 1]
-            peak = float(np.abs(col).max())
-            level_db = 20.0 * np.log10(peak + 1e-12)
-            self.vox[i] = self._gates[i].update(level_db, now, peak=peak)
+            peak_raw = float(np.abs(col).max()) * 32767.0
+            self.vox[i] = self._gates[i].update(peak_raw, now, open_raw)
             self.vox_raw[i] = self._gates[i].level_raw
         if self.on_vox is not None:
             self.on_vox(self.vox, self.vox_raw)
