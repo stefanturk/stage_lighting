@@ -2065,18 +2065,22 @@ class _AudioShared(ctypes.Structure):
         ("pll_period", ctypes.c_double),
         ("pll_bpm", ctypes.c_double),
         ("confirm_count", ctypes.c_ulong),
-        # Per-vocal-channel presence, 0..1, written by the Ui24 reader thread in this child and
-        # read by SceneEngine in the main process. Fixed at 8 rather than sized to the current
-        # vox_channels list: the struct layout has to be identical in both processes, and a
-        # length that moved with settings would mean a settings edit could silently mismatch
-        # them. Eight is more sources than the desk is ever likely to hand us.
-        ("vox_env", ctypes.c_double * 8),
-        # Raw peak per vocal channel in the same 0..32767 int16 units as kick_level_raw /
-        # snare_level_raw, and the open threshold in those units. Published so the vocal meters
-        # can be drawn on the SAME scale against the SAME kind of tick as kick and snare --
-        # a meter you cannot compare against the others is a meter you cannot read.
-        ("vox_level_raw", ctypes.c_double * 8),
-        ("vox_gate", ctypes.c_double),
+        # Per-mic-light-slot presence, 0..1, written by the Ui24 reader thread in this child and
+        # read by SceneEngine in the main process. Fixed at 8 rather than sized to MIC_SLOTS: the
+        # struct layout has to be identical in both processes, and a length that moved with
+        # settings would mean a settings edit could silently mismatch them. Eight is headroom
+        # over today's 4 slots.
+        ("mic_env", ctypes.c_double * 8),
+        # Raw peak per slot in the same 0..32767 int16 units as kick_level_raw / snare_level_raw,
+        # and that slot's OWN open threshold in those units -- each mic light now has its own
+        # threshold, not one shared with kick/snare, so the meter has to carry its own tick too.
+        ("mic_level_raw", ctypes.c_double * 8),
+        ("mic_threshold", ctypes.c_double * 8),
+        # Live peak of EVERY input channel the desk stream offers, regardless of assignment --
+        # what the mic-light config panel draws as a meter next to each channel in its picker, so
+        # choosing the right one is "watch which bar moves" instead of trial and error live.
+        ("channel_levels", ctypes.c_double * 32),
+        ("channel_count", ctypes.c_int),
     ]
 
 
@@ -2223,20 +2227,26 @@ class AudioTempoDetector:
         return self.shared.level_raw
 
     @property
-    def vox_env(self):
-        """Per-vocal-channel presence, 0..1, as a plain list. Written by the Ui24 reader thread
+    def mic_env(self):
+        """Per-mic-light-slot presence, 0..1, as a plain list. Written by the Ui24 reader thread
         in the capture child; all zeros when there is no multichannel source."""
-        return [float(v) for v in self.shared.vox_env]
+        return [float(v) for v in self.shared.mic_env]
 
     @property
-    def vox_level_raw(self):
-        """Raw peak per vocal channel, same units as kick_level_raw/snare_level_raw."""
-        return [float(v) for v in self.shared.vox_level_raw]
+    def mic_level_raw(self):
+        """Raw peak per slot, same units as kick_level_raw/snare_level_raw."""
+        return [float(v) for v in self.shared.mic_level_raw]
 
     @property
-    def vox_gate(self):
-        """Open threshold for the vocal gates, in those same raw units. 0 with no source."""
-        return float(self.shared.vox_gate)
+    def mic_threshold(self):
+        """Each slot's own open threshold, in those same raw units. 0 for an unassigned slot."""
+        return [float(v) for v in self.shared.mic_threshold]
+
+    @property
+    def channel_levels(self):
+        """Live peak of every input channel the desk stream offers -- for the config picker."""
+        n = int(self.shared.channel_count)
+        return [float(v) for v in self.shared.channel_levels[:n]]
 
     @property
     def kick_level_raw(self):
@@ -2404,6 +2414,14 @@ class AudioTempoDetector:
     def hint_from_tap(self, bpm, t):
         try:
             self.cmd_q.put_nowait(("hint_from_tap", bpm, t))
+        except Exception:
+            pass
+
+    def set_mic_slots(self, slots):
+        """Re-point a mic light's channel/threshold in the LIVE capture child, so re-aiming one
+        mid-show does not need an engine restart. See ui24_audio.Ui24Source.set_mic_slots."""
+        try:
+            self.cmd_q.put_nowait(("mic_cfg", slots))
         except Exception:
             pass
 
@@ -2652,6 +2670,8 @@ class _AudioCaptureWorker:
                 self.hint_from_tap(msg[1], msg[2])
             elif kind == "reset_on_silence":
                 self.reset_on_silence(msg[1])
+            elif kind == "mic_cfg":
+                self.set_mic_slots(msg[1])
 
     def hint_from_tap(self, bpm, t):
         """A manual TAP while the listener is running: hand it to the PLL as an authoritative
@@ -2734,22 +2754,32 @@ class _AudioCaptureWorker:
             return None
         shared = self.shared
 
-        def _publish(values, raws):
+        def _publish_mic(values, raws):
             for i, v in enumerate(values[:8]):
-                shared.vox_env[i] = float(v)
+                shared.mic_env[i] = float(v)
             for i, v in enumerate(raws[:8]):
-                shared.vox_level_raw[i] = float(v)
-            shared.vox_gate = float(shared.gate)
+                shared.mic_level_raw[i] = float(v)
+            for i, slot in enumerate(src.mic_slots[:8]):
+                shared.mic_threshold[i] = float(slot["threshold"])
 
-        src.on_vox = _publish
-        # One threshold for the whole level-meter block: the vocal gates open at exactly the
-        # number the kick and snare rows are drawn against, so the four vox rows cannot end up
-        # on a different scale from the two directly above them.
-        src.gate_provider = lambda: shared.gate
+        def _publish_levels(levels):
+            n = min(len(levels), 32)
+            for i in range(n):
+                shared.channel_levels[i] = float(levels[i])
+            shared.channel_count = n
+
+        src.on_mic = _publish_mic
+        src.on_levels = _publish_levels
         self._ui24 = src
-        _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s vox=%s"
-                     % (src.beat_channels, src.beat_mode, src.vox_channels))
+        _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s mic_slots=%s"
+                     % (src.beat_channels, src.beat_mode, src.mic_slots))
         return src
+
+    def set_mic_slots(self, slots):
+        """Live re-point of a mic light's channel/threshold, reaching the capture child without a
+        restart -- see Ui24Source.set_mic_slots for why the gates themselves are left alone."""
+        if self._ui24 is not None:
+            self._ui24.set_mic_slots(slots)
 
     def _open_capture(self, device):
         """A Ui24 consumer is already handle-shaped (see ui24_audio._Consumer) and is handed
@@ -4575,7 +4605,7 @@ TM_SERIES = (
     # running" is a first-class number here, not housekeeping.
     "cpu_metrics", "cpu_diagwrite", "cpu_drift", "cpu_wkwatch", "cpu_stripwatch",
     "cpu_bulbdelay", "cpu_idlereassert", "cpu_pulsedelay", "cpu_auto", "cpu_tapchase",
-    "cpu_sigmon", "cpu_diagsample", "cpu_monitor", "cpu_http", "cpu_vox",
+    "cpu_sigmon", "cpu_diagsample", "cpu_monitor", "cpu_http", "cpu_mic",
     # proc_cpu_pct minus every attributed bucket: what is still unaccounted for. A residual
     # series is the only guard against an attribution table that quietly stops adding up.
     "cpu_unattributed",
@@ -4782,7 +4812,7 @@ def _loop_cpu_delta(prev, now, name):
 _CPU_BUCKETS_IN_PROC = (
     "scene", "pulse", "roll", "metrics", "diagwrite", "drift", "wkwatch", "stripwatch",
     "bulbdelay", "idlereassert", "pulsedelay", "auto", "tapchase", "sigmon", "diagsample",
-    "monitor", "vox",
+    "monitor", "mic",
     # Not a loop: the thread-per-request HTTP server (see ThreadingHTTPServerImpl). It belongs
     # here anyway — it is real CPU in this process competing for the same GIL as the render
     # loop, and leaving it out is what made cpu_unattributed sit at ~5% unexplained.
@@ -5379,7 +5409,7 @@ def _metrics_sampler(engine):
                 "cpu_diagsample": _loop_pct("diagsample"),
                 "cpu_monitor": _loop_pct("monitor"),
                 "cpu_http": _loop_pct("http"),
-                "cpu_vox": _loop_pct("vox"),
+                "cpu_mic": _loop_pct("mic"),
                 # `flush` is added back in ONLY when the workers are off. The exclusion in
                 # _CPU_BUCKETS_IN_PROC is right when they are running (cpu_flush is then the
                 # workers' own CPU, off this process's clock, and subtracting it would drive the
@@ -7421,23 +7451,22 @@ class SceneEngine:
         # pins them to full brightness (hue preserved) so they spotlight whatever the
         # scene is painting, without dimming/strobing/going off with the rest.
         self._highlight = set()
-        # device index -> [vox slot, ...]. Inverted from settings.ui24's {channel: [devices]} at
-        # load time, because the question asked on every light write is "which singers own THIS
+        # device index -> [mic slot, ...]. Inverted from settings.ui24's mic_lights slot list at
+        # load time, because the question asked on every light write is "which mics own THIS
         # device" and answering that from the settings shape would be a scan per light per frame.
-        self._vox_lights = {}
-        self._vox_held = set()     # devices currently held BY A SINGER
+        self._mic_lights = {}
+        self._mic_held = set()     # devices currently held BY A LIVE MIC PAST ITS THRESHOLD
         self._ui_highlight = []    # the operator's own touch-hold, kept so the two can be unioned
-        self._vox_stop = threading.Event()
-        # The mapping as CONFIGURED (channel -> devices), kept beside the inverted lookup table.
-        # The UI assigns by channel and the render path asks by device; publishing only the
-        # inverted form would make the picker reconstruct the operator's own input, which is how
-        # a UI and a server start disagreeing about what was set.
-        self._vox_lights_cfg = {}
-        self._vox_channels = []
-        # Master switch for the singer overlay. Separate from "has anyone been assigned a light":
-        # an operator needs to be able to kill the effect mid-set without losing the assignment
-        # work, and get it back with one tap.
-        self.vox_enabled = True
+        self._mic_stop = threading.Event()
+        # The mapping as CONFIGURED -- one entry per slot: {"channel", "threshold", "lights"}.
+        # The UI assigns by slot and the render path asks by device; publishing only the inverted
+        # form would make the picker reconstruct the operator's own input, which is how a UI and
+        # a server start disagreeing about what was set.
+        self._mic_lights_cfg = []
+        # Master switch for the mic-light overlay. Separate from "has anyone been assigned a
+        # light": an operator needs to be able to kill the effect mid-set without losing the
+        # assignment work, and get it back with one tap.
+        self.mic_light_enabled = True
         self._tm_hold = None       # open HOLD timeline interval, if any (see _tm_track_hold)
         self._tm_hold_peak = 0
         self._tm_hold_changes = 0
@@ -7646,8 +7675,8 @@ class SceneEngine:
         self._delay_flush_thread = threading.Thread(target=self._bulb_delay_flush_loop, daemon=True)
         self._delay_flush_thread.start()
         self._idle_reassert_stop = threading.Event()
-        self._vox_thread = threading.Thread(target=self._vox_loop, daemon=True)
-        self._vox_thread.start()
+        self._mic_thread = threading.Thread(target=self._mic_light_loop, daemon=True)
+        self._mic_thread.start()
         self._idle_reassert_thread = threading.Thread(target=self._idle_reassert_loop, daemon=True)
         self._idle_reassert_thread.start()
         # Beat Light rides that same delay line on strips — see _set_pulse_blend. Blend/cap
@@ -13148,17 +13177,17 @@ class SceneEngine:
                 self._tapchase_wake.clear()
 
     def _apply_highlight_union(self):
-        """Hold whatever the operator is touching PLUS whatever the singers are holding.
+        """Hold whatever the operator is touching PLUS whatever a live mic is holding.
 
         Both sources have to go through one call because set_highlight owns the whole held set —
         if each wrote it directly, the next /highlight poll from the iPad would erase the
-        singers' lights, and a singer's gate closing would drop a finger-held light."""
-        self.set_highlight(sorted(set(self._ui_highlight) | self._vox_held))
+        mic-lit devices, and a mic's gate closing would drop a finger-held light."""
+        self.set_highlight(sorted(set(self._ui_highlight) | self._mic_held))
 
-    def _vox_loop(self):
-        """Turn "this singer is above the gate" into "these lights are held".
+    def _mic_light_loop(self):
+        """Turn "this mic is above its threshold" into "these lights are held".
 
-        The singer effect IS the hold, deliberately: holding a bulb already gives it the warm
+        The mic-light effect IS the hold, deliberately: holding a bulb already gives it the warm
         white spotlight and holding a strip already fires its rollout comet, and those are
         exactly what was asked for. Reimplementing either as a colour overlay meant matching them
         by hand — and the first attempt got it wrong in both directions at once, painting bulbs
@@ -13168,39 +13197,40 @@ class SceneEngine:
         Polls fast (the brief is "like an auto-mute") but only CALLS set_highlight when the held
         set actually changes — that call pushes changed lights immediately, so running it every
         tick would be a full stage write at 100Hz."""
-        while not self._vox_stop.is_set():
+        while not self._mic_stop.is_set():
             try:
-                if self.vox_enabled and self._vox_lights:
-                    env = self.audio_tempo.vox_env
-                    want = {dev for dev, slots in self._vox_lights.items()
+                if self.mic_light_enabled and self._mic_lights:
+                    env = self.audio_tempo.mic_env
+                    want = {dev for dev, slots in self._mic_lights.items()
                             if any(0 <= sl < len(env) and env[sl] > 0.0 for sl in slots)}
                 else:
                     want = set()
-                if want != self._vox_held:
-                    self._vox_held = want
+                if want != self._mic_held:
+                    self._mic_held = want
                     self._apply_highlight_union()
             except Exception:
                 pass
-            _loop_cpu("vox")
-            self._vox_stop.wait(0.01)
+            _loop_cpu("mic")
+            self._mic_stop.wait(0.01)
 
-    def set_vox_lights(self, mapping, vox_channels):
-        """Rebuild the device -> vox-slot table from a {channel: [device indices]} mapping.
+    def set_mic_lights(self, slots_cfg):
+        """Rebuild the device -> mic-slot table from a list of up to 4 {channel, threshold,
+        lights} dicts (one per slot, positionally).
 
-        A channel with nobody assigned simply does not appear in the table — that is the "no main
-        singer on that mic tonight" case, and it costs nothing and lights nothing."""
-        self._vox_channels = [int(c) for c in (vox_channels or [])]
-        slot_of = {int(c): i for i, c in enumerate(vox_channels or [])}
+        A slot with nobody assigned simply owns no devices — that is the "no instrument on that
+        input tonight" case, and it costs nothing and lights nothing."""
         table = {}
-        for ch, devs in (mapping or {}).items():
-            slot = slot_of.get(int(ch))
-            if slot is None:
-                continue
-            for d in devs or []:
-                table.setdefault(int(d), []).append(slot)
-        self._vox_lights = table
-        self._vox_lights_cfg = {str(int(ch)): [int(d) for d in (devs or [])]
-                                for ch, devs in (mapping or {}).items()}
+        cfg = []
+        for i, s in enumerate((slots_cfg or [])[:8]):
+            ch = s.get("channel")
+            thresh = float(s.get("threshold", 5000.0))
+            lights = [int(d) for d in (s.get("lights") or [])]
+            cfg.append({"channel": int(ch) if ch is not None else None,
+                       "threshold": thresh, "lights": lights})
+            for d in lights:
+                table.setdefault(d, []).append(i)
+        self._mic_lights = table
+        self._mic_lights_cfg = cfg
         return table
 
     def _set_light(self, index, r, g, b, on=True, force=False):
@@ -18095,15 +18125,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # (see SceneEngine.STRIP_FLUSH_HZ_MIN). Published so "the strips look
                     # chunky" can be checked against the dial before anything is profiled.
                     "strip_flush_hz": round(engine.strip_flush_hz, 1),
-                    # Live singer presence, 0..1 per configured vocal channel, and who they light.
+                    # Live mic-light presence, 0..1 per configured slot, and who they light.
                     # All zeros with no multichannel source attached.
-                    "vox_env": [round(v, 3) for v in engine.audio_tempo.vox_env],
-                    "vox_level_raw": [int(v) for v in engine.audio_tempo.vox_level_raw],
-                    "vox_gate": int(engine.audio_tempo.vox_gate),
-                    "vox_channels": engine._vox_channels,
-                    "vox_lights": {str(k): v for k, v in engine._vox_lights.items()},
-                    "vox_lights_by_channel": engine._vox_lights_cfg,
-                    "vox_enabled": engine.vox_enabled,
+                    "mic_env": [round(v, 3) for v in engine.audio_tempo.mic_env],
+                    "mic_level_raw": [int(v) for v in engine.audio_tempo.mic_level_raw],
+                    "mic_threshold": [int(v) for v in engine.audio_tempo.mic_threshold],
+                    "mic_lights": {str(k): v for k, v in engine._mic_lights.items()},
+                    "mic_lights_cfg": engine._mic_lights_cfg,
+                    "mic_light_enabled": engine.mic_light_enabled,
+                    # Live peak of every desk input channel, for the mic-light picker's meters.
+                    "channel_levels": [int(v) for v in engine.audio_tempo.channel_levels],
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.
                     "strip_recipes": engine.strip_recipes_enabled,
@@ -18584,35 +18615,35 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "strip_recipes": recipes,
                             "beat_edge_snap": snap,
                             "strip_flush_hz": round(sflush, 1)})
-            elif self.path == "/vox":
-                # Assign lights to singers. Deliberately a plain endpoint for now: folding this
-                # into the mapping UI waits until remapping is discussed, and a prototype needs
-                # to be re-aimed at a different bulb in one command, not a restart.
+            elif self.path == "/mic_lights":
+                # Assign lights to any instrument's mic/line input, up to 4 slots. Deliberately a
+                # plain endpoint for now: folding this into the mapping UI waits until remapping
+                # is discussed, and a live rig needs to be re-aimed at a different bulb (or a
+                # different CHANNEL, or a different THRESHOLD) in one command, not a restart.
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
                 _s = load_settings()
                 _cfg = dict(_s.get("ui24", {}) or {})
                 if "on" in body:
-                    engine.vox_enabled = bool(body.get("on"))
-                    _cfg["vox_enabled"] = engine.vox_enabled
-                if "lights" in body:
-                    _cfg["vox_lights"] = {str(k): list(v or [])
-                                          for k, v in (body.get("lights") or {}).items()}
-                for _k in ("enabled", "device", "beat_channels", "beat_mode", "vox_channels",
-                           "vox_open_db", "vox_close_db", "vox_ref_db", "vox_hold_s",
-                           "vox_release_s"):
-                    if _k in body:
-                        _cfg[_k] = body[_k]
+                    engine.mic_light_enabled = bool(body.get("on"))
+                    _cfg["mic_light_enabled"] = engine.mic_light_enabled
+                if "slots" in body:
+                    slots = [{"channel": s.get("channel"),
+                             "threshold": float(s.get("threshold", 5000.0)),
+                             "lights": [int(d) for d in (s.get("lights") or [])]}
+                            for s in (body.get("slots") or [])][:8]
+                    _cfg["mic_lights"] = slots
+                    table = engine.set_mic_lights(slots)
+                    # Channel/threshold reach the LIVE capture child immediately (see
+                    # AudioTempoDetector.set_mic_slots) -- only light assignment is local to this
+                    # process, so a re-aimed mic or a moved threshold line take effect the instant
+                    # they are set, mid-show, with no restart.
+                    engine.audio_tempo.set_mic_slots(
+                        [{"channel": s["channel"], "threshold": s["threshold"]} for s in slots])
                 save_settings_keys(ui24=_cfg)
-                table = engine.set_vox_lights(_cfg.get("vox_lights", {}),
-                                              _cfg.get("vox_channels", [21, 22, 23, 24]))
-                # Channel/threshold changes only reach the capture child when it is (re)started,
-                # because that is where the config is handed over — say so rather than let a
-                # silent no-op look like a bug.
-                self._json({"ui24": _cfg, "vox_enabled": engine.vox_enabled,
-                            "device_to_vox_slots": {str(k): v for k, v in table.items()},
-                            "note": "light assignment applies immediately; channel and threshold "
-                                    "changes need an engine restart to reach the capture child"})
+                self._json({"ui24": _cfg, "mic_light_enabled": engine.mic_light_enabled,
+                            "device_to_mic_slots": {str(k): v for k, v
+                                                    in engine._mic_lights.items()}})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -19123,12 +19154,12 @@ def main():
         if "grid_cols" in settings:
             engine.grid_cols = max(0, int(settings.get("grid_cols", 0)))
         # Restore each strip's persisted traveling-light direction (keyed by stage index).
-        # Which lights belong to which singer. Lives under the same ui24 key as the channel
-        # numbers it refers to, so a re-patch at the desk moves both together.
+        # Which lights are mic-lit, by whom, and past what threshold -- lives under the same
+        # ui24 key as the channel numbers it refers to, so a re-patch at the desk moves them all
+        # together.
         _ui24 = settings.get("ui24", {}) or {}
-        engine.vox_enabled = bool(_ui24.get("vox_enabled", True))
-        engine.set_vox_lights(_ui24.get("vox_lights", {}),
-                              _ui24.get("vox_channels", [21, 22, 23, 24]))
+        engine.mic_light_enabled = bool(_ui24.get("mic_light_enabled", True))
+        engine.set_mic_lights(_ui24.get("mic_lights", []))
         if isinstance(settings.get("strip_dir"), dict):
             engine._strip_dir = {int(k): (1 if int(v) >= 0 else -1)
                                  for k, v in settings["strip_dir"].items()}

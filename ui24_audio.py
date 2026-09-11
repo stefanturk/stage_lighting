@@ -140,7 +140,7 @@ class _Consumer:
             self._closed = True
 
 
-class _VoxGate:
+class _MicGate:
     """Per-channel presence: OPEN or SHUT, not a VU meter.
 
     The brief settled on binary -- "100% white when the threshold is crossed" -- so the output is
@@ -196,31 +196,54 @@ class _VoxGate:
         return self.value
 
 
+MIC_SLOTS = 4     # "up to 4 instruments could have this light configured (for now, maybe more
+                  # later)" -- the shared-memory array is sized 8 wide for headroom, but the
+                  # settings shape, the gates and the UI all agree on 4 today.
+
+
+def _parse_mic_slots(cfg):
+    """{"mic_lights": [{"channel": 21, "threshold": 5000}, ...]} -> MIC_SLOTS dicts, padded/
+    truncated to exactly MIC_SLOTS entries so every list downstream can be indexed positionally
+    by slot without a bounds check. A slot with no channel is real config (nobody assigned to
+    it), not an error -- it just never lights anything."""
+    raw = cfg.get("mic_lights") or []
+    out = []
+    for i in range(MIC_SLOTS):
+        d = raw[i] if i < len(raw) else {}
+        if not isinstance(d, dict):
+            d = {}
+        ch = d.get("channel")
+        out.append({"channel": int(ch) if ch is not None else None,
+                    "threshold": float(d.get("threshold", 5000.0))})
+    return out
+
+
 class Ui24Source:
-    """One input stream, fanned out to beat consumers and vocal gates."""
+    """One input stream, fanned out to beat consumers and mic-light gates."""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.device = cfg.get("device") or "Ui24"
         self.beat_channels = [int(c) for c in cfg.get("beat_channels", [25, 26])]
         self.beat_mode = cfg.get("beat_mode", "split")
-        self.vox_channels = [int(c) for c in cfg.get("vox_channels", [21, 22, 23, 24])]
+        self.mic_slots = _parse_mic_slots(cfg)
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
         self._gates = [
-            _VoxGate(hold_s=float(cfg.get("vox_hold_s", 0.35)),
-                     release_s=float(cfg.get("vox_release_s", 0.45)))
-            for _ in self.vox_channels]
-        # Where the open threshold comes from. Set by the capture worker to hand over the SAME
-        # gate the kick and snare meters are drawn against, so the vocal rows cannot drift onto a
-        # different scale from the two rows directly above them. Falls back to a fixed level only
-        # when nothing supplies one.
-        self.gate_provider = None
-        self.vox = [0.0] * len(self.vox_channels)
-        self.vox_raw = [0.0] * len(self.vox_channels)
+            _MicGate(hold_s=float(cfg.get("mic_hold_s", 0.35)),
+                     release_s=float(cfg.get("mic_release_s", 0.45)))
+            for _ in range(MIC_SLOTS)]
+        self.mic = [0.0] * MIC_SLOTS
+        self.mic_raw = [0.0] * MIC_SLOTS
         # Set by the capture worker to publish into shared memory; left None when this source is
         # driven standalone (the tuning harness), so the module stays usable without the engine.
-        self.on_vox = None
+        self.on_mic = None
+        # Peak level of EVERY input channel the stream offers, published every block regardless
+        # of what is currently assigned -- this is what lets the config UI show a live meter next
+        # to a channel BEFORE it is chosen, so picking the right one is "watch which bar moves",
+        # not trial and error against a running show.
+        self.channel_levels = []
+        self.on_levels = None
         self.error = None
         self._stream = None
         self._thread = None
@@ -228,22 +251,17 @@ class Ui24Source:
         self._np = None
         self._taps = None
         self._tail = None
+        self._lock = threading.Lock()   # guards self.mic_slots against a live re-config
 
-    @property
-    def vox_gate_raw(self):
-        """Open threshold in raw int16 units -- one number for every vocal channel, matching how
-        kick and snare share a single gate tick rather than each carrying their own."""
-        return self._gates[0].open_raw if self._gates else 0.0
+    def set_mic_slots(self, slots):
+        """Live re-point of channel/threshold, applied without reopening the stream.
 
-    def _open_threshold(self):
-        if self.gate_provider is not None:
-            try:
-                g = float(self.gate_provider())
-                if g > 0:
-                    return g
-            except Exception:
-                pass
-        return float(self.cfg.get("vox_gate_raw", 5000.0))
+        Called from the capture child's command thread (see stage_lighting.py's "mic_cfg"
+        command) so an operator can re-aim a mic light mid-show. Deliberately does NOT touch
+        self._gates -- swapping in fresh _MicGate objects would drop a light that happens to be
+        mid-hold at the instant of the edit, which would read as a glitch."""
+        with self._lock:
+            self.mic_slots = slots
 
     # -- lifecycle ------------------------------------------------------------
     def open(self):
@@ -252,10 +270,13 @@ class Ui24Source:
         self._np = np
 
         idx, info = _find_device(sd, self.device)
-        need = max(self.beat_channels + self.vox_channels)
+        mic_channels = [s["channel"] for s in self.mic_slots if s["channel"] is not None]
+        need = max(self.beat_channels + mic_channels) if mic_channels else max(self.beat_channels)
         if info["max_input_channels"] < need:
             raise RuntimeError("%s offers %d input channels, need at least %d"
                                % (info["name"], info["max_input_channels"], need))
+        self._n_channels = info["max_input_channels"]
+        self.channel_levels = [0.0] * self._n_channels
         self._taps = _lowpass_taps(np)
         # Filter state per decimated feed, so block boundaries do not produce a click that the
         # onset detector would happily report as a drum hit.
@@ -312,17 +333,29 @@ class Ui24Source:
     def _process(self, np, data):
         now = time.monotonic()
 
-        # Vocals first: this is the latency-critical half, and it is cheap -- one peak per
+        # Every channel's peak, published unconditionally -- cheap (one vectorised max over the
+        # block) and it is what lets the config UI show a live meter for a channel that is not
+        # assigned to anything yet, so picking the right one is "watch which bar moves".
+        self.channel_levels = (np.abs(data).max(axis=0) * 32767.0).tolist()
+        if self.on_levels is not None:
+            self.on_levels(self.channel_levels)
+
+        # Mic lights next: this is the latency-critical half, and it is cheap -- one peak per
         # channel off the raw block, no filtering and no decimation. A presence gate needs to
         # know "is there a voice", which peak answers immediately; fidelity buys it nothing.
-        open_raw = self._open_threshold()
-        for i, ch in enumerate(self.vox_channels):
-            col = data[:, ch - 1]
-            peak_raw = float(np.abs(col).max()) * 32767.0
-            self.vox[i] = self._gates[i].update(peak_raw, now, open_raw)
-            self.vox_raw[i] = self._gates[i].level_raw
-        if self.on_vox is not None:
-            self.on_vox(self.vox, self.vox_raw)
+        with self._lock:
+            slots = self.mic_slots
+        for i, slot in enumerate(slots):
+            ch = slot["channel"]
+            if ch is None:
+                self.mic[i] = 0.0
+                self.mic_raw[i] = 0.0
+                continue
+            peak_raw = self.channel_levels[ch - 1] if ch - 1 < len(self.channel_levels) else 0.0
+            self.mic[i] = self._gates[i].update(peak_raw, now, slot["threshold"])
+            self.mic_raw[i] = self._gates[i].level_raw
+        if self.on_mic is not None:
+            self.on_mic(self.mic, self.mic_raw)
 
         if self.beat_mode == "split" and len(self.beat_channels) >= 2:
             feeds = (("kick", self.kick, data[:, self.beat_channels[0] - 1]),

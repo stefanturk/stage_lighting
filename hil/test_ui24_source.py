@@ -47,9 +47,9 @@ def main():
           u.OUTPUT_RATE == 16000 and u.BLOCK_FRAMES % u.DECIM == 0,
           "%dHz, %d frames/block divides by %d" % (u.OUTPUT_RATE, u.BLOCK_FRAMES, u.DECIM))
 
-    print("the vocal gate is an auto-mute: open or shut, never part-way")
-    GATE = 5000.0                       # the same number the kick and snare rows are drawn against
-    g = u._VoxGate(hold_s=0.35, release_s=0.45)
+    print("a mic-light gate is an auto-mute: open or shut, never part-way")
+    GATE = 5000.0                       # a slot's own configured threshold
+    g = u._MicGate(hold_s=0.35, release_s=0.45)
     dt = u.BLOCK_FRAMES / float(u.CAPTURE_RATE)
     t = 0.0
 
@@ -135,6 +135,25 @@ def main():
     # detector take its EXISTING single-dongle fallback and derive the snare from the kick
     # buffer -- the mixed case needs no new detection code because of this.
     check("mixed mode offers none, so the detector uses its own fallback", mixed.snare is None)
+
+    print("mic lights are generic slots, not a fixed vocal block")
+    # Any instrument, any channel, its own threshold -- "make it generic" means slot 0 need not
+    # be channel 21 any more, and a slot with no channel assigned must do nothing rather than
+    # error (the "no instrument on that input tonight" case).
+    src = u.Ui24Source({"mic_lights": [{"channel": 7, "threshold": 3000}, {"channel": 21}]})
+    check("exactly MIC_SLOTS slots exist regardless of how many were configured",
+          len(src.mic_slots) == u.MIC_SLOTS, "%d slots" % len(src.mic_slots))
+    check("a configured slot keeps its own channel and threshold",
+          src.mic_slots[0] == {"channel": 7, "threshold": 3000.0})
+    check("an unconfigured slot has no channel and a sane default threshold",
+          src.mic_slots[1]["channel"] == 21 and src.mic_slots[2]["channel"] is None)
+
+    print("re-pointing a slot live does not reset its gate mid-hold")
+    src._gates[0].value = 1.0            # simulate: slot 0 is mid-hold on the old channel
+    src.set_mic_slots([{"channel": 99, "threshold": 1000.0}] + src.mic_slots[1:])
+    check("the channel/threshold changed", src.mic_slots[0]["channel"] == 99)
+    check("but the gate object -- and its hold state -- was left alone",
+          src._gates[0].value == 1.0, "re-pointing must not glitch a light that is mid-hold")
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
