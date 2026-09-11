@@ -5288,6 +5288,23 @@ def _lan_iface():
             return src, brd, src.rsplit('.', 1)[0] + '.'
     except Exception:
         pass
+    # macOS fallback, the same one _iface_broadcasts already carries. Without it, running
+    # off-router leaves `lan` None, and allowed_prefixes then collapses to bridge_prefixes
+    # alone — so discovery REJECTS every responder on the actual stage LAN and the rig comes
+    # up empty. Measured 2026-09-10 driving the rig from a Mac. The tempting workaround is to
+    # add the LAN's own prefix to bridge_prefixes, and it is a trap: the strip watchdog re-arms
+    # anything matching a bridge prefix every BRIDGE_RAZER_REARM_S, and a redundant razer-ON
+    # makes an H61D3 rope visibly blink — the rig flashed every 10s until this was fixed
+    # properly. Set settings.lan_iface (e.g. "en0") to point this at the right interface.
+    try:
+        out = subprocess.check_output(['ifconfig', name], universal_newlines=True,
+                                      stderr=subprocess.DEVNULL)
+        m = re.search(r'inet (\d+\.\d+\.\d+\.\d+).*broadcast (\d+\.\d+\.\d+\.\d+)', out)
+        if m:
+            src, brd = m.group(1), m.group(2)
+            return src, brd, src.rsplit('.', 1)[0] + '.'
+    except Exception:
+        pass
     return None
 
 def _bridge_iface_prefixes(name=None):
@@ -18760,7 +18777,16 @@ def main():
             # live discovery against IPs that cannot reply. Everything else stays live.
             if engine._simulated or engine._sim_devices:
                 return False
-            discovered = discover_govee(timeout=3.0)
+            # Unicast the saved map as well as broadcasting. A light that is KNOWN but cannot
+            # hear a broadcast — anything across the bridge, on its own subnet — otherwise comes
+            # back from the scan with no SKU at all, and an unknown SKU falls through to the
+            # 1-segment bulb default. Caught 2026-09-10 driving the rig off-router: the bridged
+            # 15-segment strip was typed as a single bulb and the stage rendered 45 segments
+            # instead of 60, silently and with an empty `offline` list. The hint costs one UDP
+            # packet per mapped IP and is how every other discovery call in this file already
+            # probes known lights (see the strip watchdog at :9396, rescan at :16803).
+            discovered = discover_govee(
+                timeout=3.0, hint_ips=[ip for ip in saved_map if ip is not None])
             if not discovered:
                 return False
             mapped_ips = [ip for ip in saved_map if ip is not None]
