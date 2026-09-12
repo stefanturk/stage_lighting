@@ -82,6 +82,10 @@ class _Consumer:
         self._closed = False
         self.dropped_bytes = 0
 
+    @property
+    def closed(self):
+        return self._closed
+
     # -- the ossaudiodev shape ------------------------------------------------
     def fileno(self):
         return self._r
@@ -278,6 +282,18 @@ class Ui24Source:
         self._thread.start()
         return self
 
+    @property
+    def feeds_closed(self):
+        """True once either beat feed's pipe has been closed.
+
+        A capture loop closes its own handle on the way out -- that is correct for /dev/dsp,
+        where the next pass just opens the path again, but a _Consumer cannot be reopened: the
+        pipe is gone and only a new Ui24Source can make another one. Without this the caller
+        hands the SAME closed pipe back forever and both loops spin on EBADF, which is exactly
+        what the 60s silence self-heal did to a live desk on 2026-09-12. The reader thread is
+        still perfectly healthy at that point, so .error says nothing about it."""
+        return any(c is not None and c.closed for c in (self.kick, self.snare))
+
     def close(self):
         self._stop.set()
         if self._thread is not None:
@@ -367,12 +383,39 @@ class Ui24Source:
             consumer._push(clipped.tobytes())
 
 
-def _find_device(sd, name_hint):
-    """Input device whose name contains `name_hint`, else the default input."""
-    hint = (name_hint or "").lower()
+def _scan_devices(sd, hint):
     for idx, info in enumerate(sd.query_devices()):
         if info["max_input_channels"] > 0 and hint and hint in info["name"].lower():
             return idx, info
+    return None
+
+
+def _find_device(sd, name_hint):
+    """Input device whose name contains `name_hint`, else the default input.
+
+    Rescans once through a PortAudio restart if the hint matches nothing. PortAudio enumerates
+    the audio devices ONCE, when it initialises, and query_devices() then keeps handing back that
+    same snapshot for the life of the process -- so a desk plugged in after the capture child
+    started is invisible to it forever, no matter how often the caller retries. Measured live
+    2026-09-12: the child retried every 5s for 13 minutes, matched nothing each time, and fell
+    back to the built-in microphone ("MacBook Pro Microphone offers 1 input channel, need at
+    least 22"). That is the real reason replugging the USB used to need a restart; the retry
+    added in 602b98c was necessary but on its own could only rescan a stale list.
+
+    Only on a miss, and only with a hint: terminating PortAudio is not free, and a rig that
+    found its desk on the first pass must never pay for it.
+    """
+    hint = (name_hint or "").lower()
+    found = _scan_devices(sd, hint)
+    if found is None and hint:
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception:
+            pass          # a refusal here just leaves the old list; the caller retries anyway
+        found = _scan_devices(sd, hint)
+    if found is not None:
+        return found
     idx = sd.default.device[0]
     return idx, sd.query_devices(idx)
 

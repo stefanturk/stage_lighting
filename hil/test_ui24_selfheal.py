@@ -49,6 +49,7 @@ class _FakeSrc(object):
         self.serial = _FakeSrc.opened
         self.error = None
         self.closed = False
+        self.feeds_closed = False
         self.on_vox = None
         self.vox_gate_raw = 260.0
         self.beat_channels, self.beat_mode, self.vox_channels = [9, 10], "split", [21]
@@ -162,6 +163,21 @@ def main():
     check("...and a later good block clears it", live.error is None,
           "latched .error would kill every source 3s after its first blip")
     check("...and the loop kept processing", len(seen) >= 3, "%d blocks" % len(seen))
+
+    print("a closed beat feed is rebuilt even though the source looks healthy")
+    # The trap this covers: the reader thread is fine and .error is None, so every health signal
+    # says "working" while both capture loops spin on a closed pipe. Seen live 2026-09-12 after
+    # the 60s silence self-heal closed the consumer on a desk that was playing the whole time.
+    _FakeSrc.opened = 0
+    d = _detector()
+    src = d._ui24_source()
+    src.feeds_closed = True
+    rebuilt = d._ui24_source()
+    check("a closed feed rebuilds despite error being None", rebuilt is not src and rebuilt is not None,
+          "%d opens" % _FakeSrc.opened)
+    check("...with no grace period at all", _FakeSrc.opened == 2,
+          "a pipe never comes back, unlike a read error")
+    check("...and the old source is closed", src.closed)
 
     print("PASS" if not FAILED else "FAIL: %s" % ", ".join(FAILED))
     return 0 if not FAILED else 1

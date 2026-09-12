@@ -2789,22 +2789,37 @@ class _AudioCaptureWorker:
         .error on any successful block, so a hiccup never reaches this branch."""
         now = time.monotonic()
         if self._ui24 is not None:
-            if self._ui24.error is None:
+            # A closed beat feed is terminal and gets no grace period: unlike a read error, a
+            # pipe does not come back. The capture loops close their own handle on the way out
+            # (right for /dev/dsp, which reopens by path; fatal for a _Consumer, which cannot),
+            # so ANY exit from a capture loop -- including the routine 60s silence self-heal --
+            # leaves this source handing back a dead fd forever if it is not rebuilt here.
+            if self._ui24.feeds_closed:
+                _diag_record("AUDIO-HEAL", "ui24 beat feed closed, rebuilding source")
+                try:
+                    self._ui24.close()
+                except Exception:
+                    pass
+                self._ui24 = None
+                self._ui24_error_since = None
+                self._ui24_next_try = 0.0   # fall straight through to the reopen below
+            elif self._ui24.error is None:
                 self._ui24_error_since = None
                 return self._ui24
-            if self._ui24_error_since is None:
+            elif self._ui24_error_since is None:
                 self._ui24_error_since = now
                 return self._ui24   # first sighting of the error -- start the grace clock
-            if now - self._ui24_error_since < AUDIO_UI24_DEAD_S:
+            elif now - self._ui24_error_since < AUDIO_UI24_DEAD_S:
                 return self._ui24   # still inside the grace window -- may yet recover on its own
-            _diag_record("AUDIO-HEAL", "ui24 source dead (%s), rebuilding" % self._ui24.error)
-            try:
-                self._ui24.close()
-            except Exception:
-                pass
-            self._ui24 = None
-            self._ui24_error_since = None
-            self._ui24_next_try = 0.0   # rebuild now, not after another cooldown
+            else:
+                _diag_record("AUDIO-HEAL", "ui24 source dead (%s), rebuilding" % self._ui24.error)
+                try:
+                    self._ui24.close()
+                except Exception:
+                    pass
+                self._ui24 = None
+                self._ui24_error_since = None
+                self._ui24_next_try = 0.0   # rebuild now, not after another cooldown
         if now < self._ui24_next_try:
             return None
         self._ui24_next_try = now + AUDIO_UI24_RETRY_S
