@@ -7619,6 +7619,8 @@ class SceneEngine:
         self._ui_highlight = set() # devices the operator is pressing, tracked separately so the
                                    # two sources can be unioned -- see _apply_highlight_union
         self._mic_stop = threading.Event()
+        self._mic_wake = threading.Event()   # set when the config changes, so parking the loop
+                                             # (below) never delays arming it
         self._tm_hold = None       # open HOLD timeline interval, if any (see _tm_track_hold)
         self._tm_hold_peak = 0
         self._tm_hold_changes = 0
@@ -13405,9 +13407,10 @@ class SceneEngine:
         set actually changes — that call pushes changed lights immediately, so running it every
         tick would be a full stage write at 100Hz."""
         while not self._mic_stop.is_set():
+            armed = (self.mic_light_enabled and self._mic_lights
+                     and self.mic_light_mode == "hold")
             try:
-                if (self.mic_light_enabled and self._mic_lights
-                        and self.mic_light_mode == "hold"):
+                if armed:
                     env = self.audio_tempo.mic_env
                     want = {dev for dev, slots in self._mic_lights.items()
                             if any(0 <= sl < len(env) and env[sl] > 0.0 for sl in slots)}
@@ -13419,7 +13422,13 @@ class SceneEngine:
             except Exception:
                 pass
             _loop_cpu("mic")
-            self._mic_stop.wait(0.01)
+            # Park when there is nothing to watch. A rig with no mic light configured — or with
+            # the feature off, or in fade mode where the render path handles it — has no reason
+            # to wake 100x/second, and an idle loop doing exactly that already cost this box
+            # most of a core once (tapchase and pulsedelay, 2026-09-09). set_mic_lights and the
+            # mode/enable switches set the event, so arming it is still immediate.
+            self._mic_wake.wait(MIC_POLL_S if armed else MIC_IDLE_POLL_S)
+            self._mic_wake.clear()
 
     def set_mic_lights(self, slots_cfg):
         """Rebuild the device -> mic-slot table from a list of up to 4 {channel, threshold,
@@ -13440,6 +13449,7 @@ class SceneEngine:
         self._mic_lights = table
         self._mic_lights_cfg = cfg
         self._mic_cache = None
+        self._mic_wake.set()      # a loop parked at the idle rate must pick this up at once
         return table
 
     def _set_light(self, index, r, g, b, on=True, force=False):
@@ -17972,6 +17982,10 @@ class SceneEngine:
 # a core respectively, at idle, forever. See [[render-loop-measured-2026-09-09]] for why a bare
 # wake is expensive here: on this CPU the GIL handoff, not the loop body, is the cost.
 TAPCHASE_IDLE_POLL_S = 0.5
+MIC_POLL_S = 0.01        # armed: the brief is "like an auto-mute", and 10ms is the fastest a
+                         # light can honestly be told about an 8ms capture block.
+MIC_IDLE_POLL_S = 0.5    # parked: nothing is configured, so this is only a backstop in case a
+                         # wake is ever missed. See _mic_light_loop.
 PULSE_QUEUE_IDLE_POLL_S = 0.5
 
 STATE_CACHE_S = 0.1    # cap /state's recomputation rate to ~10Hz. The iPad polls at ~30Hz
@@ -18866,9 +18880,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if "on" in body:
                     engine.mic_light_enabled = bool(body.get("on"))
                     _cfg["mic_light_enabled"] = engine.mic_light_enabled
+                    engine._mic_wake.set()      # arming must not wait out the idle poll
                 if "mode" in body:
                     engine.mic_light_mode = ("fade" if body.get("mode") == "fade" else "hold")
                     _cfg["mic_light_mode"] = engine.mic_light_mode
+                    engine._mic_wake.set()
                 _mic_live = False
                 if "slots" in body:
                     slots = [{"channel": (int(sl["channel"])

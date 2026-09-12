@@ -13,6 +13,7 @@ None of this needs the desk plugged in.
 """
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -221,6 +222,7 @@ def main():
     print("the engine inverts slots to a per-device lookup the render path can use")
     eng = sl.SceneEngine.__new__(sl.SceneEngine)
     eng._mic_cache = None
+    eng._mic_wake = threading.Event()
     table = sl.SceneEngine.set_mic_lights(eng, [
         {"channel": 21, "threshold": 25.0, "lights": [0, 6]},
         {"channel": 9, "threshold": 3000.0, "lights": [6, 7]}])
@@ -248,6 +250,50 @@ def main():
     check("the mic releasing does not drop the operator's", pushed[-1] == [3], "%s" % pushed[-1])
     sl.SceneEngine.set_ui_highlight(eng2, [])
     check("and letting go releases everything", pushed[-1] == [])
+
+    print("the poll loop parks when there is nothing to watch")
+    # An idle loop waking 100x/second cost this box most of a core once already (tapchase and
+    # pulsedelay, 2026-09-09). A rig with no mic light configured must not pay for the feature.
+    eng3 = sl.SceneEngine.__new__(sl.SceneEngine)
+    eng3._mic_stop = threading.Event()
+    eng3._mic_wake = threading.Event()
+    eng3._mic_held = set()
+    eng3._mic_lights = {}
+    eng3._mic_cache = None
+    eng3.mic_light_enabled = True
+    eng3.mic_light_mode = "hold"
+    eng3.audio_tempo = type("T", (), {"mic_env": [0.0] * 8})()
+    eng3._apply_highlight_union = lambda: None
+    waits = []
+    eng3._mic_wake.wait = lambda t: (waits.append(t), eng3._mic_stop.set())[0]
+
+    sl.SceneEngine._mic_light_loop(eng3)
+    check("nothing configured -> the slow idle poll", waits == [sl.MIC_IDLE_POLL_S],
+          "%s" % waits)
+
+    waits.clear(); eng3._mic_stop.clear()
+    eng3._mic_lights = {0: [0]}
+    sl.SceneEngine._mic_light_loop(eng3)
+    check("a configured mic light -> the fast poll", waits == [sl.MIC_POLL_S], "%s" % waits)
+
+    waits.clear(); eng3._mic_stop.clear()
+    eng3.mic_light_mode = "fade"
+    sl.SceneEngine._mic_light_loop(eng3)
+    check("fade mode parks it too — the render path owns that look",
+          waits == [sl.MIC_IDLE_POLL_S], "%s" % waits)
+
+    waits.clear(); eng3._mic_stop.clear()
+    eng3.mic_light_mode = "hold"; eng3.mic_light_enabled = False
+    sl.SceneEngine._mic_light_loop(eng3)
+    check("and so does switching the feature off", waits == [sl.MIC_IDLE_POLL_S], "%s" % waits)
+
+    # Parking is only safe if arming wakes it. set_mic_lights must set the event, or configuring
+    # a mic light would sit dead for up to half a second before anything happened.
+    eng4 = sl.SceneEngine.__new__(sl.SceneEngine)
+    eng4._mic_cache = None
+    eng4._mic_wake = threading.Event()
+    sl.SceneEngine.set_mic_lights(eng4, [{"channel": 21, "threshold": 25.0, "lights": [0]}])
+    check("configuring a mic light wakes the parked loop at once", eng4._mic_wake.is_set())
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
