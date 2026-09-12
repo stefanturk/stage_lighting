@@ -6643,6 +6643,32 @@ def prune_dead_settings():
     return found
 
 
+def warmth_from_request(value):
+    """One warmth number off the wire -> a 0..1 fraction.
+
+    Accepts either convention the UI might send: a 0..1 float, or the 0..100 integer a plain
+    range input produces. Copied deliberately from /brightness, which has the same ambiguity —
+    1.0 is the boundary and is NOT rescaled, so "fully cool" survives the round trip."""
+    value = float(value)
+    if value > 1.0:
+        value /= 100.0
+    return max(0.0, min(1.0, value))
+
+
+def load_white_warmth(settings):
+    """The saved warmth knob position, clamped — or None when the file has never held one.
+
+    None is a distinct answer from 0.0: it means "leave the engine's own default alone" rather
+    than "fully warm", which is the difference between an untouched rig booting bright white and
+    booting orange."""
+    if "white_warmth" not in settings:
+        return None
+    try:
+        return max(0.0, min(1.0, float(settings["white_warmth"])))
+    except (TypeError, ValueError):
+        return None
+
+
 def save_settings_keys(**kwargs):
     """Durably persist arbitrary top-level settings keys (merged into the existing file) on a
     daemon thread. Used for the stage-map config (row_layout, row_variant, grid_cols) so every
@@ -7150,7 +7176,11 @@ class SceneEngine:
     # identifying a bulb by touch reads better as a plain, familiar "work light" than as its own
     # (possibly hard-to-place) scene color turned all the way up. Strips/segments are unaffected —
     # see the `warm=` param on _highlight_color/_highlight_blend and its call site in _set_light.
-    HIGHLIGHT_BULB_WARM_WHITE = (255, 196, 137)   # ~2700-3000K warm white
+    # 2026-09-12: this was a fixed constant; it is now the WARM end of the white_warmth knob
+    # (see _warm_white()). One slider blends every "white" in the rig between this and
+    # COOL_WHITE_RGB, replacing what used to be two separate fixed white choices in the palette.
+    HIGHLIGHT_BULB_WARM_WHITE = (255, 196, 137)   # ~2700-3000K warm white — warmth knob's t=0 end
+    COOL_WHITE_RGB = (255, 255, 255)              # warmth knob's t=1 end
     # Hold-current-scene tap chase: holding the scene button that's ALREADY playing sweeps a
     # beat-synced tap down the stage (see _tapchase_loop) instead of the plain recolor-on-hold.
     TAP_FADE_S = 0.5   # bulb on-time per tap (peak-to-off)
@@ -7470,6 +7500,12 @@ class SceneEngine:
         self.current = "off"
         self.staged_color = (180, 0, 255)   # purple on startup (was white)
         self.live_color = (180, 0, 255)
+        # White warmth knob: 0 = HIGHLIGHT_BULB_WARM_WHITE, 1 = COOL_WHITE_RGB. Eased alongside
+        # the brightness scalars by the same _brightness_ease_loop/thread (see _warm_white()).
+        self.white_warmth = 1.0
+        self.white_warmth_target = 1.0
+        self._live_color_is_white = False   # staged color IS the white swatch, so it must follow
+                                            # the knob live rather than being a frozen RGB
         self.scene_speeds = {}
         self.scene_drifts = {}
         # Stage-map row layout: number of rows, 1–4 (see SLOT_* and _row_slots). 1 = single row,
@@ -8011,7 +8047,7 @@ class SceneEngine:
         self._pulse_thread = threading.Thread(target=self._beat_pulse_loop, daemon=True)
         self._pulse_thread.start()
 
-    def _update_staged_color(self, r, g, b):
+    def _update_staged_color(self, r, g, b, is_white=False):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
         # change — normal drift (>0) re-centers on the new color below without restarting.
         if self._gliding:
@@ -8023,6 +8059,9 @@ class SceneEngine:
         self.staged_color = (int(r), int(g), int(b))
         self._drift_anchor_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         self.live_color = self.staged_color
+        # White is the one swatch that isn't a fixed RGB — it tracks the white_warmth knob live.
+        # See _brightness_ease_loop, which re-stages _warm_white() every tick while this is set.
+        self._live_color_is_white = is_white
 
     def _live_color_eased(self):
         """live_color, eased from the color that was showing at the moment of the last color
@@ -13521,7 +13560,7 @@ class SceneEngine:
         that and always returns HIGHLIGHT_BULB_WARM_WHITE instead: identifying a bulb by touch
         should read as a plain warm work light, not as its own color maxed out."""
         if warm:
-            wr, wg, wb = self.HIGHLIGHT_BULB_WARM_WHITE
+            wr, wg, wb = self._warm_white()
             return wr, wg, wb, True
         m = max(r, g, b)
         chroma = m - min(r, g, b)
@@ -13766,6 +13805,21 @@ class SceneEngine:
             self.bri_max_strip_target = bmax
         self._start_brightness_ease()
 
+    def _warm_white(self):
+        """The live white_warmth-blended RGB — every "white" in the rig (palette swatch, bulb
+        hold-to-highlight, mapping/remap identify flash) reads this instead of a fixed literal,
+        so dragging the warmth slider repaints all of them live."""
+        t = self.white_warmth
+        wr, wg, wb = self.HIGHLIGHT_BULB_WARM_WHITE
+        cr, cg, cb = self.COOL_WHITE_RGB
+        return (round(wr + (cr - wr) * t), round(wg + (cg - wg) * t), round(wb + (cb - wb) * t))
+
+    def set_white_warmth(self, warmth):
+        """Set the warmth knob's target and ease toward it (reuses _brightness_ease_loop — see
+        there). Clamps to [0,1]."""
+        self.white_warmth_target = max(0.0, min(1.0, float(warmth)))
+        self._start_brightness_ease()
+
     def _start_brightness_ease(self):
         if self._bri_thread and self._bri_thread.is_alive():
             self._bri_stop.set()
@@ -13786,7 +13840,8 @@ class SceneEngine:
         # scenes (location / all) each tick so they ease smoothly instead of stepping a beat at
         # a time. Own thread + generation guard so it never fights the drift/glide thread (which
         # owns _drift_thread).
-        start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb)
+        start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb,
+                 self.white_warmth)
         t0 = time.monotonic()
         while not self._bri_stop.is_set() and self._bri_gen == gen:
             frac = (time.monotonic() - t0) / self.BRI_EASE_S
@@ -13796,11 +13851,17 @@ class SceneEngine:
             self.bri_max_strip = start[1] + (self.bri_max_strip_target - start[1]) * frac
             self.bri_min_bulb  = start[2] + (self.bri_min_bulb_target  - start[2]) * frac
             self.bri_max_bulb  = start[3] + (self.bri_max_bulb_target  - start[3]) * frac
+            self.white_warmth  = start[4] + (self.white_warmth_target  - start[4]) * frac
+            if self._live_color_is_white:
+                self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
             self._bri_stop.wait(self.DRIFT_TICK_S)
         if self._bri_gen == gen and not self._bri_stop.is_set():
             self.bri_min_strip, self.bri_max_strip = self.bri_min_strip_target, self.bri_max_strip_target
             self.bri_min_bulb, self.bri_max_bulb = self.bri_min_bulb_target, self.bri_max_bulb_target
+            self.white_warmth = self.white_warmth_target
+            if self._live_color_is_white:
+                self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
 
     def _tm_track_hold(self, held, now):
@@ -18363,6 +18424,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_max_strip": engine.bri_max_strip_target,
                     "bri_min_bulb": engine.bri_min_bulb_target,
                     "bri_max_bulb": engine.bri_max_bulb_target,
+                    "white_warmth": engine.white_warmth_target,
+                    "live_color_is_white": engine._live_color_is_white,
                     "row_layout": engine.row_layout,
                     "row_variant": engine.row_variant,
                     "grid_cols": engine.grid_cols,
@@ -18552,7 +18615,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
             _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed", "/tempo_source", "/pulse",
                              "/pulse_style", "/silence_fallback", "/favorites",
-                             "/drift", "/brightness", "/highlight", "/settings", "/tapchase/")
+                             "/drift", "/brightness", "/warmth", "/highlight", "/settings",
+                             "/tapchase/")
             if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
                 engine.note_user_activity()
             if self.path.startswith("/scene/"):
@@ -18579,7 +18643,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     pass
                 else:
                     if all(0 <= v <= 255 for v in (cr, cg, cb)):
-                        engine._update_staged_color(cr, cg, cb)
+                        engine._update_staged_color(
+                            cr, cg, cb, is_white=(qs.get("is_white", ["0"])[0] == "1"))
                 # Answer honestly instead of accepting it and doing nothing. The engine refuses an
                 # unknown name too (see _set_scene_locked), but a 200 for a scene that will never
                 # appear is how a stale client stays broken quietly.
@@ -18741,7 +18806,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/color":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
-                engine._update_staged_color(body["r"], body["g"], body["b"])
+                engine._update_staged_color(body["r"], body["g"], body["b"],
+                                            is_white=bool(body.get("is_white")))
                 engine._apply_drift_to_scene(from_color_change=True)
                 # The wrapper can't read the body itself (this handler already consumed it),
                 # so hand the summary back to it. Three such handoffs beats 30 call sites.
@@ -18847,6 +18913,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "bri_max_strip": engine.bri_max_strip_target,
                             "bri_min_bulb": engine.bri_min_bulb_target,
                             "bri_max_bulb": engine.bri_max_bulb_target})
+            elif self.path == "/warmth":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                engine.set_white_warmth(warmth_from_request(body["value"]))
+                save_settings_keys(white_warmth=engine.white_warmth_target)
+                self._json({"white_warmth": engine.white_warmth_target})
             elif self.path == "/rows":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -19473,6 +19545,9 @@ def main():
             engine.bri_max_strip = engine.bri_max_strip_target = bmax_s
             engine.bri_min_bulb = engine.bri_min_bulb_target = bmin_b
             engine.bri_max_bulb = engine.bri_max_bulb_target = bmax_b
+        _warmth = load_white_warmth(settings)
+        if _warmth is not None:
+            engine.white_warmth = engine.white_warmth_target = _warmth
         if engine.scene_speeds or engine.scene_drifts:
             print(f"[settings] Restored presets: "
                   f"{len(engine.scene_speeds)} speed(s), "

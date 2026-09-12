@@ -812,6 +812,28 @@
       background: linear-gradient(to right, #444, #ddd);
       pointer-events: none;
     }
+    /* Warmth knob: one thumb, and the track itself IS the choice — it shows the warm->cool
+       gradient the thumb slides along, so the control explains itself without a legend. */
+    .warmth-rail .range-track {
+      background: linear-gradient(to right, rgb(255,196,137), rgb(255,255,255));
+    }
+    .warmth-thumb::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 22px; height: 22px;
+      border-radius: 50%;
+      background: #fff;
+      border: 2px solid #000;
+      cursor: pointer;
+      pointer-events: auto;
+    }
+    .warmth-thumb::-moz-range-thumb {
+      width: 22px; height: 22px;
+      border-radius: 50%;
+      background: #fff;
+      border: 2px solid #000;
+      cursor: pointer;
+      pointer-events: auto;
+    }
     /* Two range inputs overlaid on one rail; track is transparent so only the thumbs show.
        pointer-events live on the thumbs so each is independently draggable. Thumb size (not just
        the visual track) IS the tap target here — bumped from 22px to 44px (user report
@@ -2191,6 +2213,16 @@
         <input type="range" id="bri-bulb-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
+    <!-- One warmth knob: left = fully warm (~2700K), right = fully bright/cool. Drives the
+         palette's white swatch, the bulb hold-to-highlight color and the mapping identify
+         flash, all live — it replaces what used to be two separate fixed white swatches. -->
+    <div class="brightness-row">
+      <span class="drift-label">white<br>warmth</span>
+      <div class="range-rail warmth-rail" id="warmth-rail">
+        <div class="range-track"></div>
+        <input type="range" id="warmth-slider" class="range-input warmth-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
 
     <!-- Below everything: a one-line health readout. Fed entirely from fields /state already
          sends and the UI used to throw away, so it costs no extra polling. Tap for the panel. -->
@@ -2330,9 +2362,23 @@
     { r:   0, g:  68, b: 255 },              // blue
     { r: 180, g:   0, b: 255 },              // purple
     { r: 255, g:   0, b: 160 },              // magenta
-    { r: 255, g: 255, b: 255, noDrift: true }, // white
-    { r: 255, g: 200, b: 120, noDrift: true }, // warm bright (beige)
+    // One white, not two. Its RGB is a getter rather than a literal because "white" now means
+    // "wherever the warmth knob is", and the knob can move while this swatch is selected.
+    { isWhite: true, noDrift: true,
+      get r() { return warmWhiteRGB()[0]; },
+      get g() { return warmWhiteRGB()[1]; },
+      get b() { return warmWhiteRGB()[2]; } },
   ];
+
+  // Mirrors the server's _warm_white() lerp exactly, so the swatch on screen and the color the
+  // rig actually paints can never disagree about what "current white" is.
+  const WARM_WHITE_RGB = [255, 196, 137];   // warmth 0
+  const COOL_WHITE_RGB = [255, 255, 255];   // warmth 1
+  let whiteWarmth = 1.0;                    // mirrors engine.white_warmth_target, synced in applyState
+  function warmWhiteRGB() {
+    const t = whiteWarmth;
+    return WARM_WHITE_RGB.map((w, i) => Math.round(w + (COOL_WHITE_RGB[i] - w) * t));
+  }
 
   const SCENES = [
     { section: 'Location' },
@@ -2757,9 +2803,19 @@
         (i === selectedSwatch ? ' selected' : '') +
         (p.noDrift ? ' no-drift' : '');
       el.style.background = `rgb(${p.r},${p.g},${p.b})`;
-      el.onclick = () => { _pickedSinceRelease = true; selectColor(i, p.r, p.g, p.b); };
+      if (p.isWhite) el.id = 'swatch-white';
+      el.onclick = () => { _pickedSinceRelease = true; selectColor(i, p.r, p.g, p.b, !!p.isWhite); };
       sw.appendChild(el);
     });
+  }
+
+  // Every other swatch is a fixed literal and only needs painting when the row is rebuilt; the
+  // white one tracks the knob, so it needs repainting whenever whiteWarmth changes.
+  function refreshWhiteSwatchTile() {
+    const el = document.getElementById('swatch-white');
+    if (!el) return;
+    const [r, g, b] = warmWhiteRGB();
+    el.style.background = `rgb(${r},${g},${b})`;
   }
 
   function applyNoDriftState(preset) {
@@ -2804,7 +2860,7 @@
     });
   }
 
-  function selectColor(idx, r, g, b) {
+  function selectColor(idx, r, g, b, isWhite) {
     selectColorLocal(idx);
     const preset = PRESETS[idx];
     applyNoDriftState(preset);
@@ -2816,7 +2872,7 @@
       fetch('/color', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ r, g, b }),
+        body: JSON.stringify({ r, g, b, is_white: !!isWhite }),
       }).catch(() => {});
       setAppliedSwatch(idx);
     }
@@ -3300,7 +3356,12 @@
     // highlighted swatch matches what's actually playing.
     if (autoMode && data.staged_color !== undefined && !cmdHeld('color')) {
       const { r, g, b } = data.staged_color;
-      const idx = PRESETS.findIndex(p => p.r === r && p.g === g && p.b === b);
+      // White's RGB isn't fixed any more (it follows the warmth knob), so match on the
+      // server's explicit flag rather than on RGB equality — during the brief window the knob
+      // is easing toward a new value the two would round differently and never match.
+      const idx = data.live_color_is_white
+        ? PRESETS.findIndex(p => p.isWhite)
+        : PRESETS.findIndex(p => !p.isWhite && p.r === r && p.g === g && p.b === b);
       if (idx >= 0 && idx !== selectedSwatch) {
         selectedSwatch = idx;
         setAppliedSwatch(idx);
@@ -3331,6 +3392,15 @@
       briBulb.min.value = Math.round(data.bri_min_bulb * 100);
       briBulb.max.value = Math.round(data.bri_max_bulb * 100);
       briBulb.updateFill();
+    }
+    if (data.white_warmth !== undefined && !warmth.state.isDragging
+        && Date.now() - warmth.state.commandedAt > 500) {
+      const next = Math.round(data.white_warmth * 100);
+      if (next !== +warmth.slider.value) {
+        warmth.slider.value = next;
+        whiteWarmth = data.white_warmth;
+        refreshWhiteSwatchTile();
+      }
     }
     if (data.phase_origin !== undefined) phaseOrigin = data.phase_origin;
     if (data.bpm !== undefined && data.bpm > 0) beatSeconds = 60 / data.bpm;
@@ -3735,6 +3805,36 @@
     updateFill();
     return { min, max, updateFill, state };
   }
+  // Single-thumb warmth knob — same debounced-commit shape as makeBrightnessControl, minus the
+  // dual-thumb gap enforcement (there is only one value here). Repaints the white swatch on every
+  // input event so the tile tracks the drag rather than waiting for the next poll to come back.
+  function makeWarmthControl() {
+    const slider = document.getElementById('warmth-slider');
+    const state = { isDragging: false, commandedAt: 0, timer: null };
+    function commit() {
+      state.commandedAt = Date.now();
+      clearTimeout(state.timer);
+      state.timer = setTimeout(() => {
+        fetch('/warmth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ value: +slider.value }),
+        }).catch(() => {});
+      }, 120);
+    }
+    slider.addEventListener('input', function() {
+      whiteWarmth = +slider.value / 100;
+      refreshWhiteSwatchTile();
+      commit();
+    });
+    slider.addEventListener('mousedown',  () => { state.isDragging = true; });
+    slider.addEventListener('touchstart', () => { state.isDragging = true; }, { passive: true });
+    slider.addEventListener('mouseup',    () => { state.isDragging = false; });
+    slider.addEventListener('touchend',   () => { state.isDragging = false; });
+    return { slider, state };
+  }
+  const warmth = makeWarmthControl();
+
   const briStrip = makeBrightnessControl('strip', 'bri-strip-min', 'bri-strip-max', 'bri-strip-fill');
   const briBulb  = makeBrightnessControl('bulb',  'bri-bulb-min',  'bri-bulb-max',  'bri-bulb-fill');
 
