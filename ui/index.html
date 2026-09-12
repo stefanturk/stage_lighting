@@ -1621,6 +1621,13 @@
     .input-cell-role { font-size: 8px; letter-spacing: 0.5px; text-transform: uppercase; color: #6a8; height: 9px; overflow: hidden; }
     .input-cell.hot .input-cell-bar i { background: #44e07a; }
     .input-cell.hot .input-cell-val { color: #8c8; }
+    .inputs-assign { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+    .inputs-assign label { font-size: 11px; color: #888; display: flex; gap: 5px; align-items: center; }
+    .inputs-assign select {
+      background: #161616; color: #ccc; border: 1px solid #3a3a3a; border-radius: 5px;
+      padding: 3px 6px; font-size: 12px;
+    }
+    .inputs-assign-note { font-size: 10px; color: #6a8; }
     /* Disabled position dot in mapping assign step (cross out with ✕) */
     .mapping-dot.disabled-pos {
       border-style: dashed;
@@ -2218,6 +2225,14 @@
       <h3>Inputs</h3>
       <p class="device-filter-hint">Live peak level on every input the desk is sending, whether or not it is assigned to anything. Play or sing into a channel and watch which bar moves — that is the channel number to use for kick, snare or a mic light.</p>
       <div id="inputs-grid" class="inputs-grid"></div>
+      <!-- Picking the beat channels HERE, under the meters, is the point: you choose the one
+           whose bar is moving, instead of typing a number into a config file and restarting to
+           find out whether you guessed right. -->
+      <div class="inputs-assign">
+        <label>Kick <select id="kick-ch-select" onchange="applyBeatChannels()"></select></label>
+        <label>Snare <select id="snare-ch-select" onchange="applyBeatChannels()"></select></label>
+        <span class="inputs-assign-note" id="inputs-assign-note"></span>
+      </div>
       <div class="device-filter-actions">
         <button class="device-filter-cancel" onclick="closeInputsPanel()" style="flex: 1;">Close</button>
       </div>
@@ -4745,6 +4760,7 @@
     if (!n) {
       grid.innerHTML = '<div class="vox-panel-empty" style="grid-column: 1 / -1;">No multichannel desk feed attached — nothing to meter.</div>';
       grid._n = 0;
+      _buildBeatSelects(0);
       return;
     }
     const roles = _inputRoles();
@@ -4758,6 +4774,7 @@
     }
     grid.innerHTML = html;
     grid._n = n;
+    _buildBeatSelects(n);
   }
 
   function _updateInputsPanel() {
@@ -4773,6 +4790,42 @@
       // "Hot" is deliberately a low bar, not a gate: the question this panel answers is
       // "is ANYTHING arriving here", and a mic at low desk gain reads in the tens.
       document.getElementById(`input-cell-${ch}`).classList.toggle('hot', raw >= 20);
+    }
+  }
+
+  // Rebuilt with the grid, not per frame: an option list that re-renders 30 times a second
+  // closes itself the instant you try to use it.
+  function _buildBeatSelects(n) {
+    for (const [id, idx] of [['kick-ch-select', 0], ['snare-ch-select', 1]]) {
+      const sel = document.getElementById(id);
+      const want = String(beatChannels[idx] ?? '');
+      let html = '<option value="">—</option>';
+      for (let ch = 1; ch <= n; ch++) html += `<option value="${ch}">${ch}</option>`;
+      sel.innerHTML = html;
+      sel.value = want;
+    }
+  }
+
+  async function applyBeatChannels() {
+    const kick = document.getElementById('kick-ch-select').value;
+    const snare = document.getElementById('snare-ch-select').value;
+    const note = document.getElementById('inputs-assign-note');
+    if (!kick || !snare) { note.textContent = 'pick both'; return; }
+    if (kick === snare) { note.textContent = 'kick and snare must differ'; return; }
+    note.textContent = 'applying…';
+    try {
+      const r = await fetch('/vox', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ beat_channels: [Number(kick), Number(snare)] })
+      }).then(x => x.json());
+      beatChannels = r.ui24?.beat_channels || beatChannels;
+      // Say which it was. A change that saved but did not reach the running capture child
+      // behaves exactly like a wrong channel, and guessing between those is the trap.
+      note.textContent = r.beat_channels_applied_live ? 'applied live' : 'saved — restart to apply';
+      _buildInputsPanel();
+      _updateInputsPanel();
+    } catch (e) {
+      note.textContent = 'failed';
     }
   }
 

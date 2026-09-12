@@ -2429,6 +2429,15 @@ class AudioTempoDetector:
         except Exception:
             pass
 
+    def set_beat_channels(self, channels):
+        """Re-point kick/snare at different desk channels in the capture child. Best-effort:
+        a full queue means the child is wedged, and the config on disk still wins at restart."""
+        try:
+            self.cmd_q.put_nowait(("set_beat_channels", list(channels or [])))
+            return True
+        except Exception:
+            return False
+
     def adopt_now(self):
         """Push whatever the background listener is currently locked to straight into the rig's
         tempo — called when Auto Tap is switched ON, so the BPM snaps immediately instead of
@@ -2678,6 +2687,33 @@ class _AudioCaptureWorker:
                 self.hint_from_tap(msg[1], msg[2])
             elif kind == "reset_on_silence":
                 self.reset_on_silence(msg[1])
+            elif kind == "set_beat_channels":
+                self.set_beat_channels(msg[1])
+
+    def set_beat_channels(self, channels):
+        """Re-point kick/snare at different desk channels without restarting the engine.
+
+        The channels are baked into Ui24Source at open (they index the block's columns), so the
+        source has to be rebuilt. Closing it closes the kick and snare consumers with it, which
+        makes both capture loops see EOF and fall back to _find_device() -- the same path a
+        replugged cable takes, reusing the self-heal rather than inventing a second one. Without
+        this, picking a channel in the UI did nothing until the next restart, which looks
+        exactly like having picked the wrong channel."""
+        chans = [int(c) for c in (channels or [])]
+        if not chans or chans == [int(c) for c in self.ui24_cfg.get("beat_channels", [])]:
+            return
+        self.ui24_cfg = dict(self.ui24_cfg, beat_channels=chans)
+        _diag_record("AUDIO-HEAL", "beat channels -> %s, rebuilding source" % (chans,))
+        src = self._ui24
+        if src is None:
+            return          # nothing open yet; the next open picks up the new config anyway
+        try:
+            src.close()
+        except Exception:
+            pass
+        self._ui24 = None
+        self._ui24_error_since = None
+        self._ui24_next_try = 0.0
 
     def hint_from_tap(self, bpm, t):
         """A manual TAP while the listener is running: hand it to the PLL as an authoritative
@@ -18679,13 +18715,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 save_settings_keys(ui24=_cfg)
                 table = engine.set_vox_lights(_cfg.get("vox_lights", {}),
                                               _cfg.get("vox_channels", [21, 22, 23, 24]))
-                # Channel/threshold changes only reach the capture child when it is (re)started,
-                # because that is where the config is handed over — say so rather than let a
-                # silent no-op look like a bug.
+                # Kick/snare channels DO reach the running capture child (it rebuilds the desk
+                # source in place), so picking one takes effect while you are still standing at
+                # the desk. The rest of the ui24 config is still handed over at spawn only.
+                _live = False
+                if "beat_channels" in body:
+                    engine._beat_channels = [int(c) for c in _cfg.get("beat_channels", [])]
+                    _live = engine.audio_tempo.set_beat_channels(engine._beat_channels)
                 self._json({"ui24": _cfg,
                             "device_to_vox_slots": {str(k): v for k, v in table.items()},
-                            "note": "light assignment applies immediately; channel and threshold "
-                                    "changes need an engine restart to reach the capture child"})
+                            "beat_channels_applied_live": _live,
+                            "note": "light assignment and kick/snare channels apply immediately; "
+                                    "other channel and threshold changes need an engine restart "
+                                    "to reach the capture child"})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
