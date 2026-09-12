@@ -233,6 +233,12 @@ class Ui24Source:
         # Set by the capture worker to publish into shared memory; left None when this source is
         # driven standalone (the tuning harness), so the module stays usable without the engine.
         self.on_vox = None
+        # Peak level of EVERY input channel the stream offers, published every block regardless
+        # of what is currently assigned -- this is what lets the config UI show a live meter next
+        # to a channel BEFORE it is chosen, so picking the right one is "watch which bar moves",
+        # not trial and error against a running show.
+        self.channel_levels = []
+        self.on_levels = None
         self.error = None
         self._stream = None
         self._thread = None
@@ -258,6 +264,8 @@ class Ui24Source:
         if info["max_input_channels"] < need:
             raise RuntimeError("%s offers %d input channels, need at least %d"
                                % (info["name"], info["max_input_channels"], need))
+        self._n_channels = info["max_input_channels"]
+        self.channel_levels = [0.0] * self._n_channels
         self._taps = _lowpass_taps(np)
         # Filter state per decimated feed, so block boundaries do not produce a click that the
         # onset detector would happily report as a drum hit.
@@ -320,6 +328,13 @@ class Ui24Source:
 
     def _process(self, np, data):
         now = time.monotonic()
+
+        # Every channel's peak, published unconditionally -- cheap (one vectorised max over the
+        # block) and it is what lets the config UI show a live meter for a channel that is not
+        # assigned to anything yet, so picking the right one is "watch which bar moves".
+        self.channel_levels = (np.abs(data).max(axis=0) * 32767.0).tolist()
+        if self.on_levels is not None:
+            self.on_levels(self.channel_levels)
 
         # Vocals first: this is the latency-critical half, and it is cheap -- one peak per
         # channel off the raw block, no filtering and no decimation. A presence gate needs to

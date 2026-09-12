@@ -1600,6 +1600,27 @@
     .vox-dot.other { border-color: #7a5a2a; color: #c9a; }
     .vox-dot.empty { border-style: dashed; border-color: #2a2a2a; background: transparent; cursor: default; }
     .vox-panel-empty { color: #666; font-size: 12px; text-align: center; padding: 18px; }
+    /* Inputs panel: one live bar per desk channel, assigned or not. The whole point is to make
+       "which channel is the kick actually on" a thing you SEE rather than guess, so the grid
+       stays dense enough that all 30 fit without scrolling on a phone. */
+    .inputs-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 14px; }
+    .input-cell {
+      border: 1px solid #2a2a2a; border-radius: 6px; padding: 5px 4px 4px;
+      display: flex; flex-direction: column; gap: 4px; background: #131313;
+    }
+    .input-cell-head { display: flex; justify-content: space-between; align-items: baseline; }
+    .input-cell-ch { font-size: 11px; font-weight: 600; color: #888; }
+    .input-cell-val { font-size: 9px; color: #555; font-variant-numeric: tabular-nums; }
+    .input-cell-bar { width: 100%; height: 4px; border-radius: 2px; background: #242424; overflow: hidden; }
+    .input-cell-bar i { display: block; height: 100%; width: 0%; background: #4a4a4a; transition: width 80ms linear; }
+    /* A channel that is doing a job is named, so you can tell "nothing is patched here" from
+       "this is the kick and it is silent" -- the two look identical on a bar alone, and telling
+       them apart is exactly what cost a debugging session. */
+    .input-cell.assigned { border-color: #3a4a52; background: #10181c; }
+    .input-cell.assigned .input-cell-ch { color: #9cc; }
+    .input-cell-role { font-size: 8px; letter-spacing: 0.5px; text-transform: uppercase; color: #6a8; height: 9px; overflow: hidden; }
+    .input-cell.hot .input-cell-bar i { background: #44e07a; }
+    .input-cell.hot .input-cell-val { color: #8c8; }
     /* Disabled position dot in mapping assign step (cross out with ✕) */
     .mapping-dot.disabled-pos {
       border-style: dashed;
@@ -1946,6 +1967,7 @@
       <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
       <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
       <button class="map-footer-btn" onclick="openVoxPanel()">Vox Lights</button>
+      <button class="map-footer-btn" onclick="openInputsPanel()">Inputs</button>
       <!-- Moved here from the main screen's view-row 2026-09 — only needed while mapping/checking
            reception, no reason to spend main-screen space on it permanently. -->
       <button id="signals-btn" class="map-footer-btn" onclick="openSignalModal()">SNR</button>
@@ -2186,6 +2208,18 @@
       <div id="vox-panel-stage" class="vox-stage"></div>
       <div class="device-filter-actions">
         <button class="device-filter-cancel" onclick="closeVoxPanel()" style="flex: 1;">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Inputs: a live peak meter for every channel the desk offers, assigned or not -->
+  <div id="inputs-panel-modal" class="device-filter-modal hidden">
+    <div class="device-filter-inner">
+      <h3>Inputs</h3>
+      <p class="device-filter-hint">Live peak level on every input the desk is sending, whether or not it is assigned to anything. Play or sing into a channel and watch which bar moves — that is the channel number to use for kick, snare or a mic light.</p>
+      <div id="inputs-grid" class="inputs-grid"></div>
+      <div class="device-filter-actions">
+        <button class="device-filter-cancel" onclick="closeInputsPanel()" style="flex: 1;">Close</button>
       </div>
     </div>
   </div>
@@ -3171,6 +3205,8 @@
     if (data.vox_level_raw !== undefined) {
       voxLevelRaw = data.vox_level_raw ?? voxLevelRaw;
       voxGate = data.vox_gate ?? voxGate;
+      channelLevels = data.channel_levels ?? channelLevels;
+      beatChannels = data.beat_channels ?? beatChannels;
       voxChannels = data.vox_channels ?? voxChannels;
       voxLights = data.vox_lights ?? voxLights;
       _updateVoxMeters();
@@ -3739,6 +3775,7 @@
   let audioLevelRaw = 0, audioGate = 1000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
   let voxLevelRaw = [], voxGate = 0, voxChannels = [], voxLights = {};
+  let channelLevels = [], beatChannels = [];
   // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
   // volume changes and stay a stable reference to compare hits against over a set.
@@ -3995,6 +4032,7 @@
       }
       _updateLevelMeterBar(`vox${i}`, voxLevelRaw[i] || 0, voxGate);
     }
+    if (_inputsPanelOpen) _updateInputsPanel();
     if (_voxPanelOpen) {
       // Same numbers, drawn inside the picker's tabs: singing into a mic is the quickest way to
       // find out which channel it really is, which beats trusting the label on the desk.
@@ -4667,6 +4705,76 @@
     }
   }
   let _voxRigMap = null;
+
+  // -- Inputs panel ---------------------------------------------------------------------
+  // Redrawn only while it is open: this runs on every /state poll (30Hz), and 30 cells of
+  // DOM work behind a closed modal is 30Hz of nothing.
+  let _inputsPanelOpen = false;
+
+  function openInputsPanel() {
+    document.getElementById('inputs-panel-modal').classList.remove('hidden');
+    _inputsPanelOpen = true;
+    _buildInputsPanel();
+    _updateInputsPanel();
+  }
+
+  function closeInputsPanel() {
+    _inputsPanelOpen = false;
+    document.getElementById('inputs-panel-modal').classList.add('hidden');
+  }
+
+  // What each channel is currently doing, by desk channel number. Built from the same /state
+  // fields the rest of the page uses, so it cannot drift from what is actually configured.
+  function _inputRoles() {
+    const roles = {};
+    const put = (ch, name) => {
+      if (!ch) return;
+      roles[ch] = roles[ch] ? `${roles[ch]}+${name}` : name;
+    };
+    if (beatChannels.length >= 2) { put(beatChannels[0], 'kick'); put(beatChannels[1], 'snare'); }
+    else beatChannels.forEach(c => put(c, 'beat'));
+    voxChannels.forEach(c => put(c, 'vox'));
+    return roles;
+  }
+
+  // Cells are built once per open and only their widths/classes touched per frame -- rebuilding
+  // 30 cells of innerHTML at 30Hz is the kind of thing that makes a phone feel broken.
+  function _buildInputsPanel() {
+    const grid = document.getElementById('inputs-grid');
+    const n = channelLevels.length;
+    if (!n) {
+      grid.innerHTML = '<div class="vox-panel-empty" style="grid-column: 1 / -1;">No multichannel desk feed attached — nothing to meter.</div>';
+      grid._n = 0;
+      return;
+    }
+    const roles = _inputRoles();
+    let html = '';
+    for (let ch = 1; ch <= n; ch++) {
+      html += `<div class="input-cell${roles[ch] ? ' assigned' : ''}" id="input-cell-${ch}">`
+           +  `<div class="input-cell-head"><span class="input-cell-ch">${ch}</span>`
+           +  `<span class="input-cell-val" id="input-val-${ch}">0</span></div>`
+           +  `<div class="input-cell-bar"><i id="input-bar-${ch}"></i></div>`
+           +  `<div class="input-cell-role">${roles[ch] || ''}</div></div>`;
+    }
+    grid.innerHTML = html;
+    grid._n = n;
+  }
+
+  function _updateInputsPanel() {
+    const grid = document.getElementById('inputs-grid');
+    // The desk can appear (or change channel count) while the panel is open.
+    if (grid._n !== channelLevels.length) _buildInputsPanel();
+    for (let ch = 1; ch <= channelLevels.length; ch++) {
+      const raw = channelLevels[ch - 1] || 0;
+      const bar = document.getElementById(`input-bar-${ch}`);
+      if (!bar) continue;
+      bar.style.width = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
+      document.getElementById(`input-val-${ch}`).textContent = Math.round(raw);
+      // "Hot" is deliberately a low bar, not a gate: the question this panel answers is
+      // "is ANYTHING arriving here", and a mic at low desk gain reads in the tens.
+      document.getElementById(`input-cell-${ch}`).classList.toggle('hot', raw >= 20);
+    }
+  }
 
   function closeVoxPanel() {
     _voxPanelOpen = false;

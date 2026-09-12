@@ -2084,6 +2084,12 @@ class _AudioShared(ctypes.Structure):
         # a meter you cannot compare against the others is a meter you cannot read.
         ("vox_level_raw", ctypes.c_double * 8),
         ("vox_gate", ctypes.c_double),
+        # Live peak of EVERY input channel the desk stream offers, regardless of assignment --
+        # what the config panels draw as a meter beside each channel, so choosing the right one
+        # is "watch which bar moves" instead of trial and error against a running show. Fixed at
+        # 32 for the same layout reason as vox_env above; the desk offers 30 inputs.
+        ("channel_levels", ctypes.c_double * 32),
+        ("channel_count", ctypes.c_int),
     ]
 
 
@@ -2244,6 +2250,15 @@ class AudioTempoDetector:
     def vox_gate(self):
         """Open threshold for the vocal gates, in those same raw units. 0 with no source."""
         return float(self.shared.vox_gate)
+
+    @property
+    def channel_levels(self):
+        """Live peak of every input channel the desk offers, in the same raw 0..32767 units as
+        kick_level_raw. Empty with no multichannel source, and trimmed to the channel count the
+        device actually reported rather than the struct's fixed 32 -- a meter for a channel that
+        does not exist is worse than no meter."""
+        n = int(self.shared.channel_count)
+        return [float(v) for v in self.shared.channel_levels[:n]]
 
     @property
     def kick_level_raw(self):
@@ -2776,7 +2791,14 @@ class _AudioCaptureWorker:
             for i, v in enumerate(raws[:8]):
                 shared.vox_level_raw[i] = float(v)
 
+        def _publish_levels(levels):
+            n = min(len(levels), 32)
+            for i in range(n):
+                shared.channel_levels[i] = float(levels[i])
+            shared.channel_count = n
+
         src.on_vox = _publish
+        src.on_levels = _publish_levels
         shared.vox_gate = float(src.vox_gate_raw)
         self._ui24 = src
         _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s vox=%s"
@@ -7462,6 +7484,7 @@ class SceneEngine:
         # a UI and a server start disagreeing about what was set.
         self._vox_lights_cfg = {}
         self._vox_channels = []
+        self._beat_channels = []   # desk channels carrying kick/snare; labels the Inputs meters
         self._vox_cache = None
         self._vox_cache_t = 0.0
         self._tm_hold = None       # open HOLD timeline interval, if any (see _tm_track_hold)
@@ -18153,6 +18176,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "vox_channels": engine._vox_channels,
                     "vox_lights": {str(k): v for k, v in engine._vox_lights.items()},
                     "vox_lights_by_channel": engine._vox_lights_cfg,
+                    # Every input channel's live peak, assigned or not, so the config panels can
+                    # show which one is actually carrying signal. Empty list with no desk.
+                    "channel_levels": [int(v) for v in engine.audio_tempo.channel_levels],
+                    "beat_channels": engine._beat_channels,
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.
                     "strip_recipes": engine.strip_recipes_enabled,
@@ -19170,6 +19197,9 @@ def main():
         _ui24 = settings.get("ui24", {}) or {}
         engine.set_vox_lights(_ui24.get("vox_lights", {}),
                               _ui24.get("vox_channels", [21, 22, 23, 24]))
+        # Held on the engine rather than re-read per /state: the desk channels carrying the beat
+        # are config, not state, and /state is rebuilt 10x a second.
+        engine._beat_channels = [int(c) for c in _ui24.get("beat_channels", [25, 26])]
         if isinstance(settings.get("strip_dir"), dict):
             engine._strip_dir = {int(k): (1 if int(v) >= 0 else -1)
                                  for k, v in settings["strip_dir"].items()}
