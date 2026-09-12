@@ -295,6 +295,50 @@ def main():
     sl.SceneEngine.set_mic_lights(eng4, [{"channel": 21, "threshold": 25.0, "lights": [0]}])
     check("configuring a mic light wakes the parked loop at once", eng4._mic_wake.is_set())
 
+    # -- the input meter must show what the GATE sees, not one block in ten ------------------
+    #
+    # The UI polls channel_levels ~30 times a second; _process runs ~125 times a second. A bare
+    # per-block peak therefore shows the operator a randomly chosen minority of blocks, and the
+    # loud ones -- the ones that decide whether the gate opens -- are exactly what gets dropped.
+    # Live on 2026-09-12 that read as "the threshold is a bit low and the light fires randomly":
+    # the bar said 5-45 while the gate was handed 4407 off the same channel.
+    class _Clock(object):
+        def __init__(self): self.t = 1000.0
+        def monotonic(self): return self.t
+
+    clk = _Clock()
+    real_time = u.time
+    u.time = clk
+    try:
+        src = _src(np, [{"channel": 21, "threshold": 30.0}])
+        src.channel_levels = [0.0] * 24
+        src._process(np, _block(np, 24, {21: 4000}))
+        peak_seen = src.channel_levels[20]
+        clk.t += 0.033                                   # one UI frame later, signal gone quiet
+        src._process(np, _block(np, 24, {21: 5}))
+        held = src.channel_levels[20]
+        check("a transient is still on the meter one UI frame later",
+              held > 1000.0, "peak %.0f -> %.0f after 33ms" % (peak_seen, held))
+
+        clk.t += u.LEVEL_HOLD_S                          # and well after the hold, it is gone
+        src._process(np, _block(np, 24, {21: 5}))
+        check("the meter falls back to the live level once the hold expires",
+              src.channel_levels[20] < 10.0, "%.1f" % src.channel_levels[20])
+
+        # The hold must never REPLACE the live reading upward: a channel that gets louder has to
+        # show the new peak immediately, or the bar lags the thing being tuned.
+        src._process(np, _block(np, 24, {21: 900}))
+        check("a louder block shows immediately, no attack lag",
+              abs(src.channel_levels[20] - 900.0) < 2.0, "%.1f" % src.channel_levels[20])
+
+        # Channels are held independently -- a loud kick must not prop up a quiet mic's bar.
+        src2 = _src(np, [{"channel": 21, "threshold": 30.0}])
+        src2._process(np, _block(np, 24, {9: 9000, 21: 4}))
+        check("the hold is per channel", src2.channel_levels[20] < 10.0,
+              "ch21 %.1f while ch9 %.0f" % (src2.channel_levels[20], src2.channel_levels[8]))
+    finally:
+        u.time = real_time
+
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
 

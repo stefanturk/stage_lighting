@@ -47,6 +47,7 @@ def main():
     src = u.Ui24Source.__new__(u.Ui24Source)
     src._np = np
     src.channel_levels = []
+    src._lvl_hold, src._lvl_t = None, 0.0        # normally __init__'s; see LEVEL_HOLD_S
     src.beat_channels, src.beat_mode = [9, 10], "split"
     src.vox_channels = [21]
     published = []

@@ -241,6 +241,10 @@ class _MicGate:
         return self.value
 
 
+LEVEL_HOLD_S = 0.4   # how long an input meter holds its peak before bleeding back down. Long
+                     # enough that a 30Hz UI poll cannot miss a transient, short enough that the
+                     # bar still tracks someone talking rather than smearing into a flat line.
+
 MIC_SLOTS = 4     # "up to 4 instruments could have this light configured (for now, maybe more
                   # later)" -- the shared-memory array is sized 8 wide for headroom, but the
                   # settings shape, the gates and the UI all agree on 4 today.
@@ -297,6 +301,8 @@ class Ui24Source:
         # not trial and error against a running show.
         self.channel_levels = []
         self.on_levels = None
+        self._lvl_hold = None      # peak-hold across blocks, see _process
+        self._lvl_t = 0.0
         self.error = None
         self._stream = None
         self._thread = None
@@ -410,7 +416,25 @@ class Ui24Source:
         # block) and it is what lets the config UI show a live meter for a channel that is not
         # assigned to anything yet, so picking the right one is "watch which bar moves".
         n_ch = data.shape[1]
-        self.channel_levels = (np.abs(data).max(axis=0) * 32767.0).tolist()
+        # Peak-HOLD, not the bare peak of this one block. The gate below sees every block --
+        # ~125 of them a second -- while the UI reads channel_levels about 30 times a second,
+        # so a bare per-block peak shows the reader a random one block in ten and silently
+        # hides the loudest ones. Measured live 2026-09-12: the meter read 5-45 raw on ch21
+        # while the gate was being handed 4407 on the same signal, which made the threshold
+        # slider unusable -- you tune against a bar that is ~100x below what actually decides.
+        # Holding the peak and bleeding it off over LEVEL_HOLD_S makes the bar show what the
+        # gate is actually given, which is the entire point of drawing the threshold on it.
+        peaks = np.abs(data).max(axis=0) * 32767.0
+        hold = self._lvl_hold
+        if hold is None or len(hold) != n_ch:
+            hold = peaks
+        else:
+            dt = now - self._lvl_t
+            k = 0.0 if dt >= LEVEL_HOLD_S else (1.0 - max(0.0, dt) / LEVEL_HOLD_S)
+            hold = np.maximum(peaks, hold * k)
+        self._lvl_hold = hold
+        self._lvl_t = now
+        self.channel_levels = hold.tolist()
         if self.on_levels is not None:
             self.on_levels(self.channel_levels)
 
