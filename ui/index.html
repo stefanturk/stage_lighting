@@ -1567,39 +1567,24 @@
     .map-footer-cancel { border-color: #633; color: #c66; }
     .map-footer-cancel:active { background: #2a1a1a; }
     .map-footer-rescan { border-color: #2a5a2a; color: #6a6; }
-    /* ── Vox Lights panel ── */
-    .vox-tabs { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 4px 0 14px; }
-    .vox-tab {
-      padding: 8px 14px; border-radius: 9px; border: 1px solid #444;
-      background: #1a1a1a; color: #aaa; font-size: 12px; font-weight: 600;
-      cursor: pointer; -webkit-tap-highlight-color: transparent;
-      display: flex; flex-direction: column; align-items: center; gap: 5px; min-width: 72px;
-    }
-    .vox-tab.sel { border-color: #44e07a; color: #dfe; background: #14241a; }
-    .vox-tab-count { font-size: 10px; color: #666; font-weight: 500; }
-    .vox-tab.sel .vox-tab-count { color: #7c9; }
-    /* Live level inside the tab: singing into a mic is the fastest way to find out which
-       channel it actually is, which beats trusting a label on the desk. */
-    .vox-tab-meter { width: 100%; height: 3px; border-radius: 2px; background: #2a2a2a; overflow: hidden; }
-    .vox-tab-meter i { display: block; height: 100%; width: 0%; background: #555; transition: width 80ms linear; }
-    .vox-tab-meter i.live { background: #44e07a; }
-    .vox-stage { display: flex; flex-direction: column; gap: 10px; align-items: center; margin-bottom: 16px; }
-    .vox-row { display: flex; gap: 10px; align-items: center; }
-    .vox-row-label { color: #555; font-size: 10px; letter-spacing: 1px; text-transform: lowercase; width: 74px; text-align: right; }
-    .vox-dot {
+    /* ── Mic Lights: stage picker, reused inside the Inputs panel ── */
+    .mic-stage { display: flex; flex-direction: column; gap: 10px; align-items: center; margin-bottom: 16px; }
+    .mic-row { display: flex; gap: 10px; align-items: center; }
+    .mic-row-label { color: #555; font-size: 10px; letter-spacing: 1px; text-transform: lowercase; width: 74px; text-align: right; }
+    .mic-dot {
       width: 44px; height: 44px; border-radius: 10px; border: 1px solid #444;
       background: #161616; color: #888; font-size: 12px; font-weight: 600;
       display: flex; align-items: center; justify-content: center;
       cursor: pointer; -webkit-tap-highlight-color: transparent; position: relative;
     }
-    .vox-dot.strip { border-radius: 6px; width: 58px; }
-    .vox-dot.on { border-color: #44e07a; background: #14241a; color: #dfe; box-shadow: 0 0 0 1px #44e07a inset; }
+    .mic-dot.strip { border-radius: 6px; width: 58px; }
+    .mic-dot.on { border-color: #44e07a; background: #14241a; color: #dfe; box-shadow: 0 0 0 1px #44e07a inset; }
     /* A light already spoken for by a DIFFERENT singer. Still tappable -- two singers sharing a
        light is legitimate -- but it has to be visible, or you would assign it twice and wonder
        why it lights up for the wrong person. */
-    .vox-dot.other { border-color: #7a5a2a; color: #c9a; }
-    .vox-dot.empty { border-style: dashed; border-color: #2a2a2a; background: transparent; cursor: default; }
-    .vox-panel-empty { color: #666; font-size: 12px; text-align: center; padding: 18px; }
+    .mic-dot.other { border-color: #7a5a2a; color: #c9a; }
+    .mic-dot.empty { border-style: dashed; border-color: #2a2a2a; background: transparent; cursor: default; }
+    .mic-panel-empty { color: #666; font-size: 12px; text-align: center; padding: 18px; }
     /* Inputs panel: one live bar per desk channel, assigned or not. The whole point is to make
        "which channel is the kick actually on" a thing you SEE rather than guess, so the grid
        stays dense enough that all 30 fit without scrolling on a phone. */
@@ -1621,6 +1606,45 @@
     .input-cell-role { font-size: 8px; letter-spacing: 0.5px; text-transform: uppercase; color: #6a8; height: 9px; overflow: hidden; }
     .input-cell.hot .input-cell-bar i { background: #44e07a; }
     .input-cell.hot .input-cell-val { color: #8c8; }
+    .input-cell { cursor: pointer; }
+    /* Selected channel. A thick ring rather than a colour swap, so it still reads as selected
+       while the cell is also "assigned" and/or "hot" -- all three can be true at once. */
+    .input-cell.sel { border-color: #44e07a; box-shadow: 0 0 0 2px #44e07a inset; }
+    .input-cell.sel .input-cell-ch { color: #dfe; }
+    /* A mic slot that is OPEN right now. The panel's job is to answer "is this working", and
+       the honest answer is whether the gate is actually open, not whether the bar looks tall. */
+    .input-cell.open .input-cell-bar i { background: #44e07a; }
+    .input-cell.open .input-cell-role { color: #dfe; }
+
+    .mic-detail { border-top: 1px solid #242424; margin-top: 12px; padding-top: 12px; }
+    .mic-detail-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+    .mic-detail-head b { color: #dfe; font-size: 13px; }
+    .mic-detail-head span { color: #777; font-size: 11px; }
+    .mic-detail-hint { color: #666; font-size: 11px; margin: 0 0 10px; line-height: 1.5; }
+    /* The tuning meter. Deliberately tall and full width: the whole interaction is "make a
+       noise, watch the bar, drag the line to just under where it peaks", and that is unreadable
+       on the 4px bars in the grid above. */
+    .mic-tune { position: relative; height: 22px; border-radius: 4px; background: #1a1a1a;
+                border: 1px solid #2a2a2a; overflow: hidden; margin-bottom: 4px; }
+    .mic-tune i { display: block; height: 100%; width: 0%; background: #3a4a52; transition: width 80ms linear; }
+    .mic-tune i.over { background: #44e07a; }
+    .mic-tune u { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #e0a944; text-decoration: none; }
+    .mic-tune-nums { display: flex; justify-content: space-between; font-size: 10px; color: #777;
+                     font-variant-numeric: tabular-nums; margin-bottom: 10px; }
+    .mic-tune-nums b { color: #e0a944; font-weight: 600; }
+    .mic-thresh-slider { width: 100%; margin: 0 0 14px; accent-color: #e0a944; }
+    .mic-toggles { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;
+                   font-size: 11px; color: #999; }
+    .mic-toggles button {
+      background: #1a1a1a; border: 1px solid #333; color: #999; border-radius: 6px;
+      padding: 5px 12px; font-size: 11px; cursor: pointer;
+    }
+    .mic-toggles button.on { border-color: #44e07a; color: #dfe; background: #14241a; }
+    .mic-detail-actions { display: flex; gap: 8px; }
+    .mic-detail-actions button {
+      background: #1a1a1a; border: 1px solid #333; color: #888; border-radius: 6px;
+      padding: 6px 12px; font-size: 11px; cursor: pointer;
+    }
     .inputs-assign { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
     .inputs-assign label { font-size: 11px; color: #888; display: flex; gap: 5px; align-items: center; }
     .inputs-assign select {
@@ -1973,7 +1997,6 @@
       <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
       <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
       <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
-      <button class="map-footer-btn" onclick="openVoxPanel()">Vox Lights</button>
       <button class="map-footer-btn" onclick="openInputsPanel()">Inputs</button>
       <!-- Moved here from the main screen's view-row 2026-09 — only needed while mapping/checking
            reception, no reason to spend main-screen space on it permanently. -->
@@ -2069,7 +2092,7 @@
 
     <!-- Diagnostics + tempo/auto-scene status + tap tempo, all one row -->
     <div class="status-row">
-      <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Vox rows show each vocal channel against its own open threshold, and appear only when a multichannel desk feed is attached.">
+      <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel desk feed is attached.">
         <div class="level-meter-row">
           <span class="level-meter-row-label">Kick</span>
           <div class="level-meter" id="kick-level-meter">
@@ -2084,36 +2107,37 @@
             <div class="level-meter-fill" id="snare-level-fill"></div>
           </div>
         </div>
-        <!-- Vocal channels. Same component, same scale, same kind of threshold tick as Kick and
-             Snare above -- a meter you cannot compare against the others is a meter you cannot
-             read. Hidden entirely unless a multichannel source is publishing, so a rig on the
-             two-dongle path looks exactly as it did. -->
-        <div class="level-meter-row vox-meter-row" id="vox0-level-row" hidden>
-          <span class="level-meter-row-label" id="vox0-level-label">Vox 1</span>
-          <div class="level-meter" id="vox0-level-meter">
-            <div class="level-meter-tick" id="vox0-level-tick"></div>
-            <div class="level-meter-fill" id="vox0-level-fill"></div>
+        <!-- Mic light slots. Same component, same scale, same kind of threshold tick as Kick
+             and Snare above -- a meter you cannot compare against the others is a meter you
+             cannot read. Each slot's tick is its OWN threshold now, not one shared number.
+             Hidden entirely unless a slot is configured, so a rig on the two-dongle path looks
+             exactly as it did. -->
+        <div class="level-meter-row mic-meter-row" id="mic0-level-row" hidden>
+          <span class="level-meter-row-label" id="mic0-level-label">Mic 1</span>
+          <div class="level-meter" id="mic0-level-meter">
+            <div class="level-meter-tick" id="mic0-level-tick"></div>
+            <div class="level-meter-fill" id="mic0-level-fill"></div>
           </div>
         </div>
-        <div class="level-meter-row vox-meter-row" id="vox1-level-row" hidden>
-          <span class="level-meter-row-label" id="vox1-level-label">Vox 2</span>
-          <div class="level-meter" id="vox1-level-meter">
-            <div class="level-meter-tick" id="vox1-level-tick"></div>
-            <div class="level-meter-fill" id="vox1-level-fill"></div>
+        <div class="level-meter-row mic-meter-row" id="mic1-level-row" hidden>
+          <span class="level-meter-row-label" id="mic1-level-label">Mic 2</span>
+          <div class="level-meter" id="mic1-level-meter">
+            <div class="level-meter-tick" id="mic1-level-tick"></div>
+            <div class="level-meter-fill" id="mic1-level-fill"></div>
           </div>
         </div>
-        <div class="level-meter-row vox-meter-row" id="vox2-level-row" hidden>
-          <span class="level-meter-row-label" id="vox2-level-label">Vox 3</span>
-          <div class="level-meter" id="vox2-level-meter">
-            <div class="level-meter-tick" id="vox2-level-tick"></div>
-            <div class="level-meter-fill" id="vox2-level-fill"></div>
+        <div class="level-meter-row mic-meter-row" id="mic2-level-row" hidden>
+          <span class="level-meter-row-label" id="mic2-level-label">Mic 3</span>
+          <div class="level-meter" id="mic2-level-meter">
+            <div class="level-meter-tick" id="mic2-level-tick"></div>
+            <div class="level-meter-fill" id="mic2-level-fill"></div>
           </div>
         </div>
-        <div class="level-meter-row vox-meter-row" id="vox3-level-row" hidden>
-          <span class="level-meter-row-label" id="vox3-level-label">Vox 4</span>
-          <div class="level-meter" id="vox3-level-meter">
-            <div class="level-meter-tick" id="vox3-level-tick"></div>
-            <div class="level-meter-fill" id="vox3-level-fill"></div>
+        <div class="level-meter-row mic-meter-row" id="mic3-level-row" hidden>
+          <span class="level-meter-row-label" id="mic3-level-label">Mic 4</span>
+          <div class="level-meter" id="mic3-level-meter">
+            <div class="level-meter-tick" id="mic3-level-tick"></div>
+            <div class="level-meter-fill" id="mic3-level-fill"></div>
           </div>
         </div>
       </div>
@@ -2206,18 +2230,6 @@
     </div>
   </div>
 
-  <!-- Vox Lights: which lights come up when which singer sings -->
-  <div id="vox-panel-modal" class="device-filter-modal hidden">
-    <div class="device-filter-inner">
-      <h3>Vox Lights</h3>
-      <p class="device-filter-hint">Pick a vocal channel, then tap the lights that should come up when that singer sings. Tap again to unassign. Sing into a mic to see which channel it is. A channel with no lights assigned simply does nothing.</p>
-      <div id="vox-panel-tabs" class="vox-tabs"></div>
-      <div id="vox-panel-stage" class="vox-stage"></div>
-      <div class="device-filter-actions">
-        <button class="device-filter-cancel" onclick="closeVoxPanel()" style="flex: 1;">Close</button>
-      </div>
-    </div>
-  </div>
 
   <!-- Inputs: a live peak meter for every channel the desk offers, assigned or not -->
   <div id="inputs-panel-modal" class="device-filter-modal hidden">
@@ -2232,6 +2244,29 @@
         <label>Kick <select id="kick-ch-select" onchange="applyBeatChannels()"></select></label>
         <label>Snare <select id="snare-ch-select" onchange="applyBeatChannels()"></select></label>
         <span class="inputs-assign-note" id="inputs-assign-note"></span>
+      </div>
+      <!-- Mic Lights. Tapping a channel above opens this for that channel; everything about it
+           is then on one screen, next to the meter that tells you whether the number is right. -->
+      <div class="mic-toggles">
+        <span>Mic Lights</span>
+        <button id="mic-on-btn" onclick="toggleMicLights()">on</button>
+        <button id="mic-mode-hold" onclick="setMicMode('hold')" title="Snaps to full and holds, exactly like holding the light with a finger">hold</button>
+        <button id="mic-mode-fade" onclick="setMicMode('fade')" title="Blends toward white in proportion to how loud the input is">fade</button>
+        <span class="inputs-assign-note" id="mic-note"></span>
+      </div>
+      <div id="mic-detail" class="mic-detail" hidden>
+        <div class="mic-detail-head">
+          <b id="mic-detail-ch">Channel</b><span id="mic-detail-slot"></span>
+        </div>
+        <p class="mic-detail-hint">Make the noise you want this light to react to and watch the bar. Drag the line to just under where the bar peaks.</p>
+        <div class="mic-tune"><i id="mic-tune-fill"></i><u id="mic-tune-tick"></u></div>
+        <div class="mic-tune-nums"><span id="mic-tune-now">now 0</span><b id="mic-tune-thresh">threshold 50</b></div>
+        <input type="range" class="mic-thresh-slider" id="mic-thresh-slider" min="0" max="100" value="0"
+               oninput="onMicThreshInput()" onchange="applyMicSlots()">
+        <div id="mic-detail-stage" class="mic-stage"></div>
+        <div class="mic-detail-actions">
+          <button onclick="clearMicSlot()">Clear this channel</button>
+        </div>
       </div>
       <div class="device-filter-actions">
         <button class="device-filter-cancel" onclick="closeInputsPanel()" style="flex: 1;">Close</button>
@@ -3217,14 +3252,19 @@
       audioSnareLevelRaw = data.audio_snare_level_raw ?? audioSnareLevelRaw;
       _updateAudioLevelGate();
     }
-    if (data.vox_level_raw !== undefined) {
-      voxLevelRaw = data.vox_level_raw ?? voxLevelRaw;
-      voxGate = data.vox_gate ?? voxGate;
+    if (data.mic_level_raw !== undefined) {
+      micLevelRaw = data.mic_level_raw ?? micLevelRaw;
+      micThreshold = data.mic_threshold ?? micThreshold;
+      micEnv = data.mic_env ?? micEnv;
+      micHeld = data.mic_held ?? micHeld;
+      micLightEnabled = data.mic_light_enabled ?? micLightEnabled;
+      micLightMode = data.mic_light_mode ?? micLightMode;
       channelLevels = data.channel_levels ?? channelLevels;
       beatChannels = data.beat_channels ?? beatChannels;
-      voxChannels = data.vox_channels ?? voxChannels;
-      voxLights = data.vox_lights ?? voxLights;
-      _updateVoxMeters();
+      // Only adopt the server's slot list while the panel is CLOSED. With it open the local
+      // copy is the one being edited, and a 30Hz poll would fight every drag of the slider.
+      if (!_inputsPanelOpen) micSlots = data.mic_lights_cfg ?? micSlots;
+      _updateMicMeters();
     }
     if (data.auto_dim_manual_hold !== undefined) {
       const held = !!data.auto_dim_manual_hold;
@@ -3789,7 +3829,8 @@
   // tuned from real numbers instead of guesswork.
   let audioLevelRaw = 0, audioGate = 1000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
-  let voxLevelRaw = [], voxGate = 0, voxChannels = [], voxLights = {};
+  let micLevelRaw = [], micThreshold = [], micEnv = [], micSlots = [], micHeld = [];
+  let micLightEnabled = true, micLightMode = 'hold';
   let channelLevels = [], beatChannels = [];
   // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
@@ -4016,8 +4057,8 @@
     if (!fill || !tick) return;
     fill.style.width = `${Math.max(0, Math.min(100, (shown / LEVEL_METER_MAX) * 100))}%`;
     // Which threshold this bar is judged against is now a parameter: kick and snare share Auto
-    // Dim's silence gate, while the vocal channels have their own open threshold. Hard-coding
-    // audioGate here would have drawn the vox tick in a place that means nothing for vox.
+    // Dim's silence gate, while each mic slot has its OWN open threshold. Hard-coding
+    // audioGate here would have drawn a mic tick in a place that means nothing for that mic.
     const g = (gate === undefined) ? audioGate : gate;
     fill.classList.toggle('above', shown >= g);
     tick.style.left = `${Math.max(0, Math.min(100, (g / LEVEL_METER_MAX) * 100))}%`;
@@ -4026,41 +4067,30 @@
     _updateLevelMeterBar('kick', audioKickLevelRaw);
     _updateLevelMeterBar('snare', audioSnareLevelRaw);
   }
-  function _updateVoxMeters() {
+  function _updateMicMeters() {
     for (let i = 0; i < 4; i++) {
-      const row = document.getElementById(`vox${i}-level-row`);
+      const row = document.getElementById(`mic${i}-level-row`);
       if (!row) continue;
-      const ch = voxChannels[i];
-      // A row exists only for a channel the desk is actually sending. With no multichannel
-      // source at all this hides every one of them, so the two-dongle rig looks untouched.
-      if (ch === undefined) { row.hidden = true; continue; }
+      const slot = micSlots[i];
+      // A row exists only for a slot that has a channel assigned. With nothing configured this
+      // hides every one of them, so the two-dongle rig looks exactly as it did.
+      if (!slot || slot.channel === null || slot.channel === undefined) { row.hidden = true; continue; }
       row.hidden = false;
-      const label = document.getElementById(`vox${i}-level-label`);
+      const label = document.getElementById(`mic${i}-level-label`);
       // Name it by the DESK channel, not by an invented index -- that is the number written on
       // the mixer, and the one to re-patch against.
-      const lit = (voxLights[String(ch)] || []).length;
+      const lit = (slot.lights || []).length;
       if (label) {
-        label.textContent = `Ch ${ch}`;
-        label.title = lit ? `lights ${(voxLights[String(ch)] || []).join(', ')}`
-                          : 'no light assigned';
+        label.textContent = `Ch ${slot.channel}`;
+        label.title = lit ? `lights ${(slot.lights || []).join(', ')}` : 'no light assigned';
         label.classList.toggle('unassigned', !lit);
       }
-      _updateLevelMeterBar(`vox${i}`, voxLevelRaw[i] || 0, voxGate);
+      // Each slot's tick is ITS OWN threshold. A shared one would put the tick in a place that
+      // means nothing for this channel, which is the whole bug this feature exists to fix.
+      _updateLevelMeterBar(`mic${i}`, micLevelRaw[i] || 0, micThreshold[i] || 0);
     }
     if (_inputsPanelOpen) _updateInputsPanel();
-    if (_voxPanelOpen) {
-      // Same numbers, drawn inside the picker's tabs: singing into a mic is the quickest way to
-      // find out which channel it really is, which beats trusting the label on the desk.
-      for (let i = 0; i < voxChannels.length; i++) {
-        const bar = document.getElementById(`vox-tab-meter-${i}`);
-        if (!bar) continue;
-        const raw = voxLevelRaw[i] || 0;
-        bar.style.width = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
-        bar.classList.toggle('live', raw >= voxGate);
-      }
-    }
   }
-
   function setTempoSource(on) {
     holdCmd('tempo_source');
     tempoSource = on ? 'audio' : 'manual';
@@ -4691,50 +4721,45 @@
     }).catch(() => {});
   }
 
-  // ── Vox Lights ──────────────────────────────────────────────────────────────
-  // Assign lights to singers by tapping them on a picture of the stage, rather than by typing
+  // ── Mic Lights ──────────────────────────────────────────────────────────────
+  // Assign lights to an input by tapping them on a picture of the stage, rather than by typing
   // device indices. The grid is rebuilt from rig_map (which already knows every device's row and
   // column), so it always matches the real stage without a second source of truth to drift.
-  let _voxSel = 0;            // which vocal channel is being assigned
-  let _voxMap = {};           // channel -> [device index, ...], mirrored from the server
-  let _voxPanelOpen = false;
-
-  async function openVoxPanel() {
-    document.getElementById('vox-panel-modal').classList.remove('hidden');
-    _voxPanelOpen = true;
-    const stage = document.getElementById('vox-panel-stage');
-    stage.innerHTML = '<div class="vox-panel-empty">Loading…</div>';
-    try {
-      const st = await fetch('/state').then(r => r.json());
-      voxChannels = st.vox_channels || [];
-      _voxMap = JSON.parse(JSON.stringify(st.vox_lights_by_channel || {}));
-      _voxRigMap = st.rig_map || null;
-      if (!voxChannels.length) {
-        stage.innerHTML = '<div class="vox-panel-empty">No vocal channels configured — attach a multichannel desk feed first.</div>';
-        document.getElementById('vox-panel-tabs').innerHTML = '';
-        return;
-      }
-      _renderVoxPanel();
-    } catch (e) {
-      stage.innerHTML = '<div class="vox-panel-empty">Failed to load the stage map.</div>';
-    }
-  }
-  let _voxRigMap = null;
+  // Lives inside the Inputs panel: the channel meters and the thing you assign to a channel
+  // belong in one place, and a separate panel would have shown the same 30 meters twice.
+  let _micRigMap = null;
+  let _micSel = null;          // DESK CHANNEL being configured, not a slot index -- the channel
+                               // number is what is printed on the mixer
 
   // -- Inputs panel ---------------------------------------------------------------------
   // Redrawn only while it is open: this runs on every /state poll (30Hz), and 30 cells of
   // DOM work behind a closed modal is 30Hz of nothing.
   let _inputsPanelOpen = false;
 
-  function openInputsPanel() {
+  async function openInputsPanel() {
     document.getElementById('inputs-panel-modal').classList.remove('hidden');
     _inputsPanelOpen = true;
     _buildInputsPanel();
     _updateInputsPanel();
+    _renderMicToggles();
+    // The stage map and the slot list are fetched once per open rather than tracked on every
+    // poll: the map does not change while the panel is up, and the slots are about to be
+    // edited locally.
+    try {
+      const st = await fetch('/state').then(r => r.json());
+      _micRigMap = st.rig_map || null;
+      micSlots = JSON.parse(JSON.stringify(st.mic_lights_cfg || []));
+      micLightEnabled = st.mic_light_enabled ?? micLightEnabled;
+      micLightMode = st.mic_light_mode ?? micLightMode;
+      _renderMicToggles();
+      _buildInputsPanel();
+      _renderMicDetail();
+    } catch (e) { /* the meters still work; only assignment needs the map */ }
   }
 
   function closeInputsPanel() {
     _inputsPanelOpen = false;
+    _micSel = null;
     document.getElementById('inputs-panel-modal').classList.add('hidden');
   }
 
@@ -4748,7 +4773,7 @@
     };
     if (beatChannels.length >= 2) { put(beatChannels[0], 'kick'); put(beatChannels[1], 'snare'); }
     else beatChannels.forEach(c => put(c, 'beat'));
-    voxChannels.forEach(c => put(c, 'vox'));
+    micSlots.forEach((sl, i) => { if (sl && sl.channel != null) put(sl.channel, `mic ${i + 1}`); });
     return roles;
   }
 
@@ -4758,7 +4783,7 @@
     const grid = document.getElementById('inputs-grid');
     const n = channelLevels.length;
     if (!n) {
-      grid.innerHTML = '<div class="vox-panel-empty" style="grid-column: 1 / -1;">No multichannel desk feed attached — nothing to meter.</div>';
+      grid.innerHTML = '<div class="mic-panel-empty" style="grid-column: 1 / -1;">No multichannel desk feed attached — nothing to meter.</div>';
       grid._n = 0;
       _buildBeatSelects(0);
       return;
@@ -4766,7 +4791,9 @@
     const roles = _inputRoles();
     let html = '';
     for (let ch = 1; ch <= n; ch++) {
-      html += `<div class="input-cell${roles[ch] ? ' assigned' : ''}" id="input-cell-${ch}">`
+      html += `<div class="input-cell${roles[ch] ? ' assigned' : ''}${ch === _micSel ? ' sel' : ''}"`
+           +  ` id="input-cell-${ch}" onclick="selectInputChannel(${ch})"`
+           +  ` title="Tap to give this channel a mic light">`
            +  `<div class="input-cell-head"><span class="input-cell-ch">${ch}</span>`
            +  `<span class="input-cell-val" id="input-val-${ch}">0</span></div>`
            +  `<div class="input-cell-bar"><i id="input-bar-${ch}"></i></div>`
@@ -4789,8 +4816,179 @@
       document.getElementById(`input-val-${ch}`).textContent = Math.round(raw);
       // "Hot" is deliberately a low bar, not a gate: the question this panel answers is
       // "is ANYTHING arriving here", and a mic at low desk gain reads in the tens.
-      document.getElementById(`input-cell-${ch}`).classList.toggle('hot', raw >= 20);
+      const cell = document.getElementById(`input-cell-${ch}`);
+      cell.classList.toggle('hot', raw >= 20);
+      // "Open" is the honest signal: this channel's own gate is through, right now. A tall bar
+      // with a shut gate is the exact situation a threshold that is 10 raw too high produces,
+      // and it is indistinguishable from a dead feed if you only draw the bar.
+      cell.classList.toggle('open', _micSlotForChannel(ch) >= 0
+                                    && (micEnv[_micSlotForChannel(ch)] || 0) > 0);
     }
+    if (_micSel !== null) _updateMicTune();
+  }
+
+  // ── Mic Lights, inside the Inputs panel ──────────────────────────────────
+  function _micSlotForChannel(ch) {
+    return micSlots.findIndex(sl => sl && sl.channel === ch);
+  }
+
+  function selectInputChannel(ch) {
+    _micSel = (_micSel === ch) ? null : ch;      // tapping the same cell again closes it
+    _buildInputsPanel();
+    _updateInputsPanel();
+    _renderMicDetail();
+  }
+
+  // The slider is 0-100 but thresholds are raw int16 and the useful range is wildly different
+  // per channel -- a quiet vocal mic lives around 20-40, a line feed around 3000-5000. A linear
+  // 0-32767 slider would put every vocal channel inside the first pixel. This curve gives the
+  // low end most of the travel while still reaching a hot line feed at the top.
+  const MIC_SLIDER_MAX_RAW = 20000;
+  function _sliderToRaw(v) { return Math.round(MIC_SLIDER_MAX_RAW * Math.pow(v / 100, 3)); }
+  function _rawToSlider(r) { return Math.round(100 * Math.pow(Math.min(1, (r || 0) / MIC_SLIDER_MAX_RAW), 1 / 3)); }
+
+  function _renderMicDetail() {
+    const box = document.getElementById('mic-detail');
+    if (_micSel === null) { box.hidden = true; return; }
+    box.hidden = false;
+    let slot = _micSlotForChannel(_micSel);
+    document.getElementById('mic-detail-ch').textContent = `Channel ${_micSel}`;
+    document.getElementById('mic-detail-slot').textContent =
+      slot >= 0 ? `mic ${slot + 1}` : (micSlots.length >= 4 ? 'all 4 slots in use — clear one first'
+                                                            : 'tap a light below to assign one');
+    const thresh = slot >= 0 ? micSlots[slot].threshold : 50;
+    document.getElementById('mic-thresh-slider').value = _rawToSlider(thresh);
+    document.getElementById('mic-thresh-slider').disabled = slot < 0;
+    document.getElementById('mic-tune-thresh').textContent = `threshold ${Math.round(thresh)}`;
+    _renderMicStage();
+    _updateMicTune();
+  }
+
+  function _updateMicTune() {
+    if (_micSel === null) return;
+    const slot = _micSlotForChannel(_micSel);
+    // Read the LIVE channel meter, not the slot's peak-held one: tuning wants what is arriving
+    // now, and a 3s peak hold makes the bar lag every adjustment by three seconds.
+    const raw = channelLevels[_micSel - 1] || 0;
+    const thresh = slot >= 0 ? micSlots[slot].threshold : 50;
+    const fill = document.getElementById('mic-tune-fill');
+    const tick = document.getElementById('mic-tune-tick');
+    if (!fill || !tick) return;
+    // Both bar and tick are drawn on the SLIDER's curve, so the line sits exactly where the
+    // slider put it. On a linear scale a threshold of 30 and a peak of 40 land on the same pixel.
+    fill.style.width = `${Math.min(100, _rawToSlider(raw))}%`;
+    fill.classList.toggle('over', slot >= 0 && raw >= thresh);
+    tick.style.left = `${Math.min(100, _rawToSlider(thresh))}%`;
+    tick.hidden = slot < 0;
+    document.getElementById('mic-tune-now').textContent = `now ${Math.round(raw)}`;
+  }
+
+  function onMicThreshInput() {
+    const slot = _micSlotForChannel(_micSel);
+    if (slot < 0) return;
+    micSlots[slot].threshold = _sliderToRaw(Number(document.getElementById('mic-thresh-slider').value));
+    document.getElementById('mic-tune-thresh').textContent = `threshold ${Math.round(micSlots[slot].threshold)}`;
+    _updateMicTune();                          // dragging must move the line, not wait for a POST
+  }
+
+  function _micAssignedElsewhere(dev) {
+    // Every slot except this channel's. Two inputs CAN share a light; the point is that you can
+    // see it here rather than discover it on stage.
+    return micSlots.some(sl => sl && sl.channel !== _micSel && (sl.lights || []).includes(dev));
+  }
+
+  function _renderMicStage() {
+    const stage = document.getElementById('mic-detail-stage');
+    const rm = _micRigMap;
+    if (!rm || !rm.grid) { stage.innerHTML = '<div class="mic-panel-empty">No stage map yet.</div>'; return; }
+    const { cols, rows } = rm.grid;
+    const byCell = {};
+    (rm.devices || []).forEach(d => { byCell[`${d.row},${d.col}`] = d; });
+    const slot = _micSlotForChannel(_micSel);
+    const sel = new Set(slot >= 0 ? (micSlots[slot].lights || []) : []);
+    let labels = [];
+    try { labels = rowSlots(rm.grid.layout, rm.grid.variant) || []; } catch (e) { labels = []; }
+    let html = '';
+    for (let r = 0; r < rows; r++) {
+      html += '<div class="mic-row"><div class="mic-row-label">' +
+              ((labels[r] && labels[r].label) || '') + '</div>';
+      for (let c = 0; c < cols; c++) {
+        const d = byCell[`${r},${c}`];
+        if (!d) { html += '<div class="mic-dot empty"></div>'; continue; }
+        const cls = ['mic-dot'];
+        if (d.kind === 'strip') cls.push('strip');
+        if (sel.has(d.idx)) cls.push('on');
+        else if (_micAssignedElsewhere(d.idx)) cls.push('other');
+        html += `<div class="${cls.join(' ')}" onclick="toggleMicLight(${d.idx})"
+                      title="${d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
+      }
+      html += '</div>';
+    }
+    stage.innerHTML = html;
+  }
+
+  async function toggleMicLight(dev) {
+    let slot = _micSlotForChannel(_micSel);
+    if (slot < 0) {
+      if (micSlots.length >= 4) { _micNote('all 4 mic slots are in use'); return; }
+      micSlots.push({ channel: _micSel, threshold: 50, lights: [] });
+      slot = micSlots.length - 1;
+    }
+    const cur = new Set(micSlots[slot].lights || []);
+    if (cur.has(dev)) cur.delete(dev); else cur.add(dev);
+    micSlots[slot].lights = [...cur].sort((a, b) => a - b);
+    // A slot with no lights left is not a slot -- drop it so the four are available again.
+    if (!micSlots[slot].lights.length) micSlots.splice(slot, 1);
+    _renderMicDetail();                        // optimistic: the tap must feel instant
+    _buildInputsPanel();
+    await applyMicSlots();
+  }
+
+  function clearMicSlot() {
+    const slot = _micSlotForChannel(_micSel);
+    if (slot < 0) return;
+    micSlots.splice(slot, 1);
+    _renderMicDetail();
+    _buildInputsPanel();
+    applyMicSlots();
+  }
+
+  function _micNote(t) { document.getElementById('mic-note').textContent = t; }
+
+  function _renderMicToggles() {
+    document.getElementById('mic-on-btn').classList.toggle('on', micLightEnabled);
+    document.getElementById('mic-on-btn').textContent = micLightEnabled ? 'on' : 'off';
+    document.getElementById('mic-mode-hold').classList.toggle('on', micLightMode === 'hold');
+    document.getElementById('mic-mode-fade').classList.toggle('on', micLightMode === 'fade');
+  }
+
+  async function toggleMicLights() {
+    micLightEnabled = !micLightEnabled;
+    _renderMicToggles();
+    await _postMic({ on: micLightEnabled });
+  }
+
+  async function setMicMode(mode) {
+    micLightMode = mode;
+    _renderMicToggles();
+    await _postMic({ mode });
+  }
+
+  async function applyMicSlots() {
+    await _postMic({ slots: micSlots });
+  }
+
+  async function _postMic(body) {
+    try {
+      const r = await fetch('/mic_lights', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }).then(x => x.json());
+      // Say which it was. A change that saved but did not reach the running capture child
+      // behaves exactly like a wrong threshold, and guessing between those is the trap.
+      if (body.slots) _micNote(r.mic_applied_live ? 'applied live' : 'saved — restart to apply');
+      else _micNote('');
+    } catch (e) { _micNote('failed'); }
   }
 
   // Rebuilt with the grid, not per frame: an option list that re-renders 30 times a second
@@ -4814,7 +5012,7 @@
     if (kick === snare) { note.textContent = 'kick and snare must differ'; return; }
     note.textContent = 'applying…';
     try {
-      const r = await fetch('/vox', {
+      const r = await fetch('/mic_lights', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ beat_channels: [Number(kick), Number(snare)] })
       }).then(x => x.json());
@@ -4827,76 +5025,6 @@
     } catch (e) {
       note.textContent = 'failed';
     }
-  }
-
-  function closeVoxPanel() {
-    _voxPanelOpen = false;
-    document.getElementById('vox-panel-modal').classList.add('hidden');
-  }
-
-  function selectVox(i) {
-    _voxSel = i;
-    _renderVoxPanel();
-  }
-
-  function _voxAssignedElsewhere(dev) {
-    // Every channel except the selected one. Two singers CAN share a light; the point is that
-    // you can see it rather than discover it on stage.
-    return voxChannels.some((ch, i) => i !== _voxSel && (_voxMap[String(ch)] || []).includes(dev));
-  }
-
-  async function toggleVoxLight(dev) {
-    const ch = String(voxChannels[_voxSel]);
-    const cur = new Set(_voxMap[ch] || []);
-    if (cur.has(dev)) cur.delete(dev); else cur.add(dev);
-    _voxMap[ch] = [...cur].sort((a, b) => a - b);
-    _renderVoxPanel();                       // optimistic: the tap must feel instant
-    await fetch('/vox', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ lights: _voxMap }),
-    }).catch(() => {});
-  }
-
-  function _renderVoxPanel() {
-    // Tabs, one per configured vocal channel, labelled by DESK channel number — that is the
-    // number printed on the mixer and the one to re-patch against.
-    document.getElementById('vox-panel-tabs').innerHTML = voxChannels.map((ch, i) => {
-      const cnt = (_voxMap[String(ch)] || []).length;
-      return `<div class="vox-tab ${i === _voxSel ? 'sel' : ''}" onclick="selectVox(${i})">
-          <span>Ch ${ch}</span>
-          <span class="vox-tab-count">${cnt ? cnt + (cnt === 1 ? ' light' : ' lights') : 'none'}</span>
-          <span class="vox-tab-meter"><i id="vox-tab-meter-${i}"></i></span>
-        </div>`;
-    }).join('');
-
-    const stage = document.getElementById('vox-panel-stage');
-    const rm = _voxRigMap;
-    if (!rm || !rm.grid) { stage.innerHTML = '<div class="vox-panel-empty">No stage map yet.</div>'; return; }
-    const { cols, rows } = rm.grid;
-    const byCell = {};
-    (rm.devices || []).forEach(d => { byCell[`${d.row},${d.col}`] = d; });
-    const sel = new Set(_voxMap[String(voxChannels[_voxSel])] || []);
-    let labels = [];
-    try { labels = rowSlots(rm.grid.layout, rm.grid.variant) || []; } catch (e) { labels = []; }
-
-    let html = '';
-    for (let r = 0; r < rows; r++) {
-      html += '<div class="vox-row"><div class="vox-row-label">' +
-              ((labels[r] && labels[r].label) || '') + '</div>';
-      for (let c = 0; c < cols; c++) {
-        const d = byCell[`${r},${c}`];
-        if (!d) { html += '<div class="vox-dot empty"></div>'; continue; }
-        const cls = ['vox-dot'];
-        if (d.kind === 'strip') cls.push('strip');
-        if (sel.has(d.idx)) cls.push('on');
-        else if (_voxAssignedElsewhere(d.idx)) cls.push('other');
-        html += `<div class="${cls.join(' ')}" onclick="toggleVoxLight(${d.idx})"
-                      title="${d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
-      }
-      html += '</div>';
-    }
-    stage.innerHTML = html;
   }
 
   function closeRowPanel() {
