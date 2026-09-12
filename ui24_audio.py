@@ -140,110 +140,99 @@ class _Consumer:
             self._closed = True
 
 
-class _MicGate:
-    """Per-channel presence: OPEN or SHUT, not a VU meter.
+class _VoxGate:
+    """Per-channel presence follower, tuned to feel like an automixer rather than a VU meter.
 
-    The brief settled on binary -- "100% white when the threshold is crossed" -- so the output is
-    1.0 the instant the level clears the gate, with no level scaling. An earlier version scaled
-    brightness by how loud the voice was, and on a real mic that meant a full-throated singer
-    reached 41% white, because the "full voice" reference was set for a hot line feed.
-
-    Works in RAW int16 units (0..32767), the same units the kick and snare meters use, so the
-    threshold can literally BE their threshold rather than a second number that has to be kept in
-    agreement with it by hand.
-
-    Attack is instant by construction. Release is a hold (so a light does not drop between words)
-    then a smooth decay (so it does not snap off mid-phrase).
+    Attack is INSTANT by construction -- the output jumps to any louder reading the moment it
+    is seen, which at an 8ms block is the fastest a light can honestly be told. Release is a
+    hold (so the light does not drop between words) followed by a smooth decay (so it does not
+    snap off mid-phrase). Open and close thresholds differ, because a single threshold chatters
+    for any voice sitting right on it.
     """
 
-    CLOSE_FRAC = 0.7    # shut below 70% of the open level -- one bare threshold chatters for any
-                        # voice sitting right on it
-
-    def __init__(self, hold_s=0.35, release_s=0.45):
+    def __init__(self, open_db=-42.0, close_db=-50.0, ref_db=-12.0,
+                 hold_s=0.35, release_s=0.45):
+        self.open_db = open_db
+        self.close_db = close_db
+        self.ref_db = ref_db
         self.hold_s = hold_s
         self.release_s = release_s
         self.value = 0.0
-        self.level_raw = 0.0       # peak-held, for the meter
-        self.open_raw = 0.0        # last threshold used, published for the meter's tick
+        # Raw peak in the SAME 0..32767 int16 units the kick and snare meters use, so a vox meter
+        # can be drawn on the same scale against the same kind of threshold tick rather than
+        # inventing a second, incomparable one.
+        self.level_raw = 0.0
         self._open_until = 0.0
-        self._gate = False
+        self._held = 0.0        # level the hold window sustains
         self._last_t = None
-        self._raw_t = 0.0
 
-    def update(self, peak_raw, now, open_raw):
-        self.open_raw = open_raw
-        # Peak-hold for the meter, same 3s idea the UI uses: a glance while playing should show
-        # the loudest recent hit, not whichever instant it happened to sample.
-        if peak_raw >= self.level_raw or now - self._raw_t > 3.0:
-            self.level_raw = peak_raw
-            self._raw_t = now
+    @property
+    def open_raw(self):
+        """The open threshold in those same raw units -- where the meter's tick belongs."""
+        return (10.0 ** (self.open_db / 20.0)) * 32767.0
 
-        if peak_raw >= open_raw and open_raw > 0:
-            self._gate = True
+    def update(self, level_db, now, peak=None):
+        if peak is not None:
+            # Peak-hold in raw units, same 3s idea the UI meter uses, so a glance at the meter
+            # while playing shows the loudest recent hit rather than whatever instant it sampled.
+            raw = peak * 32767.0
+            if raw >= self.level_raw or now - getattr(self, "_raw_t", 0.0) > 3.0:
+                self.level_raw = raw
+                self._raw_t = now
+        span = max(1e-6, self.ref_db - self.close_db)
+        lvl = min(1.0, max(0.0, (level_db - self.close_db) / span))
+
+        if level_db >= self.open_db:
+            # Singing. Sustain at the loudest reading of this phrase rather than tracking every
+            # syllable down -- a light that follows the waveform flickers on consonants.
+            self._held = max(self._held, lvl)
             self._open_until = now + self.hold_s
-        elif self._gate and now >= self._open_until and peak_raw < open_raw * self.CLOSE_FRAC:
-            self._gate = False
+            target = self._held
+        elif now < self._open_until:
+            # Inside the hold. THE OUTPUT MUST STAY UP HERE. Deriving the target from the (now
+            # quiet) input instead would collapse it to zero and drop the light between words,
+            # which is the exact thing the hold exists to prevent.
+            target = self._held
+        else:
+            self._held = 0.0
+            target = 0.0
 
-        target = 1.0 if (self._gate or now < self._open_until) else 0.0
         if target >= self.value:
             self.value = target                      # attack: instant, on purpose
         else:
-            # Decay against REAL elapsed time, not a per-call constant -- a per-call decay assumes
-            # blocks always arrive on schedule, so a late one would silently change the fade.
+            # Decay against REAL elapsed time, not a per-call constant. A per-call decay assumes
+            # blocks always arrive exactly on schedule, so a late or dropped block would silently
+            # change how fast a light falls.
             dt = 0.0 if self._last_t is None else max(0.0, now - self._last_t)
-            self.value += (target - self.value) * min(1.0, dt / max(1e-6, self.release_s))
+            k = dt / max(1e-6, self.release_s)
+            self.value += (target - self.value) * min(1.0, k)
         self._last_t = now
         return self.value
 
 
-MIC_SLOTS = 4     # "up to 4 instruments could have this light configured (for now, maybe more
-                  # later)" -- the shared-memory array is sized 8 wide for headroom, but the
-                  # settings shape, the gates and the UI all agree on 4 today.
-
-
-def _parse_mic_slots(cfg):
-    """{"mic_lights": [{"channel": 21, "threshold": 5000}, ...]} -> MIC_SLOTS dicts, padded/
-    truncated to exactly MIC_SLOTS entries so every list downstream can be indexed positionally
-    by slot without a bounds check. A slot with no channel is real config (nobody assigned to
-    it), not an error -- it just never lights anything."""
-    raw = cfg.get("mic_lights") or []
-    out = []
-    for i in range(MIC_SLOTS):
-        d = raw[i] if i < len(raw) else {}
-        if not isinstance(d, dict):
-            d = {}
-        ch = d.get("channel")
-        out.append({"channel": int(ch) if ch is not None else None,
-                    "threshold": float(d.get("threshold", 5000.0))})
-    return out
-
-
 class Ui24Source:
-    """One input stream, fanned out to beat consumers and mic-light gates."""
+    """One input stream, fanned out to beat consumers and vocal gates."""
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.device = cfg.get("device") or "Ui24"
         self.beat_channels = [int(c) for c in cfg.get("beat_channels", [25, 26])]
         self.beat_mode = cfg.get("beat_mode", "split")
-        self.mic_slots = _parse_mic_slots(cfg)
+        self.vox_channels = [int(c) for c in cfg.get("vox_channels", [21, 22, 23, 24])]
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
         self._gates = [
-            _MicGate(hold_s=float(cfg.get("mic_hold_s", 0.35)),
-                     release_s=float(cfg.get("mic_release_s", 0.45)))
-            for _ in range(MIC_SLOTS)]
-        self.mic = [0.0] * MIC_SLOTS
-        self.mic_raw = [0.0] * MIC_SLOTS
+            _VoxGate(open_db=float(cfg.get("vox_open_db", -42.0)),
+                     close_db=float(cfg.get("vox_close_db", -50.0)),
+                     ref_db=float(cfg.get("vox_ref_db", -12.0)),
+                     hold_s=float(cfg.get("vox_hold_s", 0.35)),
+                     release_s=float(cfg.get("vox_release_s", 0.45)))
+            for _ in self.vox_channels]
+        self.vox = [0.0] * len(self.vox_channels)
+        self.vox_raw = [0.0] * len(self.vox_channels)
         # Set by the capture worker to publish into shared memory; left None when this source is
         # driven standalone (the tuning harness), so the module stays usable without the engine.
-        self.on_mic = None
-        # Peak level of EVERY input channel the stream offers, published every block regardless
-        # of what is currently assigned -- this is what lets the config UI show a live meter next
-        # to a channel BEFORE it is chosen, so picking the right one is "watch which bar moves",
-        # not trial and error against a running show.
-        self.channel_levels = []
-        self.on_levels = None
+        self.on_vox = None
         self.error = None
         self._stream = None
         self._thread = None
@@ -251,17 +240,12 @@ class Ui24Source:
         self._np = None
         self._taps = None
         self._tail = None
-        self._lock = threading.Lock()   # guards self.mic_slots against a live re-config
 
-    def set_mic_slots(self, slots):
-        """Live re-point of channel/threshold, applied without reopening the stream.
-
-        Called from the capture child's command thread (see stage_lighting.py's "mic_cfg"
-        command) so an operator can re-aim a mic light mid-show. Deliberately does NOT touch
-        self._gates -- swapping in fresh _MicGate objects would drop a light that happens to be
-        mid-hold at the instant of the edit, which would read as a glitch."""
-        with self._lock:
-            self.mic_slots = slots
+    @property
+    def vox_gate_raw(self):
+        """Open threshold in raw int16 units -- one number for every vocal channel, matching how
+        kick and snare share a single gate tick rather than each carrying their own."""
+        return self._gates[0].open_raw if self._gates else 0.0
 
     # -- lifecycle ------------------------------------------------------------
     def open(self):
@@ -270,13 +254,10 @@ class Ui24Source:
         self._np = np
 
         idx, info = _find_device(sd, self.device)
-        mic_channels = [s["channel"] for s in self.mic_slots if s["channel"] is not None]
-        need = max(self.beat_channels + mic_channels) if mic_channels else max(self.beat_channels)
+        need = max(self.beat_channels + self.vox_channels)
         if info["max_input_channels"] < need:
             raise RuntimeError("%s offers %d input channels, need at least %d"
                                % (info["name"], info["max_input_channels"], need))
-        self._n_channels = info["max_input_channels"]
-        self.channel_levels = [0.0] * self._n_channels
         self._taps = _lowpass_taps(np)
         # Filter state per decimated feed, so block boundaries do not produce a click that the
         # onset detector would happily report as a drum hit.
@@ -333,29 +314,17 @@ class Ui24Source:
     def _process(self, np, data):
         now = time.monotonic()
 
-        # Every channel's peak, published unconditionally -- cheap (one vectorised max over the
-        # block) and it is what lets the config UI show a live meter for a channel that is not
-        # assigned to anything yet, so picking the right one is "watch which bar moves".
-        self.channel_levels = (np.abs(data).max(axis=0) * 32767.0).tolist()
-        if self.on_levels is not None:
-            self.on_levels(self.channel_levels)
-
-        # Mic lights next: this is the latency-critical half, and it is cheap -- one peak per
+        # Vocals first: this is the latency-critical half, and it is cheap -- one peak per
         # channel off the raw block, no filtering and no decimation. A presence gate needs to
         # know "is there a voice", which peak answers immediately; fidelity buys it nothing.
-        with self._lock:
-            slots = self.mic_slots
-        for i, slot in enumerate(slots):
-            ch = slot["channel"]
-            if ch is None:
-                self.mic[i] = 0.0
-                self.mic_raw[i] = 0.0
-                continue
-            peak_raw = self.channel_levels[ch - 1] if ch - 1 < len(self.channel_levels) else 0.0
-            self.mic[i] = self._gates[i].update(peak_raw, now, slot["threshold"])
-            self.mic_raw[i] = self._gates[i].level_raw
-        if self.on_mic is not None:
-            self.on_mic(self.mic, self.mic_raw)
+        for i, ch in enumerate(self.vox_channels):
+            col = data[:, ch - 1]
+            peak = float(np.abs(col).max())
+            level_db = 20.0 * np.log10(peak + 1e-12)
+            self.vox[i] = self._gates[i].update(level_db, now, peak=peak)
+            self.vox_raw[i] = self._gates[i].level_raw
+        if self.on_vox is not None:
+            self.on_vox(self.vox, self.vox_raw)
 
         if self.beat_mode == "split" and len(self.beat_channels) >= 2:
             feeds = (("kick", self.kick, data[:, self.beat_channels[0] - 1]),

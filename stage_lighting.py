@@ -60,7 +60,7 @@ import strip_worker as sw
 # constants against the other file's code.
 from strip_worker import (STRIP_MAX_DEVICES, STRIP_MAX_SEGS, STRIP_MAX_WORKERS,
                           _STRIP_CTL_N, _STRIP_STAT_N, StripBus, StripDriver,
-                          _beat_light_blend, _beat_light_peak, _sendto_safe, _strip_worker_slew)
+                          _pulse_blend, _pulse_peak, _sendto_safe, _strip_worker_slew)
 
 
 # ── Tap Tempo ─────────────────────────────────────────────────────────────────
@@ -313,7 +313,7 @@ AUDIO_SAMPLE_RATE = 16000     # RETRY of the 2026-08-31 16kHz experiment (see
                                # amount so the total dim-IN latency is unchanged -- only the
                                # undim-exit path should get faster. SOUND_S/EXIT_S untouched: the
                                # flapping mechanism only involves QUIET_S (see state-machine
-                               # comment at _beat_light_loop).
+                               # comment at _beat_pulse_loop).
 AUDIO_DECIMATED_RATE = 1000    # rate the onset/PLL chain actually runs at, after block-averaging
                                # the captured stream down (see _capture_loop). The router can't
                                # run that chain per-sample at the capture rate — measured at 0.23x
@@ -716,15 +716,6 @@ AUDIO_HEAL_MAX_INTERVAL_S = 600.0  # ceiling on the self-heal's escalating retry
                                # the heal must never stop entirely — but it must not run at its
                                # opening cadence all night either: measured 66 AUDIO-HEAL records in
                                # 56 minutes in an empty room. See _SilenceHeal.
-AUDIO_UI24_RETRY_S = 5.0       # cooldown between attempts to open the Ui24 desk feed, whether it
-                               # was never there at boot or died and got rebuilt -- mirrors
-                               # _find_device's own 5s poll for the plain /dev/dsp path.
-AUDIO_UI24_DEAD_S = 3.0        # how long Ui24Source.error may stay set before _ui24_source()
-                               # tears the source down and reopens it. A USB unplug leaves the
-                               # sounddevice stream raising on every read forever -- the same
-                               # object, bound to a device that is gone -- so nothing short of
-                               # discarding it and calling ui24_audio.open_source() again ever
-                               # recovers, even after the desk is replugged.
 AUDIO_REOPEN_SETTLE_S = 0.75   # after (re)opening the capture device, ignore level readings for
                                # this long before letting them register as "sound" for Auto Dim.
                                # Live-confirmed 2026-08-24: the self-heal's "silent 60s, reopening"
@@ -743,7 +734,7 @@ AUDIO_LEVEL_LOG_S = 20.0       # AUDIO-LEVEL diag cadence (0 disables). The only
 # deliberately slow for them, so Auto Dim reads the raw number instead: AudioTempoDetector.silent_for,
 # seconds since anything last cleared the level gate.
 #
-# TWO thresholds, not one, with a dead band between them. The state machine in _beat_light_loop has
+# TWO thresholds, not one, with a dead band between them. The state machine in _beat_pulse_loop has
 # THREE states on purpose — "not quiet" is NOT the same claim as "sound came back", and conflating
 # them made the rig light itself up in a dead room every 60s when the capture self-heal reset
 # heard_sound_ever. Each timer advances only on positive evidence of its OWN state; in the band
@@ -761,7 +752,7 @@ AUDIO_DIM_SOUND_S = 0.25       # ...and silence shorter than this is positive ev
                                # Left as-is: the flapping this session's QUIET_S fix addresses
                                # only involves the quiet_since/loud_since=None reset, which is
                                # gated on QUIET_S, not SOUND_S (see the state-machine comment at
-                               # _beat_light_loop) -- SOUND_S was never the mechanism.
+                               # _beat_pulse_loop) -- SOUND_S was never the mechanism.
 AUDIO_DIM_ENTER_S = 1.15       # quiet must then hold this long before Auto Dim parks on Pulse
                                # (~1.7s door to door total with QUIET_S, unchanged from before this
                                # tick's QUIET_S raise -- on top of the fixed ~0.25-0.5s the capture
@@ -820,7 +811,7 @@ AUTO_MANUAL_PARK_HOLD_S = 10.0  # after the OPERATOR (not Auto Dim) manually pic
                                # off for this long even if the room is making plenty of noise —
                                # the operator just chose to park here, and the room simply not
                                # being silent shouldn't immediately reverse that pick. See
-                               # request_scene's _manual_park_at stamp and _beat_light_loop.
+                               # request_scene's _manual_park_at stamp and _beat_pulse_loop.
 AUDIO_CLOCK_SLEW = 0.3         # fraction of the envelope corrected PER SECOND of wall time (the
                                # correction is dt-scaled at the point of use). Per-second, not
                                # per-read: reads arrive per 0.5s device fragment (fewer when a
@@ -978,7 +969,7 @@ AUDIO_CONF_FLASH_DROP = 0.5    # reported BPM is still wandering is a lock we sh
                                # Without the gap the flashing chatters on and off for tracks that
                                # settle near the threshold; with it, a tap landing mid-song
                                # sustains the flashing instead of killing it. And since the flash
-                               # DEPTH is the confidence itself (see _beat_light_depth), a lock decaying
+                               # DEPTH is the confidence itself (see _pulse_depth), a lock decaying
                                # through this band fades out rather than cutting off.
 AUDIO_CONF_LOW = 0.1           # at/above this: worth showing a confidence tint in the UI at all
 AUDIO_CAPTURE_CHUNK = 256      # frames per /dev/dsp read
@@ -2035,7 +2026,7 @@ class _AudioShared(ctypes.Structure):
     double/bool on a 32-bit MIPS is not a new risk this refactor introduces), so a
     mp_sharedctypes.RawValue costs nothing extra over that and avoids a lock per field access
     on the router's slowest resource. pll_period/pll_bpm/confirm_count exist only to carry the
-    tempo-confirm and beat-align events across the process boundary — see _beat_light_loop."""
+    tempo-confirm and beat-align events across the process boundary — see _beat_pulse_loop."""
     _fields_ = [
         ("locked", ctypes.c_bool),
         ("no_signal", ctypes.c_bool),
@@ -2074,22 +2065,18 @@ class _AudioShared(ctypes.Structure):
         ("pll_period", ctypes.c_double),
         ("pll_bpm", ctypes.c_double),
         ("confirm_count", ctypes.c_ulong),
-        # Per-mic-light-slot presence, 0..1, written by the Ui24 reader thread in this child and
-        # read by SceneEngine in the main process. Fixed at 8 rather than sized to MIC_SLOTS: the
-        # struct layout has to be identical in both processes, and a length that moved with
-        # settings would mean a settings edit could silently mismatch them. Eight is headroom
-        # over today's 4 slots.
-        ("mic_env", ctypes.c_double * 8),
-        # Raw peak per slot in the same 0..32767 int16 units as kick_level_raw / snare_level_raw,
-        # and that slot's OWN open threshold in those units -- each mic light now has its own
-        # threshold, not one shared with kick/snare, so the meter has to carry its own tick too.
-        ("mic_level_raw", ctypes.c_double * 8),
-        ("mic_threshold", ctypes.c_double * 8),
-        # Live peak of EVERY input channel the desk stream offers, regardless of assignment --
-        # what the mic-light config panel draws as a meter next to each channel in its picker, so
-        # choosing the right one is "watch which bar moves" instead of trial and error live.
-        ("channel_levels", ctypes.c_double * 32),
-        ("channel_count", ctypes.c_int),
+        # Per-vocal-channel presence, 0..1, written by the Ui24 reader thread in this child and
+        # read by SceneEngine in the main process. Fixed at 8 rather than sized to the current
+        # vox_channels list: the struct layout has to be identical in both processes, and a
+        # length that moved with settings would mean a settings edit could silently mismatch
+        # them. Eight is more sources than the desk is ever likely to hand us.
+        ("vox_env", ctypes.c_double * 8),
+        # Raw peak per vocal channel in the same 0..32767 int16 units as kick_level_raw /
+        # snare_level_raw, and the open threshold in those units. Published so the vocal meters
+        # can be drawn on the SAME scale against the SAME kind of tick as kick and snare --
+        # a meter you cannot compare against the others is a meter you cannot read.
+        ("vox_level_raw", ctypes.c_double * 8),
+        ("vox_gate", ctypes.c_double),
     ]
 
 
@@ -2178,7 +2165,7 @@ class AudioTempoDetector:
     needs to READ the child's current lock (shared.locked/pll_bpm) and then call tap/engine
     directly, both of which live in THIS process, so it needs no round trip at all.
 
-    poll() is the other half of the boundary: SceneEngine._beat_light_loop calls it once per
+    poll() is the other half of the boundary: SceneEngine._beat_pulse_loop calls it once per
     ~20ms tick to drain the capture process's diag lines into /diag's ring, and to apply the two
     events the capture loop used to fire straight into tap/engine before it was a separate
     process — a fresh confirmed-kick tempo, and a fresh drum-aligned beat."""
@@ -2236,26 +2223,20 @@ class AudioTempoDetector:
         return self.shared.level_raw
 
     @property
-    def mic_env(self):
-        """Per-mic-light-slot presence, 0..1, as a plain list. Written by the Ui24 reader thread
+    def vox_env(self):
+        """Per-vocal-channel presence, 0..1, as a plain list. Written by the Ui24 reader thread
         in the capture child; all zeros when there is no multichannel source."""
-        return [float(v) for v in self.shared.mic_env]
+        return [float(v) for v in self.shared.vox_env]
 
     @property
-    def mic_level_raw(self):
-        """Raw peak per slot, same units as kick_level_raw/snare_level_raw."""
-        return [float(v) for v in self.shared.mic_level_raw]
+    def vox_level_raw(self):
+        """Raw peak per vocal channel, same units as kick_level_raw/snare_level_raw."""
+        return [float(v) for v in self.shared.vox_level_raw]
 
     @property
-    def mic_threshold(self):
-        """Each slot's own open threshold, in those same raw units. 0 for an unassigned slot."""
-        return [float(v) for v in self.shared.mic_threshold]
-
-    @property
-    def channel_levels(self):
-        """Live peak of every input channel the desk stream offers -- for the config picker."""
-        n = int(self.shared.channel_count)
-        return [float(v) for v in self.shared.channel_levels[:n]]
+    def vox_gate(self):
+        """Open threshold for the vocal gates, in those same raw units. 0 with no source."""
+        return float(self.shared.vox_gate)
 
     @property
     def kick_level_raw(self):
@@ -2303,7 +2284,7 @@ class AudioTempoDetector:
 
     @warmup_flaps.setter
     def warmup_flaps(self, value):
-        # SceneEngine._beat_light_loop does `at.warmup_flaps += 1` — a plain read-modify-write on
+        # SceneEngine._beat_pulse_loop does `at.warmup_flaps += 1` — a plain read-modify-write on
         # shared memory, same non-atomicity this counter already had as a GIL-shared int (it's a
         # diagnostic flap count for one log line, not something a lost increment can hurt).
         self.shared.warmup_flaps = value
@@ -2368,7 +2349,7 @@ class AudioTempoDetector:
         if self._proc is not None:
             return
         # Construct + .start() BEFORE assigning to self._proc — not after. _watchdog() runs
-        # concurrently on _beat_light_thread from the moment SceneEngine.__init__ returns, well before
+        # concurrently on _pulse_thread from the moment SceneEngine.__init__ returns, well before
         # main() ever calls this. If self._proc were assigned first (as it briefly was), there was
         # a real window where self._proc was non-None but .is_alive() still returned False (true
         # for any Process object before .start() has run) — exactly _watchdog()'s "died, relaunch"
@@ -2423,14 +2404,6 @@ class AudioTempoDetector:
     def hint_from_tap(self, bpm, t):
         try:
             self.cmd_q.put_nowait(("hint_from_tap", bpm, t))
-        except Exception:
-            pass
-
-    def set_mic_slots(self, slots):
-        """Re-point a mic light's channel/threshold in the LIVE capture child, so re-aiming one
-        mid-show does not need an engine restart. See ui24_audio.Ui24Source.set_mic_slots."""
-        try:
-            self.cmd_q.put_nowait(("mic_cfg", slots))
         except Exception:
             pass
 
@@ -2512,7 +2485,7 @@ class AudioTempoDetector:
     # primitives, not free in-process checks) — measured live 2026-08-28 at ~0.5-1.1ms and
     # ~2-3ms respectively, EVEN WHEN THE QUEUE IS EMPTY (get_nowait() on a multiprocessing.Queue
     # still polls the underlying pipe). At every-tick (~20ms/50Hz) cadence that was the dominant
-    # cost of _beat_light_loop (see [[chronic-cpu-load-strip-flush-beat-pulse]]). Neither needs
+    # cost of _beat_pulse_loop (see [[chronic-cpu-load-strip-flush-beat-pulse]]). Neither needs
     # that cadence: the watchdog's own restart has a 2s cooldown regardless, and diag_q only
     # feeds the human-facing /diag debug log. Only every POLL_SLOW_EVERY'th tick pays this cost;
     # the actual real-time beat-sync reads below (confirm_count/snare_anchor, plain shared-memory
@@ -2520,7 +2493,7 @@ class AudioTempoDetector:
     POLL_SLOW_EVERY = 5   # ~100ms cadence at the loop's nominal 20ms tick
 
     def poll(self):
-        """Called once per SceneEngine._beat_light_loop tick (~20ms, see there)."""
+        """Called once per SceneEngine._beat_pulse_loop tick (~20ms, see there)."""
         self._poll_tick += 1
         if self._poll_tick % self.POLL_SLOW_EVERY == 0:
             self._watchdog()
@@ -2586,7 +2559,7 @@ class _AudioCaptureWorker:
     main process EXCEPT: published fields go through self.shared (an _AudioShared struct in
     shared memory, see there) instead of plain instance attributes, and the direct calls into
     TapTempo/SceneEngine on a confirmed kick / aligned beat are replaced with writes to
-    shared.confirm_count/pll_bpm/snare_anchor_t — SceneEngine._beat_light_loop polls those once
+    shared.confirm_count/pll_bpm/snare_anchor_t — SceneEngine._beat_pulse_loop polls those once
     per ~20ms tick and makes the actual tap.set_external_bpm/_rephase_on_tempo_change/
     _align_to_audio_beat calls itself, since tap/engine live in the main process, not here.
 
@@ -2600,12 +2573,7 @@ class _AudioCaptureWorker:
         self.cmd_q = cmd_q
         self.ui24_cfg = ui24_cfg or {}   # multichannel desk feed; see ui24_audio.open_source
         self._ui24 = None
-        self._ui24_next_try = 0.0   # monotonic cooldown -- replaces a one-shot latch that never
-                                  # retried a failed open again for the rest of the process's
-                                  # life (see _ui24_source)
-        self._ui24_error_since = None   # wall time the live source started erroring, so a dead
-                                  # stream (desk unplugged) gets rebuilt instead of retried forever
-                                  # against the same broken sounddevice handle
+        self._ui24_tried = False
         self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
         self.snare_device = snare_device  # optional dedicated snare dongle; None -> auto-detect
                                   # AUDIO_DSP_DEVICE_SNARE, and if that's absent too, snare stays
@@ -2684,8 +2652,6 @@ class _AudioCaptureWorker:
                 self.hint_from_tap(msg[1], msg[2])
             elif kind == "reset_on_silence":
                 self.reset_on_silence(msg[1])
-            elif kind == "mic_cfg":
-                self.set_mic_slots(msg[1])
 
     def hint_from_tap(self, bpm, t):
         """A manual TAP while the listener is running: hand it to the PLL as an authoritative
@@ -2746,40 +2712,15 @@ class _AudioCaptureWorker:
         return device if os.path.exists(device) else None
 
     def _ui24_source(self):
-        """The multichannel desk feed, opened lazily and rebuilt on death, or None.
+        """The multichannel desk feed, opened once, or None.
 
-        A failed open is retried every AUDIO_UI24_RETRY_S (mirrors _find_device's own 5s poll
-        for the plain /dev/dsp path) rather than only once ever -- the old one-shot latch meant
-        a desk that wasn't up yet at boot, or a transient open failure, killed the feed for the
-        rest of the process's life.
-
-        A LIVE source can still go dead: unplugging the USB interface leaves Ui24Source._run()
-        raising on every stream.read() forever, against the same sounddevice handle -- replugging
-        the cable does nothing, because that handle is still bound to a device index that is
-        gone. See AUDIO_UI24_DEAD_S: once .error has stayed set that long, the source is closed
-        and reopened from scratch instead of being handed back broken forever."""
-        now = time.monotonic()
-        if self._ui24 is not None:
-            if self._ui24.error is None:
-                self._ui24_error_since = None
-                return self._ui24
-            if self._ui24_error_since is None:
-                self._ui24_error_since = now
-                return self._ui24   # first sighting of the error -- start the grace clock
-            if now - self._ui24_error_since < AUDIO_UI24_DEAD_S:
-                return self._ui24   # still within the grace period -- might just be a blip
-            _diag_record("AUDIO-HEAL", "ui24 source dead (%s), rebuilding"
-                         % self._ui24.error)
-            try:
-                self._ui24.close()
-            except Exception:
-                pass
-            self._ui24 = None
-            self._ui24_error_since = None
-            self._ui24_next_try = 0.0   # rebuild immediately, not after another cooldown
-        if now < self._ui24_next_try:
-            return None
-        self._ui24_next_try = now + AUDIO_UI24_RETRY_S
+        Tried ONCE per process, not once per poll: _run() calls _find_device every 5s forever
+        while no device is present, and retrying a missing interface at that rate would spam the
+        log and re-probe CoreAudio 12 times a minute for the life of the show. A desk that was
+        not there at startup is a restart, same as a dongle that needs plugging in."""
+        if self._ui24 is not None or self._ui24_tried:
+            return self._ui24
+        self._ui24_tried = True
         if not self.ui24_cfg.get("enabled"):
             return None
         try:
@@ -2793,32 +2734,18 @@ class _AudioCaptureWorker:
             return None
         shared = self.shared
 
-        def _publish_mic(values, raws):
+        def _publish(values, raws):
             for i, v in enumerate(values[:8]):
-                shared.mic_env[i] = float(v)
+                shared.vox_env[i] = float(v)
             for i, v in enumerate(raws[:8]):
-                shared.mic_level_raw[i] = float(v)
-            for i, slot in enumerate(src.mic_slots[:8]):
-                shared.mic_threshold[i] = float(slot["threshold"])
+                shared.vox_level_raw[i] = float(v)
 
-        def _publish_levels(levels):
-            n = min(len(levels), 32)
-            for i in range(n):
-                shared.channel_levels[i] = float(levels[i])
-            shared.channel_count = n
-
-        src.on_mic = _publish_mic
-        src.on_levels = _publish_levels
+        src.on_vox = _publish
+        shared.vox_gate = float(src.vox_gate_raw)
         self._ui24 = src
-        _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s mic_slots=%s"
-                     % (src.beat_channels, src.beat_mode, src.mic_slots))
+        _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s vox=%s"
+                     % (src.beat_channels, src.beat_mode, src.vox_channels))
         return src
-
-    def set_mic_slots(self, slots):
-        """Live re-point of a mic light's channel/threshold, reaching the capture child without a
-        restart -- see Ui24Source.set_mic_slots for why the gates themselves are left alone."""
-        if self._ui24 is not None:
-            self._ui24.set_mic_slots(slots)
 
     def _open_capture(self, device):
         """A Ui24 consumer is already handle-shaped (see ui24_audio._Consumer) and is handed
@@ -2862,7 +2789,7 @@ class _AudioCaptureWorker:
             self.shared.audible = False
             # Deliberately NOT resetting self.silent_for to 0.0 here. It used to be, on EVERY
             # capture-loop restart including the routine "silent 60s+, reopening" self-heal —
-            # which handed Auto Dim's _beat_light_loop a fake "sound just happened" reading
+            # which handed Auto Dim's _beat_pulse_loop a fake "sound just happened" reading
             # (silent_for==0.0, satisfying `sound = silent_for < AUDIO_DIM_SOUND_S`) every time
             # the device reopened, even in total silence. Live-confirmed 2026-08-24: this alone
             # explained a spurious dim-exit-resumed every ~60-90s, always right around a
@@ -3375,7 +3302,7 @@ class _AudioCaptureWorker:
                     # with the wall clock regardless of what got dropped, so leaving last_sound_t
                     # alone here quietly counts every shed second as evidence the room went quiet.
                     # It didn't; the detector just never saw it. Same "detector knows nothing"
-                    # principle Auto Dim already applies to a capture restart (see _beat_light_loop)
+                    # principle Auto Dim already applies to a capture restart (see _beat_pulse_loop)
                     # -- advance last_sound_t by exactly what was dropped so silent_for HOLDS at
                     # whatever it already was across the gap, instead of growing through it.
                     last_sound_t += gone_frames / capture_rate
@@ -3646,7 +3573,7 @@ class _AudioCaptureWorker:
 
                 # Edge-triggered trace for the latency investigation: exactly when the capture
                 # thread itself first notices sound resuming / silence becoming provable, in wall
-                # time, independent of _beat_light_loop's own 20ms poll. Cheap (fires once per
+                # time, independent of _beat_pulse_loop's own 20ms poll. Cheap (fires once per
                 # state edge, not per chunk) — correlate against AUDIO-DIM-DECIDE below and
                 # SCENE-T to see where the gap between "mic heard it" and "light changed" is.
                 had_hit = last_hit_end is not None
@@ -3735,7 +3662,7 @@ class _AudioCaptureWorker:
                             # Only DRIVE the rig's tempo while Auto Tap is the selected source —
                             # the detector itself runs continuously (see run_forever/_run) so the
                             # lock is already warm whenever the user flips the toggle on. That
-                            # gate now lives in the MAIN process (_beat_light_loop), since
+                            # gate now lives in the MAIN process (_beat_pulse_loop), since
                             # tempo_source/tap/engine all live there, not in this child process —
                             # this just publishes the confirmed bpm unconditionally (cheap, once
                             # per confirmed beat) and bumps a counter so the poller can tell a
@@ -3823,7 +3750,7 @@ class _AudioCaptureWorker:
                         snare_beat_i += 1
                         snare_next_beat += pll.period
                     # Publish the pattern snapshot every pass through this branch (chunk rate, not
-                    # sample rate — cheap). SceneEngine._beat_light_loop reads these through
+                    # sample rate — cheap). SceneEngine._beat_pulse_loop reads these through
                     # AudioTempoDetector's properties (which reapply the `and self.locked` gate at
                     # read time — see there) and, when snare_has_anchor, calls
                     # engine._align_to_audio_beat itself: that call has to happen in the main
@@ -4060,53 +3987,48 @@ class VirtualDriver:
         self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
         self._lock = threading.Lock()
         # Beat Light: self._lights always holds the TRUE color (set_all/set_light/apply_frame are
-        # untouched by pulsing). .state() applies beat_light_blend live at read time instead — so a
+        # untouched by pulsing). .state() applies pulse_blend live at read time instead — so a
         # scene writing concurrently during a flash is read back boosted consistently with
         # whatever's currently mid-ramp, rather than racing a separately-boosted cached copy.
-        self.beat_light_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
-        self.beat_light_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
-        self._resting = [False] * n   # Beat Light: see GoveeDriver._resting
+        self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
+        self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
     def set_all(self, r, g, b, on=True):
         with self._lock:
             self._lights = [{"r": r, "g": g, "b": b, "on": on}] * len(self._lights)
-            self._resting = [False] * len(self._lights)
 
-    def set_light(self, index, r, g, b, on=True, resting=False):
+    def set_light(self, index, r, g, b, on=True):
         with self._lock:
             if 0 <= index < len(self._lights):
                 self._lights[index] = {"r": r, "g": g, "b": b, "on": on}
-                self._resting[index] = resting
 
     def apply_frame(self, states):
         """Replace entire light state atomically. states: list of {r,g,b,on} dicts."""
         with self._lock:
             self._lights = list(states)
-            self._resting = [False] * len(self._lights)
 
     def resize(self, n):
         with self._lock:
             self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
-            self._resting = [False] * n
 
     def state(self):
         with self._lock:
-            if self.beat_light_blend == 1.0:
+            if self.pulse_blend == 1.0:
                 return list(self._lights)
             out = []
-            for i, d in enumerate(self._lights):
-                if d["on"] and not (i < len(self._resting) and self._resting[i]):
+            for d in self._lights:
+                if d["on"]:
                     orig = (d["r"], d["g"], d["b"])
-                    r, g, b = _beat_light_blend(orig, _beat_light_peak(*orig, self.beat_light_cap), self.beat_light_blend)
+                    r, g, b = _pulse_blend(orig, _pulse_peak(*orig, self.pulse_cap), self.pulse_blend)
                     out.append({"r": r, "g": g, "b": b, "on": True})
                 else:
                     out.append(dict(d))
             return out
 
 
-_BEAT_LIGHT_KEEP = object()
+_PULSE_KEEP = object()
 """Sentinel for SceneEngine's strip pulse queue: "leave this field alone". Can't use None —
-beat_light_cap=None is itself a meaningful value (uncapped peak, Beat Light "hard" mode)."""
+pulse_cap=None is itself a meaningful value (uncapped peak, Beat Light "hard" mode)."""
 
 
 
@@ -4126,23 +4048,17 @@ class GoveeDriver:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.min_send_s = type(self).MIN_SEND_S
         # Dirty-tracking: skip a send when the bulb is already at that color.
-        self._last = {}     # ip -> (r, g, b) last actually TRANSMITTED (post beat_light_blend)
+        self._last = {}     # ip -> (r, g, b) last actually TRANSMITTED (post pulse_blend)
         self._last_t = {}   # ip -> monotonic time of last send
         # Beat Light: the last TRUE color requested by a caller (scene code or a pulse reassert),
-        # before any beat_light_blend transform. Kept separate from self._last (which holds whatever
+        # before any pulse_blend transform. Kept separate from self._last (which holds whatever
         # was actually put on the wire) so a pulse ramp always re-derives its flash from the real
         # target — never from its own previous boosted output, and never stomped by a scene's
         # concurrent write landing between two ramp ticks (both paths go through _send_ip, which
-        # applies whatever beat_light_blend currently is to this same true value).
+        # applies whatever pulse_blend currently is to this same true value).
         self._last_true = {}   # ip -> (r, g, b, on)
-        self.beat_light_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
-        self.beat_light_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
-        # Beat Light: ip -> "this bulb's current true color is a DARK_REST_SCENES background-rest
-        # substitution, not the scene's own hero pixel — never boost it on a beat" (see
-        # _bri_apply). Persisted (not a per-call arg to _send_ip) so it's honored by every path
-        # that resends _last_true — beat_light_reassert's ramp, reassert_stale's heal — not just the
-        # original scene write.
-        self._resting = {}
+        self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
+        self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
     @property
     def bulb_ips(self):
@@ -4166,8 +4082,8 @@ class GoveeDriver:
         self._last_true[ip] = (r, g, b, on)
         if not on:
             r, g, b = 1, 1, 1
-        elif self.beat_light_blend != 1.0 and not self._resting.get(ip):
-            r, g, b = _beat_light_blend((r, g, b), _beat_light_peak(r, g, b, self.beat_light_cap), self.beat_light_blend)
+        elif self.pulse_blend != 1.0:
+            r, g, b = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
         r, g, b = int(r), int(g), int(b)
         now = time.monotonic()
         if not force:
@@ -4201,24 +4117,19 @@ class GoveeDriver:
             gap = spread_s / len(live)
             for ip in self._ips:
                 with self._lock:
-                    self._resting[ip] = False   # whole-fleet write has no rest pixels
                     self._send_ip(ip, r, g, b, on, force)
                 if gap:
                     time.sleep(gap)
             return
         with self._lock:
             for ip in self._ips:
-                self._resting[ip] = False
                 self._send_ip(ip, r, g, b, on, force)
 
-    def set_light(self, index, r, g, b, on=True, force=False, resting=False):
-        """Set one light. on=False dims to near-black to keep bulb powered. `resting` (Beat
-        Light): this is a DARK_REST_SCENES background-rest color, not the scene's own hero pixel
-        — never boost it on a beat, see _send_ip."""
+    def set_light(self, index, r, g, b, on=True, force=False):
+        """Set one light. on=False dims to near-black to keep bulb powered."""
         if index < 0 or index >= len(self._ips) or self._ips[index] is None:
             return
         with self._lock:
-            self._resting[self._ips[index]] = resting
             self._send_ip(self._ips[index], r, g, b, on, force)
 
     def clear_rate_cap(self):
@@ -4232,9 +4143,9 @@ class GoveeDriver:
         with self._lock:
             self._last_t.clear()
 
-    def beat_light_reassert(self, final=False):
+    def pulse_reassert(self, final=False):
         """Beat Light: re-send every bulb's TRUE target (self._last_true) through the normal send
-        path, so it picks up whatever self.beat_light_blend currently is. Runs UNFORCED mid-ramp — the
+        path, so it picks up whatever self.pulse_blend currently is. Runs UNFORCED mid-ramp — the
         dirty check + per-bulb rate cap in _send_ip stay in charge, so a bulb whose post-blend
         wire bytes haven't changed gets no packet at all, and one that just took a scene write
         isn't pushed past min_send_s (a dropped step is retried by the next one). The old forced
@@ -4632,12 +4543,12 @@ TM_MAX_POINTS = 2000              # server-side decimation ceiling for a full hi
 # new measurement — except frame_late_*/late_ms_max, see _PACE below.
 TM_SERIES = (
     "cpu_load1", "proc_cpu_pct", "mem_avail_mb", "audio_backlog_s", "audio_shed_rate", "audio_skew",
-    "audio_capture_busy", "audio_level", "frame_late_flush", "frame_late_beat_light",
+    "audio_capture_busy", "audio_level", "frame_late_flush", "frame_late_pulse",
     "frame_late_scene", "late_ms_max", "tx_pps", "strip_fps", "flush_hz", "threads", "http_reqs",
     "state_build_ms", "state_cpu_ms", "state_json_ms", "scene_switch_ms", "sample_slip_ms",
     "scene_hz",
     # Worst gap this sample between a beat-grid boundary and the frame that acted on it. The
-    # scene-side companion to Beat Light's beat_light_off_ms; see SceneEngine._beat_edge.
+    # scene-side companion to Beat Light's pulse_off_ms; see SceneEngine._beat_edge.
     "scene_beat_off_ms",
     # Frame-phase accounting (see _PHASE). scene_body_ms is the mean wall cost of one scene
     # frame EXCLUDING its pacing sleep — the "is the frame too expensive" number, against a
@@ -4660,7 +4571,7 @@ TM_SERIES = (
     # running" is a first-class number here, not housekeeping.
     "cpu_metrics", "cpu_diagwrite", "cpu_drift", "cpu_wkwatch", "cpu_stripwatch",
     "cpu_bulbdelay", "cpu_idlereassert", "cpu_pulsedelay", "cpu_auto", "cpu_tapchase",
-    "cpu_sigmon", "cpu_diagsample", "cpu_monitor", "cpu_http", "cpu_mic",
+    "cpu_sigmon", "cpu_diagsample", "cpu_monitor", "cpu_http",
     # proc_cpu_pct minus every attributed bucket: what is still unaccounted for. A residual
     # series is the only guard against an attribution table that quietly stops adding up.
     "cpu_unattributed",
@@ -4669,7 +4580,7 @@ TM_SERIES = (
 # detectors, and averaging a 400ms stall across a 20-sample bucket erases the thing we
 # built the panel to find.
 TM_SERIES_MAX = frozenset((
-    "audio_shed_rate", "frame_late_flush", "frame_late_beat_light", "frame_late_scene",
+    "audio_shed_rate", "frame_late_flush", "frame_late_pulse", "frame_late_scene",
     "late_ms_max", "state_build_ms", "state_cpu_ms", "state_json_ms", "scene_switch_ms",
     "sample_slip_ms",
     # A spike detector: the complaint is that the error VARIES, so a decimation bucket that
@@ -4702,7 +4613,7 @@ _TM = None                        # the _SessionMetrics ring; None until _metric
 # The frame_late_* ones are incremented ONLY inside branches that had already decided the tick
 # was late, so the steady-state cost of this instrumentation is exactly zero.
 _PACE = {
-    "flush_late": 0, "beat_light_late": 0, "scene_late": 0, "late_ms": 0.0,
+    "flush_late": 0, "pulse_late": 0, "scene_late": 0, "late_ms": 0.0,
     "http_reqs": 0, "state_build_ms": 0.0, "state_cpu_ms": 0.0, "state_json_ms": 0.0,
     "scene_switch_ms": 0.0, "flush_ticks": 0,
     # Scene-loop iterations. The ONLY way to tell "rendered 40 frames and deduped 32" from
@@ -4867,7 +4778,7 @@ def _loop_cpu_delta(prev, now, name):
 _CPU_BUCKETS_IN_PROC = (
     "scene", "pulse", "roll", "metrics", "diagwrite", "drift", "wkwatch", "stripwatch",
     "bulbdelay", "idlereassert", "pulsedelay", "auto", "tapchase", "sigmon", "diagsample",
-    "monitor", "mic",
+    "monitor",
     # Not a loop: the thread-per-request HTTP server (see ThreadingHTTPServerImpl). It belongs
     # here anyway — it is real CPU in this process competing for the same GIL as the render
     # loop, and leaving it out is what made cpu_unattributed sit at ~5% unexplained.
@@ -5363,7 +5274,7 @@ def _metrics_sampler(engine):
                     wk_prev.setdefault(k, 0.0)
             # Read-and-zero: each sample reports the interval since the last one.
             pace = dict(_PACE)
-            _PACE["flush_late"] = _PACE["beat_light_late"] = _PACE["scene_late"] = 0
+            _PACE["flush_late"] = _PACE["pulse_late"] = _PACE["scene_late"] = 0
             _PACE["late_ms"] = 0.0
             _PACE["http_reqs"] = 0
             _PACE["state_build_ms"] = 0.0
@@ -5409,7 +5320,7 @@ def _metrics_sampler(engine):
                 "audio_capture_busy": getattr(at, "_capture_busy_s", 0.0),
                 "audio_level": getattr(at, "level", 0.0),
                 "frame_late_flush": pace["flush_late"],
-                "frame_late_beat_light": pace["beat_light_late"],
+                "frame_late_pulse": pace["pulse_late"],
                 "frame_late_scene": pace["scene_late"],
                 # Drained, not read: a running max that is never reset reports the worst edge
                 # since boot forever, which is the same latched-telemetry failure the /state
@@ -5464,7 +5375,6 @@ def _metrics_sampler(engine):
                 "cpu_diagsample": _loop_pct("diagsample"),
                 "cpu_monitor": _loop_pct("monitor"),
                 "cpu_http": _loop_pct("http"),
-                "cpu_mic": _loop_pct("mic"),
                 # `flush` is added back in ONLY when the workers are off. The exclusion in
                 # _CPU_BUCKETS_IN_PROC is right when they are running (cpu_flush is then the
                 # workers' own CPU, off this process's clock, and subtracting it would drive the
@@ -7004,10 +6914,10 @@ class SceneEngine:
     # pulse in unison across the whole stage on a beat-unrelated period.
     #
     # DARK_REST_MIN (inherited from the old DARK_BREATHE_FLOOR) ISN'T just cosmetic. Beat Light's
-    # flash (_beat_light_peak) deliberately skips pixels whose brightest channel is <=2/255 — real
+    # flash (_pulse_peak) deliberately skips pixels whose brightest channel is <=2/255 — real
     # "off" bulbs are stored as (1,1,1), and boosting that would flash every dark bulb. The floor
     # guarantees every dark segment always sits just above that exclusion, so the EXISTING
-    # per-beat beat_light_blend wire transform (already correct, already active during
+    # per-beat pulse_blend wire transform (already correct, already active during
     # chase/sparkle/fireworks) picks it up and flashes it in sync every time, same as any other
     # lit pixel — no new beat-aware code needed. It matters most on STRIPS, whose eff_min at Min 0
     # is only STRIP_REF_MIN (1%) and would otherwise fall under the cutoff. At DARK_REST_MIN
@@ -7015,13 +6925,6 @@ class SceneEngine:
     # above the mx<=2 cutoff, still imperceptible at rest.
     DARK_REST_SCENES = frozenset({"pulse", "sparkle", "fireworks", "chase"})
     DARK_REST_MIN = 0.03
-    # Beat Light exemption (2026-09-11 request): of DARK_REST_SCENES, which ones actually have a
-    # "hero" pixel distinct from their background rest (a comet head, a spark, a chase dot) that
-    # the flash should keep hitting while the rest stays dark. Pulse/"Dim" has no such
-    # distinction — it's one breathing whole-device color, nothing to single out — so it keeps
-    # today's behavior (DARK_REST_MIN's floor flashes in sync, same as any other lit pixel) and
-    # is deliberately left out here.
-    BEAT_LIGHT_HERO_SCENES = frozenset({"sparkle", "fireworks", "chase"})
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
     LOCATION_REST_MIN = 0.10
@@ -7066,11 +6969,7 @@ class SceneEngine:
     # identifying a bulb by touch reads better as a plain, familiar "work light" than as its own
     # (possibly hard-to-place) scene color turned all the way up. Strips/segments are unaffected —
     # see the `warm=` param on _highlight_color/_highlight_blend and its call site in _set_light.
-    # 2026-09-11: was a fixed constant; now the WARM endpoint of the white_warmth knob (see
-    # _warm_white()) — a single slider blends every "white" in the rig between this and
-    # COOL_WHITE_RGB instead of there being two separate fixed white choices.
-    HIGHLIGHT_BULB_WARM_WHITE = (255, 196, 137)   # ~2700-3000K warm white — warmth knob's t=0 end
-    COOL_WHITE_RGB = (255, 255, 255)              # warmth knob's t=1 end
+    HIGHLIGHT_BULB_WARM_WHITE = (255, 196, 137)   # ~2700-3000K warm white
     # Hold-current-scene tap chase: holding the scene button that's ALREADY playing sweeps a
     # beat-synced tap down the stage (see _tapchase_loop) instead of the plain recolor-on-hold.
     TAP_FADE_S = 0.5   # bulb on-time per tap (peak-to-off)
@@ -7307,12 +7206,9 @@ class SceneEngine:
     # Rides INSIDE the brightness window (authors value in [BRI_REF_MIN..1] before _set_slot, so the
     # flash hits the max thumb and the floor hits the min thumb). Always on.
     SAWTOOTH_SCENES = {"split", "checkers", "disco"}
-    # 11 hues, pure 360/11-degree spacing (colorsys.hsv_to_rgb(i/11, 1.0, 1.0), i=0..10) — replaces
-    # the old unevenly-clustered 10 (2026-09-11, user request). Mirrors the non-noDrift swatch
-    # PRESETS in ui/index.html — keep in sync (see the comment above SCENE_GROUPS).
-    AUTO_COLORS = [(255, 0, 0), (255, 139, 0), (232, 255, 0), (93, 255, 0),
-                   (0, 255, 46), (0, 255, 185), (0, 185, 255), (0, 46, 255),
-                   (93, 0, 255), (232, 0, 255), (255, 0, 139)]
+    AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
+                   (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
+                   (180, 0, 255), (255, 0, 160)]
     # Color used to change on its OWN 32-beat cadence, independent of the 64-beat scene-switch
     # window — so a color change could land mid-scene instead of alongside a scene change. User
     # asked (2026-08-26) for color to change only when the scene does; _auto_pick_color() is now
@@ -7465,12 +7361,6 @@ class SceneEngine:
         self.bri_max_strip_target = 1.0
         self.bri_min_bulb_target = 0.0
         self.bri_max_bulb_target = 1.0
-        # White warmth knob: 0 = HIGHLIGHT_BULB_WARM_WHITE, 1 = COOL_WHITE_RGB. Eased alongside
-        # the brightness scalars by the same _brightness_ease_loop/thread (see _warm_white()).
-        # Default fully bright per user request (2026-09-11).
-        self.white_warmth = 1.0
-        self.white_warmth_target = 1.0
-        self._live_color_is_white = False
         self._bri_gen = 0
         self._bri_stop = threading.Event()
         self._bri_thread = None
@@ -7526,22 +7416,18 @@ class SceneEngine:
         # pins them to full brightness (hue preserved) so they spotlight whatever the
         # scene is painting, without dimming/strobing/going off with the rest.
         self._highlight = set()
-        # device index -> [mic slot, ...]. Inverted from settings.ui24's mic_lights slot list at
-        # load time, because the question asked on every light write is "which mics own THIS
+        # device index -> [vox slot, ...]. Inverted from settings.ui24's {channel: [devices]} at
+        # load time, because the question asked on every light write is "which singers own THIS
         # device" and answering that from the settings shape would be a scan per light per frame.
-        self._mic_lights = {}
-        self._mic_held = set()     # devices currently held BY A LIVE MIC PAST ITS THRESHOLD
-        self._ui_highlight = []    # the operator's own touch-hold, kept so the two can be unioned
-        self._mic_stop = threading.Event()
-        # The mapping as CONFIGURED -- one entry per slot: {"channel", "threshold", "lights"}.
-        # The UI assigns by slot and the render path asks by device; publishing only the inverted
-        # form would make the picker reconstruct the operator's own input, which is how a UI and
-        # a server start disagreeing about what was set.
-        self._mic_lights_cfg = []
-        # Master switch for the mic-light overlay. Separate from "has anyone been assigned a
-        # light": an operator needs to be able to kill the effect mid-set without losing the
-        # assignment work, and get it back with one tap.
-        self.mic_light_enabled = True
+        self._vox_lights = {}
+        # The mapping as CONFIGURED (channel -> devices), kept beside the inverted lookup table.
+        # The UI assigns by channel and the render path asks by device; publishing only the
+        # inverted form would make the picker reconstruct the operator's own input, which is how
+        # a UI and a server start disagreeing about what was set.
+        self._vox_lights_cfg = {}
+        self._vox_channels = []
+        self._vox_cache = None
+        self._vox_cache_t = 0.0
         self._tm_hold = None       # open HOLD timeline interval, if any (see _tm_track_hold)
         self._tm_hold_peak = 0
         self._tm_hold_changes = 0
@@ -7586,7 +7472,7 @@ class SceneEngine:
         # what Auto Scene is doing, not just that it's on.
         self._auto_current_group = None
         # Whether the room is currently "silent" for Auto Scene's own purposes — set/cleared in
-        # _beat_light_loop off the SAME quiet_since/loud_since debounce Auto Dim uses, but
+        # _beat_pulse_loop off the SAME quiet_since/loud_since debounce Auto Dim uses, but
         # deliberately independent of silence_fallback_enabled: Auto Scene's own readout and its
         # "any silence resets to normal" rule must work whether or not Auto Dim is switched on.
         self._auto_silent_active = False
@@ -7661,11 +7547,6 @@ class SceneEngine:
         # the old per-call StripDriver.fill (1 s keepalive + rate cap) produced when a scene touched
         # the strip index only intermittently.
         self._strip_buf = {}           # ip -> [(r,g,b) | None per segment]  latest pending colors
-        # Beat Light: ip -> [bool per segment] parallel to _strip_buf — True where that segment is
-        # currently a DARK_REST_SCENES background-rest pixel (see _bri_apply), so the non-worker
-        # flush loop can tell StripDriver.frame/fill not to boost it on a beat. Same shape and
-        # lifecycle as _strip_buf (resized/reset alongside it), never read on its own.
-        self._strip_rest_buf = {}
         self._strip_raw_buf = {}       # slot -> (r,g,b,on) RAW pre-_bri_apply target, for entry blends
         # Strip slew (soft transition): on the abrupt all-at-once scenes (all/checkers/everywhere/
         # location) a strip should EASE to its new colors over ~_strip_slew_s instead of hard-cutting.
@@ -7714,7 +7595,6 @@ class SceneEngine:
         # answer could change.
         self._strip_lock = threading.Lock()
         self._bus_outg_last = {}       # (ip, seg) -> last pushed outgoing flag; see _bus_outgoing
-        self._bus_rest_last = {}       # (ip, seg) -> last pushed resting flag; see _bus_write_rest
         self._strip_mapping_suppress = set()  # IPs the flush loop must skip during the mapping chase
         self._strip_flush_stop = threading.Event()
         self._strip_flush_thread = threading.Thread(target=self._strip_flush_loop, daemon=True)
@@ -7756,21 +7636,19 @@ class SceneEngine:
         self._delay_flush_thread = threading.Thread(target=self._bulb_delay_flush_loop, daemon=True)
         self._delay_flush_thread.start()
         self._idle_reassert_stop = threading.Event()
-        self._mic_thread = threading.Thread(target=self._mic_light_loop, daemon=True)
-        self._mic_thread.start()
         self._idle_reassert_thread = threading.Thread(target=self._idle_reassert_loop, daemon=True)
         self._idle_reassert_thread.start()
-        # Beat Light rides that same delay line on strips — see _set_beat_light_blend. Blend/cap
-        # changes destined for self.strips queue here and land _beat_light_strip_lag seconds late,
+        # Beat Light rides that same delay line on strips — see _set_pulse_blend. Blend/cap
+        # changes destined for self.strips queue here and land _pulse_strip_lag seconds late,
         # so the flash hits at the same instant as the scene color it's flashing.
-        self._beat_light_q = deque()        # (due_monotonic, blend, cap, force)
-        self._beat_light_q_lock = threading.Lock()
-        self._beat_light_q_stop = threading.Event()
+        self._pulse_q = deque()        # (due_monotonic, blend, cap, force)
+        self._pulse_q_lock = threading.Lock()
+        self._pulse_q_stop = threading.Event()
         # Signalled whenever something is queued (or the loop must re-evaluate). Without it the
-        # delay loop woke at 40Hz around an empty deque forever — see _beat_light_delay_loop.
-        self._beat_light_q_wake = threading.Event()
-        self._beat_light_q_thread = threading.Thread(target=self._beat_light_delay_loop, daemon=True)
-        self._beat_light_q_thread.start()
+        # delay loop woke at 40Hz around an empty deque forever — see _pulse_delay_loop.
+        self._pulse_q_wake = threading.Event()
+        self._pulse_q_thread = threading.Thread(target=self._pulse_delay_loop, daemon=True)
+        self._pulse_q_thread.start()
         # In-progress mapping of a multi-zone device (only meaningful while mapping that bulb):
         self._mapping_seg = 1          # resolved segment count of the bulb being placed
         self._mapping_dir = 1          # +1/-1 direction of its traveling-light chase
@@ -7826,27 +7704,6 @@ class SceneEngine:
         # the overlay just to flip a Rows/Devices checkbox never sets this.
         self._mapping_touched_lights = False
 
-        # Remap (2026-09-11): fix a couple of wrongly-placed BULBS without redoing the whole rig.
-        # Deliberately separate from the _mapping_* state above — full Map and Remap never run at
-        # once, but Remap must NOT touch anything full Map owns. Unlike full Map, the rest of the
-        # stage keeps showing its normal running scene throughout — only the bulb currently "in
-        # play" (armed for decouple confirmation, or waiting to be placed) identifies, driven by
-        # direct UDP (see _remap_blink_loop), same technique _light_mapping_bulb uses. Never grows
-        # the grid — only existing light_map positions are ever valid targets, and bulb count is
-        # conserved by construction (every decoupled bulb sits in _remap_queue until re-placed).
-        self._remap_active = False
-        self._remap_map = []          # working copy of light_map, edited live; committed at Done
-        self._remap_old_map = []      # snapshot for Cancel
-        self._remap_queue = []        # [{'idx': orig_stage_idx, 'ip': ip}, ...] FIFO awaiting a home
-        self._remap_pending_confirm = None   # {'idx':, 'ip':} armed by tap 1, awaiting tap 2
-        # Positions self.real/light_map still thinks are live but are actually being hand-driven
-        # by the blink loop — the running scene's normal writes to these must be suppressed (see
-        # _dispatch_real) or they'd fight the identify blink for the same physical bulb.
-        self._remap_suppress = set()
-        self._remap_history = []      # [{'type': 'decouple'|'assign', ...}, ...] for Undo
-        self._remap_stop = threading.Event()
-        self._remap_thread = None
-
         # Row enable/disable (see _resolve_disabled_rows): a whole physical row (front/back/
         # audience) can be frozen at its last color without a remap — independent of the
         # mapping/calibration state machine entirely, so toggling it never touches light_map
@@ -7869,7 +7726,7 @@ class SceneEngine:
         self.audio_tempo = AudioTempoDetector(tap, self)
 
         # Beat Light ("Beat Light" toggle): a brightness-only flash on every beat, layered on top
-        # of whatever scene is currently showing — see _beat_light_loop/flash_boost. Orthogonal
+        # of whatever scene is currently showing — see _beat_pulse_loop/flash_boost. Orthogonal
         # to tempo_source: works with manual tap-tempo or audio tempo, whichever is driving bpm.
         self.pulse_enabled = False
         # Flash style: "soft" (gentlest — rises to the peak across the tail of the previous beat
@@ -7880,28 +7737,28 @@ class SceneEngine:
         # no decay ramp at all), "reverse" (builds up across the beat gap instead of decaying
         # from a peak, then snaps back with virtually no tail). Every style's peak lands on the
         # same instant — the beat itself. Persisted independent of pulse_enabled so the choice
-        # survives Beat Light being toggled off/on — see _fire_beat_light_flash.
+        # survives Beat Light being toggled off/on — see _fire_pulse_flash.
         self.pulse_style = "medium"
-        # Rate multiplier on top of whatever stride _beat_light_stride would otherwise return (the
+        # Rate multiplier on top of whatever stride _pulse_stride would otherwise return (the
         # fixed every-4th-beat fallback, or a detected snare pattern's own period) — 0.5 halves
         # the flash rate, 2/4 double/quadruple it, all on the SAME PLL beat grid, inheriting the
-        # same confidence/lock gating. See _beat_light_stride.
+        # same confidence/lock gating. See _pulse_stride.
         self.pulse_rate = 1
-        self._beat_light_gen = 0   # ramp-generation token — see _fire_beat_light_flash
-        # The "soft"/"med" pre-rise claims _beat_light_gen for the beat it's armed for, so the later
+        self._pulse_gen = 0   # ramp-generation token — see _fire_pulse_flash
+        # The "soft"/"med" pre-rise claims _pulse_gen for the beat it's armed for, so the later
         # peak call knows to reuse that token instead of superseding it — see
-        # _fire_beat_light_pre_rise/_fire_beat_light_flash.
-        self._beat_light_soft_rise_gen = 0
-        self._beat_light_soft_rise_bi = None
+        # _fire_pulse_pre_rise/_fire_pulse_flash.
+        self._pulse_soft_rise_gen = 0
+        self._pulse_soft_rise_bi = None
         # The gap between flashes (stride x beat) captured when a rise is armed, so the matching
-        # fall spans the same interval — see _fire_beat_light_soft. None until the first armed rise.
-        self._beat_light_flash_span_s = None
+        # fall spans the same interval — see _fire_pulse_soft. None until the first armed rise.
+        self._pulse_flash_span_s = None
         # "reverse" style's build-up runs during the WHOLE gap leading up to the beat it's armed
         # for (so the peak lands exactly ON that beat, not after it — mirror of soft's rise, but
         # spanning virtually the whole gap instead of a short pre-rise window), claiming
-        # _beat_light_gen the same way — see _fire_beat_light_reverse_build/_fire_beat_light_reverse_release.
-        self._beat_light_reverse_build_gen = 0
-        self._beat_light_reverse_build_bi = None
+        # _pulse_gen the same way — see _fire_pulse_reverse_build/_fire_pulse_reverse_release.
+        self._pulse_reverse_build_gen = 0
+        self._pulse_reverse_build_bi = None
         self._pulse_fallback_scene = None   # scene to restore once sound comes back — see
                                              # _enter_pulse_fallback/_exit_pulse_fallback
         # Whether the rig is CURRENTLY parked in the Auto Dim fallback. Tracked as an explicit flag
@@ -7917,16 +7774,16 @@ class SceneEngine:
         # ...and the same for the flash floor itself (AUDIO_CONF_FLASH_MIN/_FLASH_DROP): whether
         # Beat Light is currently in its "flashing" state, so the decision to STOP needs a lower
         # confidence than the decision to START.
-        self._beat_light_flash_on = False
+        self._pulse_flash_on = False
         # Whether Beat Light would flash AT ALL right now, and a monotonic count of flashes that
         # have actually happened. Both are published in /state: the UI cannot re-derive either one,
-        # because the stride/phase decision lives here (see _beat_light_stride, _beat_light_phase) and
+        # because the stride/phase decision lives here (see _pulse_stride, _pulse_phase) and
         # depends on lock, audibility, confidence, the snare period, the current scene and Auto
         # Dim. A browser animating its own guess of the beat grid would drift away from what the
         # lamps are really doing, which is exactly the thing worth being able to see.
-        self._beat_light_firing = False
-        self._beat_light_fire_seq = 0
-        # The scene-side twin of _beat_light_fire_off (see _beat_edge). Beat Light polls the beat grid
+        self._pulse_firing = False
+        self._pulse_fire_seq = 0
+        # The scene-side twin of _pulse_fire_off (see _beat_edge). Beat Light polls the beat grid
         # at a fixed 50Hz and lands ~11ms past each tick; a scene loop polls the SAME grid once
         # per rendered frame, and the render loop was MEASURED on the rig at 10.3Hz under Strobe
         # and 7.0Hz under Checkers (2026-09-09) — so a scene's edge landed ~48ms and ~71ms late
@@ -7945,18 +7802,18 @@ class SceneEngine:
         # "On Silence": when the room goes genuinely quiet (nothing above the level gate for
         # AUDIO_DIM_QUIET_S/_ENTER_S), fall back to the Pulse scene until sound returns —
         # armed from boot, with no requirement that the mic has ever heard anything first (see
-        # _beat_light_loop). Independent of Beat Light, and of the tempo source: the detector
+        # _beat_pulse_loop). Independent of Beat Light, and of the tempo source: the detector
         # listens continuously, so "the room went quiet" is one rule in both manual and Auto Tap
         # mode.
         self.silence_fallback_enabled = False
         # Beat/silence watcher runs for the server's whole lifetime (not just while Beat Light is
         # on) — it's what lets Beat Light pause flashing on an ordinary lock loss (and resume on its
         # own on relock, no re-toggle) and keeps watching for a real silence to restore/switch the
-        # scene from. See _beat_light_loop.
-        self._beat_light_thread = threading.Thread(target=self._beat_light_loop, daemon=True)
-        self._beat_light_thread.start()
+        # scene from. See _beat_pulse_loop.
+        self._pulse_thread = threading.Thread(target=self._beat_pulse_loop, daemon=True)
+        self._pulse_thread.start()
 
-    def _update_staged_color(self, r, g, b, is_white=False):
+    def _update_staged_color(self, r, g, b):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
         # change — normal drift (>0) re-centers on the new color below without restarting.
         if self._gliding:
@@ -7968,9 +7825,6 @@ class SceneEngine:
         self.staged_color = (int(r), int(g), int(b))
         self._drift_anchor_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         self.live_color = self.staged_color
-        # White is the one swatch that isn't a fixed RGB — it tracks the white_warmth knob live.
-        # See _brightness_ease_loop, which re-stages _warm_white() every tick while this is set.
-        self._live_color_is_white = is_white
 
     def _live_color_eased(self):
         """live_color, eased from the color that was showing at the moment of the last color
@@ -8470,7 +8324,7 @@ class SceneEngine:
         # discovers its beat edge only at its next RENDERED frame, so on this router's 3-18Hz
         # render loop the edge lands 55-320ms late and by a different amount each time --
         # while Beat Light, polling the identical grid on a fixed 50Hz tick, lands ~11ms late
-        # (see _beat_light_fire_off). That gap is the whole of "Checkers and Beat Light are both on
+        # (see _pulse_fire_off). That gap is the whole of "Checkers and Beat Light are both on
         # the beat but visibly disagree", and on Strobe -- a 135ms square wave at speed 3 --
         # the varying part of it is the uneven on/off.
         #
@@ -8713,7 +8567,7 @@ class SceneEngine:
         self._resolve_disabled_skus()   # ditto for SKU whitelist vs. light_map contents
 
     DEVICE_DELAY_DEFAULT_STRIP_S = 0.1   # multi-segment strips react faster than bulbs by default
-    _beat_light_strip_lag = 0.0   # class default so a pulse can never precede _resolve_device_delays
+    _pulse_strip_lag = 0.0   # class default so a pulse can never precede _resolve_device_delays
 
     def _resolve_device_delays(self):
         """(Re)compute each mapped device's output delay: DEVICE_DELAY_DEFAULT_STRIP_S for
@@ -8728,10 +8582,10 @@ class SceneEngine:
                 strip_delay[ip] = delay
         self._dev_delay = dev_delay
         self._strip_delay = strip_delay
-        # Beat Light's strip lag (see _set_beat_light_blend). Scalar, not per-ip: beat_light_blend is one
+        # Beat Light's strip lag (see _set_pulse_blend). Scalar, not per-ip: pulse_blend is one
         # attribute on the single shared StripDriver, so a per-strip lag isn't expressible —
         # every strip shares the same default delay today, so the max is exact in practice.
-        self._beat_light_strip_lag = max(strip_delay.values(), default=0.0)
+        self._pulse_strip_lag = max(strip_delay.values(), default=0.0)
         self._bulb_delay_buf = {k: v for k, v in self._bulb_delay_buf.items() if k in dev_delay}
 
     # ── Slot space: the expanded render array ────────────────────────────────────
@@ -9125,26 +8979,19 @@ class SceneEngine:
         return [list(range(len(self._slots)))]
 
     # ── Strip output buffer + flush thread ───────────────────────────────────────
-    def _strip_fill(self, ip, r, g, b, on=True, resting=False):
+    def _strip_fill(self, ip, r, g, b, on=True):
         """Buffer a whole-device color for a strip (every segment the same) — the universal path
         for every scene that treats the strip as one coherent color. off → genuinely black: unlike
         the bulb driver's near-black-keeps-it-powered trick (there's no real power opcode either
         way — colorwc is always what's sent, see GoveeDriver._send_ip), a strip's many LEDs made
         (1,1,1) visibly glow as a line of light even though a single flood bulb at the same value
-        read as off — so Off (and any other on=False write) goes to true (0,0,0) here.
-
-        `resting` (Beat Light): this whole-device color is a DARK_REST_SCENES substitution, not
-        a scene's own hero pixel — never boost it on a beat. Only reaches the non-worker flush
-        loop's _strip_rest_buf read today; a worker-mode rig still boosts this rare combination
-        (a bulb-string device that's also a DARK_REST_SCENES rest cell) until it's seen to matter
-        in practice, bounded by clear_rest_all() on every scene switch either way."""
+        read as off — so Off (and any other on=False write) goes to true (0,0,0) here."""
         if ip is None:
             return
         n = self._strip_n.get(ip, 1)
         col = (int(r), int(g), int(b)) if on else (0, 0, 0)
         with self._strip_lock:
             self._strip_buf[ip] = [col] * n
-            self._strip_rest_buf[ip] = [resting] * n
         self._bus_write_all(ip, col, n)
 
     def _note_fill_raw(self, dev, r, g, b, on):
@@ -9157,21 +9004,19 @@ class SceneEngine:
         for slot in self._dev_slot_list(dev):
             self._strip_raw_buf[slot] = (r, g, b, on)
 
-    def _strip_write_seg(self, ip, seg, r, g, b, on=True, resting=False):
+    def _strip_write_seg(self, ip, seg, r, g, b, on=True):
         """Buffer one segment's color (the per-segment field path: rainbow, fireworks, …).
 
-        Skips the write entirely when the segment is already showing this exact color AND its
-        `resting` flag (Beat Light: "this is a DARK_REST_SCENES background pixel, not the
-        scene's hero pixel — never boost it on a beat", see _bri_apply) is unchanged. Scenes
+        Skips the write entirely when the segment is already showing this exact color. Scenes
         repaint every slot every frame whether or not anything changed — Sparkle rewrites every
         dark segment as black on every tick by design, a static scene rewrites all of it — so
         for most scenes the majority of these calls carry no new information at all.
 
-        Deduping against `_strip_buf`/`_strip_rest_buf` themselves rather than a side cache is
-        deliberate: every other writer (_strip_fill, _strip_reset, the mapping paths) also goes
-        through that buffer, so the comparison cannot go stale behind a writer that forgot to
-        invalidate. The one place it could is a slot being re-attached to the bus with the
-        buffer unchanged — hence the forced full repaint in _bus_attach.
+        Deduping against `_strip_buf` itself rather than a side cache is deliberate: every other
+        writer (_strip_fill, _strip_reset, the mapping paths) also goes through that buffer, so
+        the comparison cannot go stale behind a writer that forgot to invalidate. The one place
+        it could is a slot being re-attached to the bus with the buffer unchanged — hence the
+        forced full repaint in _bus_attach.
 
         Safe with respect to the wire: a skipped write means the bus keeps the identical bytes,
         and the worker re-reads the bus every one of its own ticks regardless (bus.read in
@@ -9187,21 +9032,14 @@ class SceneEngine:
         _PHASE["seg_offered"] += 1
         with self._strip_lock:
             buf = self._strip_buf.get(ip)
-            fresh = buf is None or len(buf) != n
-            if fresh:
+            if buf is None or len(buf) != n:
                 buf = [(0, 0, 0)] * n
                 self._strip_buf[ip] = buf
-            rbuf = self._strip_rest_buf.get(ip)
-            if rbuf is None or len(rbuf) != n:
-                rbuf = [False] * n
-                self._strip_rest_buf[ip] = rbuf
-            if not fresh and buf[seg - 1] == col and rbuf[seg - 1] == resting:
+            elif buf[seg - 1] == col:
                 _PHASE["seg_skipped"] += 1
                 return                      # unchanged — see the docstring
             buf[seg - 1] = col
-            rbuf[seg - 1] = resting
         self._bus_write_seg(ip, seg, col, n)
-        self._bus_write_rest(ip, seg, resting)
 
     def _strip_reset(self):
         """Snap every mapped strip to dark for a clean scene handoff: overwrite its buffer with black
@@ -9218,7 +9056,6 @@ class SceneEngine:
                     continue
                 n = self._strip_n.get(ip, 1)
                 self._strip_buf[ip] = [(0, 0, 0)] * n
-                self._strip_rest_buf[ip] = [False] * n
                 reset.append((ip, n))
         for ip, n in reset:
             self._bus_write_all(ip, (0, 0, 0), n)
@@ -9386,20 +9223,6 @@ class SceneEngine:
                 return
         if 1 <= seg <= STRIP_MAX_SEGS:
             bus.write_seg(slot, seg, col)
-
-    def _bus_write_rest(self, ip, seg, resting):
-        # Beat Light: mirrors _bus_outgoing's shape — written once per segment per frame, value
-        # changes only when a DARK_REST_SCENES segment crosses in/out of "resting", so the dict
-        # compare skips a ctypes store on every one of the many frames where nothing moved.
-        if self._bus_rest_last.get((ip, seg)) == resting:
-            return
-        self._bus_rest_last[(ip, seg)] = resting
-        bus = self._strip_bus
-        if bus is None:
-            return
-        slot = bus.slot_of.get(ip)
-        if slot is not None and 1 <= seg <= STRIP_MAX_SEGS:
-            bus.write_rest(slot, seg, resting)
 
     def _bus_outgoing(self, ip, seg, on):
         # Written once per segment per frame by _set_slot, and its value changes only when a
@@ -9779,19 +9602,12 @@ class SceneEngine:
                     suppress = self._strip_mapping_suppress | self._disabled_row_ips | self._disabled_sku_ips
                     snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
                             if ip not in suppress}
-                    # Beat Light: parallel snapshot of which segments are DARK_REST_SCENES
-                    # background pixels right now — not slewed (a boolean gate, not a continuous
-                    # value), just resized to match `colors` below.
-                    rest_snap = {ip: list(self._strip_rest_buf.get(ip) or ()) for ip in snap}
                 now = time.monotonic()
                 dt = now - prev_t
                 prev_t = now
                 for ip, buf in snap.items():
                     colors = [c if c is not None else (0, 0, 0) for c in buf]
                     colors = self._slew_toward(ip, colors, dt)   # soft fade on abrupt scenes (0 = snap)
-                    resting = rest_snap.get(ip) or []
-                    if len(resting) != len(colors):
-                        resting = (resting + [False] * len(colors))[:len(colors)]
                     off_idx = self._seg_disabled.get(ip)
                     if off_idx:
                         # "Don't use this light" on one segment of this strip — its cell in the
@@ -9810,19 +9626,17 @@ class SceneEngine:
                     delay = self._strip_delay.get(ip, 0.0)
                     if delay <= 0:
                         delay_hist.pop(ip, None)
-                        self.strips.frame(ip, colors, keepalive=keepalive, min_interval=min_interval,
-                                          resting=resting)
+                        self.strips.frame(ip, colors, keepalive=keepalive, min_interval=min_interval)
                         continue
                     dq = delay_hist.setdefault(ip, deque())
-                    dq.append((now, colors, resting))
+                    dq.append((now, colors))
                     send = None
                     while dq and dq[0][0] <= now - delay:
                         send = dq.popleft()
                     while len(dq) > 200:   # safety cap if delay is set very large
                         dq.popleft()
                     if send is not None:
-                        self.strips.frame(ip, send[1], keepalive=keepalive, min_interval=min_interval,
-                                          resting=send[2])
+                        self.strips.frame(ip, send[1], keepalive=keepalive, min_interval=min_interval)
             except Exception:
                 pass
             # Deadline-based pacing, not a fixed wait(0.025): a fixed sleep lets each tick's own
@@ -9932,7 +9746,7 @@ class SceneEngine:
             except Exception:
                 pass
 
-    def _dispatch_real(self, index, r, g, b, on, force=False, resting=False):
+    def _dispatch_real(self, index, r, g, b, on, force=False):
         """Write to the real driver, honoring this device's fixed output delay (resolved per-SKU
         into self._dev_delay — see _resolve_device_delays). delay==0 — the default for every
         device except a multi-segment strip — writes straight through with no added latency.
@@ -9941,22 +9755,17 @@ class SceneEngine:
         in the Devices panel (see _resolve_disabled_skus) is frozen at whatever it was last
         showing — every further write is dropped here, the single common sink every bulb write
         (_set_light, _set_indices, _set_all) funnels through. Mapping's own direct UDP sends
-        bypass this entirely (by design — a disabled row still has to be usable for calibration).
-
-        `resting` (Beat Light): this is a DARK_REST_SCENES background-rest color, not the
-        scene's own hero pixel — never boost it on a beat, see GoveeDriver._resting."""
+        bypass this entirely (by design — a disabled row still has to be usable for calibration)."""
         if index in self._disabled_row_indices or index in self._disabled_sku_indices:
             return
-        if self._remap_active and index in self._remap_suppress:
-            return          # this bulb is being hand-driven by the Remap identify blink instead
         if self._stale_writer():
             return          # a superseded scene's frame — see _stale_writer
         delay = self._dev_delay.get(index, 0.0)
         if delay <= 0:
-            self.real.set_light(index, r, g, b, on, force=force, resting=resting)
+            self.real.set_light(index, r, g, b, on, force=force)
             return
         dq = self._bulb_delay_buf.setdefault(index, deque())
-        dq.append((time.monotonic(), r, g, b, on, force, resting))
+        dq.append((time.monotonic(), r, g, b, on, force))
         while len(dq) > 400:
             dq.popleft()
 
@@ -9974,8 +9783,8 @@ class SceneEngine:
                     while dq and dq[0][0] <= now - delay:
                         send = dq.popleft()
                     if send is not None:
-                        _, r, g, b, on, force, resting = send
-                        self.real.set_light(dev, r, g, b, on, force=force, resting=resting)
+                        _, r, g, b, on, force = send
+                        self.real.set_light(dev, r, g, b, on, force=force)
             except Exception:
                 pass
             self._delay_flush_stop.wait(0.03)
@@ -10133,14 +9942,14 @@ class SceneEngine:
             self._last_frame_t = time.monotonic()
             self._strip_raw_buf[slot] = pre   # pre-boost scene color (see note above)
             if held:
-                rr, rg, rb, ron, rrest = r, g, b, on, False   # spotlight bypasses the brightness cap → full 100%
+                rr, rg, rb, ron = r, g, b, on   # spotlight bypasses the brightness cap → full 100%
             elif raw:
-                rr, rg, rb, ron, rrest = r, g, b, on, False   # location rest floor: exact authored level
+                rr, rg, rb, ron = r, g, b, on   # location rest floor: exact authored level
             else:
                 # A bulb-string device (discrete fixtures, e.g. eave/pathway lights) uses the
                 # bulb brightness floor/curve instead of the strip one — see _bulb_string_indices.
-                rr, rg, rb, ron, rrest = self._bri_apply(r, g, b, on, strip=dev not in self._bulb_string_indices)
-            self._strip_write_seg(ip, seg, rr, rg, rb, ron, resting=rrest)
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on, strip=dev not in self._bulb_string_indices)
+            self._strip_write_seg(ip, seg, rr, rg, rb, ron)
 
     def _slot_last_color(self, slot):
         """What this slot is showing RIGHT NOW, for the crossfade rollout's blend source —
@@ -10671,7 +10480,7 @@ class SceneEngine:
                     # STRIP_REF_MIN instead of silently inheriting the bulb floor (see _bri_apply).
                     # A bulb-string device is excluded — it wants the bulb floor/curve, not the
                     # strip one (see _bulb_string_indices).
-                    cr, cg, cb, con, _c_rest = self._bri_apply(r, g, b, on,
+                    cr, cg, cb, con = self._bri_apply(r, g, b, on,
                         strip=i in self._strip_indices and i not in self._bulb_string_indices)
                 else:
                     cr, cg, cb, con = rr, rg, rb, rest_on                 # rest: raw, bypasses window
@@ -10707,6 +10516,19 @@ class SceneEngine:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
             r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
+        # Singer overlay: blend toward WHITE at full brightness by how loudly whoever is
+        # assigned to this light is singing. Applied HERE rather than inside _highlight_blend
+        # because that only runs for a device being touch-held — wrapping it would mean a
+        # singer's light lit up only while someone also had a finger on it. Kept separate from
+        # _highlight for the same reason in reverse: a hold is binary and eases toward the scene
+        # colour maxed out, this is continuous and goes to white, and sharing one slot would have
+        # them fighting whenever a singer's light was also held.
+        vox = 0.0 if held else self._vox_boost(index)
+        if vox > 0.002:
+            r = int(r + (255 - r) * vox)
+            g = int(g + (255 - g) * vox)
+            b = int(b + (255 - b) * vox)
+            on = True
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
@@ -10937,7 +10759,7 @@ class SceneEngine:
     def _beat_edge(self, beat_s):
         """Stamp how late this frame is discovering a beat-grid edge, in seconds.
 
-        The scene-side twin of _beat_light_fire_off (_beat_light_loop), computed identically and
+        The scene-side twin of _pulse_fire_off (_beat_pulse_loop), computed identically and
         against the same grid so the two are directly comparable -- which is the entire point.
         Beat Light already published its own lateness; the scenes it is supposed to agree with
         published nothing, so "Beat Light and Checkers disagree" could only ever be argued
@@ -11003,20 +10825,20 @@ class SceneEngine:
             self._tls.stop.wait(min(0.05, deadline - time.time()))
 
     # Beat Light ("Beat Light" toggle) — brightness-only flash on every beat, independent of
-    # whichever scene thread is running. Composited via each driver's live .beat_light_blend + a
-    # beat_light_reassert() call — NOT by snapshotting-and-resending our own boosted copy, which raced
+    # whichever scene thread is running. Composited via each driver's live .pulse_blend + a
+    # pulse_reassert() call — NOT by snapshotting-and-resending our own boosted copy, which raced
     # against the scene's own concurrent writes (a scene's true-color write landing between two
     # of our timed resends looked identical to the wire as a strobe, since neither side knew about
     # the other). blend=0 is the flash PEAK (every lit pixel snapped toward full brightness via
-    # _beat_light_peak, capped at beat_light_cap in medium/soft mode), blend=1 is back to the scene's true
-    # color. Decay duration tracks the current beat interval (see _fire_beat_light_decay) rather than
+    # _pulse_peak, capped at pulse_cap in medium/soft mode), blend=1 is back to the scene's true
+    # color. Decay duration tracks the current beat interval (see _fire_pulse_decay) rather than
     # a fixed length — it fills almost the entire gap between beats, so a pixel only reaches its true
     # color right as the NEXT beat's peak hits, maximizing dynamic range at every tempo instead of
     # settling early and sitting flat until the next hit.
     #
     # SOFT-MODE STROBE, RESOLVED (2026-08-17): the glitch was never a wrong VALUE on the wire
     # (both value-semantics fixes — the 3x cap, the snapshot/200ms redesign — changed nothing);
-    # it was wire OVERLOAD. The old beat_light_reassert() force-sent the whole fleet on every ramp
+    # it was wire OVERLOAD. The old pulse_reassert() force-sent the whole fleet on every ramp
     # step, bypassing every rate cap: measured offline, 91% of all packets landed in
     # synchronized 13-17-packet bursts 20x/sec, strips hit 55 fps (proven max 40) with
     # back-to-back sub-4ms doubles, and 96% of the scene's own bulb writes were starved out by
@@ -11027,26 +10849,26 @@ class SceneEngine:
     # packets never sent), strip frames aren't reasserted at all mid-ramp (the 40 Hz flush loop
     # propagates the blend itself via frame()'s post-blend wire-byte dirty check), and only a
     # ramp's final step / hard's edges force. Full narrative: SESSION_NOTES.md.
-    BEAT_LIGHT_DECAY_FRACTION = 0.92   # of beat_seconds — margin avoids racing the next beat's peak
-    BEAT_LIGHT_DECAY_MIN_S = 0.05
-    BEAT_LIGHT_DECAY_STEPS = 10        # ceiling — see BEAT_LIGHT_STEP_MIN_S
+    PULSE_DECAY_FRACTION = 0.92   # of beat_seconds — margin avoids racing the next beat's peak
+    PULSE_DECAY_MIN_S = 0.05
+    PULSE_DECAY_STEPS = 10        # ceiling — see PULSE_STEP_MIN_S
     # Floor on ramp-step spacing, just above GoveeDriver.MIN_SEND_S (0.05): an unforced reassert
     # step that lands inside a bulb's rate-cap window is silently dropped, so steps are spaced to
     # clear it — fast tempos get fewer, still-evenly-spaced steps instead of dropped ones.
-    BEAT_LIGHT_STEP_MIN_S = 0.055
+    PULSE_STEP_MIN_S = 0.055
     # "Hard" mode: no decay ramp at all, just the old uncapped scale-to-255 peak held briefly then
     # released. 40ms is long enough for the UDP packet to land and the bulb to visibly register
     # full brightness, short enough to still read as an instant strobe rather than a held flash.
     # How old the snare anchor may be and still be used to choose which beat to flash on. Beyond
-    # this the grid it was measured against has probably been re-based (see _beat_light_phase).
-    BEAT_LIGHT_ANCHOR_MAX_AGE_S = 4.0
-    BEAT_LIGHT_HARD_HOLD_S = 0.04
+    # this the grid it was measured against has probably been re-based (see _pulse_phase).
+    PULSE_ANCHOR_MAX_AGE_S = 4.0
+    PULSE_HARD_HOLD_S = 0.04
     # Bulbs need markedly longer than strips: a bulb only visibly reaches a value if it's HELD
     # there a while, so the strip-length hold reads weak on them. 5x, clamped per beat to
-    # BEAT_LIGHT_HARD_HOLD_BULB_MAX_FRAC of the beat so fast tempos keep a dark gap between hits
+    # PULSE_HARD_HOLD_BULB_MAX_FRAC of the beat so fast tempos keep a dark gap between hits
     # instead of smearing into a constant on.
-    BEAT_LIGHT_HARD_HOLD_BULB_S = 0.20
-    BEAT_LIGHT_HARD_HOLD_BULB_MAX_FRAC = 0.4
+    PULSE_HARD_HOLD_BULB_S = 0.20
+    PULSE_HARD_HOLD_BULB_MAX_FRAC = 0.4
     # "Med" mode (the UI's `med` button, style id "medium"): what used to be the SOFT style.
     # 2026-09-10, user request — "get rid of the current Medium level flash style algorithm. The
     # current soft algorithm should be moved to be called Med". The old medium (instant capped
@@ -11054,17 +10876,17 @@ class SceneEngine:
     #
     # Same ramp-thread mechanics as any other decay, but it fills virtually the whole beat gap
     # and eases MUCH more gently (low exponent: a 1-(1-x)**p curve gets slower/longer-held the
-    # LOWER p goes — see _fire_beat_light_med), so it stays close to peak brightness almost the whole
+    # LOWER p goes — see _fire_pulse_med), so it stays close to peak brightness almost the whole
     # gap and only gives way right at the very end — as long a tail as the gap between beats
     # allows (it's still superseded the instant the NEXT beat's pre-rise claims the token, see
-    # _beat_light_loop).
-    BEAT_LIGHT_MED_DECAY_FRACTION = 0.995
-    BEAT_LIGHT_MED_DECAY_EXPONENT = 0.55
+    # _beat_pulse_loop).
+    PULSE_MED_DECAY_FRACTION = 0.995
+    PULSE_MED_DECAY_EXPONENT = 0.55
     # Med's pre-rise: starts this far ahead of the beat, easing blend from 1.0 (true color)
-    # toward BEAT_LIGHT_MED_RISE_TARGET (not a full peak — "barely, gradual") so the flash has a
-    # dulled onset instead of hard's instant snap-to-peak. Scheduled from _beat_light_loop (it
-    # has to start before the beat lands, so it can't live inside _fire_beat_light_med itself).
-    BEAT_LIGHT_MED_RISE_S = 0.10
+    # toward PULSE_MED_RISE_TARGET (not a full peak — "barely, gradual") so the flash has a
+    # dulled onset instead of hard's instant snap-to-peak. Scheduled from _beat_pulse_loop (it
+    # has to start before the beat lands, so it can't live inside _fire_pulse_med itself).
+    PULSE_MED_RISE_S = 0.10
     # How much of the FULL flash depth the pre-rise has reached by the time the beat lands.
     # 0.25 = a quarter of the way up, so the beat itself still supplies the remaining snap.
     #
@@ -11073,7 +10895,7 @@ class SceneEngine:
     # "rise all the way", which computed to a rise of exactly nothing followed by a full snap at
     # the beat — soft came out HARDER than med, which is what the user reported. Depth-fraction
     # is the same number stated so it cannot be read backwards: 0 = no rise, 1 = all the way.
-    BEAT_LIGHT_MED_RISE_DEPTH = 0.25
+    PULSE_MED_RISE_DEPTH = 0.25
     # "Soft" mode (2026-09-10, new): the gentlest of the four. Where Med snaps the last quarter
     # of the way to peak at the beat, Soft has no snap at all — it rises ALL the way to peak
     # across the tail of the previous gap and falls across the head of the next, so brightness is
@@ -11084,7 +10906,7 @@ class SceneEngine:
     #
     # RISE_FRAC + DECAY_FRACTION sum to just UNDER 1.0 (0.95) so the fall's forced final restore
     # has landed before the next beat's rise claims the token — the two halves tile the beat with
-    # a small margin rather than racing at the seam. Same reasoning as BEAT_LIGHT_DECAY_FRACTION's
+    # a small margin rather than racing at the seam. Same reasoning as PULSE_DECAY_FRACTION's
     # 0.92 margin, just tighter because Soft has a rise to fit in as well.
     # RISE_TARGET 1.0 is the whole difference from Med: the rise reaches the full peak itself.
     # EXPONENT 1.0 is a straight, unhurried fall rather than Med's held-near-peak plateau.
@@ -11094,48 +10916,48 @@ class SceneEngine:
     # over the course of the beat(s) it's allowed to" is the ask, and the gap is what it is
     # allowed. They sum to 0.95, leaving a small margin so the fall's forced restore lands
     # before the next rise claims the token.
-    BEAT_LIGHT_SOFT_RISE_FRAC = 0.45
-    BEAT_LIGHT_SOFT_RISE_DEPTH = 1.0      # all the way to peak BY the beat — no snap at all
-    BEAT_LIGHT_SOFT_DECAY_FRACTION = 0.50
-    BEAT_LIGHT_SOFT_DECAY_EXPONENT = 1.0
+    PULSE_SOFT_RISE_FRAC = 0.45
+    PULSE_SOFT_RISE_DEPTH = 1.0      # all the way to peak BY the beat — no snap at all
+    PULSE_SOFT_DECAY_FRACTION = 0.50
+    PULSE_SOFT_DECAY_EXPONENT = 1.0
     # "Reverse" mode: builds UP across most of the beat gap (opposite of every other mode, which
     # decays FROM a peak) then snaps back near-instantly — reuses hard mode's snap-back mechanics
-    # for that release, see _fire_beat_light_reverse_build/_fire_beat_light_reverse_release. FRACTION pushed
+    # for that release, see _fire_pulse_reverse_build/_fire_pulse_reverse_release. FRACTION pushed
     # close to the full gap (a longer
     # build), EXPONENT brought down from a pure square so the climb is noticeable sooner instead
     # of sitting nearly flat for the first chunk of the beat (still an ease-in overall — rises
     # faster than it decays away, since there's no matching decay leg here at all).
-    BEAT_LIGHT_REVERSE_RISE_FRACTION = 0.97
-    BEAT_LIGHT_REVERSE_RISE_EXPONENT = 1.4
+    PULSE_REVERSE_RISE_FRACTION = 0.97
+    PULSE_REVERSE_RISE_EXPONENT = 1.4
     # Shifts the whole build+release animation earlier relative to the beat by a flat amount
     # (user report 2026-08-29: reverse read as landing right on the beat when it should anticipate
     # it a bit) — applied to the build's rise_s (peak arrives this much sooner) and used as the
-    # release's own early-fire window in _beat_light_loop (see there), so both halves shift by the
+    # release's own early-fire window in _beat_pulse_loop (see there), so both halves shift by the
     # same fixed offset instead of scaling with the beat period.
-    BEAT_LIGHT_REVERSE_LEAD_S = 0.1
+    PULSE_REVERSE_LEAD_S = 0.1
 
-    def start_beat_light(self):
+    def start_pulse(self):
         self.pulse_enabled = True
 
-    def stop_beat_light(self):
+    def stop_pulse(self):
         self.pulse_enabled = False
         # Strips: drop anything still in flight on the lag queue and restore with NO lag —
         # going off should be instant everywhere, and a pending step must not re-flash after.
-        self._clear_strip_beat_light_queue()
-        self._strip_beat_light_now(blend=1.0, cap=5.0)
-        self._set_beat_light_blend(1.0, strips=False)   # defensive: don't leave any driver stuck mid-flash
-        self._set_beat_light_cap(5.0, strips=False)     # defensive: don't leave any driver stuck uncapped
+        self._clear_strip_pulse_queue()
+        self._strip_pulse_now(blend=1.0, cap=5.0)
+        self._set_pulse_blend(1.0, strips=False)   # defensive: don't leave any driver stuck mid-flash
+        self._set_pulse_cap(5.0, strips=False)     # defensive: don't leave any driver stuck uncapped
         # ...and push the true colors back out now, so toggling Beat Light off mid-flash can't
         # leave a slow-writing scene's bulbs sitting boosted until their next natural write.
         if self.real is not None:
-            self.real.beat_light_reassert(final=True)
-        self.strips.beat_light_reassert(final=True)
+            self.real.pulse_reassert(final=True)
+        self.strips.pulse_reassert(final=True)
 
-    def _set_beat_light_blend(self, blend, bulbs=True, strips=True, force=False):
+    def _set_pulse_blend(self, blend, bulbs=True, strips=True, force=False):
         """Set the live flash blend on the drivers.
 
         Bulbs (and the UI's virtual driver) take it immediately; STRIPS take it
-        _beat_light_strip_lag seconds later. Strips run their scene colors through an output
+        _pulse_strip_lag seconds later. Strips run their scene colors through an output
         delay line (_strip_flush_loop, see _resolve_device_delays) so they stop out-running
         the bulbs — but the blend is applied at send time inside StripDriver.frame()/fill(),
         so before this lag existed the flash landed a full delay-line AHEAD of the scene
@@ -11144,99 +10966,99 @@ class SceneEngine:
         force=True makes the strip's delayed application an explicit forced reassert — used
         for hard mode's two edges, whose ~40ms window is too short to rely on the 40 Hz flush
         loop sampling it. Soft mode leaves it False: the flush loop's post-blend dirty check
-        carries the ramp with no extra packets (see beat_light_reassert's burst-overload notes).
+        carries the ramp with no extra packets (see pulse_reassert's burst-overload notes).
 
         Known gap: a BULB with a calibrated delay above 0 would have the same misalignment,
         and unlike strips has no continuous carrier to heal a forced restore sent early. Every
         non-strip device's delay is 0 today, so this isn't built."""
         if bulbs:
             if self.real is not None:
-                self.real.beat_light_blend = blend
-            self.virtual.beat_light_blend = blend
+                self.real.pulse_blend = blend
+            self.virtual.pulse_blend = blend
         if strips:
-            self._apply_strip_beat_light(blend=blend, force=force)
+            self._apply_strip_pulse(blend=blend, force=force)
 
-    def _set_beat_light_cap(self, cap, bulbs=True, strips=True):
-        """Peak-multiplier cap — same immediate-bulbs / lagged-strips split as _set_beat_light_blend."""
+    def _set_pulse_cap(self, cap, bulbs=True, strips=True):
+        """Peak-multiplier cap — same immediate-bulbs / lagged-strips split as _set_pulse_blend."""
         if bulbs:
             if self.real is not None:
-                self.real.beat_light_cap = cap
-            self.virtual.beat_light_cap = cap
+                self.real.pulse_cap = cap
+            self.virtual.pulse_cap = cap
         if strips:
-            self._apply_strip_beat_light(cap=cap)
+            self._apply_strip_pulse(cap=cap)
 
-    def _apply_strip_beat_light(self, blend=_BEAT_LIGHT_KEEP, cap=_BEAT_LIGHT_KEEP, force=False):
-        """Queue a strip blend/cap change for _beat_light_strip_lag seconds from now (applied inline
+    def _apply_strip_pulse(self, blend=_PULSE_KEEP, cap=_PULSE_KEEP, force=False):
+        """Queue a strip blend/cap change for _pulse_strip_lag seconds from now (applied inline
         when the lag is 0 — a rig with no strips mapped behaves exactly as it did before)."""
-        if self._beat_light_strip_lag <= 0:
-            self._strip_beat_light_now(blend, cap, force)
+        if self._pulse_strip_lag <= 0:
+            self._strip_pulse_now(blend, cap, force)
             return
-        with self._beat_light_q_lock:
-            self._beat_light_q.append((time.monotonic() + self._beat_light_strip_lag, blend, cap, force))
-        self._beat_light_q_wake.set()           # outside the lock: the loop takes it on the way in
+        with self._pulse_q_lock:
+            self._pulse_q.append((time.monotonic() + self._pulse_strip_lag, blend, cap, force))
+        self._pulse_q_wake.set()           # outside the lock: the loop takes it on the way in
 
-    def _strip_beat_light_now(self, blend=_BEAT_LIGHT_KEEP, cap=_BEAT_LIGHT_KEEP, force=False):
+    def _strip_pulse_now(self, blend=_PULSE_KEEP, cap=_PULSE_KEEP, force=False):
         # cap before blend: the peak edge raises the cap first, so a frame sent between the two
         # is never blended against a stale cap.
-        if cap is not _BEAT_LIGHT_KEEP:
-            self.strips.beat_light_cap = cap
-        if blend is not _BEAT_LIGHT_KEEP:
-            self.strips.beat_light_blend = blend
+        if cap is not _PULSE_KEEP:
+            self.strips.pulse_cap = cap
+        if blend is not _PULSE_KEEP:
+            self.strips.pulse_blend = blend
         if force:
-            self.strips.beat_light_reassert(final=True)
+            self.strips.pulse_reassert(final=True)
         # Same two scalars to the workers. force=True is a hard-mode edge whose ~40ms window is
         # too short to wait out a 25ms tick, so it also wakes each worker immediately (bump=True
         # marks the frame forced so the driver's dirty check can't swallow the peak).
         bus = self._strip_bus
         if bus is not None:
-            bus.set_beat_light(self.strips.beat_light_blend, self.strips.beat_light_cap, bump=force)
+            bus.set_pulse(self.strips.pulse_blend, self.strips.pulse_cap, bump=force)
             if force:
                 # A bare newline on the control pipe is the wake — it interrupts the worker's
                 # select() the same way the Event it replaced interrupted a wait().
                 self._worker_send_all(None)
 
-    def _clear_strip_beat_light_queue(self):
+    def _clear_strip_pulse_queue(self):
         """Drop every pending strip blend change — Beat Light going off must not be followed by
         one last lagged flash."""
-        with self._beat_light_q_lock:
-            self._beat_light_q.clear()
+        with self._pulse_q_lock:
+            self._pulse_q.clear()
 
-    def _beat_light_delay_loop(self):
-        """Companion to _apply_strip_beat_light: applies each queued strip blend/cap once it's old
+    def _pulse_delay_loop(self):
+        """Companion to _apply_strip_pulse: applies each queued strip blend/cap once it's old
         enough to satisfy the strips' output delay. Idle (and empty) whenever no strip is mapped."""
-        while not self._beat_light_q_stop.is_set():
+        while not self._pulse_q_stop.is_set():
             _loop_cpu("pulsedelay")
             try:
                 now = time.monotonic()
                 due = []
-                with self._beat_light_q_lock:
-                    while self._beat_light_q and self._beat_light_q[0][0] <= now:
-                        due.append(self._beat_light_q.popleft())
+                with self._pulse_q_lock:
+                    while self._pulse_q and self._pulse_q[0][0] <= now:
+                        due.append(self._pulse_q.popleft())
                 for _, blend, cap, force in due:
-                    self._strip_beat_light_now(blend, cap, force)
+                    self._strip_pulse_now(blend, cap, force)
                 # Sleep to the next due entry (hard mode's ~40ms strip window can't afford a
                 # fixed coarse tick at both edges), but idle cheaply when nothing is queued.
                 nap = 0.025
                 queued = True
-                with self._beat_light_q_lock:
-                    if self._beat_light_q:
-                        nap = min(nap, max(0.001, self._beat_light_q[0][0] - time.monotonic()))
+                with self._pulse_q_lock:
+                    if self._pulse_q:
+                        nap = min(nap, max(0.001, self._pulse_q[0][0] - time.monotonic()))
                     else:
                         queued = False
             except Exception:
                 nap, queued = 0.025, True
             if queued:
-                self._beat_light_q_stop.wait(nap)
+                self._pulse_q_stop.wait(nap)
             else:
-                # Nothing pending, and nothing arrives here except via _apply_strip_beat_light, which
+                # Nothing pending, and nothing arrives here except via _apply_strip_pulse, which
                 # signals. The comment above always claimed this idled cheaply; it did not — the
                 # nap stayed 0.025 when the deque was empty, so the loop woke 40x/second around
                 # an empty container whenever Beat Light wasn't firing. Measured 5.2% of a core.
-                self._beat_light_q_wake.wait(BEAT_LIGHT_QUEUE_IDLE_POLL_S)
-                self._beat_light_q_wake.clear()
-                # NB if _beat_light_q_stop ever gains a caller (nothing sets it today; this is a
-                # daemon thread for the server's lifetime), it must set _beat_light_q_wake too, or
-                # shutdown blocks here for up to BEAT_LIGHT_QUEUE_IDLE_POLL_S.
+                self._pulse_q_wake.wait(PULSE_QUEUE_IDLE_POLL_S)
+                self._pulse_q_wake.clear()
+                # NB if _pulse_q_stop ever gains a caller (nothing sets it today; this is a
+                # daemon thread for the server's lifetime), it must set _pulse_q_wake too, or
+                # shutdown blocks here for up to PULSE_QUEUE_IDLE_POLL_S.
 
     def _enter_pulse_fallback(self):
         """Genuine silence (nothing above the level gate, on a mic that has heard something at some
@@ -11250,7 +11072,7 @@ class SceneEngine:
           pulse / off — the operator may already be sitting there, in which case there is no scene
             to park over and nothing to restore. It still ARMS the fallback (pulse gated on
             auto_on alone; off additionally requires Auto Dim itself — silence_fallback_enabled —
-            since parking there in the first place already required it, see _beat_light_loop), so
+            since parking there in the first place already required it, see _beat_pulse_loop), so
             that the room coming back lifts them out of it into a real scene. Without this,
             choosing Pulse in a quiet room, or sitting on Off, was a one-way door: the enter bailed
             on "already there", so the exit never had an armed state to act on and the stage sat
@@ -11417,12 +11239,12 @@ class SceneEngine:
         else:
             self.request_scene(restore, reason="dim-exit-restore", instant=True, visual_instant=True)
 
-    def _beat_light_depth(self):
+    def _pulse_depth(self):
         """How far toward the flash peak this beat is allowed to travel, 0-1 — the confidence
         itself, with no scaling constant in between.
 
         The blend axis every style already ramps along runs 0.0 (full peak, every lit pixel snapped
-        toward full brightness by _beat_light_peak) to 1.0 (the scene's true colour, no flash). Depth `d`
+        toward full brightness by _pulse_peak) to 1.0 (the scene's true colour, no flash). Depth `d`
         rescales that axis: a ramp value `b` becomes `1.0 - d * (1.0 - b)`. That is a LINEAR remap
         of the axis, not a change to any curve, so medium's squared ease-out, soft's 0.55 exponent
         and reverse's ease-in all keep their exact shape — the envelope is simply compressed toward
@@ -11439,75 +11261,75 @@ class SceneEngine:
         one. Timing is untouched — same beats, same length, same curve, less amplitude.
 
         Manual tap is always 1.0: a hand-tapped tempo is authoritative by definition, the same
-        principle _beat_light_stride applies to the stride."""
+        principle _pulse_stride applies to the stride."""
         if self.tempo_source != "audio":
             return 1.0
         return max(0.0, min(1.0, self.audio_tempo.confidence))
 
-    def _fire_beat_light_flash(self, bi=None):
+    def _fire_pulse_flash(self, bi=None):
         # Covers "hard"/"medium"/"soft" — "reverse" is handled entirely separately
-        # (_fire_beat_light_reverse_build/_fire_beat_light_reverse_release, called directly from
-        # _beat_light_loop) since its build-up has to run during the WHOLE gap before the beat
+        # (_fire_pulse_reverse_build/_fire_pulse_reverse_release, called directly from
+        # _beat_pulse_loop) since its build-up has to run during the WHOLE gap before the beat
         # rather than being kicked off here at the beat itself.
         #
         # A ramp generation token: if this beat's ramp/flash is still mid-flight when the NEXT
         # beat fires, the newer one claims the token and the older one abandons its remaining
-        # steps instead of the two racing to set beat_light_blend out of order.
+        # steps instead of the two racing to set pulse_blend out of order.
         #
-        # "soft" and "med" are the exception: their pre-rise (_fire_beat_light_pre_rise, scheduled
-        # early from _beat_light_loop — see there) already claimed a token for THIS beat before
+        # "soft" and "med" are the exception: their pre-rise (_fire_pulse_pre_rise, scheduled
+        # early from _beat_pulse_loop — see there) already claimed a token for THIS beat before
         # we got here, and bumping again here would immediately supersede the rise ramp we just
         # started. `bi` (passed only for those two styles) lets us detect that and reuse its
         # token instead.
         if (self.pulse_style in ("soft", "medium") and bi is not None
-                and self._beat_light_soft_rise_bi == bi):
-            my_gen = self._beat_light_soft_rise_gen
+                and self._pulse_soft_rise_bi == bi):
+            my_gen = self._pulse_soft_rise_gen
         else:
-            self._beat_light_gen += 1
-            my_gen = self._beat_light_gen
+            self._pulse_gen += 1
+            my_gen = self._pulse_gen
 
         if self.pulse_style == "hard":
-            self._fire_beat_light_hard(my_gen)
+            self._fire_pulse_hard(my_gen)
         elif self.pulse_style == "soft":
-            self._fire_beat_light_soft(my_gen)
+            self._fire_pulse_soft(my_gen)
         else:
-            self._fire_beat_light_med(my_gen)
+            self._fire_pulse_med(my_gen)
 
-    def _fire_beat_light_hard(self, my_gen):
+    def _fire_pulse_hard(self, my_gen):
         # Hard mode: the old uncapped scale-to-255 peak, held for one instant with no decay ramp
         # at all — a crisp strobe rather than an eased fade.
-        # Strips and bulbs release independently: the strip keeps its crisp BEAT_LIGHT_HARD_HOLD_S
+        # Strips and bulbs release independently: the strip keeps its crisp PULSE_HARD_HOLD_S
         # window, the bulb holds ~5x that so it has time to physically reach full brightness.
         beat_s = max(0.05, self.tap.beat_seconds)
-        bulb_hold = min(self.BEAT_LIGHT_HARD_HOLD_BULB_S, self.BEAT_LIGHT_HARD_HOLD_BULB_MAX_FRAC * beat_s)
-        bulb_hold = max(self.BEAT_LIGHT_HARD_HOLD_S, bulb_hold)
+        bulb_hold = min(self.PULSE_HARD_HOLD_BULB_S, self.PULSE_HARD_HOLD_BULB_MAX_FRAC * beat_s)
+        bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
 
         def _flash():
-            # Every edge is `final` (forced), strips included (see _set_beat_light_blend's force=):
+            # Every edge is `final` (forced), strips included (see _set_pulse_blend's force=):
             # a strobe edge that waits out a rate cap or a flush tick wouldn't read as an
             # instant hit, and 2 full bursts per beat is the load hard mode has always produced
             # and the hardware demonstrably tolerates.
-            self._set_beat_light_cap(None)
-            # Confidence-scaled peak (see _beat_light_depth). The cap stays None — a shallow flash still
+            self._set_pulse_cap(None)
+            # Confidence-scaled peak (see _pulse_depth). The cap stays None — a shallow flash still
             # travels toward the same UNCAPPED peak, it just doesn't go all the way there.
-            self._set_beat_light_blend(1.0 - self._beat_light_depth(), force=True)
+            self._set_pulse_blend(1.0 - self._pulse_depth(), force=True)
             if self.real is not None:
-                self.real.beat_light_reassert(final=True)
-            time.sleep(self.BEAT_LIGHT_HARD_HOLD_S)
-            if my_gen != self._beat_light_gen:
-                return   # superseded by the next beat — let it own beat_light_blend/beat_light_cap
-            self._set_beat_light_cap(5.0, bulbs=False)          # strips release first...
-            self._set_beat_light_blend(1.0, bulbs=False, force=True)
-            time.sleep(bulb_hold - self.BEAT_LIGHT_HARD_HOLD_S)
-            if my_gen != self._beat_light_gen:
+                self.real.pulse_reassert(final=True)
+            time.sleep(self.PULSE_HARD_HOLD_S)
+            if my_gen != self._pulse_gen:
+                return   # superseded by the next beat — let it own pulse_blend/pulse_cap
+            self._set_pulse_cap(5.0, bulbs=False)          # strips release first...
+            self._set_pulse_blend(1.0, bulbs=False, force=True)
+            time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
+            if my_gen != self._pulse_gen:
                 return
-            self._set_beat_light_blend(1.0, strips=False)       # ...bulbs (and the UI) hold longer
-            self._set_beat_light_cap(5.0, strips=False)
+            self._set_pulse_blend(1.0, strips=False)       # ...bulbs (and the UI) hold longer
+            self._set_pulse_cap(5.0, strips=False)
             if self.real is not None:
-                self.real.beat_light_reassert(final=True)
+                self.real.pulse_reassert(final=True)
         threading.Thread(target=_flash, daemon=True).start()
 
-    def _beat_light_rise_s(self, span_s):
+    def _pulse_rise_s(self, span_s):
         """How far ahead of the beat this style's pre-rise starts, given the gap between flashes.
 
         Med keeps a short fixed window — a dulled onset on an otherwise snappy flash. Soft's
@@ -11516,36 +11338,36 @@ class SceneEngine:
         would still leave three beats dark whenever Beat Light is flashing every 4th beat.
         Returns 0 for styles with no pre-rise at all."""
         if self.pulse_style == "soft":
-            return span_s * self.BEAT_LIGHT_SOFT_RISE_FRAC
+            return span_s * self.PULSE_SOFT_RISE_FRAC
         if self.pulse_style == "medium":
-            return self.BEAT_LIGHT_MED_RISE_S
+            return self.PULSE_MED_RISE_S
         return 0.0
 
-    def _fire_beat_light_pre_rise(self, bi, time_to_next):
-        """Pre-rise half of the "soft" and "med" styles, scheduled from _beat_light_loop
-        _beat_light_rise_s() before beat `bi` lands (has to start before the beat, so it can't live in
+    def _fire_pulse_pre_rise(self, bi, time_to_next):
+        """Pre-rise half of the "soft" and "med" styles, scheduled from _beat_pulse_loop
+        _pulse_rise_s() before beat `bi` lands (has to start before the beat, so it can't live in
         the peak call, which only runs AT the beat). Eases blend from 1.0 (true color) toward
-        this style's rise target over the `time_to_next` seconds remaining. Claims _beat_light_gen
+        this style's rise target over the `time_to_next` seconds remaining. Claims _pulse_gen
         itself so the PREVIOUS beat's tail is superseded right here, not later at this beat's
         peak — i.e. the tail only ends when the next beat's rise comes on, per the request.
 
-        Med rises to BEAT_LIGHT_MED_RISE_TARGET (0.75) and covers the last quarter at the beat, which
-        still reads as a soft hit. Soft rises to BEAT_LIGHT_SOFT_RISE_TARGET (1.0), so the peak is
+        Med rises to PULSE_MED_RISE_TARGET (0.75) and covers the last quarter at the beat, which
+        still reads as a soft hit. Soft rises to PULSE_SOFT_RISE_TARGET (1.0), so the peak is
         reached BY the rise and the beat itself introduces no discontinuity at all — that is the
         entire difference between the two styles' onsets."""
-        self._beat_light_gen += 1
-        my_gen = self._beat_light_gen
-        self._beat_light_soft_rise_gen = my_gen
-        self._beat_light_soft_rise_bi = bi
+        self._pulse_gen += 1
+        my_gen = self._pulse_gen
+        self._pulse_soft_rise_gen = my_gen
+        self._pulse_soft_rise_bi = bi
 
-        depth = (self.BEAT_LIGHT_SOFT_RISE_DEPTH if self.pulse_style == "soft"
-                 else self.BEAT_LIGHT_MED_RISE_DEPTH)
+        depth = (self.PULSE_SOFT_RISE_DEPTH if self.pulse_style == "soft"
+                 else self.PULSE_MED_RISE_DEPTH)
         # Step count adapts to the window's real length, same rule the decay ramps use. This used
         # to be a hardcoded n=4, which was fine for Med's 0.10s window but is visibly steppy
         # across Soft's much longer rise (~0.22s at 120bpm and up).
-        n = max(4, min(self.BEAT_LIGHT_DECAY_STEPS,
-                       int(time_to_next / self.BEAT_LIGHT_STEP_MIN_S) + 1))
-        d = self._beat_light_depth()
+        n = max(4, min(self.PULSE_DECAY_STEPS,
+                       int(time_to_next / self.PULSE_STEP_MIN_S) + 1))
+        d = self._pulse_depth()
         # blend 1.0 is true colour and (1.0 - d) is full peak, so `depth` is simply how far along
         # that span the rise travels: 1.0 arrives AT the peak exactly as the beat lands.
         ramp = [(time_to_next * i / (n - 1),
@@ -11558,40 +11380,40 @@ class SceneEngine:
                 if wait > 0:
                     time.sleep(wait)
                 if not self.pulse_enabled:
-                    self._clear_strip_beat_light_queue()
-                    self._strip_beat_light_now(blend=1.0)
-                    self._set_beat_light_blend(1.0, strips=False)
+                    self._clear_strip_pulse_queue()
+                    self._strip_pulse_now(blend=1.0)
+                    self._set_pulse_blend(1.0, strips=False)
                     if self.real is not None:
-                        self.real.beat_light_reassert(final=True)
-                    self.strips.beat_light_reassert(final=True)
+                        self.real.pulse_reassert(final=True)
+                    self.strips.pulse_reassert(final=True)
                     return
-                if my_gen != self._beat_light_gen:
+                if my_gen != self._pulse_gen:
                     return   # superseded — the beat's own peak call (or a later rise) owns it now
-                self._set_beat_light_blend(blend)   # unforced — same dirty-check/rate-cap convention
+                self._set_pulse_blend(blend)   # unforced — same dirty-check/rate-cap convention
                 if self.real is not None:      # as every other mid-ramp step in the file
-                    self.real.beat_light_reassert(final=False)
+                    self.real.pulse_reassert(final=False)
         threading.Thread(target=_ramp, daemon=True).start()
 
-    def _fire_beat_light_soft(self, my_gen):
-        # Fall half of "soft" style. The rise (_fire_beat_light_pre_rise) has already carried blend
+    def _fire_pulse_soft(self, my_gen):
+        # Fall half of "soft" style. The rise (_fire_pulse_pre_rise) has already carried blend
         # all the way to the peak by the time this runs, so this is a pure descent — no snap at
         # the beat. Spans the same flash GAP the rise did (not one beat), so the two halves tile
         # the whole interval between flashes. EXPONENT 1.0 makes it a straight, unhurried fall
         # rather than Med's held-near-peak plateau.
-        self._fire_beat_light_decay(my_gen, self.BEAT_LIGHT_SOFT_DECAY_FRACTION,
-                               self.BEAT_LIGHT_SOFT_DECAY_EXPONENT,
-                               span_s=self._beat_light_flash_span_s)
+        self._fire_pulse_decay(my_gen, self.PULSE_SOFT_DECAY_FRACTION,
+                               self.PULSE_SOFT_DECAY_EXPONENT,
+                               span_s=self._pulse_flash_span_s)
 
-    def _fire_beat_light_med(self, my_gen):
+    def _fire_pulse_med(self, my_gen):
         # Peak+decay half of "med" style (the UI's `med` button) — the pre-rise that leads into
-        # this is scheduled separately (_fire_beat_light_pre_rise/_beat_light_loop). Tuned for a long,
-        # gentle tail: BEAT_LIGHT_MED_DECAY_FRACTION fills virtually the whole beat gap and
-        # BEAT_LIGHT_MED_DECAY_EXPONENT (well under 1) keeps it close to peak brightness almost the
+        # this is scheduled separately (_fire_pulse_pre_rise/_beat_pulse_loop). Tuned for a long,
+        # gentle tail: PULSE_MED_DECAY_FRACTION fills virtually the whole beat gap and
+        # PULSE_MED_DECAY_EXPONENT (well under 1) keeps it close to peak brightness almost the
         # whole way, only dropping right at the very end.
-        self._fire_beat_light_decay(my_gen, self.BEAT_LIGHT_MED_DECAY_FRACTION,
-                               self.BEAT_LIGHT_MED_DECAY_EXPONENT)
+        self._fire_pulse_decay(my_gen, self.PULSE_MED_DECAY_FRACTION,
+                               self.PULSE_MED_DECAY_EXPONENT)
 
-    def _fire_beat_light_decay(self, my_gen, fraction, exponent, span_s=None):
+    def _fire_pulse_decay(self, my_gen, fraction, exponent, span_s=None):
         """The shared peak-then-ease-down ramp thread behind both "soft" and "med". `fraction`
         is how much of the beat gap the fall occupies and `exponent` shapes it: a
         1-(1-x)**p curve is held nearer the peak the LOWER p goes, so 0.55 plateaus and 1.0 is
@@ -11600,11 +11422,11 @@ class SceneEngine:
         # `span_s` is the gap between flashes when the caller knows it (Soft, which tiles that
         # whole gap); everything else falls over one beat as it always has.
         base_s = span_s if span_s else max(0.05, self.tap.beat_seconds)
-        decay_s = max(self.BEAT_LIGHT_DECAY_MIN_S, base_s * fraction)
-        # Step count adapts so spacing stays >= BEAT_LIGHT_STEP_MIN_S (clears the bulbs' rate cap),
-        # capped at BEAT_LIGHT_DECAY_STEPS so slower tempos keep the original granularity.
-        n = max(4, min(self.BEAT_LIGHT_DECAY_STEPS, int(decay_s / self.BEAT_LIGHT_STEP_MIN_S) + 1))
-        d = self._beat_light_depth()
+        decay_s = max(self.PULSE_DECAY_MIN_S, base_s * fraction)
+        # Step count adapts so spacing stays >= PULSE_STEP_MIN_S (clears the bulbs' rate cap),
+        # capped at PULSE_DECAY_STEPS so slower tempos keep the original granularity.
+        n = max(4, min(self.PULSE_DECAY_STEPS, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
+        d = self._pulse_depth()
         ramp = [(decay_s * i / (n - 1),
                  1.0 - d * (1.0 - i / (n - 1)) ** exponent) for i in range(n)]
 
@@ -11615,122 +11437,122 @@ class SceneEngine:
                 if wait > 0:
                     time.sleep(wait)
                 if not self.pulse_enabled:
-                    self._clear_strip_beat_light_queue()
-                    self._strip_beat_light_now(blend=1.0)   # instant on the way out, no lag
-                    self._set_beat_light_blend(1.0, strips=False)
+                    self._clear_strip_pulse_queue()
+                    self._strip_pulse_now(blend=1.0)   # instant on the way out, no lag
+                    self._set_pulse_blend(1.0, strips=False)
                     if self.real is not None:
-                        self.real.beat_light_reassert(final=True)
-                    self.strips.beat_light_reassert(final=True)
+                        self.real.pulse_reassert(final=True)
+                    self.strips.pulse_reassert(final=True)
                     return
-                if my_gen != self._beat_light_gen:
-                    return   # superseded by the next beat's ramp — let it own beat_light_blend
+                if my_gen != self._pulse_gen:
+                    return   # superseded by the next beat's ramp — let it own pulse_blend
                 final = k == n - 1   # last step: force the true-color restore onto the wire
                 # The strips' forced restore rides the lag queue (force=) rather than firing
                 # here — a direct reassert would land a full delay-line before the blend it's
                 # meant to carry.
-                self._set_beat_light_blend(blend, force=final)
+                self._set_pulse_blend(blend, force=final)
                 if self.real is not None:
-                    self.real.beat_light_reassert(final=final)
-                # VirtualDriver needs no reassert — .state() applies beat_light_blend live at read time.
+                    self.real.pulse_reassert(final=final)
+                # VirtualDriver needs no reassert — .state() applies pulse_blend live at read time.
         threading.Thread(target=_ramp, daemon=True).start()
 
-    def _fire_beat_light_reverse_build(self, bi, time_to_next):
-        """Build half of "reverse" style, scheduled from _beat_light_loop as soon as the PREVIOUS
+    def _fire_pulse_reverse_build(self, bi, time_to_next):
+        """Build half of "reverse" style, scheduled from _beat_pulse_loop as soon as the PREVIOUS
         beat lands (so it has virtually the whole `time_to_next` gap to work with) rather than
         waiting for beat `bi` itself — that's what makes the peak land ON `bi` instead of the
         build only starting there. Ease-in ramp, blend 1.0 -> 0.0 (true color -> uncapped peak,
-        same as hard) via BEAT_LIGHT_REVERSE_RISE_EXPONENT — accelerating toward the peak, but a
+        same as hard) via PULSE_REVERSE_RISE_EXPONENT — accelerating toward the peak, but a
         low-enough exponent that the climb is noticeable from early on rather than sitting nearly
-        flat at first. BEAT_LIGHT_REVERSE_RISE_FRACTION leaves a small margin so the peak (and the
+        flat at first. PULSE_REVERSE_RISE_FRACTION leaves a small margin so the peak (and the
         forced wire write that carries it) lands slightly BEFORE `bi`, not after. Reuses medium's
         safe step-thread mechanics (only the final step forces) rather than forcing every step,
         which is the exact wire-overload mistake documented above the PULSE_DECAY_* constants.
-        Claims _beat_light_gen itself so _fire_beat_light_reverse_release can reuse the same token instead
+        Claims _pulse_gen itself so _fire_pulse_reverse_release can reuse the same token instead
         of racing it — see there."""
-        self._beat_light_gen += 1
-        my_gen = self._beat_light_gen
-        self._beat_light_reverse_build_gen = my_gen
-        self._beat_light_reverse_build_bi = bi
+        self._pulse_gen += 1
+        my_gen = self._pulse_gen
+        self._pulse_reverse_build_gen = my_gen
+        self._pulse_reverse_build_bi = bi
 
-        rise_s = max(self.BEAT_LIGHT_DECAY_MIN_S, time_to_next * self.BEAT_LIGHT_REVERSE_RISE_FRACTION)
-        # Pull the peak's landing time earlier by a flat BEAT_LIGHT_REVERSE_LEAD_S (see its own comment)
+        rise_s = max(self.PULSE_DECAY_MIN_S, time_to_next * self.PULSE_REVERSE_RISE_FRACTION)
+        # Pull the peak's landing time earlier by a flat PULSE_REVERSE_LEAD_S (see its own comment)
         # rather than baking it into RISE_FRACTION, which would scale with the beat period instead
         # of shifting by a constant amount.
-        rise_s = max(self.BEAT_LIGHT_DECAY_MIN_S, rise_s - self.BEAT_LIGHT_REVERSE_LEAD_S)
-        n = max(4, min(self.BEAT_LIGHT_DECAY_STEPS, int(rise_s / self.BEAT_LIGHT_STEP_MIN_S) + 1))
-        d = self._beat_light_depth()
+        rise_s = max(self.PULSE_DECAY_MIN_S, rise_s - self.PULSE_REVERSE_LEAD_S)
+        n = max(4, min(self.PULSE_DECAY_STEPS, int(rise_s / self.PULSE_STEP_MIN_S) + 1))
+        d = self._pulse_depth()
         ramp = [(rise_s * i / (n - 1),
-                 1.0 - d * (i / (n - 1)) ** self.BEAT_LIGHT_REVERSE_RISE_EXPONENT) for i in range(n)]
+                 1.0 - d * (i / (n - 1)) ** self.PULSE_REVERSE_RISE_EXPONENT) for i in range(n)]
 
         def _ramp():
             t0 = time.time()
-            self._set_beat_light_cap(None)   # uncapped peak, same as hard
+            self._set_pulse_cap(None)   # uncapped peak, same as hard
             for k, (delay, blend) in enumerate(ramp):
                 wait = t0 + delay - time.time()
                 if wait > 0:
                     time.sleep(wait)
                 if not self.pulse_enabled:
-                    self._clear_strip_beat_light_queue()
-                    self._strip_beat_light_now(blend=1.0, cap=5.0)
-                    self._set_beat_light_blend(1.0, strips=False)
-                    self._set_beat_light_cap(5.0, strips=False)
+                    self._clear_strip_pulse_queue()
+                    self._strip_pulse_now(blend=1.0, cap=5.0)
+                    self._set_pulse_blend(1.0, strips=False)
+                    self._set_pulse_cap(5.0, strips=False)
                     if self.real is not None:
-                        self.real.beat_light_reassert(final=True)
-                    self.strips.beat_light_reassert(final=True)
+                        self.real.pulse_reassert(final=True)
+                    self.strips.pulse_reassert(final=True)
                     return
-                if my_gen != self._beat_light_gen:
+                if my_gen != self._pulse_gen:
                     return
                 final = k == n - 1   # last step reaches the peak (blend 1.0-d) and forces it out
-                self._set_beat_light_blend(blend, force=final)
+                self._set_pulse_blend(blend, force=final)
                 if self.real is not None:
-                    self.real.beat_light_reassert(final=final)
+                    self.real.pulse_reassert(final=final)
         threading.Thread(target=_ramp, daemon=True).start()
 
-    def _fire_beat_light_reverse_release(self, bi):
-        """Release half of "reverse" style, called AT beat `bi` from _beat_light_loop. If the
+    def _fire_pulse_reverse_release(self, bi):
+        """Release half of "reverse" style, called AT beat `bi` from _beat_pulse_loop. If the
         build (above) reached peak in time for this exact beat, blend is already sitting at the
-        build's peak (1.0 - _beat_light_depth(), forced) — this just snaps it back to true color
+        build's peak (1.0 - _pulse_depth(), forced) — this just snaps it back to true color
         near-instantly, hard mode's exact
         release mechanics ("virtually no tail" is exactly what that already does). Reuses the
-        build's own _beat_light_gen token (rather than bumping a fresh one) so a build still finishing
+        build's own _pulse_gen token (rather than bumping a fresh one) so a build still finishing
         its last step or two isn't cut off out from under itself.
 
         If no build reached this beat (the very first "reverse" beat after switching styles, or
         a stride change meant nothing was armed in time) there's nothing to release — fall back
         to an ordinary hard flash instead, since there's no time left to build one now."""
-        if self._beat_light_reverse_build_bi != bi:
-            self._beat_light_gen += 1
-            self._fire_beat_light_hard(self._beat_light_gen)
+        if self._pulse_reverse_build_bi != bi:
+            self._pulse_gen += 1
+            self._fire_pulse_hard(self._pulse_gen)
             return
-        my_gen = self._beat_light_reverse_build_gen
+        my_gen = self._pulse_reverse_build_gen
         beat_s = max(0.05, self.tap.beat_seconds)
-        bulb_hold = min(self.BEAT_LIGHT_HARD_HOLD_BULB_S, self.BEAT_LIGHT_HARD_HOLD_BULB_MAX_FRAC * beat_s)
-        bulb_hold = max(self.BEAT_LIGHT_HARD_HOLD_S, bulb_hold)
+        bulb_hold = min(self.PULSE_HARD_HOLD_BULB_S, self.PULSE_HARD_HOLD_BULB_MAX_FRAC * beat_s)
+        bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
 
         def _release():
-            time.sleep(self.BEAT_LIGHT_HARD_HOLD_S)
-            if my_gen != self._beat_light_gen:
+            time.sleep(self.PULSE_HARD_HOLD_S)
+            if my_gen != self._pulse_gen:
                 return
-            self._set_beat_light_cap(5.0, bulbs=False)
-            self._set_beat_light_blend(1.0, bulbs=False, force=True)
-            time.sleep(bulb_hold - self.BEAT_LIGHT_HARD_HOLD_S)
-            if my_gen != self._beat_light_gen:
+            self._set_pulse_cap(5.0, bulbs=False)
+            self._set_pulse_blend(1.0, bulbs=False, force=True)
+            time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
+            if my_gen != self._pulse_gen:
                 return
-            self._set_beat_light_blend(1.0, strips=False)
-            self._set_beat_light_cap(5.0, strips=False)
+            self._set_pulse_blend(1.0, strips=False)
+            self._set_pulse_cap(5.0, strips=False)
             if self.real is not None:
-                self.real.beat_light_reassert(final=True)
+                self.real.pulse_reassert(final=True)
         threading.Thread(target=_release, daemon=True).start()
 
-    def _beat_light_stride(self, audio_active):
+    def _pulse_stride(self, audio_active):
         """How many beat-grid slots apart Beat Light flashes right now, or 0 for "don't flash".
         Every-4th beat, always (scaled by pulse_rate below) — the flash COUNT per measure is a
         fixed constant, not derived from how the drums are actually arranged, so two songs at the
-        same BPM flash at the same rate regardless of snare density (2026-08-31, see _beat_light_phase
+        same BPM flash at the same rate regardless of snare density (2026-08-31, see _pulse_phase
         for where the actual drum pattern still gets a say — WHICH beat, not how many). Never from
         confidence either; confidence instead scales the flash's brightness alone (see
-        _beat_light_depth). Used both at the beat itself and a beat ahead of time (by "soft" style's
-        pre-rise, see _beat_light_loop) to decide whether a beat is going to fire.
+        _pulse_depth). Used both at the beat itself and a beat ahead of time (by "soft" style's
+        pre-rise, see _beat_pulse_loop) to decide whether a beat is going to fire.
 
         Auto Tap is held to a deliberately conservative standard: flash only while the PLL HOLDS a
         lock, something is currently audible, and the reported tempo is stable enough to believe
@@ -11745,28 +11567,28 @@ class SceneEngine:
         rather than a cadence changing."""
         if audio_active:
             at = self.audio_tempo
-            floor = AUDIO_CONF_FLASH_DROP if self._beat_light_flash_on else AUDIO_CONF_FLASH_MIN
+            floor = AUDIO_CONF_FLASH_DROP if self._pulse_flash_on else AUDIO_CONF_FLASH_MIN
             if not (at.locked and at.audible and at.confidence >= floor):
-                self._beat_light_flash_on = False
+                self._pulse_flash_on = False
                 return 0
-            self._beat_light_flash_on = True
+            self._pulse_flash_on = True
             # Flash COUNT per measure is fixed (every-4th-beat, i.e. once/measure, scaled by
             # pulse_rate below) and never comes from _SnarePattern's detected period. It used to:
             # a loop whose snare lands every 2 beats flashed twice a measure, one landing every 4
             # flashed once — so two songs at the SAME BPM could flash at different rates depending
             # purely on arrangement, which read as inconsistent (2026-08-31, user request). Snare
             # detection still controls WHICH beat(s) within this fixed cadence get the flash — see
-            # _beat_light_phase, which reads snare_period/snare_anchor_t independently of this stride.
+            # _pulse_phase, which reads snare_period/snare_anchor_t independently of this stride.
             base = 4
             return max(1, round(base / self.pulse_rate))
         # Manual tap: always flashes, and clears the hysteresis latch on the way past. The latch
         # means "already flashing, so use the lower release threshold", which is a claim about the
         # AUDIO path only — leaving it set would let a round trip through manual mode hand Auto Tap
         # the release threshold as its start threshold.
-        self._beat_light_flash_on = False
+        self._pulse_flash_on = False
         return max(1, round(4 / self.pulse_rate))
 
-    def _beat_light_phase(self, stride):
+    def _pulse_phase(self, stride):
         """Which residue of the beat index Beat Light fires on.
 
         Aligning the grid (see _align_to_audio_beat) puts beat BOUNDARIES on the drums, which is
@@ -11802,11 +11624,11 @@ class SceneEngine:
         # Beat Light that flashes on the wrong beat is a bad night and one that never flashes at
         # all is a broken feature.
         age = time.time() - anchor
-        if not (-beat_s <= age <= self.BEAT_LIGHT_ANCHOR_MAX_AGE_S):
+        if not (-beat_s <= age <= self.PULSE_ANCHOR_MAX_AGE_S):
             return 0
         return int(math.floor((anchor - ref) / beat_s)) % stride
 
-    def _beat_light_loop(self):
+    def _beat_pulse_loop(self):
         """Runs for the server's whole lifetime (started once in __init__), independent of
         pulse_enabled — it has to keep watching for a relock (to resume flashing) and for real
         silence (to enter/exit the Pulse fallback) at all times, not just while Beat Light is on."""
@@ -11826,7 +11648,7 @@ class SceneEngine:
         # idea as soft_rise_armed_bi.
         reverse_build_armed_bi = None
         # Beat index "reverse" style's release has already early-fired for (see the
-        # BEAT_LIGHT_REVERSE_LEAD_S check below) — armed once per beat so the once-per-beat fallback
+        # PULSE_REVERSE_LEAD_S check below) — armed once per beat so the once-per-beat fallback
         # further down doesn't also fire it a second time.
         reverse_release_armed_bi = None
         # This loop drives BOTH Beat Light and Auto Dim. It is a daemon thread started once for the
@@ -11859,7 +11681,7 @@ class SceneEngine:
             # not a worse outcome than freezing on whatever scene booted).
             #
             # Note this is about SCENES and stays deliberately slow. Beat Light's own reaction to
-            # silence is separate and fast — see audio_tempo.audible in _beat_light_stride.
+            # silence is separate and fast — see audio_tempo.audible in _pulse_stride.
             now = time.time()
             at = self.audio_tempo
             # Drain the audio capture process's diag lines into /diag, and apply the confirmed-
@@ -11984,11 +11806,11 @@ class SceneEngine:
                 self._auto_window_conf_n = 0
                 self._auto_first_decision = True
             # `silent` gates Beat Light's scene-level pausing only; the per-beat decision is
-            # _beat_light_stride's, which is stricter still.
+            # _pulse_stride's, which is stricter still.
             silent = self._pulse_fallback_active
 
             # The "soft" and "med" styles' pre-rise has to start BEFORE the beat lands (see
-            # _beat_light_rise_s), so it can't be scheduled from _fire_beat_light_flash (which only runs AT
+            # _pulse_rise_s), so it can't be scheduled from _fire_pulse_flash (which only runs AT
             # the beat) — this loop already polls at 0.02s resolution and has beat_s/bi in scope,
             # so it just checks how close the upcoming beat is (via _beat_frac, same phase
             # reference as _beat_index) and fires the rise early once it's within the window.
@@ -11997,30 +11819,30 @@ class SceneEngine:
             # get a rise with no peak after it.
             #
             # Soft's window is a fraction of the beat rather than a fixed 0.10s (see
-            # _beat_light_rise_s), so it can be a couple of hundred ms wide — well inside this loop's
+            # _pulse_rise_s), so it can be a couple of hundred ms wide — well inside this loop's
             # 0.02s polling resolution either way.
             if (self.pulse_style in ("soft", "medium") and self.pulse_enabled and not silent
                     and self.current not in self.PULSE_MUTE_SCENES):
-                stride = self._beat_light_stride(audio_active)
+                stride = self._pulse_stride(audio_active)
                 if stride:
                     # The next beat that will ACTUALLY flash, which is not simply bi+1: at the
                     # common stride of 4 only one beat in four fires. This used to look exactly
                     # one beat ahead, which capped any pre-rise at a single beat no matter how
                     # far apart the flashes really were — fine for Med's 0.10s window, useless
                     # for Soft, whose whole shape is meant to fill the gap.
-                    phase = self._beat_light_phase(stride)
+                    phase = self._pulse_phase(stride)
                     nb = bi + 1
                     while nb % stride != phase:      # bounded by stride, which is small
                         nb += 1
                     span_s = stride * beat_s          # the real gap between flashes
                     time_to_nb = ((nb - bi - 1) * beat_s
                                   + (1.0 - self._beat_frac(beat_s)) * beat_s)
-                    if nb != soft_rise_armed_bi and time_to_nb <= self._beat_light_rise_s(span_s):
+                    if nb != soft_rise_armed_bi and time_to_nb <= self._pulse_rise_s(span_s):
                         soft_rise_armed_bi = nb
-                        self._beat_light_flash_span_s = span_s   # the fall reuses this, see _fire_beat_light_soft
-                        self._fire_beat_light_pre_rise(nb, time_to_nb)
+                        self._pulse_flash_span_s = span_s   # the fall reuses this, see _fire_pulse_soft
+                        self._fire_pulse_pre_rise(nb, time_to_nb)
 
-            # "reverse" style's release also has to land BEFORE the beat now (BEAT_LIGHT_REVERSE_LEAD_S),
+            # "reverse" style's release also has to land BEFORE the beat now (PULSE_REVERSE_LEAD_S),
             # same reasoning as the soft-rise block above: the once-per-beat block below only
             # notices once bi itself has advanced, which is too late to fire early. armed_bi's
             # target is set a beat ahead in the once-per-beat block, so this just watches how close
@@ -12028,15 +11850,15 @@ class SceneEngine:
             if (self.pulse_style == "reverse" and reverse_build_armed_bi is not None
                     and reverse_build_armed_bi != reverse_release_armed_bi):
                 time_to_target = (reverse_build_armed_bi - bi - self._beat_frac(beat_s)) * beat_s
-                if time_to_target <= self.BEAT_LIGHT_REVERSE_LEAD_S:
+                if time_to_target <= self.PULSE_REVERSE_LEAD_S:
                     reverse_release_armed_bi = reverse_build_armed_bi
-                    self._fire_beat_light_reverse_release(reverse_build_armed_bi)
+                    self._fire_pulse_reverse_release(reverse_build_armed_bi)
 
             if bi != last_beat:
                 last_beat = bi
-                stride = self._beat_light_stride(audio_active)
+                stride = self._pulse_stride(audio_active)
                 # Split into "is Beat Light live at all" and "is THIS the beat". The first half is
-                # what the toggle reports (see _beat_light_firing above): the whole gate minus the
+                # what the toggle reports (see _pulse_firing above): the whole gate minus the
                 # per-beat phase test. bi is the absolute beat-grid index, so this stays in sync
                 # with the grid regardless of when Beat Light was toggled on/off or the stride
                 # changed. Evaluated once per beat, so `firing` can be at most one beat stale; bi
@@ -12048,13 +11870,13 @@ class SceneEngine:
                 # while it's current (not a full disable: resumes instantly on any other scene).
                 firing = (bool(stride) and self.pulse_enabled and not silent
                           and self.current not in self.PULSE_MUTE_SCENES)
-                self._beat_light_firing = firing
-                should_fire = firing and bi % stride == self._beat_light_phase(stride)
+                self._pulse_firing = firing
+                should_fire = firing and bi % stride == self._pulse_phase(stride)
                 if should_fire:
-                    self._beat_light_fire_seq += 1
+                    self._pulse_fire_seq += 1
                     # How late past the compensated grid tick this fire is running — the
-                    # scheduling half of "is the flash on the beat" (/state: beat_light_off_ms).
-                    self._beat_light_fire_off = self._beat_frac(beat_s) * beat_s
+                    # scheduling half of "is the flash on the beat" (/state: pulse_off_ms).
+                    self._pulse_fire_off = self._beat_frac(beat_s) * beat_s
                 # When the light ACTUALLY fires, stamped on the same clock the audio is. This is
                 # the only measurement that can tell "the detector found the right snare" from
                 # "the light landed on it" — the two are different claims and only the second one
@@ -12063,37 +11885,37 @@ class SceneEngine:
                 # previously shipped a detector that scored 20% on its main test file.
                 if should_fire:
                     _diag_record("PULSE", f"bi={bi} stride={stride} "
-                                          f"phase={self._beat_light_phase(stride)} "
+                                          f"phase={self._pulse_phase(stride)} "
                                           f"style={self.pulse_style} beat_s={beat_s:.3f}",
                                  data={"bi": bi, "stride": stride,
-                                       "phase": self._beat_light_phase(stride)},
+                                       "phase": self._pulse_phase(stride)},
                                  to_disk=False)
                 if self.pulse_style == "reverse":
                     # Unlike every other style, "reverse"'s peak has to land almost exactly ON the
-                    # beat (BEAT_LIGHT_REVERSE_LEAD_S early — see the per-tick early-fire check above),
+                    # beat (PULSE_REVERSE_LEAD_S early — see the per-tick early-fire check above),
                     # which means its build-up ramp needs virtually the WHOLE gap leading up to
                     # it — so building starts here, right as the gap begins, rather than at the
-                    # beat that will end it (see _fire_beat_light_reverse_build's docstring for why).
+                    # beat that will end it (see _fire_pulse_reverse_build's docstring for why).
                     # The early-fire check above normally already released this beat before we get
                     # here — this is only a fallback for the very first reverse beat after
                     # switching styles, when nothing was armed in time to fire early.
                     if should_fire and reverse_release_armed_bi != bi:
-                        self._fire_beat_light_reverse_release(bi)
+                        self._fire_pulse_reverse_release(bi)
                     # Arm the build toward whichever beat fires NEXT (search forward past any
                     # stride-skipped beats — bounded, stride maxes out at 8) so a lower-confidence
                     # cadence still gets its peak on the right beat instead of a skipped one.
                     if self.pulse_enabled and not silent and self.current not in self.PULSE_MUTE_SCENES:
-                        next_stride = self._beat_light_stride(audio_active)
+                        next_stride = self._pulse_stride(audio_active)
                         if next_stride:
                             nb = bi + 1
-                            while nb % next_stride != self._beat_light_phase(next_stride):
+                            while nb % next_stride != self._pulse_phase(next_stride):
                                 nb += 1
                             if nb != reverse_build_armed_bi:
                                 reverse_build_armed_bi = nb
                                 time_to_next = (nb - bi - self._beat_frac(beat_s)) * beat_s
-                                self._fire_beat_light_reverse_build(nb, time_to_next)
+                                self._fire_pulse_reverse_build(nb, time_to_next)
                 elif should_fire:
-                    self._fire_beat_light_flash(
+                    self._fire_pulse_flash(
                         bi if self.pulse_style in ("soft", "medium") else None)
             # Deadline-based pacing (see _strip_flush_loop's identical fix, same session, for the
             # full rationale): a fixed sleep(0.02) lets each tick's own processing time add
@@ -12103,7 +11925,7 @@ class SceneEngine:
             # tick falls more than one period behind (a genuine stall).
             now = time.monotonic()
             if now - next_tick > 0.02:
-                _PACE["beat_light_late"] += 1        # see _PACE — zero cost unless already late
+                _PACE["pulse_late"] += 1        # see _PACE — zero cost unless already late
                 _PACE["late_ms"] = max(_PACE["late_ms"], (now - next_tick) * 1000.0)
                 next_tick = now + 0.02
             else:
@@ -12229,10 +12051,6 @@ class SceneEngine:
             # dedupe cache has to be dropped with it or every segment that was flagged outgoing
             # would be remembered as still flagged and never re-pushed.
             self._bus_outg_last.clear()
-            # Beat Light: a new scene must never inherit a "don't flash me" marker the old scene
-            # left on a segment it no longer touches — same failure shape clear_outgoing exists
-            # to prevent, for the rest-exemption bitmap instead of the outgoing one.
-            self._strip_bus.clear_rest_all()
             # Lever B: a new scene must never inherit the last one's envelopes. The incoming
             # scene re-describes what it owns on its first frame; anything it does not own is
             # back on the frame array immediately, which is the safe direction to fail.
@@ -12718,65 +12536,43 @@ class SceneEngine:
                 # sharp ripple on top.
                 WAVE_CHOP = [1.0, 1.0, 0.55, 0.30]   # slow, med, fast, ultra
 
-                # Small traveling bands, not one continuous swell (2026-09-11 request — replaces
-                # the earlier hue-only-ripple attempt at "more/smaller waves", which didn't
-                # actually move left-right: `x` used to be the ROW's depth position, so a whole
-                # row lit in near-unison and only traded brightness with the other row/rows over
-                # time). Now `x` is each slot's position ALONG its row (so a real strip's own
-                # segments each get their own sample, same as a bulb column would), and _wave
-                # returns 0 outside a soft-edged BAND_WIDTH_SEGS-wide band that travels along
-                # that axis — most of the stage sits at the flat baseline between bands (~1 -
-                # BAND_WIDTH_SEGS/BAND_SPACING_SEGS of it, i.e. ~75%) instead of the whole row
-                # breathing together.
-                BAND_WIDTH_SEGS = 6.0      # total band footprint including its soft falloff
-                BAND_SPACING_SEGS = 24.0   # gap between band centers -> ~6/24 = 25% of a row lit
-                # Exactly one full lap of the band pattern per t's 20.0 wrap, so nothing jumps
-                # the instant t resets (same zero-discontinuity reasoning as _wave's own comment).
-                BAND_SPEED_SEGS_PER_T = BAND_SPACING_SEGS / 20.0
-                # How far (in t-units, same clock as wave_t) the wave a row shows lags behind the
-                # row "ahead" of it in depth — keeps the old "crest visibly travels from the back
-                # row to the front" character even though the band's own axis is now along-row.
-                ROW_DEPTH_LAG_T = 1.2
-
-                def _wave(x, t, chop=1.0, n_cols=1):
-                    """Value in [-1, 1] at along-row position x (0..1 across this row's REAL
-                    segment count n_cols) and time t: 0 except inside one soft-edged band."""
-                    segs = max(n_cols - 1, 1)
-                    xu = x * segs
-                    center = (t * BAND_SPEED_SEGS_PER_T) % BAND_SPACING_SEGS
-                    d = (xu - center + BAND_SPACING_SEGS / 2) % BAND_SPACING_SEGS - BAND_SPACING_SEGS / 2
-                    half_w = BAND_WIDTH_SEGS / 2.0
-                    u = abs(d) / half_w
-                    if u >= 1.0:
-                        return 0.0
-                    env = 0.5 * (1.0 + math.cos(math.pi * u))   # soft raised-cosine: 1 at center, 0 at the edge
-                    # Same three-component chop-riding-a-swell shape as before, just windowed by
-                    # `env` now instead of painting the whole row. Coefficients are still multiples
-                    # of 0.05 so t can wrap every 20.0 with zero phase discontinuity, and the sum
-                    # still tops out at 1.0 at chop=1 so `env * h` stays in [-1, 1].
+                def _wave(x, t, chop=1.0):
+                    # Three traveling components at different wavelength/speed/amplitude, summed —
+                    # reads as real chop riding a slow swell instead of one metronomic sine pulse.
+                    # Coefficients are all multiples of 0.05 so t can wrap every 20.0 with zero
+                    # phase discontinuity. At chop 1.0 the amplitudes sum to 1.0, so the result is
+                    # in [-1, 1] and the full 30%->100% band is used, exactly as before.
+                    #
+                    # `chop` scales the two faster components WITHOUT renormalizing, and that is
+                    # deliberate. Renormalizing (the first attempt at this) restored the fundamental
+                    # to full swing, which put the peak slope straight back where it started —
+                    # measured 4.23 -> 3.96 per wave-unit, a 6% improvement for a completely
+                    # rebuilt waveform. Letting the total amplitude fall is what actually calms the
+                    # dynamics: the sum stays centred on 0, so the brightness band compresses
+                    # symmetrically about its midpoint rather than skewing dark or bright, and the
+                    # swell keeps travelling at full Speed — it just stops slamming the whole
+                    # 30%->100% range 2-3 times a second.
                     h  = 0.55 * math.sin(2 * math.pi * (1.0 * x - 0.60 * t))
                     h += 0.30 * chop * math.sin(2 * math.pi * (1.8 * x - 1.05 * t) + 1.7)
                     h += 0.15 * chop * math.sin(2 * math.pi * (3.1 * x - 0.35 * t) + 4.1)
-                    return env * h
+                    return h
 
                 # Strip segments are ordinary render slots with real (x, y) coords, so they flow
                 # through the same wave field as bulbs — no separate strip render path. Razer
                 # streaming made per-segment repaint free (the old 4-block hack is gone).
                 if self._multi_row():
-                    # Each row samples the band along ITS OWN segments (x = column position, not
-                    # row position); a per-row time lag keeps the old back-to-front travel feel on
-                    # top of that, so the band front sweeps diagonally across the whole grid.
+                    # A rolling wave along the depth axis: each row samples _wave at its own depth
+                    # position, so a crest visibly travels from the back row to the front (and a strip
+                    # mounted along that axis continues the same wavefront through its segments).
                     def _depth_frame_slots(rv, gv, bv, t, spread, dt=0.0, chop=1.0):
                         h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                         sr = self._rows_slots()
                         out = {}
-                        n_rows = max(len(sr) - 1, 1)
                         for ri, row in enumerate(sr):
+                            x = ri / max(len(sr) - 1, 1)
                             n_r = max(len(row) - 1, 1)
-                            t_row = t - (ri / n_rows) * ROW_DEPTH_LAG_T
+                            hh = _wave(x, t, chop)
                             for ci, slot in enumerate(row):
-                                x = ci / n_r
-                                hh = _wave(x, t_row, chop, len(row))
                                 hue = (h + (ci / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
                                 r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                                 out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
@@ -12802,15 +12598,19 @@ class SceneEngine:
                         self._tls.stop.wait(self._frame_wait_dt())
                     return
 
-                # 1–2 rows: front and back are just two rows at their own depth lag now (see
-                # ROW_DEPTH_LAG_T) — the band's own axis is along each row's segments.
-                def _row_colors(row, t_row, spread, rv, gv, bv, dt=0.0, chop=1.0):
+                # 1–2 rows: back and front sample the same wave field at two fixed depth positions,
+                # so they still "trade" brightness as the wave passes through, but with the organic
+                # multi-component shape above instead of a fixed quarter-cycle sine offset.
+                X_BACK, X_FRONT = 0.15, 0.85
+
+                def _row_colors(row, x_row, t, spread, rv, gv, bv, dt=0.0, chop=1.0):
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                     n_r = max(len(row) - 1, 1)
                     out = {}
                     for si, slot in enumerate(row):
-                        x = si / n_r
-                        hh = _wave(x, t_row, chop, len(row))
+                        # Small per-slot spatial jitter breaks up synchronized pulsing
+                        stagger = (si / n_r - 0.5) * 0.08
+                        hh = _wave(x_row + stagger, t, chop)
                         hue = (h + (si / n_r - 0.5) * spread + hh * HUE_SPREAD * 0.5) % 1.0
                         r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                         out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
@@ -12843,10 +12643,10 @@ class SceneEngine:
                     rv, gv, bv = self._live_color_eased()
                     spread = 0.05 + self.drift_amount * 0.15
                     chop = WAVE_CHOP[speed]
-                    for slot, rgb in _row_colors(front_slots, wave_t, spread, rv, gv, bv, dt, chop).items():
+                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt, chop).items():
                         self._set_slot(slot, *rgb)
                     if back_slots is not None:
-                        for slot, rgb in _row_colors(back_slots, wave_t - ROW_DEPTH_LAG_T, spread, rv, gv, bv, dt, chop).items():
+                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt, chop).items():
                             self._set_slot(slot, *rgb)
                     self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
@@ -12876,7 +12676,7 @@ class SceneEngine:
     def request_scene(self, name, instant=False, visual_instant=None, reason="?"):
         # ANY manual pick (not just Pulse/Off) buys a grace window against Auto Dim — holding
         # off both its own undim (see the Pulse/Off case in _exit_pulse_fallback) AND, via the
-        # same timestamp, its ENTRY into Pulse in the first place (see _beat_light_loop's
+        # same timestamp, its ENTRY into Pulse in the first place (see _beat_pulse_loop's
         # entry condition). Without this, picking any other scene during a quiet room could get
         # yanked straight back to Pulse the moment quiet_since finished its ordinary debounce —
         # the operator just acted, and that is exactly as strong a signal as picking Pulse/Off
@@ -12886,7 +12686,7 @@ class SceneEngine:
             self._manual_park_at = time.time()
         # `instant` controls ONLY whether this bypasses the beat-quantized switch-timer queue
         # below. `visual_instant` controls whether the landed scene snaps with no roll-out
-        # (STRIP_ENTRY_FADE_S/BEAT_LIGHT_ENTRY_FADE_S/_crossfade_in/reveal gates all key off it inside
+        # (STRIP_ENTRY_FADE_S/PULSE_ENTRY_FADE_S/_crossfade_in/reveal gates all key off it inside
         # _set_scene_locked). They default to the same value so ordinary callers (hold/preview)
         # are unaffected, but Auto Dim's dim-enter/dim-exit calls need the queue bypass WITHOUT
         # forcing the visual snap — see _enter_pulse_fallback/_exit_pulse_fallback.
@@ -13018,7 +12818,7 @@ class SceneEngine:
         works with Auto Dim switched off — reported live 2026-08-25: with Auto Dim off, this kept
         showing a stale "CHILL n/16" through a genuinely quiet room instead of SILENCE. There is
         deliberately no separate "NEW SONG" state here — coming back from any length of silence
-        forces the group to SOLID (see _exit_pulse_fallback and _beat_light_loop) exactly like a
+        forces the group to SOLID (see _exit_pulse_fallback and _beat_pulse_loop) exactly like a
         real SOLID decision would, and behaves identically from here on (same scene pool, same
         _auto_first_decision-gated CRAZY-outright rule in _auto_choose_group); the only thing a
         resume does differently is already done by the time this reads _auto_current_group, so
@@ -13348,61 +13148,50 @@ class SceneEngine:
                 self._tapchase_wake.wait(TAPCHASE_IDLE_POLL_S)
                 self._tapchase_wake.clear()
 
-    def _apply_highlight_union(self):
-        """Hold whatever the operator is touching PLUS whatever a live mic is holding.
+    def _vox_boost(self, index):
+        """0..1 "a singer assigned to this light is singing" — loudest assigned singer wins.
 
-        Both sources have to go through one call because set_highlight owns the whole held set —
-        if each wrote it directly, the next /highlight poll from the iPad would erase the
-        mic-lit devices, and a mic's gate closing would drop a finger-held light."""
-        self.set_highlight(sorted(set(self._ui_highlight) | self._mic_held))
-
-    def _mic_light_loop(self):
-        """Turn "this mic is above its threshold" into "these lights are held".
-
-        The mic-light effect IS the hold, deliberately: holding a bulb already gives it the warm
-        white spotlight and holding a strip already fires its rollout comet, and those are
-        exactly what was asked for. Reimplementing either as a colour overlay meant matching them
-        by hand — and the first attempt got it wrong in both directions at once, painting bulbs
-        pure white instead of HIGHLIGHT_BULB_WARM_WHITE and painting strips white instead of
-        running the comet. Reusing the hold makes them identical by construction.
-
-        Polls fast (the brief is "like an auto-mute") but only CALLS set_highlight when the held
-        set actually changes — that call pushes changed lights immediately, so running it every
-        tick would be a full stage write at 100Hz."""
-        while not self._mic_stop.is_set():
+        Cached for 10ms rather than read per light: the envelope behind it only moves once per
+        8ms capture block, so re-reading shared memory for every light of every frame would cost
+        real work to learn nothing new. Deliberately shorter than a frame at 40Hz, so the cache
+        can never make a light less responsive than the audio driving it."""
+        if not self._vox_lights:
+            return 0.0
+        slots = self._vox_lights.get(index)
+        if not slots:
+            return 0.0
+        now = time.monotonic()
+        if self._vox_cache is None or now - self._vox_cache_t > 0.01:
             try:
-                if self.mic_light_enabled and self._mic_lights:
-                    env = self.audio_tempo.mic_env
-                    want = {dev for dev, slots in self._mic_lights.items()
-                            if any(0 <= sl < len(env) and env[sl] > 0.0 for sl in slots)}
-                else:
-                    want = set()
-                if want != self._mic_held:
-                    self._mic_held = want
-                    self._apply_highlight_union()
+                self._vox_cache = self.audio_tempo.vox_env
             except Exception:
-                pass
-            _loop_cpu("mic")
-            self._mic_stop.wait(0.01)
+                self._vox_cache = []
+            self._vox_cache_t = now
+        env = self._vox_cache
+        best = 0.0
+        for slot in slots:
+            if 0 <= slot < len(env) and env[slot] > best:
+                best = env[slot]
+        return best
 
-    def set_mic_lights(self, slots_cfg):
-        """Rebuild the device -> mic-slot table from a list of up to 4 {channel, threshold,
-        lights} dicts (one per slot, positionally).
+    def set_vox_lights(self, mapping, vox_channels):
+        """Rebuild the device -> vox-slot table from a {channel: [device indices]} mapping.
 
-        A slot with nobody assigned simply owns no devices — that is the "no instrument on that
-        input tonight" case, and it costs nothing and lights nothing."""
+        A channel with nobody assigned simply does not appear in the table — that is the "no main
+        singer on that mic tonight" case, and it costs nothing and lights nothing."""
+        self._vox_channels = [int(c) for c in (vox_channels or [])]
+        slot_of = {int(c): i for i, c in enumerate(vox_channels or [])}
         table = {}
-        cfg = []
-        for i, s in enumerate((slots_cfg or [])[:8]):
-            ch = s.get("channel")
-            thresh = float(s.get("threshold", 5000.0))
-            lights = [int(d) for d in (s.get("lights") or [])]
-            cfg.append({"channel": int(ch) if ch is not None else None,
-                       "threshold": thresh, "lights": lights})
-            for d in lights:
-                table.setdefault(d, []).append(i)
-        self._mic_lights = table
-        self._mic_lights_cfg = cfg
+        for ch, devs in (mapping or {}).items():
+            slot = slot_of.get(int(ch))
+            if slot is None:
+                continue
+            for d in devs or []:
+                table.setdefault(int(d), []).append(slot)
+        self._vox_lights = table
+        self._vox_lights_cfg = {str(int(ch)): [int(d) for d in (devs or [])]
+                                for ch, devs in (mapping or {}).items()}
+        self._vox_cache = None
         return table
 
     def _set_light(self, index, r, g, b, on=True, force=False):
@@ -13417,15 +13206,38 @@ class SceneEngine:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
             r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
+        # Singer overlay: blend toward WHITE at full brightness by how loudly whoever is
+        # assigned to this light is singing. Applied HERE rather than inside _highlight_blend
+        # because that only runs for a device being touch-held — wrapping it would mean a
+        # singer's light lit up only while someone also had a finger on it. Kept separate from
+        # _highlight for the same reason in reverse: a hold is binary and eases toward the scene
+        # colour maxed out, this is continuous and goes to white, and sharing one slot would have
+        # them fighting whenever a singer's light was also held.
+        vox = 0.0 if held else self._vox_boost(index)
+        if vox > 0.002:
+            r = int(r + (255 - r) * vox)
+            g = int(g + (255 - g) * vox)
+            b = int(b + (255 - b) * vox)
+            on = True
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
-            if held:
-                rr, rg, rb, ron, rrest = r, g, b, on, False   # hold bypasses the brightness cap → full 100%
+            if held or vox > 0.002:
+                # A hold bypasses the brightness cap outright. A singer does it PROPORTIONALLY:
+                # at full voice the light is white at 100%, exactly as asked for, and at the edge
+                # of the gate it is still close to whatever the scene's brightness window says —
+                # so the overlay fades in against the scene instead of stepping over it.
+                _cr, _cg, _cb, _con = self._bri_apply(r, g, b, on,
+                    strip=index in self._strip_indices and index not in self._bulb_string_indices)
+                _f = 1.0 if held else vox
+                rr = int(_cr + (r - _cr) * _f)
+                rg = int(_cg + (g - _cg) * _f)
+                rb = int(_cb + (b - _cb) * _f)
+                ron = on or _con
             else:
                 # A bulb-string device wants the bulb floor/curve, not the strip one — see
                 # _bulb_string_indices.
-                rr, rg, rb, ron, rrest = self._bri_apply(r, g, b, on,
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on,
                     strip=index in self._strip_indices and index not in self._bulb_string_indices)
             # A strip/multi-zone device renders as one coherent whole-device color here (the
             # universal fallback for every scene except Rainbow, which paints it per-segment) —
@@ -13436,9 +13248,9 @@ class SceneEngine:
                 if held or index in self._strip_roll:
                     self._strip_highlight_write(index, rr, rg, rb, ron)
                 else:
-                    self._strip_fill(self.light_map[index], rr, rg, rb, ron, resting=rrest)
+                    self._strip_fill(self.light_map[index], rr, rg, rb, ron)
             else:
-                self._dispatch_real(index, rr, rg, rb, ron, force=force, resting=rrest)
+                self._dispatch_real(index, rr, rg, rb, ron, force=force)
 
     def _highlight_color(self, r, g, b, warm=False):
         """Full-brightness version of a frame's color: hue/saturation preserved, value
@@ -13451,7 +13263,7 @@ class SceneEngine:
         that and always returns HIGHLIGHT_BULB_WARM_WHITE instead: identifying a bulb by touch
         should read as a plain warm work light, not as its own color maxed out."""
         if warm:
-            wr, wg, wb = self._warm_white()
+            wr, wg, wb = self.HIGHLIGHT_BULB_WARM_WHITE
             return wr, wg, wb, True
         m = max(r, g, b)
         chroma = m - min(r, g, b)
@@ -13459,8 +13271,7 @@ class SceneEngine:
             r, g, b = self.live_color
             m = max(r, g, b)
         if m <= 0:
-            wr, wg, wb = self._warm_white()
-            return wr, wg, wb, True   # nothing to scale from — warmth-knob white spotlight
+            return 255, 255, 255, True   # nothing to scale from — white spotlight
         scale = 255.0 / m
         return int(r * scale), int(g * scale), int(b * scale), True
 
@@ -13532,9 +13343,9 @@ class SceneEngine:
                 br, bg, bb, bon = self._highlight_color(nr, ng, nb)
                 self._strip_write_seg(ip, seg, br, bg, bb, bon)
             else:
-                wr, wg, wb, won, wrest = self._bri_apply(nr, ng, nb, non,
+                wr, wg, wb, won = self._bri_apply(nr, ng, nb, non,
                     strip=dev not in self._bulb_string_indices)
-                self._strip_write_seg(ip, seg, wr, wg, wb, won, resting=wrest)
+                self._strip_write_seg(ip, seg, wr, wg, wb, won)
 
     def _bri_new_v_table(self, strip):
         """256-entry table: m (= max(r,g,b)) -> the remapped brightness `new_v`, or -1.0 for
@@ -13598,17 +13409,9 @@ class SceneEngine:
         the lows can't be driven below 5% no matter where the slider sits. That's exactly
         "every scene except strobe/off keeps a 5% floor" with no per-scene code — strobe's
         off-beats and Off go dark via on=False above. At the default window (min=0, max=1)
-        this is the identity [0.05→1.0] — today's look is unchanged until the knob moves.
-
-        Returns (r, g, b, on, resting) — `resting` (Beat Light, 2026-09-11) is True exactly when
-        this pixel is the DARK_REST_SCENES substitution below AND the current scene is one of
-        BEAT_LIGHT_HERO_SCENES (sparkle/fireworks/chase have a real hero pixel distinct from
-        their background; pulse/"Dim" doesn't, so it's never marked resting and keeps flashing
-        the floor in sync, unchanged). Callers thread it to _strip_write_seg/_set_light so the
-        per-beat flash transform can skip exactly this pixel without needing to know anything
-        about scenes itself."""
+        this is the identity [0.05→1.0] — today's look is unchanged until the knob moves."""
         if self.current == 'off':
-            return r, g, b, on, False
+            return r, g, b, on
         # The table carries the CEILING and the FLOOR alongside it — needed for the normal remap
         # below and ALSO for DARK_REST_SCENES' "don't go fully black" substitution, so both paths
         # get them from one lookup instead of recomputing per slot.
@@ -13622,8 +13425,8 @@ class SceneEngine:
         if not on:
             if self.current in self.DARK_REST_SCENES:
                 br, bg, bb = self._dark_rest_rgb(eff_max_ceiling, eff_min)
-                return br, bg, bb, bool(br or bg or bb), self.current in self.BEAT_LIGHT_HERO_SCENES
-            return 0, 0, 0, False, False
+                return br, bg, bb, bool(br or bg or bb)
+            return 0, 0, 0, False
         # Strips author 0..1 directly (no BRI_REF_MIN crush, floor at STRIP_REF_MIN lifted
         # gently by the min thumb); bulbs remap both thumbs into the [BRI_REF_MIN..1] band first
         # so the lows can never be driven below 5%. Both curves now live in _bri_new_v_table.
@@ -13632,8 +13435,8 @@ class SceneEngine:
         if new_v < 0.0:
             if self.current in self.DARK_REST_SCENES:
                 br, bg, bb = self._dark_rest_rgb(eff_max_ceiling, eff_min)
-                return br, bg, bb, bool(br or bg or bb), self.current in self.BEAT_LIGHT_HERO_SCENES
-            return 0, 0, 0, False, False        # min pulled to 0 → genuine off stays off
+                return br, bg, bb, bool(br or bg or bb)
+            return 0, 0, 0, False        # min pulled to 0 → genuine off stays off
         chroma = m - min(r, g, b)
         if m <= 0 or chroma <= 2:        # off, or greyscale (no hue) — borrow the scene color
             r, g, b = self.live_color
@@ -13642,7 +13445,7 @@ class SceneEngine:
                 r = g = b = 255
                 m = 255
         scale = (new_v * 255.0) / m
-        return int(r * scale), int(g * scale), int(b * scale), True, False
+        return int(r * scale), int(g * scale), int(b * scale), True
 
     def _dark_rest_rgb(self, eff_max_ceiling, eff_min):
         """The dim ambient level a completely-dark segment shows instead of true black, in
@@ -13682,21 +13485,6 @@ class SceneEngine:
         out = (int(r * scale), int(g * scale), int(b * scale))
         self._breathe_cache = (bucket, (eff_max_ceiling, eff_min), out)
         return out
-
-    def _warm_white(self):
-        """The live white_warmth-blended RGB — every "white" in the rig (palette swatch, bulb
-        hold-to-highlight, mapping/remap identify flash, Split/Checkers fade target) reads this
-        instead of a fixed literal, so dragging the warmth slider repaints all of them live."""
-        t = self.white_warmth
-        wr, wg, wb = self.HIGHLIGHT_BULB_WARM_WHITE
-        cr, cg, cb = self.COOL_WHITE_RGB
-        return (round(wr + (cr - wr) * t), round(wg + (cg - wg) * t), round(wb + (cb - wb) * t))
-
-    def set_white_warmth(self, warmth):
-        """Set the warmth knob's target and ease toward it (reuses _brightness_ease_loop — see
-        there). Clamps to [0,1]."""
-        self.white_warmth_target = max(0.0, min(1.0, float(warmth)))
-        self._start_brightness_ease()
 
     def set_brightness(self, bmin, bmax, kind="strip"):
         """Set one device type's brightness-window targets (kind: 'strip' or 'bulb') and ease
@@ -13740,8 +13528,7 @@ class SceneEngine:
         # scenes (location / all) each tick so they ease smoothly instead of stepping a beat at
         # a time. Own thread + generation guard so it never fights the drift/glide thread (which
         # owns _drift_thread).
-        start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb,
-                  self.white_warmth)
+        start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb)
         t0 = time.monotonic()
         while not self._bri_stop.is_set() and self._bri_gen == gen:
             frac = (time.monotonic() - t0) / self.BRI_EASE_S
@@ -13751,17 +13538,11 @@ class SceneEngine:
             self.bri_max_strip = start[1] + (self.bri_max_strip_target - start[1]) * frac
             self.bri_min_bulb  = start[2] + (self.bri_min_bulb_target  - start[2]) * frac
             self.bri_max_bulb  = start[3] + (self.bri_max_bulb_target  - start[3]) * frac
-            self.white_warmth  = start[4] + (self.white_warmth_target  - start[4]) * frac
-            if self._live_color_is_white:
-                self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
             self._bri_stop.wait(self.DRIFT_TICK_S)
         if self._bri_gen == gen and not self._bri_stop.is_set():
             self.bri_min_strip, self.bri_max_strip = self.bri_min_strip_target, self.bri_max_strip_target
             self.bri_min_bulb, self.bri_max_bulb = self.bri_min_bulb_target, self.bri_max_bulb_target
-            self.white_warmth = self.white_warmth_target
-            if self._live_color_is_white:
-                self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
 
     def _tm_track_hold(self, held, now):
@@ -14043,8 +13824,8 @@ class SceneEngine:
                 # (held = rare/only during a touch; strips = whenever the rig has one). Two
                 # pre-windowed flavors so a strip floors at its own STRIP_REF_MIN instead of
                 # silently inheriting the bulb floor (see _bri_apply / _set_indices' same fix).
-                rr, rg, rb, ron, _rest = self._bri_apply(r, g, b, on)
-                sr, sg, sb, son, _srest = self._bri_apply(r, g, b, on, strip=True)
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
+                sr, sg, sb, son = self._bri_apply(r, g, b, on, strip=True)
                 for i, ip in enumerate(self.light_map):
                     if ip is None:
                         continue
@@ -14065,7 +13846,7 @@ class SceneEngine:
                     else:
                         self._dispatch_real(i, cr, cg, cb, con, force=force)
             else:
-                rr, rg, rb, ron, _rest = self._bri_apply(r, g, b, on)
+                rr, rg, rb, ron = self._bri_apply(r, g, b, on)
                 # Spread a forced full-stage burst (zone change, on/off, reliable resend) across a
                 # short window on big rigs so we don't slam the AP with N simultaneous packets.
                 spread = 0.12 if (force and len(self.light_map) > 40) else 0.0
@@ -14428,11 +14209,8 @@ class SceneEngine:
         FADE = 0.50             # pull 50% toward dim white (was 0.75 — read too close to plain
                                  # white/off-white; still softened, but the complement hue reads
                                  # clearly now) — shared by Split and Checkers
-        # Dim-white target the complement fades into — was a fixed grey (175,175,175); now
-        # follows the white_warmth knob like every other "white" in the rig (2026-09-11), scaled
-        # down to the same 175/255 brightness so the blend math below is unchanged.
-        dim_white = tuple(c * (175.0 / 255.0) for c in self._warm_white())
-        mixed = [c * 255 * (1 - FADE) + dw * FADE for c, dw in zip((cr, cg, cb), dim_white)]
+        DIM_WHITE = 175        # dim-white target the complement fades into
+        mixed = [c * 255 * (1 - FADE) + DIM_WHITE * FADE for c in (cr, cg, cb)]
         m = max(mixed) or 1.0
         scale = (value * 255.0) / m   # rescale the soft tint down to the target value, hue preserved
         return tuple(int(c * scale) for c in mixed)
@@ -14983,8 +14761,8 @@ class SceneEngine:
         # Flat wall-clock fade-in duration (not tempo-scaled beats like the rest of the scene's
         # steady-state timing). History: 2 beats -> 4s (dominant-color-hold tried & reverted) ->
         # settled back to 2s once the real strip-flattening bug was fixed (2026-08-26).
-        BEAT_LIGHT_ENTRY_FADE_S = 2.0
-        entry_dur = 0.0 if self._instant else BEAT_LIGHT_ENTRY_FADE_S
+        PULSE_ENTRY_FADE_S = 2.0
+        entry_dur = 0.0 if self._instant else PULSE_ENTRY_FADE_S
         entry_beats = entry_dur / max(0.05, self.tap.beat_seconds)
         if entry_dur > 0 and self._strip_indices:
             # PER-SEGMENT hold, not per-device: the previous version keyed strip_prev by DEVICE
@@ -15875,7 +15653,7 @@ class SceneEngine:
         """Eased 1.0→0.0 falloff, `elapsed` seconds into a decay_s-long flash release
         (smoothstep, so it eases out rather than falling linearly). Shared by Subdivide and
         Heartbeat, each of which owns its own small dict of active flashes as plain data —
-        there's no global blend to fight with Beat Light, unlike _fire_beat_light_flash."""
+        there's no global blend to fight with Beat Light, unlike _fire_pulse_flash."""
         if decay_s <= 0:
             return 0.0
         e = min(1.0, max(0.0, elapsed / decay_s))
@@ -16878,17 +16656,11 @@ class SceneEngine:
         # which physical segment/bulb to map to a cell. Still razer-driven, so is_strip stays True.
         per_seg = is_strip and sku in self._per_segment_skus
 
-        # Identify color follows the white_warmth knob (2026-09-11), scaled to the same 200/255
-        # brightness the fixed grey used to be — used by both full Map and Remap's identify blink.
-        _iwr, _iwg, _iwb = self._warm_white()
-        _iscale = 200.0 / 255.0
-        ir, ig, ib = round(_iwr * _iscale), round(_iwg * _iscale), round(_iwb * _iscale)
-
         n = len(ips)
         self.virtual.resize(n)
         for i in range(n):
             if i == disc_idx:
-                self.virtual.set_light(i, ir, ig, ib)
+                self.virtual.set_light(i, 200, 200, 200)
             else:
                 self.virtual.set_light(i, 0, 0, 0, on=False)
 
@@ -16896,7 +16668,7 @@ class SceneEngine:
             "color": {"r": 1, "g": 1, "b": 1}, "colorTemInKelvin": 0,
         }}}).encode()
         BRIGHT = json.dumps({"msg": {"cmd": "colorwc", "data": {
-            "color": {"r": ir, "g": ig, "b": ib}, "colorTemInKelvin": 0,
+            "color": {"r": 200, "g": 200, "b": 200}, "colorTemInKelvin": 0,
         }}}).encode()
         active_ip = ips[disc_idx]
 
@@ -16953,7 +16725,7 @@ class SceneEngine:
                     seg = max(1, self._mapping_seg)
                     k = min(max(1, self._mapping_current_seg), seg) - 1
                     cols = [(2, 2, 2)] * seg
-                    cols[k] = self._warm_white()
+                    cols[k] = (255, 255, 255)
                     self.strips.frame(active_ip, cols, force=True)
                 elif is_strip:
                     seg = max(1, self._mapping_seg)
@@ -16967,8 +16739,7 @@ class SceneEngine:
                     last_hit[order[pos % seg]] = now
                     # A segment is full-bright (255) while inside its trail window, else the (2,2,2)
                     # floor — so at speed the head + a couple of trailing segs glow, a clean comet.
-                    _wwhite = self._warm_white()
-                    cols = [(_wwhite if (t is not None and now - t < TRAIL_S) else (2, 2, 2))
+                    cols = [((255, 255, 255) if (t is not None and now - t < TRAIL_S) else (2, 2, 2))
                             for t in last_hit]
                     self.strips.frame(active_ip, cols, force=True)
                     pos += 1
@@ -17825,153 +17596,6 @@ class SceneEngine:
         self._update_staged_color(255, 0, 0)
         self.set_scene("pulse", reason="map-done")
 
-    # ── Remap: fix a couple of wrongly-placed bulbs without redoing the whole rig ──────────
-
-    def start_remap(self):
-        """Begin a Remap session. Refused while full Map is active/scanning — the two must
-        never run at once. Kicks off a background rescan (never grows the grid — only refreshes
-        which IP a light_map entry should now point at) purely so a bulb that changed DHCP IP
-        since the last full Map is still recognized."""
-        if self._remap_active or self._mapping_active or self._mapping_scanning:
-            return
-        self._remap_old_map = list(self.light_map)
-        self._remap_map = list(self.light_map)
-        self._remap_queue = []
-        self._remap_pending_confirm = None
-        self._remap_suppress = set()
-        self._remap_history = []
-        self._remap_active = True
-        self._remap_stop = threading.Event()
-        self._remap_thread = threading.Thread(target=self._remap_blink_loop, daemon=True)
-        self._remap_thread.start()
-        mapped = [ip for ip in self.light_map if ip]
-        threading.Thread(target=lambda: discover_govee(timeout=3.0, hint_ips=mapped, broadcast=True),
-                          daemon=True).start()
-
-    def _stop_remap_loop(self):
-        self._remap_stop.set()
-        if self._remap_thread and self._remap_thread.is_alive():
-            self._remap_thread.join(timeout=2)
-        self._remap_thread = None
-
-    def _remap_blink_loop(self):
-        """Identify whichever bulb(s) are currently 'in play' — the one armed for decouple
-        confirmation, and the front of the placement queue — by flashing them directly over UDP,
-        bypassing self.real entirely (same technique _light_mapping_bulb uses). Every OTHER
-        light is untouched by this loop and keeps showing the normal running scene — the
-        suppression that keeps THOSE two positions from also getting the scene's own writes
-        lives in _dispatch_real (self._remap_suppress), not here."""
-        on = True
-        while not self._remap_stop.is_set():
-            ips = set()
-            if self._remap_pending_confirm:
-                ips.add(self._remap_pending_confirm['ip'])
-            if self._remap_queue:
-                ips.add(self._remap_queue[0]['ip'])
-            if ips:
-                r, g, b = self._warm_white() if on else (2, 2, 2)
-                pkt = json.dumps({"msg": {"cmd": "colorwc", "data": {
-                    "color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0,
-                }}}).encode()
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                try:
-                    for ip in ips:
-                        _sendto_safe(s, pkt, ip, GoveeDriver.PORT, "remap")
-                finally:
-                    s.close()
-            on = not on
-            self._remap_stop.wait(0.5)
-
-    def remap_tap(self, index):
-        """One tap on the Remap grid. Which of decouple-arm / decouple-confirm / assign it means
-        is entirely a function of current state — the UI doesn't need to know which:
-          - tapping the position already armed for decouple CONFIRMS it (frees the position,
-            queues its bulb);
-          - tapping any other FILLED position ARMS it (blinks; a second tap on the same one
-            confirms) — this also cancels a still-armed, unconfirmed arm elsewhere, since that
-            bulb was never actually freed;
-          - tapping an EMPTY position, while a bulb is queued, ASSIGNS the front of the queue
-            there (works identically whether the position was freshly freed or was already
-            empty before Remap started);
-          - tapping an empty position with nothing queued is a no-op."""
-        if not self._remap_active or index < 0 or index >= len(self._remap_map):
-            return
-        if self._remap_pending_confirm and self._remap_pending_confirm['idx'] == index:
-            ip = self._remap_pending_confirm['ip']
-            self._remap_map[index] = None
-            self._remap_queue.append({'idx': index, 'ip': ip})
-            self._remap_history.append({'type': 'decouple', 'idx': index, 'ip': ip})
-            self._remap_pending_confirm = None
-            return
-        if self._remap_pending_confirm:
-            self._remap_suppress.discard(self._remap_pending_confirm['idx'])
-            self._remap_pending_confirm = None
-        if index in self._strip_indices:
-            return   # Remap is bulbs-only this round — strip positions are shown but not tappable
-        if self._remap_map[index] is not None:
-            self._remap_pending_confirm = {'idx': index, 'ip': self._remap_map[index]}
-            self._remap_suppress.add(index)
-        elif self._remap_queue:
-            front = self._remap_queue.pop(0)
-            self._remap_map[index] = front['ip']
-            self._remap_history.append({'type': 'assign', 'idx': index,
-                                         'orig_idx': front['idx'], 'ip': front['ip']})
-
-    def remap_undo(self):
-        if not self._remap_active or not self._remap_history:
-            return
-        last = self._remap_history.pop()
-        if last['type'] == 'decouple':
-            self._remap_map[last['idx']] = last['ip']
-            if self._remap_queue and self._remap_queue[-1]['idx'] == last['idx']:
-                self._remap_queue.pop()
-            self._remap_suppress.discard(last['idx'])
-        else:   # 'assign' — return the bulb to the FRONT of the queue, not the back: it was
-                # already waiting ahead of whatever else is queued before this assign happened.
-            self._remap_map[last['idx']] = None
-            self._remap_queue.insert(0, {'idx': last['orig_idx'], 'ip': last['ip']})
-
-    def cancel_remap(self):
-        if not self._remap_active:
-            return
-        self._stop_remap_loop()
-        self._remap_active = False
-        self._remap_map = []
-        self._remap_queue = []
-        self._remap_pending_confirm = None
-        self._remap_suppress = set()
-        self._remap_history = []
-
-    def finish_remap(self):
-        """Commit the working map — same rebuild sequence _finish_mapping uses (rebuild
-        self.real/virtual, _build_slots(), persist). Refused (returns False, nothing changed)
-        while any decoupled bulb is still waiting to be placed, or one is still armed for
-        confirmation — bulb count is conserved by construction, so nothing can be silently
-        dropped on Done."""
-        if not self._remap_active or self._remap_queue or self._remap_pending_confirm:
-            return False
-        self._stop_remap_loop()
-        new_map = list(self._remap_map)
-        self.light_map = new_map
-        self.real = GoveeDriver(new_map)
-        self.virtual.resize(len(new_map))
-        self.offline_indices = set()
-        self._build_slots()
-        device_id_map = {str(i): _last_scan_ids[ip]
-                         for i, ip in enumerate(new_map)
-                         if ip and _last_scan_ids.get(ip)}
-        save_settings(new_map)
-        save_settings_keys(device_id_map=device_id_map)
-        print(f"[Remap] Remap complete: {new_map}")
-        self._remap_active = False
-        self._remap_map = []
-        self._remap_queue = []
-        self._remap_pending_confirm = None
-        self._remap_suppress = set()
-        self._remap_history = []
-        self.start_health_monitor()
-        return True
-
     def sim_devices(self, spec, wire="loopback"):
         """Build a rig out of simulated devices: real drivers, real packets, no hardware.
 
@@ -18100,7 +17724,7 @@ class SceneEngine:
 # a core respectively, at idle, forever. See [[render-loop-measured-2026-09-09]] for why a bare
 # wake is expensive here: on this CPU the GIL handoff, not the loop body, is the cost.
 TAPCHASE_IDLE_POLL_S = 0.5
-BEAT_LIGHT_QUEUE_IDLE_POLL_S = 0.5
+PULSE_QUEUE_IDLE_POLL_S = 0.5
 
 STATE_CACHE_S = 0.1    # cap /state's recomputation rate to ~10Hz. The iPad polls at ~30Hz
                        # (_pollIntervalMs in ui/index.html), and the UI is a reference display
@@ -18436,7 +18060,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # invisible to the count above (which read a flat 2 with a healthy worker).
                     "strip_worker_process_count": engine._cached_worker_count,
                     "zombie_process_count": engine._cached_zombie_count,
-                    "beat_light_off_ms": round(getattr(engine, "_beat_light_fire_off", 0.0) * 1000, 1),
+                    "pulse_off_ms": round(getattr(engine, "_pulse_fire_off", 0.0) * 1000, 1),
                     # How late the SCENE found the same beat grid, so the two can be compared in
                     # one sample. None (not 0, and not the last value) once no beat-locked scene
                     # has reported for 3s: a health field that keeps publishing a stale verdict
@@ -18457,8 +18081,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # and it used to be indistinguishable in the UI from on-and-flashing. The
                     # counter ticks once per actual flash, so the toggle can blink in step with the
                     # lamps instead of with a guess at the grid.
-                    "beat_light_firing": engine._beat_light_firing,
-                    "beat_light_fire_seq": engine._beat_light_fire_seq,
+                    "pulse_firing": engine._pulse_firing,
+                    "pulse_fire_seq": engine._pulse_fire_seq,
                     "silence_fallback_enabled": engine.silence_fallback_enabled,
                     "silence_active": engine._pulse_fallback_active,
                     "snare_period": engine.audio_tempo.snare_period,
@@ -18477,8 +18101,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_max_strip": engine.bri_max_strip_target,
                     "bri_min_bulb": engine.bri_min_bulb_target,
                     "bri_max_bulb": engine.bri_max_bulb_target,
-                    "white_warmth": engine.white_warmth_target,
-                    "live_color_is_white": engine._live_color_is_white,
                     "row_layout": engine.row_layout,
                     "row_variant": engine.row_variant,
                     "grid_cols": engine.grid_cols,
@@ -18487,16 +18109,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # (see SceneEngine.STRIP_FLUSH_HZ_MIN). Published so "the strips look
                     # chunky" can be checked against the dial before anything is profiled.
                     "strip_flush_hz": round(engine.strip_flush_hz, 1),
-                    # Live mic-light presence, 0..1 per configured slot, and who they light.
+                    # Live singer presence, 0..1 per configured vocal channel, and who they light.
                     # All zeros with no multichannel source attached.
-                    "mic_env": [round(v, 3) for v in engine.audio_tempo.mic_env],
-                    "mic_level_raw": [int(v) for v in engine.audio_tempo.mic_level_raw],
-                    "mic_threshold": [int(v) for v in engine.audio_tempo.mic_threshold],
-                    "mic_lights": {str(k): v for k, v in engine._mic_lights.items()},
-                    "mic_lights_cfg": engine._mic_lights_cfg,
-                    "mic_light_enabled": engine.mic_light_enabled,
-                    # Live peak of every desk input channel, for the mic-light picker's meters.
-                    "channel_levels": [int(v) for v in engine.audio_tempo.channel_levels],
+                    "vox_env": [round(v, 3) for v in engine.audio_tempo.vox_env],
+                    "vox_level_raw": [int(v) for v in engine.audio_tempo.vox_level_raw],
+                    "vox_gate": int(engine.audio_tempo.vox_gate),
+                    "vox_channels": engine._vox_channels,
+                    "vox_lights": {str(k): v for k, v in engine._vox_lights.items()},
+                    "vox_lights_by_channel": engine._vox_lights_cfg,
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.
                     "strip_recipes": engine.strip_recipes_enabled,
@@ -18596,18 +18216,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                        and engine._mapping_current_sku() in engine._per_segment_skus,
                         "seg_index": engine._mapping_current_seg,
                     },
-                    "remap": {
-                        "active": engine._remap_active,
-                        "map": list(engine._remap_map) if engine._remap_active else None,
-                        "queue": [{"index": q['idx'], "ip": q['ip'],
-                                   "sku": _last_scan_devices.get(q['ip'], '')}
-                                  for q in engine._remap_queue],
-                        "pending_confirm": (engine._remap_pending_confirm['idx']
-                                            if engine._remap_pending_confirm else None),
-                        # Strip positions are shown on the grid but not tappable — Remap is
-                        # bulbs-only this round (see remap_tap).
-                        "strip_positions": sorted(engine._strip_indices) if engine._remap_active else [],
-                    },
                 }
                 _c_encode = _thread_cpu_s()
                 _state_body = json.dumps(_state_doc).encode()
@@ -18672,8 +18280,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             # toggling, mapping, deploy and read-only paths are intentionally excluded.)
             _USER_ACTIONS = ("/scene/", "/tap", "/color", "/speed", "/tempo_source", "/pulse",
                              "/pulse_style", "/silence_fallback", "/favorites",
-                             "/drift", "/brightness", "/warmth", "/highlight", "/settings",
-                             "/tapchase/", "/remap/")
+                             "/drift", "/brightness", "/highlight", "/settings", "/tapchase/")
             if any(self.path == p or self.path.startswith(p) for p in _USER_ACTIONS):
                 engine.note_user_activity()
             if self.path.startswith("/scene/"):
@@ -18700,7 +18307,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     pass
                 else:
                     if all(0 <= v <= 255 for v in (cr, cg, cb)):
-                        engine._update_staged_color(cr, cg, cb, is_white=("is_white=1" in query))
+                        engine._update_staged_color(cr, cg, cb)
                 # Answer honestly instead of accepting it and doing nothing. The engine refuses an
                 # unknown name too (see _set_scene_locked), but a 200 for a scene that will never
                 # appear is how a stale client stays broken quietly.
@@ -18806,9 +18413,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 on = bool(body.get("on"))
                 if on != engine.pulse_enabled:
                     if on:
-                        engine.start_beat_light()
+                        engine.start_pulse()
                     else:
-                        engine.stop_beat_light()
+                        engine.stop_pulse()
                     save_settings_keys(pulse_enabled=on)
                 self._json({"pulse_enabled": engine.pulse_enabled})
             elif self.path == "/pulse_style":
@@ -18855,15 +18462,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # just on (see request_scene's broadened _manual_park_at stamping).
                         # Not scoped to current in (pulse, off): on ANY other scene, if the
                         # room is already quiet, this clears the only remaining obstruction so
-                        # _beat_light_loop's ordinary quiet_since/AUDIO_DIM_ENTER_S entry check
+                        # _beat_pulse_loop's ordinary quiet_since/AUDIO_DIM_ENTER_S entry check
                         # can fire on its very next pass instead of waiting out a stale hold.
                         engine._manual_park_at = 0.0
                 self._json({"silence_fallback_enabled": engine.silence_fallback_enabled})
             elif self.path == "/color":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
-                engine._update_staged_color(body["r"], body["g"], body["b"],
-                                             is_white=bool(body.get("is_white")))
+                engine._update_staged_color(body["r"], body["g"], body["b"])
                 engine._apply_drift_to_scene(from_color_change=True)
                 # The wrapper can't read the body itself (this handler already consumed it),
                 # so hand the summary back to it. Three such handoffs beats 30 call sites.
@@ -18969,16 +18575,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "bri_max_strip": engine.bri_max_strip_target,
                             "bri_min_bulb": engine.bri_min_bulb_target,
                             "bri_max_bulb": engine.bri_max_bulb_target})
-            elif self.path == "/warmth":
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length))
-                # Accept 0..1 floats or 0..100 ints, same convention as /brightness.
-                warmth = float(body["value"])
-                if warmth > 1.0:
-                    warmth /= 100.0
-                engine.set_white_warmth(warmth)
-                save_settings_keys(white_warmth=engine.white_warmth_target)
-                self._json({"white_warmth": engine.white_warmth_target})
             elif self.path == "/rows":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -19001,35 +18597,32 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "strip_recipes": recipes,
                             "beat_edge_snap": snap,
                             "strip_flush_hz": round(sflush, 1)})
-            elif self.path == "/mic_lights":
-                # Assign lights to any instrument's mic/line input, up to 4 slots. Deliberately a
-                # plain endpoint for now: folding this into the mapping UI waits until remapping
-                # is discussed, and a live rig needs to be re-aimed at a different bulb (or a
-                # different CHANNEL, or a different THRESHOLD) in one command, not a restart.
+            elif self.path == "/vox":
+                # Assign lights to singers. Deliberately a plain endpoint for now: folding this
+                # into the mapping UI waits until remapping is discussed, and a prototype needs
+                # to be re-aimed at a different bulb in one command, not a restart.
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
                 _s = load_settings()
                 _cfg = dict(_s.get("ui24", {}) or {})
-                if "on" in body:
-                    engine.mic_light_enabled = bool(body.get("on"))
-                    _cfg["mic_light_enabled"] = engine.mic_light_enabled
-                if "slots" in body:
-                    slots = [{"channel": s.get("channel"),
-                             "threshold": float(s.get("threshold", 5000.0)),
-                             "lights": [int(d) for d in (s.get("lights") or [])]}
-                            for s in (body.get("slots") or [])][:8]
-                    _cfg["mic_lights"] = slots
-                    table = engine.set_mic_lights(slots)
-                    # Channel/threshold reach the LIVE capture child immediately (see
-                    # AudioTempoDetector.set_mic_slots) -- only light assignment is local to this
-                    # process, so a re-aimed mic or a moved threshold line take effect the instant
-                    # they are set, mid-show, with no restart.
-                    engine.audio_tempo.set_mic_slots(
-                        [{"channel": s["channel"], "threshold": s["threshold"]} for s in slots])
+                if "lights" in body:
+                    _cfg["vox_lights"] = {str(k): list(v or [])
+                                          for k, v in (body.get("lights") or {}).items()}
+                for _k in ("enabled", "device", "beat_channels", "beat_mode", "vox_channels",
+                           "vox_open_db", "vox_close_db", "vox_ref_db", "vox_hold_s",
+                           "vox_release_s"):
+                    if _k in body:
+                        _cfg[_k] = body[_k]
                 save_settings_keys(ui24=_cfg)
-                self._json({"ui24": _cfg, "mic_light_enabled": engine.mic_light_enabled,
-                            "device_to_mic_slots": {str(k): v for k, v
-                                                    in engine._mic_lights.items()}})
+                table = engine.set_vox_lights(_cfg.get("vox_lights", {}),
+                                              _cfg.get("vox_channels", [21, 22, 23, 24]))
+                # Channel/threshold changes only reach the capture child when it is (re)started,
+                # because that is where the config is handed over — say so rather than let a
+                # silent no-op look like a bug.
+                self._json({"ui24": _cfg,
+                            "device_to_vox_slots": {str(k): v for k, v in table.items()},
+                            "note": "light assignment applies immediately; channel and threshold "
+                                    "changes need an engine restart to reach the capture child"})
             elif self.path == "/auto":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -19040,11 +18633,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/highlight":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
-                # Remembered rather than applied directly: the singers hold lights too, and
-                # set_highlight owns the whole held set — writing it straight from here would
-                # erase whatever a singer was holding on the iPad's very next poll.
-                engine._ui_highlight = list(body.get("indices", []))
-                engine._apply_highlight_union()
+                engine.set_highlight(body.get("indices", []))
                 self._json({"highlight": sorted(engine._highlight)})
             elif self.path == "/sim":
                 # Auth-gated, unlike the rest of the control surface. This route can replace
@@ -19104,25 +18693,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({"ok": True})
             elif self.path == "/mapping/rescan":
                 engine.rescan_mapping()
-                self._json({"ok": True})
-            elif self.path == "/remap/start":
-                engine.start_remap()
-                self._json({"ok": True})
-            elif self.path == "/remap/tap":
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length))
-                engine.remap_tap(int(body["index"]))
-                self._json({"ok": True})
-            elif self.path == "/remap/undo":
-                engine.remap_undo()
-                self._json({"ok": True})
-            elif self.path == "/remap/cancel":
-                engine.cancel_remap()
-                self._json({"ok": True})
-            elif self.path == "/remap/done":
-                ok = engine.finish_remap()
-                if not ok:
-                    self.send_response(400); self.end_headers(); return
                 self._json({"ok": True})
             elif self.path == "/mapping/grid":
                 length = int(self.headers.get("Content-Length", 0))
@@ -19559,12 +19129,11 @@ def main():
         if "grid_cols" in settings:
             engine.grid_cols = max(0, int(settings.get("grid_cols", 0)))
         # Restore each strip's persisted traveling-light direction (keyed by stage index).
-        # Which lights are mic-lit, by whom, and past what threshold -- lives under the same
-        # ui24 key as the channel numbers it refers to, so a re-patch at the desk moves them all
-        # together.
+        # Which lights belong to which singer. Lives under the same ui24 key as the channel
+        # numbers it refers to, so a re-patch at the desk moves both together.
         _ui24 = settings.get("ui24", {}) or {}
-        engine.mic_light_enabled = bool(_ui24.get("mic_light_enabled", True))
-        engine.set_mic_lights(_ui24.get("mic_lights", []))
+        engine.set_vox_lights(_ui24.get("vox_lights", {}),
+                              _ui24.get("vox_channels", [21, 22, 23, 24]))
         if isinstance(settings.get("strip_dir"), dict):
             engine._strip_dir = {int(k): (1 if int(v) >= 0 else -1)
                                  for k, v in settings["strip_dir"].items()}
@@ -19600,9 +19169,6 @@ def main():
             engine.bri_max_strip = engine.bri_max_strip_target = bmax_s
             engine.bri_min_bulb = engine.bri_min_bulb_target = bmin_b
             engine.bri_max_bulb = engine.bri_max_bulb_target = bmax_b
-        if "white_warmth" in settings:
-            ww = max(0.0, min(1.0, float(settings.get("white_warmth", 1.0))))
-            engine.white_warmth = engine.white_warmth_target = ww
         if engine.scene_speeds or engine.scene_drifts:
             print(f"[settings] Restored presets: "
                   f"{len(engine.scene_speeds)} speed(s), "
@@ -19623,7 +19189,7 @@ def main():
         print("[audio-tempo] Restoring audio tempo mode (waiting for USB audio device)")
 
     if bool(settings.get("pulse_enabled", False)):
-        engine.start_beat_light()
+        engine.start_pulse()
         print("[pulse] Restoring Beat Light mode")
 
     engine.silence_fallback_enabled = bool(settings.get("silence_fallback_enabled", False))
@@ -19742,12 +19308,12 @@ def main():
                 # after boot would arm (indicator green) but never actually pull the stage to
                 # Pulse, because nothing had ever bought this pick the same 10s manual-park
                 # grace window a real button press gets, so nothing was scheduled to expire and
-                # trigger the deterministic manual_held_prev edge in _beat_light_loop. Explicit
+                # trigger the deterministic manual_held_prev edge in _beat_pulse_loop. Explicit
                 # user request 2026-08-24: boot's Disco should behave exactly like a manual
                 # Disco press — arm immediately, then the ordinary 10s window plays out and
                 # (if still quiet) pulls the stage into Pulse with the indicator going green,
                 # same as pressing Disco by hand would.
-                # Stamped BEFORE the switch, not after: _beat_light_loop runs on its own thread
+                # Stamped BEFORE the switch, not after: _beat_pulse_loop runs on its own thread
                 # from boot and could otherwise observe current=="disco" for a moment with the
                 # park guard not yet in place (quiet_since may already be seconds old by the time
                 # this runs), entering Pulse immediately instead of after the intended 10s window

@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""A replugged USB interface must come back without restarting the app.
+
+Two separate latches used to make an unplug permanent, and neither one logged anything:
+
+  1. AudioTempoDetector._ui24_tried was set on the first attempt and never cleared, so a desk
+     that was not up yet at boot was gone for the life of the process.
+  2. A source that opened fine and then died (cable pulled) left Ui24Source._run() raising on
+     every read against a sounddevice handle bound to a device index that no longer exists.
+     Nothing rebuilt it, so replugging the cable did nothing.
+
+The danger in fixing this is the opposite failure: rebuilding the source on every hiccup, which
+tears down a working feed mid-show. So the grace window is tested in both directions -- it must
+hold through a blip and must fire on a real unplug.
+
+No hardware needed.
+
+    python3 hil/test_ui24_selfheal.py
+"""
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import stage_lighting as sl                                        # noqa: E402
+
+FAILED = []
+
+
+def check(label, ok, detail=""):
+    print("  %-4s %-58s %s" % ("ok" if ok else "FAIL", label, detail))
+    if not ok:
+        FAILED.append(label)
+
+
+class _FakeShared(object):
+    def __init__(self):
+        self.vox_env = [0.0] * 8
+        self.vox_level_raw = [0.0] * 8
+        self.vox_gate = 0.0
+
+
+class _FakeSrc(object):
+    """Stands in for a Ui24Source: only the attributes _ui24_source() actually touches."""
+    opened = 0
+
+    def __init__(self):
+        _FakeSrc.opened += 1
+        self.serial = _FakeSrc.opened
+        self.error = None
+        self.closed = False
+        self.on_vox = None
+        self.vox_gate_raw = 260.0
+        self.beat_channels, self.beat_mode, self.vox_channels = [9, 10], "split", [21]
+
+    def close(self):
+        self.closed = True
+
+
+def _detector(opens_ok=True):
+    """A bare _AudioCaptureWorker with just the fields _ui24_source() reads, and ui24_audio's
+    open_source stubbed so no hardware is touched."""
+    d = sl._AudioCaptureWorker.__new__(sl._AudioCaptureWorker)
+    d._ui24 = None
+    d._ui24_next_try = 0.0
+    d._ui24_error_since = None
+    d._ui24_tried = False       # the field the OLD one-shot latch used; set so this test runs
+                                # against pre-fix code and FAILS there rather than erroring out
+    d.ui24_cfg = {"enabled": True}
+    d.shared = _FakeShared()
+
+    import ui24_audio
+    ui24_audio.open_source = (lambda cfg: (_FakeSrc(), None)) if opens_ok \
+        else (lambda cfg: (None, "no such device"))
+    return d
+
+
+def main():
+    print("a failed open is retried, not latched forever")
+    _FakeSrc.opened = 0
+    d = _detector(opens_ok=False)
+    check("a desk that is not there yet opens nothing", d._ui24_source() is None)
+    check("...and is not re-probed on the very next poll", d._ui24_source() is None,
+          "inside the %.0fs cooldown" % sl.AUDIO_UI24_RETRY_S)
+
+    # The whole point of the fix: once the cooldown lapses it tries AGAIN, for the life of the
+    # process. The old code never reached this line.
+    d._ui24_next_try = time.monotonic() - 0.01
+    import ui24_audio
+    ui24_audio.open_source = lambda cfg: (_FakeSrc(), None)
+    src = d._ui24_source()
+    check("...but IS retried once the cooldown lapses", src is not None,
+          "the desk came up late and was picked up")
+    check("a healthy source is handed back as-is", d._ui24_source() is src)
+
+    print("a live source that dies is rebuilt")
+    _FakeSrc.opened = 0
+    d = _detector()
+    src = d._ui24_source()
+    check("opens once", src is not None and _FakeSrc.opened == 1)
+
+    src.error = "PortAudioError: device unavailable"
+    check("the first sighting of an error does NOT rebuild", d._ui24_source() is src,
+          "the grace clock starts instead")
+    check("...and still does not, inside the grace window", d._ui24_source() is src)
+
+    # Rewind the clock rather than sleeping: the test must not take AUDIO_UI24_DEAD_S seconds.
+    d._ui24_error_since -= sl.AUDIO_UI24_DEAD_S + 0.01
+    rebuilt = d._ui24_source()
+    check("a sustained error rebuilds the source", rebuilt is not None and rebuilt is not src,
+          "held %.0fs first" % sl.AUDIO_UI24_DEAD_S)
+    check("...and the dead one is closed, not leaked", src.closed,
+          "a leaked sounddevice handle keeps the device busy on replug")
+    check("...immediately, not after another cooldown", _FakeSrc.opened == 2)
+
+    print("a hiccup must NOT tear down a working feed")
+    _FakeSrc.opened = 0
+    d = _detector()
+    src = d._ui24_source()
+    src.error = "one bad block"
+    d._ui24_source()                       # starts the grace clock
+    src.error = None                       # Ui24Source._run clears it on the next good block
+    check("a recovered source is kept", d._ui24_source() is src and _FakeSrc.opened == 1)
+    check("...and its grace clock is reset", d._ui24_error_since is None,
+          "otherwise the NEXT blip would rebuild instantly")
+
+    print("Ui24Source clears .error itself on a good block")
+    # Without this the clearing above never happens on the real class, and every source dies
+    # 3s after its first transient read error.
+    import threading
+
+    import numpy as np
+
+    import ui24_audio as u
+
+    class _Stream(object):
+        """One bad read, then good ones -- the shape of a hiccup, not an unplug."""
+        def __init__(self):
+            self.reads = 0
+
+        def read(self, n):
+            self.reads += 1
+            if self.reads == 1:
+                raise RuntimeError("input overflowed")
+            return np.zeros((n, 1), dtype="float32"), False
+
+    live = u.Ui24Source.__new__(u.Ui24Source)
+    live._np = np
+    live._stop = threading.Event()
+    live._stream = _Stream()
+    live.error = None
+    seen = []
+
+    def _proc(np_, data):
+        seen.append(len(data))
+        if len(seen) >= 3:
+            live._stop.set()
+    live._process = _proc
+
+    live._run()
+    check("a bad read sets .error", live._stream.reads > 1, "%d reads" % live._stream.reads)
+    check("...and a later good block clears it", live.error is None,
+          "latched .error would kill every source 3s after its first blip")
+    check("...and the loop kept processing", len(seen) >= 3, "%d blocks" % len(seen))
+
+    print("PASS" if not FAILED else "FAIL: %s" % ", ".join(FAILED))
+    return 0 if not FAILED else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

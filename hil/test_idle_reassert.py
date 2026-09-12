@@ -105,9 +105,9 @@ def main():
         drv.set_light(0, 200, 200, 200, True, force=True)
         n = wire.count(BULB)
         drv._last_t[BULB] = time.monotonic()                   # inside the rate cap
-        drv.beat_light_reassert(final=False)
+        drv.pulse_reassert(final=False)
         check("Beat Light's unforced reassert still respects the caps", wire.count(BULB) == n)
-        drv.beat_light_reassert(final=True)
+        drv.pulse_reassert(final=True)
         check("...and final=True still forces through", wire.count(BULB) == n + 1)
 
         print("the loop's trigger")

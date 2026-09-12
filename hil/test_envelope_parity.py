@@ -83,12 +83,12 @@ def main():
                     qpeak = int(round(peak * 255.0)) / 255.0
                     r, g, b = sw._env_rgb(col[0], col[1], col[2], frac, qpeak)
                     got = sw._bri_lut_apply(r, g, b, tbl, live)
-                    wr, wg, wb, won, _wrest = want
+                    wr, wg, wb, won = want
                     if peak != qpeak:
                         # peak is quantised to 1/255 on the bus; compare against the reference
                         # fed the SAME quantised peak, so this measures divergence and not
                         # the (deliberate, documented) quantisation.
-                        wr, wg, wb, won, _wrest = _reference(eng, col[0], col[1], col[2], frac, qpeak)
+                        wr, wg, wb, won = _reference(eng, col[0], col[1], col[2], frac, qpeak)
                     if (wr, wg, wb, won) != got:
                         bad.append(((bmin, bmax), col, frac, peak, (wr, wg, wb, won), got))
     check("byte-for-byte across %d combinations" % n, not bad,

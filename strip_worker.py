@@ -174,7 +174,7 @@ def _sendto_safe(sock, pkt, ip, port, kind):
             return False
 
 
-def _beat_light_peak(r, g, b, cap=3.0):
+def _pulse_peak(r, g, b, cap=3.0):
     """Downbeat pulse peak: scale (r,g,b) up so its brightest channel hits 255, preserving hue —
     an actual "snap to full brightness", not a fixed multiply. A fixed factor (e.g. x1.7) barely
     moves an already-bright pixel and clips unevenly across channels for saturated colors; scaling
@@ -185,11 +185,11 @@ def _beat_light_peak(r, g, b, cap=3.0):
 
     `cap` bounds how many times brighter than its own current value a pixel can be pushed —
     without it, a very dim pixel (e.g. (5,5,20)) gets scaled ~12x to near-full-white, an absolute
-    swing so much bigger than what a bright pixel gets that the decay ramp (see _fire_beat_light_flash)
+    swing so much bigger than what a bright pixel gets that the decay ramp (see _fire_pulse_flash)
     reads as a glitchy wobble on dim segments while barely showing on bright ones. `cap=None`
     reproduces the original uncapped scale-to-255 behavior (used by Beat Light's "hard" mode);
     capping at <= the natural scale always keeps every channel <=255 already, so no extra clamping
-    is needed here — that's handled downstream by _beat_light_blend regardless."""
+    is needed here — that's handled downstream by _pulse_blend regardless."""
     mx = max(r, g, b)
     if mx <= 2:
         return (r, g, b)
@@ -199,7 +199,7 @@ def _beat_light_peak(r, g, b, cap=3.0):
     return (r * scale, g * scale, b * scale)
 
 
-def _beat_light_blend(orig, peak, blend):
+def _pulse_blend(orig, peak, blend):
     """Interpolate from `peak` (blend=0, the flash) back down to `orig` (blend=1, the scene's
     true color), clamped/rounded to int RGB."""
     r = peak[0] * (1 - blend) + orig[0] * blend
@@ -279,15 +279,15 @@ class StripDriver:
     def __init__(self):
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._lock = threading.Lock()
-        # Both caches hold the TRUE requested target (pre beat_light_blend transform), not whatever was
+        # Both caches hold the TRUE requested target (pre pulse_blend transform), not whatever was
         # actually transmitted — dirty-tracking compares against the true target (so a scene
-        # repeating the same true color still dedupes normally), and Beat Light's beat_light_reassert()
+        # repeating the same true color still dedupes normally), and Beat Light's pulse_reassert()
         # re-sends from these so it always re-derives from the real target, never from its own
         # previous boosted output, and is never stomped by a scene's concurrent write (both paths
-        # go through fill()/frame(), which apply whatever beat_light_blend currently is).
+        # go through fill()/frame(), which apply whatever pulse_blend currently is).
         self._last_frame = {}  # ip -> [(r,g,b) per segment] last razer frame requested
         self._last_fill = {}   # ip -> (r,g,b,on) last whole-device color requested
-        # ...and the POST-beat_light_blend bytes actually transmitted, which is what the dirty checks
+        # ...and the POST-pulse_blend bytes actually transmitted, which is what the dirty checks
         # compare: a Beat Light blend change makes an otherwise-unchanged frame/fill genuinely
         # dirty (so the 40 Hz flush loop propagates the blend by itself, no extra resends), and a
         # true-color change that doesn't alter the wire bytes sends nothing.
@@ -295,8 +295,8 @@ class StripDriver:
         self._last_fill_wire = {}  # ip -> (r,g,b) last whole-device color TRANSMITTED
         self._last_t = {}      # ip -> monotonic time of last actual send
         self._razer_t = {}     # ip -> monotonic time razer activation was last sent
-        self.beat_light_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
-        self.beat_light_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
+        self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
     def _send_razer(self, ip, pt_b64):
         msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
@@ -321,11 +321,9 @@ class StripDriver:
         pkt.append(c)
         return bytes(pkt)
 
-    def fill(self, ip, r, g, b, on=True, force=False, resting=False):
+    def fill(self, ip, r, g, b, on=True, force=False):
         """Whole-device single color (the universal fallback). on=False -> near-black (keeps the
-        strip powered, like the floods). Dirty-tracked + rate-capped, mirroring GoveeDriver.
-        `resting` (Beat Light): this is a DARK_REST_SCENES background-rest color, not the
-        scene's own hero pixel — never boost it on a beat, see frame()'s `resting`."""
+        strip powered, like the floods). Dirty-tracked + rate-capped, mirroring GoveeDriver."""
         if ip is None:
             return
         if not on:
@@ -334,8 +332,8 @@ class StripDriver:
         now = time.monotonic()
         with self._lock:
             sr, sg, sb = (r, g, b)
-            if on and self.beat_light_blend != 1.0 and not resting:
-                sr, sg, sb = _beat_light_blend((r, g, b), _beat_light_peak(r, g, b, self.beat_light_cap), self.beat_light_blend)
+            if on and self.pulse_blend != 1.0:
+                sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
             sr, sg, sb = int(sr), int(sg), int(sb)
             same = self._last_fill_wire.get(ip) == (sr, sg, sb)   # wire bytes — see __init__ note
             since = now - self._last_t.get(ip, 0.0)
@@ -355,7 +353,7 @@ class StripDriver:
             self._last_wire.pop(ip, None)
             self._last_t[ip] = now
 
-    def frame(self, ip, colors, force=False, keepalive=None, min_interval=None, resting=None):
+    def frame(self, ip, colors, force=False, keepalive=None, min_interval=None):
         """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
         segment (its length IS the device's segment count — never hardcoded). Activates razer
         mode on the first frame after arming only: brightness -> activate -> brief settle, the
@@ -367,12 +365,7 @@ class StripDriver:
         additionally caps how often CHANGED frames may send at all; every caller currently
         leaves it None (uncapped, up to the flush loop's own 40Hz). Both overrides are kept
         because they are how a single misbehaving ip would be throttled again without
-        penalising the rest — see the note above where the bridge constants used to live.
-
-        `resting` (Beat Light): an optional list, same length as `colors`, of "this segment is a
-        DARK_REST_SCENES background-rest pixel, not the scene's actual hero pixel — never boost
-        it on a beat" flags. A segment's own true color is unaffected either way; only whether
-        the live beat_light_blend transform touches it before it goes on the wire."""
+        penalising the rest — see the note above where the bridge constants used to live."""
         if ip is None or not colors:
             return 0
         if keepalive is None:
@@ -402,14 +395,9 @@ class StripDriver:
                     time.sleep(_settle)
             colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
             send_colors = colors
-            if self.beat_light_blend != 1.0:
-                if resting:
-                    send_colors = [c if (i < len(resting) and resting[i]) else
-                                    _beat_light_blend(c, _beat_light_peak(*c, self.beat_light_cap), self.beat_light_blend)
-                                    for i, c in enumerate(colors)]
-                else:
-                    send_colors = [_beat_light_blend((r, g, b), _beat_light_peak(r, g, b, self.beat_light_cap), self.beat_light_blend)
-                                   for (r, g, b) in colors]
+            if self.pulse_blend != 1.0:
+                send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
+                               for (r, g, b) in colors]
             same = self._last_wire.get(ip) == send_colors   # wire bytes — see __init__ note
             since = now - self._last_t.get(ip, 0.0)
             if not force and same and since < keepalive:
@@ -460,13 +448,13 @@ class StripDriver:
             self._last_fill_wire.pop(ip, None)
             self._last_t.pop(ip, None)
 
-    def beat_light_reassert(self, final=False):
-        """Beat Light: nudge strips toward the current beat_light_blend. Razer-frame strips are
+    def pulse_reassert(self, final=False):
+        """Beat Light: nudge strips toward the current pulse_blend. Razer-frame strips are
         deliberately NOT resent mid-ramp — the 40 Hz flush loop re-derives every frame under the
         live blend by itself (frame()'s dirty check compares post-blend wire bytes), so an extra
         resend per blend step only pushed the frame rate past the hardware-proven 40 FPS (55+ fps
         with back-to-back sub-4ms doubles, measured — part of the packet-burst overload that made
-        soft mode strobe; see GoveeDriver.beat_light_reassert). Fills have no flush loop, so they're
+        soft mode strobe; see GoveeDriver.pulse_reassert). Fills have no flush loop, so they're
         re-sent here through fill()'s own dirty check + rate cap. `final=True` (a ramp's last
         step, hard mode's edges) forces both paths so the peak/true-color restore lands
         immediately instead of waiting out a flush tick or a rate-cap window."""
@@ -499,7 +487,7 @@ class StripDriver:
 # starts on a natural boundary — mmap gives us a page-aligned base, and unaligned loads on the
 # router's MIPS core are at best slow.
 _LAYOUT = (
-    ("beat_light", ctypes.c_double, 3),
+    ("pulse", ctypes.c_double, 3),
     ("ctl", ctypes.c_double, STRIP_MAX_DEVICES * _STRIP_CTL_N),
     ("stats", ctypes.c_double, STRIP_MAX_WORKERS * _STRIP_STAT_N),
     ("segn", ctypes.c_int, STRIP_MAX_DEVICES),
@@ -525,10 +513,6 @@ _LAYOUT = (
     ("dt0", ctypes.c_double, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
     ("britbl", ctypes.c_double, _BRI_TBL_N),
     ("brimeta", ctypes.c_double, _BRI_META_N),
-    # Beat Light: per-segment "this is a DARK_REST_SCENES background-rest pixel, not the scene's
-    # actual hero pixel (comet head, spark, chase dot) — never boost it on a beat" marker. Same
-    # shape as `outg` on purpose (one byte per slot*seg), appended per the rule above.
-    ("rest", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
 )
 
 
@@ -579,7 +563,7 @@ class StripBus:
         self._free = list(range(STRIP_MAX_DEVICES))
         self._lock = threading.Lock()
         if create:
-            self.beat_light[0], self.beat_light[1], self.beat_light[2] = 1.0, 5.0, 0.0
+            self.pulse[0], self.pulse[1], self.pulse[2] = 1.0, 5.0, 0.0
 
     def close(self):
         """Drop every typed view before unmapping — ctypes keeps the buffer exported, and mmap
@@ -620,7 +604,6 @@ class StripBus:
             # strip lands here next — the same class of bug _bus_attach's force-repaint fixed
             # for the frame bytes.
             self.clear_desc_slot(slot)
-            self.clear_rest_slot(slot)
             self._free.append(slot)
 
     def write_seg(self, slot, seg, col):
@@ -661,22 +644,6 @@ class StripBus:
 
     def clear_outgoing(self):
         self.outg[:] = bytes(len(self.outg))
-
-    def write_rest(self, slot, seg, resting):
-        self.rest[slot * STRIP_MAX_SEGS + (seg - 1)] = 1 if resting else 0
-
-    def clear_rest_slot(self, slot):
-        """Drop every rest marker on one strip — same lifecycle as clear_desc_slot, so a scene
-        switch can't leave a stale exemption pinned on a segment the new scene never revisits."""
-        o = slot * STRIP_MAX_SEGS
-        self.rest[o:o + STRIP_MAX_SEGS] = bytes(STRIP_MAX_SEGS)
-
-    def read_rest(self, slot, n):
-        o = slot * STRIP_MAX_SEGS
-        return [bool(x) for x in self.rest[o:o + n]]
-
-    def clear_rest_all(self):
-        self.rest[:] = bytes(len(self.rest))
 
     # ── segment recipes ─────────────────────────────────────────────────────
     def write_desc(self, slot, seg, col, t0, tau, peak=1.0):
@@ -752,11 +719,11 @@ class StripBus:
             return None                  # torn read; the caller keeps what it had
         return gen, tbl, ceiling, live
 
-    def set_beat_light(self, blend, cap, bump=False):
-        self.beat_light[0] = blend
-        self.beat_light[1] = -1.0 if cap is None else cap
+    def set_pulse(self, blend, cap, bump=False):
+        self.pulse[0] = blend
+        self.pulse[1] = -1.0 if cap is None else cap
         if bump:
-            self.beat_light[2] += 1
+            self.pulse[2] += 1
 
 
 def _saw_frac(t0, tau, now):
@@ -1037,7 +1004,7 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
     dim_snap = {}                        # slot -> (dim_until, [target floats]) for the dim ease
     delay_hist = {}
     bri = None                           # (generation, table, ceiling, live_color)
-    last_beat_light_seq = -1.0
+    last_pulse_seq = -1.0
     sbase = wid * _STRIP_STAT_N
     stats = bus.stats
     prev_t = time.monotonic()
@@ -1049,11 +1016,11 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
             now = time.monotonic()
             dt = now - prev_t
             prev_t = now
-            blend, cap, pseq = bus.beat_light[0], bus.beat_light[1], bus.beat_light[2]
-            drv.beat_light_blend = blend
-            drv.beat_light_cap = None if cap < 0 else cap
-            forced = (pseq != last_beat_light_seq)
-            last_beat_light_seq = pseq
+            blend, cap, pseq = bus.pulse[0], bus.pulse[1], bus.pulse[2]
+            drv.pulse_blend = blend
+            drv.pulse_cap = None if cap < 0 else cap
+            forced = (pseq != last_pulse_seq)
+            last_pulse_seq = pseq
             # Refresh the brightness table only when its generation moves. A torn read returns
             # None and we keep the copy we had — one tick of a slightly-stale window is
             # invisible, half of two windows is not.
@@ -1075,7 +1042,6 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 if bri is not None and bus.has_desc(slot, n):
                     target = _desc_target(bus, slot, n, now, (bri[1], bri[3]), target)
                 colors = _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now)
-                resting = bus.read_rest(slot, n)   # Beat Light: exempt background-rest segments
                 off_idx = cfg["disabled"].get(ip)
                 if off_idx:
                     for k in off_idx:
@@ -1090,10 +1056,10 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 if delay <= 0:
                     delay_hist.pop(ip, None)
                     sent += drv.frame(ip, colors, force=forced, keepalive=keepalive,
-                                      min_interval=min_interval, resting=resting) or 0
+                                      min_interval=min_interval) or 0
                     continue
                 dq = delay_hist.setdefault(ip, deque())
-                dq.append((now, colors, resting))
+                dq.append((now, colors))
                 send = None
                 while dq and dq[0][0] <= now - delay:
                     send = dq.popleft()
@@ -1101,7 +1067,6 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                     dq.popleft()
                 if send is not None:
                     sent += drv.frame(ip, send[1], force=forced, keepalive=keepalive,
-                                      resting=send[2],
                                       min_interval=min_interval) or 0
             stats[sbase] += 1
             stats[sbase + 1] += sent

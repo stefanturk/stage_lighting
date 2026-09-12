@@ -31,7 +31,6 @@ class _Eng:
     _strip_write_seg = sl.SceneEngine._strip_write_seg
     _bus_write_seg = sl.SceneEngine._bus_write_seg
     _bus_outgoing = sl.SceneEngine._bus_outgoing
-    _bus_write_rest = sl.SceneEngine._bus_write_rest
     _bus_attach = sl.SceneEngine._bus_attach
     _bus_detach = sl.SceneEngine._bus_detach
 
@@ -42,10 +41,8 @@ class _Eng:
         self._strip_bus = bus
         self._strip_lock = sl._WaitLock()
         self._strip_buf = {}
-        self._strip_rest_buf = {}
         self._strip_n = {}
         self._bus_outg_last = {}
-        self._bus_rest_last = {}
         self._strip_cfg_dirty = False
 
 
