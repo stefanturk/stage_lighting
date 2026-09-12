@@ -50,9 +50,9 @@ class _FakeSrc(object):
         self.error = None
         self.closed = False
         self.feeds_closed = False
-        self.on_vox = None
-        self.vox_gate_raw = 260.0
-        self.beat_channels, self.beat_mode, self.vox_channels = [9, 10], "split", [21]
+        self.on_mic = None
+        self.beat_channels, self.beat_mode = [9, 10], "split"
+        self.mic_slots = [{"channel": 21, "threshold": 25.0}]
 
     def close(self):
         self.closed = True
