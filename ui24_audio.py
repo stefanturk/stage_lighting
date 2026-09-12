@@ -310,6 +310,13 @@ class Ui24Source:
                 self._process(np, data)
             except Exception as e:
                 self.error = repr(e)
+                continue
+            # A read AND a process that both went through means the stream is alive again.
+            # Without this, .error latches on the first transient blip and stays set for the
+            # life of the source -- which would make the caller's dead-stream grace period
+            # (AUDIO_UI24_DEAD_S) fire on a hiccup instead of on a real unplug.
+            if self.error is not None:
+                self.error = None
 
     def _process(self, np, data):
         now = time.monotonic()

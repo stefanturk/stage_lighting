@@ -716,6 +716,13 @@ AUDIO_HEAL_MAX_INTERVAL_S = 600.0  # ceiling on the self-heal's escalating retry
                                # the heal must never stop entirely — but it must not run at its
                                # opening cadence all night either: measured 66 AUDIO-HEAL records in
                                # 56 minutes in an empty room. See _SilenceHeal.
+AUDIO_UI24_RETRY_S = 5.0       # cooldown between attempts to open the Ui24 desk feed. Matches
+                               # _find_device's own 5s /dev/dsp poll, so a desk that comes up late
+                               # is picked up on the same cadence a dongle is.
+AUDIO_UI24_DEAD_S = 3.0        # how long Ui24Source.error may stay set before _ui24_source() tears
+                               # the source down and reopens it. Long enough to ride out a hiccup,
+                               # short enough that a replugged cable comes back while you are still
+                               # holding it. See _ui24_source.
 AUDIO_REOPEN_SETTLE_S = 0.75   # after (re)opening the capture device, ignore level readings for
                                # this long before letting them register as "sound" for Auto Dim.
                                # Live-confirmed 2026-08-24: the self-heal's "silent 60s, reopening"
@@ -2573,7 +2580,11 @@ class _AudioCaptureWorker:
         self.cmd_q = cmd_q
         self.ui24_cfg = ui24_cfg or {}   # multichannel desk feed; see ui24_audio.open_source
         self._ui24 = None
-        self._ui24_tried = False
+        self._ui24_next_try = 0.0       # monotonic cooldown; replaces a one-shot latch that never
+                                        # retried a failed open again for the life of the process
+        self._ui24_error_since = None   # monotonic time the live source started erroring, so a dead
+                                        # stream (desk unplugged) gets rebuilt rather than handed
+                                        # back broken forever. See _ui24_source.
         self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
         self.snare_device = snare_device  # optional dedicated snare dongle; None -> auto-detect
                                   # AUDIO_DSP_DEVICE_SNARE, and if that's absent too, snare stays
@@ -2712,15 +2723,40 @@ class _AudioCaptureWorker:
         return device if os.path.exists(device) else None
 
     def _ui24_source(self):
-        """The multichannel desk feed, opened once, or None.
+        """The multichannel desk feed, opened lazily and rebuilt on death, or None.
 
-        Tried ONCE per process, not once per poll: _run() calls _find_device every 5s forever
-        while no device is present, and retrying a missing interface at that rate would spam the
-        log and re-probe CoreAudio 12 times a minute for the life of the show. A desk that was
-        not there at startup is a restart, same as a dongle that needs plugging in."""
-        if self._ui24 is not None or self._ui24_tried:
-            return self._ui24
-        self._ui24_tried = True
+        A failed open is retried every AUDIO_UI24_RETRY_S (the same 5s cadence _find_device
+        already polls the plain /dev/dsp path on) rather than only once ever. The old one-shot
+        latch meant a desk that was not up yet at boot, or any transient open failure, killed
+        the feed for the rest of the process's life.
+
+        A LIVE source can go dead too: unplugging the USB interface leaves Ui24Source._run()
+        raising on every stream.read() forever against the same sounddevice handle, so replugging
+        the cable does nothing -- that handle is still bound to a device index that is gone. Once
+        .error has stayed set for AUDIO_UI24_DEAD_S the source is closed and reopened from
+        scratch. The delay is what separates an unplug from a hiccup; Ui24Source._run clears
+        .error on any successful block, so a hiccup never reaches this branch."""
+        now = time.monotonic()
+        if self._ui24 is not None:
+            if self._ui24.error is None:
+                self._ui24_error_since = None
+                return self._ui24
+            if self._ui24_error_since is None:
+                self._ui24_error_since = now
+                return self._ui24   # first sighting of the error -- start the grace clock
+            if now - self._ui24_error_since < AUDIO_UI24_DEAD_S:
+                return self._ui24   # still inside the grace window -- may yet recover on its own
+            _diag_record("AUDIO-HEAL", "ui24 source dead (%s), rebuilding" % self._ui24.error)
+            try:
+                self._ui24.close()
+            except Exception:
+                pass
+            self._ui24 = None
+            self._ui24_error_since = None
+            self._ui24_next_try = 0.0   # rebuild now, not after another cooldown
+        if now < self._ui24_next_try:
+            return None
+        self._ui24_next_try = now + AUDIO_UI24_RETRY_S
         if not self.ui24_cfg.get("enabled"):
             return None
         try:
