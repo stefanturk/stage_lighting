@@ -2211,6 +2211,11 @@ class AudioTempoDetector:
         # process is on its way out either way, and a stale False here is what orphans a child.
         self._shutting_down = False
         self._poll_tick = 0   # see poll()'s POLL_SLOW_EVERY
+        # Simulator-only fake desk; None on a real rig and on a sim that never asked for one.
+        # See sim_desk_enable.
+        self._sim_desk = None
+        self._sim_desk_thread = None
+        self._sim_desk_stop = threading.Event()
 
     # ── published fields, all backed by shared memory ──────────────────────────────────────
     @property
@@ -2271,6 +2276,116 @@ class AudioTempoDetector:
         does not exist is worse than no meter."""
         n = int(self.shared.channel_count)
         return [float(v) for v in self.shared.channel_levels[:n]]
+
+    # ── simulator-only fake desk ───────────────────────────────────────────────────────────
+    # There is no Ui24 in --sim, so channel_levels / mic_env / mic_level_raw / mic_threshold are
+    # all empty and nothing about Mic Light can be exercised away from the rig. This publishes
+    # into exactly the same shared-memory fields the real Ui24 reader thread writes, through the
+    # REAL ui24_audio._MicGate, so every consumer downstream — the engine's hold loop, /state,
+    # the meters — is handed a desk it cannot tell from a real one.
+    #
+    # Reusing the shipping gate rather than reimplementing its arithmetic is the whole point: a
+    # hand-rolled stand-in would only prove that the test agrees with itself.
+    #
+    # Hard-refused unless the rig is simulated, so this can never reach a stage.
+    SIM_DESK_HZ = 20.0        # a real desk's blocks arrive at about this rate
+
+    def sim_desk_enable(self, channels=30):
+        """Start publishing a fake desk of `channels` inputs. Idempotent; re-enabling with a
+        different count resizes it."""
+        if not (self.engine._simulated or self.engine._sim_devices):
+            raise RuntimeError("sim desk refused: this rig is not simulated")
+        channels = max(1, min(32, int(channels)))
+        import ui24_audio
+        d = self._sim_desk
+        if d is None:
+            self._sim_desk = {"levels": [0.0] * channels,
+                              "gates": [ui24_audio._MicGate() for _ in range(8)]}
+            self._sim_desk_stop.clear()
+            self._sim_desk_thread = threading.Thread(target=self._sim_desk_loop, daemon=True)
+            self._sim_desk_thread.start()
+        elif len(d["levels"]) != channels:
+            lv = d["levels"]
+            d["levels"] = (lv + [0.0] * channels)[:channels]
+        self._sim_desk_publish()
+        return self.sim_desk_state()
+
+    def sim_desk_off(self):
+        """Stop the fake desk and blank everything it published, so a later real source (or a
+        later test) never inherits a level this one left behind."""
+        self._sim_desk_stop.set()
+        self._sim_desk = None
+        self._sim_desk_thread = None
+        for i in range(32):
+            self.shared.channel_levels[i] = 0.0
+        self.shared.channel_count = 0
+        for i in range(8):
+            self.shared.mic_env[i] = 0.0
+            self.shared.mic_scaled[i] = 0.0
+            self.shared.mic_level_raw[i] = 0.0
+            self.shared.mic_threshold[i] = 0.0
+        return {"sim_desk": False}
+
+    def sim_desk_set(self, channel, level):
+        """Set one channel's live peak, in the same raw 0..32767 int16 units the real desk
+        reports. Enables the desk on first use so a test is one call, not two."""
+        if self._sim_desk is None:
+            self.sim_desk_enable()
+        d = self._sim_desk
+        ch = int(channel)
+        if not 1 <= ch <= len(d["levels"]):
+            raise ValueError("channel %d outside the simulated desk's 1..%d"
+                             % (ch, len(d["levels"])))
+        d["levels"][ch - 1] = max(0.0, float(level))
+        # Publish on THIS call rather than waiting for the next tick: a test that sets a level
+        # and immediately reads /state must not race a 20Hz timer.
+        self._sim_desk_publish()
+        return self.sim_desk_state()
+
+    def sim_desk_state(self):
+        d = self._sim_desk
+        if d is None:
+            return {"sim_desk": False}
+        return {"sim_desk": True,
+                "channels": len(d["levels"]),
+                "levels": [round(v, 1) for v in d["levels"]],
+                "mic_env": [round(v, 3) for v in self.mic_env],
+                "mic_threshold": [round(v, 1) for v in self.mic_threshold]}
+
+    def _sim_desk_loop(self):
+        # A real desk publishes continuously whether or not anything changed, and the gate's
+        # release is a function of elapsed time — so the tick is not optional decoration, it is
+        # what makes the fade behave like the real one between /sim/mic calls.
+        while not self._sim_desk_stop.wait(1.0 / self.SIM_DESK_HZ):
+            try:
+                self._sim_desk_publish()
+            except Exception:
+                pass
+
+    def _sim_desk_publish(self):
+        d = self._sim_desk
+        if d is None:
+            return
+        now = time.monotonic()
+        levels = d["levels"]
+        for i, v in enumerate(levels[:32]):
+            self.shared.channel_levels[i] = float(v)
+        self.shared.channel_count = len(levels)
+        # Slot channel and threshold come from the engine's own live config, the same place the
+        # real reader gets them, so re-pointing a mic mid-test needs nothing restarted.
+        cfg = list(getattr(self.engine, "_mic_lights_cfg", None) or [])
+        for slot in range(8):
+            sl = cfg[slot] if slot < len(cfg) else None
+            ch = (sl or {}).get("channel")
+            thresh = float((sl or {}).get("threshold") or 0.0)
+            peak = (float(levels[ch - 1])
+                    if ch is not None and 1 <= int(ch) <= len(levels) else 0.0)
+            g = d["gates"][slot]
+            g.update(peak, now, thresh)
+            self.shared.mic_env[slot] = g.value
+            self.shared.mic_scaled[slot] = g.scaled
+            self.shared.mic_level_raw[slot] = g.level_raw
+            self.shared.mic_threshold[slot] = thresh
 
     @property
     def kick_level_raw(self):
@@ -4763,7 +4878,7 @@ _TM_AUDIO_EVENT_KINDS = {
 # as INTERVALS (a hold that lasts 20s must read as one bar, not as the 14 keepalive POSTs the
 # browser happens to send during it — see set_highlight / _tapchase).
 _TM_QUIET_ROUTES = frozenset(("/highlight", "/tapchase/start", "/tapchase/stop",
-                              "/remap/toggle"))
+                              "/remap/toggle", "/sim/mic"))
 
 _TM_LOCK = threading.Lock()
 _TM_T0_MONO = time.monotonic()
@@ -19439,6 +19554,24 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                                       body.get("wire", "loopback")))
                 except (ValueError, TypeError) as e:
                     self._json({"error": str(e)})
+            elif self.path == "/sim/mic":
+                # Drive one fake desk channel's level. Deliberately NOT auth-gated the way /sim
+                # is: /sim can replace the light map, this cannot do anything at all unless the
+                # rig is already simulated — sim_desk_set refuses outright otherwise, so there is
+                # no state on a real stage for it to reach.
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                try:
+                    if body.get("off"):
+                        self._json(engine.audio_tempo.sim_desk_off())
+                    elif "channel" in body:
+                        self._json(engine.audio_tempo.sim_desk_set(body["channel"],
+                                                                   body.get("level", 0)))
+                    else:
+                        self._json(engine.audio_tempo.sim_desk_enable(
+                            body.get("channels", 30)))
+                except (ValueError, TypeError, RuntimeError) as e:
+                    self._json({"error": str(e)})
             elif self.path == "/tapchase/start":
                 engine.tapchase_start()
                 self._json({"tapchase": True})
@@ -20019,6 +20152,10 @@ def main():
         # Before the discovery/adopt machinery below, so it never races the sim map.
         try:
             engine.sim_devices(args.sim, args.sim_wire)
+            # A simulated rig has no desk, so give it a fake one. Without this every mic-light
+            # meter, threshold and gate is dead in --sim and none of the feature is testable
+            # away from the Funk Venue A.
+            engine.audio_tempo.sim_desk_enable()
         except (ValueError, TypeError) as e:
             print(f"[Sim] bad --sim spec {args.sim!r}: {e}")
     # After the map (and --sim) exist, so the workers start with the real slot table and the
