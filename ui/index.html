@@ -619,20 +619,33 @@
       flex: 1;
       min-width: 0;
     }
-    /* The block lives at the bottom of the LEFT column (moved out of .status-row 2026-09-13).
-       margin-top:auto is what pins it: body is position:fixed top-to-bottom with
-       align-items:stretch, so .left-col is always full viewport height and the auto margin eats
-       all the slack above. The four mic rows start hidden and appear as slots get configured, so
-       the block's HEIGHT is not fixed -- anchoring the bottom edge is what keeps it in the same
-       place regardless, rather than reserving a worst-case footprint the way .stage-map does.
-       flex:0 0 auto overrides the flex:1 above, which in this column would stretch it. */
+    /* ── The bottom rack: left meters and the right Health/Map/Favorites row, on one line ──
+       Both start at --rack-top. They sit in different flex columns so nothing can align them
+       automatically; this variable is the single place to move the line, and the two offsets
+       below are each measured from that column's own fixed content above (the scene grid on the
+       left, everything down to the toggles on the right). Verified in a headless 1194x834
+       browser when it landed -- if either column's content above changes height, re-measure.
+
+       The meters are TOP-anchored here, not bottom-anchored: kick and snare must never move, so
+       configuring another mic slot adds a row BELOW them and grows downward into space that is
+       empty anyway. (An earlier pass anchored the bottom instead, which held the bottom edge
+       still but slid kick and snare up every time a slot was added.) The grid above has a fixed
+       height, so a fixed top margin is genuinely fixed.
+
+       These lower rows fall off the bottom on a short iPad-landscape screen by design -- they
+       are the "secret menu", reached by turning the iPad upright to change the aspect ratio. On
+       a Mac there is always room and they are simply always visible. */
+    :root { --rack-top: 610px; }
     .left-col > .level-meter-block {
-      margin-top: auto;
+      /* 516 = scene grid bottom (12px body padding + 504px grid), 8 = this block's padding-top */
+      margin-top: calc(var(--rack-top) - 524px);
       flex: 0 0 auto;
-      justify-content: flex-end;
+      justify-content: flex-start;
       gap: 4px;
       padding-top: 8px;
     }
+    /* 547 = where the row lands on its own, under the toggles and the BPM/TAP status row. */
+    .right-col > .view-row { margin-top: calc(var(--rack-top) - 547px); }
     /* It has the full width of the scene grid here instead of a third of the right column, so
        the labels can be legible from across the room rather than 6px. Scoped to this column so
        the component is unchanged anywhere else it gets used. */
