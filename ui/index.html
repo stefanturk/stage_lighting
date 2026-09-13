@@ -2348,8 +2348,6 @@
       <div class="mic-toggles">
         <span>Mic Lights</span>
         <button id="mic-on-btn" onclick="toggleMicLights()">on</button>
-        <button id="mic-mode-hold" onclick="setMicMode('hold')" title="Snaps to full and holds, exactly like holding the light with a finger">hold</button>
-        <button id="mic-mode-fade" onclick="setMicMode('fade')" title="Blends toward white in proportion to how loud the input is">fade</button>
         <span class="inputs-assign-note" id="mic-note"></span>
       </div>
       <div id="mic-detail" class="mic-detail" hidden>
@@ -3394,7 +3392,6 @@
       micEnv = data.mic_env ?? micEnv;
       micHeld = data.mic_held ?? micHeld;
       micLightEnabled = data.mic_light_enabled ?? micLightEnabled;
-      micLightMode = data.mic_light_mode ?? micLightMode;
       channelLevels = data.channel_levels ?? channelLevels;
       beatChannels = data.beat_channels ?? beatChannels;
       // Only adopt the server's slot list while the panel is CLOSED. With it open the local
@@ -4012,7 +4009,7 @@
   let audioLevelRaw = 0, audioGate = 1000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
   let micLevelRaw = [], micThreshold = [], micEnv = [], micSlots = [], micHeld = [];
-  let micLightEnabled = true, micLightMode = 'hold';
+  let micLightEnabled = true;
   let channelLevels = [], beatChannels = [];
   // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
@@ -5013,7 +5010,6 @@
       _micRigMap = st.rig_map || null;
       micSlots = JSON.parse(JSON.stringify(st.mic_lights_cfg || []));
       micLightEnabled = st.mic_light_enabled ?? micLightEnabled;
-      micLightMode = st.mic_light_mode ?? micLightMode;
       _renderMicToggles();
       _buildInputsPanel();
       _renderMicDetail();
@@ -5221,20 +5217,12 @@
   function _renderMicToggles() {
     document.getElementById('mic-on-btn').classList.toggle('on', micLightEnabled);
     document.getElementById('mic-on-btn').textContent = micLightEnabled ? 'on' : 'off';
-    document.getElementById('mic-mode-hold').classList.toggle('on', micLightMode === 'hold');
-    document.getElementById('mic-mode-fade').classList.toggle('on', micLightMode === 'fade');
   }
 
   async function toggleMicLights() {
     micLightEnabled = !micLightEnabled;
     _renderMicToggles();
     await _postMic({ on: micLightEnabled });
-  }
-
-  async function setMicMode(mode) {
-    micLightMode = mode;
-    _renderMicToggles();
-    await _postMic({ mode });
   }
 
   async function applyMicSlots() {

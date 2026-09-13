@@ -145,55 +145,36 @@ class _Consumer:
 
 
 class _MicGate:
-    """Per-channel presence: OPEN or SHUT, not a VU meter.
+    """Per-channel presence: OPEN or SHUT, nothing in between and nothing held over.
 
     The brief settled on binary -- "100% white when the threshold is crossed" -- so `value` is
-    1.0 the instant the level clears the gate, with no level scaling. An earlier version scaled
-    brightness by how loud the voice was, and on a real mic that meant a full-throated singer
-    reached 41% white, because the "full voice" reference was set for a hot line feed.
+    1.0 the instant the level clears the gate and 0.0 the instant it falls back through the
+    hysteresis, with no level scaling. An earlier version scaled brightness by how loud the voice
+    was, and on a real mic that meant a full-throated singer reached 41% white, because the "full
+    voice" reference was set for a hot line feed.
 
-    That older look is still available (SceneEngine's "fade" mic_light_mode), so this also
-    publishes `scaled` -- the same envelope, continuous instead of binary. BOTH are computed on
-    every block, unconditionally, so choosing between them stays a main-process decision and the
-    capture path has exactly one code path to debug.
+    This also used to own the hold and the release, as a timed exponential decay of `value`.
+    Every consumer asks "is this gate open" as `> 0.0`, so a 0.45s decay meant the light stayed
+    FULLY on for about three seconds after the singer stopped -- measured in the simulator
+    2026-09-13, and exactly the "stays on for a while without fading" report this replaces. The
+    hold and the fade now live in SceneEngine (MIC_HOLD_S / MIC_FADE_S), next to the thing that
+    actually renders them, and this answers only the question it can answer honestly: is this
+    input over its threshold right now.
 
     Works in RAW int16 units (0..32767), the same units the kick and snare meters use, so the
     threshold can literally BE their threshold rather than a second number that has to be kept
     in agreement with it by hand.
-
-    Attack is instant by construction. Release is a hold (so a light does not drop between words)
-    then a smooth decay (so it does not snap off mid-phrase).
     """
 
     CLOSE_FRAC = 0.7    # shut below 70% of the open level -- one bare threshold chatters for any
-                        # voice sitting right on it
+                        # voice sitting right on it. The hysteresis is the only memory this gate
+                        # keeps; everything time-shaped belongs to the engine now.
 
-    SHUT_EPS = 1e-3     # below this, snap to EXACTLY zero. The decay is exponential, so it
-                        # approaches zero without ever arriving, and every consumer asks "is this
-                        # gate open" as `> 0.0`. Without the snap a mic light came on at the first
-                        # hit and NEVER released -- found live 2026-09-12, with /state showing
-                        # mic_env 0.0 (rounded for display) while the lights were still held 15s
-                        # into a silent room. 1e-3 of full is far below anything an eye or an LED
-                        # can resolve, so the snap is not visible as a jump.
-
-    SCALE_TOP_MULT = 2.0   # `scaled` reaches 1.0 at twice the threshold. Deliberately RELATIVE to
-                           # each slot's own threshold rather than an absolute reference level:
-                           # an absolute one is what made a quiet mic top out at 41% white, and
-                           # this desk's channels differ by ~100x in level (ch21 peaks ~40 raw,
-                           # ch9 ~3700). Relative means every channel reaches full on its own
-                           # scale the moment it is meaningfully louder than its own gate.
-
-    def __init__(self, hold_s=0.35, release_s=0.45):
-        self.hold_s = hold_s
-        self.release_s = release_s
-        self.value = 0.0           # binary, for "hold" mode
-        self.scaled = 0.0          # continuous 0..1, for "fade" mode
+    def __init__(self):
+        self.value = 0.0           # 1.0 open, 0.0 shut -- never anything in between
         self.level_raw = 0.0       # peak-held, for the meter
         self.open_raw = 0.0        # last threshold used, published for the meter's tick
-        self._open_until = 0.0
         self._gate = False
-        self._held_scaled = 0.0    # loudest reading of the current phrase, sustained by the hold
-        self._last_t = None
         self._raw_t = 0.0
 
     def update(self, peak_raw, now, open_raw):
@@ -204,40 +185,16 @@ class _MicGate:
             self.level_raw = peak_raw
             self._raw_t = now
 
-        if peak_raw >= open_raw and open_raw > 0:
-            self._gate = True
-            self._open_until = now + self.hold_s
-            span = max(1e-6, open_raw * (self.SCALE_TOP_MULT - 1.0))
-            # Sustain at the loudest reading of this phrase rather than tracking every syllable
-            # down -- a light that follows the waveform flickers on consonants.
-            self._held_scaled = max(self._held_scaled,
-                                    min(1.0, max(0.0, (peak_raw - open_raw) / span)))
-        elif self._gate and now >= self._open_until and peak_raw < open_raw * self.CLOSE_FRAC:
+        if open_raw <= 0:
+            # No threshold means no slot -- an unassigned or cleared slot must not stay latched
+            # open at whatever it last reached. Neither branch below can reopen OR close it once
+            # open_raw is 0, so this case has to be stated outright.
             self._gate = False
-
-        open_now = self._gate or now < self._open_until
-        if not open_now:
-            self._held_scaled = 0.0
-        target = 1.0 if open_now else 0.0
-        target_scaled = self._held_scaled if open_now else 0.0
-
-        # Decay against REAL elapsed time, not a per-call constant -- a per-call decay assumes
-        # blocks always arrive on schedule, so a late one would silently change the fade.
-        dt = 0.0 if self._last_t is None else max(0.0, now - self._last_t)
-        k = min(1.0, dt / max(1e-6, self.release_s))
-        if target >= self.value:
-            self.value = target                      # attack: instant, on purpose
-        else:
-            self.value += (target - self.value) * k
-            if self.value < self.SHUT_EPS:
-                self.value = 0.0
-        if target_scaled >= self.scaled:
-            self.scaled = target_scaled
-        else:
-            self.scaled += (target_scaled - self.scaled) * k
-            if self.scaled < self.SHUT_EPS:
-                self.scaled = 0.0
-        self._last_t = now
+        elif peak_raw >= open_raw:
+            self._gate = True
+        elif self._gate and peak_raw < open_raw * self.CLOSE_FRAC:
+            self._gate = False
+        self.value = 1.0 if self._gate else 0.0
         return self.value
 
 
@@ -285,13 +242,9 @@ class Ui24Source:
         self.mic_slots = _parse_mic_slots(cfg)
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
-        self._gates = [
-            _MicGate(hold_s=float(cfg.get("mic_hold_s", 0.35)),
-                     release_s=float(cfg.get("mic_release_s", 0.45)))
-            for _ in range(MIC_SLOTS)]
+        self._gates = [_MicGate() for _ in range(MIC_SLOTS)]
         self.mic = [0.0] * MIC_SLOTS
         self.mic_raw = [0.0] * MIC_SLOTS
-        self.mic_scaled = [0.0] * MIC_SLOTS
         # Set by the capture worker to publish into shared memory; left None when this source is
         # driven standalone (the tuning harness), so the module stays usable without the engine.
         self.on_mic = None
@@ -448,17 +401,15 @@ class Ui24Source:
             ch = slot["channel"]
             if ch is None or ch > n_ch:
                 # Unassigned, or pointed past what this stream actually offers. Feed the gate
-                # silence rather than skipping it, so a light already mid-hold releases the way
-                # it normally would instead of staying stuck on at whatever it last reached.
+                # silence rather than skipping it, so a gate that was open shuts instead of
+                # staying stuck on at whatever it last reached.
                 self.mic[i] = self._gates[i].update(0.0, now, slot["threshold"])
             else:
                 peak_raw = float(np.abs(data[:, ch - 1]).max()) * 32767.0
                 self.mic[i] = self._gates[i].update(peak_raw, now, slot["threshold"])
             self.mic_raw[i] = self._gates[i].level_raw
-            self.mic_scaled[i] = self._gates[i].scaled
         if self.on_mic is not None:
-            self.on_mic(self.mic, self.mic_raw, self.mic_scaled,
-                        [s["threshold"] for s in slots])
+            self.on_mic(self.mic, self.mic_raw, [s["threshold"] for s in slots])
 
         if self.beat_mode == "split" and len(self.beat_channels) >= 2:
             feeds = (("kick", self.kick, data[:, self.beat_channels[0] - 1]),

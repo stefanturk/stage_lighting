@@ -2080,10 +2080,6 @@ class _AudioShared(ctypes.Structure):
         # settings would mean a settings edit could silently mismatch them. Eight is headroom
         # over today's 4 slots.
         ("mic_env", ctypes.c_double * 8),
-        # The same envelope, continuous rather than binary -- what "fade" mic_light_mode blends
-        # with. Published alongside rather than instead of mic_env so switching the look is a
-        # main-process decision and the capture path keeps one code path.
-        ("mic_scaled", ctypes.c_double * 8),
         # Raw peak per slot in the same 0..32767 int16 units as kick_level_raw / snare_level_raw,
         # and that slot's OWN open threshold in those units -- each mic light now has its own
         # threshold, not one shared with every other channel, so the meter has to carry its own
@@ -2248,15 +2244,10 @@ class AudioTempoDetector:
 
     @property
     def mic_env(self):
-        """Per-mic-slot presence, 0..1 and effectively binary, as a plain list. Written by the
+        """Per-mic-slot presence, 1.0 open or 0.0 shut, as a plain list. Written by the
         Ui24 reader thread in the capture child; all zeros when there is no multichannel
         source."""
         return [float(v) for v in self.shared.mic_env]
-
-    @property
-    def mic_scaled(self):
-        """The same envelope, continuous — what "fade" mic_light_mode blends with."""
-        return [float(v) for v in self.shared.mic_scaled]
 
     @property
     def mic_level_raw(self):
@@ -2321,7 +2312,6 @@ class AudioTempoDetector:
         self.shared.channel_count = 0
         for i in range(8):
             self.shared.mic_env[i] = 0.0
-            self.shared.mic_scaled[i] = 0.0
             self.shared.mic_level_raw[i] = 0.0
             self.shared.mic_threshold[i] = 0.0
         return {"sim_desk": False}
@@ -2383,7 +2373,6 @@ class AudioTempoDetector:
             g = d["gates"][slot]
             g.update(peak, now, thresh)
             self.shared.mic_env[slot] = g.value
-            self.shared.mic_scaled[slot] = g.scaled
             self.shared.mic_level_raw[slot] = g.level_raw
             self.shared.mic_threshold[slot] = thresh
 
@@ -2984,11 +2973,9 @@ class _AudioCaptureWorker:
             return None
         shared = self.shared
 
-        def _publish(values, raws, scaled, thresholds):
+        def _publish(values, raws, thresholds):
             for i, v in enumerate(values[:8]):
                 shared.mic_env[i] = float(v)
-            for i, v in enumerate(scaled[:8]):
-                shared.mic_scaled[i] = float(v)
             for i, v in enumerate(raws[:8]):
                 shared.mic_level_raw[i] = float(v)
             for i, v in enumerate(thresholds[:8]):
@@ -7349,6 +7336,13 @@ class SceneEngine:
     # bulb at full brightness forever.
     HIGHLIGHT_TTL_S = 4.0
     HIGHLIGHT_FADE_S = 0.4   # ease-in/out for hold-to-highlight boost & release (0.3-0.5s target)
+    # A MIC-driven hold gets its own envelope, deliberately not the finger one. A mic light has
+    # to SNAP on — a singer's first syllable is the whole event, and a 0.4s ramp puts the light
+    # behind the word. It then has to stay on across the gaps between words, and let go slowly
+    # enough that the release does not read as a cut.
+    MIC_ATTACK_S = 0.0       # instant, on purpose — "no ramp"
+    MIC_HOLD_S = 0.5         # stays fully lit this long after the input drops back under its gate
+    MIC_FADE_S = 0.5         # then eases out over this
     # Hold-to-highlight on a single BULB (not a strip/segment) shows this fixed warm white instead
     # of a value-maxed version of whatever color it was already showing — user request 2026-08-27:
     # identifying a bulb by touch reads better as a plain, familiar "work light" than as its own
@@ -7826,15 +7820,12 @@ class SceneEngine:
         # a UI and a server start disagreeing about what was set.
         self._mic_lights_cfg = []
         self._beat_channels = []   # desk channels carrying kick/snare; labels the Inputs meters
-        self._mic_cache = None
-        self._mic_cache_t = 0.0
         self.mic_light_enabled = True
-        # "hold" reuses the touch-hold the rig already has -- warm white on a bulb, the rollout
-        # comet on a strip -- which is what the brief asked for and what makes a mic light look
-        # identical to holding that light with a finger. "fade" is the older look, a continuous
-        # blend toward white, kept selectable so the two can be compared on stage.
-        self.mic_light_mode = "hold"
         self._mic_held = set()     # devices currently held BY A LIVE MIC past its threshold
+        # slot -> monotonic deadline. A slot whose gate has shut counts as live until its
+        # deadline passes (MIC_HOLD_S), which is what keeps a light up across the gaps between
+        # words. The gate itself is instantaneous by design — see ui24_audio._MicGate.
+        self._mic_release_at = {}
         self._ui_highlight = set() # devices the operator is pressing, tracked separately so the
                                    # two sources can be unioned -- see _apply_highlight_union
         self._mic_stop = threading.Event()
@@ -10996,19 +10987,11 @@ class SceneEngine:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
             r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
-        # Singer overlay: blend toward WHITE at full brightness by how loudly whoever is
-        # assigned to this light is singing. Applied HERE rather than inside _highlight_blend
-        # because that only runs for a device being touch-held — wrapping it would mean a
-        # singer's light lit up only while someone also had a finger on it. Kept separate from
-        # _highlight for the same reason in reverse: a hold is binary and eases toward the scene
-        # colour maxed out, this is continuous and goes to white, and sharing one slot would have
-        # them fighting whenever a singer's light was also held.
-        mic = 0.0 if held else self._mic_boost(index)
-        if mic > 0.002:
-            r = int(r + (255 - r) * mic)
-            g = int(g + (255 - g) * mic)
-            b = int(b + (255 - b) * mic)
-            on = True
+        # There is no separate "singer overlay" any more. A mic light IS a hold now, delivered
+        # through _highlight above with its own envelope (MIC_ATTACK_S / MIC_HOLD_S /
+        # MIC_FADE_S) — see _mic_light_loop. The old continuous blend-toward-white sat right
+        # here instead, which meant it could not reuse the hold's warm white or a strip's comet
+        # and had to reproduce both by hand; it got them wrong in both directions at once.
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
@@ -12547,6 +12530,10 @@ class SceneEngine:
         if self.current == "strobe" and name != "strobe":
             self.real.clear_rate_cap()
         self.current = name
+        # Mic Light is gated on the Off scene, and its loop parks at MIC_IDLE_POLL_S (0.5s) when
+        # it has nothing to watch. Waking it here is what makes leaving Off re-arm instantly
+        # instead of half a second later — half a second is a whole sung word.
+        self._mic_wake.set()
         # Off used to force pulse_enabled off (and persist that) here, on the theory that Beat
         # Light flashing on a dark stage makes no sense. Removed 2026-09 (user request): the ONLY
         # way to disable Beat Light is now the explicit toggle — picking Off no longer touches
@@ -13653,38 +13640,6 @@ class SceneEngine:
                 self._tapchase_wake.wait(TAPCHASE_IDLE_POLL_S)
                 self._tapchase_wake.clear()
 
-    def _mic_boost(self, index):
-        """0..1 "a mic assigned to this light is live" — the loudest assigned input wins.
-
-        This is the "fade" look only. In the default "hold" mode it returns 0 and the effect is
-        delivered by _mic_light_loop through set_highlight instead, so _set_light's white blend
-        needs no mode check of its own.
-
-        Cached for 10ms rather than read per light: the envelope behind it only moves once per
-        8ms capture block, so re-reading shared memory for every light of every frame would cost
-        real work to learn nothing new. Deliberately shorter than a frame at 40Hz, so the cache
-        can never make a light less responsive than the audio driving it."""
-        if self.mic_light_mode != "fade" or not self.mic_light_enabled:
-            return 0.0
-        if not self._mic_lights:
-            return 0.0
-        slots = self._mic_lights.get(index)
-        if not slots:
-            return 0.0
-        now = time.monotonic()
-        if self._mic_cache is None or now - self._mic_cache_t > 0.01:
-            try:
-                self._mic_cache = self.audio_tempo.mic_scaled
-            except Exception:
-                self._mic_cache = []
-            self._mic_cache_t = now
-        env = self._mic_cache
-        best = 0.0
-        for slot in slots:
-            if 0 <= slot < len(env) and env[slot] > best:
-                best = env[slot]
-        return best
-
     def set_ui_highlight(self, indices):
         """What the OPERATOR is pressing. Recorded separately from what a mic is holding so the
         two can be combined — see _apply_highlight_union for why they cannot each write directly."""
@@ -13692,13 +13647,42 @@ class SceneEngine:
                               if isinstance(i, (int, float)) or str(i).lstrip("-").isdigit()}
         self._apply_highlight_union()
 
-    def _apply_highlight_union(self):
+    def _apply_highlight_union(self, mic_touched=()):
         """Hold whatever the operator is touching PLUS whatever a live mic is holding.
 
         Both sources have to go through one call because set_highlight owns the WHOLE held set —
         if each wrote it directly, the next /highlight poll from the iPad would erase the
-        mic-lit devices, and a mic's gate closing would drop a finger-held light."""
-        self.set_highlight(sorted(self._ui_highlight | self._mic_held))
+        mic-lit devices, and a mic's gate closing would drop a finger-held light.
+
+        `mic_touched` is the devices this particular change turned on or let go of BECAUSE of a
+        mic — passed through so they take the mic envelope instead of the finger one. A device
+        the operator also has a finger on is excluded: the finger is the deliberate gesture, and
+        it should feel the same whether or not a singer happens to be on that light too."""
+        self.set_highlight(sorted(self._ui_highlight | self._mic_held),
+                           mic_devs=set(mic_touched) - self._ui_highlight)
+
+    def _mic_slot_live(self, slot):
+        """Is this mic slot lighting its devices right now — gate open, or inside MIC_HOLD_S of
+        having closed?
+
+        The deadline is stamped while the gate is OPEN, not when it shuts, so a slot that never
+        opened has no entry and a re-cross inside the window simply pushes the deadline out
+        again. That is what makes the hold survive the gaps between words without ever extending
+        a light that was not lit in the first place."""
+        env = self.audio_tempo.mic_env
+        if not 0 <= slot < len(env):
+            return False
+        now = time.monotonic()
+        if env[slot] > 0.0:
+            self._mic_release_at[slot] = now + self.MIC_HOLD_S
+            return True
+        until = self._mic_release_at.get(slot)
+        if until is None:
+            return False
+        if now >= until:
+            del self._mic_release_at[slot]
+            return False
+        return True
 
     def _mic_light_loop(self):
         """Turn "this input is above its own threshold" into "these lights are held".
@@ -13710,22 +13694,39 @@ class SceneEngine:
         pure white instead of HIGHLIGHT_BULB_WARM_WHITE and painting strips white instead of
         running the comet. Reusing the hold makes them identical by construction.
 
+        The 0.5s HOLD lives here rather than in the gate. It used to be the gate's own timed
+        exponential decay of mic_env, but every consumer asks "is this open" as `> 0.0`, so a
+        0.45s decay kept the light FULLY on for about three seconds after the singer stopped —
+        measured in the simulator 2026-09-13, and exactly the "stays on for a while without
+        fading" report. Now the gate answers only "over its threshold right now" and the hold and
+        the fade sit next to the thing that renders them.
+
+        The Off scene overrides everything: the operator asked for a dark stage, and a mic light
+        punching through that is a bug, not a feature. Dim/Pulse is deliberately NOT included —
+        that is where Auto Dim parks a quiet room, and a singer stepping up to the mic there is
+        precisely when this should fire.
+
         Polls fast (the brief is "like an auto-mute") but only CALLS set_highlight when the held
         set actually changes — that call pushes changed lights immediately, so running it every
         tick would be a full stage write at 100Hz."""
         while not self._mic_stop.is_set():
             armed = (self.mic_light_enabled and self._mic_lights
-                     and self.mic_light_mode == "hold")
+                     and self.current != "off")
             try:
                 if armed:
-                    env = self.audio_tempo.mic_env
                     want = {dev for dev, slots in self._mic_lights.items()
-                            if any(0 <= sl < len(env) and env[sl] > 0.0 for sl in slots)}
+                            if any(self._mic_slot_live(sl) for sl in slots)}
                 else:
                     want = set()
+                    self._mic_release_at.clear()
                 if want != self._mic_held:
+                    # Both the newly-lit AND the just-released devices are mic-driven, so both
+                    # take the mic envelope. Computed before _mic_held is overwritten — after it,
+                    # the released ones are unrecoverable and would silently fall back to the
+                    # finger's 0.4s.
+                    touched = want | self._mic_held
                     self._mic_held = want
-                    self._apply_highlight_union()
+                    self._apply_highlight_union(mic_touched=touched)
             except Exception:
                 pass
             _loop_cpu("mic")
@@ -13755,7 +13756,6 @@ class SceneEngine:
                 table.setdefault(d, []).append(i)
         self._mic_lights = table
         self._mic_lights_cfg = cfg
-        self._mic_cache = None
         self._mic_wake.set()      # a loop parked at the idle rate must pick this up at once
         return table
 
@@ -13771,34 +13771,20 @@ class SceneEngine:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
             r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
-        # Singer overlay: blend toward WHITE at full brightness by how loudly whoever is
-        # assigned to this light is singing. Applied HERE rather than inside _highlight_blend
-        # because that only runs for a device being touch-held — wrapping it would mean a
-        # singer's light lit up only while someone also had a finger on it. Kept separate from
-        # _highlight for the same reason in reverse: a hold is binary and eases toward the scene
-        # colour maxed out, this is continuous and goes to white, and sharing one slot would have
-        # them fighting whenever a singer's light was also held.
-        mic = 0.0 if held else self._mic_boost(index)
-        if mic > 0.002:
-            r = int(r + (255 - r) * mic)
-            g = int(g + (255 - g) * mic)
-            b = int(b + (255 - b) * mic)
-            on = True
+        # There is no separate "singer overlay" any more. A mic light IS a hold now, delivered
+        # through _highlight above with its own envelope (MIC_ATTACK_S / MIC_HOLD_S /
+        # MIC_FADE_S) — see _mic_light_loop. The old continuous blend-toward-white sat right
+        # here instead, which meant it could not reuse the hold's warm white or a strip's comet
+        # and had to reproduce both by hand; it got them wrong in both directions at once.
         self.virtual.set_light(index, r, g, b, on)
         if self.real:
             self._last_frame_t = time.monotonic()
-            if held or mic > 0.002:
-                # A hold bypasses the brightness cap outright. A singer does it PROPORTIONALLY:
-                # at full voice the light is white at 100%, exactly as asked for, and at the edge
-                # of the gate it is still close to whatever the scene's brightness window says —
-                # so the overlay fades in against the scene instead of stepping over it.
+            if held:
+                # A hold bypasses the brightness cap outright — that is what makes a held light
+                # read as singled out against whatever window the scene is running in.
                 _cr, _cg, _cb, _con, _ = self._bri_apply(r, g, b, on,
                     strip=index in self._strip_indices and index not in self._bulb_string_indices)
-                _f = 1.0 if held else mic
-                rr = int(_cr + (r - _cr) * _f)
-                rg = int(_cg + (g - _cg) * _f)
-                rb = int(_cb + (b - _cb) * _f)
-                ron = on or _con
+                rr, rg, rb, ron = r, g, b, (on or _con)
                 # Never a Beat Light rest pixel: a held or mic-lit light is precisely the thing
                 # being singled out, so the beat flash must keep hitting it. (Binding it here is
                 # also load-bearing — the non-strip dispatch below passes rrest unconditionally,
@@ -13848,7 +13834,8 @@ class SceneEngine:
 
     def _highlight_blend(self, dev, r, g, b, on, warm=False):
         """Ease a held device's boost in, and its release back down, instead of snapping —
-        HIGHLIGHT_FADE_S in both directions. `dev`'s natural (unboosted) color for this tick is
+        HIGHLIGHT_FADE_S in both directions unless the fade entry carries its own `dur` (a mic
+        hold does — MIC_ATTACK_S / MIC_FADE_S — and so does _tap_flash). `dev`'s natural (unboosted) color for this tick is
         (r,g,b,on); while engaging we blend that toward the full-bright highlight color, and while
         releasing we blend the last-shown highlight color back down toward the current natural
         color (which keeps tracking the live scene, so release lands wherever the scene has moved
@@ -13860,7 +13847,15 @@ class SceneEngine:
         if held:
             hr, hg, hb, hon = self._highlight_color(r, g, b, warm=warm)
             if fade and fade['mode'] == 'in':
-                e = min(1.0, (now - fade['t0']) / self.HIGHLIGHT_FADE_S)
+                # `dur` on the way IN as well as out: only the 'out' branch used to read it,
+                # so a mic light ramped up over the finger's 0.4s no matter what it asked for.
+                # A duration of ZERO means already finished, not "divide by zero" and not
+                # "elapsed 0 of 0 = 0% in" — the latter is what a plain division gives, and it
+                # renders one un-boosted frame before snapping, which is a visible flicker at
+                # the exact moment a mic light is supposed to arrive. Caught by
+                # hil/test_mic_light.py, not by eye.
+                _dur = fade.get('dur', self.HIGHLIGHT_FADE_S)
+                e = 1.0 if _dur <= 0 else min(1.0, (now - fade['t0']) / _dur)
                 if e >= 1.0:
                     del self._highlight_fade[dev]
                     return hr, hg, hb, hon
@@ -14175,7 +14170,7 @@ class SceneEngine:
         except Exception:
             pass
 
-    def set_highlight(self, indices, roll_step=None):
+    def set_highlight(self, indices, roll_step=None, mic_devs=()):
         """Set which grid cells are being held. Three kinds of hold, resolved per incoming cell:
           • a continuous ("Strip" checked) strip → fire / release its brightness ROLLOUT;
           • a per-segment ("Strip" unchecked) segment circle → boost just that segment;
@@ -14183,7 +14178,11 @@ class SceneEngine:
         Pushes changed lights immediately so hold/release feels instant even on a static scene.
         `roll_step` overrides HL_ROLL_STEP_S for a freshly-started rollout (e.g. the Off tap chase
         scaling how fast its comet actually travels, not just how often one launches); a manual
-        touch hold omits it and gets the normal constant rate."""
+        touch hold omits it and gets the normal constant rate.
+
+        `mic_devs` are the cells whose add/release came from a MIC rather than a finger; they get
+        MIC_ATTACK_S / MIC_FADE_S instead of HIGHLIGHT_FADE_S. Everything else about the hold is
+        identical, which is the point — a mic light and a finger hold must look the same."""
         now = time.monotonic()
         # Partition incoming cells. A per-segment cell resolves to (dev, seg) and is checked FIRST
         # so tapping segment 1's own cell boosts just that segment (not the whole device).
@@ -14233,12 +14232,16 @@ class SceneEngine:
         for i in added:
             if i in self._strip_roll:
                 continue
-            self._highlight_fade[i] = {'mode': 'in', 't0': now}
+            self._highlight_fade[i] = {'mode': 'in', 't0': now,
+                                       'dur': (self.MIC_ATTACK_S if i in mic_devs
+                                               else self.HIGHLIGHT_FADE_S)}
         for i in removed:
             if i in self._strip_roll:
                 continue
             hr, hg, hb, _ = self._highlight_color(*self.live_color)
-            self._highlight_fade[i] = {'mode': 'out', 't0': now, 'from': (hr, hg, hb)}
+            self._highlight_fade[i] = {'mode': 'out', 't0': now, 'from': (hr, hg, hb),
+                                       'dur': (self.MIC_FADE_S if i in mic_devs
+                                               else self.HIGHLIGHT_FADE_S)}
         self._highlight = new
         self._tm_track_hold(new | {d for d, _ in seg_new}, now)
         if new or seg_new:
@@ -18957,7 +18960,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "mic_lights": {str(k): v for k, v in engine._mic_lights.items()},
                     "mic_lights_cfg": engine._mic_lights_cfg,
                     "mic_light_enabled": engine.mic_light_enabled,
-                    "mic_light_mode": engine.mic_light_mode,
                     # Which devices a live mic is holding RIGHT NOW. Published because the
                     # alternative way to answer "is the mic light actually working" is to look
                     # at the stage and guess, and a threshold that is 10 raw too high looks
@@ -19483,10 +19485,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     engine.mic_light_enabled = bool(body.get("on"))
                     _cfg["mic_light_enabled"] = engine.mic_light_enabled
                     engine._mic_wake.set()      # arming must not wait out the idle poll
-                if "mode" in body:
-                    engine.mic_light_mode = ("fade" if body.get("mode") == "fade" else "hold")
-                    _cfg["mic_light_mode"] = engine.mic_light_mode
-                    engine._mic_wake.set()
+                # Mic Light is always binary now. The old "fade" look (brightness proportional
+                # to how loud the singer was) is gone, so the key goes with it rather than
+                # sitting in settings.json unread — an ignored setting is a setting someone will
+                # eventually change and wonder why nothing happened.
+                _cfg.pop("mic_light_mode", None)
+                _cfg.pop("mic_hold_s", None)      # the hold and the fade are SceneEngine
+                _cfg.pop("mic_release_s", None)   # constants now — MIC_HOLD_S / MIC_FADE_S
                 _mic_live = False
                 if "slots" in body:
                     slots = [{"channel": (int(sl["channel"])
@@ -19504,8 +19509,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     _mic_live = engine.audio_tempo.set_mic_slots(
                         [{"channel": sl["channel"], "threshold": sl["threshold"]}
                          for sl in slots])
-                for _k in ("enabled", "device", "beat_channels", "beat_mode",
-                           "mic_hold_s", "mic_release_s"):
+                for _k in ("enabled", "device", "beat_channels", "beat_mode"):
                     if _k in body:
                         _cfg[_k] = body[_k]
                 save_settings_keys(ui24=_cfg)
@@ -19518,8 +19522,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     _live = engine.audio_tempo.set_beat_channels(engine._beat_channels)
                 self._json({"ui24": _cfg,
                             "mic_light_enabled": engine.mic_light_enabled,
-                            "mic_light_mode": engine.mic_light_mode,
-                            "device_to_mic_slots": {str(k): v for k, v
+                                    "device_to_mic_slots": {str(k): v for k, v
                                                     in engine._mic_lights.items()},
                             "mic_applied_live": _mic_live,
                             "beat_channels_applied_live": _live,
@@ -20067,7 +20070,6 @@ def main():
         # numbers it refers to, so a re-patch at the desk moves both together.
         _ui24 = settings.get("ui24", {}) or {}
         engine.mic_light_enabled = bool(_ui24.get("mic_light_enabled", True))
-        engine.mic_light_mode = ("fade" if _ui24.get("mic_light_mode") == "fade" else "hold")
         engine.set_mic_lights(_migrate_mic_lights(_ui24))
         # Held on the engine rather than re-read per /state: the desk channels carrying the beat
         # are config, not state, and /state is rebuilt 10x a second.

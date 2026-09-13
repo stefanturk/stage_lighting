@@ -47,9 +47,9 @@ def main():
           u.OUTPUT_RATE == 16000 and u.BLOCK_FRAMES % u.DECIM == 0,
           "%dHz, %d frames/block divides by %d" % (u.OUTPUT_RATE, u.BLOCK_FRAMES, u.DECIM))
 
-    print("a mic-light gate is an auto-mute: open or shut, never part-way")
+    print("a mic-light gate is an auto-mute: open or shut, never part-way, never held over")
     GATE = 5000.0                       # a slot's own configured threshold
-    g = u._MicGate(hold_s=0.35, release_s=0.45)
+    g = u._MicGate()
     dt = u.BLOCK_FRAMES / float(u.CAPTURE_RATE)
     t = 0.0
 
@@ -77,19 +77,35 @@ def main():
     # anything that ramps over several blocks would be visibly late on stage.
     check("crossing the threshold is FULL value within one 8ms block", first == 1.0,
           "%.2f after %.0fms" % (first, dt * 1000))
-    held = run(3.0, 0.2)
-    check("it holds through a gap between words", held == 1.0, "%.2f after 200ms of silence" % held)
-    mid = run(3.0, 0.1)          # 300ms of silence total, still inside the 350ms hold
-    check("...and still holds to the end of the hold window", mid == 1.0,
-          "%.2f at 300ms, hold is %.0fms" % (mid, g.hold_s * 1000))
-    just_after = run(3.0, 0.12)  # 420ms total: past the hold, decay must have begun
-    check("decay begins once the hold expires, not before", just_after < 1.0,
-          "%.2f at 420ms" % just_after)
-    late = run(3.0, 1.2)
-    check("then decays once they have actually stopped", late < 0.2,
-          "%.2f after ~1.6s of silence" % late)
+
+    # The gate keeps NO timing of its own any more. It used to hold for 350ms and then decay
+    # exponentially over 450ms -- but every consumer asks "is this open" as `> 0.0`, so that
+    # decay kept the light FULLY on for about three seconds after the singer stopped. The hold
+    # (MIC_HOLD_S) and the fade (MIC_FADE_S) are SceneEngine's now, next to the thing that
+    # renders them; see hil/test_mic_light.py. All this has to answer is "over it right now".
+    shut = run(3.0, 0.05)
+    check("it shuts as soon as the level drops, with no tail of its own", shut == 0.0,
+          "%.2f after 50ms of silence" % shut)
+    check("and nothing is left part-way open", g.value in (0.0, 1.0), "%r" % g.value)
+
+    # The one piece of memory it does keep. A voice sitting right on its threshold would
+    # otherwise chatter the gate open and shut every block.
+    g.update(20000.0, t, GATE); t += dt
+    mid = g.update(GATE * 0.8, t, GATE); t += dt
+    check("hysteresis holds it open between 70% and 100% of the threshold", mid == 1.0,
+          "%.0f raw against a gate of %d" % (GATE * 0.8, GATE))
+    below = g.update(GATE * 0.6, t, GATE); t += dt
+    check("...and lets go below 70%", below == 0.0, "%.0f raw" % (GATE * 0.6))
+
+    # A cleared slot publishes a threshold of 0. Neither branch above can act on that, so an
+    # already-open gate would latch on forever without the explicit case.
+    g.update(20000.0, t, GATE); t += dt
+    cleared = g.update(20000.0, t, 0.0); t += dt
+    check("clearing the slot's threshold shuts it rather than latching it on", cleared == 0.0,
+          "%.2f" % cleared)
+
     back = g.update(20000.0, t, GATE); t += dt
-    check("and snaps straight back for the next line", back == 1.0, "%.2f" % back)
+    check("and it snaps straight back for the next line", back == 1.0, "%.2f" % back)
     check("the meter's peak-hold tracks the loudest recent hit", g.level_raw >= 20000.0,
           "%.0f raw" % g.level_raw)
 

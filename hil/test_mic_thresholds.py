@@ -87,14 +87,15 @@ def main():
     print("the gate does not chatter for a signal sitting right on the line")
     # A bare threshold flickers a light on and off several times a second for anyone whose level
     # straddles it -- which on stage reads as a broken light, not as a tuning problem.
-    g = u._MicGate(hold_s=0.35, release_s=0.45)
+    g = u._MicGate()
     t = 0.0
     g.update(1000.0, t, 1000.0); t += dt          # opens exactly on the line
     check("it opens at the threshold, not above it", g.value == 1.0)
     # A level that has dropped BELOW the open threshold but is plainly still live -- someone
     # holding a note more softly than they started it. 800 against a gate of 1000 sits under the
-    # line but well over the 70% close point, and it is held here far longer than the 0.35s hold
-    # window, so the hold cannot be what keeps the light up. Only the hysteresis can.
+    # line but well over the 70% close point. Hysteresis is the ONLY memory this gate keeps now
+    # (the timed hold moved to SceneEngine.MIC_HOLD_S), so it is the only thing that can be
+    # holding the light up here.
     flips = 0
     prev = g.value
     for _ in range(400):                           # ~3.2s, ~9x the hold window
@@ -105,34 +106,12 @@ def main():
         prev = g.value
     check("a level that dips under the line but stays live never drops it", flips == 0,
           "%d transitions over 3.2s at 80%% of the threshold" % flips)
-    check("...and it is genuinely still open, not just decaying", g.value == 1.0, "%.3f" % g.value)
+    check("...and it is genuinely open, not part-way", g.value == 1.0, "%.3f" % g.value)
     # It must still SHUT below the close point, or hysteresis has become a latch.
     for _ in range(300):
         g.update(600.0, t, 1000.0)
         t += dt
-    check("but dropping under the close point does shut it", g.value < 0.05, "%.3f" % g.value)
-
-    print("binary and scaled are published together, so the look is a main-process choice")
-    # Hold mode wants OPEN/SHUT; the fade look wants a continuous 0..1. Computing both in the
-    # capture child keeps the switch out of the audio path -- one code path down here to debug.
-    GATE2 = 500.0
-    seen = []
-    for peak in (550.0, 650.0, 800.0, 950.0, 4000.0):
-        g2 = u._MicGate(hold_s=0.35, release_s=0.45)     # fresh: scaled peak-HOLDS within a
-        g2.update(peak, 0.0, GATE2)                      # phrase, so one gate per reading
-        seen.append((peak, g2.value, g2.scaled))
-    check("value is 1.0 at every level once open",
-          all(v == 1.0 for _, v, _ in seen), "%s" % [round(v, 2) for _, v, _ in seen])
-    ramp = [sc for pk, _, sc in seen if pk <= GATE2 * u._MicGate.SCALE_TOP_MULT]
-    check("scaled rises with level between the gate and full",
-          all(ramp[i] < ramp[i + 1] for i in range(len(ramp) - 1)),
-          "%s" % [round(x, 3) for x in ramp])
-    # Pinning ABOVE that is the point of a relative scale: past twice its own threshold a
-    # channel is unambiguously live, and the old absolute reference is what left a quiet mic
-    # topping out at 41% white.
-    check("...then pins at full rather than needing a hot line feed", seen[-1][2] == 1.0,
-          "%.2f at %.0fx the threshold" % (seen[-1][2], seen[-1][0] / GATE2))
-    check("scaled is 0 while shut", u._MicGate().scaled == 0.0)
+    check("but dropping under the close point does shut it", g.value == 0.0, "%.3f" % g.value)
 
     print("channel and threshold can be re-aimed mid-show without a restart")
     live = _src(np, [{"channel": 21, "threshold": 25.0}])
@@ -146,10 +125,9 @@ def main():
     check("the gate object survives the edit", live._gates[0] is gate_before)
     check("the new channel and threshold are in place",
           live.mic_slots[0] == {"channel": 9, "threshold": 3000.0})
-    # The light stays up across the edit ON PURPOSE -- it is inside the 0.35s hold it was
-    # already in, which is the glitch the surviving gate exists to avoid. Wait that out, then
-    # check the old channel can no longer RE-open it.
-    time.sleep(0.4)
+    # The surviving gate carries its OPEN state across the edit on purpose -- replacing it would
+    # drop a lit light at the instant of a config change, which on stage reads as a glitch. What
+    # it must not carry is the old channel's ability to keep it open.
     live._process(np, _block(np, 32, {21: 30000.0, 9: 100.0}))
     check("the old channel can no longer re-open it, however loud it gets",
           live._gates[0]._gate is False, "ch21 at 30000 raw")
@@ -169,35 +147,29 @@ def main():
           (max(none_cfg.beat_channels + nchans) if nchans else max(none_cfg.beat_channels)) == 10)
 
     print("a gate that has released reads EXACTLY zero, not almost zero")
-    # THE BUG THIS EXISTS FOR, found live 2026-09-12. The decay is exponential, so it approaches
-    # zero without ever arriving -- and the engine's hold test is `env[slot] > 0.0`. A mic light
-    # therefore came on at the first hit and NEVER released: /state showed mic_env 0.0 (rounded
-    # for display) while mic_held still listed every light, 15s into a silent room. Nothing
-    # errored; the stage just stayed lit.
-    g3 = u._MicGate(hold_s=0.35, release_s=0.45)
+    # THE BUG THIS EXISTS FOR, found live 2026-09-12. The release used to be an exponential
+    # decay, so `value` approached zero without ever arriving -- and the engine's hold test is
+    # `env[slot] > 0.0`. A mic light therefore came on at the first hit and NEVER released:
+    # /state showed mic_env 0.0 (rounded for display) while mic_held still listed every light,
+    # 15s into a silent room. Nothing errored; the stage just stayed lit.
+    #
+    # 2026-09-13: the decay is gone entirely rather than snapped to zero below an epsilon -- the
+    # gate now answers only "over the threshold right now", and the hold and the fade belong to
+    # SceneEngine. This check stays because the INVARIANT is what mattered, not the mechanism:
+    # every consumer asks `> 0.0`, so anything between 0 and 1 is a light nobody can release.
+    g3 = u._MicGate()
     t3 = 0.0
     g3.update(5000.0, t3, 1000.0)
     t3 += dt
-    for _ in range(int(6.0 / dt)):                 # 6s of silence, ~13x the release time
+    seen3 = set()
+    for _ in range(int(6.0 / dt)):                 # 6s of silence
         g3.update(0.0, t3, 1000.0)
+        seen3.add(g3.value)
         t3 += dt
     check("value is exactly 0.0 once released, so `> 0.0` means held",
           g3.value == 0.0, "%r" % g3.value)
-    check("...and so is scaled", g3.scaled == 0.0, "%r" % g3.scaled)
-    # The snap must not be visible as a jump: it can only happen once the fade is already
-    # imperceptible, not while a light is still visibly on its way down.
-    g4 = u._MicGate(hold_s=0.35, release_s=0.45)
-    t4 = 0.0
-    g4.update(5000.0, t4, 1000.0)
-    t4 += dt
-    lowest_nonzero = 1.0
-    for _ in range(int(6.0 / dt)):
-        g4.update(0.0, t4, 1000.0)
-        t4 += dt
-        if g4.value > 0.0:
-            lowest_nonzero = min(lowest_nonzero, g4.value)
-    check("and it snaps from a level too dim to see, not mid-fade",
-          lowest_nonzero <= 0.01, "last visible value before the snap was %.4f" % lowest_nonzero)
+    check("...and it never passed through an in-between value on the way",
+          seen3 == {0.0}, "%s" % sorted(seen3))
 
     print("an older settings file is converted, not silently ignored")
     # The failure mode of ignoring an old shape is invisible: the lights just never come on
@@ -221,7 +193,6 @@ def main():
 
     print("the engine inverts slots to a per-device lookup the render path can use")
     eng = sl.SceneEngine.__new__(sl.SceneEngine)
-    eng._mic_cache = None
     eng._mic_wake = threading.Event()
     table = sl.SceneEngine.set_mic_lights(eng, [
         {"channel": 21, "threshold": 25.0, "lights": [0, 6]},
@@ -240,7 +211,7 @@ def main():
     eng2._mic_held = set()
     eng2._ui_highlight = set()
     pushed = []
-    eng2.set_highlight = lambda idx, roll_step=None: pushed.append(sorted(idx))
+    eng2.set_highlight = lambda idx, roll_step=None, mic_devs=(): pushed.append(sorted(idx))
 
     eng2._mic_held = {0, 6}
     sl.SceneEngine.set_ui_highlight(eng2, [3])
@@ -259,11 +230,11 @@ def main():
     eng3._mic_wake = threading.Event()
     eng3._mic_held = set()
     eng3._mic_lights = {}
-    eng3._mic_cache = None
+    eng3._mic_release_at = {}
     eng3.mic_light_enabled = True
-    eng3.mic_light_mode = "hold"
+    eng3.current = "disco"
     eng3.audio_tempo = type("T", (), {"mic_env": [0.0] * 8})()
-    eng3._apply_highlight_union = lambda: None
+    eng3._apply_highlight_union = lambda mic_touched=(): None
     waits = []
     eng3._mic_wake.wait = lambda t: (waits.append(t), eng3._mic_stop.set())[0]
 
@@ -277,20 +248,19 @@ def main():
     check("a configured mic light -> the fast poll", waits == [sl.MIC_POLL_S], "%s" % waits)
 
     waits.clear(); eng3._mic_stop.clear()
-    eng3.mic_light_mode = "fade"
+    eng3.current = "off"
     sl.SceneEngine._mic_light_loop(eng3)
-    check("fade mode parks it too — the render path owns that look",
+    check("the Off scene parks it too — a dark stage means dark",
           waits == [sl.MIC_IDLE_POLL_S], "%s" % waits)
 
     waits.clear(); eng3._mic_stop.clear()
-    eng3.mic_light_mode = "hold"; eng3.mic_light_enabled = False
+    eng3.current = "disco"; eng3.mic_light_enabled = False
     sl.SceneEngine._mic_light_loop(eng3)
     check("and so does switching the feature off", waits == [sl.MIC_IDLE_POLL_S], "%s" % waits)
 
     # Parking is only safe if arming wakes it. set_mic_lights must set the event, or configuring
     # a mic light would sit dead for up to half a second before anything happened.
     eng4 = sl.SceneEngine.__new__(sl.SceneEngine)
-    eng4._mic_cache = None
     eng4._mic_wake = threading.Event()
     sl.SceneEngine.set_mic_lights(eng4, [{"channel": 21, "threshold": 25.0, "lights": [0]}])
     check("configuring a mic light wakes the parked loop at once", eng4._mic_wake.is_set())

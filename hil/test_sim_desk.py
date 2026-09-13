@@ -101,8 +101,10 @@ def main():
         d.sim_desk_set(21, 900)
         check("value matches the shipping gate", d.mic_env[0] == ref.value,
               "%s vs %s" % (d.mic_env[0], ref.value))
-        check("scaled matches the shipping gate", abs(d.mic_scaled[0] - ref.scaled) < 1e-9,
-              "%s vs %s" % (d.mic_scaled[0], ref.scaled))
+        ref.update(900.0 * 0.8, now, 400.0)     # inside the hysteresis band
+        d.sim_desk_set(21, 900 * 0.8)
+        check("the hysteresis band matches it too", d.mic_env[0] == ref.value,
+              "%s vs %s" % (d.mic_env[0], ref.value))
 
         print("re-pointing the slot mid-run needs nothing restarted")
         eng._mic_lights_cfg = [{"channel": 22, "threshold": 50.0, "lights": [0]}]
