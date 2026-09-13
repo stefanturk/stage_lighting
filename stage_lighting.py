@@ -14178,6 +14178,18 @@ class SceneEngine:
             self.bri_max_strip_target = bmax
         self._start_brightness_ease()
 
+    def _identify_white(self, level):
+        """The white the MAPPING chase identifies a light with, at `level` (0-255) brightness.
+
+        Follows the white-warmth knob like every other white in the rig — one slider, one white.
+        It used to be a fixed neutral (200,200,200) / (255,255,255): at warmth 1 this is exactly
+        that, so the default look is unchanged, and turning the knob warm now warms the identify
+        flash too instead of leaving it as the one white that ignores the setting."""
+        wr, wg, wb = self._warm_white()
+        m = max(wr, wg, wb) or 255.0
+        k = level / float(m)
+        return int(round(wr * k)), int(round(wg * k)), int(round(wb * k))
+
     def _warm_white(self):
         """The live white_warmth-blended RGB — every "white" in the rig (palette swatch, bulb
         hold-to-highlight, mapping/remap identify flash) reads this instead of a fixed literal,
@@ -17367,15 +17379,20 @@ class SceneEngine:
         self.virtual.resize(n)
         for i in range(n):
             if i == disc_idx:
-                self.virtual.set_light(i, 200, 200, 200)
+                self.virtual.set_light(i, *self._identify_white(200))
             else:
                 self.virtual.set_light(i, 0, 0, 0, on=False)
 
         DIM = json.dumps({"msg": {"cmd": "colorwc", "data": {
             "color": {"r": 1, "g": 1, "b": 1}, "colorTemInKelvin": 0,
         }}}).encode()
+        # Built once per chase rather than per frame — it is a raw packet blasted at every other
+        # device on a timer. Dragging the warmth knob mid-chase therefore takes effect on the next
+        # light (or on Retry), not instantly; that is a fair trade for not rebuilding a JSON
+        # payload in the send loop.
+        _bw = self._identify_white(200)
         BRIGHT = json.dumps({"msg": {"cmd": "colorwc", "data": {
-            "color": {"r": 200, "g": 200, "b": 200}, "colorTemInKelvin": 0,
+            "color": {"r": _bw[0], "g": _bw[1], "b": _bw[2]}, "colorTemInKelvin": 0,
         }}}).encode()
         active_ip = ips[disc_idx]
 
@@ -17432,7 +17449,7 @@ class SceneEngine:
                     seg = max(1, self._mapping_seg)
                     k = min(max(1, self._mapping_current_seg), seg) - 1
                     cols = [(2, 2, 2)] * seg
-                    cols[k] = (255, 255, 255)
+                    cols[k] = self._identify_white(255)
                     self.strips.frame(active_ip, cols, force=True)
                 elif is_strip:
                     seg = max(1, self._mapping_seg)
@@ -17446,7 +17463,8 @@ class SceneEngine:
                     last_hit[order[pos % seg]] = now
                     # A segment is full-bright (255) while inside its trail window, else the (2,2,2)
                     # floor — so at speed the head + a couple of trailing segs glow, a clean comet.
-                    cols = [((255, 255, 255) if (t is not None and now - t < TRAIL_S) else (2, 2, 2))
+                    _cw = self._identify_white(255)
+                    cols = [(_cw if (t is not None and now - t < TRAIL_S) else (2, 2, 2))
                             for t in last_hit]
                     self.strips.frame(active_ip, cols, force=True)
                     pos += 1

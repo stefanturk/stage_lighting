@@ -30,6 +30,7 @@ class _Eng(object):
     HIGHLIGHT_BULB_WARM_WHITE = sl.SceneEngine.HIGHLIGHT_BULB_WARM_WHITE
     COOL_WHITE_RGB = sl.SceneEngine.COOL_WHITE_RGB
     _warm_white = sl.SceneEngine._warm_white
+    _identify_white = sl.SceneEngine._identify_white
     set_white_warmth = sl.SceneEngine.set_white_warmth
 
     def __init__(self):
@@ -87,6 +88,48 @@ def main():
     check("a normal value passes straight through", eng.white_warmth_target == 0.73,
           str(eng.white_warmth_target))
     check("each set eased toward the new target", eng.eased == 3, "%d eases" % eng.eased)
+
+    print("the MAPPING identify flash follows the knob too")
+    # It was the one white in the rig that ignored the setting: a fixed neutral (200,200,200) on
+    # bulbs and (255,255,255) on a strip's comet. At warmth 1 the new value is exactly those, so
+    # a rig that never touches the knob sees no change at all.
+    eng.white_warmth = 1.0
+    check("fully cool is the old fixed bulb white, unchanged",
+          eng._identify_white(200) == (200, 200, 200), "%s" % (eng._identify_white(200),))
+    check("...and the old fixed comet white, unchanged",
+          eng._identify_white(255) == (255, 255, 255), "%s" % (eng._identify_white(255),))
+    eng.white_warmth = 0.0
+    warm = eng._identify_white(255)
+    check("fully warm identifies with the warm white", warm == eng.HIGHLIGHT_BULB_WARM_WHITE,
+          "%s" % (warm,))
+    # Level is a BRIGHTNESS, so the hue must survive being scaled down to it.
+    dim = eng._identify_white(200)
+    check("scaling to 200 keeps the same hue, just dimmer",
+          max(dim) == 200 and abs(dim[1] / float(dim[0]) - warm[1] / float(warm[0])) < 0.01,
+          "%s vs %s" % (dim, warm))
+    eng.white_warmth = 0.5
+    half = eng._identify_white(255)
+    check("halfway sits between the two", warm[1] < half[1] < 255, "%s" % (half,))
+    check("and it is never dimmer than the level asked for", max(half) == 255, "%s" % (half,))
+
+    # ...and the chase actually USES it. Checked against the source of _light_mapping_bulb
+    # rather than by running it: that method spawns a sender thread and blasts raw UDP at every
+    # device on the map, which is not something a unit test should be starting. Asserting "no
+    # fixed bright-white literal survives in there" is stronger than naming today's two call
+    # sites anyway — it also catches a THIRD one being added later.
+    import re
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "stage_lighting.py"), encoding="utf-8").read()
+    body = src.split("    def _light_mapping_bulb(self, disc_idx):")[1].split("\n    def ")[0]
+    body = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
+    check("every bright white in the mapping chase comes from the knob",
+          body.count("_identify_white(") >= 3, "%d call(s)" % body.count("_identify_white("))
+    stray = re.findall(r"\(?\b(?:200, 200, 200|255, 255, 255)\b", body)
+    check("...and no fixed one is left behind", not stray, "%s" % stray)
+    # The near-black floors are NOT whites and must stay exactly where they are — dimming them
+    # with the knob would make the unlit devices glow orange during mapping.
+    check("the near-black floors are untouched",
+          "(2, 2, 2)" in body and '"r": 1, "g": 1, "b": 1' in body)
 
     print("the wire convention: 0..1 floats and 0..100 ints both work")
     # These call the REAL function the endpoint calls. An earlier draft of this test re-declared
