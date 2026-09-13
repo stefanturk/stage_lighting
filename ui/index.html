@@ -2035,7 +2035,7 @@
     <div id="mapping-not-responding" class="mapping-not-responding hidden">
       <span>Is this light not working?</span>
       <button onclick="mappingRetry()">Retry</button>
-      <button onclick="mappingDontUse()">Don't use this light</button>
+      <button onclick="mappingSkip()">Skip this light</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
     <!-- All controls in one bottom toolbar. Order is the owner's, set 2026-09-13: the two buttons
@@ -4673,14 +4673,16 @@
     }, 6000);
   }
 
-  // "Don't use this light": exclude the current device from the map entirely — never re-offered
-  // — and wait for a tap on the grid saying which cell should be the resulting hole — see
-  // mappingDepopulate(). The grid size doesn't shrink, one slot just goes empty.
-  function mappingDontUse() {
+  // "Skip this light": leave the current device off the map entirely — never re-offered, and
+  // never quietly backfilled into a spare slot either. It advances straight to the next light.
+  // It used to be "Don't use this light" and used to then demand a tap naming which cell should
+  // become the resulting hole; it doesn't any more, because the cells you never tap while placing
+  // the REST of the lights are the holes. The grid size doesn't shrink, one slot just stays empty.
+  function mappingSkip() {
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;
     document.getElementById('mapping-not-responding').classList.add('hidden');
-    fetch('/mapping/dont_use', { method: 'POST' }).catch(() => {});
+    fetch('/mapping/skip', { method: 'POST' }).catch(() => {});
   }
 
   function mappingDepopulate(stageIdx) {

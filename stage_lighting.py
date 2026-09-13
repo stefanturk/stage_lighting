@@ -17351,14 +17351,21 @@ class SceneEngine:
         else:
             self._light_mapping_bulb(self._mapping_current)
 
-    def dont_use_current_light(self):
-        """"Don't use this light" (3rd retry-popup option). Mid-strip on a per-segment device this
+    def skip_current_light(self):
+        """"Skip this light" (3rd retry-popup option). Mid-strip on a per-segment device this
         excludes just the CURRENT segment (see dont_use_current_segment) — otherwise (whole
-        device, or a device with only 1 segment) the device being placed is excluded from the map
-        entirely — never re-offered, never auto-filled into a leftover slot (see _finish_mapping).
-        Either way, grid sizing already reserved a cell for this light/segment (_mapping_cells_needed),
-        so we need the operator to say which cell should be the resulting hole — stop the chase and
-        wait for a /mapping/depopulate tap instead of immediately advancing."""
+        device, or a device with only 1 segment) the device being placed is left off the map
+        entirely: never re-offered, and never quietly filled into a leftover slot either (the
+        backfill pass in _finish_mapping is gone, see there).
+
+        This was "Don't use this light" until 2026-09-13, and it used to STOP the chase and
+        demand a /mapping/depopulate tap naming which grid cell should become the resulting
+        hole, on the reasoning that grid sizing had already reserved a cell for this device.
+        That question turns out to be unnecessary: the operator places every REMAINING light by
+        tapping, so whichever cells they never tap ARE the holes — they choose them by omission,
+        and one fewer modal stands between them and the next light. It also actively breaks
+        Remap, where every untapped cell is either a slot to fill or a light to protect and
+        there is no spare cell to donate."""
         if not self._mapping_active or self._mapping_awaiting_depopulate:
             return
         disc_idx = self._mapping_current
@@ -17385,7 +17392,13 @@ class SceneEngine:
         self._mapping_seg_excluded_idx.pop(self._mapping_current, None)
         self._mapping_seg_depopulate = False
         self._mapping_excluded_disc.add(self._mapping_current)
-        self._mapping_awaiting_depopulate = True
+        # Advance immediately — no depopulate tap. See the docstring.
+        self._mapping_current += 1
+        self._mapping_current_seg = 1
+        if self._mapping_current >= len(self._mapping_ips):
+            self._finish_mapping()
+        else:
+            self._light_mapping_bulb(self._mapping_current)
 
     def dont_use_current_segment(self):
         """Exclude just the segment currently blinking on a per-segment device (not the whole
@@ -17548,6 +17561,21 @@ class SceneEngine:
             if not partial:
                 self._mapping_seg_cells.pop(self._mapping_current, None)
             self._mapping_current_seg = len(partial) + 1
+            self._light_mapping_bulb(self._mapping_current)
+            return
+        # A Skip leaves NO entry in _mapping_assignments, it just bumps _mapping_current and
+        # adds the device to _mapping_excluded_disc. Decisions are made strictly in discovery-index
+        # order, so the last decision made is always about _mapping_current - 1 — if that device
+        # was skipped, un-skip it and re-light it, rather than falling through and popping an
+        # unrelated EARLIER device off the assignment stack. (A device auto-excluded by the SKU
+        # whitelist rather than by the operator un-excludes here too; the next whitelist apply
+        # simply re-excludes it, so that path self-corrects.)
+        if (self._mapping_current > 0
+                and (self._mapping_current - 1) in self._mapping_excluded_disc):
+            self._stop_mapping_loop()
+            self._mapping_current -= 1
+            self._mapping_excluded_disc.discard(self._mapping_current)
+            self._mapping_current_seg = 1
             self._light_mapping_bulb(self._mapping_current)
             return
         if not self._mapping_assignments:
@@ -17991,17 +18019,13 @@ class SceneEngine:
             excl = self._mapping_seg_excluded_idx.get(disc_idx)
             if excl:
                 seg_disabled[ip] = sorted(excl)
-        # Fill unassigned (skipped) lights into non-disabled empty slots (never a reserved seg cell).
-        # Excluded devices ("don't use this light") are dropped here too — they must NOT resurface
-        # as a leftover fill, or depopulating one slot would just silently relocate the device to
-        # another, defeating the whole point.
-        assigned_disc = {d for d, _ in self._mapping_assignments}
-        unassigned = [e for i, e in enumerate(self._mapping_ips)
-                     if i not in assigned_disc and i not in self._mapping_excluded_disc]
-        j = 0
-        for i in range(grid_size):
-            if new_map[i] is None and i not in disabled and i not in reserved and j < len(unassigned):
-                new_map[i] = unassigned[j]; j += 1
+        # There is deliberately NO backfill pass here. Until 2026-09-13 any discovered light that
+        # ended the session without an assignment got dropped into the first free cell, which meant
+        # a light the operator skipped could still silently reappear somewhere on the stage, and
+        # "too many bulbs turned up, leave the extras out" was not expressible. A light that was
+        # not placed by a tap is not on the map. `reserved` above is what keeps the (retired)
+        # per-segment cells from being treated as free; it now has no consumer, and is left in
+        # place with seg_placements rather than unpicking that whole retired block.
         # new_map has None for disabled/empty positions, IPs for active ones
 
         self._stop_mapping_loop()
@@ -19190,8 +19214,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/mapping/retry":
                 engine.retry_mapping_bulb()
                 self._json({"ok": True})
-            elif self.path == "/mapping/dont_use":
-                engine.dont_use_current_light()
+            elif self.path == "/mapping/skip":
+                engine.skip_current_light()
                 self._json({"ok": True})
             elif self.path == "/mapping/depopulate":
                 length = int(self.headers.get("Content-Length", 0))
