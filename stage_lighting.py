@@ -14370,7 +14370,17 @@ class SceneEngine:
         for i in removed:
             if i in self._strip_roll:
                 continue
-            hr, hg, hb, _ = self._highlight_color(*self.live_color)
+            # warm= must match how _set_light actually RENDERED this device while it was held
+            # (`warm=index not in self._strip_indices`), because that is the colour genuinely on
+            # stage and therefore the colour the release has to fade down FROM. Without it a
+            # bulb recorded the scene colour maxed out instead of its warm white — so the white
+            # vanished in a single frame and the 0.5s fade ran scene-colour-to-scene-colour,
+            # which reads as a hard snap out of white rather than a fade. Measured on the live
+            # rig 2026-09-13: the held bulb showed (255,196,137), the fade started from
+            # (255,0,110). Wrong since 2026-07-09; mic lights just made releases frequent
+            # enough to notice.
+            hr, hg, hb, _ = self._highlight_color(*self.live_color,
+                                                  warm=i not in self._strip_indices)
             _is_mic = i in mic_devs
             self._highlight_fade[i] = {'mode': 'out', 't0': now, 'from': (hr, hg, hb),
                                        'dur': (self.MIC_FADE_S if _is_mic
@@ -14404,9 +14414,18 @@ class SceneEngine:
         # still eases in/out. Time-based blend → re-pushing is idempotent for a given instant.
         if bulb_added or bulb_removed:
             off_scene = self.current == 'off'
+            # Pump for the LONGEST duration actually seeded above, not the constant. A mic
+            # release asks for MIC_FADE_S (0.5s) while HIGHLIGHT_FADE_S is 0.4s, so a fixed
+            # constant stopped pushing a fifth of the way from the end and the last stretch
+            # snapped — on a static scene, where this thread is the only thing repainting.
+            _pump_s = max([self.HIGHLIGHT_FADE_S]
+                          + [self._highlight_fade[i].get('dur', self.HIGHLIGHT_FADE_S)
+                             for i in (bulb_added | bulb_removed)
+                             if i in self._highlight_fade])
 
-            def _pump(added=bulb_added, removed=bulb_removed, off_scene=off_scene):
-                t_end = time.monotonic() + self.HIGHLIGHT_FADE_S
+            def _pump(added=bulb_added, removed=bulb_removed, off_scene=off_scene,
+                      pump_s=_pump_s):
+                t_end = time.monotonic() + pump_s
                 while time.monotonic() < t_end:
                     time.sleep(0.03)
                     for i in added:

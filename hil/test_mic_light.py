@@ -510,6 +510,47 @@ def _run(clk):
     check("a mic light and a finger hold are the same white by construction",
           mic_white == e._highlight_color(99, 99, 99, warm=True)[:3], "%s" % (mic_white,))
 
+    print("a release fades down FROM the white that was actually on stage")
+    # The bug this pins, live 2026-09-13: `from` was computed without warm=, so a bulb recorded
+    # the scene colour maxed out instead of its warm white. The white then disappeared in one
+    # frame and the 0.5s fade ran scene-colour to scene-colour — a hard snap, not a fade.
+    # Wrong since 2026-07-09; only mic lights made releases frequent enough to see it.
+    e = _Eng()
+    e.white_warmth = 0.0
+    e.live_color = (255, 0, 110)          # the pink the rig was actually on when reported
+    e.set_highlight([0], mic_devs={0})    # mic grabs a bulb
+    e.set_highlight([], mic_devs={0})     # ...and lets go
+    fade = e._highlight_fade[0]
+    check("a BULB fades from its warm white, not from the scene colour",
+          fade['from'] == e._warm_white(), "from=%s warm=%s" % (fade['from'], e._warm_white()))
+    check("...which is emphatically not the maxed scene colour",
+          fade['from'] != e._highlight_color(*e.live_color)[:3],
+          "the old wrong answer was %s" % (e._highlight_color(*e.live_color)[:3],))
+    check("and it still fades over MIC_FADE_S", fade['dur'] == sl.SceneEngine.MIC_FADE_S)
+
+    e2 = _Eng()
+    e2._strip_indices = {0}               # same cell, but a strip this time
+    e2.live_color = (255, 0, 110)
+    e2.set_highlight([0], mic_devs={0})
+    e2.set_highlight([], mic_devs={0})
+    check("a STRIP still fades from the scene colour, not white",
+          e2._highlight_fade[0]['from'] == e2._highlight_color(*e2.live_color)[:3],
+          "%s" % (e2._highlight_fade[0]['from'],))
+
+    print("the static-scene pump outlives the longest fade it seeded")
+    # HIGHLIGHT_FADE_S is 0.4s and MIC_FADE_S is 0.5s, so a fixed constant stopped pushing a
+    # fifth of the way from the end — the tail snapped on any scene with no natural repaint.
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "stage_lighting.py")).read()
+    check("the pump no longer hard-codes HIGHLIGHT_FADE_S",
+          "t_end = time.monotonic() + self.HIGHLIGHT_FADE_S" not in src)
+    check("it takes the longest seeded dur instead",
+          "t_end = time.monotonic() + pump_s" in src and "_pump_s = max(" in src)
+    check("MIC_FADE_S really is the longer of the two, so this matters",
+          sl.SceneEngine.MIC_FADE_S > sl.SceneEngine.HIGHLIGHT_FADE_S,
+          "mic=%.2f finger=%.2f" % (sl.SceneEngine.MIC_FADE_S,
+                                    sl.SceneEngine.HIGHLIGHT_FADE_S))
+
 
 if __name__ == "__main__":
     sys.exit(main())
