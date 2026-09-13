@@ -60,6 +60,7 @@ class _Eng(object):
     COOL_WHITE_RGB = sl.SceneEngine.COOL_WHITE_RGB
     HL_ROLL_STEP_S = sl.SceneEngine.HL_ROLL_STEP_S
 
+    mic_state = sl.SceneEngine.mic_state
     _mic_slot_live = sl.SceneEngine._mic_slot_live
     _mic_light_loop = sl.SceneEngine._mic_light_loop
     _apply_highlight_union = sl.SceneEngine._apply_highlight_union
@@ -357,6 +358,69 @@ def _run(clk):
           eng2.set_mic_lights([{"channel": 9, "threshold": 3000.0, "lights": [1]}]) == {1: [0]})
     conv = sl._migrate_mic_lights({"vox_channels": [21], "vox_lights": {"21": [0]}})
     check("a converted Vox Lights file is armed too", conv[0]["enabled"] is True, "%s" % conv)
+
+    print("the switch reports exactly what the rig is doing")
+    # grey  — switched off             (the browser's own case: mic_light_enabled false)
+    # red   — on, but nothing can fire (nothing mapped, all slots off, or the stage is Off)
+    # purple— armed and waiting
+    # green — mic-driven light on stage right now, fade tail included
+    def _state(**kw):
+        e = _Eng(**{k: v for k, v in kw.items() if k in ("env", "lights", "scene")})
+        e._mic_lights_cfg = kw.get("cfg", [])
+        e.mic_light_enabled = kw.get("enabled", True)
+        return e
+
+    e = _state(cfg=[])
+    check("nothing mapped -> not armed (red)", e.mic_state() == (False, False))
+    e = _state(cfg=[{"channel": 21, "threshold": 25.0, "lights": [], "enabled": True}])
+    check("a channel with no lights -> not armed", e.mic_state()[0] is False)
+    e = _state(cfg=[{"channel": None, "threshold": 25.0, "lights": [0], "enabled": True}])
+    check("lights with no channel -> not armed", e.mic_state()[0] is False)
+    e = _state(cfg=[{"channel": 21, "threshold": 25.0, "lights": [0], "enabled": False}])
+    check("every slot switched off -> not armed", e.mic_state()[0] is False)
+    good = [{"channel": 21, "threshold": 25.0, "lights": [0], "enabled": True}]
+    e = _state(cfg=good)
+    check("one usable slot -> armed, nothing lit (purple)", e.mic_state() == (True, False))
+    e = _state(cfg=good + [{"channel": 22, "threshold": 25.0, "lights": [1], "enabled": False}])
+    check("one usable slot among disabled ones is still armed", e.mic_state()[0] is True)
+    e = _state(cfg=good, enabled=False)
+    check("the feature switched off is never armed", e.mic_state()[0] is False)
+    e = _state(cfg=good, scene="off")
+    check("the Off scene is not armed either — it cannot fire there",
+          e.mic_state()[0] is False)
+    e = _state(cfg=good, scene="pulse")
+    check("...but Dim/Pulse is", e.mic_state()[0] is True)
+
+    print("green covers the whole time a light is on stage, tail included")
+    e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]})
+    e._mic_lights_cfg = good
+    e.tick()
+    check("green while the singer is going", e.mic_state() == (True, True))
+    e.audio_tempo.mic_env[0] = 0.0
+    clk.t += sl.SceneEngine.MIC_HOLD_S + 0.01
+    e.tick()
+    check("still green through the fade, after the hold has let go",
+          e._mic_held == set() and e.mic_state()[1] is True,
+          "held=%s fade=%s" % (sorted(e._mic_held), e._highlight_fade))
+    clk.t += sl.SceneEngine.MIC_FADE_S + 0.01
+    # Deliberately WITHOUT rendering a frame first. The fade entry is only deleted when something
+    # re-renders that device, so on a static scene it can outlive the fade by any amount — and
+    # the switch sat green with the stage already dark. mic_state has to judge the fade on its
+    # own clock, not on whether the bookkeeping has been tidied up yet.
+    check("back to purple once the light is dark, even with no frame since",
+          e.mic_state() == (True, False), "%s" % e._highlight_fade)
+
+    print("a FINGER release does not turn the mic switch green")
+    # The fade entry is flagged at the point it is created rather than inferred from its
+    # duration — the two would become indistinguishable the moment MIC_FADE_S and
+    # HIGHLIGHT_FADE_S happened to match.
+    e2 = _Eng()
+    e2._mic_lights_cfg = good
+    e2.set_ui_highlight([0])
+    clk.t += 0.1
+    e2.set_ui_highlight([])
+    check("a finger fade is not mic light", e2.mic_state() == (True, False),
+          "%s" % e2._highlight_fade)
 
     print("the old fade look is gone, not merely hidden")
     check("SceneEngine has no mic_light_mode", not hasattr(sl.SceneEngine, "mic_light_mode"))

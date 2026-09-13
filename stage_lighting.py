@@ -13665,6 +13665,32 @@ class SceneEngine:
         self.set_highlight(sorted(self._ui_highlight | self._mic_held),
                            mic_devs=set(mic_touched) - self._ui_highlight)
 
+    def mic_state(self):
+        """(armed, lit) for the Mic Light switch, decided HERE rather than in the browser.
+
+        `armed` is "a singer could light something right now" — the feature is on, some slot has
+        a channel, at least one light and its own switch on, and the stage is not Off. It is
+        deliberately the same question _mic_light_loop asks itself before arming, so the switch
+        cannot claim to be ready while the loop is parked.
+
+        `lit` is "there is mic-driven light on stage at this instant", and that INCLUDES the
+        fade tail. A switch going dark half a second before the lights do would be contradicting
+        the stage, which is the one thing an indicator must never do."""
+        armed = bool(self.mic_light_enabled and self.current != "off"
+                     and any(sl.get("enabled", True) and sl.get("channel") is not None
+                             and sl.get("lights")
+                             for sl in (self._mic_lights_cfg or [])))
+        # Judged on the fade's OWN clock, not on whether its entry is still in the dict. An
+        # entry is only deleted when something re-renders that device, so on a static scene, or
+        # behind frame dedupe, it can outlive the fade by any amount — and the switch then sat
+        # green with the stage already dark. Caught in a headless browser, not by the unit
+        # tests, which had been calling _highlight_blend by hand and so never saw it.
+        now = time.monotonic()
+        lit = bool(self._mic_held) or any(
+            f.get('mic') and (now - f.get('t0', 0.0)) < f.get('dur', self.HIGHLIGHT_FADE_S)
+            for f in list(self._highlight_fade.values()))
+        return armed, lit
+
     def _mic_slot_live(self, slot):
         """Is this mic slot lighting its devices right now — gate open, or inside MIC_HOLD_S of
         having closed?
@@ -14257,9 +14283,16 @@ class SceneEngine:
             if i in self._strip_roll:
                 continue
             hr, hg, hb, _ = self._highlight_color(*self.live_color)
+            _is_mic = i in mic_devs
             self._highlight_fade[i] = {'mode': 'out', 't0': now, 'from': (hr, hg, hb),
-                                       'dur': (self.MIC_FADE_S if i in mic_devs
-                                               else self.HIGHLIGHT_FADE_S)}
+                                       'dur': (self.MIC_FADE_S if _is_mic
+                                               else self.HIGHLIGHT_FADE_S),
+                                       # Flagged rather than inferred from `dur`: the Mic Light
+                                       # switch goes green while a mic light is ON STAGE, and the
+                                       # fade tail is still on stage. Reading it back off the
+                                       # duration would break the moment the two values happened
+                                       # to match.
+                                       'mic': _is_mic}
         self._highlight = new
         self._tm_track_hold(new | {d for d, _ in seg_new}, now)
         if new or seg_new:
@@ -18850,6 +18883,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 _t_build = time.monotonic()
                 _c_build = _thread_cpu_s()
                 sc = engine.staged_color
+                _mic_armed, _mic_lit = engine.mic_state()
                 _seg_cells = engine._segment_occupied_cells()
                 _seg_lights = engine._segment_lights_state()
                 # Hoisted out of the json.dumps() call it used to sit inside, purely so the two
@@ -18978,6 +19012,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "mic_lights": {str(k): v for k, v in engine._mic_lights.items()},
                     "mic_lights_cfg": engine._mic_lights_cfg,
                     "mic_light_enabled": engine.mic_light_enabled,
+                    # What the Mic Light switch paints itself with. Both are decided server-side
+                    # — see SceneEngine.mic_state — so the knob cannot drift from what the rig
+                    # is actually doing.
+                    "mic_armed": _mic_armed,
+                    "mic_lit": _mic_lit,
                     # Which devices a live mic is holding RIGHT NOW. Published because the
                     # alternative way to answer "is the mic light actually working" is to look
                     # at the stage and guess, and a threshold that is 10 raw too high looks

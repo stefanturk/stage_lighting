@@ -471,6 +471,25 @@
     .pulse-block.conf-green .pulse-toggle input:checked + .pulse-slider {
       background: #1a3a22; border-color: #2a8a4a;
     }
+    /* Mic Light's knob, in one convention — deliberately the same grammar as Beat Light's above:
+       RED is the only colour that means "you switched this on and it cannot do anything",
+       which is either nothing mapped / every slot switched off, or the stage sitting on Off.
+       PURPLE (the plain checked state, inherited) is armed and waiting. GREEN means there is
+       mic-driven light on stage RIGHT NOW, fade tail included — the switch must never go dark
+       while the lights are still up. Both facts come from the server (SceneEngine.mic_state),
+       not from guessing here. */
+    .mic-light-block.not-armed .pulse-toggle input:checked + .pulse-slider {
+      background: #3a1a1e; border-color: #8a2a3a;
+    }
+    .mic-light-block.not-armed .pulse-toggle input:checked + .pulse-slider::before {
+      background: #e0475f;
+    }
+    .mic-light-block.lit .pulse-toggle input:checked + .pulse-slider {
+      background: #1a3a22; border-color: #2a8a4a;
+    }
+    .mic-light-block.lit .pulse-toggle input:checked + .pulse-slider::before {
+      background: #44e07a;
+    }
     .pulse-block.conf-green .pulse-toggle input:checked + .pulse-slider::before { background: #44e07a; }
     .pulse-label {
       font-size: 6px;
@@ -2228,6 +2247,17 @@
         </label>
         <div class="silence-fallback-label" id="silence-fallback-label" title="red: a manual Pulse/Off pick is holding off Auto Dim's own undim">auto dim</div>
       </div>
+      <!-- Mic Light's master switch. Borrows the .pulse-* structure classes on purpose so it is
+           exactly the same size and shape as the four beside it; only the knob COLOURS below are
+           its own. -->
+      <div class="pulse-block mic-light-block" id="mic-light-block"
+           title="Light the assigned lights whenever a mic goes over its threshold. red: switched on but nothing can fire (nothing mapped, every slot switched off, or the stage is on Off) · purple: armed and waiting · green: lights are on stage right now">
+        <label class="pulse-toggle">
+          <input type="checkbox" id="mic-light-toggle" onchange="setMicLightEnabled(this.checked)">
+          <span class="pulse-slider"></span>
+        </label>
+        <div class="pulse-label">mic light</div>
+      </div>
       <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
         <label class="pulse-toggle">
           <input type="checkbox" id="pulse-toggle" onchange="setPulseEnabled(this.checked)">
@@ -3403,6 +3433,10 @@
       micLevelRaw = data.mic_level_raw ?? micLevelRaw;
       micThreshold = data.mic_threshold ?? micThreshold;
       micEnv = data.mic_env ?? micEnv;
+      micArmed = data.mic_armed ?? micArmed;
+      micLit = data.mic_lit ?? micLit;
+      micLightEnabled = data.mic_light_enabled ?? micLightEnabled;
+      _updateMicLightSwitch();
       micHeld = data.mic_held ?? micHeld;
       micLightEnabled = data.mic_light_enabled ?? micLightEnabled;
       channelLevels = data.channel_levels ?? channelLevels;
@@ -4022,7 +4056,7 @@
   let audioLevelRaw = 0, audioGate = 1000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
   let micLevelRaw = [], micThreshold = [], micEnv = [], micSlots = [], micHeld = [];
-  let micLightEnabled = true;
+  let micLightEnabled = true, micArmed = false, micLit = false;
   let channelLevels = [], beatChannels = [];
   // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
@@ -4289,6 +4323,27 @@
     }
     if (_inputsPanelOpen) _updateInputsPanel();
   }
+  // Mic Light's master switch. Both colour facts are decided server-side (SceneEngine.mic_state)
+  // rather than reconstructed here: "can anything fire" depends on the per-slot switches, the
+  // light assignments AND the current scene, and a browser-side copy of that rule is three
+  // chances to disagree with the rig about whether the feature is working.
+  function _updateMicLightSwitch() {
+    const el = document.getElementById('mic-light-block');
+    if (!el) return;
+    document.getElementById('mic-light-toggle').checked = micLightEnabled;
+    el.classList.toggle('not-armed', micLightEnabled && !micArmed);
+    el.classList.toggle('lit', micLightEnabled && micLit);
+  }
+
+  async function setMicLightEnabled(on) {
+    micLightEnabled = on;
+    // Optimistic: switching on in a silent room would otherwise sit on the old colour until the
+    // next poll, which reads as the tap not registering.
+    micArmed = on ? micArmed : false;
+    _updateMicLightSwitch();
+    await _postMic({ on });
+  }
+
   function setTempoSource(on) {
     holdCmd('tempo_source');
     tempoSource = on ? 'audio' : 'manual';
@@ -5255,6 +5310,7 @@
   async function toggleMicLights() {
     micLightEnabled = !micLightEnabled;
     _renderMicToggles();
+    _updateMicLightSwitch();       // same flag, two places to press it — they must never differ
     await _postMic({ on: micLightEnabled });
   }
 
