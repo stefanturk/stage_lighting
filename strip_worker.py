@@ -295,6 +295,7 @@ class StripDriver:
         self._last_fill_wire = {}  # ip -> (r,g,b) last whole-device color TRANSMITTED
         self._last_t = {}      # ip -> monotonic time of last actual send
         self._razer_t = {}     # ip -> monotonic time razer activation was last sent
+        self._rest = {}        # ip -> [bool per segment], Beat Light rest mask — see set_rest
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
         self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
 
@@ -353,6 +354,12 @@ class StripDriver:
             self._last_wire.pop(ip, None)
             self._last_t[ip] = now
 
+    def set_rest(self, ip, rest):
+        """Which of this strip's segments are Beat Light background rests (see frame()). Kept
+        per-ip on the driver rather than passed through frame() so the flush loop's call shape,
+        and every other caller of frame(), stay exactly as they were."""
+        self._rest[ip] = rest
+
     def frame(self, ip, colors, force=False, keepalive=None, min_interval=None):
         """Stream one whole-strip razer frame. `colors` is a list of (r,g,b), one per resolved
         segment (its length IS the device's segment count — never hardcoded). Activates razer
@@ -396,8 +403,15 @@ class StripDriver:
             colors = [(int(c[0]), int(c[1]), int(c[2])) for c in colors]
             send_colors = colors
             if self.pulse_blend != 1.0:
-                send_colors = [_pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
-                               for (r, g, b) in colors]
+                # `resting` marks the DARK_REST_SCENES background pixels — the dark field behind
+                # a spark or a chase dot. Boosting those on a beat strobes the whole strip and
+                # buries the very pixel the flash is meant to pick out, so they are passed
+                # through untouched and only the hero segments take the flash.
+                rest = self._rest.get(ip) or ()
+                send_colors = [
+                    (r, g, b) if (i < len(rest) and rest[i])
+                    else _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
+                    for i, (r, g, b) in enumerate(colors)]
             same = self._last_wire.get(ip) == send_colors   # wire bytes — see __init__ note
             since = now - self._last_t.get(ip, 0.0)
             if not force and same and since < keepalive:
@@ -513,6 +527,11 @@ _LAYOUT = (
     ("dt0", ctypes.c_double, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
     ("britbl", ctypes.c_double, _BRI_TBL_N),
     ("brimeta", ctypes.c_double, _BRI_META_N),
+    # Beat Light rest flags, parallel to `frame`: 1 where that segment is a DARK_REST_SCENES
+    # background pixel rather than the scene's own hero pixel, so the per-beat flash skips it.
+    # APPENDED for the same reason as dmode above — anything inserted higher silently shifts
+    # every array after it under a worker running an older build.
+    ("rest", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
 )
 
 
@@ -621,6 +640,17 @@ class StripBus:
         o = slot * STRIP_MAX_SEGS * 3
         raw = bytes(self.frame[o:o + n * 3])
         return [(raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]) for i in range(n)]
+
+    def write_rest(self, slot, seg, resting):
+        self.rest[slot * STRIP_MAX_SEGS + (seg - 1)] = 1 if resting else 0
+
+    def write_rest_all(self, slot, resting, n):
+        o = slot * STRIP_MAX_SEGS
+        self.rest[o:o + n] = bytes((1 if resting else 0,)) * n
+
+    def read_rest(self, slot, n):
+        o = slot * STRIP_MAX_SEGS
+        return [bool(v) for v in self.rest[o:o + n]]
 
     def set_ctl(self, slot, slew_s=None, entry_until=None, dim_until=None, dim_frac=None):
         b = slot * _STRIP_CTL_N
@@ -1042,6 +1072,9 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 if bri is not None and bus.has_desc(slot, n):
                     target = _desc_target(bus, slot, n, now, (bri[1], bri[3]), target)
                 colors = _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now)
+                # Beat Light rest mask for this strip, read every tick alongside the colors so a
+                # segment crossing in/out of "resting" takes effect on the very next frame.
+                drv.set_rest(ip, bus.read_rest(slot, n))
                 off_idx = cfg["disabled"].get(ip)
                 if off_idx:
                     for k in off_idx:

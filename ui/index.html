@@ -817,23 +817,6 @@
     .warmth-rail .range-track {
       background: linear-gradient(to right, rgb(255,196,137), rgb(255,255,255));
     }
-    .warmth-thumb::-webkit-slider-thumb {
-      -webkit-appearance: none;
-      width: 22px; height: 22px;
-      border-radius: 50%;
-      background: #fff;
-      border: 2px solid #000;
-      cursor: pointer;
-      pointer-events: auto;
-    }
-    .warmth-thumb::-moz-range-thumb {
-      width: 22px; height: 22px;
-      border-radius: 50%;
-      background: #fff;
-      border: 2px solid #000;
-      cursor: pointer;
-      pointer-events: auto;
-    }
     /* Two range inputs overlaid on one rail; track is transparent so only the thumbs show.
        pointer-events live on the thumbs so each is independently draggable. Thumb size (not just
        the visual track) IS the tap target here — bumped from 22px to 44px (user report
@@ -874,6 +857,13 @@
     .bri-max-thumb::-webkit-slider-thumb {
       background: radial-gradient(circle at center, #eee 0 11px, transparent 11px);
       box-shadow: 0 0 8px -11px #eee;   /* spread pulls the glow in to hug the dot — see .drift-slider */
+    }
+    /* Dot geometry comes from .range-input::-webkit-slider-thumb like the brightness thumbs do —
+       44px hit box, 22px visible dot painted by a radial-gradient hard stop. Only the color is
+       set here, so this knob's dot is exactly the size of the ones above it. */
+    .warmth-thumb::-webkit-slider-thumb {
+      background: radial-gradient(circle at center, #eee 0 11px, transparent 11px);
+      box-shadow: 0 0 8px -11px #eee;   /* spread pulls the glow in to hug the dot */
     }
 
     /* ── Speed row ── */
@@ -1418,16 +1408,6 @@
     #health-detail { font-size: 10px; color: #aaa; line-height: 1.5; min-height: 14px;
                      padding: 4px 0 0; }
     #health-detail b { color: #e0e0e0; }
-    /* The always-visible one-liner in .right-col. Deliberately ONE line: a meter block lived
-       here before (#diag-meter-block) and was removed for clutter. */
-    .health-strip { display: flex; align-items: center; gap: 8px; font-size: 9px;
-                    color: #666; letter-spacing: 0.8px; text-transform: lowercase;
-                    border: 1px solid #262626; background: #111; border-radius: 8px;
-                    padding: 6px 10px; width: 100%; }
-    .health-strip .val { color: #999; font-variant-numeric: tabular-nums; }
-    .health-strip.warn { border-color: #a00; background: #1a0000; color: #f66; }
-    .health-strip.warn .val { color: #f66; }
-    .health-strip .more { margin-left: auto; color: #555; }
 
     .signal-modal {
       position: fixed; inset: 0;
@@ -2224,14 +2204,6 @@
       </div>
     </div>
 
-    <!-- Below everything: a one-line health readout. Fed entirely from fields /state already
-         sends and the UI used to throw away, so it costs no extra polling. Tap for the panel. -->
-    <div class="divider"></div>
-    <div class="health-strip" id="health-strip" onclick="openHealth()">
-      <span>behind</span><span class="val" id="health-strip-behind">–</span>
-      <span id="health-strip-warn"></span>
-      <span class="more">health ›</span>
-    </div>
 
   </div>
 
@@ -5725,15 +5697,6 @@
                     : 'no audio being dropped') +
       '<br>cpu ' + _last('proc_cpu_pct').toFixed(0) + '% · ' +
       (_last('mem_avail_mb') >= 0 ? _last('mem_avail_mb').toFixed(0) + 'MB free' : 'mem n/a');
-
-    // Mirror onto the always-visible one-liner behind the panel.
-    const strip = document.getElementById('health-strip');
-    if (strip) {
-      document.getElementById('health-strip-behind').textContent = worst.toFixed(2) + 's';
-      document.getElementById('health-strip-warn').textContent =
-        warns.length ? '· ' + warns.length + ' warning' + (warns.length > 1 ? 's' : '') : '';
-      strip.classList.toggle('warn', warns.length > 0);
-    }
   }
 
   const HEALTH_EVENT_COLOR = {

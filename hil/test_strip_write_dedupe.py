@@ -41,9 +41,16 @@ class _Eng:
         self._strip_bus = bus
         self._strip_lock = sl._WaitLock()
         self._strip_buf = {}
+        self._strip_rest_buf = {}
+        self._bus_rest_last = {}
         self._strip_n = {}
         self._bus_outg_last = {}
         self._strip_cfg_dirty = False
+
+    # Beat Light's rest mask rides the same bus as the colors; this harness stubs the bus, so it
+    # stubs this too. The mask's own behaviour is covered in test_beat_light_resting.py.
+    def _bus_write_rest(self, ip, seg, resting):
+        pass
 
 
 def main():

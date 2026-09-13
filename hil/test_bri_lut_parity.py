@@ -34,6 +34,7 @@ class _Eng:
     STRIP_REF_MIN = sl.SceneEngine.STRIP_REF_MIN
     STRIP_MIN_GAIN = sl.SceneEngine.STRIP_MIN_GAIN
     DARK_REST_SCENES = sl.SceneEngine.DARK_REST_SCENES
+    PULSE_HERO_SCENES = sl.SceneEngine.PULSE_HERO_SCENES
     DARK_REST_MIN = sl.SceneEngine.DARK_REST_MIN
     _bri_apply = sl.SceneEngine._bri_apply
     _dark_rest_rgb = sl.SceneEngine._dark_rest_rgb
@@ -57,7 +58,7 @@ class _Eng:
 def _reference(eng, r, g, b, on, strip):
     """The pre-optimisation _bri_apply, transcribed verbatim from git history."""
     if eng.current == 'off':
-        return r, g, b, on
+        return r, g, b, on, False
     if strip:
         ceil_ = eng.bri_max_strip
         eff_min = eng.STRIP_REF_MIN + eng.STRIP_MIN_GAIN * eng.bri_min_strip
@@ -67,8 +68,8 @@ def _reference(eng, r, g, b, on, strip):
     if not on:
         if eng.current in eng.DARK_REST_SCENES:
             br, bg, bb = eng._dark_rest_rgb(ceil_, eff_min)
-            return br, bg, bb, bool(br or bg or bb)
-        return 0, 0, 0, False
+            return br, bg, bb, bool(br or bg or bb), eng.current in eng.PULSE_HERO_SCENES
+        return 0, 0, 0, False, False
     m = max(r, g, b)
     v = m / 255.0
     if strip:
@@ -82,8 +83,8 @@ def _reference(eng, r, g, b, on, strip):
     if new_v <= 0.001:
         if eng.current in eng.DARK_REST_SCENES:
             br, bg, bb = eng._dark_rest_rgb(ceil_, eff_min)
-            return br, bg, bb, bool(br or bg or bb)
-        return 0, 0, 0, False
+            return br, bg, bb, bool(br or bg or bb), eng.current in eng.PULSE_HERO_SCENES
+        return 0, 0, 0, False, False
     chroma = m - min(r, g, b)
     if m <= 0 or chroma <= 2:
         r, g, b = eng.live_color
@@ -92,7 +93,7 @@ def _reference(eng, r, g, b, on, strip):
             r = g = b = 255
             m = 255
     scale = (new_v * 255.0) / m
-    return int(r * scale), int(g * scale), int(b * scale), True
+    return int(r * scale), int(g * scale), int(b * scale), True, False
 
 
 def main():
