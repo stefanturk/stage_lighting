@@ -1994,17 +1994,24 @@
       <button onclick="mappingDontUse()">Don't use this light</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
-    <!-- All controls in one bottom toolbar -->
+    <!-- All controls in one bottom toolbar. Order is the owner's, set 2026-09-13: the two buttons
+         that START something (Search Again, Remap) lead, the four panels sit in the middle, and
+         the three that BACK OUT of something (Simulate, Undo, Cancel) trail — so the destructive
+         end of the row is always the same end, which matters when reaching for it in the dark.
+         Search Again and Simulate keep their existing show/hide logic; they just occupy new
+         positions when shown. -->
     <div class="mapping-footer">
-      <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
+      <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
       <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
-      <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
-      <button class="map-footer-btn" onclick="openInputsPanel()">Inputs</button>
       <!-- Moved here from the main screen's view-row 2026-09 — only needed while mapping/checking
            reception, no reason to spend main-screen space on it permanently. -->
       <button id="signals-btn" class="map-footer-btn" onclick="openSignalModal()">SNR</button>
-      <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
+      <!-- Labelled "Mic Light" (was "Inputs") 2026-09-13 — "Inputs" described the panel's plumbing,
+           not what you open it to do. The function names behind it are unchanged. -->
+      <button class="map-footer-btn" onclick="openInputsPanel()">Mic Light</button>
+      <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
       <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
+      <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
       <button class="map-footer-btn map-footer-cancel" onclick="mappingCancel()">Cancel</button>
     </div>
   </div>
@@ -2235,10 +2242,13 @@
   </div>
 
 
-  <!-- Inputs: a live peak meter for every channel the desk offers, assigned or not -->
+  <!-- Mic Light: a live peak meter for every channel the desk offers, assigned or not. Titled to
+       match the footer button that opens it (renamed from "Inputs" 2026-09-13) — the panel also
+       picks the kick and snare channels, which the hint below says; a button and a heading that
+       disagree is worse than a heading that undersells. -->
   <div id="inputs-panel-modal" class="device-filter-modal hidden">
     <div class="device-filter-inner">
-      <h3>Inputs</h3>
+      <h3>Mic Light</h3>
       <p class="device-filter-hint">Live peak level on every input the desk is sending, whether or not it is assigned to anything. Play or sing into a channel and watch which bar moves — that is the channel number to use for kick, snare or a mic light.</p>
       <div id="inputs-grid" class="inputs-grid"></div>
       <!-- Picking the beat channels HERE, under the meters, is the point: you choose the one
