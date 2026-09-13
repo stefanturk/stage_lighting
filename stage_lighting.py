@@ -12246,7 +12246,16 @@ class SceneEngine:
             # than added as a fourth branch so the disable path below keeps working — with Auto
             # Dim switched off mid-silence on any OTHER scene this is still False, and the
             # un-park branch still runs.
-            if ((self.silence_fallback_enabled or self.current == "pulse")
+            # A Map/Remap owns the stage outright: it blacks it out on purpose and then drives
+            # bulbs with direct UDP sends that bypass the normal write path. Auto Dim must make
+            # NO decision at all here — not just skip the enter. Live 2026-09-13 it read the
+            # mapper's blackout as the operator's own Off, ARMED on it, and then resumed the
+            # show on the next drum hit, putting a full scene back underneath the identify
+            # flash (bulbs pulsing red/white while mapping). The exit/restore branches below
+            # would fight the mapper exactly as hard as the enter, hence skipping the lot.
+            if self._mapping_active or self._remap_active:
+                pass
+            elif ((self.silence_fallback_enabled or self.current == "pulse")
                     and quiet_since is not None
                     and now - quiet_since >= AUDIO_DIM_ENTER_S
                     and now - self._dim_resumed_t >= AUDIO_DIM_REENTER_COOLDOWN_S
@@ -13442,8 +13451,20 @@ class SceneEngine:
                     # just skipping the checks means leaving the hold resumes with a full interval
                     # instead of a burst of catch-up changes. That one applies immediately — there's
                     # no "short manual hold" concept to protect against.
+                    #
+                    # A MAP or REMAP stands it down too, and this one is not cosmetic. Mapping
+                    # blacks the stage out (set_scene("off", reason="map-identify")) and then
+                    # drives bulbs with its own direct UDP sends that bypass the normal write
+                    # path, so ANY scene running underneath is fighting the operator for the
+                    # very bulb they are trying to identify. Seen live 2026-09-13 as bulbs
+                    # pulsing red/white mid-Map: Auto Dim read the mapper's blackout as the
+                    # operator's own Off, armed, resumed the show on the next noise, then parked
+                    # back on Pulse — which then repainted the bulbs at ~10 pkt/s under the
+                    # identify flash. Same gate the stall watchdog, the health monitor and the
+                    # strip re-arm probe already use, and for the same reason.
                     parked = self._pulse_fallback_active
-                    held = self.current in self.MANUAL_HOLD_SCENES
+                    held = (self.current in self.MANUAL_HOLD_SCENES
+                            or self._mapping_active or self._remap_active)
                     if parked or held:
                         self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
                     # 16-bar confidence window (see the auto-scene state machine spec and
