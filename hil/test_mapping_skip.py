@@ -57,6 +57,7 @@ class _Eng(object):
     undo_mapping = sl.SceneEngine.undo_mapping
     assign_mapping_position = sl.SceneEngine.assign_mapping_position
     _finish_mapping = sl.SceneEngine._finish_mapping
+    _clear_remap = sl.SceneEngine._clear_remap      # _finish_mapping calls it; see test_remap.py
 
     def __init__(self, ips, grid_size):
         self._per_segment_skus = set()
@@ -85,6 +86,12 @@ class _Eng(object):
         self._seg_placements = {}
         self._seg_disabled = {}
         self._remap_retained = None
+        self._remap_active = False
+        self._remap_phase = None
+        self._remap_selected = set()
+        self._remap_scan_ips = []
+        self._remap_prev_scene = None
+        self._remap_prev_color = None
         self.light_map = [None] * grid_size
         self.virtual = _Virtual()
         self.real = None

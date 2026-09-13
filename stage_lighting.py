@@ -4762,7 +4762,8 @@ _TM_AUDIO_EVENT_KINDS = {
 # POST routes the action recorder skips, because they are already represented on the timeline
 # as INTERVALS (a hold that lasts 20s must read as one bar, not as the 14 keepalive POSTs the
 # browser happens to send during it — see set_highlight / _tapchase).
-_TM_QUIET_ROUTES = frozenset(("/highlight", "/tapchase/start", "/tapchase/stop"))
+_TM_QUIET_ROUTES = frozenset(("/highlight", "/tapchase/start", "/tapchase/stop",
+                              "/remap/toggle"))
 
 _TM_LOCK = threading.Lock()
 _TM_T0_MONO = time.monotonic()
@@ -8008,6 +8009,20 @@ class SceneEngine:
         # and the identify chase started, or Simulate was entered) — see cancel_mapping(). Opening
         # the overlay just to flip a Rows/Devices checkbox never sets this.
         self._mapping_touched_lights = False
+
+        # --- Remap. "The back half of Mapping, short-circuited."
+        # Phase "pick" runs with the show completely untouched: selecting a light colours a dot
+        # on the iPad and sends nothing to any bulb. Phase "place" is an ORDINARY mapping session
+        # whose state has been seeded by place_remap() — from that point every mapping function
+        # (the identify chase, assign, Retry, Flip, Skip, Undo, _finish_mapping, the Pulse-on-red
+        # ending) is the shipping one, running unmodified on 3 lights instead of 9.
+        self._remap_active = False
+        self._remap_phase = None        # "pick" | "place"
+        self._remap_selected = set()    # stage indices pulled off the map, during "pick"
+        self._remap_retained = None     # light_map w/ pulled slots None — read by _finish_mapping
+        self._remap_scan_ips = []       # the full scan, kept while _mapping_ips holds the queue
+        self._remap_prev_scene = None   # what the show was doing, so Cancel can put it back
+        self._remap_prev_color = None
 
         # Row enable/disable (see _resolve_disabled_rows): a whole physical row (front/back/
         # audience) can be frozen at its last color without a remap — independent of the
@@ -17579,6 +17594,12 @@ class SceneEngine:
             self._light_mapping_bulb(self._mapping_current)
             return
         if not self._mapping_assignments:
+            # During a remap there is no grid-config step to fall back to — the screen behind this
+            # one is the pick grid, and the selection is KEPT (unlike Cancel) so the operator can
+            # add or drop a light and place again.
+            if self._remap_active:
+                self._remap_back_to_pick(keep_selection=True)
+                return
             # No assignments left — go back to grid config instead of full cancel
             # Keep _mapping_grid_size and _mapping_disabled_positions so UI restores them
             self._stop_mapping_loop()
@@ -17616,7 +17637,14 @@ class SceneEngine:
         real lights, only a confirmed grid or Simulate do), there's nothing to restore: skip the
         light_map/real rebuild AND the forced set_scene("off") entirely, so a Rows-only or
         Devices-only visit to the mapping menu never disturbs the running show, even on Cancel."""
-        touched = self._mapping_touched_lights
+        # Cancel during a remap's PLACE phase is not "leave mapping", it is "back up one screen"
+        # — to the pick grid, with the show running again. See _remap_back_to_pick.
+        if self._remap_active and self._remap_phase == "place":
+            self._remap_back_to_pick(keep_selection=False)
+            return
+        was_remapping = self._remap_active
+        self._clear_remap()
+        touched = self._mapping_touched_lights or was_remapping
         self._stop_mapping_loop()
         self._mapping_active = False
         self._mapping_scanning = False
@@ -17644,6 +17672,167 @@ class SceneEngine:
         self.requires_remap = False
         self._simulated = False
         self.set_scene("off", reason="map-reset")
+
+    # ------------------------------------------------------------------ Remap
+    def _remap_new_ips(self):
+        """Discovered devices that are not on the current map — a bulb that was just added, or one
+        that came back on a different DHCP address. They are auto-queued for placement whether or
+        not anything was pulled, which is the whole "I added a light, where does it go" case."""
+        on_map = {ip for ip in self.light_map if ip}
+        return [ip for ip in self._remap_scan_ips if ip not in on_map]
+
+    def start_remap(self):
+        """Enter the PICK phase. Nothing physical happens here, at all."""
+        if self._remap_active:
+            return
+        if not any(ip for ip in self.light_map):
+            return          # nothing mapped yet — that is a job for full Map, not Remap
+        if self._mapping_touched_lights:
+            return          # a full Map is already mid-placement; refuse rather than half-unwind it
+        # Take over the map session's scan rather than starting a second one and making the
+        # operator wait twice. Holding Map scans and never touches a light — that is exactly what
+        # _mapping_touched_lights records — so the session can be dropped for free. cancel_mapping()
+        # is NOT the way to drop it: it clears _mapping_ips, throwing the scan away.
+        self._stop_mapping_loop()
+        self._mapping_active = False
+        self._mapping_grid_configured = False
+        self._mapping_old_map = list(self.light_map)
+        self._remap_active = True
+        self._remap_phase = "pick"
+        self._remap_selected = set()
+        self._remap_scan_ips = list(self._mapping_ips)
+        if not self._remap_scan_ips and not self._mapping_scanning:
+            self.rescan_mapping()   # entered without a scan in hand; still touches no lights
+
+    def toggle_remap_position(self, stage_idx):
+        """Pull a light off the map, or put it back. Pick phase only, and it changes a dot on the
+        iPad and nothing else — the show carries on underneath, undisturbed."""
+        if not self._remap_active or self._remap_phase != "pick":
+            return
+        if not (0 <= stage_idx < len(self.light_map)) or not self.light_map[stage_idx]:
+            return          # empty slot — there is no light there to pull
+        if stage_idx in self._remap_selected:
+            self._remap_selected.discard(stage_idx)
+        else:
+            self._remap_selected.add(stage_idx)
+
+    def place_remap(self):
+        """Leave the pick phase and BECOME a normal mapping session, carrying only the pulled
+        lights plus any newly-found ones. Everything after this method returns is shipping mapping
+        code: set_scene("off"), the identify chase/comet, the overlay, assign/Retry/Flip/Skip/Undo,
+        _finish_mapping, and the Pulse-on-red ending."""
+        if not self._remap_active or self._remap_phase != "pick" or self._mapping_scanning:
+            return
+        pulled = sorted(self._remap_selected)
+        queue = [self.light_map[i] for i in pulled] + self._remap_new_ips()
+        if not queue:
+            return
+        # Remember the show so Cancel/Undo can put it back. A remap happens mid-set: unlike a
+        # cancelled full Map this must never drop the stage to off in front of an audience.
+        self._remap_prev_scene = self.current
+        self._remap_prev_color = tuple(self.staged_color)
+        # --- Everything below is ordinary mapping state, seeded rather than collected.
+        self._mapping_ips = queue
+        self._mapping_old_map = list(self.light_map)
+        # The slots you did NOT pull. _mapping_assigned_positions is already the thing that makes
+        # a slot untappable (assign_mapping_position returns early on it) and grey in the overlay,
+        # so seeding it IS the whole mechanism protecting the rest of the rig. No new code.
+        self._mapping_assigned_positions = {i for i, ip in enumerate(self.light_map)
+                                            if ip and i not in self._remap_selected}
+        # Deliberately EMPTY, unlike a full Map, where it is the set of squares the operator said
+        # to leave out. During a remap both the holes just made AND squares that were always empty
+        # are valid targets — that is what lets a newly-found bulb land in slot 11.
+        self._mapping_disabled_positions = set()
+        self._mapping_grid_size = len(self.light_map)   # the grid never grows during a remap
+        self._mapping_assignments = []
+        self._mapping_excluded_disc = set()
+        self._mapping_awaiting_depopulate = False
+        self._mapping_seg_depopulate = False
+        self._mapping_seg_cells = {}
+        self._mapping_seg_holes = {}
+        self._mapping_seg_excluded_idx = {}
+        self._mapping_current = 0
+        self._mapping_current_seg = 1
+        self._mapping_segs = {}
+        # A pulled strip keeps the direction it already had, so putting it back the same way round
+        # needs no second Flip. pulled[] is placed first, so queue index == index into pulled.
+        self._mapping_dirs = {}
+        for q, stage_idx in enumerate(pulled):
+            d = self._strip_dir.get(stage_idx)
+            if d:
+                self._mapping_dirs[q] = d
+        # What _finish_mapping starts from instead of a blank grid.
+        self._remap_retained = [None if i in self._remap_selected else ip
+                                for i, ip in enumerate(self.light_map)]
+        self._remap_phase = "place"
+        self._mapping_grid_configured = True
+        self._mapping_active = True
+        self._mapping_touched_lights = True
+
+        def _start_assign():
+            self.set_scene("off", reason="remap-identify")
+            time.sleep(0.1)
+            self._light_mapping_bulb(0)
+        threading.Thread(target=_start_assign, daemon=True).start()
+
+    def cancel_remap(self):
+        """Leave Remap from the PICK phase. Nothing was touched, so there is nothing to restore."""
+        if not self._remap_active or self._remap_phase != "pick":
+            return
+        self._remap_active = False
+        self._remap_phase = None
+        self._remap_selected = set()
+        self._remap_scan_ips = []
+        self._remap_retained = None
+
+    def _remap_back_to_pick(self, keep_selection):
+        """Shared unwind from the place phase: Cancel, and Undo with nothing placed yet. Put the
+        map back exactly as it was and RESUME THE SHOW — a remap is a mid-set operation, so the
+        set_scene("off") a cancelled full Map does would be a blackout in front of an audience.
+
+        Cancel clears the selection; Undo keeps it, so you can add or drop a light and go again.
+        That is the only difference between the two."""
+        self._stop_mapping_loop()
+        self._mapping_active = False
+        self._mapping_grid_configured = False
+        self._mapping_touched_lights = False
+        self._mapping_awaiting_depopulate = False
+        self._mapping_seg_depopulate = False
+        self._mapping_assignments = []
+        self._mapping_assigned_positions = set()
+        self._mapping_disabled_positions = set()
+        self._mapping_excluded_disc = set()
+        self._mapping_seg_cells = {}
+        self._mapping_seg_holes = {}
+        self._mapping_seg_excluded_idx = {}
+        self._mapping_current = 0
+        self._mapping_current_seg = 1
+        self._mapping_ips = list(self._remap_scan_ips)   # the queue goes back to being the scan
+        self._remap_retained = None
+        self._remap_phase = "pick"
+        if not keep_selection:
+            self._remap_selected = set()
+        self.light_map = list(self._mapping_old_map)
+        if self.light_map:
+            self.real = GoveeDriver(self.light_map)
+            self.virtual.resize(len(self.light_map))
+        self._resolve_seg_counts()
+        self._build_slots()
+        self.requires_remap = False
+        self._simulated = False
+        if self._remap_prev_color:
+            self._update_staged_color(*self._remap_prev_color)
+        self.set_scene(self._remap_prev_scene or "pulse", reason="remap-back")
+
+    def _clear_remap(self):
+        """Remap is over (committed by _finish_mapping, or abandoned)."""
+        self._remap_active = False
+        self._remap_phase = None
+        self._remap_selected = set()
+        self._remap_scan_ips = []
+        self._remap_retained = None
+        self._remap_prev_scene = None
+        self._remap_prev_color = None
 
     def rescan_mapping(self):
         """Re-run light discovery while staying in mapping mode."""
@@ -17991,7 +18180,13 @@ class SceneEngine:
     def _finish_mapping(self):
         grid_size = self._mapping_grid_size if self._mapping_grid_size > 0 else len(self._mapping_ips)
         disabled = self._mapping_disabled_positions
-        new_map = [None] * grid_size
+        # A remap re-places only the lights that were PULLED. Starting from a blank grid here —
+        # which is right for a full Map — would wipe every light the operator deliberately kept.
+        retained = self._remap_retained
+        if retained is not None:
+            new_map = [(retained[i] if i < len(retained) else None) for i in range(grid_size)]
+        else:
+            new_map = [None] * grid_size
         for disc_idx, stage_idx in self._mapping_assignments:
             if 0 <= stage_idx < grid_size and stage_idx not in disabled:
                 new_map[stage_idx] = self._mapping_ips[disc_idx]
@@ -18045,7 +18240,13 @@ class SceneEngine:
         self._mapping_seg_holes = {}
         self._mapping_seg_excluded_idx = {}
         self._mapping_current_seg = 1
+        # The session is over, so it is no longer "mid-placement". This was never reset here, and
+        # got away with it only because start_mapping() clears it on the way IN — but start_remap()
+        # refuses while it is set (it will not cut into a Map that is already placing lights), so a
+        # stale True meant Remap worked exactly once per server start and then silently did nothing.
+        self._mapping_touched_lights = False
         self._simulated = False
+        self._clear_remap()   # `retained` above is the local copy; the session is over
         # Resolve which mapped indices are strips (segment count > 1) and carry each strip's
         # chosen traveling-light direction onto its final stage index, then persist both so a
         # phone joining mid-show — and the next restart — sees the same spatial layout.
@@ -18065,6 +18266,14 @@ class SceneEngine:
         # "the button does nothing." _strip_indices is populated by _resolve_seg_counts() above, so
         # this is safe to compute here.
         strip_dir = {}
+        # Retained strips first. This dict is otherwise rebuilt from THIS session's assignments
+        # alone, which during a remap means every strip the operator did NOT pull silently loses
+        # its direction and comes back with its segments running the wrong way, with nothing in
+        # the UI to explain it. Retained lights keep their stage index, so the old keys still fit.
+        if retained is not None:
+            for i, ip in enumerate(retained):
+                if ip and i in self._strip_indices and i in self._strip_dir:
+                    strip_dir[i] = self._strip_dir[i]
         for disc_idx, stage_idx in self._mapping_assignments:
             if stage_idx in self._strip_indices:
                 strip_dir[stage_idx] = self._mapping_dirs.get(disc_idx, 1)
@@ -18072,9 +18281,20 @@ class SceneEngine:
         self._build_slots()
         # Save stable device IDs so the health monitor can auto-reconnect a device
         # that came back on a new DHCP IP (common for bridged 192.168.68.x devices).
-        device_id_map = {str(i): _last_scan_ids[ip]
-                         for i, ip in enumerate(new_map)
-                         if ip and _last_scan_ids.get(ip)}
+        # _last_scan_ids only knows devices that answered THIS session's scan. A light that was
+        # quiet during it — asleep, or simply retained through a remap whose scan it missed —
+        # would lose its stable id, and with it the health monitor's only way of finding it again
+        # after a DHCP move. Carry the saved id forward for any slot whose IP did not change.
+        prev_ids = load_settings().get('device_id_map', {}) or {}
+        prev_map = self._mapping_old_map
+        device_id_map = {}
+        for i, ip in enumerate(new_map):
+            if not ip:
+                continue
+            if _last_scan_ids.get(ip):
+                device_id_map[str(i)] = _last_scan_ids[ip]
+            elif i < len(prev_map) and prev_map[i] == ip and str(i) in prev_ids:
+                device_id_map[str(i)] = prev_ids[str(i)]
         save_settings(new_map)
         save_settings_keys(strip_dir={str(k): v for k, v in self._strip_dir.items()},
                            device_id_map=device_id_map,
@@ -18724,6 +18944,21 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                        and engine._mapping_current_sku() in engine._per_segment_skus,
                         "seg_index": engine._mapping_current_seg,
                     },
+                    # Remap. `phase` is "pick" while the show runs untouched and the operator is
+                    # choosing which lights to pull; it is "place" once place_remap() has seeded a
+                    # normal mapping session, and in that phase the UI shows the ORDINARY mapping
+                    # overlay — everything it needs is already in the "mapping" block above.
+                    "remap": {
+                        "active": engine._remap_active,
+                        "phase": engine._remap_phase,
+                        "selected": sorted(engine._remap_selected),
+                        # Devices the scan found that are not on the map. Auto-queued at Place.
+                        "new_count": len(engine._remap_new_ips()) if engine._remap_active else 0,
+                        # The stage as it stands, for the pick grid: True where a light sits.
+                        "map": [ip is not None for ip in engine.light_map],
+                        # No scan in hand yet — the pick grid shows "Searching..." until it lands.
+                        "scanning": engine._mapping_scanning,
+                    },
                 }
                 _c_encode = _thread_cpu_s()
                 _state_body = json.dumps(_state_doc).encode()
@@ -19203,6 +19438,20 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/tapchase/stop":
                 engine.tapchase_stop()
                 self._json({"tapchase": False})
+            elif self.path == "/remap/start":
+                engine.start_remap()
+                self._json({"ok": True})
+            elif self.path == "/remap/toggle":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                engine.toggle_remap_position(int(body["index"]))
+                self._json({"ok": True})
+            elif self.path == "/remap/place":
+                engine.place_remap()
+                self._json({"ok": True})
+            elif self.path == "/remap/cancel":
+                engine.cancel_remap()
+                self._json({"ok": True})
             elif self.path == "/mapping/start":
                 engine.start_mapping()
                 self._json({"mapping": "starting"})
