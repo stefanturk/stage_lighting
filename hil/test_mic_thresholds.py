@@ -235,6 +235,7 @@ def main():
     eng3._mic_held = set()
     eng3._mic_lights = {}
     eng3._mic_release_at = {}
+    eng3._mic_tuning_until = 0.0        # nobody has the Mic Light panel open
     eng3.mic_light_enabled = True
     eng3.current = "disco"
     eng3.audio_tempo = type("T", (), {"mic_env": [0.0] * 8})()

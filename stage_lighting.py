@@ -2291,7 +2291,14 @@ class AudioTempoDetector:
         d = self._sim_desk
         if d is None:
             self._sim_desk = {"levels": [0.0] * channels,
-                              "gates": [ui24_audio._MicGate() for _ in range(8)]}
+                              "gates": [ui24_audio._MicGate() for _ in range(8)],
+                              # The fake desk drives the silence clock too. Without it
+                              # shared.silent_for sits at its zero-init 0.0 forever, which reads
+                              # as "sound was heard just this instant" — so every consumer that
+                              # asks whether the room is quiet (Auto Dim, and Mic Light's
+                              # tuning suppression) is permanently told the band is playing, and
+                              # neither branch can be exercised in the simulator at all.
+                              "last_sound_t": time.monotonic()}
             self._sim_desk_stop.clear()
             self._sim_desk_thread = threading.Thread(target=self._sim_desk_loop, daemon=True)
             self._sim_desk_thread.start()
@@ -2310,6 +2317,7 @@ class AudioTempoDetector:
         for i in range(32):
             self.shared.channel_levels[i] = 0.0
         self.shared.channel_count = 0
+        self.shared.silent_for = 0.0
         for i in range(8):
             self.shared.mic_env[i] = 0.0
             self.shared.mic_level_raw[i] = 0.0
@@ -2339,6 +2347,7 @@ class AudioTempoDetector:
         return {"sim_desk": True,
                 "channels": len(d["levels"]),
                 "levels": [round(v, 1) for v in d["levels"]],
+                "silent_for": round(self.silent_for, 2),
                 "mic_env": [round(v, 3) for v in self.mic_env],
                 "mic_threshold": [round(v, 1) for v in self.mic_threshold]}
 
@@ -2361,6 +2370,11 @@ class AudioTempoDetector:
         for i, v in enumerate(levels[:32]):
             self.shared.channel_levels[i] = float(v)
         self.shared.channel_count = len(levels)
+        # Same floor the real capture path uses for "something is playing", so the simulated
+        # room is quiet or loud by the rig's own definition rather than a second one.
+        if any(v >= AUDIO_SOUND_FLOOR for v in levels):
+            d["last_sound_t"] = now
+        self.shared.silent_for = now - d["last_sound_t"]
         # Slot channel and threshold come from the engine's own live config, the same place the
         # real reader gets them, so re-pointing a mic mid-test needs nothing restarted.
         cfg = list(getattr(self.engine, "_mic_lights_cfg", None) or [])
@@ -7347,6 +7361,11 @@ class SceneEngine:
     MIC_ATTACK_S = 0.0       # instant, on purpose — "no ramp"
     MIC_HOLD_S = 0.5         # stays fully lit this long after the input drops back under its gate
     MIC_FADE_S = 0.5         # then eases out over this
+    # How long a "the Mic Light panel is open" declaration is trusted before it lapses. The panel
+    # re-states it well inside this while it is up; the TTL is purely so a browser that is closed
+    # (or walks off the wifi) mid-set cannot leave the mic lights suppressed for the rest of the
+    # night with nothing on screen to explain it. Failing OPEN is the only safe direction here.
+    MIC_TUNING_TTL_S = 20.0
     # Hold-to-highlight on a single BULB (not a strip/segment) shows this fixed warm white instead
     # of a value-maxed version of whatever color it was already showing — user request 2026-08-27:
     # identifying a bulb by touch reads better as a plain, familiar "work light" than as its own
@@ -7830,6 +7849,8 @@ class SceneEngine:
         # deadline passes (MIC_HOLD_S), which is what keeps a light up across the gaps between
         # words. The gate itself is instantaneous by design — see ui24_audio._MicGate.
         self._mic_release_at = {}
+        # Monotonic deadline while the Mic Light panel is open — see _mic_suppressed_by_tuning.
+        self._mic_tuning_until = 0.0
         self._ui_highlight = set() # devices the operator is pressing, tracked separately so the
                                    # two sources can be unioned -- see _apply_highlight_union
         self._mic_stop = threading.Event()
@@ -13669,9 +13690,15 @@ class SceneEngine:
         """(armed, lit) for the Mic Light switch, decided HERE rather than in the browser.
 
         `armed` is "a singer could light something right now" — the feature is on, some slot has
-        a channel, at least one light and its own switch on, and the stage is not Off. It is
-        deliberately the same question _mic_light_loop asks itself before arming, so the switch
-        cannot claim to be ready while the loop is parked.
+        a channel, at least one light and its own switch on, and the stage is not Off. Those are
+        the parts of _mic_light_loop's own arming test that mean something is MISCONFIGURED, so
+        the switch cannot claim to be ready while the loop is parked for a reason the operator
+        should fix.
+
+        Deliberately NOT included: the tuning suppression (see _mic_suppressed_by_tuning). That
+        one is temporary, self-clearing, and happening while the operator is looking at the panel
+        that caused it — painting the alarm colour for it would be crying wolf about something
+        they are doing on purpose.
 
         `lit` is "there is mic-driven light on stage at this instant", and that INCLUDES the
         fade tail. A switch going dark half a second before the lights do would be contradicting
@@ -13690,6 +13717,33 @@ class SceneEngine:
             f.get('mic') and (now - f.get('t0', 0.0)) < f.get('dur', self.HIGHLIGHT_FADE_S)
             for f in list(self._highlight_fade.values()))
         return armed, lit
+
+    def _mic_suppressed_by_tuning(self):
+        """Is someone configuring mic lights right now, in a room that is NOT quiet?
+
+        Opening the Mic Light panel mid-set and dragging a threshold around fires the lights it
+        is pointed at, which is a light show nobody asked for in the middle of a song. So while
+        the panel is up, the rule is:
+
+          quiet room  -> mic lights behave exactly as normal, so you can SEE the threshold you
+                         are dragging take effect. This is the point of tuning at all.
+          band playing -> nothing reaches the stage. You tune off the meter and the threshold
+                         line instead, and the show is undisturbed.
+
+        "Quiet" is Auto Dim's own measure (AUDIO_DIM_QUIET_S against silent_for), deliberately
+        not a second definition of silence for the rig to disagree with itself about.
+
+        Note this suppresses the LIGHT, never the configuration: channel and threshold still
+        reach the capture child immediately either way, so nothing is queued up to surprise
+        anyone when the panel closes."""
+        if time.monotonic() >= self._mic_tuning_until:
+            return False
+        try:
+            return self.audio_tempo.silent_for < AUDIO_DIM_QUIET_S
+        except Exception:
+            # No audio source to ask. Suppress: the panel is open, and a wrong guess that keeps
+            # the stage still is recoverable, while a wrong guess that lights it mid-song is not.
+            return True
 
     def _mic_slot_live(self, slot):
         """Is this mic slot lighting its devices right now — gate open, or inside MIC_HOLD_S of
@@ -13741,7 +13795,8 @@ class SceneEngine:
         tick would be a full stage write at 100Hz."""
         while not self._mic_stop.is_set():
             armed = (self.mic_light_enabled and self._mic_lights
-                     and self.current != "off")
+                     and self.current != "off"
+                     and not self._mic_suppressed_by_tuning())
             try:
                 if armed:
                     want = {dev for dev, slots in self._mic_lights.items()
@@ -19538,6 +19593,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length)) if length else {}
                 _s = load_settings()
                 _cfg = dict(_s.get("ui24", {}) or {})
+                if "tuning" in body:
+                    # Re-stated by the panel while it is open rather than latched, so a browser
+                    # closed mid-set cannot leave the lights suppressed all night.
+                    engine._mic_tuning_until = (time.monotonic() + engine.MIC_TUNING_TTL_S
+                                                if body.get("tuning") else 0.0)
+                    engine._mic_wake.set()
                 if "on" in body:
                     engine.mic_light_enabled = bool(body.get("on"))
                     _cfg["mic_light_enabled"] = engine.mic_light_enabled

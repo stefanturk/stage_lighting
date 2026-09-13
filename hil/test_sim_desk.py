@@ -106,6 +106,30 @@ def main():
         check("the hysteresis band matches it too", d.mic_env[0] == ref.value,
               "%s vs %s" % (d.mic_env[0], ref.value))
 
+        print("the fake desk drives the silence clock too")
+        # Without this shared.silent_for sits at its zero-init 0.0 forever, which reads as "sound
+        # was heard this instant" -- so Auto Dim and Mic Light's tuning suppression are both
+        # permanently told the band is playing, and neither branch can be exercised in --sim.
+        d.sim_desk_off()
+        d.sim_desk_enable(30)
+        d.sim_desk_set(9, sl.AUDIO_SOUND_FLOOR + 1)
+        check("a channel over the sound floor makes the room loud", d.silent_for == 0.0,
+              "%.2fs" % d.silent_for)
+        d.sim_desk_set(9, sl.AUDIO_SOUND_FLOOR - 1)
+        time.sleep(0.05)
+        d._sim_desk_publish()
+        check("dropping under it starts the silence clock", d.silent_for > 0.0,
+              "%.3fs after 50ms" % d.silent_for)
+        check("...and it uses the rig's OWN sound floor, not a second definition",
+              "AUDIO_SOUND_FLOOR" in open(os.path.join(
+                  os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                  "stage_lighting.py"), encoding="utf-8").read().split(
+                  "def _sim_desk_publish")[1][:1200])
+        d.sim_desk_off()
+        check("switching the desk off resets the clock rather than leaving it running",
+              d.silent_for == 0.0, "%.2f" % d.silent_for)
+        d.sim_desk_enable(30)
+
         print("re-pointing the slot mid-run needs nothing restarted")
         eng._mic_lights_cfg = [{"channel": 22, "threshold": 50.0, "lights": [0]}]
         d.sim_desk_set(22, 80)
