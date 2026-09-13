@@ -318,6 +318,46 @@ def _run(clk):
     check("nothing stays held", e._mic_held == set() and e._highlight == set())
     check("and no deadline survives to re-light it later", e._mic_release_at == {})
 
+    print("a slot can be switched off without losing its mapping")
+    # The "this band has no second singer tonight" case. Switching a slot off must keep its
+    # channel, threshold and lights exactly as they are — re-arming next week is one tap, not a
+    # remap — while making it physically unable to fire.
+    eng = sl.SceneEngine.__new__(sl.SceneEngine)
+    eng._mic_wake = threading.Event()
+    table = eng.set_mic_lights([
+        {"channel": 21, "threshold": 25.0, "lights": [0, 6], "enabled": True},
+        {"channel": 22, "threshold": 25.0, "lights": [7, 8], "enabled": False}])
+    check("an armed slot owns its devices", sorted(table.get(0, [])) == [0] and 6 in table,
+          "%s" % table)
+    check("a disabled slot owns NONE — it is dropped from the table, not filtered later",
+          7 not in table and 8 not in table, "%s" % table)
+    kept = eng._mic_lights_cfg[1]
+    check("but its channel, threshold and lights are all still there",
+          kept["channel"] == 22 and kept["threshold"] == 25.0 and kept["lights"] == [7, 8],
+          "%s" % kept)
+    check("and the switch itself is remembered", kept["enabled"] is False)
+
+    # A disabled slot cannot reach a light even with its gate wide open, because the render path
+    # never asks "is this one armed" — there is simply nothing mapped to it.
+    e = _Eng(env=[1.0, 1.0] + [0.0] * 6, lights=table)
+    e.tick()
+    check("a singer on a disabled slot lights nothing", e._mic_held == {0, 6},
+          "%s" % sorted(e._mic_held))
+
+    print("a settings file written before the switch existed comes up ARMED")
+    # Defaulting the other way would silently dark every mic light on the rig after an update —
+    # the exact failure this feature exists to make deliberate.
+    old_shape = sl._migrate_mic_lights(
+        {"mic_lights": [{"channel": 9, "threshold": 3000, "lights": [1]}]})
+    check("a slot with no `enabled` key at all is on", old_shape[0]["enabled"] is True,
+          "%s" % old_shape)
+    eng2 = sl.SceneEngine.__new__(sl.SceneEngine)
+    eng2._mic_wake = threading.Event()
+    check("...and set_mic_lights agrees, given the same shape directly",
+          eng2.set_mic_lights([{"channel": 9, "threshold": 3000.0, "lights": [1]}]) == {1: [0]})
+    conv = sl._migrate_mic_lights({"vox_channels": [21], "vox_lights": {"21": [0]}})
+    check("a converted Vox Lights file is armed too", conv[0]["enabled"] is True, "%s" % conv)
+
     print("the old fade look is gone, not merely hidden")
     check("SceneEngine has no mic_light_mode", not hasattr(sl.SceneEngine, "mic_light_mode"))
     check("and no _mic_boost to blend toward white with",

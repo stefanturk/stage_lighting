@@ -7134,7 +7134,10 @@ def _migrate_mic_lights(ui24):
         return [{"channel": (int(sl["channel"]) if sl.get("channel") is not None else None),
                  "threshold": float(sl.get("threshold",
                                            ui24_audio.DEFAULT_MIC_THRESHOLD)),
-                 "lights": [int(d) for d in (sl.get("lights") or [])]}
+                 "lights": [int(d) for d in (sl.get("lights") or [])],
+                 # Missing means ON -- see set_mic_lights. Every file written before the
+                 # per-slot switch existed is in that shape.
+                 "enabled": bool(sl.get("enabled", True))}
                 for sl in slots][:ui24_audio.MIC_SLOTS]
     out = []
     vox_lights = ui24.get("vox_lights") or {}
@@ -7144,7 +7147,8 @@ def _migrate_mic_lights(ui24):
             continue                     # nobody was assigned to that channel; do not make a slot
         out.append({"channel": int(ch),
                     "threshold": ui24_audio.DEFAULT_MIC_THRESHOLD,
-                    "lights": lights})
+                    "lights": lights,
+                    "enabled": True})
     return out[:ui24_audio.MIC_SLOTS]
 
 
@@ -13740,18 +13744,32 @@ class SceneEngine:
 
     def set_mic_lights(self, slots_cfg):
         """Rebuild the device -> mic-slot table from a list of up to 4 {channel, threshold,
-        lights} dicts (one per slot, positionally).
+        lights, enabled} dicts (one per slot, positionally).
 
         A slot with nobody assigned simply owns no devices — that is the "no instrument on that
-        input tonight" case, and it costs nothing and lights nothing."""
+        input tonight" case, and it costs nothing and lights nothing.
+
+        `enabled` is the same idea for a band that is one singer short: the mapping stays exactly
+        as it is, but the slot owns no devices until it is switched back on, so it cannot fire.
+        Switching it off DROPS it out of the table rather than filtering later — the render path
+        should never have to ask "but is this one armed", and a slot that cannot reach a light is
+        the only honest way to promise it will not.
+
+        A slot with no `enabled` key at all is ON. Every settings file written before this
+        existed is in that shape, and defaulting the other way would silently dark every mic
+        light on the rig after an update, which is the exact failure this feature is meant to
+        make deliberate."""
         table = {}
         cfg = []
         for i, sl in enumerate((slots_cfg or [])[:8]):
             ch = sl.get("channel")
             thresh = float(sl.get("threshold", ui24_audio.DEFAULT_MIC_THRESHOLD))
             lights = [int(d) for d in (sl.get("lights") or [])]
+            enabled = bool(sl.get("enabled", True))
             cfg.append({"channel": int(ch) if ch is not None else None,
-                        "threshold": thresh, "lights": lights})
+                        "threshold": thresh, "lights": lights, "enabled": enabled})
+            if not enabled:
+                continue
             for d in lights:
                 table.setdefault(d, []).append(i)
         self._mic_lights = table
@@ -19498,7 +19516,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                           if sl.get("channel") is not None else None),
                               "threshold": float(sl.get("threshold",
                                                         ui24_audio.DEFAULT_MIC_THRESHOLD)),
-                              "lights": [int(d) for d in (sl.get("lights") or [])]}
+                              "lights": [int(d) for d in (sl.get("lights") or [])],
+                              "enabled": bool(sl.get("enabled", True))}
                              for sl in (body.get("slots") or [])][:8]
                     _cfg["mic_lights"] = slots
                     engine.set_mic_lights(slots)

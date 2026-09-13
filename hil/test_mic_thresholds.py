@@ -188,8 +188,12 @@ def main():
           sl._migrate_mic_lights({"vox_channels": [21, 22], "vox_lights": {}}) == [])
     kept = sl._migrate_mic_lights({"mic_lights": [{"channel": 9, "threshold": 3000, "lights": [1]}],
                                    "vox_lights": {"21": [0]}})
-    check("a file already on the new shape is left alone",
-          kept == [{"channel": 9, "threshold": 3000.0, "lights": [1]}], "%s" % kept)
+    # "enabled" is filled in because a file predating the per-slot switch has to come up ARMED
+    # -- see hil/test_mic_light.py. Everything the operator actually set is carried across
+    # untouched.
+    check("a file already on the new shape keeps everything it set",
+          kept == [{"channel": 9, "threshold": 3000.0, "lights": [1], "enabled": True}],
+          "%s" % kept)
 
     print("the engine inverts slots to a per-device lookup the render path can use")
     eng = sl.SceneEngine.__new__(sl.SceneEngine)

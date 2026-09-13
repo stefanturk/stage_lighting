@@ -699,7 +699,6 @@
     .level-meter-fill.above { background: #44e07a; }
     /* A vocal channel with no light assigned still meters -- you need to see it to decide where
        to point it -- but it is dimmed so it never reads as "assigned and not working". */
-    .level-meter-row-label.unassigned { opacity: 0.45; }
     .level-meter-tick {
       position: absolute;
       top: -1px;
@@ -1686,7 +1685,15 @@
       padding: 5px 12px; font-size: 11px; cursor: pointer;
     }
     .mic-toggles button.on { border-color: #44e07a; color: #dfe; background: #14241a; }
-    .mic-detail-actions { display: flex; gap: 8px; }
+    .mic-detail-actions { display: flex; gap: 8px; align-items: center; }
+    /* Armed is the normal state, so it is the quiet one. OFF is what needs to be obvious at a
+       glance during a set — a slot you forgot to re-arm looks exactly like a broken light. */
+    .mic-detail-actions button.mic-slot-enable {
+      border-color: #44e07a; color: #dfe; background: #14241a; min-width: 46px;
+    }
+    .mic-detail-actions button.mic-slot-enable.off {
+      border-color: #7a2d2d; color: #f7b4b4; background: #241414;
+    }
     .mic-detail-actions button {
       background: #1a1a1a; border: 1px solid #333; color: #888; border-radius: 6px;
       padding: 6px 12px; font-size: 11px; cursor: pointer;
@@ -2361,6 +2368,12 @@
                oninput="onMicThreshInput()" onchange="applyMicSlots()">
         <div id="mic-detail-stage" class="mic-stage"></div>
         <div class="mic-detail-actions">
+          <!-- Switching a slot OFF keeps its mapping and its threshold exactly as they are; it
+               just stops owning any lights. That is the "this band has no second singer
+               tonight" case — turning it back on next week is one tap, not a remap. -->
+          <button id="mic-slot-enable" class="mic-slot-enable"
+                  onclick="toggleMicSlotEnabled()"
+                  title="Keep this channel's lights and threshold, but stop it firing">on</button>
           <button onclick="clearMicSlot()">Clear this channel</button>
         </div>
       </div>
@@ -4251,18 +4264,24 @@
       const row = document.getElementById(`mic${i}-level-row`);
       if (!row) continue;
       const slot = micSlots[i];
-      // A row exists only for a slot that has a channel assigned. With nothing configured this
-      // hides every one of them, so the two-dongle rig looks exactly as it did.
-      if (!slot || slot.channel === null || slot.channel === undefined) { row.hidden = true; continue; }
+      // A row exists only for a slot that can actually DO something: a channel, at least one
+      // light, and its own switch on. A bar for an input that is not wired to anything is a
+      // meter you cannot act on, and four of them were showing on a rig with one mic light
+      // configured. With nothing configured this hides every one, so the two-dongle rig looks
+      // exactly as it did.
+      if (!slot || slot.channel === null || slot.channel === undefined
+          || !(slot.lights || []).length || slot.enabled === false) {
+        row.hidden = true;
+        continue;
+      }
       row.hidden = false;
       const label = document.getElementById(`mic${i}-level-label`);
-      // Name it by the DESK channel, not by an invented index -- that is the number written on
-      // the mixer, and the one to re-patch against.
-      const lit = (slot.lights || []).length;
       if (label) {
+        // Named by the DESK channel, not by an invented index -- that is the number written on
+        // the mixer, and the one to re-patch against. A row only exists for a slot with lights
+        // on it now, so there is no longer an "unassigned" state to draw here.
         label.textContent = `Ch ${slot.channel}`;
-        label.title = lit ? `lights ${(slot.lights || []).join(', ')}` : 'no light assigned';
-        label.classList.toggle('unassigned', !lit);
+        label.title = `lights ${(slot.lights || []).join(', ')}`;
       }
       // Each slot's tick is ITS OWN threshold. A shared one would put the tick in a place that
       // means nothing for this channel, which is the whole bug this feature exists to fix.
@@ -5119,8 +5138,22 @@
     document.getElementById('mic-thresh-slider').value = _rawToSlider(thresh);
     document.getElementById('mic-thresh-slider').disabled = slot < 0;
     document.getElementById('mic-tune-thresh').textContent = `threshold ${Math.round(thresh)}`;
+    const en = document.getElementById('mic-slot-enable');
+    const armed = slot < 0 || micSlots[slot].enabled !== false;
+    en.textContent = armed ? 'on' : 'off';
+    en.classList.toggle('off', !armed);
+    en.disabled = slot < 0;
     _renderMicStage();
     _updateMicTune();
+  }
+
+  async function toggleMicSlotEnabled() {
+    const slot = _micSlotForChannel(_micSel);
+    if (slot < 0) return;
+    micSlots[slot].enabled = micSlots[slot].enabled === false;
+    _renderMicDetail();                        // optimistic: the tap must feel instant
+    _buildInputsPanel();
+    await applyMicSlots();
   }
 
   function _updateMicTune() {
@@ -5190,7 +5223,7 @@
     let slot = _micSlotForChannel(_micSel);
     if (slot < 0) {
       if (micSlots.length >= 4) { _micNote('all 4 mic slots are in use'); return; }
-      micSlots.push({ channel: _micSel, threshold: 50, lights: [] });
+      micSlots.push({ channel: _micSel, threshold: 50, lights: [], enabled: true });
       slot = micSlots.length - 1;
     }
     const cur = new Set(micSlots[slot].lights || []);
