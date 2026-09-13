@@ -646,6 +646,15 @@
       align-items: center;
       gap: 6px;
     }
+    /* The HTML `hidden` attribute only works if no author rule sets display. The browser's own
+       [hidden]{display:none} is a UA rule, and ANY author rule beats it regardless of
+       specificity -- so `.level-meter-row{display:flex}` above silently defeated it, and the
+       four mic rows that _updateLevelMeters() sets row.hidden=true on were on screen the whole
+       time. A rig with one mic slot configured showed empty "mic 2 / mic 3 / mic 4" bars, which
+       is exactly what the 2026-09-13 screenshot shows. This is the standard normalize.css fix
+       and it is deliberately global: it applies only to the `hidden` ATTRIBUTE, while the
+       `hidden` CLASS this file uses everywhere else is untouched. */
+    [hidden] { display: none !important; }
     .level-meter-row-label {
       font-size: 6px;
       letter-spacing: 0.5px;
