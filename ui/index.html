@@ -2324,16 +2324,23 @@
 
 <script>
   const PRESETS = [
-    { r: 204, g:   0, b:   0 },              // red
-    { r: 255, g:  60, b:   0 },              // orange-red
-    { r: 255, g: 140, b:   0 },              // orange
-    { r: 255, g: 220, b:   0 },              // yellow
-    { r:   0, g: 200, b:  60 },              // green
-    { r:   0, g: 110, b:  30 },              // dark green
-    { r:   0, g: 200, b: 200 },              // cyan
-    { r:   0, g:  68, b: 255 },              // blue
-    { r: 180, g:   0, b: 255 },              // purple
-    { r: 255, g:   0, b: 160 },              // magenta
+    // Eleven colors evenly spaced around the wheel at i/11 — every neighbouring pair is the
+    // same 32.7° apart, so the row reads as a spectrum and no region of the wheel is crowded or
+    // missing. The old list was ten hand-picked colors with two greens ~30° apart and nothing at
+    // all between yellow and green, so dragging along the row jumped unevenly. All are full
+    // saturation and full value: these are the pure hues, and Brightness/Min are the knobs that
+    // dim them. Eleven + the white below is twelve tiles, which fills the 6-column grid exactly.
+    { r: 255, g:   0, b:   0 },              //   0°  (hue 0/11)
+    { r: 255, g: 139, b:   0 },              //  33°  (hue 1/11)
+    { r: 232, g: 255, b:   0 },              //  65°  (hue 2/11)
+    { r:  93, g: 255, b:   0 },              //  98°  (hue 3/11)
+    { r:   0, g: 255, b:  46 },              // 131°  (hue 4/11)
+    { r:   0, g: 255, b: 185 },              // 164°  (hue 5/11)
+    { r:   0, g: 185, b: 255 },              // 196°  (hue 6/11)
+    { r:   0, g:  46, b: 255 },              // 229°  (hue 7/11)
+    { r:  93, g:   0, b: 255 },              // 262°  (hue 8/11)
+    { r: 232, g:   0, b: 255 },              // 295°  (hue 9/11)
+    { r: 255, g:   0, b: 139 },              // 327°  (hue 10/11)
     // One white, not two. Its RGB is a getter rather than a literal because "white" now means
     // "wherever the warmth knob is", and the knob can move while this swatch is selected.
     { isWhite: true, noDrift: true,

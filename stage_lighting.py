@@ -7479,9 +7479,14 @@ class SceneEngine:
     # Rides INSIDE the brightness window (authors value in [BRI_REF_MIN..1] before _set_slot, so the
     # flash hits the max thumb and the floor hits the min thumb). Always on.
     SAWTOOTH_SCENES = {"split", "checkers", "disco"}
-    AUTO_COLORS = [(204, 0, 0), (255, 60, 0), (255, 140, 0), (255, 220, 0),
-                   (0, 200, 60), (0, 110, 30), (0, 200, 200), (0, 68, 255),
-                   (180, 0, 255), (255, 0, 160)]
+    # The colors Auto Scene picks from. Kept byte-for-byte identical to the UI's PRESETS row
+    # (ui/index.html) — eleven hues evenly spaced at i/11 around the wheel, 2026-09-13. If these
+    # two lists drift apart, Auto lands on colors that appear nowhere on the swatch row, and the
+    # UI's swatch-match (PRESETS.findIndex on exact RGB) silently highlights nothing.
+    # White is deliberately NOT here: it is the warmth knob's color, not a hue Auto should roll.
+    AUTO_COLORS = [(255, 0, 0), (255, 139, 0), (232, 255, 0), (93, 255, 0),
+                   (0, 255, 46), (0, 255, 185), (0, 185, 255), (0, 46, 255),
+                   (93, 0, 255), (232, 0, 255), (255, 0, 139)]
     # Color used to change on its OWN 32-beat cadence, independent of the 64-beat scene-switch
     # window — so a color change could land mid-scene instead of alongside a scene change. User
     # asked (2026-08-26) for color to change only when the scene does; _auto_pick_color() is now
