@@ -13599,6 +13599,12 @@ class SceneEngine:
                 rg = int(_cg + (g - _cg) * _f)
                 rb = int(_cb + (b - _cb) * _f)
                 ron = on or _con
+                # Never a Beat Light rest pixel: a held or mic-lit light is precisely the thing
+                # being singled out, so the beat flash must keep hitting it. (Binding it here is
+                # also load-bearing — the non-strip dispatch below passes rrest unconditionally,
+                # and this branch used to leave it unbound, so holding any bulb raised
+                # UnboundLocalError and killed the request. Caught in the sim log 2026-09-13.)
+                rrest = False
             else:
                 # A bulb-string device wants the bulb floor/curve, not the strip one — see
                 # _bulb_string_indices.

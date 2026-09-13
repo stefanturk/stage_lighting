@@ -56,6 +56,52 @@ def _eng(scene):
     return _Eng(scene)
 
 
+class _HeldEng(_Eng):
+    """_Eng plus the few attributes the REAL _set_light touches, so the held path can run.
+
+    Deliberately built on the real method (`_set_light = sl.SceneEngine._set_light`) rather than
+    a copy: the bug this covers was a branch in that method leaving a variable unbound, which a
+    reimplementation would not have reproduced."""
+    _set_light = sl.SceneEngine._set_light
+    _highlight_blend = sl.SceneEngine._highlight_blend
+    _highlight_color = sl.SceneEngine._highlight_color
+    HIGHLIGHT_BULB_WARM_WHITE = sl.SceneEngine.HIGHLIGHT_BULB_WARM_WHITE
+    COOL_WHITE_RGB = sl.SceneEngine.COOL_WHITE_RGB
+    _warm_white = sl.SceneEngine._warm_white
+
+    def __init__(self, scene):
+        _Eng.__init__(self, scene)
+        self.light_map = ["10.0.0.1"]
+        self.real = True
+        self._highlight = {0}          # index 0 is being held
+        self._highlight_fade = {}
+        self._strip_indices = set()    # a plain bulb, so it takes the _dispatch_real path
+        self._bulb_string_indices = set()
+        self._strip_roll = set()
+        self._highlight_ease = {}
+        self._last_frame_t = 0.0
+        self.white_warmth = 1.0
+        self.dispatched = []
+        self.virtual = self
+
+    # stubs for the collaborators _set_light calls
+    def set_light(self, *a, **k):
+        pass
+
+    def _mic_boost(self, index):
+        return 0.0
+
+    def _note_fill_raw(self, *a, **k):
+        pass
+
+    def _dispatch_real(self, index, r, g, b, on, force=False, resting=False):
+        self.dispatched.append((index, resting))
+
+
+def _held_light_engine():
+    return _HeldEng("sparkle")
+
+
 def main():
     print("_bri_apply labels the dark background, and only in the right scenes")
     for scene in ("sparkle", "fireworks", "chase"):
@@ -146,6 +192,23 @@ def main():
           str(bus.read_rest(slot, 4)))
     bus.write_rest_all(slot, False, 4)
     check("cleared in bulk", bus.read_rest(slot, 4) == [False] * 4)
+
+    print("a HELD or mic-lit light still dispatches — it is never a rest pixel")
+    # Regression, 2026-09-13. _set_light has two branches into _bri_apply and only the second
+    # one bound the `resting` flag, while the non-strip dispatch below passes it unconditionally.
+    # So touching any bulb raised UnboundLocalError and killed the whole HTTP request. It never
+    # showed up in this file's other checks because they all stub _set_light out; this one drives
+    # the real method. Found in the sim log, not by a test — hence this one.
+    eng = _held_light_engine()
+    try:
+        eng._set_light(0, 10, 20, 30, True)
+        ok, why = True, ""
+    except Exception as exc:
+        ok, why = False, "%s: %s" % (type(exc).__name__, exc)
+    check("holding a bulb does not raise", ok, why)
+    check("and the held bulb is dispatched as NOT resting",
+          eng.dispatched and eng.dispatched[-1][1] is False,
+          "dispatched %s" % (eng.dispatched[-1:],))
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
