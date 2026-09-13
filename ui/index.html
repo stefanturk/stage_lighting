@@ -619,6 +619,28 @@
       flex: 1;
       min-width: 0;
     }
+    /* The block lives at the bottom of the LEFT column (moved out of .status-row 2026-09-13).
+       margin-top:auto is what pins it: body is position:fixed top-to-bottom with
+       align-items:stretch, so .left-col is always full viewport height and the auto margin eats
+       all the slack above. The four mic rows start hidden and appear as slots get configured, so
+       the block's HEIGHT is not fixed -- anchoring the bottom edge is what keeps it in the same
+       place regardless, rather than reserving a worst-case footprint the way .stage-map does.
+       flex:0 0 auto overrides the flex:1 above, which in this column would stretch it. */
+    .left-col > .level-meter-block {
+      margin-top: auto;
+      flex: 0 0 auto;
+      justify-content: flex-end;
+      gap: 4px;
+      padding-top: 8px;
+    }
+    /* It has the full width of the scene grid here instead of a third of the right column, so
+       the labels can be legible from across the room rather than 6px. Scoped to this column so
+       the component is unchanged anywhere else it gets used. */
+    .left-col > .level-meter-block .level-meter-row-label {
+      font-size: 9px;
+      width: 38px;
+    }
+    .left-col > .level-meter-block .level-meter { height: 14px; }
     .level-meter-row {
       display: flex;
       align-items: center;
@@ -2020,6 +2042,63 @@
   <div class="left-col">
     <div class="scenes" id="scenes"></div>
     <div class="scenes favorites-grid hidden" id="favorites-grid"></div>
+    <!-- Audio meters, moved here from .status-row 2026-09-13. They used to be squeezed into a
+         third of the right column beside BPM and TAP, and they GREW downward as mic slots were
+         configured (the four mic rows below start hidden), shoving the Map row and the sliders
+         down with them. Here they get the full width of the scene grid, and margin-top:auto pins
+         them to the BOTTOM of the column: when a mic row appears the block grows UPWARD into
+         space that was dead anyway, so the bottom edge never moves. Same intent as .stage-map's
+         min-height reservation in the right column -- whatever is above must not be able to move
+         what is below -- but bottom-anchoring absorbs the growth instead of reserving for it. -->
+    <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel desk feed is attached.">
+      <div class="level-meter-row">
+        <span class="level-meter-row-label">Kick</span>
+        <div class="level-meter" id="kick-level-meter">
+          <div class="level-meter-tick" id="kick-level-tick"></div>
+          <div class="level-meter-fill" id="kick-level-fill"></div>
+        </div>
+      </div>
+      <div class="level-meter-row">
+        <span class="level-meter-row-label">Snare</span>
+        <div class="level-meter" id="snare-level-meter">
+          <div class="level-meter-tick" id="snare-level-tick"></div>
+          <div class="level-meter-fill" id="snare-level-fill"></div>
+        </div>
+      </div>
+      <!-- Mic light slots. Same component, same scale, same kind of threshold tick as Kick
+           and Snare above -- a meter you cannot compare against the others is a meter you
+           cannot read. Each slot's tick is its OWN threshold now, not one shared number.
+           Hidden entirely unless a slot is configured, so a rig on the two-dongle path looks
+           exactly as it did. -->
+      <div class="level-meter-row mic-meter-row" id="mic0-level-row" hidden>
+        <span class="level-meter-row-label" id="mic0-level-label">Mic 1</span>
+        <div class="level-meter" id="mic0-level-meter">
+          <div class="level-meter-tick" id="mic0-level-tick"></div>
+          <div class="level-meter-fill" id="mic0-level-fill"></div>
+        </div>
+      </div>
+      <div class="level-meter-row mic-meter-row" id="mic1-level-row" hidden>
+        <span class="level-meter-row-label" id="mic1-level-label">Mic 2</span>
+        <div class="level-meter" id="mic1-level-meter">
+          <div class="level-meter-tick" id="mic1-level-tick"></div>
+          <div class="level-meter-fill" id="mic1-level-fill"></div>
+        </div>
+      </div>
+      <div class="level-meter-row mic-meter-row" id="mic2-level-row" hidden>
+        <span class="level-meter-row-label" id="mic2-level-label">Mic 3</span>
+        <div class="level-meter" id="mic2-level-meter">
+          <div class="level-meter-tick" id="mic2-level-tick"></div>
+          <div class="level-meter-fill" id="mic2-level-fill"></div>
+        </div>
+      </div>
+      <div class="level-meter-row mic-meter-row" id="mic3-level-row" hidden>
+        <span class="level-meter-row-label" id="mic3-level-label">Mic 4</span>
+        <div class="level-meter" id="mic3-level-meter">
+          <div class="level-meter-tick" id="mic3-level-tick"></div>
+          <div class="level-meter-fill" id="mic3-level-fill"></div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Right column: controls -->
@@ -2101,55 +2180,6 @@
 
     <!-- Diagnostics + tempo/auto-scene status + tap tempo, all one row -->
     <div class="status-row">
-      <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel desk feed is attached.">
-        <div class="level-meter-row">
-          <span class="level-meter-row-label">Kick</span>
-          <div class="level-meter" id="kick-level-meter">
-            <div class="level-meter-tick" id="kick-level-tick"></div>
-            <div class="level-meter-fill" id="kick-level-fill"></div>
-          </div>
-        </div>
-        <div class="level-meter-row">
-          <span class="level-meter-row-label">Snare</span>
-          <div class="level-meter" id="snare-level-meter">
-            <div class="level-meter-tick" id="snare-level-tick"></div>
-            <div class="level-meter-fill" id="snare-level-fill"></div>
-          </div>
-        </div>
-        <!-- Mic light slots. Same component, same scale, same kind of threshold tick as Kick
-             and Snare above -- a meter you cannot compare against the others is a meter you
-             cannot read. Each slot's tick is its OWN threshold now, not one shared number.
-             Hidden entirely unless a slot is configured, so a rig on the two-dongle path looks
-             exactly as it did. -->
-        <div class="level-meter-row mic-meter-row" id="mic0-level-row" hidden>
-          <span class="level-meter-row-label" id="mic0-level-label">Mic 1</span>
-          <div class="level-meter" id="mic0-level-meter">
-            <div class="level-meter-tick" id="mic0-level-tick"></div>
-            <div class="level-meter-fill" id="mic0-level-fill"></div>
-          </div>
-        </div>
-        <div class="level-meter-row mic-meter-row" id="mic1-level-row" hidden>
-          <span class="level-meter-row-label" id="mic1-level-label">Mic 2</span>
-          <div class="level-meter" id="mic1-level-meter">
-            <div class="level-meter-tick" id="mic1-level-tick"></div>
-            <div class="level-meter-fill" id="mic1-level-fill"></div>
-          </div>
-        </div>
-        <div class="level-meter-row mic-meter-row" id="mic2-level-row" hidden>
-          <span class="level-meter-row-label" id="mic2-level-label">Mic 3</span>
-          <div class="level-meter" id="mic2-level-meter">
-            <div class="level-meter-tick" id="mic2-level-tick"></div>
-            <div class="level-meter-fill" id="mic2-level-fill"></div>
-          </div>
-        </div>
-        <div class="level-meter-row mic-meter-row" id="mic3-level-row" hidden>
-          <span class="level-meter-row-label" id="mic3-level-label">Mic 4</span>
-          <div class="level-meter" id="mic3-level-meter">
-            <div class="level-meter-tick" id="mic3-level-tick"></div>
-            <div class="level-meter-fill" id="mic3-level-fill"></div>
-          </div>
-        </div>
-      </div>
       <div class="tempo-status-box" id="tempo-status-box" title="Auto Tap lock + Auto Scene's current group and position in its 16-bar window">
         <div class="bpm-row">
           <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
