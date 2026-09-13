@@ -2327,14 +2327,21 @@
     // Eleven colors evenly spaced around the wheel at i/11 — every neighbouring pair is the
     // same 32.7° apart, so the row reads as a spectrum and no region of the wheel is crowded or
     // missing. The old list was ten hand-picked colors with two greens ~30° apart and nothing at
-    // all between yellow and green, so dragging along the row jumped unevenly. All are full
-    // saturation and full value: these are the pure hues, and Brightness/Min are the knobs that
-    // dim them. Eleven + the white below is twelve tiles, which fills the 6-column grid exactly.
+    // all between yellow and green, so dragging along the row jumped unevenly. Eleven + the white
+    // below is twelve tiles, which fills the 6-column grid exactly.
+    //
+    // All are full saturation and full value — these are the pure hues, and Brightness/Min are the
+    // knobs that dim them — with ONE deliberate exception, hue 4/11. At full value it was another
+    // plain green, near-indistinguishable on a bulb from hue 3/11 next to it (reported 2026-09-13).
+    // It is now forest green: same hue slot to the degree, so the even spacing above is untouched,
+    // but taken down to s=0.85 v=0.55. Dark is what "forest green" MEANS, so the value drop is the
+    // point, not a compromise — which does mean this one swatch lights the rig dimmer than the
+    // other ten, and that Auto Scene (AUTO_COLORS, same list) occasionally rolls the dim one.
     { r: 255, g:   0, b:   0 },              //   0°  (hue 0/11)
     { r: 255, g: 139, b:   0 },              //  33°  (hue 1/11)
     { r: 232, g: 255, b:   0 },              //  65°  (hue 2/11)
     { r:  93, g: 255, b:   0 },              //  98°  (hue 3/11)
-    { r:   0, g: 255, b:  46 },              // 131°  (hue 4/11)
+    { r:  21, g: 140, b:  43 },              // 131°  (hue 4/11) — forest green, see above
     { r:   0, g: 255, b: 185 },              // 164°  (hue 5/11)
     { r:   0, g: 185, b: 255 },              // 196°  (hue 6/11)
     { r:   0, g:  46, b: 255 },              // 229°  (hue 7/11)

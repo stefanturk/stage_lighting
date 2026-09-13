@@ -6,6 +6,10 @@ nothing at all between yellow and green — so moving along the row jumped uneve
 wheel was unreachable from the swatches. It is now eleven hues at i/11, which are exactly evenly
 spaced, plus the warmth-aware white (twelve tiles, filling the 6-column grid).
 
+Later the same day: hue 4/11 was still reading as the same green as hue 3/11 on a bulb, so it was
+darkened into a forest green. It keeps its exact hue slot — the even-spacing check below covers all
+eleven, unrelaxed — and is exempted by index from the saturation/value checks only.
+
 The parity check is the load-bearing one. The palette exists TWICE — `PRESETS` in ui/index.html
 for the swatch row, and `SceneEngine.AUTO_COLORS` in stage_lighting.py for what Auto Scene rolls.
 Nothing in the running system compares them, so if they drift apart Auto quietly picks colors that
@@ -71,9 +75,29 @@ def main():
           "total travel %.0f deg" % (sum(gaps) * 360))
     sats = [colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[1] for r, g, b in colors]
     vals = [colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[2] for r, g, b in colors]
-    check("all fully saturated", min(sats) > 0.99, "lowest saturation %.3f" % min(sats))
-    check("all at full value — Brightness is what dims them", min(vals) > 0.99,
-          "lowest value %.3f" % min(vals))
+    # Hue 4/11 is the one deliberate exception (2026-09-13): at full value it was a second plain
+    # green, near-indistinguishable on a bulb from hue 3/11 beside it, so it was taken down to a
+    # forest green. Exempted BY INDEX, not by lowering the threshold for everyone — the moment a
+    # second swatch drifts off full saturation this still fails, which is the point. Its own
+    # darkness is asserted separately below, so the exemption can never quietly become "any value".
+    FOREST = 4
+    others = [i for i in range(len(colors)) if i != FOREST]
+    check("all fully saturated except the forest green",
+          min(sats[i] for i in others) > 0.99,
+          "lowest saturation %.3f" % min(sats[i] for i in others))
+    check("all at full value except the forest green — Brightness is what dims them",
+          min(vals[i] for i in others) > 0.99,
+          "lowest value %.3f" % min(vals[i] for i in others))
+    # The exemption has to be spent on an actually-dark green, not on a swatch that drifted. Its
+    # hue is NOT exempted anywhere — the even-spacing check above still covers all eleven.
+    check("the forest green is genuinely dark and still green",
+          0.3 < vals[FOREST] < 0.7 and 0.7 < sats[FOREST] < 0.95
+          and 0.30 < hues[FOREST] < 0.42,
+          "hue %.0f deg, sat %.2f, val %.2f"
+          % (hues[FOREST] * 360, sats[FOREST], vals[FOREST]))
+    check("it is clearly darker than the green next to it",
+          vals[FOREST] < vals[FOREST - 1] - 0.25,
+          "forest val %.2f vs neighbour %.2f" % (vals[FOREST], vals[FOREST - 1]))
 
     print("the server's copy is the same list")
     auto = [tuple(c) for c in sl.SceneEngine.AUTO_COLORS]

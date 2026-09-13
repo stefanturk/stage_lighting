@@ -7485,7 +7485,7 @@ class SceneEngine:
     # UI's swatch-match (PRESETS.findIndex on exact RGB) silently highlights nothing.
     # White is deliberately NOT here: it is the warmth knob's color, not a hue Auto should roll.
     AUTO_COLORS = [(255, 0, 0), (255, 139, 0), (232, 255, 0), (93, 255, 0),
-                   (0, 255, 46), (0, 255, 185), (0, 185, 255), (0, 46, 255),
+                   (21, 140, 43), (0, 255, 185), (0, 185, 255), (0, 46, 255),
                    (93, 0, 255), (232, 0, 255), (255, 0, 139)]
     # Color used to change on its OWN 32-beat cadence, independent of the 64-beat scene-switch
     # window — so a color change could land mid-scene instead of alongside a scene change. User
