@@ -1913,6 +1913,17 @@
       border-color: #888;
       color: #ccc;
     }
+    /* Remap pick screen: a light you have pulled off the map. Deliberately the warm end of the
+       palette — on that screen it is the one thing that is about to move, and everything else is
+       staying put. Empty squares use the bare .mapping-dot with no modifier at all. */
+    .mapping-dot.pulled {
+      background: #5a2a00;
+      border-color: #ff9a3c;
+      color: #ffd9b0;
+      cursor: pointer;
+      box-shadow: 0 0 14px 3px rgba(255,154,60,0.25);
+    }
+    .mapping-dot.pulled:active { background: #7a3a00; }
     .mapping-dot.current-target {
       border-color: #aaa;
       background: #252525;
@@ -2002,6 +2013,23 @@
   <!-- Server offline banner -->
   <div id="offline-banner">Reconnect to travel router WiFi — buttons won't work</div>
 
+  <!-- Remap, phase 1 of 2: the PICK screen. The show carries on running behind this — tapping a
+       light only colours a dot, nothing is sent to any bulb until Place.
+       Phase 2 ("place") has no screen of its own, on purpose: the server seeds an ordinary
+       mapping session, so #mapping-overlay below takes over and the comet, the bright bulb,
+       Retry/Flip/Skip/Undo and the Pulse-on-red ending are all the mapping code, unchanged. -->
+  <div id="remap-overlay" class="mapping-overlay hidden">
+    <div class="mapping-instruction" id="remap-instruction">Tap the lights that are in the wrong place</div>
+    <div class="mapping-stage-area" id="remap-stage-area"></div>
+    <div class="mapping-progress" id="remap-progress"></div>
+    <div class="mapping-footer">
+      <button id="remap-place-btn" class="map-footer-btn" onclick="remapPlace()">Place</button>
+      <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
+      <button class="map-footer-btn" onclick="openSignalModal()">SNR</button>
+      <button class="map-footer-btn map-footer-cancel" onclick="remapCancel()">Cancel</button>
+    </div>
+  </div>
+
   <!-- Mapping calibration overlay (full-screen) -->
   <div id="mapping-overlay" class="mapping-overlay hidden">
     <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
@@ -2046,6 +2074,10 @@
          positions when shown. -->
     <div class="mapping-footer">
       <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
+      <!-- Remap hands this session's scan straight to the pick screen, so there is no second
+           wait. Hidden once the identify chase has started: the server refuses to cut into a Map
+           that is already placing lights, and a button that does nothing is worse than no button. -->
+      <button id="mapping-remap-btn" class="map-footer-btn" onclick="openRemap()">Remap</button>
       <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
       <!-- Moved here from the main screen's view-row 2026-09 — only needed while mapping/checking
            reception, no reason to spend main-screen space on it permanently. -->
@@ -3486,6 +3518,8 @@
     if (data.uplink !== undefined) _uplink = data.uplink;
     if (data.signal !== undefined) applySignal(data.signal, data.offline);
     if (data.mapping !== undefined) {
+      // Before applyMappingState — it asks _remapPhase whether to stay out of the way.
+      applyRemapState(data.remap);
       applyMappingState(data.mapping);
     }
   }
@@ -4412,6 +4446,20 @@
     const simBadge = document.getElementById('sim-badge');
     if (simBadge) simBadge.style.display = mapping.simulated ? 'inline' : 'none';
 
+    // The server refuses to start a remap once the identify chase is running (start_remap's
+    // _mapping_touched_lights guard), and that includes a remap's own place phase. Don't offer
+    // a button that would do nothing.
+    document.getElementById('mapping-remap-btn').classList.toggle('hidden', !!mapping.active);
+
+    // The remap pick screen owns the display while it is up. The map session parked behind it
+    // has a scan in hand and a grid that was never configured, which the test below would read as
+    // "show the grid-config step" — two full-screen overlays at once.
+    if (_remapPhase === 'pick') {
+      overlay.classList.add('hidden');
+      mapBtn.classList.add('mapping-active');
+      return;
+    }
+
     // While simulate grid config is open, keep overlay visible and skip normal state logic
     if (simulateMode) {
       overlay.classList.remove('hidden');
@@ -4558,73 +4606,138 @@
     const renderKey = `${current}/${n}/${assigned_positions.join(',')}/${[...disabledSet].sort().join(',')}/${mapping.is_strip ? 1 : 0}/${mapping.per_segment ? 'p' + mapping.seg_index : ''}/${mapping.awaiting_depopulate ? 'd' : ''}`;
     if (renderKey !== _lastMappingRenderKey) {
       _lastMappingRenderKey = renderKey;
-      const area = document.getElementById('mapping-stage-area');
-      area.innerHTML = '';
-
-      // While placing a strip, every still-available cell shows the POSITIONAL direction it would
-      // extend if the strip were dropped there — so the operator sees it before committing. The
-      // arrow depends ONLY on the cell's position (edge col → outward ◀/▶, interior → vertical
-      // ▲ upper half / ▼ lower half & center), never on the flip. Mirrors the server's _strip_arrow.
-      function arrowFor(col, row, C, R) {
-        if (C >= 2 && col === 0) return '◀';
-        if (C >= 2 && col === C - 1) return '▶';
-        return row < (R - 1) / 2 ? '▲' : '▼';
-      }
-      function makeRow(startIdx, count, label, rowIdx, C, R) {
-        const row = document.createElement('div');
-        row.className = 'mapping-row';
-        const lbl = document.createElement('div');
-        lbl.className = 'mapping-row-label';
-        lbl.textContent = label;
-        row.appendChild(lbl);
-        for (let i = 0; i < count; i++) {
-          const stageIdx = startIdx + i;
-          const dot = document.createElement('div');
-          dot.className = 'mapping-dot';
-          if (disabledSet.has(stageIdx)) {
-            dot.classList.add('disabled-pos');
-          } else if (assigned_positions.includes(stageIdx)) {
-            dot.classList.add('assigned');
-            dot.textContent = stageIdx + 1;
-          } else {
-            dot.classList.add('available');
-            dot.textContent = stageIdx + 1;
-            if (!mapping.awaiting_depopulate && mapping.is_strip && !mapping.per_segment) {
-              const a = document.createElement('span');
-              a.className = 'mapping-arrow';
-              a.textContent = arrowFor(i, rowIdx, C, R);
-              dot.appendChild(a);
-            }
-            dot.addEventListener('pointerdown', (e) => {
-              e.preventDefault();
-              if (mapping.awaiting_depopulate) {
-                mappingDepopulate(stageIdx);
-              } else {
-                mappingAssign(stageIdx);
-              }
-            });
-          }
-          row.appendChild(dot);
-        }
-        area.appendChild(row);
-      }
-
-      if (_rowLayout >= 3) {
-        const C = gridColsFor(n, _rowLayout);
-        const slots = rowSlots(_rowLayout, _rowVariant);
-        for (let r = 0; r < _rowLayout; r++) {
-          const count = Math.min(C, n - r * C);
-          if (count > 0) makeRow(r * C, count, slots[r].label, r, C, _rowLayout);
-        }
-      } else if (_rowLayout === 1) {
-        makeRow(0, n, 'front', 0, n, 1);
-      } else {
-        const nBack = Math.floor(n / 2);
-        const nFront = n - nBack;
-        makeRow(0, nBack, 'back', 0, nBack, 2);
-        makeRow(nBack, nFront, 'front', 1, nFront, 2);
-      }
+      buildDotGrid(document.getElementById('mapping-stage-area'), n, (stageIdx) => {
+        if (disabledSet.has(stageIdx)) return { cls: 'disabled-pos' };
+        if (assigned_positions.includes(stageIdx)) return { cls: 'assigned', text: stageIdx + 1 };
+        return {
+          cls: 'available',
+          text: stageIdx + 1,
+          // While placing a strip, every still-available cell shows the direction it would extend
+          // if the strip were dropped there — so the operator sees it before committing.
+          arrow: !mapping.awaiting_depopulate && mapping.is_strip && !mapping.per_segment,
+          tap: () => (mapping.awaiting_depopulate ? mappingDepopulate(stageIdx)
+                                                  : mappingAssign(stageIdx)),
+        };
+      });
     }
+  }
+
+  // The stage drawn as rows of dots. Shared by the mapping overlay and the remap pick screen:
+  // they are the SAME grid with different rules about what a dot means and what tapping one does,
+  // so the row/column/label maths lives here once instead of being copied into a second screen.
+  // `state(stageIdx)` returns { cls, text, arrow, tap } — the dot's modifier class (omit for a
+  // plain empty square), its label, whether to draw the strip-direction arrow, and what a tap
+  // should do (omit and the dot is not tappable).
+  function buildDotGrid(area, n, state) {
+    area.innerHTML = '';
+
+    // The arrow depends ONLY on the cell's position (edge col → outward ◀/▶, interior → vertical
+    // ▲ upper half / ▼ lower half & center), never on the flip. Mirrors the server's _strip_arrow.
+    function arrowFor(col, row, C, R) {
+      if (C >= 2 && col === 0) return '◀';
+      if (C >= 2 && col === C - 1) return '▶';
+      return row < (R - 1) / 2 ? '▲' : '▼';
+    }
+
+    function makeRow(startIdx, count, label, rowIdx, C, R) {
+      const row = document.createElement('div');
+      row.className = 'mapping-row';
+      const lbl = document.createElement('div');
+      lbl.className = 'mapping-row-label';
+      lbl.textContent = label;
+      row.appendChild(lbl);
+      for (let i = 0; i < count; i++) {
+        const stageIdx = startIdx + i;
+        const st = state(stageIdx) || {};
+        const dot = document.createElement('div');
+        dot.className = 'mapping-dot';
+        if (st.cls) dot.classList.add(st.cls);
+        // textContent wipes children, so it has to come before the arrow is appended.
+        if (st.text !== undefined && st.text !== null) dot.textContent = st.text;
+        if (st.arrow) {
+          const a = document.createElement('span');
+          a.className = 'mapping-arrow';
+          a.textContent = arrowFor(i, rowIdx, C, R);
+          dot.appendChild(a);
+        }
+        if (st.tap) {
+          dot.addEventListener('pointerdown', (e) => { e.preventDefault(); st.tap(); });
+        }
+        row.appendChild(dot);
+      }
+      area.appendChild(row);
+    }
+
+    if (_rowLayout >= 3) {
+      const C = gridColsFor(n, _rowLayout);
+      const slots = rowSlots(_rowLayout, _rowVariant);
+      for (let r = 0; r < _rowLayout; r++) {
+        const count = Math.min(C, n - r * C);
+        if (count > 0) makeRow(r * C, count, slots[r].label, r, C, _rowLayout);
+      }
+    } else if (_rowLayout === 1) {
+      makeRow(0, n, 'front', 0, n, 1);
+    } else {
+      const nBack = Math.floor(n / 2);
+      const nFront = n - nBack;
+      makeRow(0, nBack, 'back', 0, nBack, 2);
+      makeRow(nBack, nFront, 'front', 1, nFront, 2);
+    }
+  }
+
+  // ── Remap ─────────────────────────────────────────────────────────────
+  // Phase 1 ("pick") is #remap-overlay, below. Phase 2 ("place") is an ordinary mapping session
+  // the server seeded, so there is no phase-2 code here at all — applyMappingState takes it from
+  // there and every button in the mapping footer already does the right thing.
+  let _remapPhase = null;
+  let _lastRemapRenderKey = null;
+
+  function openRemap() { fetch('/remap/start', { method: 'POST' }).catch(() => {}); }
+  function remapCancel() { fetch('/remap/cancel', { method: 'POST' }).catch(() => {}); }
+  function remapPlace() { fetch('/remap/place', { method: 'POST' }).catch(() => {}); }
+
+  function remapToggle(stageIdx) {
+    fetch('/remap/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index: stageIdx }),
+    }).catch(() => {});
+  }
+
+  function applyRemapState(remap) {
+    _remapPhase = (remap && remap.active) ? remap.phase : null;
+    const overlay = document.getElementById('remap-overlay');
+    if (_remapPhase !== 'pick') {
+      overlay.classList.add('hidden');
+      _lastRemapRenderKey = null;
+      return;
+    }
+    overlay.classList.remove('hidden');
+
+    const sel = remap.selected || [];
+    const map = remap.map || [];
+    const queued = sel.length + (remap.new_count || 0);
+
+    document.getElementById('remap-instruction').textContent =
+      remap.scanning ? 'Searching…' : 'Tap the lights that are in the wrong place';
+    document.getElementById('remap-progress').textContent = remap.new_count > 0
+      ? `+${remap.new_count} new light${remap.new_count === 1 ? '' : 's'} found — `
+        + `${remap.new_count === 1 ? 'it gets' : 'they get'} placed too`
+      : '';
+
+    const btn = document.getElementById('remap-place-btn');
+    btn.textContent = queued ? `Place ${queued} light${queued === 1 ? '' : 's'}` : 'Place';
+    btn.disabled = queued === 0;
+
+    const key = `${sel.join(',')}/${map.map((x) => (x ? 1 : 0)).join('')}`;
+    if (key === _lastRemapRenderKey) return;
+    _lastRemapRenderKey = key;
+    const selSet = new Set(sel);
+    buildDotGrid(document.getElementById('remap-stage-area'), map.length, (i) => {
+      if (!map[i]) return {};                              // empty square — nothing to pull
+      if (selSet.has(i)) return { cls: 'pulled', text: i + 1, tap: () => remapToggle(i) };
+      return { cls: 'available', text: i + 1, tap: () => remapToggle(i) };
+    });
   }
 
   function mappingAssign(stageIdx) {

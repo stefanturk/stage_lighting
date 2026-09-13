@@ -240,6 +240,7 @@ check("the queue is exactly the new lights", e._mapping_ips == ["NEW1", "NEW2"],
 
 print("\n=== Place: the rest of the rig is protected, the holes are open ===")
 e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
+e._mapping_error = "no_lights"        # the scan found nothing; the remap must not care
 e.start_remap()
 e.toggle_remap_position(1)
 e.toggle_remap_position(3)
@@ -254,6 +255,12 @@ check("nothing is marked unusable — freed AND always-empty slots are targets",
 check("the grid stayed the size of the stage", e._mapping_grid_size == 6,
       "grid=%d" % e._mapping_grid_size)
 check("the stage went dark for the identify chase", "off" in e.scenes, "scenes=%s" % e.scenes)
+# A remap does not need the scan to have succeeded — the lights are already known. But a scan that
+# came back empty leaves _mapping_error set, and the mapping overlay reads that BEFORE it draws the
+# placement grid: the operator lands on "No lights found" over an empty stage with the identify
+# chase running underneath. Seen for real on the sim, which has no discoverable Govee devices.
+check("a failed scan does not poison the placement screen", e._mapping_error is None,
+      "error=%s" % e._mapping_error)
 check("the first pulled light is being chased", e.lit == [0], "lit=%s" % e.lit)
 check("a pulled strip kept the direction it already had", e._mapping_dirs.get(0) == -1,
       "dirs=%s" % e._mapping_dirs)

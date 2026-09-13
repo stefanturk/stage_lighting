@@ -17732,6 +17732,12 @@ class SceneEngine:
         self._remap_prev_scene = self.current
         self._remap_prev_color = tuple(self.staged_color)
         # --- Everything below is ordinary mapping state, seeded rather than collected.
+        # A remap does not depend on the scan succeeding: the lights being placed are either
+        # already on the map or were found by it. But a scan that came back empty leaves
+        # _mapping_error = "no_lights" behind, and the mapping overlay checks that BEFORE it draws
+        # the placement grid — so the operator would reach the place phase and be told "No lights
+        # found" over an empty stage, with the chase running underneath.
+        self._mapping_error = None
         self._mapping_ips = queue
         self._mapping_old_map = list(self.light_map)
         # The slots you did NOT pull. _mapping_assigned_positions is already the thing that makes
@@ -17808,6 +17814,7 @@ class SceneEngine:
         self._mapping_current = 0
         self._mapping_current_seg = 1
         self._mapping_ips = list(self._remap_scan_ips)   # the queue goes back to being the scan
+        self._mapping_error = None
         self._remap_retained = None
         self._remap_phase = "pick"
         if not keep_selection:
