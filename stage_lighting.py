@@ -8204,6 +8204,13 @@ class SceneEngine:
         # The gap between flashes (stride x beat) captured when a rise is armed, so the matching
         # fall spans the same interval — see _fire_pulse_soft. None until the first armed rise.
         self._pulse_flash_span_s = None
+        # True from the moment a flash CYCLE begins (a pre-rise is armed, or a flash fires for a
+        # style with no pre-rise) until its final trough restore lands. The rise->fall seam in
+        # soft/medium sits INSIDE one open cycle, so there is no gap for a deferred change to slip
+        # through. Everything that used to change the envelope mid-flight now waits on this being
+        # False — see _pulse_cycle_begin, and the user report in _pulse_cycle_end.
+        self._pulse_cycle_open = False
+        self._pulse_cycle_t0 = 0.0    # liveness stamp, refreshed on every begin — see the watchdog
         # "reverse" style's build-up runs during the WHOLE gap leading up to the beat it's armed
         # for (so the peak lands exactly ON that beat, not after it — mirror of soft's rise, but
         # spanning virtually the whole gap instead of a short pre-rise window), claiming
@@ -11457,7 +11464,38 @@ class SceneEngine:
         self.pulse_enabled = True
 
     def stop_pulse(self):
+        """Switch Beat Light off — but never mid-flash.
+
+        Reported 2026-09-13: "when confidence is lost on the beat, the beat light seems to
+        immediately cut out, which can cause a sharp brightness change... lets make sure to only
+        stop doing the pulse at the bottom of the pulse, when the brightness is the lowest. Same
+        for if the user disables beat light."
+
+        Clearing the flag is enough to stop any NEW cycle being armed (it is half of `firing` in
+        _beat_pulse_loop). A cycle already in flight is left alone to run down to the trough on
+        its own, and _pulse_cycle_end then calls _pulse_stop_now for us. The cost is latency: on
+        Two Bars at 120bpm a press can take up to ~4s to land. That is the deliberate trade —
+        "always finish the whole cycle", chosen over a quick ease-out."""
         self.pulse_enabled = False
+        if self._pulse_cycle_open:
+            return
+        self._pulse_stop_now()
+
+    def _pulse_cycle_begin(self):
+        """A flash cycle is starting (or continuing into its next half)."""
+        self._pulse_cycle_open = True
+        # Refreshed on every begin, not just the first: with flashes running back to back the
+        # watchdog below must measure "time since the last sign of life", not "time since the
+        # first flash of the night".
+        self._pulse_cycle_t0 = time.monotonic()
+
+    def _pulse_cycle_end(self):
+        """The envelope has reached the trough. Anything that was waiting for it lands now."""
+        self._pulse_cycle_open = False
+        if not self.pulse_enabled:
+            self._pulse_stop_now()
+
+    def _pulse_stop_now(self):
         # Strips: drop anything still in flight on the lag queue and restore with NO lag —
         # going off should be instant everywhere, and a pending step must not re-flash after.
         self._clear_strip_pulse_queue()
@@ -11825,6 +11863,9 @@ class SceneEngine:
         else:
             self._pulse_gen += 1
             my_gen = self._pulse_gen
+        # Idempotent: soft/med's pre-rise already opened this one. hard has no pre-rise, so this
+        # is where its cycle starts.
+        self._pulse_cycle_begin()
 
         if self.pulse_style == "hard":
             self._fire_pulse_hard(my_gen)
@@ -11843,28 +11884,34 @@ class SceneEngine:
         bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
 
         def _flash():
-            # Every edge is `final` (forced), strips included (see _set_pulse_blend's force=):
-            # a strobe edge that waits out a rate cap or a flush tick wouldn't read as an
-            # instant hit, and 2 full bursts per beat is the load hard mode has always produced
-            # and the hardware demonstrably tolerates.
-            self._set_pulse_cap(None)
-            # Confidence-scaled peak (see _pulse_depth). The cap stays None — a shallow flash still
-            # travels toward the same UNCAPPED peak, it just doesn't go all the way there.
-            self._set_pulse_blend(1.0 - self._pulse_depth(), force=True)
-            if self.real is not None:
-                self.real.pulse_reassert(final=True)
-            time.sleep(self.PULSE_HARD_HOLD_S)
-            if my_gen != self._pulse_gen:
-                return   # superseded by the next beat — let it own pulse_blend/pulse_cap
-            self._set_pulse_cap(5.0, bulbs=False)          # strips release first...
-            self._set_pulse_blend(1.0, bulbs=False, force=True)
-            time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
-            if my_gen != self._pulse_gen:
-                return
-            self._set_pulse_blend(1.0, strips=False)       # ...bulbs (and the UI) hold longer
-            self._set_pulse_cap(5.0, strips=False)
-            if self.real is not None:
-                self.real.pulse_reassert(final=True)
+            try:
+                # Every edge is `final` (forced), strips included (see _set_pulse_blend's force=):
+                # a strobe edge that waits out a rate cap or a flush tick wouldn't read as an
+                # instant hit, and 2 full bursts per beat is the load hard mode has always produced
+                # and the hardware demonstrably tolerates.
+                self._set_pulse_cap(None)
+                # Confidence-scaled peak (see _pulse_depth). The cap stays None — a shallow flash
+                # still travels toward the same UNCAPPED peak, it just doesn't go all the way.
+                self._set_pulse_blend(1.0 - self._pulse_depth(), force=True)
+                if self.real is not None:
+                    self.real.pulse_reassert(final=True)
+                time.sleep(self.PULSE_HARD_HOLD_S)
+                if my_gen != self._pulse_gen:
+                    return   # superseded by the next beat — let it own pulse_blend/pulse_cap
+                self._set_pulse_cap(5.0, bulbs=False)          # strips release first...
+                self._set_pulse_blend(1.0, bulbs=False, force=True)
+                time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
+                if my_gen != self._pulse_gen:
+                    return
+                self._set_pulse_blend(1.0, strips=False)       # ...bulbs (and the UI) hold longer
+                self._set_pulse_cap(5.0, strips=False)
+                if self.real is not None:
+                    self.real.pulse_reassert(final=True)
+            finally:
+                # The trough. `finally` so an exception can never wedge _pulse_cycle_open True and
+                # leave Beat Light unable to switch off — see _fire_pulse_decay for the full note.
+                if my_gen == self._pulse_gen:
+                    self._pulse_cycle_end()
         threading.Thread(target=_flash, daemon=True).start()
 
     def _pulse_rise_s(self, span_s):
@@ -11897,6 +11944,9 @@ class SceneEngine:
         my_gen = self._pulse_gen
         self._pulse_soft_rise_gen = my_gen
         self._pulse_soft_rise_bi = bi
+        # The cycle starts HERE for soft/med, not at the beat: arming the rise is the commitment,
+        # and _beat_pulse_loop honours it by firing the fall even if the gate has since closed.
+        self._pulse_cycle_begin()
 
         depth = (self.PULSE_SOFT_RISE_DEPTH if self.pulse_style == "soft"
                  else self.PULSE_MED_RISE_DEPTH)
@@ -11917,14 +11967,6 @@ class SceneEngine:
                 wait = t0 + delay - time.time()
                 if wait > 0:
                     time.sleep(wait)
-                if not self.pulse_enabled:
-                    self._clear_strip_pulse_queue()
-                    self._strip_pulse_now(blend=1.0)
-                    self._set_pulse_blend(1.0, strips=False)
-                    if self.real is not None:
-                        self.real.pulse_reassert(final=True)
-                    self.strips.pulse_reassert(final=True)
-                    return
                 if my_gen != self._pulse_gen:
                     return   # superseded — the beat's own peak call (or a later rise) owns it now
                 self._set_pulse_blend(blend)   # unforced — same dirty-check/rate-cap convention
@@ -11970,29 +12012,30 @@ class SceneEngine:
                  1.0 - d * (1.0 - i / (n - 1)) ** exponent) for i in range(n)]
 
         def _ramp():
-            t0 = time.time()
-            for k, (delay, blend) in enumerate(ramp):
-                wait = t0 + delay - time.time()
-                if wait > 0:
-                    time.sleep(wait)
-                if not self.pulse_enabled:
-                    self._clear_strip_pulse_queue()
-                    self._strip_pulse_now(blend=1.0)   # instant on the way out, no lag
-                    self._set_pulse_blend(1.0, strips=False)
+            try:
+                t0 = time.time()
+                for k, (delay, blend) in enumerate(ramp):
+                    wait = t0 + delay - time.time()
+                    if wait > 0:
+                        time.sleep(wait)
+                    if my_gen != self._pulse_gen:
+                        return   # superseded by the next beat's ramp — let it own pulse_blend
+                    final = k == n - 1   # last step: force the true-color restore onto the wire
+                    # The strips' forced restore rides the lag queue (force=) rather than firing
+                    # here — a direct reassert would land a full delay-line before the blend it's
+                    # meant to carry.
+                    self._set_pulse_blend(blend, force=final)
                     if self.real is not None:
-                        self.real.pulse_reassert(final=True)
-                    self.strips.pulse_reassert(final=True)
-                    return
-                if my_gen != self._pulse_gen:
-                    return   # superseded by the next beat's ramp — let it own pulse_blend
-                final = k == n - 1   # last step: force the true-color restore onto the wire
-                # The strips' forced restore rides the lag queue (force=) rather than firing
-                # here — a direct reassert would land a full delay-line before the blend it's
-                # meant to carry.
-                self._set_pulse_blend(blend, force=final)
-                if self.real is not None:
-                    self.real.pulse_reassert(final=final)
-                # VirtualDriver needs no reassert — .state() applies pulse_blend live at read time.
+                        self.real.pulse_reassert(final=final)
+                    # VirtualDriver needs no reassert — .state() applies pulse_blend live at read.
+            finally:
+                # This ramp ends at the trough, so it is the cycle's natural close. `finally`
+                # rather than a plain call at the end: an exception here would otherwise wedge
+                # _pulse_cycle_open True forever and Beat Light could never be switched off again
+                # — a worse failure than the one being fixed. Skipped when superseded, because the
+                # newer ramp owns the cycle now.
+                if my_gen == self._pulse_gen:
+                    self._pulse_cycle_end()
         threading.Thread(target=_ramp, daemon=True).start()
 
     def _fire_pulse_reverse_build(self, bi, time_to_next):
@@ -12012,6 +12055,8 @@ class SceneEngine:
         my_gen = self._pulse_gen
         self._pulse_reverse_build_gen = my_gen
         self._pulse_reverse_build_bi = bi
+        # Reverse's cycle spans build -> release, so it opens here and closes in the release.
+        self._pulse_cycle_begin()
 
         rise_s = max(self.PULSE_DECAY_MIN_S, time_to_next * self.PULSE_REVERSE_RISE_FRACTION)
         # Pull the peak's landing time earlier by a flat PULSE_REVERSE_LEAD_S (see its own comment)
@@ -12030,15 +12075,6 @@ class SceneEngine:
                 wait = t0 + delay - time.time()
                 if wait > 0:
                     time.sleep(wait)
-                if not self.pulse_enabled:
-                    self._clear_strip_pulse_queue()
-                    self._strip_pulse_now(blend=1.0, cap=5.0)
-                    self._set_pulse_blend(1.0, strips=False)
-                    self._set_pulse_cap(5.0, strips=False)
-                    if self.real is not None:
-                        self.real.pulse_reassert(final=True)
-                    self.strips.pulse_reassert(final=True)
-                    return
                 if my_gen != self._pulse_gen:
                     return
                 final = k == n - 1   # last step reaches the peak (blend 1.0-d) and forces it out
@@ -12061,6 +12097,7 @@ class SceneEngine:
         to an ordinary hard flash instead, since there's no time left to build one now."""
         if self._pulse_reverse_build_bi != bi:
             self._pulse_gen += 1
+            self._pulse_cycle_begin()   # no build ran, so this hard flash is the whole cycle
             self._fire_pulse_hard(self._pulse_gen)
             return
         my_gen = self._pulse_reverse_build_gen
@@ -12069,18 +12106,24 @@ class SceneEngine:
         bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
 
         def _release():
-            time.sleep(self.PULSE_HARD_HOLD_S)
-            if my_gen != self._pulse_gen:
-                return
-            self._set_pulse_cap(5.0, bulbs=False)
-            self._set_pulse_blend(1.0, bulbs=False, force=True)
-            time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
-            if my_gen != self._pulse_gen:
-                return
-            self._set_pulse_blend(1.0, strips=False)
-            self._set_pulse_cap(5.0, strips=False)
-            if self.real is not None:
-                self.real.pulse_reassert(final=True)
+            try:
+                time.sleep(self.PULSE_HARD_HOLD_S)
+                if my_gen != self._pulse_gen:
+                    return
+                self._set_pulse_cap(5.0, bulbs=False)
+                self._set_pulse_blend(1.0, bulbs=False, force=True)
+                time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
+                if my_gen != self._pulse_gen:
+                    return
+                self._set_pulse_blend(1.0, strips=False)
+                self._set_pulse_cap(5.0, strips=False)
+                if self.real is not None:
+                    self.real.pulse_reassert(final=True)
+            finally:
+                # The trough. `finally` so an exception can never wedge _pulse_cycle_open True and
+                # leave Beat Light unable to switch off — see _fire_pulse_decay for the full note.
+                if my_gen == self._pulse_gen:
+                    self._pulse_cycle_end()
         threading.Thread(target=_release, daemon=True).start()
 
     def _pulse_stride(self, audio_active):
@@ -12385,7 +12428,16 @@ class SceneEngine:
                     span_s = stride * beat_s          # the real gap between flashes
                     time_to_nb = ((nb - bi - 1) * beat_s
                                   + (1.0 - self._beat_frac(beat_s)) * beat_s)
-                    if nb != soft_rise_armed_bi and time_to_nb <= self._pulse_rise_s(span_s):
+                    rise_s = self._pulse_rise_s(span_s)
+                    # Only arm at the LEADING EDGE of the rise window, never partway through it.
+                    # In steady state the 0.02s tick always catches the edge, so this changes
+                    # nothing; what it rejects is joining midway, which is what happens when Beat
+                    # Light is switched on mid-gap (Soft would get a 20ms rise instead of a 2s
+                    # one — a compressed half-cycle) or when the stride shifts under us. Costs one
+                    # extra flash of delay before the first cycle, and buys "start at the bottom".
+                    edge_tol = max(0.03, 0.25 * rise_s)
+                    if (nb != soft_rise_armed_bi and time_to_nb <= rise_s
+                            and rise_s - time_to_nb <= edge_tol):
                         soft_rise_armed_bi = nb
                         self._pulse_flash_span_s = span_s   # the fall reuses this, see _fire_pulse_soft
                         self._fire_pulse_pre_rise(nb, time_to_nb)
@@ -12401,6 +12453,20 @@ class SceneEngine:
                 if time_to_target <= self.PULSE_REVERSE_LEAD_S:
                     reverse_release_armed_bi = reverse_build_armed_bi
                     self._fire_pulse_reverse_release(reverse_build_armed_bi)
+
+            # Watchdog on the cycle flag. Every ramp thread clears it in a `finally`, so this
+            # only fires if a thread died between that and its trough restore, or if a fall was
+            # never scheduled at all. It matters because a stuck-open flag means Beat Light can
+            # never be switched off and a style change can never land — strictly worse than the
+            # bug the flag exists to fix. The limit is generous: a real cycle is at most one flash
+            # span long, and _pulse_cycle_begin re-stamps on every half.
+            if self._pulse_cycle_open:
+                _span = self._pulse_flash_span_s or (4.0 * beat_s)
+                if time.monotonic() - self._pulse_cycle_t0 > 2.0 * _span + 1.0:
+                    _crash_log("BEAT-LIGHT cycle stuck open — forcing the trough restore")
+                    self._pulse_cycle_open = False
+                    self._pulse_gen += 1        # orphan any ramp still holding the old token
+                    self._pulse_stop_now()
 
             if bi != last_beat:
                 last_beat = bi
@@ -12462,7 +12528,24 @@ class SceneEngine:
                                 reverse_build_armed_bi = nb
                                 time_to_next = (nb - bi - self._beat_frac(beat_s)) * beat_s
                                 self._fire_pulse_reverse_build(nb, time_to_next)
-                elif should_fire:
+                # For soft and med the ARMED PRE-RISE is the commitment, and it is the only
+                # thing that fires them — `should_fire` does not get a say either way:
+                #
+                #   * Armed but the gate has since closed (confidence lost, Auto Dim parked, a
+                #     scene change into PULSE_MUTE_SCENES): fire anyway. Otherwise the rise has
+                #     carried pulse_blend up to the peak and nothing ever brings it back down —
+                #     soft stranded at full brightness, med a quarter of the way up — until some
+                #     later flash happens to reclaim it. That stranding is what the user saw as
+                #     "immediately cuts out... a sharp brightness change": the light did not come
+                #     down at all, it sat bright and then jumped.
+                #   * Not armed but the gate is open (Beat Light switched on mid-gap, so the rise
+                #     window's leading edge was missed — see the arming block above): do NOT
+                #     fire. A soft flash with no rise behind it starts AT the peak, which is the
+                #     snap-on the whole style exists to avoid. Wait for the next clean window.
+                #
+                # hard and reverse have no pre-rise, so they are unchanged.
+                elif (bi == soft_rise_armed_bi if self.pulse_style in ("soft", "medium")
+                      else should_fire):
                     self._fire_pulse_flash(
                         bi if self.pulse_style in ("soft", "medium") else None)
             # Deadline-based pacing (see _strip_flush_loop's identical fix, same session, for the

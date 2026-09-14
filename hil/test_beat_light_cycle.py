@@ -61,6 +61,8 @@ class _Eng(object):
     _fire_pulse_decay = sl.SceneEngine._fire_pulse_decay
     _fire_pulse_pre_rise = sl.SceneEngine._fire_pulse_pre_rise
     _pulse_rise_s = sl.SceneEngine._pulse_rise_s
+    _pulse_cycle_begin = sl.SceneEngine._pulse_cycle_begin
+    _pulse_cycle_end = sl.SceneEngine._pulse_cycle_end
 
     def __init__(self, style="soft", depth=1.0):
         self.pulse_style = style
@@ -75,6 +77,9 @@ class _Eng(object):
         self._depth = depth
         self.writes = []            # (monotonic, blend, force)
         self.done = threading.Event()
+        self._pulse_cycle_open = False
+        self._pulse_cycle_t0 = 0.0
+        self.stopped = 0
 
     def _pulse_depth(self):
         return self._depth
@@ -93,6 +98,9 @@ class _Eng(object):
     def _strip_pulse_now(self, blend=None, cap=None, force=False):
         pass
 
+    def _pulse_stop_now(self):
+        self.stopped += 1
+
 
 def _run_decay(span_s, style="soft"):
     """Drive the real _fire_pulse_decay over `span_s` and wait for its forced final step."""
@@ -102,6 +110,171 @@ def _run_decay(span_s, style="soft"):
                         sl.SceneEngine.PULSE_SOFT_DECAY_EXPONENT, span_s=span_s)
     e.done.wait(span_s + 2.0)
     return e
+
+
+# ---------------------------------------------------------------------------------------------
+# The second half of this file drives the REAL _beat_pulse_loop. The loop is `while True:` with a
+# blanket `except Exception`, so it is driven the same way hil/test_map_quiet.py drives _auto_loop:
+# time.sleep is replaced with something that counts passes and finally raises. _Stop derives from
+# BaseException on purpose — an Exception would be swallowed by the loop's own handler and the
+# harness would spin forever.
+#
+# _beat_index/_beat_frac are scripted rather than real. They are collaborators that answer "where
+# are we on the grid", and scripting them is what makes a confidence drop at an exact beat
+# reproducible; the decision logic under test — which beat arms, which beat fires — is the real
+# loop's.
+
+
+class _Stop(BaseException):
+    pass
+
+
+class _AudioTempo(object):
+    def __init__(self):
+        self.locked = True
+        self.audible = True
+        self.confidence = 0.95
+        self.silent_for = 0.0
+        self.no_signal = False
+        self.snare_period = 1
+        self.snare_anchor_t = 0.0
+
+    def poll(self):
+        pass
+
+
+class _LoopEng(object):
+    """Enough SceneEngine to run the REAL _beat_pulse_loop for a scripted number of passes."""
+    for _n in dir(sl.SceneEngine):
+        if _n.startswith(("PULSE_", "AUTO_")):
+            locals()[_n] = getattr(sl.SceneEngine, _n)
+    del _n
+    PULSE_MUTE_SCENES = sl.SceneEngine.PULSE_MUTE_SCENES
+
+    _beat_pulse_loop = sl.SceneEngine._beat_pulse_loop
+    _pulse_stride = sl.SceneEngine._pulse_stride
+    _pulse_phase = sl.SceneEngine._pulse_phase
+    _pulse_rise_s = sl.SceneEngine._pulse_rise_s
+    _pulse_cycle_begin = sl.SceneEngine._pulse_cycle_begin
+    _pulse_cycle_end = sl.SceneEngine._pulse_cycle_end
+    stop_pulse = sl.SceneEngine.stop_pulse
+
+    def __init__(self, script, style="soft"):
+        self.script = script            # [(beat_index, beat_fraction), ...] one entry per pass
+        self.pass_i = 0
+        self.pulse_style = style
+        self.pulse_enabled = True
+        self.pulse_rate = 1
+        self.tempo_source = "audio"
+        self.tap = _Tap()
+        self.current = "disco"
+        self.audio_tempo = _AudioTempo()
+        self.phase_origin = 0.0
+        self.beat_latency = 0.0
+        self.real = None
+        self.strips = _Strips()
+        self.silence_fallback_enabled = False
+        self._pulse_fallback_active = False
+        self._pulse_fallback_scene = None
+        self._mapping_active = False
+        self._remap_active = False
+        self._dim_resumed_t = 0.0
+        self._manual_park_at = 0.0
+        self._auto_silent_active = False
+        self._auto_current_group = "SOLID"
+        self._auto_first_decision = True
+        self._auto_window_next_beat = 10 ** 9
+        self._auto_window_conf_sum = 0.0
+        self._auto_window_conf_n = 0
+        self._pulse_flash_on = False
+        self._pulse_firing = False
+        self._pulse_fire_seq = 0
+        self._pulse_fire_off = 0.0
+        self._pulse_gen = 0
+        self._pulse_soft_rise_gen = 0
+        self._pulse_soft_rise_bi = None
+        self._pulse_reverse_build_gen = 0
+        self._pulse_reverse_build_bi = None
+        self._pulse_flash_span_s = None
+        self._pulse_cycle_open = False
+        self._pulse_cycle_t0 = 0.0
+        # what the loop tried to do
+        self.armed = []          # (bi, time_to_next) each _fire_pulse_pre_rise call
+        self.fired = []          # bi passed to _fire_pulse_flash
+        self.stopped = 0         # _pulse_stop_now calls
+        self.dim_calls = []      # Auto Dim shares this loop; recorded, not refused
+
+    def _beat_index(self, beat_s):
+        return self.script[min(self.pass_i, len(self.script) - 1)][0]
+
+    def _beat_frac(self, beat_s):
+        return self.script[min(self.pass_i, len(self.script) - 1)][1]
+
+    def _fire_pulse_pre_rise(self, bi, time_to_next):
+        self.armed.append((bi, round(time_to_next, 4)))
+        self._pulse_soft_rise_bi = bi
+        self._pulse_cycle_begin()
+
+    def _fire_pulse_flash(self, bi=None):
+        self.fired.append(bi)
+
+    def _fire_pulse_reverse_build(self, bi, t):
+        pass
+
+    def _fire_pulse_reverse_release(self, bi):
+        pass
+
+    def _pulse_stop_now(self):
+        self.stopped += 1
+
+    # Auto Dim shares this loop. With silence_fallback_enabled False it calls
+    # _exit_pulse_fallback(resumed=False) on every tick as a no-op restore, so these record
+    # rather than refuse — a stub that refuses a call production makes every tick just turns the
+    # whole loop into one swallowed AssertionError, which is exactly what _errors below catches.
+    def _enter_pulse_fallback(self, *a, **k):
+        self.dim_calls.append("enter")
+
+    def _exit_pulse_fallback(self, *a, **k):
+        self.dim_calls.append("exit")
+
+
+def _run_loop(eng):
+    """Run the real loop for exactly len(eng.script) passes.
+
+    Returns (crash_log_lines, swallowed_errors). The second one matters more than it looks: the
+    loop wraps every tick in a blanket `except Exception` and reports it through _diag_record's
+    PULSE-ERR tag, NOT through _crash_log — so a gap in this harness's stubs shows up as a tick
+    that silently did nothing at all, with every check below quietly passing for the wrong
+    reason. That happened while writing this file. Both are captured; the errors are asserted on.
+    """
+    import time as _t
+    real_sleep = _t.sleep
+    logged, errors = [], []
+    real_crash, real_diag = sl._crash_log, sl._diag_record
+
+    def _diag(tag, msg, **kw):
+        if tag == "PULSE-ERR":
+            errors.append(msg)
+
+    sl._crash_log = lambda line: logged.append(line)
+    sl._diag_record = _diag
+
+    def _counting_sleep(_s):
+        eng.pass_i += 1
+        if eng.pass_i >= len(eng.script):
+            raise _Stop()
+
+    _t.sleep = _counting_sleep
+    try:
+        try:
+            sl.SceneEngine._beat_pulse_loop(eng)
+        except _Stop:
+            pass
+    finally:
+        _t.sleep = real_sleep
+        sl._crash_log = real_crash
+        sl._diag_record = real_diag
+    return logged, errors
 
 
 def main():
@@ -139,6 +312,17 @@ def main():
             check("%s: too short for four steps at the cap, so the n>=4 floor wins" % label,
                   nominal < STEP_MIN, "%.4fs — pre-existing, unchanged by this fix" % nominal)
 
+    print("the real ramps open the cycle and close it at the trough")
+    # The loop harness further down stubs _fire_pulse_pre_rise, so without this nothing would
+    # pin that the REAL one opens a cycle — a mutation run is what surfaced that gap.
+    e = _Eng("soft")
+    e._fire_pulse_pre_rise(4, 0.30)
+    check("arming a real pre-rise opens the cycle", e._pulse_cycle_open is True)
+    check("...and stamps the liveness clock", e._pulse_cycle_t0 > 0.0)
+    e.done.wait(1.0)
+    check("a real decay leaves the cycle closed at the trough",
+          quarter._pulse_cycle_open is False and twobars._pulse_cycle_open is False)
+
     print("the ramp still starts at the peak and lands exactly on the scene colour")
     for label, e in (("quarter", quarter), ("two bars", twobars)):
         blends = [b for _, b, _ in e.writes]
@@ -162,6 +346,119 @@ def main():
     check("no ramp builder caps the step count any more",
           not any("PULSE_DECAY_STEPS" in ln for ln in code),
           "the old ceiling is gone from the code")
+
+    print("a committed cycle always gets its fall, even after the gate closes")
+    # stride 4 at beat_s 0.5 -> a 2.0s flash gap, so Soft's rise window is 2.0 * 0.45 = 0.9s.
+    # Pass 1 is too early to arm, pass 2 sits exactly on the window's leading edge, pass 3 is the
+    # beat the rise was armed for.
+    SCRIPT = [(1, 0.0), (2, 0.2), (4, 0.0)]
+
+    e = _LoopEng(SCRIPT)
+    logged, errors = _run_loop(e)
+    check("the loop swallowed nothing — every tick really ran", errors == [],
+          "a stub gap shows up here, not as a failing check below: %s" % (errors[:1],))
+    check("exactly one rise is armed across the three passes, on the window's edge",
+          e.armed == [(4, 0.9)],
+          "armed %s — pass 1 is 1.5s out, outside the 0.9s window" % (e.armed,))
+    check("pass 3 fires its fall", e.fired == [4], "fired %s" % (e.fired,))
+
+    e = _LoopEng(SCRIPT)
+    e.audio_tempo.confidence = 0.0          # the gate slams shut between the rise and the beat
+    logged, errors = _run_loop(e)
+    check("confidence lost mid-rise: the rise never armed, so nothing fires",
+          e.armed == [] and e.fired == [], "armed %s fired %s" % (e.armed, e.fired))
+
+    e = _LoopEng(SCRIPT)
+
+    def _drop_after_arming(bi, time_to_next, _e=e):
+        _e.armed.append((bi, round(time_to_next, 4)))
+        _e._pulse_soft_rise_bi = bi
+        _e._pulse_cycle_begin()
+        _e.audio_tempo.confidence = 0.0     # _pulse_stride now returns 0 — the gate has closed
+    e._fire_pulse_pre_rise = _drop_after_arming
+    _run_loop(e)
+    check("confidence lost AFTER the rise armed: the fall still runs", e.fired == [4],
+          "fired %s — without this the peak is stranded until some later flash reclaims it"
+          % (e.fired,))
+    check("...and the loop knows it is no longer firing", e._pulse_firing is False)
+
+    e = _LoopEng(SCRIPT)
+    e._fire_pulse_pre_rise = lambda bi, t, _e=e: (_e.armed.append((bi, t)),
+                                                  setattr(_e, "_pulse_soft_rise_bi", bi),
+                                                  _e._pulse_cycle_begin(),
+                                                  setattr(_e, "pulse_enabled", False))[0]
+    _run_loop(e)
+    check("Beat Light switched off mid-rise: the fall still runs to the trough",
+          e.fired == [4], "fired %s" % (e.fired,))
+
+    print("a rise is only joined at the leading edge of its window, never partway through")
+    e = _LoopEng([(1, 0.0), (3, 0.2), (4, 0.0)])   # pass 2 sits 0.4s out, deep inside the 0.9s
+    _run_loop(e)
+    check("mid-window, so no rise is armed", e.armed == [],
+          "armed %s — this is what stops a mid-gap switch-on giving Soft a 20ms rise"
+          % (e.armed,))
+    check("and with no rise behind it, the beat does not flash either", e.fired == [],
+          "fired %s — a soft flash with no rise starts AT the peak, which is the snap-on the "
+          "style exists to avoid. It waits for the next clean window." % (e.fired,))
+
+    e = _LoopEng([(1, 0.0), (3, 0.2), (4, 0.0)], style="hard")
+    _run_loop(e)
+    check("hard has no pre-rise, so it is unaffected and still fires on its beat",
+          e.fired == [None], "fired %s" % (e.fired,))
+
+    print("switching Beat Light off waits for the bottom of the flash")
+    e = _LoopEng(SCRIPT)
+    e._pulse_cycle_open = True
+    e.stop_pulse()
+    check("mid-cycle: the flag drops but the trough restore is deferred",
+          e.pulse_enabled is False and e.stopped == 0,
+          "stopped=%d — the in-flight ramp's own final step does it" % e.stopped)
+    e._pulse_cycle_end()
+    check("...and lands the moment the cycle closes", e.stopped == 1, "stopped=%d" % e.stopped)
+
+    e = _LoopEng(SCRIPT)
+    e._pulse_cycle_open = False
+    e.stop_pulse()
+    check("with no cycle open it still stops immediately, as it always did",
+          e.pulse_enabled is False and e.stopped == 1, "stopped=%d" % e.stopped)
+
+    e = _LoopEng(SCRIPT)
+    e._pulse_cycle_open = True
+    e._pulse_cycle_end()
+    check("closing a cycle while Beat Light is still ON stops nothing", e.stopped == 0)
+
+    print("a cycle that never closes is rescued, so the switch can never wedge")
+    # A script that never reaches a rise window, so nothing can legitimately re-open the cycle
+    # after the watchdog closes it.
+    STUCK = [(1, 0.0), (1, 0.0), (1, 0.0)]
+    e = _LoopEng(STUCK)
+    e._pulse_cycle_open = True
+    e._pulse_flash_span_s = 2.0
+    e._pulse_cycle_t0 = time.monotonic() - 100.0
+    gen_before = e._pulse_gen
+    logged, errors = _run_loop(e)
+    check("the stuck flag is forced closed", e._pulse_cycle_open is False)
+    check("the trough is restored", e.stopped >= 1, "stopped=%d" % e.stopped)
+    check("any ramp still holding the old token is orphaned", e._pulse_gen > gen_before,
+          "%d -> %d" % (gen_before, e._pulse_gen))
+    check("and it says so in the crash log", any("BEAT-LIGHT" in ln for ln in logged),
+          "%s" % (logged,))
+
+    e = _LoopEng(STUCK)
+    e._pulse_cycle_open = True
+    e._pulse_flash_span_s = 2.0
+    e._pulse_cycle_t0 = time.monotonic()          # healthy, just started
+    _run_loop(e)
+    check("a healthy in-flight cycle is left alone", e._pulse_cycle_open is True
+          and e.stopped == 0, "stopped=%d" % e.stopped)
+
+    print("no ramp snaps the envelope to true colour part-way any more")
+    src2 = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "stage_lighting.py")).read()
+    body = src2[src2.index("    def _fire_pulse_hard"):src2.index("    def _pulse_stride")]
+    check("the mid-ramp `if not self.pulse_enabled` bail is gone from every ramp",
+          "if not self.pulse_enabled:" not in body,
+          "that check WAS the snap — the ramps end at 1.0 by construction")
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
