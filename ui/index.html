@@ -1631,18 +1631,28 @@
     .mic-stage { display: flex; flex-direction: column; gap: 10px; align-items: center; margin-bottom: 16px; }
     .mic-row { display: flex; gap: 10px; align-items: center; }
     .mic-row-label { color: #555; font-size: 10px; letter-spacing: 1px; text-transform: lowercase; width: 74px; text-align: right; }
+    /* Shaped like the main stage map, and painted with the same live colours: a bulb is a
+       circle, a strip is a square. Picking a light off a grid of identical grey boxes meant
+       counting positions; picking it off the map means looking at the stage. */
     .mic-dot {
-      width: 44px; height: 44px; border-radius: 10px; border: 1px solid #444;
+      width: 44px; height: 44px; border-radius: 50%; border: 1px solid #444;
       background: #161616; color: #888; font-size: 12px; font-weight: 600;
       display: flex; align-items: center; justify-content: center;
       cursor: pointer; -webkit-tap-highlight-color: transparent; position: relative;
+      transition: background 120ms linear;
     }
-    .mic-dot.strip { border-radius: 6px; width: 58px; }
-    .mic-dot.on { border-color: #44e07a; background: #14241a; color: #dfe; box-shadow: 0 0 0 1px #44e07a inset; }
+    /* The number has to stay readable on top of whatever colour the light happens to be, which
+       includes white and yellow. */
+    .mic-dot.lit { color: #fff; text-shadow: 0 0 4px #000, 0 1px 2px #000; }
+    .mic-dot.strip { border-radius: 5px; width: 58px; }
+    /* Selection is an OUTLINE, not a border or a box-shadow: the background is live colour now,
+       and a ring drawn outside the shape reads over any of it. box-shadow is spent on nothing
+       here so the two cannot fight. */
+    .mic-dot.on { outline: 3px solid #44e07a; outline-offset: 1px; }
     /* A light already spoken for by a DIFFERENT singer. Still tappable -- two singers sharing a
        light is legitimate -- but it has to be visible, or you would assign it twice and wonder
        why it lights up for the wrong person. */
-    .mic-dot.other { border-color: #7a5a2a; color: #c9a; }
+    .mic-dot.other { outline: 3px solid #b8863a; outline-offset: 1px; }
     .mic-dot.empty { border-style: dashed; border-color: #2a2a2a; background: transparent; cursor: default; }
     .mic-panel-empty { color: #666; font-size: 12px; text-align: center; padding: 18px; }
     /* Inputs panel: one live bar per desk channel, assigned or not. The whole point is to make
@@ -3181,7 +3191,11 @@
     return Date.now() < (_cmdHeldUntil[field] || 0);
   }
 
+  // The frame the stage is showing right now, kept so the Mic Light picker can paint the same
+  // colours without a second poll or a second delay queue.
+  let _micStageLights = null;
   function applyLights(lights) {
+    _micStageLights = lights;
     if (lights.length !== numLights) {
       numLights = lights.length;
       buildStageMap(numLights);
@@ -4322,7 +4336,7 @@
       // means nothing for this channel, which is the whole bug this feature exists to fix.
       _updateLevelMeterBar(`mic${i}`, micLevelRaw[i] || 0, micThreshold[i] || 0);
     }
-    if (_inputsPanelOpen) _updateInputsPanel();
+    if (_inputsPanelOpen) { _updateInputsPanel(); _paintMicStage(); }
     if (_bpmPanelOpen) {
       _updateMeterGrid('bpm-grid', 'bpm', false);
       // The desk can appear while the panel is up; an empty picker would stay empty.
@@ -5324,6 +5338,9 @@
     return micSlots.some(sl => sl && sl.channel !== _micSel && (sl.lights || []).includes(dev));
   }
 
+  // Structure only. Rebuilt when the selection or the rig changes, never per frame -- the
+  // COLOURS are a separate pass (_paintMicStage) that runs off the poll, exactly like the main
+  // stage map's build/paint split.
   function _renderMicStage() {
     const stage = document.getElementById('mic-detail-stage');
     const rm = _micRigMap;
@@ -5346,12 +5363,48 @@
         if (d.kind === 'strip') cls.push('strip');
         if (sel.has(d.idx)) cls.push('on');
         else if (_micAssignedElsewhere(d.idx)) cls.push('other');
-        html += `<div class="${cls.join(' ')}" onclick="toggleMicLight(${d.idx})"
+        // Its own id prefix. buildStageMap() owns `light-<pos>` and a set of single-instance
+        // diff caches, so a second map on the page has to keep out of its way entirely.
+        html += `<div class="${cls.join(' ')}" id="micdot-${d.idx}" onclick="toggleMicLight(${d.idx})"
                       title="${d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
       }
       html += '</div>';
     }
     stage.innerHTML = html;
+    _micDotRGB = {};                         // structure changed, so every cell is dirty
+    _paintMicStage();
+  }
+
+  // Live colour for the picker, from the same /state the main map is drawn from. Diffed per
+  // cell like applyLights, because this runs at poll rate whenever the panel is open.
+  let _micDotRGB = {};
+  function _paintMicStage() {
+    const rm = _micRigMap;
+    if (!rm || !_inputsPanelOpen) return;
+    for (const d of (rm.devices || [])) {
+      const el = document.getElementById(`micdot-${d.idx}`);
+      if (!el) continue;
+      let bg = '', lit = false;
+      if (d.kind === 'strip' && (stripColors[d.idx] || []).length) {
+        // Show the rope as the rope: a few buckets across the square rather than one average,
+        // which is the difference between "this strip is doing something" and a mud colour.
+        const buckets = _bucketStripColors(stripColors[d.idx], 6) || [];
+        if (buckets.length) {
+          bg = `linear-gradient(90deg, ${buckets.map(c => `rgb(${c[0]},${c[1]},${c[2]})`).join(',')})`;
+          lit = buckets.some(c => c[0] || c[1] || c[2]);
+        }
+      } else {
+        const l = (_micStageLights || [])[d.idx];
+        if (l && l.on && (l.r || l.g || l.b)) {
+          bg = `rgb(${l.r},${l.g},${l.b})`;
+          lit = true;
+        }
+      }
+      if (_micDotRGB[d.idx] === bg) continue;
+      _micDotRGB[d.idx] = bg;
+      el.style.background = bg;
+      el.classList.toggle('lit', lit);
+    }
   }
 
   async function toggleMicLight(dev) {

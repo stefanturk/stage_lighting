@@ -54,6 +54,20 @@ def _ui_js():
     return "\n".join(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S))
 
 
+def _strip_js_comments(src):
+    """Line and block comments out. Every check in this file that greps code must run through
+    here first: the comments in ui/index.html deliberately quote the wrong way of doing things,
+    so a check that reads them proves the opposite of what it claims."""
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    return "\n".join(re.sub(r"//.*$", "", ln) for ln in src.splitlines())
+
+
+def html_css():
+    html = open(os.path.join(ROOT, "ui", "index.html"), encoding="utf-8").read()
+    css = "\n".join(re.findall(r"<style[^>]*>(.*?)</style>", html, re.S))
+    return re.sub(r"/\*.*?\*/", "", css, flags=re.S)      # never match our own prose
+
+
 def _grab(js, name):
     """Pull one top-level `function name(...) { ... }` out by brace matching."""
     m = re.search(r"(?:async\s+)?function\s+%s\s*\(" % re.escape(name), js)
@@ -102,6 +116,37 @@ def browser_checks():
         check("...it is disabled only when no slot can be had (_micCanEdit)",
               "disabled = !_micCanEdit()" in det)
         check("the same is true of the enable button", det.count("!_micCanEdit()") >= 2)
+
+    print("the light picker draws the real stage, without colliding with it")
+    stage = _grab(js, "_renderMicStage")
+    paint = _grab(js, "_paintMicStage")
+    check("_renderMicStage() builds structure only", stage is not None)
+    check("_paintMicStage() exists as a separate colour pass", paint is not None)
+    if stage:
+        # CODE only. The comment inside _renderMicStage explains what it must not do, naming
+        # buildStageMap and the light-<pos> ids in as many words -- a check that read the prose
+        # would fail on a correct implementation and pass on a wrong one with no comment.
+        code = _strip_js_comments(stage)
+        # buildStageMap() is hard-wired to #stage-map, writes ids light-<pos> and mutates
+        # single-instance diff caches (_lastRGB, stripGridEls). A second map that reused either
+        # the function or the id space would fight the real one on every frame.
+        check("the picker does not call buildStageMap", "buildStageMap" not in code)
+        check("...and uses its own id prefix", "micdot-" in code and "`light-" not in code)
+    if paint:
+        check("strips are painted from the shared _bucketStripColors helper",
+              "_bucketStripColors" in paint)
+        check("...and bulbs from the frame the stage is currently showing",
+              "_micStageLights" in paint)
+        check("cells are diffed, not rewritten every poll", "_micDotRGB" in paint)
+    check("the picker repaints off the existing poll, not a timer of its own",
+          "_paintMicStage()" in js and "setInterval(_paintMicStage" not in js)
+    # The rings have to be outlines: the background is live colour now, so a border or a
+    # box-shadow ring would be fighting whatever the light happens to be doing.
+    css = html_css()
+    for name, cls in (("this channel", "on"), ("another channel", "other")):
+        rule = re.search(r"\.mic-dot\.%s\s*\{([^}]*)\}" % cls, css)
+        check("the %s ring is drawn as an outline" % name,
+              rule is not None and "outline:" in rule.group(1), rule and rule.group(1).strip())
 
     node = subprocess.call(["which", "node"], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL) == 0
