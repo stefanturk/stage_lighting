@@ -1243,6 +1243,18 @@
       max-height: 80vh;
       overflow-y: auto;
     }
+    /* The mic/BPM panels are ~3x the stock 440px. At 440 the 30 channel meters had to stack
+       5 across and 6 down, and the stage-map picker could not show a rig wider than five
+       columns at all. Wide gives the meters one row per ten channels and the picker room to
+       be an actual map. Collapses back to one column on a phone/portrait iPad. */
+    .device-filter-inner.wide-panel { width: min(1100px, 94vw); }
+    .wide-panel .inputs-grid { grid-template-columns: repeat(10, 1fr); }
+    .mic-detail-cols { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 22px;
+                       align-items: start; }
+    @media (max-width: 760px) {
+      .wide-panel .inputs-grid { grid-template-columns: repeat(5, 1fr); }
+      .mic-detail-cols { grid-template-columns: 1fr; }
+    }
     .device-filter-inner h3 {
       margin: 0 0 4px;
       font-size: 11px;
@@ -1643,7 +1655,6 @@
     }
     .input-cell-head { display: flex; justify-content: space-between; align-items: baseline; }
     .input-cell-ch { font-size: 11px; font-weight: 600; color: #888; }
-    .input-cell-val { font-size: 9px; color: #555; font-variant-numeric: tabular-nums; }
     .input-cell-bar { width: 100%; height: 4px; border-radius: 2px; background: #242424; overflow: hidden; }
     .input-cell-bar i { display: block; height: 100%; width: 0%; background: #4a4a4a; transition: width 80ms linear; }
     /* A channel that is doing a job is named, so you can tell "nothing is patched here" from
@@ -1654,7 +1665,6 @@
     .input-cell.assigned .input-cell-ch { color: #9cc; }
     .input-cell-role { font-size: 8px; letter-spacing: 0.5px; text-transform: uppercase; color: #6a8; height: 9px; overflow: hidden; }
     .input-cell.hot .input-cell-bar i { background: #44e07a; }
-    .input-cell.hot .input-cell-val { color: #8c8; }
     .input-cell { cursor: pointer; }
     /* Selected channel. A thick ring rather than a colour swap, so it still reads as selected
        while the cell is also "assigned" and/or "hot" -- all three can be true at once. */
@@ -1682,13 +1692,6 @@
                      font-variant-numeric: tabular-nums; margin-bottom: 10px; }
     .mic-tune-nums b { color: #e0a944; font-weight: 600; }
     .mic-thresh-slider { width: 100%; margin: 0 0 14px; accent-color: #e0a944; }
-    .mic-toggles { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;
-                   font-size: 11px; color: #999; }
-    .mic-toggles button {
-      background: #1a1a1a; border: 1px solid #333; color: #999; border-radius: 6px;
-      padding: 5px 12px; font-size: 11px; cursor: pointer;
-    }
-    .mic-toggles button.on { border-color: #44e07a; color: #dfe; background: #14241a; }
     .mic-detail-actions { display: flex; gap: 8px; align-items: center; }
     /* Armed is the normal state, so it is the quiet one. OFF is what needs to be obvious at a
        glance during a set — a slot you forgot to re-arm looks exactly like a broken light. */
@@ -2348,35 +2351,40 @@
        pickers used to live here too; they moved to their own BPM Detect panel 2026-09-13 so that
        one screen does one job. Both panels share the meter grid component below. -->
   <div id="inputs-panel-modal" class="device-filter-modal hidden">
-    <div class="device-filter-inner">
+    <div class="device-filter-inner wide-panel">
       <h3>Mic Light</h3>
       <p class="device-filter-hint">Live peak level on every input the desk is sending, whether or not it is assigned to anything. Sing into a channel and watch which bar moves — that is the channel to tap.</p>
       <div id="inputs-grid" class="inputs-grid"></div>
       <!-- Mic Lights. Tapping a channel above opens this for that channel; everything about it
-           is then on one screen, next to the meter that tells you whether the number is right. -->
-      <div class="mic-toggles">
-        <span>Mic Lights</span>
-        <button id="mic-on-btn" onclick="toggleMicLights()">on</button>
-        <span class="inputs-assign-note" id="mic-note"></span>
-      </div>
+           is then on one screen, next to the meter that tells you whether the number is right.
+           The on/off switch that used to sit here was removed 2026-09-13: it POSTed the same
+           {on:…} as the main page's mic light toggle, and two switches for one flag is two
+           places for it to look wrong. #mic-note stays — it reports applied-live vs saved. -->
+      <div class="mic-toggles"><span class="inputs-assign-note" id="mic-note"></span></div>
       <div id="mic-detail" class="mic-detail" hidden>
         <div class="mic-detail-head">
           <b id="mic-detail-ch">Channel</b><span id="mic-detail-slot"></span>
         </div>
         <p class="mic-detail-hint">Make the noise you want this light to react to and watch the bar. Drag the line to just under where the bar peaks.</p>
-        <div class="mic-tune"><i id="mic-tune-fill"></i><u id="mic-tune-tick"></u></div>
-        <div class="mic-tune-nums"><span id="mic-tune-now">now 0</span><b id="mic-tune-thresh">threshold 50</b></div>
-        <input type="range" class="mic-thresh-slider" id="mic-thresh-slider" min="0" max="100" value="0"
-               oninput="onMicThreshInput()" onchange="applyMicSlots()">
-        <div id="mic-detail-stage" class="mic-stage"></div>
-        <div class="mic-detail-actions">
-          <!-- Switching a slot OFF keeps its mapping and its threshold exactly as they are; it
-               just stops owning any lights. That is the "this band has no second singer
-               tonight" case — turning it back on next week is one tap, not a remap. -->
-          <button id="mic-slot-enable" class="mic-slot-enable"
-                  onclick="toggleMicSlotEnabled()"
-                  title="Keep this channel's lights and threshold, but stop it firing">on</button>
-          <button onclick="clearMicSlot()">Clear this channel</button>
+        <div class="mic-detail-cols">
+          <div class="mic-detail-tune">
+            <div class="mic-tune"><i id="mic-tune-fill"></i><u id="mic-tune-tick"></u></div>
+            <div class="mic-tune-nums"><span id="mic-tune-now">now 0</span><b id="mic-tune-thresh">threshold 50</b></div>
+            <input type="range" class="mic-thresh-slider" id="mic-thresh-slider" min="0" max="100" value="0"
+                   oninput="onMicThreshInput()" onchange="applyMicSlots()">
+            <!-- Directly under the slider, on request 2026-09-13: these two act on the channel
+                 the slider is tuning, and they used to sit below the whole light picker. -->
+            <div class="mic-detail-actions">
+              <!-- Switching a slot OFF keeps its mapping and its threshold exactly as they are;
+                   it just stops owning any lights. That is the "this band has no second singer
+                   tonight" case — turning it back on next week is one tap, not a remap. -->
+              <button id="mic-slot-enable" class="mic-slot-enable"
+                      onclick="toggleMicSlotEnabled()"
+                      title="Keep this channel's lights and threshold, but stop it firing">Enabled</button>
+              <button onclick="clearMicSlot()">Clear this channel</button>
+            </div>
+          </div>
+          <div id="mic-detail-stage" class="mic-stage"></div>
         </div>
       </div>
       <div class="device-filter-actions">
@@ -2391,7 +2399,7 @@
        The meters are here for the same reason they were there: you pick the channel whose bar
        moves, instead of typing a number into a config file and restarting to find out. -->
   <div id="bpm-panel-modal" class="device-filter-modal hidden">
-    <div class="device-filter-inner">
+    <div class="device-filter-inner wide-panel">
       <h3>BPM Detect</h3>
       <p class="device-filter-hint">Which channels the beat detector listens to. Hit the kick and watch which bar moves — that is the kick channel.</p>
       <div id="bpm-grid" class="inputs-grid"></div>
@@ -5066,7 +5074,6 @@
     _setMicTuning(true);
     _buildInputsPanel();
     _updateInputsPanel();
-    _renderMicToggles();
     // The stage map and the slot list are fetched once per open rather than tracked on every
     // poll: the map does not change while the panel is up, and the slots are about to be
     // edited locally.
@@ -5075,7 +5082,7 @@
       _micRigMap = st.rig_map || null;
       micSlots = JSON.parse(JSON.stringify(st.mic_lights_cfg || []));
       micLightEnabled = st.mic_light_enabled ?? micLightEnabled;
-      _renderMicToggles();
+      _updateMicLightSwitch();     // the only switch for this flag now lives on the main page
       _buildInputsPanel();
       _renderMicDetail();
     } catch (e) { /* the meters still work; only assignment needs the map */ }
@@ -5125,8 +5132,7 @@
       const tap = tappable ? ` onclick="selectInputChannel(${ch})" title="Tap to give this channel a mic light"` : '';
       html += `<div class="input-cell${roles[ch] ? ' assigned' : ''}${sel}${tappable ? '' : ' inert'}"`
            +  ` id="${prefix}-cell-${ch}"${tap}>`
-           +  `<div class="input-cell-head"><span class="input-cell-ch">${ch}</span>`
-           +  `<span class="input-cell-val" id="${prefix}-val-${ch}">0</span></div>`
+           +  `<div class="input-cell-head"><span class="input-cell-ch">${ch}</span></div>`
            +  `<div class="input-cell-bar"><i id="${prefix}-bar-${ch}"></i></div>`
            +  `<div class="input-cell-role">${roles[ch] || ''}</div></div>`;
     }
@@ -5144,7 +5150,6 @@
       const bar = document.getElementById(`${prefix}-bar-${ch}`);
       if (!bar) continue;
       bar.style.width = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
-      document.getElementById(`${prefix}-val-${ch}`).textContent = Math.round(raw);
       // "Hot" is deliberately a low bar, not a gate: the question this panel answers is
       // "is ANYTHING arriving here", and a mic at low desk gain reads in the tens.
       const cell = document.getElementById(`${prefix}-cell-${ch}`);
@@ -5323,18 +5328,6 @@
   }
 
   function _micNote(t) { document.getElementById('mic-note').textContent = t; }
-
-  function _renderMicToggles() {
-    document.getElementById('mic-on-btn').classList.toggle('on', micLightEnabled);
-    document.getElementById('mic-on-btn').textContent = micLightEnabled ? 'on' : 'off';
-  }
-
-  async function toggleMicLights() {
-    micLightEnabled = !micLightEnabled;
-    _renderMicToggles();
-    _updateMicLightSwitch();       // same flag, two places to press it — they must never differ
-    await _postMic({ on: micLightEnabled });
-  }
 
   async function applyMicSlots() {
     await _postMic({ slots: micSlots });
