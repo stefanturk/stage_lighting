@@ -2078,7 +2078,7 @@ class _AudioShared(ctypes.Structure):
         # read by SceneEngine in the main process. Fixed at 8 rather than sized to MIC_SLOTS: the
         # struct layout has to be identical in both processes, and a length that moved with
         # settings would mean a settings edit could silently mismatch them. Eight is headroom
-        # over today's 4 slots.
+        # over MIC_SLOTS, which is 8 today.
         ("mic_env", ctypes.c_double * 8),
         # Raw peak per slot in the same 0..32767 int16 units as kick_level_raw / snare_level_raw,
         # and that slot's OWN open threshold in those units -- each mic light now has its own
@@ -14122,7 +14122,7 @@ class SceneEngine:
         make deliberate."""
         table = {}
         cfg = []
-        for i, sl in enumerate((slots_cfg or [])[:8]):
+        for i, sl in enumerate((slots_cfg or [])[:ui24_audio.MIC_SLOTS]):
             ch = sl.get("channel")
             thresh = float(sl.get("threshold", ui24_audio.DEFAULT_MIC_THRESHOLD))
             lights = [int(d) for d in (sl.get("lights") or [])]
@@ -19997,7 +19997,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                                         ui24_audio.DEFAULT_MIC_THRESHOLD)),
                               "lights": [int(d) for d in (sl.get("lights") or [])],
                               "enabled": bool(sl.get("enabled", True))}
-                             for sl in (body.get("slots") or [])][:8]
+                             for sl in (body.get("slots") or [])][:ui24_audio.MIC_SLOTS]
                     _cfg["mic_lights"] = slots
                     engine.set_mic_lights(slots)
                     # Channel and threshold reach the LIVE capture child (see

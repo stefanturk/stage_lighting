@@ -202,9 +202,13 @@ LEVEL_HOLD_S = 0.4   # how long an input meter holds its peak before bleeding ba
                      # enough that a 30Hz UI poll cannot miss a transient, short enough that the
                      # bar still tracks someone talking rather than smearing into a flat line.
 
-MIC_SLOTS = 4     # "up to 4 instruments could have this light configured (for now, maybe more
-                  # later)" -- the shared-memory array is sized 8 wide for headroom, but the
-                  # settings shape, the gates and the UI all agree on 4 today.
+MIC_SLOTS = 8     # Was 4 ("up to 4 instruments could have this light configured (for now,
+                  # maybe more later)"); raised to 8 on request 2026-09-14, all four having
+                  # filled up on the live rig. Free, because the shared-memory arrays were
+                  # already sized 8 wide as headroom -- see the mic_env comment in
+                  # stage_lighting.py. Going PAST 8 is not free: it means widening those
+                  # ctypes arrays, and the struct layout has to be identical in both
+                  # processes, so that is a deliberate change on both sides, not a constant.
 
 DEFAULT_MIC_THRESHOLD = 1000.0  # Raw int16, and only ever used where the file has no value --
                                 # every channel already tuned keeps its own number.

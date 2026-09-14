@@ -118,6 +118,7 @@ def browser_checks():
 function _micSlotForChannel(ch) { return micSlots.findIndex(s => s && s.channel === ch); }
 function _micNote() {}
 let micDefaultThreshold = 1000;   // what /state publishes; the panel reads it from there
+%s                                // the real MIC_SLOTS line, lifted from the page
 function _renderMicDetail() {}
 function _buildInputsPanel() {}
 function applyMicSlots() {}
@@ -132,11 +133,18 @@ toggleMicLight(2);            // 11 now drives nothing at all
 const after = JSON.parse(JSON.stringify(micSlots));
 _micSel = 20;                 // a channel with no slot yet
 const madeSlot = _ensureMicSlot();
+// Fill every remaining slot, then ask for one more. This is the check that would have caught
+// a cap raised in one place and left at 4 in another.
+let ch = 30;
+while (micSlots.length < MIC_SLOTS) { _micSel = ch++; _ensureMicSlot(); }
+const filledTo = micSlots.length;
 const canEditWhenFull = (() => { _micSel = 99; return _micCanEdit(); })();
-console.log(JSON.stringify({ after, madeSlot, made: micSlots[3] || null,
-                             canEditWhenFull, deflt: _micDefaultThreshold() }));
+console.log(JSON.stringify({ after, madeSlot, made: micSlots[3] || null, filledTo,
+                             slots: MIC_SLOTS, canEditWhenFull,
+                             deflt: _micDefaultThreshold() }));
 """ % (_grab(js, "toggleMicLight"), _grab(js, "_ensureMicSlot"),
-       _grab(js, "_micCanEdit"), _grab(js, "_micDefaultThreshold"))
+       _grab(js, "_micCanEdit"), _grab(js, "_micDefaultThreshold"),
+       re.search(r"^\s*const MIC_SLOTS = \d+;", js, re.M).group(0).strip())
     out = subprocess.check_output(["node", "-e", harness]).decode()
     r = json.loads(out)
     after = r["after"]
@@ -153,8 +161,12 @@ console.log(JSON.stringify({ after, madeSlot, made: micSlots[3] || null,
     check("a channel with no slot gets one on first edit, at the default",
           r["madeSlot"] == 3 and r["made"]["threshold"] == r["deflt"]
           and r["made"]["lights"] == [], "%s" % (r["made"],))
-    check("a 5th channel is refused once every slot is spoken for",
-          r["canEditWhenFull"] is False)
+    check("the page and ui24_audio agree on how many slots there are",
+          r["slots"] == ui24_audio.MIC_SLOTS,
+          "page %s, ui24_audio %s" % (r["slots"], ui24_audio.MIC_SLOTS))
+    check("...and that many can actually be filled", r["filledTo"] == ui24_audio.MIC_SLOTS,
+          "%s" % r["filledTo"])
+    check("one more than that is refused", r["canEditWhenFull"] is False)
 
     print("the threshold slider only ever produces multiples of 100")
     curve = js[js.index("const MIC_SLIDER_MAX_RAW"):js.index("function _renderMicDetail")]
@@ -210,6 +222,25 @@ def server_checks():
     check("_migrate_mic_lights preserves all three, lights and thresholds included",
           migrated == posted, "%s" % (migrated,))
     check("...including the empty light list", migrated[0]["lights"] == [])
+
+    print("every slot the server accepts is a slot the capture child can fire")
+    many = [{"channel": 10 + i, "threshold": 1000.0 + i, "lights": [i], "enabled": True}
+            for i in range(ui24_audio.MIC_SLOTS)]
+    eng2 = sl.SceneEngine.__new__(sl.SceneEngine)
+    eng2._mic_wake = __import__("threading").Event()
+    eng2.set_mic_lights(many)
+    check("the server keeps all MIC_SLOTS of them",
+          len(eng2._mic_lights_cfg) == ui24_audio.MIC_SLOTS,
+          "%d of %d" % (len(eng2._mic_lights_cfg), ui24_audio.MIC_SLOTS))
+    # This is the half that was broken: two bare [:8] literals let the server persist 8 slots
+    # while _parse_mic_slots truncated to MIC_SLOTS=4, so slots 5-8 saved and never fired.
+    gates = ui24_audio._parse_mic_slots({"mic_lights": many})
+    check("and the capture child builds a gate for every one of them",
+          len(gates) == ui24_audio.MIC_SLOTS
+          and [g["channel"] for g in gates] == [s["channel"] for s in many],
+          "%s" % ([g["channel"] for g in gates],))
+    check("the last slot's threshold survives the trip",
+          gates[-1]["threshold"] == many[-1]["threshold"], "%s" % (gates[-1],))
 
     print("the capture child tolerates a slot with no lights")
     parsed = ui24_audio._parse_mic_slots({"mic_lights": posted})

@@ -75,9 +75,22 @@ def main():
     check("every such element is covered by the reset", reset is not None and "!important" in reset.group(0),
           "%d element(s) depend on it" % len(offenders))
 
-    print("the mic rows still ship hidden by default")
-    rows = re.findall(r'<div class="level-meter-row mic-meter-row" id="mic\d-level-row" hidden>', html)
-    check("all four mic slots start hidden", len(rows) == 4, "found %d" % len(rows))
+    print("the mic rows are still born hidden")
+    # They used to be four hand-written <div>s in the markup. Since 2026-09-14 the slot count is
+    # a constant (MIC_SLOTS) and _buildMicMeterRows() generates them, so the thing to check is
+    # the template it builds them from -- a generated row that forgot `hidden` would put an
+    # empty "Mic 6" bar on screen permanently, which is the exact bug this file exists for.
+    check("no mic row is hand-written in the markup any more",
+          '<div class="level-meter-row mic-meter-row" id="mic0-level-row"' not in html,
+          "they are generated now")
+    check("there is an empty container for them to be generated into",
+          '<div id="mic-meter-rows"></div>' in html)
+    tpl = re.search(r"function _buildMicMeterRows\(\)(.*?)\n  \}", html, re.S)
+    check("_buildMicMeterRows() exists", tpl is not None)
+    if tpl:
+        check("...and every row it builds carries the hidden attribute",
+              re.search(r'level-meter-row mic-meter-row" id="mic\$\{i\}-level-row" hidden', tpl.group(1))
+              is not None)
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0

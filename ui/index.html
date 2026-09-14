@@ -2139,34 +2139,7 @@
            cannot read. Each slot's tick is its OWN threshold now, not one shared number.
            Hidden entirely unless a slot is configured, so a rig on the two-dongle path looks
            exactly as it did. -->
-      <div class="level-meter-row mic-meter-row" id="mic0-level-row" hidden>
-        <span class="level-meter-row-label" id="mic0-level-label">Mic 1</span>
-        <div class="level-meter" id="mic0-level-meter">
-          <div class="level-meter-tick" id="mic0-level-tick"></div>
-          <div class="level-meter-fill" id="mic0-level-fill"></div>
-        </div>
-      </div>
-      <div class="level-meter-row mic-meter-row" id="mic1-level-row" hidden>
-        <span class="level-meter-row-label" id="mic1-level-label">Mic 2</span>
-        <div class="level-meter" id="mic1-level-meter">
-          <div class="level-meter-tick" id="mic1-level-tick"></div>
-          <div class="level-meter-fill" id="mic1-level-fill"></div>
-        </div>
-      </div>
-      <div class="level-meter-row mic-meter-row" id="mic2-level-row" hidden>
-        <span class="level-meter-row-label" id="mic2-level-label">Mic 3</span>
-        <div class="level-meter" id="mic2-level-meter">
-          <div class="level-meter-tick" id="mic2-level-tick"></div>
-          <div class="level-meter-fill" id="mic2-level-fill"></div>
-        </div>
-      </div>
-      <div class="level-meter-row mic-meter-row" id="mic3-level-row" hidden>
-        <span class="level-meter-row-label" id="mic3-level-label">Mic 4</span>
-        <div class="level-meter" id="mic3-level-meter">
-          <div class="level-meter-tick" id="mic3-level-tick"></div>
-          <div class="level-meter-fill" id="mic3-level-fill"></div>
-        </div>
-      </div>
+      <div id="mic-meter-rows"></div>
     </div>
   </div>
 
@@ -4295,8 +4268,34 @@
     _updateLevelMeterBar('kick', audioKickLevelRaw);
     _updateLevelMeterBar('snare', audioSnareLevelRaw);
   }
+  // Mic light slots. Was a literal 4 in three places plus four hand-written meter rows; the
+  // rows are generated from this now so the two cannot disagree. The ceiling is ui24_audio's
+  // MIC_SLOTS, and going past 8 needs the shared-memory arrays widened in both processes.
+  const MIC_SLOTS = 8;
+
+  // Same component, same scale, same kind of threshold tick as Kick and Snare above -- a meter
+  // you cannot compare against the others is a meter you cannot read. Each slot's tick is its
+  // OWN threshold. Hidden entirely unless a slot is configured, so a rig on the two-dongle path
+  // looks exactly as it did.
+  function _buildMicMeterRows() {
+    const box = document.getElementById('mic-meter-rows');
+    if (!box || box._n === MIC_SLOTS) return;
+    let html = '';
+    for (let i = 0; i < MIC_SLOTS; i++) {
+      html += `<div class="level-meter-row mic-meter-row" id="mic${i}-level-row" hidden>`
+           +  `<span class="level-meter-row-label" id="mic${i}-level-label">Mic ${i + 1}</span>`
+           +  `<div class="level-meter" id="mic${i}-level-meter">`
+           +  `<div class="level-meter-tick" id="mic${i}-level-tick"></div>`
+           +  `<div class="level-meter-fill" id="mic${i}-level-fill"></div>`
+           +  `</div></div>`;
+    }
+    box.innerHTML = html;
+    box._n = MIC_SLOTS;
+  }
+
   function _updateMicMeters() {
-    for (let i = 0; i < 4; i++) {
+    _buildMicMeterRows();
+    for (let i = 0; i < MIC_SLOTS; i++) {
       const row = document.getElementById(`mic${i}-level-row`);
       if (!row) continue;
       const slot = micSlots[i];
@@ -5249,7 +5248,7 @@
     if (_micSel === null) return -1;
     const slot = _micSlotForChannel(_micSel);
     if (slot >= 0) return slot;
-    if (micSlots.length >= 4) { _micNote('all 4 mic slots are in use'); return -1; }
+    if (micSlots.length >= MIC_SLOTS) { _micNote(`all ${MIC_SLOTS} mic slots are in use`); return -1; }
     micSlots.push({ channel: _micSel, threshold: _micDefaultThreshold(), lights: [], enabled: true });
     return micSlots.length - 1;
   }
@@ -5257,7 +5256,7 @@
   // Can this channel be edited at all? Only "every slot is taken and none of them is this
   // channel" says no -- having no lights picked yet does not.
   function _micCanEdit() {
-    return _micSel !== null && (_micSlotForChannel(_micSel) >= 0 || micSlots.length < 4);
+    return _micSel !== null && (_micSlotForChannel(_micSel) >= 0 || micSlots.length < MIC_SLOTS);
   }
 
   function _renderMicDetail() {
@@ -5267,8 +5266,9 @@
     let slot = _micSlotForChannel(_micSel);
     document.getElementById('mic-detail-ch').textContent = `Channel ${_micSel}`;
     document.getElementById('mic-detail-slot').textContent =
-      slot >= 0 ? `mic ${slot + 1}` : (micSlots.length >= 4 ? 'all 4 slots in use — clear one first'
-                                                            : 'tap a light below to assign one');
+      slot >= 0 ? `mic ${slot + 1}`
+                : (micSlots.length >= MIC_SLOTS ? `all ${MIC_SLOTS} slots in use — clear one first`
+                                                : 'tap a light below to assign one');
     const thresh = slot >= 0 ? micSlots[slot].threshold : _micDefaultThreshold();
     document.getElementById('mic-thresh-slider').value = _rawToSlider(thresh);
     document.getElementById('mic-thresh-slider').disabled = !_micCanEdit();
