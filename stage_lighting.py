@@ -11359,7 +11359,16 @@ class SceneEngine:
     # ramp's final step / hard's edges force. Full narrative: SESSION_NOTES.md.
     PULSE_DECAY_FRACTION = 0.92   # of beat_seconds — margin avoids racing the next beat's peak
     PULSE_DECAY_MIN_S = 0.05
-    PULSE_DECAY_STEPS = 10        # ceiling — see PULSE_STEP_MIN_S
+    # Hard bound on the LENGTH of a ramp list, nothing more — 400 steps at PULSE_STEP_MIN_S is
+    # 22 seconds, past any span a real flash can have. It replaced PULSE_DECAY_STEPS = 10, which
+    # was a ceiling on the step COUNT, and a count ceiling is the wrong shape of knob when there
+    # is already a floor on step SPACING: together they meant a short ramp ran at the full wire
+    # rate while a long one was undersampled by exactly the factor it was long. Beat Light on Two
+    # Bars at 120bpm has a 2.0s Soft fall, which got the same 10 steps a 0.25s Quarter Note fall
+    # did — 200ms per brightness change, reported 2026-09-13 as "soft flash style on Two bars
+    # looks pretty choppy". With only the spacing floor in charge, steps stay 55ms apart at EVERY
+    # flash rate, so packets-per-second never exceed what Quarter Note already produces today.
+    PULSE_STEPS_MAX = 400
     # Floor on ramp-step spacing, just above GoveeDriver.MIN_SEND_S (0.05): an unforced reassert
     # step that lands inside a bulb's rate-cap window is silently dropped, so steps are spaced to
     # clear it — fast tempos get fewer, still-evenly-spaced steps instead of dropped ones.
@@ -11894,7 +11903,7 @@ class SceneEngine:
         # Step count adapts to the window's real length, same rule the decay ramps use. This used
         # to be a hardcoded n=4, which was fine for Med's 0.10s window but is visibly steppy
         # across Soft's much longer rise (~0.22s at 120bpm and up).
-        n = max(4, min(self.PULSE_DECAY_STEPS,
+        n = max(4, min(self.PULSE_STEPS_MAX,
                        int(time_to_next / self.PULSE_STEP_MIN_S) + 1))
         d = self._pulse_depth()
         # blend 1.0 is true colour and (1.0 - d) is full peak, so `depth` is simply how far along
@@ -11952,9 +11961,10 @@ class SceneEngine:
         # whole gap); everything else falls over one beat as it always has.
         base_s = span_s if span_s else max(0.05, self.tap.beat_seconds)
         decay_s = max(self.PULSE_DECAY_MIN_S, base_s * fraction)
-        # Step count adapts so spacing stays >= PULSE_STEP_MIN_S (clears the bulbs' rate cap),
-        # capped at PULSE_DECAY_STEPS so slower tempos keep the original granularity.
-        n = max(4, min(self.PULSE_DECAY_STEPS, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
+        # Step count adapts so spacing stays >= PULSE_STEP_MIN_S (clears the bulbs' rate cap) and
+        # is otherwise free to grow — a longer fall gets proportionally more steps rather than the
+        # same ten spread thinner. See PULSE_STEPS_MAX for why the old count ceiling was wrong.
+        n = max(4, min(self.PULSE_STEPS_MAX, int(decay_s / self.PULSE_STEP_MIN_S) + 1))
         d = self._pulse_depth()
         ramp = [(decay_s * i / (n - 1),
                  1.0 - d * (1.0 - i / (n - 1)) ** exponent) for i in range(n)]
@@ -12008,7 +12018,7 @@ class SceneEngine:
         # rather than baking it into RISE_FRACTION, which would scale with the beat period instead
         # of shifting by a constant amount.
         rise_s = max(self.PULSE_DECAY_MIN_S, rise_s - self.PULSE_REVERSE_LEAD_S)
-        n = max(4, min(self.PULSE_DECAY_STEPS, int(rise_s / self.PULSE_STEP_MIN_S) + 1))
+        n = max(4, min(self.PULSE_STEPS_MAX, int(rise_s / self.PULSE_STEP_MIN_S) + 1))
         d = self._pulse_depth()
         ramp = [(rise_s * i / (n - 1),
                  1.0 - d * (i / (n - 1)) ** self.PULSE_REVERSE_RISE_EXPONENT) for i in range(n)]
