@@ -179,6 +179,23 @@ def main():
           "a pipe never comes back, unlike a read error")
     check("...and the old source is closed", src.closed)
 
+    print("the silence self-heal leaves a Ui24 feed alone")
+    # Seen live 2026-09-14: ~60s into a quiet room the heal's "reopen" tore the desk feed down,
+    # the kick and snare loops knocked each other onto closed fds, and the rig was deaf for ~12s.
+    # Music returning inside that window took seconds to un-dim. A quiet desk is not a dead one.
+    d = _detector()
+    consumer = object()                    # anything that is not a /dev/dsp path string
+    heal = sl._SilenceHeal()
+    acts = [d._heal_step(heal, consumer, float(t), True) for t in range(0, 1300)]
+    check("21 minutes of silence never reopens a Ui24 feed", "reopen" not in acts,
+          "%d reopens" % acts.count("reopen"))
+    check("...nor re-applies a mixer gain it does not have", "gain" not in acts)
+
+    heal = sl._SilenceHeal()
+    acts = [d._heal_step(heal, "/dev/dsp", float(t), True) for t in range(0, 1300)]
+    check("a /dev/dsp dongle still gets both recoveries", "gain" in acts and "reopen" in acts,
+          "%d gains, %d reopens" % (acts.count("gain"), acts.count("reopen")))
+
     print("PASS" if not FAILED else "FAIL: %s" % ", ".join(FAILED))
     return 0 if not FAILED else 1
 

@@ -3018,6 +3018,26 @@ class _AudioCaptureWorker:
             return device
         return ossaudiodev.open(device, "r")
 
+    def _heal_step(self, heal, device, now, silent):
+        """Advance a silence self-heal clock -- but only for a /dev/dsp dongle.
+
+        A Ui24 consumer is skipped outright. Neither recovery means anything for it: there is no
+        mixer gain to re-apply (the log read "re-applying mixer gain -> None"), and a "reopen"
+        closes a pipe that cannot reopen, so _ui24_source() has to rebuild the whole source. Worse,
+        the kick and snare loops each carry their own clock and share that one source, so each
+        reopen knocked the OTHER loop onto a closed fd a few seconds later. Measured on the Pi
+        2026-09-14, ~60s into a quiet room: ~12s of AUDIO-ERR / rebuild / 3s _run sleep / 1.87s
+        AUDIO-LAG drop, during which nothing was listening. Music that came back inside that
+        window waited seconds to un-dim; music that came back before the 60s mark was instant --
+        the "Auto Dim falls asleep after a while" report.
+
+        A dead desk is not left undetected by this: Ui24Source.error (read failures, held
+        AUDIO_UI24_DEAD_S) and feeds_closed already rebuild it, and neither is a guess from
+        silence."""
+        if not isinstance(device, str):
+            return None
+        return heal.step(now, silent)
+
     def _find_snare_device(self):
         """Detect the optional dedicated snare dongle. Absent -> callers fall back to deriving
         the snare signal from the kick device's own buffer, exactly as before this dongle
@@ -3282,7 +3302,7 @@ class _AudioCaptureWorker:
 
                 samples_seen += len(raw_buf)
 
-                _act = self._heal_snare.step(wall, silence_started is not None)
+                _act = self._heal_step(self._heal_snare, device, wall, silence_started is not None)
                 if _act == "gain":
                     _diag_record("AUDIO-HEAL-SNARE",
                                  f"silent {self._heal_snare.quiet_for:.0f}s, re-applying mixer "
@@ -4174,7 +4194,7 @@ class _AudioCaptureWorker:
                 # device reopen, escalating while the silence lasts and reset by any real sound.
                 # The clock is self._heal (instance, not local) precisely because the reopen
                 # below ends this function; see _SilenceHeal for what that cost.
-                _act = self._heal.step(t_now, self.shared.no_signal)
+                _act = self._heal_step(self._heal, device, t_now, self.shared.no_signal)
                 if _act == "gain":
                     _diag_record("AUDIO-HEAL",
                                  f"silent {self._heal.quiet_for:.0f}s, re-applying mixer "
