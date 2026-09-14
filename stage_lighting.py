@@ -11645,9 +11645,9 @@ class SceneEngine:
           all — never parked over. The operator pinned the stage there.
 
           pulse / off — the operator may already be sitting there, in which case there is no scene
-            to park over and nothing to restore. It still ARMS the fallback (pulse gated on
-            auto_on alone; off additionally requires Auto Dim itself — silence_fallback_enabled —
-            since parking there in the first place already required it, see _beat_pulse_loop), so
+            to park over and nothing to restore. It still ARMS the fallback (pulse on Auto Dim OR
+            Auto Scene; off on Auto Dim itself — silence_fallback_enabled — since parking there in
+            the first place already required it, see _beat_pulse_loop), so
             that the room coming back lifts them out of it into a real scene. Without this,
             choosing Pulse in a quiet room, or sitting on Off, was a one-way door: the enter bailed
             on "already there", so the exit never had an armed state to act on and the stage sat
@@ -11678,7 +11678,30 @@ class SceneEngine:
             self._pulse_fallback_entered_at = time.time()
             return
         if self.current in ("pulse", "off"):
-            if not self.auto_on:
+            # Auto Dim alone is now enough to arm. Widened 2026-09-13 on explicit user call:
+            # "if auto dim is green (armed) and music is detected, it undims" — with Auto Scene
+            # off it was never green in the first place, so it could never undim, and a
+            # hand-picked Pulse stayed dark for the rest of the set however loud the room got.
+            #
+            # Strictly a WIDENING of the 2026-08-24 gates, not a swap: Pulse armed on auto_on and
+            # still does (Auto Scene on + Auto Dim off keeps working exactly as before), it just
+            # also arms on Auto Dim alone. Off required auto_on AND Auto Dim and now needs only
+            # Auto Dim — the auto_on half was the accidental part, since parking on Off is Auto
+            # Dim's own machinery, nothing to do with Auto Scene's rotation.
+            #
+            # The exit side already made exactly this move on 2026-08-27 (see
+            # _exit_pulse_fallback: "Auto Dim's own wake-up is NOT gated on auto_on any more").
+            # Leaving the ENTRY coupled just moved the same dead end one step earlier: pick Pulse
+            # by hand with Auto Scene off and nothing ever armed, so the stage stayed dim for the
+            # rest of the set however loud the room got. Reported live 2026-09-13.
+            #
+            # auto_on still governs what Auto Scene's own machinery DOES on the way out (the
+            # colour pick, and which pool the wake-up scene comes from) — see _exit_pulse_fallback.
+            # It no longer governs whether a wake-up can happen at all.
+            if self.current == "off":
+                if not self.silence_fallback_enabled:
+                    return
+            elif not (self.silence_fallback_enabled or self.auto_on):
                 return
             # No restore target: there was no scene here before, so the exit takes its
             # resumed path from the full rotation instead of excluding one.
