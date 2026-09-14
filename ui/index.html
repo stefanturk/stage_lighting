@@ -1649,6 +1649,7 @@
     /* A channel that is doing a job is named, so you can tell "nothing is patched here" from
        "this is the kick and it is silent" -- the two look identical on a bar alone, and telling
        them apart is exactly what cost a debugging session. */
+    .input-cell.inert { cursor: default; }
     .input-cell.assigned { border-color: #3a4a52; background: #10181c; }
     .input-cell.assigned .input-cell-ch { color: #9cc; }
     .input-cell-role { font-size: 8px; letter-spacing: 0.5px; text-transform: uppercase; color: #6a8; height: 9px; overflow: hidden; }
@@ -2094,6 +2095,7 @@
       <button id="signals-btn" class="map-footer-btn" onclick="openSignalModal()">SNR</button>
       <!-- Labelled "Mic Light" (was "Inputs") 2026-09-13 — "Inputs" described the panel's plumbing,
            not what you open it to do. The function names behind it are unchanged. -->
+      <button class="map-footer-btn" onclick="openBpmPanel()">BPM Detect</button>
       <button class="map-footer-btn" onclick="openInputsPanel()">Mic Light</button>
       <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
       <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
@@ -2342,22 +2344,14 @@
 
 
   <!-- Mic Light: a live peak meter for every channel the desk offers, assigned or not. Titled to
-       match the footer button that opens it (renamed from "Inputs" 2026-09-13) — the panel also
-       picks the kick and snare channels, which the hint below says; a button and a heading that
-       disagree is worse than a heading that undersells. -->
+       match the footer button that opens it (renamed from "Inputs" 2026-09-13). The kick/snare
+       pickers used to live here too; they moved to their own BPM Detect panel 2026-09-13 so that
+       one screen does one job. Both panels share the meter grid component below. -->
   <div id="inputs-panel-modal" class="device-filter-modal hidden">
     <div class="device-filter-inner">
       <h3>Mic Light</h3>
-      <p class="device-filter-hint">Live peak level on every input the desk is sending, whether or not it is assigned to anything. Play or sing into a channel and watch which bar moves — that is the channel number to use for kick, snare or a mic light.</p>
+      <p class="device-filter-hint">Live peak level on every input the desk is sending, whether or not it is assigned to anything. Sing into a channel and watch which bar moves — that is the channel to tap.</p>
       <div id="inputs-grid" class="inputs-grid"></div>
-      <!-- Picking the beat channels HERE, under the meters, is the point: you choose the one
-           whose bar is moving, instead of typing a number into a config file and restarting to
-           find out whether you guessed right. -->
-      <div class="inputs-assign">
-        <label>Kick <select id="kick-ch-select" onchange="applyBeatChannels()"></select></label>
-        <label>Snare <select id="snare-ch-select" onchange="applyBeatChannels()"></select></label>
-        <span class="inputs-assign-note" id="inputs-assign-note"></span>
-      </div>
       <!-- Mic Lights. Tapping a channel above opens this for that channel; everything about it
            is then on one screen, next to the meter that tells you whether the number is right. -->
       <div class="mic-toggles">
@@ -2387,6 +2381,27 @@
       </div>
       <div class="device-filter-actions">
         <button class="device-filter-cancel" onclick="closeInputsPanel()" style="flex: 1;">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- BPM Detect: which desk channels the beat detector listens to. Split out of the Mic Light
+       panel 2026-09-13 — the two shared a screen only because they shared the meter grid, and
+       "which channel is the kick" and "which lights does this singer own" are different jobs.
+       The meters are here for the same reason they were there: you pick the channel whose bar
+       moves, instead of typing a number into a config file and restarting to find out. -->
+  <div id="bpm-panel-modal" class="device-filter-modal hidden">
+    <div class="device-filter-inner">
+      <h3>BPM Detect</h3>
+      <p class="device-filter-hint">Which channels the beat detector listens to. Hit the kick and watch which bar moves — that is the kick channel.</p>
+      <div id="bpm-grid" class="inputs-grid"></div>
+      <div class="inputs-assign">
+        <label>Kick <select id="kick-ch-select" onchange="applyBeatChannels()"></select></label>
+        <label>Snare <select id="snare-ch-select" onchange="applyBeatChannels()"></select></label>
+        <span class="inputs-assign-note" id="inputs-assign-note"></span>
+      </div>
+      <div class="device-filter-actions">
+        <button class="device-filter-cancel" onclick="closeBpmPanel()" style="flex: 1;">Close</button>
       </div>
     </div>
   </div>
@@ -4300,6 +4315,12 @@
       _updateLevelMeterBar(`mic${i}`, micLevelRaw[i] || 0, micThreshold[i] || 0);
     }
     if (_inputsPanelOpen) _updateInputsPanel();
+    if (_bpmPanelOpen) {
+      _updateMeterGrid('bpm-grid', 'bpm', false);
+      // The desk can appear while the panel is up; an empty picker would stay empty.
+      const ks = document.getElementById('kick-ch-select');
+      if (ks && ks.options.length !== channelLevels.length + 1) _buildBeatSelects(channelLevels.length);
+    }
   }
   // Mic Light's master switch. Both colour facts are decided server-side (SceneEngine.mic_state)
   // rather than reconstructed here: "can anything fire" depends on the per-slot switches, the
@@ -5081,46 +5102,52 @@
     return roles;
   }
 
+  // The 30-channel meter grid. TWO panels draw it now (Mic Light and BPM Detect), so it takes
+  // a container and an id prefix rather than owning #inputs-grid: two copies of the same
+  // innerHTML writing the same element ids would have had the second one silently winning
+  // every getElementById.
+  //
   // Cells are built once per open and only their widths/classes touched per frame -- rebuilding
   // 30 cells of innerHTML at 30Hz is the kind of thing that makes a phone feel broken.
-  function _buildInputsPanel() {
-    const grid = document.getElementById('inputs-grid');
+  function _buildMeterGrid(gridId, prefix, tappable) {
+    const grid = document.getElementById(gridId);
+    if (!grid) return;
     const n = channelLevels.length;
     if (!n) {
       grid.innerHTML = '<div class="mic-panel-empty" style="grid-column: 1 / -1;">No multichannel desk feed attached — nothing to meter.</div>';
       grid._n = 0;
-      _buildBeatSelects(0);
       return;
     }
     const roles = _inputRoles();
     let html = '';
     for (let ch = 1; ch <= n; ch++) {
-      html += `<div class="input-cell${roles[ch] ? ' assigned' : ''}${ch === _micSel ? ' sel' : ''}"`
-           +  ` id="input-cell-${ch}" onclick="selectInputChannel(${ch})"`
-           +  ` title="Tap to give this channel a mic light">`
+      const sel = tappable && ch === _micSel ? ' sel' : '';
+      const tap = tappable ? ` onclick="selectInputChannel(${ch})" title="Tap to give this channel a mic light"` : '';
+      html += `<div class="input-cell${roles[ch] ? ' assigned' : ''}${sel}${tappable ? '' : ' inert'}"`
+           +  ` id="${prefix}-cell-${ch}"${tap}>`
            +  `<div class="input-cell-head"><span class="input-cell-ch">${ch}</span>`
-           +  `<span class="input-cell-val" id="input-val-${ch}">0</span></div>`
-           +  `<div class="input-cell-bar"><i id="input-bar-${ch}"></i></div>`
+           +  `<span class="input-cell-val" id="${prefix}-val-${ch}">0</span></div>`
+           +  `<div class="input-cell-bar"><i id="${prefix}-bar-${ch}"></i></div>`
            +  `<div class="input-cell-role">${roles[ch] || ''}</div></div>`;
     }
     grid.innerHTML = html;
     grid._n = n;
-    _buildBeatSelects(n);
   }
 
-  function _updateInputsPanel() {
-    const grid = document.getElementById('inputs-grid');
+  function _updateMeterGrid(gridId, prefix, tappable) {
+    const grid = document.getElementById(gridId);
+    if (!grid) return;
     // The desk can appear (or change channel count) while the panel is open.
-    if (grid._n !== channelLevels.length) _buildInputsPanel();
+    if (grid._n !== channelLevels.length) _buildMeterGrid(gridId, prefix, tappable);
     for (let ch = 1; ch <= channelLevels.length; ch++) {
       const raw = channelLevels[ch - 1] || 0;
-      const bar = document.getElementById(`input-bar-${ch}`);
+      const bar = document.getElementById(`${prefix}-bar-${ch}`);
       if (!bar) continue;
       bar.style.width = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
-      document.getElementById(`input-val-${ch}`).textContent = Math.round(raw);
+      document.getElementById(`${prefix}-val-${ch}`).textContent = Math.round(raw);
       // "Hot" is deliberately a low bar, not a gate: the question this panel answers is
       // "is ANYTHING arriving here", and a mic at low desk gain reads in the tens.
-      const cell = document.getElementById(`input-cell-${ch}`);
+      const cell = document.getElementById(`${prefix}-cell-${ch}`);
       cell.classList.toggle('hot', raw >= 20);
       // "Open" is the honest signal: this channel's own gate is through, right now. A tall bar
       // with a shut gate is the exact situation a threshold that is 10 raw too high produces,
@@ -5128,7 +5155,31 @@
       cell.classList.toggle('open', _micSlotForChannel(ch) >= 0
                                     && (micEnv[_micSlotForChannel(ch)] || 0) > 0);
     }
+  }
+
+  function _buildInputsPanel() { _buildMeterGrid('inputs-grid', 'input', true); }
+
+  function _updateInputsPanel() {
+    _updateMeterGrid('inputs-grid', 'input', true);
     if (_micSel !== null) _updateMicTune();
+  }
+
+  // ── BPM Detect panel ──────────────────────────────────────
+  // Cells here are deliberately inert: you pick with the two selects. A grid where a tap means
+  // "kick" on one screen and "open this channel's lights" on another is a mode you cannot see.
+  let _bpmPanelOpen = false;
+
+  function openBpmPanel() {
+    document.getElementById('bpm-panel-modal').classList.remove('hidden');
+    _bpmPanelOpen = true;
+    _buildMeterGrid('bpm-grid', 'bpm', false);
+    _updateMeterGrid('bpm-grid', 'bpm', false);
+    _buildBeatSelects(channelLevels.length);
+  }
+
+  function closeBpmPanel() {
+    _bpmPanelOpen = false;
+    document.getElementById('bpm-panel-modal').classList.add('hidden');
   }
 
   // ── Mic Lights, inside the Inputs panel ──────────────────────────────────
@@ -5331,8 +5382,10 @@
       // Say which it was. A change that saved but did not reach the running capture child
       // behaves exactly like a wrong channel, and guessing between those is the trap.
       note.textContent = r.beat_channels_applied_live ? 'applied live' : 'saved — restart to apply';
-      _buildInputsPanel();
-      _updateInputsPanel();
+      // The role captions ("kick"/"snare") just changed, so both grids are stale.
+      _buildMeterGrid('bpm-grid', 'bpm', false);
+      _updateMeterGrid('bpm-grid', 'bpm', false);
+      if (_inputsPanelOpen) { _buildInputsPanel(); _updateInputsPanel(); }
     } catch (e) {
       note.textContent = 'failed';
     }
