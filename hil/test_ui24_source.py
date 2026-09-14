@@ -16,6 +16,29 @@ import ui24_audio as u                                             # noqa: E402
 FAILED = []
 
 
+def u_available(consumer):
+    """How many bytes this consumer's pipe is actually holding, without consuming them.
+
+    There is no portable "bytes queued" call, so this drains the read end non-blocking and
+    pushes the bytes back. Only used to size a read in the test; nothing in the app needs it.
+    """
+    import os as _os
+    _os.set_blocking(consumer._r, False)
+    chunks = []
+    try:
+        while True:
+            b = _os.read(consumer._r, 65536)
+            if not b:
+                break
+            chunks.append(b)
+    except BlockingIOError:
+        pass
+    _os.set_blocking(consumer._r, True)
+    for b in chunks:
+        consumer._push(b)
+    return sum(len(b) for b in chunks)
+
+
 def check(label, ok, detail=""):
     print("  %-4s %-56s %s" % ("ok" if ok else "FAIL", label, detail))
     if not ok:
@@ -141,7 +164,14 @@ def main():
         c2._push(b"\x00\x01" * 512)
     check("writes keep returning once the pipe is full", c2.dropped_bytes > 0,
           "%d bytes shed rather than blocking the reader" % c2.dropped_bytes)
-    check("and what did get through is still readable", len(c2.read(1024)) == 1024)
+    # Read whatever the pipe actually took, NOT a fixed 1024. The read end is blocking, and the
+    # pipe's capacity is the kernel's business: macOS hands out a 16KB buffer normally but falls
+    # back to 512 bytes when kernel pipe memory is tight, at which point a read(1024) on a
+    # never-refilled pipe parks forever and the whole suite stops dead. Found 2026-09-14 after
+    # this file passed in the morning and hung every run in the afternoon on the same commit.
+    avail = u_available(c2)
+    check("and what did get through is still readable", avail > 0 and len(c2.read(avail)) == avail,
+          "%d bytes held by the pipe" % avail)
     c2.close()
 
     print("mode decides whether a snare feed exists at all")
