@@ -13390,7 +13390,10 @@ class SceneEngine:
             # (first-decision-outright, or a coin flip after that), so a live preview would flicker
             # between SOLID and CRAZY every poll if it called that logic early. Collapse the top
             # tier to SOLID here — CRAZY only ever appears once really earned at the boundary.
-            group = "CHILL" if avg < self.AUTO_CONF_CHILL_MAX else "SOLID"
+            # On a hand-tapped tempo there are no tiers at all — the pick is random across
+            # every favourited scene — so previewing one would be a lie. Say so instead.
+            group = ("RANDOM" if self.tempo_source != "audio"
+                     else ("CHILL" if avg < self.AUTO_CONF_CHILL_MAX else "SOLID"))
         return {
             "auto_group": group,
             "auto_window_bar": bar,
@@ -13401,8 +13404,15 @@ class SceneEngine:
     def _favorite_pool(self, group):
         """SCENE_GROUPS[group] filtered down to favorited scenes. The `or` fallback is a
         defensive backstop only — _set_favorite refuses to empty a category — but random.
-        randrange(0) would crash outright if that invariant were ever violated some other way."""
-        return [s for s in self.SCENE_GROUPS[group] if s in self.favorite_scenes] or self.SCENE_GROUPS[group]
+        randrange(0) would crash outright if that invariant were ever violated some other way.
+
+        `group=None` means every group pooled together, which is what a hand-tapped tempo gets:
+        with no audio there is no confidence to sort scenes by energy, so the pick is simply
+        random across everything favorited. Pooling rather than picking a group first is
+        deliberate — it weights the draw by how many scenes are favorited in each row, which is
+        what "dependent on favorites" asks for."""
+        names = (self.AUTO_SCENES if group is None else self.SCENE_GROUPS[group])
+        return [s for s in names if s in self.favorite_scenes] or list(names)
 
     def set_favorite(self, scene, favorite):
         """Toggle a scene's Auto Scene eligibility. Un-favoriting the last favorited scene in its
@@ -13493,37 +13503,50 @@ class SceneEngine:
                     # window's average down toward CHILL on its own — no separate lock-loss
                     # timer needed. Only sampled while a song is actually deemed to be playing
                     # (not parked/held), same gate the old relock logic used.
-                    if self.tempo_source == "audio":
-                        if not parked and not held:
-                            locked = self.audio_tempo.locked
-                            sample = self.audio_tempo.confidence if locked else 0.0
-                            self._auto_window_conf_sum += sample
-                            self._auto_window_conf_n += 1
-                        # Gated on `not parked and not held` too: the comment above says Auto
-                        # Scene must not fight a park, but until this fix that was only true
-                        # once a park had run long enough to count as parked_long — a SHORT
-                        # park (the common case: Auto Dim just entered Pulse a beat ago) left
-                        # this window-boundary pick unguarded, so it could land its own
-                        # request_scene(reason="auto") in the same shared pending-switch slot
-                        # Auto Dim just used, silently taking the stage off Pulse without ever
-                        # going through _exit_pulse_fallback (armed flag stuck True, scene
-                        # elsewhere — the color/scene desync bug). Skipping the pick outright
-                        # while parked/held (window boundary just retries next tick) closes
-                        # that hole; parked_long above already keeps the window from piling up
-                        # a catch-up burst once the park ends.
-                        if bi >= self._auto_window_next_beat and not parked and not held:
+                    if self.tempo_source == "audio" and not parked and not held:
+                        locked = self.audio_tempo.locked
+                        sample = self.audio_tempo.confidence if locked else 0.0
+                        self._auto_window_conf_sum += sample
+                        self._auto_window_conf_n += 1
+                    # Gated on `not parked and not held` too: the comment above says Auto
+                    # Scene must not fight a park, but until this fix that was only true
+                    # once a park had run long enough to count as parked_long — a SHORT
+                    # park (the common case: Auto Dim just entered Pulse a beat ago) left
+                    # this window-boundary pick unguarded, so it could land its own
+                    # request_scene(reason="auto") in the same shared pending-switch slot
+                    # Auto Dim just used, silently taking the stage off Pulse without ever
+                    # going through _exit_pulse_fallback (armed flag stuck True, scene
+                    # elsewhere — the color/scene desync bug). Skipping the pick outright
+                    # while parked/held (window boundary just retries next tick) closes
+                    # that hole; parked_long above already keeps the window from piling up
+                    # a catch-up burst once the park ends.
+                    #
+                    # NOT nested under the tempo_source check above any more. It was, and that
+                    # meant Auto Scene simply never rotated on a hand-tapped tempo — the whole
+                    # pick was unreachable with Auto Tap off. Reported and confirmed live
+                    # 2026-09-13 (auto=True, tempo_source=manual, nothing ever changing).
+                    if bi >= self._auto_window_next_beat and not parked and not held:
+                        # No audio means no confidence to judge energy from, and scoring an
+                        # absent signal as 0 would have pinned the rig in CHILL for ever. So a
+                        # hand-tapped tempo deliberately drops the state machine and picks at
+                        # random from every favourited scene across all three groups — explicit
+                        # call 2026-09-13: "completely random between all 3 rows, dependent on
+                        # favorites... taking the intelligence out of it".
+                        if self.tempo_source == "audio":
                             group = self._auto_choose_group()
-                            self._auto_current_group = group
-                            self._auto_pick_scene(group)
-                            # Color now changes IN LOCKSTEP with the scene, not on its own
-                            # separate 32-beat timer — a color change used to land mid-scene,
-                            # unrelated to the scene switch, which read as two independent
-                            # things happening instead of one deliberate "new look."
-                            self._auto_pick_color()
-                            self._auto_first_decision = False
-                            self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
-                            self._auto_window_conf_sum = 0.0
-                            self._auto_window_conf_n = 0
+                        else:
+                            group = None          # _favorite_pool: all groups pooled together
+                        self._auto_current_group = group or "RANDOM"
+                        self._auto_pick_scene(group)
+                        # Color now changes IN LOCKSTEP with the scene, not on its own
+                        # separate 32-beat timer — a color change used to land mid-scene,
+                        # unrelated to the scene switch, which read as two independent
+                        # things happening instead of one deliberate "new look."
+                        self._auto_pick_color()
+                        self._auto_first_decision = False
+                        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                        self._auto_window_conf_sum = 0.0
+                        self._auto_window_conf_n = 0
             except Exception as e:
                 _crash_log(f"auto_loop tick error (continuing): {e!r}")
             time.sleep(0.05)
