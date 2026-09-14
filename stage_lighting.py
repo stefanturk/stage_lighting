@@ -4780,6 +4780,10 @@ def _diag_writer_loop():
         except OSError:
             pass
 
+DIAG_FLOOD_MAX = 10          # max /diag entries per KIND per second — see _diag_record
+_DIAG_RATE = {}              # kind -> (window start ts, written this window, suppressed)
+
+
 def _diag_record(kind, text, data=None, to_disk=True):
     """Push a structured entry to the /diag ring AND the on-disk log (durable backup
     that survives a restart / an offline period — no internet needed to write it).
@@ -4789,7 +4793,30 @@ def _diag_record(kind, text, data=None, to_disk=True):
     core and avoidable wear. Ring-only records are still served by GET /diag (JSON); they just
     don't survive a restart, which is the correct trade for a trace you collect during a run."""
     ts = time.time()
+    # Per-kind flood guard. The ring holds 900 entries and GET /diag shows the last 200, so ANY
+    # caller stuck in a fast loop erases the diagnostic history within seconds — and fills the
+    # on-disk log with it. Live 2026-09-13: a flag that armed and disarmed itself every 20ms
+    # made the /diag view 200 consecutive AUDIO-DIM-DECIDE lines spanning FOUR SECONDS, which is
+    # precisely why that bug could not be read off the logs at all.
+    #
+    # So bound every kind to DIAG_FLOOD_MAX entries per second. Past that they are counted, not
+    # written, and the next entry of that kind carries the count — so a flood becomes one loud
+    # line instead of an erased ring. Deliberately generic rather than a gap argument at the one
+    # call site that has bitten us: the next runaway logger will be somewhere else.
+    # 10/s is far above anything healthy here (the busiest real kinds fire per beat, 1-2 Hz).
+    drop = None
     with _DIAG_LOCK:
+        win, n, sup = _DIAG_RATE.get(kind, (0.0, 0, 0))
+        if ts - win >= 1.0:
+            if sup:
+                drop = sup           # the window that just closed had suppressed entries
+            win, n, sup = ts, 0, 0
+        if n >= DIAG_FLOOD_MAX:
+            _DIAG_RATE[kind] = (win, n, sup + 1)
+            return
+        _DIAG_RATE[kind] = (win, n + 1, sup)
+        if drop:
+            text = f"[{drop} {kind} entries suppressed in the previous second] " + text
         _DIAG_RING.append({"ts": ts, "kind": kind, "text": text, "data": data or {}})
     if to_disk:
         _diag_write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} {kind} {text}")
@@ -12340,13 +12367,28 @@ class SceneEngine:
             # already Pulse/Off, so it sets the flag directly with no request_scene call for
             # _set_scene_locked's own reconciliation to catch): if that flag is somehow True
             # while _pulse_fallback_scene is None (its signature — a parked-over target scene
-            # is never None) AND self.current is no longer Pulse/Off, the premise it was armed
-            # on is stale and nothing will ever un-stick it on its own. Live-confirmed 2026-08-24
-            # (boot-time only, root cause not fully pinned down): silence_active stuck True with
-            # the scene sitting on the post-boot default, for the rest of a long quiet stretch,
-            # until an unrelated manual pick incidentally cleared it via _set_scene_locked.
+            # is never None) AND self.current is not one of the scenes that legitimately arm
+            # with no restore target, the premise it was armed on is stale and nothing will ever
+            # un-stick it on its own. Live-confirmed 2026-08-24 (boot-time only, root cause not
+            # fully pinned down): silence_active stuck True with the scene sitting on the
+            # post-boot default, for the rest of a long quiet stretch, until an unrelated manual
+            # pick incidentally cleared it via _set_scene_locked.
+            #
+            # "all" belongs in that list and was missing. This test was written 2026-08-24, when
+            # a None restore target really did mean Pulse/Off; _enter_pulse_fallback grew an
+            # "all" branch on 2026-08-31 that arms in place with scene=None too, and from then on
+            # this line cleared a perfectly valid armed state at the TOP of every 50Hz tick while
+            # the enter branch below re-armed it at the BOTTOM of the same tick. Live 2026-09-13:
+            # /state read silence_active true on every sample while /diag was 200 consecutive
+            # "dim-enter fired" lines spanning four seconds — that log line is guarded on the flag
+            # reading False, so it was proof of the flap. Three costs, all real:
+            #   · audio_tempo.reset_on_silence() ran 50x/second for the whole quiet stretch —
+            #     exactly the CPU/GIL starvation the "all" branch's own comment exists to prevent;
+            #   · an un-dim while on "all" was a no-op, because the exit below runs after this
+            #     line already cleared the flag it checks;
+            #   · the 200-entry diag ring held FOUR SECONDS of history, erasing everything else.
             if (self._pulse_fallback_active and self._pulse_fallback_scene is None
-                    and self.current not in ("pulse", "off")):
+                    and self.current not in ("pulse", "off", "all")):
                 self._pulse_fallback_active = False
             # THREE states, not two. "Not quiet" is NOT the same claim as "sound came back", and
             # conflating them made the rig light itself up in a dead room every 60 seconds:
