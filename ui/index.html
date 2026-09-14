@@ -5207,6 +5207,32 @@
   function _sliderToRaw(v) { return Math.round(MIC_SLIDER_MAX_RAW * Math.pow(v / 100, 3)); }
   function _rawToSlider(r) { return Math.round(100 * Math.pow(Math.min(1, (r || 0) / MIC_SLIDER_MAX_RAW), 1 / 3)); }
 
+  // The default a channel starts at when it has never been tuned.
+  function _micDefaultThreshold() { return 50; }
+
+  // A slot exists as soon as you TOUCH a channel's settings — not once you have picked a light
+  // for it. Before 2026-09-13 the slot was created by the first light tap and spliced away
+  // again the moment its last light was removed, which meant (a) the threshold you had just
+  // dialled in was thrown away with it, (b) the slider was dead until a light was chosen, and
+  // (c) every later slot was RENUMBERED by the splice -- and a slot's index is its index into
+  // the mic_env shared-memory array, so clearing mic 2 quietly moved mic 3 and 4's meters.
+  // Created lazily on the first edit rather than on channel select, so merely looking at a
+  // channel does not spend one of the slots.
+  function _ensureMicSlot() {
+    if (_micSel === null) return -1;
+    const slot = _micSlotForChannel(_micSel);
+    if (slot >= 0) return slot;
+    if (micSlots.length >= 4) { _micNote('all 4 mic slots are in use'); return -1; }
+    micSlots.push({ channel: _micSel, threshold: _micDefaultThreshold(), lights: [], enabled: true });
+    return micSlots.length - 1;
+  }
+
+  // Can this channel be edited at all? Only "every slot is taken and none of them is this
+  // channel" says no -- having no lights picked yet does not.
+  function _micCanEdit() {
+    return _micSel !== null && (_micSlotForChannel(_micSel) >= 0 || micSlots.length < 4);
+  }
+
   function _renderMicDetail() {
     const box = document.getElementById('mic-detail');
     if (_micSel === null) { box.hidden = true; return; }
@@ -5216,21 +5242,21 @@
     document.getElementById('mic-detail-slot').textContent =
       slot >= 0 ? `mic ${slot + 1}` : (micSlots.length >= 4 ? 'all 4 slots in use — clear one first'
                                                             : 'tap a light below to assign one');
-    const thresh = slot >= 0 ? micSlots[slot].threshold : 50;
+    const thresh = slot >= 0 ? micSlots[slot].threshold : _micDefaultThreshold();
     document.getElementById('mic-thresh-slider').value = _rawToSlider(thresh);
-    document.getElementById('mic-thresh-slider').disabled = slot < 0;
+    document.getElementById('mic-thresh-slider').disabled = !_micCanEdit();
     document.getElementById('mic-tune-thresh').textContent = `threshold ${Math.round(thresh)}`;
     const en = document.getElementById('mic-slot-enable');
     const armed = slot < 0 || micSlots[slot].enabled !== false;
-    en.textContent = armed ? 'on' : 'off';
+    en.textContent = armed ? 'Enabled' : 'Disabled';
     en.classList.toggle('off', !armed);
-    en.disabled = slot < 0;
+    en.disabled = !_micCanEdit();
     _renderMicStage();
     _updateMicTune();
   }
 
   async function toggleMicSlotEnabled() {
-    const slot = _micSlotForChannel(_micSel);
+    const slot = _ensureMicSlot();
     if (slot < 0) return;
     micSlots[slot].enabled = micSlots[slot].enabled === false;
     _renderMicDetail();                        // optimistic: the tap must feel instant
@@ -5244,7 +5270,7 @@
     // Read the LIVE channel meter, not the slot's peak-held one: tuning wants what is arriving
     // now, and a 3s peak hold makes the bar lag every adjustment by three seconds.
     const raw = channelLevels[_micSel - 1] || 0;
-    const thresh = slot >= 0 ? micSlots[slot].threshold : 50;
+    const thresh = slot >= 0 ? micSlots[slot].threshold : _micDefaultThreshold();
     const fill = document.getElementById('mic-tune-fill');
     const tick = document.getElementById('mic-tune-tick');
     if (!fill || !tick) return;
@@ -5253,12 +5279,12 @@
     fill.style.width = `${Math.min(100, _rawToSlider(raw))}%`;
     fill.classList.toggle('over', slot >= 0 && raw >= thresh);
     tick.style.left = `${Math.min(100, _rawToSlider(thresh))}%`;
-    tick.hidden = slot < 0;
+    tick.hidden = !_micCanEdit();       // shown at the default before the first drag
     document.getElementById('mic-tune-now').textContent = `now ${Math.round(raw)}`;
   }
 
   function onMicThreshInput() {
-    const slot = _micSlotForChannel(_micSel);
+    const slot = _ensureMicSlot();
     if (slot < 0) return;
     micSlots[slot].threshold = _sliderToRaw(Number(document.getElementById('mic-thresh-slider').value));
     document.getElementById('mic-tune-thresh').textContent = `threshold ${Math.round(micSlots[slot].threshold)}`;
@@ -5302,17 +5328,13 @@
   }
 
   async function toggleMicLight(dev) {
-    let slot = _micSlotForChannel(_micSel);
-    if (slot < 0) {
-      if (micSlots.length >= 4) { _micNote('all 4 mic slots are in use'); return; }
-      micSlots.push({ channel: _micSel, threshold: 50, lights: [], enabled: true });
-      slot = micSlots.length - 1;
-    }
+    const slot = _ensureMicSlot();
+    if (slot < 0) return;
     const cur = new Set(micSlots[slot].lights || []);
     if (cur.has(dev)) cur.delete(dev); else cur.add(dev);
     micSlots[slot].lights = [...cur].sort((a, b) => a - b);
-    // A slot with no lights left is not a slot -- drop it so the four are available again.
-    if (!micSlots[slot].lights.length) micSlots.splice(slot, 1);
+    // A slot with no lights is kept, threshold and all. "Clear this channel" is how you give
+    // the slot back; emptying the list is how you re-pick which lights it drives.
     _renderMicDetail();                        // optimistic: the tap must feel instant
     _buildInputsPanel();
     await applyMicSlots();
