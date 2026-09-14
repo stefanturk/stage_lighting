@@ -11706,6 +11706,27 @@ class SceneEngine:
                 # see this method's docstring) or when restore is None (armed directly on the
                 # operator's own Pulse/Off — there's nothing to restore, so it still has to pick
                 # something to wake into).
+                # visual_instant=False, RESTORED 2026-09-13. It was True from 2026-09-02 to
+                # stop bulbs trailing the strips (see below), and the cost was that coming out
+                # of Dim snapped instead of rolling out — reported as "there doesn't seem to be
+                # a rollout when auto dim undims... it definitely correctly fades BACK to dim".
+                # The operator's own argument settled it: "I don't get why it's any different
+                # than if I just manually clicked a color and scene." It isn't. Traced both:
+                #   manual click -> request_scene(name, reason="user") -> set_scene(instant=False)
+                #   undim        -> request_scene(..., instant=True, visual_instant=False)
+                #                                              -> set_scene(instant=False)
+                # `instant` bypasses only the beat-quantized switch queue; `visual_instant`
+                # alone decides the roll-out. With it False these are the SAME call, so an
+                # undim now looks exactly like pressing the scene by hand.
+                #
+                # The 2026-09-02 symptom it reinstates: un-revealed slots keep showing the
+                # outgoing scene, and bulbs are usually revealed LAST, so leaving Dim they hold
+                # the dark Pulse look for a few seconds while strips already show the new one.
+                # That is what a roll-out IS; it simply reads more starkly out of a dark scene.
+                # If it turns out wrong again the fix is to reverse the reveal ORDER for this
+                # case (bulbs first) and keep the wave — not to disable the roll-out again.
+                #
+                # Original 2026-09-02 note, kept for the record:
                 # visual_instant=True (2026-09-02 fix): False here let the normal gate-eligible
                 # reveal cascade run (disco/fireworks/ocean/mirror/subdivide/heartbeat), and bulbs
                 # are frequently the LAST slots that cascade reveals — so they sat on
@@ -11713,7 +11734,7 @@ class SceneEngine:
                 # strips already showed the new scene's color ("bulbs come on the wrong color"
                 # user report). True skips the gate/handoff entirely so every slot renders the
                 # incoming scene from frame one, matching strips immediately.
-                self.request_scene(restore, reason="dim-exit-resumed-restore", instant=True, visual_instant=True)
+                self.request_scene(restore, reason="dim-exit-resumed-restore", instant=True, visual_instant=False)
                 return
             # Every resume — a brief dip or a long pause — is a potential change point in the
             # song (a breakdown lifting, a drop landing): pick a NEW scene, and reset to the
@@ -11741,11 +11762,11 @@ class SceneEngine:
             # like tempo lock was gating the un-dim, when the only things that should are the
             # level (loud_since/AUDIO_DIM_EXIT_S) and the Auto Dim switch itself (explicit user
             # direction 2026-08-24: "no lock or auto scene is necessary").
-            # visual_instant=True (2026-09-02 fix) — see the comment on the restore branch above;
-            # same bulb-lags-behind-strips symptom, same fix, for the random-relock path.
-            self.request_scene(random.choice(candidates), reason="dim-exit-resumed", instant=True, visual_instant=True)
+            # visual_instant=False since 2026-09-13 — see the long note on the restore branch;
+            # same trade-off, same resolution, for the random-relock path.
+            self.request_scene(random.choice(candidates), reason="dim-exit-resumed", instant=True, visual_instant=False)
         else:
-            self.request_scene(restore, reason="dim-exit-restore", instant=True, visual_instant=True)
+            self.request_scene(restore, reason="dim-exit-restore", instant=True, visual_instant=False)
 
     def _pulse_depth(self):
         """How far toward the flash peak this beat is allowed to travel, 0-1 — the confidence
