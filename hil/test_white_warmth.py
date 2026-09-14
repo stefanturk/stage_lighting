@@ -12,6 +12,7 @@ Nothing here needs lights, a desk, or the router.
 """
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import stage_lighting as sl                                        # noqa: E402
@@ -149,6 +150,103 @@ def main():
           "None, not 0.0 — 0.0 would boot an untouched rig orange")
     check("a corrupt saved value is ignored, not crashed on",
           sl.load_white_warmth({"white_warmth": "warm"}) is None)
+
+    print("white does not drift — enforced by the SERVER, not just the browser")
+    # Live 2026-09-13. "White doesn't drift" was only ever enforced client-side (the swatch
+    # disables the slider and POSTs drift 0; a UI scene change POSTs it again). Every scene
+    # change the SERVER made for itself — Auto Scene rotating, Auto Dim entering/leaving, or
+    # the rig running with no browser open at all — restored that scene's saved drift and
+    # started drifting the white away.
+    import colorsys
+
+    class _DriftEng(object):
+        _restart_drift = sl.SceneEngine._restart_drift
+        _stop_drift = sl.SceneEngine._stop_drift
+
+        def __init__(self, is_white):
+            self._live_color_is_white = is_white
+            self.live_color = (255, 196, 137) if is_white else (255, 0, 110)
+            self.staged_color = self.live_color
+            self._drift_lock = threading.Lock()
+            self._drift_stop = threading.Event()
+            self._drift_gen = 0
+            self._drift_thread = None
+            self._gliding = False
+            self._drift_anchor_h = 0.0
+
+    w = _DriftEng(is_white=True)
+    w._restart_drift()
+    check("white: _restart_drift starts no drift thread", w._drift_thread is None)
+    c = _DriftEng(is_white=False)
+    c._restart_drift()
+    started = c._drift_thread is not None
+    c._drift_stop.set()
+    if c._drift_thread:
+        c._drift_thread.join(timeout=1)
+    check("a real colour still drifts normally", started)
+
+    # The other half: picking white does NOT restart the drift thread (a running drift
+    # re-centres on the new colour instead of restarting — see _update_staged_color), so an
+    # ALREADY-RUNNING drift would carry on rotating the hue of the white that just replaced
+    # its colour. Drive one real tick of _drift_loop to prove it now stands down.
+    class _OneTickStop(object):
+        """A stop Event that lets exactly one loop pass happen, then ends the loop."""
+        def __init__(self, eng):
+            self.eng, self.passes = eng, 0
+
+        def is_set(self):
+            return False
+
+        def wait(self, _s):
+            self.passes += 1
+            if self.passes > 1:
+                self.eng._drift_gen += 1        # supersede this generation -> loop exits
+            return False
+
+    class _LoopEng(object):
+        _drift_loop = sl.SceneEngine._drift_loop
+        DRIFT_TICK_S = sl.SceneEngine.DRIFT_TICK_S
+
+        def __init__(self):
+            self._live_color_is_white = True
+            self.staged_color = (255, 196, 137)
+            self.live_color = (137, 255, 137)   # already drifted off to green
+            self.drift_amount = 0.8             # a real drift is running
+            self._drift_gen = 0
+            self._drift_anchor_h = 0.0
+            self.applied = 0
+
+        def _apply_drift_to_scene(self, **kw):
+            self.applied += 1
+
+    le = _LoopEng()
+    le._drift_stop = _OneTickStop(le)
+    le._drift_loop(0)
+    check("a drift already running stands down when white is picked",
+          le.live_color == le.staged_color,
+          "live=%s staged=%s" % (le.live_color, le.staged_color))
+    check("...and it does not keep repainting the scene with a drifted hue", le.applied == 0)
+
+    # The damage, stated as a number, so this can never be dismissed as theoretical.
+    wr, wg, wb = sl.SceneEngine.HIGHLIGHT_BULB_WARM_WHITE
+    _h, _s, _v = colorsys.rgb_to_hsv(wr / 255, wg / 255, wb / 255)
+    drifted = tuple(int(x * 255) for x in colorsys.hsv_to_rgb((_h + 0.25) % 1.0, _s, _v))
+    check("warm white is saturated enough to visibly drift, which is why this matters",
+          _s > 0.4 and drifted != (wr, wg, wb),
+          "sat=%.3f -> a quarter-turn of hue gives %s" % (_s, drifted))
+    _ch, _cs, _cv = colorsys.rgb_to_hsv(1.0, 1.0, 1.0)
+    check("...while fully-cool white was only ever immune by accident", _cs == 0.0,
+          "zero saturation, so rotating its hue does nothing — that is why the OLD "
+          "two-white palette never showed this")
+
+    print("every white in the rig follows the knob — no fixed literals left")
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "stage_lighting.py")).read()
+    hc = src[src.index("    def _highlight_color(self"):]
+    hc = hc[:hc.index("\n    def ", 10)]
+    check("_highlight_color's no-hue fallback is not a hard-coded white",
+          "255, 255, 255, True" not in hc and "self._warm_white()" in hc,
+          "it was the last fixed white left after a4eac4d")
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0

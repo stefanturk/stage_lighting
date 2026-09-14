@@ -8321,6 +8321,18 @@ class SceneEngine:
 
     def _restart_drift(self):
         self._stop_drift()
+        # White does not drift. Until now that rule lived ONLY in the browser — the swatch
+        # disables the slider and POSTs drift 0, and a UI scene change POSTs it again
+        # afterwards. Nothing enforced it server-side, so every scene change the server made
+        # for itself (Auto Scene rotating, Auto Dim entering/leaving) restored that scene's
+        # saved drift and started drifting the white. Drift rotates hue and preserves
+        # saturation, and warm white is a SATURATED colour (0.463 at warmth 0) — so it wandered
+        # off to (137,255,137), a green. Only fully-cool white was ever immune, and only by
+        # accident, because its saturation is zero. Back when there were two white swatches
+        # that accident covered one of them and the palette flag covered the other; merging
+        # them into one warmth-blended white left everything below full-cool exposed.
+        if self._live_color_is_white:
+            return
         with self._drift_lock:
             self._drift_stop = threading.Event()
             self._drift_gen += 1
@@ -8339,6 +8351,14 @@ class SceneEngine:
             self._drift_stop.wait(self.DRIFT_TICK_S)
             if self._drift_stop.is_set():
                 break
+            # Also checked here, not just in _restart_drift: picking white does NOT restart the
+            # drift thread (a normal drift re-centres on the new colour instead — see
+            # _update_staged_color), so an already-running drift would happily carry on
+            # rotating the hue of the white that just replaced its colour. Holding live_color
+            # at staged_color keeps the stage on the exact white the knob is asking for.
+            if self._live_color_is_white:
+                self.live_color = self.staged_color
+                continue
             max_dev = self.drift_amount * 1.0
             if max_dev < 0.001:
                 continue
@@ -13948,7 +13968,11 @@ class SceneEngine:
             r, g, b = self.live_color
             m = max(r, g, b)
         if m <= 0:
-            return 255, 255, 255, True   # nothing to scale from — white spotlight
+            # Nothing to scale from (a held strip on a wholly black frame) — a white spotlight.
+            # Follows the warmth knob like every other white in the rig; it was the last fixed
+            # literal left after a4eac4d moved the mapping identify flash onto the knob.
+            wr, wg, wb = self._warm_white()
+            return wr, wg, wb, True
         scale = 255.0 / m
         return int(r * scale), int(g * scale), int(b * scale), True
 
