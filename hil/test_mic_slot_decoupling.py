@@ -117,6 +117,7 @@ def browser_checks():
 %s
 function _micSlotForChannel(ch) { return micSlots.findIndex(s => s && s.channel === ch); }
 function _micNote() {}
+let micDefaultThreshold = 1000;   // what /state publishes; the panel reads it from there
 function _renderMicDetail() {}
 function _buildInputsPanel() {}
 function applyMicSlots() {}
@@ -154,6 +155,36 @@ console.log(JSON.stringify({ after, madeSlot, made: micSlots[3] || null,
           and r["made"]["lights"] == [], "%s" % (r["made"],))
     check("a 5th channel is refused once every slot is spoken for",
           r["canEditWhenFull"] is False)
+
+    print("the threshold slider only ever produces multiples of 100")
+    curve = js[js.index("const MIC_SLIDER_MAX_RAW"):js.index("function _renderMicDetail")]
+    probe = curve + """
+const bad = [], vals = new Set();
+for (let v = 0; v <= MIC_SLIDER_POSITIONS; v++) {
+  const r = _sliderToRaw(v);
+  vals.add(r);
+  if (v > 0 && r % MIC_THRESH_STEP !== 0) bad.push([v, r]);
+}
+const stable = [100, 1000, 1100, 2200, 2500, 5000, 20000]
+  .every(r => _sliderToRaw(_rawToSlider(r)) === r);
+console.log(JSON.stringify({ bad: bad.length, zero: _sliderToRaw(0), floor: _sliderToRaw(1),
+                             stable, has1000: [...vals].includes(1000),
+                             pct1000: _rawToPct(1000), pctMax: _rawToPct(20000) }));
+"""
+    q = json.loads(subprocess.check_output(["node", "-e", probe]).decode())
+    check("every position above zero lands on a multiple of 100", q["bad"] == 0,
+          "%d strays" % q["bad"])
+    check("position 0 is the only way to reach raw 0", q["zero"] == 0 and q["floor"] == 100,
+          "0->%s, 1->%s" % (q["zero"], q["floor"]))
+    check("1000 — the default — is actually reachable by dragging", q["has1000"] is True)
+    # If this drifts, re-opening the panel silently rewrites a threshold nobody touched.
+    check("a saved multiple of 100 round-trips through the slider unchanged",
+          q["stable"] is True)
+    # The reason the curve was kept instead of going linear with step=100.
+    check("the bar is still readable down where thresholds live",
+          q["pct1000"] > 25.0, "raw 1000 sits at %.1f%% of the bar (linear would be 5%%)"
+          % q["pct1000"])
+    check("...and the top of the bar is the top of the slider", round(q["pctMax"]) == 100)
 
 
 # ──────────────────────────────────────────────────────────────── the server half ──

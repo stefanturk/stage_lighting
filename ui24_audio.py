@@ -206,12 +206,21 @@ MIC_SLOTS = 4     # "up to 4 instruments could have this light configured (for n
                   # later)" -- the shared-memory array is sized 8 wide for headroom, but the
                   # settings shape, the gates and the UI all agree on 4 today.
 
-DEFAULT_MIC_THRESHOLD = 50.0   # Raw int16. Deliberately LOW. The desk's vocal channels measure
-                               # 7-8 raw idle and 19-41 raw with someone singing (live-measured
-                               # 2026-09-11 and 2026-09-12), so the old 5000/6400 defaults were
-                               # ~150x too high and presented as "the light is broken". A
-                               # default that never fires is worse than one that fires too
-                               # eagerly, because the second one is visibly a tuning job.
+DEFAULT_MIC_THRESHOLD = 1000.0  # Raw int16, and only ever used where the file has no value --
+                                # every channel already tuned keeps its own number.
+                                #
+                                # History, because this has moved twice for opposite reasons. It
+                                # was 5000/6400, which was ~150x above what the desk was then
+                                # producing (7-8 raw idle, 19-41 raw with someone singing,
+                                # measured 2026-09-11/12), so mic lights presented as "the light
+                                # is broken" rather than as a tuning job; it went to 50 on that
+                                # evidence. The desk's gain staging has since changed: the four
+                                # channels configured on the live rig sit at 1947, 2212, 2353 and
+                                # 2500 (read off /state 2026-09-14). A default of 50 against that
+                                # is the opposite failure -- it fires on everything, constantly.
+                                # 1000 sits under every one of those four and well over idle, so
+                                # a fresh channel does something visible and is still worth
+                                # tuning. Set on request 2026-09-14.
 
 
 def _parse_mic_slots(cfg):

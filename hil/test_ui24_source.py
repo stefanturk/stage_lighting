@@ -196,11 +196,18 @@ def main():
           src.mic_slots[1] == {"channel": 21, "threshold": u.DEFAULT_MIC_THRESHOLD})
     check("an unconfigured slot has no channel at all",
           src.mic_slots[3]["channel"] is None)
-    # THE DEFAULT THAT HAS COST TWO SESSIONS. The desk's vocal channels peak at 19-41 raw; the
-    # old 5000 default was ~150x above anything they produce, so the feature presented as
-    # "the light is broken" rather than as "turn the threshold down".
-    check("the default threshold is low enough for a real quiet mic to reach",
-          u.DEFAULT_MIC_THRESHOLD <= 100.0, "%.0f raw" % u.DEFAULT_MIC_THRESHOLD)
+    # THE DEFAULT THAT HAS COST TWO SESSIONS, in both directions. It was 5000/6400 when the desk
+    # peaked at 19-41 raw, ~150x too high, and the feature presented as "the light is broken";
+    # it went to 50. The desk's gain staging then changed and 50 became the opposite failure --
+    # a channel that fires on room noise. The four channels configured on the live rig read
+    # 1947/2212/2353/2500 off /state on 2026-09-14, so the bound is now both-sided: a default
+    # that cannot reach what a singer produces is useless, and one under the idle floor is worse
+    # than useless. Widen this deliberately if the desk is re-gained again -- do not just move it
+    # to whatever the constant happens to say, which would make this check prove nothing.
+    check("the default threshold is under every threshold anyone has actually tuned",
+          u.DEFAULT_MIC_THRESHOLD <= 1947.0, "%.0f raw" % u.DEFAULT_MIC_THRESHOLD)
+    check("...and well clear of an idle channel's floor",
+          u.DEFAULT_MIC_THRESHOLD >= 100.0, "%.0f raw" % u.DEFAULT_MIC_THRESHOLD)
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0

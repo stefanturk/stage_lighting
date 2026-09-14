@@ -19433,6 +19433,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "mic_lights": {str(k): v for k, v in engine._mic_lights.items()},
                     "mic_lights_cfg": engine._mic_lights_cfg,
                     "mic_light_enabled": engine.mic_light_enabled,
+                    # The browser needs the same default the server would apply, so a
+                    # freshly touched channel shows the number it is actually going to get
+                    # rather than a literal of its own that drifts the next time this moves.
+                    "mic_default_threshold": ui24_audio.DEFAULT_MIC_THRESHOLD,
                     # What the Mic Light switch paints itself with. Both are decided server-side
                     # — see SceneEngine.mic_state — so the knob cannot drift from what the rig
                     # is actually doing.

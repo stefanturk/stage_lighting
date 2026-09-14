@@ -2370,7 +2370,7 @@
           <div class="mic-detail-tune">
             <div class="mic-tune"><i id="mic-tune-fill"></i><u id="mic-tune-tick"></u></div>
             <div class="mic-tune-nums"><span id="mic-tune-now">now 0</span><b id="mic-tune-thresh">threshold 50</b></div>
-            <input type="range" class="mic-thresh-slider" id="mic-thresh-slider" min="0" max="100" value="0"
+            <input type="range" class="mic-thresh-slider" id="mic-thresh-slider" min="0" max="1000" step="1" value="0"
                    oninput="onMicThreshInput()" onchange="applyMicSlots()">
             <!-- Directly under the slider, on request 2026-09-13: these two act on the channel
                  the slider is tuning, and they used to sit below the whole light picker. -->
@@ -3445,6 +3445,7 @@
       // Only adopt the server's slot list while the panel is CLOSED. With it open the local
       // copy is the one being edited, and a 30Hz poll would fight every drag of the slider.
       if (!_inputsPanelOpen) micSlots = data.mic_lights_cfg ?? micSlots;
+      micDefaultThreshold = data.mic_default_threshold ?? micDefaultThreshold;
       _updateMicMeters();
     }
     if (data.auto_dim_manual_hold !== undefined) {
@@ -5199,16 +5200,42 @@
     _renderMicDetail();
   }
 
-  // The slider is 0-100 but thresholds are raw int16 and the useful range is wildly different
-  // per channel -- a quiet vocal mic lives around 20-40, a line feed around 3000-5000. A linear
-  // 0-32767 slider would put every vocal channel inside the first pixel. This curve gives the
-  // low end most of the travel while still reaching a hot line feed at the top.
+  // Thresholds are raw int16 and the useful range is wildly different per channel -- a quiet
+  // vocal mic lives in the tens, a hot desk feed in the low thousands. A LINEAR 0-20000 slider
+  // would put every vocal channel inside the first pixel, so the travel is cubic: the low end
+  // gets most of it and the top still reaches a hot line feed.
+  //
+  // Values land on multiples of 100 on request 2026-09-14 ("1000, 1100, etc"). Note the step is
+  // on the OUTPUT, not the input: a linear slider with step=100 would have been the obvious
+  // reading of that, and it would have thrown away the curve and made the tuning bar unreadable
+  // down where vocal channels actually live. So the slider has 1000 positions, the curve maps
+  // them, and the result is rounded to the nearest 100 -- every reachable value ends in "00"
+  // and the low end keeps its resolution.
+  //
+  // The floor matters: raw 0 means "never open" in the child's gate (_MicGate.update refuses to
+  // open on open_raw <= 0), so without the Math.max the whole left third of the slider would
+  // quietly be a dead zone. Position 0 alone gives 0, and that reads as off.
   const MIC_SLIDER_MAX_RAW = 20000;
-  function _sliderToRaw(v) { return Math.round(MIC_SLIDER_MAX_RAW * Math.pow(v / 100, 3)); }
-  function _rawToSlider(r) { return Math.round(100 * Math.pow(Math.min(1, (r || 0) / MIC_SLIDER_MAX_RAW), 1 / 3)); }
+  const MIC_SLIDER_POSITIONS = 1000;
+  const MIC_THRESH_STEP = 100;
+  function _sliderToRaw(v) {
+    v = Number(v) || 0;
+    if (v <= 0) return 0;
+    const raw = MIC_SLIDER_MAX_RAW * Math.pow(v / MIC_SLIDER_POSITIONS, 3);
+    return Math.max(MIC_THRESH_STEP, Math.round(raw / MIC_THRESH_STEP) * MIC_THRESH_STEP);
+  }
+  function _rawToSlider(r) {
+    return Math.round(MIC_SLIDER_POSITIONS * Math.pow(Math.min(1, (r || 0) / MIC_SLIDER_MAX_RAW), 1 / 3));
+  }
+  // Same curve as a 0-100 percentage, for the tuning bar and its tick. Kept separate from
+  // _rawToSlider so widening the slider cannot silently turn the bar into a 10%-wide sliver.
+  function _rawToPct(r) { return _rawToSlider(r) / (MIC_SLIDER_POSITIONS / 100); }
 
-  // The default a channel starts at when it has never been tuned.
-  function _micDefaultThreshold() { return 50; }
+  // The default a channel starts at when it has never been tuned. Read from /state so it is the
+  // SAME number the server would have applied (ui24_audio.DEFAULT_MIC_THRESHOLD); the literal is
+  // only the pre-first-poll fallback.
+  let micDefaultThreshold = 1000;
+  function _micDefaultThreshold() { return micDefaultThreshold; }
 
   // A slot exists as soon as you TOUCH a channel's settings — not once you have picked a light
   // for it. Before 2026-09-13 the slot was created by the first light tap and spliced away
@@ -5276,9 +5303,9 @@
     if (!fill || !tick) return;
     // Both bar and tick are drawn on the SLIDER's curve, so the line sits exactly where the
     // slider put it. On a linear scale a threshold of 30 and a peak of 40 land on the same pixel.
-    fill.style.width = `${Math.min(100, _rawToSlider(raw))}%`;
+    fill.style.width = `${Math.min(100, _rawToPct(raw))}%`;
     fill.classList.toggle('over', slot >= 0 && raw >= thresh);
-    tick.style.left = `${Math.min(100, _rawToSlider(thresh))}%`;
+    tick.style.left = `${Math.min(100, _rawToPct(thresh))}%`;
     tick.hidden = !_micCanEdit();       // shown at the default before the first drag
     document.getElementById('mic-tune-now').textContent = `now ${Math.round(raw)}`;
   }
