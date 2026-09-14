@@ -5070,22 +5070,9 @@
   // DOM work behind a closed modal is 30Hz of nothing.
   let _inputsPanelOpen = false;
 
-  // Told to the server while the panel is up: mic lights then stay off the stage unless the
-  // room is quiet, so dragging a threshold around mid-song does not put on a light show. The
-  // server lapses the declaration on its own (MIC_TUNING_TTL_S), so this re-states it rather
-  // than latching it once — a browser closed mid-set must not leave the lights suppressed.
-  let _micTuningTimer = null;
-  function _setMicTuning(on) {
-    clearInterval(_micTuningTimer);
-    _micTuningTimer = null;
-    _postMic({ tuning: !!on });
-    if (on) _micTuningTimer = setInterval(() => _postMic({ tuning: true }), 8000);
-  }
-
   async function openInputsPanel() {
     document.getElementById('inputs-panel-modal').classList.remove('hidden');
     _inputsPanelOpen = true;
-    _setMicTuning(true);
     _buildInputsPanel();
     _updateInputsPanel();
     // The stage map and the slot list are fetched once per open rather than tracked on every
@@ -5105,7 +5092,6 @@
   function closeInputsPanel() {
     _inputsPanelOpen = false;
     _micSel = null;
-    _setMicTuning(false);
     document.getElementById('inputs-panel-modal').classList.add('hidden');
   }
 
@@ -5444,7 +5430,7 @@
       // Say which it was. A change that saved but did not reach the running capture child
       // behaves exactly like a wrong threshold, and guessing between those is the trap.
       if (body.slots) _micNote(r.mic_applied_live ? 'applied live' : 'saved — restart to apply');
-      else if (!('tuning' in body)) _micNote('');   // the keepalive must not wipe the note
+      else _micNote('');
     } catch (e) { _micNote('failed'); }
   }
 

@@ -7389,11 +7389,6 @@ class SceneEngine:
     MIC_ATTACK_S = 0.0       # instant, on purpose — "no ramp"
     MIC_HOLD_S = 0.5         # stays fully lit this long after the input drops back under its gate
     MIC_FADE_S = 0.5         # then eases out over this
-    # How long a "the Mic Light panel is open" declaration is trusted before it lapses. The panel
-    # re-states it well inside this while it is up; the TTL is purely so a browser that is closed
-    # (or walks off the wifi) mid-set cannot leave the mic lights suppressed for the rest of the
-    # night with nothing on screen to explain it. Failing OPEN is the only safe direction here.
-    MIC_TUNING_TTL_S = 20.0
     # Hold-to-highlight on a single BULB (not a strip/segment) shows this fixed warm white instead
     # of a value-maxed version of whatever color it was already showing — user request 2026-08-27:
     # identifying a bulb by touch reads better as a plain, familiar "work light" than as its own
@@ -7877,8 +7872,6 @@ class SceneEngine:
         # deadline passes (MIC_HOLD_S), which is what keeps a light up across the gaps between
         # words. The gate itself is instantaneous by design — see ui24_audio._MicGate.
         self._mic_release_at = {}
-        # Monotonic deadline while the Mic Light panel is open — see _mic_suppressed_by_tuning.
-        self._mic_tuning_until = 0.0
         self._ui_highlight = set() # devices the operator is pressing, tracked separately so the
                                    # two sources can be unioned -- see _apply_highlight_union
         self._mic_stop = threading.Event()
@@ -13975,11 +13968,6 @@ class SceneEngine:
         the switch cannot claim to be ready while the loop is parked for a reason the operator
         should fix.
 
-        Deliberately NOT included: the tuning suppression (see _mic_suppressed_by_tuning). That
-        one is temporary, self-clearing, and happening while the operator is looking at the panel
-        that caused it — painting the alarm colour for it would be crying wolf about something
-        they are doing on purpose.
-
         `lit` is "there is mic-driven light on stage at this instant", and that INCLUDES the
         fade tail. A switch going dark half a second before the lights do would be contradicting
         the stage, which is the one thing an indicator must never do."""
@@ -13997,33 +13985,6 @@ class SceneEngine:
             f.get('mic') and (now - f.get('t0', 0.0)) < f.get('dur', self.HIGHLIGHT_FADE_S)
             for f in list(self._highlight_fade.values()))
         return armed, lit
-
-    def _mic_suppressed_by_tuning(self):
-        """Is someone configuring mic lights right now, in a room that is NOT quiet?
-
-        Opening the Mic Light panel mid-set and dragging a threshold around fires the lights it
-        is pointed at, which is a light show nobody asked for in the middle of a song. So while
-        the panel is up, the rule is:
-
-          quiet room  -> mic lights behave exactly as normal, so you can SEE the threshold you
-                         are dragging take effect. This is the point of tuning at all.
-          band playing -> nothing reaches the stage. You tune off the meter and the threshold
-                         line instead, and the show is undisturbed.
-
-        "Quiet" is Auto Dim's own measure (AUDIO_DIM_QUIET_S against silent_for), deliberately
-        not a second definition of silence for the rig to disagree with itself about.
-
-        Note this suppresses the LIGHT, never the configuration: channel and threshold still
-        reach the capture child immediately either way, so nothing is queued up to surprise
-        anyone when the panel closes."""
-        if time.monotonic() >= self._mic_tuning_until:
-            return False
-        try:
-            return self.audio_tempo.silent_for < AUDIO_DIM_QUIET_S
-        except Exception:
-            # No audio source to ask. Suppress: the panel is open, and a wrong guess that keeps
-            # the stage still is recoverable, while a wrong guess that lights it mid-song is not.
-            return True
 
     def _mic_slot_live(self, slot):
         """Is this mic slot lighting its devices right now — gate open, or inside MIC_HOLD_S of
@@ -14075,8 +14036,7 @@ class SceneEngine:
         tick would be a full stage write at 100Hz."""
         while not self._mic_stop.is_set():
             armed = (self.mic_light_enabled and self._mic_lights
-                     and self.current != "off"
-                     and not self._mic_suppressed_by_tuning())
+                     and self.current != "off")
             try:
                 if armed:
                     want = {dev for dev, slots in self._mic_lights.items()
@@ -19972,12 +19932,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length)) if length else {}
                 _s = load_settings()
                 _cfg = dict(_s.get("ui24", {}) or {})
-                if "tuning" in body:
-                    # Re-stated by the panel while it is open rather than latched, so a browser
-                    # closed mid-set cannot leave the lights suppressed all night.
-                    engine._mic_tuning_until = (time.monotonic() + engine.MIC_TUNING_TTL_S
-                                                if body.get("tuning") else 0.0)
-                    engine._mic_wake.set()
+                # "tuning" used to live here: while the Mic Light panel was open it suppressed
+                # every mic light unless the room was silent, so that dragging a threshold
+                # mid-song could not put on a light show. Removed 2026-09-14 on request -- the
+                # cost of it was that opening the panel to map ONE channel stopped every other
+                # mic light on the rig, which is what actually gets noticed on stage. The trade
+                # is real and deliberate: a threshold dragged mid-song now fires its lights.
                 if "on" in body:
                     engine.mic_light_enabled = bool(body.get("on"))
                     _cfg["mic_light_enabled"] = engine.mic_light_enabled

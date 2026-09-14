@@ -61,8 +61,6 @@ class _Eng(object):
     HL_ROLL_STEP_S = sl.SceneEngine.HL_ROLL_STEP_S
 
     mic_state = sl.SceneEngine.mic_state
-    _mic_suppressed_by_tuning = sl.SceneEngine._mic_suppressed_by_tuning
-    MIC_TUNING_TTL_S = sl.SceneEngine.MIC_TUNING_TTL_S
     _mic_slot_live = sl.SceneEngine._mic_slot_live
     _mic_light_loop = sl.SceneEngine._mic_light_loop
     _apply_highlight_union = sl.SceneEngine._apply_highlight_union
@@ -83,7 +81,6 @@ class _Eng(object):
         self._mic_lights_cfg = []
         self._mic_held = set()
         self._mic_release_at = {}
-        self._mic_tuning_until = 0.0
         self._ui_highlight = set()
         self._highlight = set()
         self._highlight_fade = {}
@@ -426,57 +423,36 @@ def _run(clk):
     check("a finger fade is not mic light", e2.mic_state() == (True, False),
           "%s" % e2._highlight_fade)
 
-    print("the Mic Light panel does not put on a light show mid-song")
-    # Dragging a threshold around fires whatever it is pointed at. In a quiet room that is the
-    # POINT — you need to see it take effect. With the band playing it is a light show nobody
-    # asked for, so the lights stay off the stage and you tune off the meter instead.
-    e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]})
-    e._mic_tuning_until = clk.t + 10.0
-    e.audio_tempo.silent_for = 99.0                  # quiet room
-    check("quiet room: not suppressed", e._mic_suppressed_by_tuning() is False)
-    e.tick()
-    check("...so the light comes on and you can see the threshold work",
-          e._mic_held == {0}, "%s" % sorted(e._mic_held))
+    print("having the Mic Light panel open does not stop the other mic lights")
+    # REVERSED 2026-09-14, on request. While the panel was open, mic lights were suppressed
+    # unless the room was quiet (Auto Dim's own AUDIO_DIM_QUIET_S measure) so that dragging a
+    # threshold mid-song could not put on a light show. What that cost in practice: opening the
+    # panel to map ONE channel silently stopped EVERY mic light on the rig, which is the thing
+    # that gets noticed on stage. The show is now never interrupted by a panel being open, and
+    # the price -- a threshold dragged mid-song fires its own lights -- is the deliberate trade.
+    #
+    # There is no flag left to set, so what this pins is that no room-loudness condition has
+    # crept back into the arming test. If one does, these fire.
+    for silent_for, label in ((99.0, "silent room"), (0.0, "band playing"),
+                              (sl.AUDIO_DIM_QUIET_S - 0.01, "just under Auto Dim's quiet line")):
+        e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]})
+        e.audio_tempo.silent_for = silent_for
+        e.tick()
+        check("%s: the light still comes on" % label, e._mic_held == {0},
+              "silent_for=%s -> %s" % (silent_for, sorted(e._mic_held)))
 
-    e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]})
-    e._mic_tuning_until = clk.t + 10.0
-    e.audio_tempo.silent_for = 0.0                   # band playing
-    check("band playing: suppressed", e._mic_suppressed_by_tuning() is True)
-    e.tick()
-    check("...so nothing reaches the stage", e._mic_held == set())
-    check("and the loop parks rather than spinning while it waits",
-          e.tick() == [sl.MIC_IDLE_POLL_S])
-
-    # Auto Dim's own measure, not a second definition of silence for the rig to disagree with.
-    e.audio_tempo.silent_for = sl.AUDIO_DIM_QUIET_S - 0.01
-    check("just under Auto Dim's quiet threshold is still 'the band is playing'",
-          e._mic_suppressed_by_tuning() is True, "%ss" % e.audio_tempo.silent_for)
-    e.audio_tempo.silent_for = sl.AUDIO_DIM_QUIET_S
-    check("...and at it, the room counts as quiet", e._mic_suppressed_by_tuning() is False)
-
-    print("an abandoned panel cannot suppress the lights all night")
-    # A browser closed (or walked off the wifi) mid-set would otherwise leave the mic lights dead
-    # for the rest of the night with nothing on screen to explain it. Failing OPEN is the only
-    # safe direction.
-    e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]})
-    e.audio_tempo.silent_for = 0.0
-    e._mic_tuning_until = clk.t + sl.SceneEngine.MIC_TUNING_TTL_S
-    check("suppressed while the declaration is fresh", e._mic_suppressed_by_tuning() is True)
-    clk.t += sl.SceneEngine.MIC_TUNING_TTL_S + 0.01
-    check("it lapses on its own once nothing re-states it",
-          e._mic_suppressed_by_tuning() is False, "TTL %ss" % sl.SceneEngine.MIC_TUNING_TTL_S)
-    e.tick()
-    check("and the lights come straight back", e._mic_held == {0})
-
-    print("closing the panel re-arms at once")
-    e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]})
-    e.audio_tempo.silent_for = 0.0
-    e._mic_tuning_until = clk.t + 10.0
-    e.tick()
-    check("suppressed with the panel open", e._mic_held == set())
-    e._mic_tuning_until = 0.0                        # what POST /mic_lights {tuning:false} does
-    e.tick()
-    check("lit the instant it closes, without waiting out the TTL", e._mic_held == {0})
+    # The arming test is the only place this could come back, so read it directly.
+    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "stage_lighting.py"), encoding="utf-8").read()
+    loop = src[src.index("    def _mic_light_loop"):]
+    loop = loop[:loop.index("\n    def ", 10)]
+    arming = loop[loop.index("armed ="):loop.index("try:", loop.index("armed ="))]
+    check("nothing in the arming test asks how loud the room is",
+          "silent_for" not in arming and "tuning" not in arming and "suppress" not in arming,
+          arming.strip().replace("\n", " "))
+    check("and the engine carries no tuning deadline any more",
+          not hasattr(sl.SceneEngine, "MIC_TUNING_TTL_S")
+          and not hasattr(sl.SceneEngine, "_mic_suppressed_by_tuning"))
 
     print("tuning never turns the switch red")
     # It is temporary, self-clearing, and happening while the operator is looking at the panel
