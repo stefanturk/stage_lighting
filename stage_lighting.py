@@ -8211,6 +8211,13 @@ class SceneEngine:
         # False — see _pulse_cycle_begin, and the user report in _pulse_cycle_end.
         self._pulse_cycle_open = False
         self._pulse_cycle_t0 = 0.0    # liveness stamp, refreshed on every begin — see the watchdog
+        # A style/rate change the user has asked for but that has not been allowed to take effect
+        # yet, because a flash cycle is still in flight. None when nothing is pending. The LIVE
+        # attributes keep their names so every read site in the fire path is untouched; these are
+        # what /state reports and what _beat_pulse_loop commits at the trough. Reported 2026-09-13:
+        # "start the next kind of beat light after doing a complete cycle, so it doesnt glitch".
+        self._pulse_style_req = None
+        self._pulse_rate_req = None
         # "reverse" style's build-up runs during the WHOLE gap leading up to the beat it's armed
         # for (so the peak lands exactly ON that beat, not after it — mirror of soft's rise, but
         # spanning virtually the whole gap instead of a short pre-rise window), claiming
@@ -12120,10 +12127,15 @@ class SceneEngine:
                 if self.real is not None:
                     self.real.pulse_reassert(final=True)
             finally:
-                # The trough. `finally` so an exception can never wedge _pulse_cycle_open True and
-                # leave Beat Light unable to switch off — see _fire_pulse_decay for the full note.
-                if my_gen == self._pulse_gen:
-                    self._pulse_cycle_end()
+                # Closed UNCONDITIONALLY, unlike every other ramp's gen-guarded close. Reverse is
+                # the one style whose next cycle begins before the previous one has finished: the
+                # release early-fires PULSE_REVERSE_LEAD_S before its beat, and the next build is
+                # armed AT that beat, so the two overlap by ~0.1s. Gen-guarding here would mean
+                # the flag never came down at all while reverse was running — Beat Light could
+                # not be switched off and no deferred style change could ever land. Closing anyway
+                # is honest: the build that just opened is still sitting at the bottom of its ramp,
+                # which is exactly the moment a change is meant to land.
+                self._pulse_cycle_end()
         threading.Thread(target=_release, daemon=True).start()
 
     def _pulse_stride(self, audio_active):
@@ -12453,6 +12465,18 @@ class SceneEngine:
                 if time_to_target <= self.PULSE_REVERSE_LEAD_S:
                     reverse_release_armed_bi = reverse_build_armed_bi
                     self._fire_pulse_reverse_release(reverse_build_armed_bi)
+
+            # A style or rate the user picked mid-flash lands here, at the trough. Switching
+            # mid-cycle used to be visible: soft's rise still climbing and then hard snapping to
+            # peak over the top of it, or a rate change moving the stride so the beat the rise was
+            # armed for no longer fired at all.
+            if not self._pulse_cycle_open:
+                if self._pulse_style_req is not None:
+                    self.pulse_style = self._pulse_style_req
+                    self._pulse_style_req = None
+                if self._pulse_rate_req is not None:
+                    self.pulse_rate = self._pulse_rate_req
+                    self._pulse_rate_req = None
 
             # Watchdog on the cycle flag. Every ramp thread clears it in a `finally`, so this
             # only fires if a thread died between that and its trough restore, or if a fall was
@@ -19240,8 +19264,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         if (engine._scene_beat_off_t
                             and time.monotonic() - engine._scene_beat_off_t < 3.0) else None),
                     "pulse_enabled": engine.pulse_enabled,
-                    "pulse_style": engine.pulse_style,
-                    "pulse_rate": engine.pulse_rate,
+                    # The REQUESTED values, so the UI's button lights up the instant it is
+                    # pressed even though the change itself waits for the flash to finish. The
+                    # _active pair says what is actually driving the lights right now.
+                    "pulse_style": engine._pulse_style_req or engine.pulse_style,
+                    "pulse_rate": (engine._pulse_rate_req
+                                   if engine._pulse_rate_req is not None else engine.pulse_rate),
+                    "pulse_style_active": engine.pulse_style,
+                    "pulse_rate_active": engine.pulse_rate,
                     "favorite_scenes": sorted(engine.favorite_scenes),
                     # On but NOT flashing is a real, common state (no lock, nothing audible,
                     # confidence under AUDIO_CONF_FLASH_MIN, Auto Dim parked, scene is off/strobe)
@@ -19624,20 +19654,29 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 style = body.get("style")
                 if style not in ("soft", "medium", "hard", "reverse"):
                     self.send_response(400); self.end_headers(); return
-                if style != engine.pulse_style:
-                    engine.pulse_style = style
+                # Requested, not applied: _beat_pulse_loop commits it once the flash cycle in
+                # flight reaches the trough (usually within a tick, since most of the time there
+                # is no cycle open at all). Compared against the REQUESTED value so pressing the
+                # same button twice is still a no-op.
+                if style != (engine._pulse_style_req or engine.pulse_style):
+                    engine._pulse_style_req = style
                     save_settings_keys(pulse_style=style)
-                self._json({"pulse_style": engine.pulse_style})
+                self._json({"pulse_style": engine._pulse_style_req or engine.pulse_style})
             elif self.path == "/pulse_rate":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
                 rate = body.get("rate")
                 if rate not in (0.5, 1, 2, 4):
                     self.send_response(400); self.end_headers(); return
-                if rate != engine.pulse_rate:
-                    engine.pulse_rate = rate
+                # Requested, not applied — same deferral as /pulse_style above.
+                cur_rate = (engine._pulse_rate_req if engine._pulse_rate_req is not None
+                            else engine.pulse_rate)
+                if rate != cur_rate:
+                    engine._pulse_rate_req = rate
                     save_settings_keys(pulse_rate=rate)
-                self._json({"pulse_rate": engine.pulse_rate})
+                self._json({"pulse_rate": (engine._pulse_rate_req
+                                           if engine._pulse_rate_req is not None
+                                           else engine.pulse_rate)})
             elif self.path == "/favorites":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}

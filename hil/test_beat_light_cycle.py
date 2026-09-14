@@ -60,6 +60,8 @@ class _Eng(object):
 
     _fire_pulse_decay = sl.SceneEngine._fire_pulse_decay
     _fire_pulse_pre_rise = sl.SceneEngine._fire_pulse_pre_rise
+    _fire_pulse_reverse_release = sl.SceneEngine._fire_pulse_reverse_release
+    _fire_pulse_hard = sl.SceneEngine._fire_pulse_hard
     _pulse_rise_s = sl.SceneEngine._pulse_rise_s
     _pulse_cycle_begin = sl.SceneEngine._pulse_cycle_begin
     _pulse_cycle_end = sl.SceneEngine._pulse_cycle_end
@@ -80,6 +82,8 @@ class _Eng(object):
         self._pulse_cycle_open = False
         self._pulse_cycle_t0 = 0.0
         self.stopped = 0
+        self._pulse_reverse_build_gen = 0
+        self._pulse_reverse_build_bi = None
 
     def _pulse_depth(self):
         return self._depth
@@ -186,6 +190,8 @@ class _LoopEng(object):
         self._auto_window_next_beat = 10 ** 9
         self._auto_window_conf_sum = 0.0
         self._auto_window_conf_n = 0
+        self._pulse_style_req = None
+        self._pulse_rate_req = None
         self._pulse_flash_on = False
         self._pulse_firing = False
         self._pulse_fire_seq = 0
@@ -451,6 +457,62 @@ def main():
     _run_loop(e)
     check("a healthy in-flight cycle is left alone", e._pulse_cycle_open is True
           and e.stopped == 0, "stopped=%d" % e.stopped)
+
+    print("reverse's release closes the cycle even though the next build has already opened one")
+    # Reverse is the one style whose next cycle starts before the previous one ends: the release
+    # early-fires PULSE_REVERSE_LEAD_S before its beat and the next build is armed AT that beat.
+    # A gen-guarded close here would leave the flag stuck True for as long as reverse ran, and the
+    # watchdog would be the only thing ever bringing it down.
+    e = _Eng("reverse")
+    e._pulse_gen = 5
+    e._pulse_reverse_build_gen = 5
+    e._pulse_reverse_build_bi = 9
+    e._pulse_cycle_open = True
+    e._fire_pulse_reverse_release(9)
+    e._pulse_gen = 6                 # the next build lands while the release is still snapping back
+    time.sleep(0.45)                 # past PULSE_HARD_HOLD_BULB_S, so the release thread is done
+    check("the flag comes down anyway", e._pulse_cycle_open is False,
+          "a gen guard here would wedge it True for the whole of a reverse set")
+
+    print("a style or rate change waits for the bottom of the flash")
+    e = _LoopEng(SCRIPT)
+    e._pulse_cycle_open = True
+    e._pulse_cycle_t0 = time.monotonic()
+    e._pulse_style_req = "hard"
+    e._pulse_rate_req = 4
+    _run_loop(e)
+    check("mid-cycle: neither lands", e.pulse_style == "soft" and e.pulse_rate == 1,
+          "style=%s rate=%s" % (e.pulse_style, e.pulse_rate))
+    check("...and both are still pending",
+          e._pulse_style_req == "hard" and e._pulse_rate_req == 4)
+
+    e = _LoopEng(STUCK)
+    e._pulse_cycle_open = False
+    e._pulse_style_req = "hard"
+    e._pulse_rate_req = 4
+    _run_loop(e)
+    check("at the trough: both land", e.pulse_style == "hard" and e.pulse_rate == 4,
+          "style=%s rate=%s" % (e.pulse_style, e.pulse_rate))
+    check("...and the request slots are cleared",
+          e._pulse_style_req is None and e._pulse_rate_req is None)
+
+    src3 = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "stage_lighting.py")).read()
+    for path, live, req in (("/pulse_style", "engine.pulse_style = ", "_pulse_style_req"),
+                            ("/pulse_rate", "engine.pulse_rate = ", "_pulse_rate_req")):
+        blk = src3[src3.index('elif self.path == "%s":' % path):]
+        blk = blk[:blk.index('\n            elif self.path ==', 10)]
+        check("%s records a request" % path, req in blk)
+        check("%s never applies it itself" % path, live not in blk,
+              "applying it here is the glitch — the loop commits it at the trough")
+
+    st = src3[src3.index('"pulse_style": engine.'):]
+    st = st[:st.index("pulse_rate_active") + 30]
+    check("/state reports the REQUESTED style, so the UI button lights up at once",
+          "_pulse_style_req" in st)
+    check("/state reports the REQUESTED rate too", "_pulse_rate_req" in st)
+    check("/state also says what is actually driving the lights",
+          "pulse_style_active" in st and "pulse_rate_active" in st)
 
     print("no ramp snaps the envelope to true colour part-way any more")
     src2 = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
