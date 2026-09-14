@@ -7347,6 +7347,7 @@ class SceneEngine:
     # for this long, the loop is dead/wedged — auto-restart it. Must exceed the
     # slowest scene's inter-frame gap (disco-slow can be several seconds at low BPM).
     STALL_S = 10.0
+    ROLL_ERR_QUIET_S = 5.0   # min gap between repeats of one roll_tick error — see _roll_pump_loop
     # Hold-to-highlight keepalive: the UI re-POSTs the held set ~every 1.5s while a finger
     # is down, so a genuine hold survives indefinitely (incl. across auto scene changes). If
     # the client drops the release POST (network blip / Safari app-switch mid-touch), no
@@ -7861,6 +7862,8 @@ class SceneEngine:
         self._tm_hold_changes = 0
         self._tm_tapchase = None   # open TAPCHASE timeline interval, if any
         self._highlight_ts = 0.0   # monotonic time of the last non-empty highlight refresh
+        self._roll_err_t = 0.0     # last roll_tick error logged, and how many were
+        self._roll_err_n = 0       # suppressed since — see _roll_pump_loop
         self._highlight_fade = {}  # dev -> {'mode': 'in'|'out', 't0': monotonic, 'from': (r,g,b)}
         # Per-segment ("Strip" unchecked) holds: (dev, seg 1-based) tuples the user is pressing on
         # individual segment circles — each boosts JUST that segment (the naive bulb-hold, applied
@@ -10472,8 +10475,18 @@ class SceneEngine:
             self._strip_raw_buf[slot] = pre   # pre-boost scene color (see note above)
             if held:
                 rr, rg, rb, ron = r, g, b, on   # spotlight bypasses the brightness cap → full 100%
+                # Never a Beat Light rest pixel: a held / mic-lit segment is precisely the thing
+                # being singled out, so the beat flash must keep hitting it. Binding it is also
+                # load-bearing — _strip_write_seg below takes `resting` unconditionally, and both
+                # of these branches used to leave it unbound, so a mic light (or a finger) on ANY
+                # strip segment raised UnboundLocalError and killed the scene thread outright.
+                # That is the whole of the 2026-09-13 "mic light freezes the scene" report. Exact
+                # twin of the bulb-side fix in _set_light — same bug, same day, one path missed;
+                # keep the two edited together.
+                rrest = False
             elif raw:
                 rr, rg, rb, ron = r, g, b, on   # location rest floor: exact authored level
+                rrest = False                   # authored level, not the beat-rest floor
             else:
                 # A bulb-string device (discrete fixtures, e.g. eave/pathway lights) uses the
                 # bulb brightness floor/curve instead of the strip one — see _bulb_string_indices.
@@ -14692,7 +14705,21 @@ class SceneEngine:
                 try:
                     self._roll_tick()
                 except Exception as e:
-                    _crash_log(f"roll_tick error (continuing): {e!r}")
+                    # Rate-limited: this loop runs at ~33Hz, so an exception that persists (a
+                    # bug in _set_slot, say) wrote 33 identical lines a second and buried every
+                    # other entry in crash.log — 34 copies of one UnboundLocalError is exactly
+                    # how the 2026-09-13 mic-light freeze presented. Log the first immediately,
+                    # then at most one every ROLL_ERR_QUIET_S, so a real fault is still loud but
+                    # a stuck one cannot erase the log around it.
+                    _now = time.monotonic()
+                    if _now - self._roll_err_t >= self.ROLL_ERR_QUIET_S:
+                        self._roll_err_t = _now
+                        _crash_log(f"roll_tick error (continuing): {e!r}"
+                                   + (f" [{self._roll_err_n} more since last]"
+                                      if self._roll_err_n else ""))
+                        self._roll_err_n = 0
+                    else:
+                        self._roll_err_n += 1
                 time.sleep(0.03)
             else:
                 time.sleep(0.1)
@@ -15002,8 +15029,33 @@ class SceneEngine:
             # to the Event it actually started with, for its whole life.
             self._tls.stop = stop_event
             self._last_frame_t = time.monotonic()
-            fn()   # a crash here is logged by threading.excepthook; the stall
-                   # watchdog then auto-restarts the scene within STALL_S.
+            try:
+                fn()
+            except BaseException as e:
+                # A scene thread that dies takes the whole stage with it: every light holds its
+                # last frame forever while Beat Light, the roll pump and the idle-reassert loop
+                # all keep running, so from the operator's side "the scene froze" and only a
+                # manual scene change brings it back.
+                #
+                # This used to read "a crash here is logged by threading.excepthook; the stall
+                # watchdog then auto-restarts the scene within STALL_S". The first half was true.
+                # The second was not: _stall_check fires on _last_frame_t going stale, and
+                # _last_frame_t is stamped by EVERY write path — including the two loops above,
+                # which are still alive. The age never grows, so the watchdog never fires. Live
+                # 2026-09-13, an UnboundLocalError in _set_slot froze the stage indefinitely on
+                # every mic light that touched a strip (see that fix).
+                #
+                # So recover from the place that actually knows the thread died. Gen-guarded: a
+                # superseded generation (a retired crossfade outgoing thread) must NOT respawn —
+                # someone else already owns the stage.
+                _crash_log("SCENE-THREAD-DIED scene=%s gen=%d — %r\n%s"
+                           % (self.current, gen, e, traceback.format_exc()))
+                _tm_event("SCENE-CRASH", "%s: scene thread died (%r) — restarting"
+                                         % (self.current, e), sev=3, gap=0)
+                if self._gen == gen and self.current != "off":
+                    threading.Thread(
+                        target=lambda: self.set_scene(self.current, reason="thread-crash-restart"),
+                        daemon=True).start()
         self._thread = threading.Thread(target=_runner, daemon=True)
         self._thread.start()
 
