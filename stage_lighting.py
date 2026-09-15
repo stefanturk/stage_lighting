@@ -9575,6 +9575,18 @@ class SceneEngine:
         if ip is None:
             return
         n = self._strip_n.get(ip, 1)
+        # Strip twin of _dispatch_real's crossfade arbitration: an outgoing scene's whole-strip
+        # fill must leave the segments the incoming scene has already claimed alone. Measured
+        # All -> Subdivide on --sim: ~240 outgoing fills over claimed segments in 2.5s.
+        if (getattr(self, '_reveal_claimed', None)
+                and getattr(self._tls, 'gen', -1) == self._outgoing_gen
+                and time.monotonic() < self._outgoing_deadline and ip in self.light_map):
+            slots = self._dev_slot_list(self.light_map.index(ip))
+            if any(s in self._reveal_claimed for s in slots):
+                for k, s in enumerate(slots[:n]):
+                    if s not in self._reveal_claimed:
+                        self._strip_write_seg(ip, k + 1, r, g, b, on, resting=resting)
+                return
         col = (int(r), int(g), int(b)) if on else (0, 0, 0)
         with self._strip_lock:
             self._strip_buf[ip] = [col] * n
@@ -10384,6 +10396,20 @@ class SceneEngine:
             return
         if self._stale_writer():
             return          # a superseded scene's frame — see _stale_writer
+        # Crossfade arbitration for the BULK paths. _set_slot already makes the outgoing scene
+        # back off a slot the incoming scene has claimed, but _set_all / _set_indices / _set_raw
+        # reach here without passing through it. So an outgoing location scene (All, Front, ...)
+        # kept repainting every bulb while the incoming scene painted the ones it had revealed,
+        # and the two alternated at the 50ms send cap for the whole crossfade window. Measured
+        # 2026-09-15 on --sim, All -> Subdivide: 800 outgoing _set_all writes vs 376 incoming in
+        # 2.5s, 108 colour blips — the "flashes a few lights a weird colour, then suddenly lights
+        # up" roll-out. Same rule as _set_slot, applied at the one sink every bulb write shares.
+        if (not force and getattr(self, '_reveal_claimed', None)
+                and getattr(self._tls, 'gen', -1) == self._outgoing_gen
+                and time.monotonic() < self._outgoing_deadline):
+            slots = self._dev_slot_list(index)
+            if slots and slots[0] in self._reveal_claimed:
+                return
         delay = self._dev_delay.get(index, 0.0)
         if delay <= 0:
             self.real.set_light(index, r, g, b, on, force=force, resting=resting)
