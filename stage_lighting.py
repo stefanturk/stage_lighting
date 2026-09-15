@@ -7275,7 +7275,10 @@ class SceneEngine:
     # _sparkle_loop.
     SPARKLE_ON_BEATS  = [3.0, 2.0, 1.2, 0.6]
     SPARKLE_OFF_BEATS = [5.0, 3.2, 2.0, 1.0]
-    SPEED_STROBE     = [4.0, 2.0, 1.0, 0.5]
+    # 2026-09-15: halved (user request, "Strobe could be 2x as fast, now that we figured out the
+    # latency issues") — was [4.0, 2.0, 1.0, 0.5]. Ultra at 120 BPM is a 62ms half-period, still
+    # above GoveeDriver.MIN_SEND_S (50ms); _strobe_loop's 30ms floor is unchanged.
+    SPEED_STROBE     = [2.0, 1.0, 0.5, 0.25]
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
     SPEED_PULSE   = [64.0, 32.0, 16.0, 8.0]   # 2x'd across the board — was too fast for a breathing scene
     # beats per pulse cycle (== spread): Slow = 2 bars, Med = 1 bar (kept — the "right ratio"
