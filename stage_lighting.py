@@ -15971,9 +15971,7 @@ class SceneEngine:
 
         def floor_rgb():
             """The 30%-ish background floor of the CURRENT live color at the CURRENT chase speed."""
-            r, g, b = self._live_color_eased()
-            bg = max(self.SPEED_CHASE_MIN[self.scene_speeds.get('chase', 1)], self.BRI_REF_MIN)
-            return int(r * bg), int(g * bg), int(b * bg)
+            return self._chase_floor_rgb(self.scene_speeds.get('chase', 1), *self._live_color_eased())
 
         def dot_rgb():
             """The crisp full-brightness dot color (value-maxed live color)."""
@@ -16629,9 +16627,11 @@ class SceneEngine:
         strip with dozens of segments dominates the shared bag, so a handful of bulbs went long
         stretches with nothing to do, reading as bulbs "pausing" (user report 2026-09).
 
-        A dark slot is repainted every frame as true black with on=False (never just left stale)
-        so it flows through _bri_apply's DARK_REST_SCENES substitution like every other scene's
-        dark cells — see DARK_REST_MIN for why that also makes it flash with Beat Light."""
+        A dark slot is repainted every frame (never just left stale). A dark BULB rests at Chase's
+        floor for the same speed (_chase_floor_rgb, on=True — 2026-09-15). A dark STRIP segment is
+        true black with on=False, so it flows through _bri_apply's DARK_REST_SCENES substitution
+        like every other scene's dark cells — see DARK_REST_MIN for why that also makes it flash
+        with Beat Light."""
         live = self._live_slot_list()
         if not live:
             return
@@ -16728,12 +16728,19 @@ class SceneEngine:
             on_span = beat_s * self.SPARKLE_ON_BEATS[speed]
             tm = time.monotonic()
 
+            # Dark BULBS rest at Chase's floor for the same speed (2026-09-15 user request:
+            # "Sparkle's low level light on bulbs should be the same as chase, not totally zero").
+            # Dark STRIP segments stay truly off, so a Min slider at zero still blacks them out.
+            floor = self._chase_floor_rgb(speed, r, g, b)
             for pool in pools:
                 step_pool(pool, on_span, tm)
+                is_bulbs = pool["slots"] is bulb_slots
                 for s in pool["slots"]:
                     if s in pool["lit"]:
                         col = self._hue_shift_rgb(*hi, slot_hue_unit.get(s, 0.0) * hue_variance)
                         self._set_slot(s, *col)
+                    elif is_bulbs:
+                        self._set_slot(s, *floor)
                     else:
                         self._set_slot(s, 0, 0, 0, on=False)
 
@@ -16750,6 +16757,13 @@ class SceneEngine:
         e = min(1.0, max(0.0, elapsed / decay_s))
         f = 1.0 - e
         return f * f * (3 - 2 * f)
+
+    def _chase_floor_rgb(self, speed, r, g, b):
+        """The dim background a mostly-dark scene rests its bulbs at: 30/20/10% of the colour at
+        Slow/Med/Fast, and the bulb floor at Ultra. Chase's floor, shared with Sparkle's bulbs so
+        the two scenes rest at the same level for the same speed."""
+        bg = max(self.SPEED_CHASE_MIN[speed], self.BRI_REF_MIN)
+        return int(r * bg), int(g * bg), int(b * bg)
 
     @staticmethod
     def _hue_shift_rgb(r, g, b, ofs):
