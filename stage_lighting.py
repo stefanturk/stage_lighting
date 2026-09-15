@@ -7269,7 +7269,9 @@ class SceneEngine:
     # fixed Slow and an Ultra pinned at old-Med, the whole range collapsed to 0.3->0.5 (1.67x),
     # which measured as barely-perceptible live (tcpdump: the brightest strip segment moved ~1-3
     # cells over 1.5s at BOTH Slow and Ultra). Restored to its original full range.
-    SPEED_CHASE_STRIP = [0.3, 0.5, 0.85, 1.4]
+    # 2026-09-15: doubled (user request, "Chase's animation on the strips should be 2x faster") —
+    # was [0.3, 0.5, 0.85, 1.4]. Blob drift only; the turn interval and the bulb dots are unchanged.
+    SPEED_CHASE_STRIP = [0.6, 1.0, 1.7, 2.8]
     # Sparkle (2026-09 ground-up rewrite): beats a slot stays lit / dark, Slow->Ultra. Faster
     # speeds mean shorter on/off spans, so slots turn over more often — "sparklier." See
     # _sparkle_loop.
