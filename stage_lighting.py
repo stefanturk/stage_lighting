@@ -9103,7 +9103,10 @@ class SceneEngine:
                 strips.add(idx)
                 if sku in self._bulb_string_skus:
                     bulb_string_idx.add(idx)
-        if known_skus != saved_skus and not getattr(self, "_sim_devices", False):
+        # sw._SIM_IPS rather than _sim_devices: sim_devices() resolves BEFORE it sets that flag,
+        # and a simulated rig must never write its fake 10.99.0.x map into settings.json.
+        if known_skus != saved_skus and not getattr(self, "_sim_devices", False) \
+                and not (sw._SIM_IPS & set(known_skus)):
             save_settings_keys(ip_skus=known_skus)
         self._seg_counts = counts
         self._strip_indices = strips
