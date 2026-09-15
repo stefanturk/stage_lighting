@@ -4332,6 +4332,7 @@ class GoveeDriver:
     # Beat Light reassert nudges skip wire changes smaller than this many counts (~2% brightness)
     # — see _send_ip's min_delta. Keeps the decay tail from bursting the whole fleet per step.
     NUDGE_MIN_DELTA = 6
+    strip_ips = frozenset()   # class default so a driver built without __init__ still has it
 
     def __init__(self, ips):
         self._ips = list(ips)
@@ -4353,6 +4354,19 @@ class GoveeDriver:
         self._resting = {}
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
         self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        # Strips the engine currently drives as razer streams (kept current by
+        # SceneEngine._resolve_seg_counts). _send_ip refuses them outright: a colorwc knocks an
+        # H61D3 out of streaming mode, so the strip freezes on that colour while its worker keeps
+        # streaming frames it ignores. Found live 2026-09-15 on rope #19: a missed scan filed it as
+        # a bulb, _last_true kept it forever, and every Beat Light pulse_reassert re-froze it.
+        self.strip_ips = frozenset()
+
+    def forget(self, ip):
+        """Drop everything this driver remembers about an ip, so no reassert path can ever
+        resend to it. Used when an ip turns out to be a strip."""
+        with self._lock:
+            for d in (self._last, self._last_t, self._last_true, self._resting):
+                d.pop(ip, None)
 
     @property
     def bulb_ips(self):
@@ -4371,8 +4385,8 @@ class GoveeDriver:
         1-6-count steps, each imperceptible but each a full fleet-wide packet burst; the ramp's
         forced final step still lands the exact true color, so skipped tail packets cost at most
         a ~2% brightness snap at the end."""
-        if ip is None:
-            return
+        if ip is None or ip in self.strip_ips:
+            return          # never colorwc a streaming strip — see strip_ips in __init__
         self._last_true[ip] = (r, g, b, on)
         if not on:
             r, g, b = 1, 1, 1
@@ -7983,6 +7997,7 @@ class SceneEngine:
         self.strips = StripDriver()    # one instance drives every strip (keyed by IP)
         self._seg_counts = {}          # stage_idx -> segment count N (1 = flood; >1 = multi-zone)
         self._strip_indices = set()    # mapped indices whose device has >1 segment
+        self._prev_bulb_ips = set()    # ips the last _resolve_seg_counts filed as bulbs
         self._comet_strip_indices = set()  # subset of _strip_indices NOT per-segment placed —
                                             # only these get continuous-strip comet/blob animation
         self._strip_dir = {}           # stage_idx -> +1/-1 (which end is segment 1); persisted
@@ -9068,19 +9083,46 @@ class SceneEngine:
                               for ip, idxs in (s.get("seg_disabled", {}) or {}).items()}
         self._bulb_string_skus = set(s.get("sku_bulb_string", []))
         bulb_string_idx = set()
+        # A light that misses a scan is still the same device. Without this, a strip that was
+        # off the air for the boot scan came up with SKU "" and was driven as a bulb (colorwc),
+        # which freezes it — rope #19, 2026-09-15. The last SKU each ip answered with is persisted
+        # so a restart during an outage remembers it too.
+        saved_skus = dict(s.get("ip_skus", {}) or {})
+        known_skus = dict(saved_skus)
         for idx, ip in enumerate(self.light_map):
             if ip is None:
                 continue
             sku = _last_scan_devices.get(ip, "")
+            if sku:
+                known_skus[ip] = sku
+            else:
+                sku = known_skus.get(ip, "")
             n = device_segments(sku)
             counts[idx] = n
             if n > 1:
                 strips.add(idx)
                 if sku in self._bulb_string_skus:
                     bulb_string_idx.add(idx)
+        if known_skus != saved_skus and not getattr(self, "_sim_devices", False):
+            save_settings_keys(ip_skus=known_skus)
         self._seg_counts = counts
         self._strip_indices = strips
         self._bulb_string_indices = bulb_string_idx
+        strip_ips = {self.light_map[i] for i in strips}
+        bulb_ips = {ip for ip in self.light_map if ip is not None} - strip_ips
+        promoted = strip_ips & getattr(self, "_prev_bulb_ips", set())
+        self._prev_bulb_ips = bulb_ips
+        if getattr(self, "real", None) is not None:
+            self.real.strip_ips = frozenset(strip_ips)
+            # A bulb that turns out to be a strip may already have been sent a colorwc, which
+            # knocks it out of streaming. Forget it in the bulb driver and redo the razer
+            # activation so it streams again without a restart.
+            for ip in promoted:
+                self.real.forget(ip)
+                self.strips.rearm(ip)
+                self._strip_worker_rearm(ip)
+                _diag_record("REARM", f"{ip} reclassified bulb->strip")
+                print(f"[Strips] {ip} reclassified bulb->strip — re-arming")
         # Per-segment ("Strip" unchecked) devices are still multi-slot hardware (stay in
         # _strip_indices for addressing/output purposes above), but each of their segments is
         # user-placed at its own independent stage position — so scene ANIMATION should treat
@@ -18513,10 +18555,16 @@ class SceneEngine:
                                     self.light_map[pos] = new_ip
                                     if self.real and pos < len(self.real._ips):
                                         with self.real._lock:
-                                            for d in (self.real._last, self.real._last_t):
+                                            for d in (self.real._last, self.real._last_t,
+                                                      self.real._last_true, self.real._resting):
                                                 if old_ip in d:
                                                     d[new_ip] = d.pop(old_ip)
                                         self.real._ips[pos] = new_ip
+                                        # Carry the strip flag to the new address before any
+                                        # write can reach it; the re-resolve below confirms it.
+                                        if old_ip in self.real.strip_ips:
+                                            self.real.strip_ips = frozenset(
+                                                (self.real.strip_ips - {old_ip}) | {new_ip})
                                     with self._strip_lock:
                                         if old_ip in self._strip_buf:
                                             self._strip_buf[new_ip] = self._strip_buf.pop(old_ip)
@@ -18533,6 +18581,8 @@ class SceneEngine:
                                     save_settings(list(self.light_map))
                                     print(f"[Reconnect] L{pos} {old_ip} → {new_ip} (auto)")
                                     _diag_record("RECONNECT", f"L{pos} {old_ip}→{new_ip} id={expected_id}")
+                                    # Re-key the strip/bulb split to the new address.
+                                    self._resolve_seg_counts()
                                     break
 
                 ip2mac = _ip_to_mac()          # leases + ARP — covers bulbs holding no lease
