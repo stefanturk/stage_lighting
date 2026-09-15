@@ -15685,6 +15685,18 @@ class SceneEngine:
         # what was sent is enough to stop repainting it.
         sec_written = {}
 
+        # Sparkles on the pale side (2026-09-15 user request: "Split could be more interesting on
+        # the white side ... like sparkle"; chose opposite-colour sparkles). ~30% of the slots
+        # currently showing the secondary twinkle in the FULL-saturation complement of the primary
+        # (the faded complement's own hue, before the fade toward white), each re-rolling a small
+        # Drift-scaled hue offset per light-up exactly like Sparkle. Eligibility changes every frame
+        # as the wipe moves, so this is its own small pool rather than Sparkle's fixed-slot one:
+        # a slot the front reaches simply stops sparkling.
+        SPLIT_SPARK_FRAC = 0.30
+        SPLIT_SPARK_HUE_BASE, SPLIT_SPARK_HUE_MAX = 0.03, 0.30   # Sparkle's variance range
+        spark_lit = {}                 # slot -> (off_at, hue_unit)
+        spark_bag, spark_bag_pos = [], 0
+
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('split', 1)
             # Size-aware: the wave still advances one slot/step, but the step ticks at a faster beat
@@ -15725,6 +15737,34 @@ class SceneEngine:
             b_frac = boundary - b_int
 
             ramp_s = SPLIT_SEC_RAMP_BEATS * max(0.05, self.tap.beat_seconds)
+
+            # Sparkle pool over the secondary side (strictly past the anti-aliased edge slot).
+            sec_side = [li for j, li in enumerate(all_lights) if j > b_int]
+            sec_set = set(sec_side)
+            # No sec_written invalidation needed here: the spark branch below clears a slot's
+            # entry on every frame it sparkles, so an ended spark always repaints its pale colour.
+            for li in [li for li, (off_at, _) in spark_lit.items()
+                       if off_at <= now or li not in sec_set]:
+                del spark_lit[li]
+            spark_target = round(len(sec_side) * SPLIT_SPARK_FRAC)
+            spark_on_s = max(0.05, self.tap.beat_seconds) * self.SPARKLE_ON_BEATS[speed]
+            tries = 0
+            while len(spark_lit) < spark_target and tries < len(all_lights):
+                if spark_bag_pos >= len(spark_bag):
+                    spark_bag = list(all_lights)
+                    random.shuffle(spark_bag)
+                    spark_bag_pos = 0
+                li = spark_bag[spark_bag_pos]
+                spark_bag_pos += 1
+                tries += 1
+                if li in sec_set and li not in spark_lit:
+                    spark_lit[li] = (now + random.uniform(0.7, 1.3) * spark_on_s,
+                                     random.uniform(-1.0, 1.0))
+            if spark_lit:
+                ph, ps, _ = colorsys.rgb_to_hsv(rv / 255.0, gv / 255.0, bv / 255.0)
+                spark_hue = (ph + 0.5) % 1.0
+                spark_var = SPLIT_SPARK_HUE_BASE + self.drift_amount * (
+                    SPLIT_SPARK_HUE_MAX - SPLIT_SPARK_HUE_BASE)
 
             # Lever B for Split. The comet trail behind the wipe front is ALREADY a sawtooth,
             # exactly the shape a recipe describes -- it just never looked like one because it
@@ -15808,6 +15848,13 @@ class SceneEngine:
                             bulb_sec[light_idx] = self._faded_complement(base, value=value)
                         else:
                             del bulb_dim_since[light_idx]   # ramp done — cached bulb_sec is final
+                    spark = spark_lit.get(light_idx)
+                    if spark is not None:
+                        sr, sg, sb = colorsys.hsv_to_rgb((spark_hue + spark[1] * spark_var) % 1.0,
+                                                         ps, 1.0)
+                        self._set_slot(light_idx, int(sr * 255), int(sg * 255), int(sb * 255))
+                        sec_written.pop(light_idx, None)
+                        continue
                     col = bulb_sec.get(light_idx, sec)
                     # Mid-ramp the colour genuinely changes every frame, so it is always sent.
                     # Settled, it cannot change until this slot goes primary again (which clears
