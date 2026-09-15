@@ -7308,8 +7308,10 @@ class SceneEngine:
     # flashes everywhere at once, same "beats per step" convention as SPEED_CHASE).
     # 2026-08-27: halved (user request, "make subdivide speed 2x faster") — was
     # [32.0, 25.6, 19.2, 12.8]. 2026-08-28: halved again (user request, "make subdivides speed
-    # twice as fast") — was [16.0, 12.8, 9.6, 6.4].
-    SPEED_SUBDIVIDE = [8.0, 6.4, 4.8, 3.2]
+    # twice as fast") — was [16.0, 12.8, 9.6, 6.4]. 2026-09-15: quartered (user request, "all
+    # speeds 4x faster", alongside the continuous glide) — was [8.0, 6.4, 4.8, 3.2]. Now beats per
+    # one diagonal cell of stripe travel.
+    SPEED_SUBDIVIDE = [2.0, 1.6, 1.2, 0.8]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
     # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
     # DRIFT_SPEED_MULT[speed] (ultra = 4x slow). Drift AMOUNT sets only how FAR the hue wanders
@@ -17073,8 +17075,14 @@ class SceneEngine:
                     dist_to_edge[i], edge_neighbor[i] = d, left
                     break
 
-        def smoothstep(x):
-            return x * x * (3 - 2 * x)
+        # Dim stripes never drop below this fraction of the colour's value (2026-09-15 user
+        # request: dim stripes keep some colour). Reverses the 2026-08 "fade all the way off at
+        # drift min" behaviour, which read as the scene stalling on a mostly-black stage. An
+        # absolute floor rather than a floor on the Drift multiplier: the outer rows' dim phase is
+        # already only EDGE_DIM_FRAC (12%) at Drift 1, so a multiplier floor landed them under the
+        # bulb brightness floor and changed nothing visible. 0.12 = that outer-row Drift-1 level,
+        # so every Drift-1 look is unchanged.
+        SUBDIVIDE_DIM_FLOOR = EDGE_DIM_FRAC
 
         # Segment-aware entry fade for strip segments — same fix as Mirror above (gate_strips=True
         # keeps Subdivide's strip segments in the combined reveal cascade, but the generic strip
@@ -17093,6 +17101,13 @@ class SceneEngine:
             seg_t0 = gate_reveal.get(sl, t_entry0) if gate_reveal is not None else t_entry0
             return min(1.0, (time.monotonic() - seg_t0) / ENTRY_FADE_S)
 
+        # Continuous stripe position in diagonal cells (Mirror's accumulate-dt idiom). The old
+        # version smoothstepped between beat-grid steps, which is flat at both ends of every step,
+        # so the stripes visibly parked for a moment each step (user report 2026-09-15: "doesn't
+        # seem to be always moving"). Accumulating also means a tempo or speed change never
+        # jumps the pattern.
+        pos = 0.0
+        prev_t = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('subdivide', 1)
             beat_mult = self.SPEED_SUBDIVIDE[speed]
@@ -17109,8 +17124,11 @@ class SceneEngine:
             dim_hue_ofs = (self.drift_amount * DIM_HUE_OFS_MAX
                            * (0.5 + 0.5 * math.sin(time.time() * DIM_HUE_RATE)))
 
-            step_i = self._beat_index(period)
-            mix = smoothstep(self._beat_frac(period))
+            now_t = time.monotonic()
+            pos += min(0.25, now_t - prev_t) / period   # cap: a stalled frame must not leap
+            prev_t = now_t
+            step_i = int(pos)
+            mix = pos - step_i                           # linear — constant glide speed
 
             def cell_rgb(bright, w, si):
                 if bright:
@@ -17127,7 +17145,8 @@ class SceneEngine:
                     # divide left = no divide at all); at Drift=0.5 they're half as dim as the
                     # Drift=1 case. User request: "if color drift is at min... dim the subdivided
                     # ones all the way off briefly... halfway, 50% off instead of all the way off."
-                    vv = v * dim_frac * self.drift_amount
+                    # 2026-09-15: floored at SUBDIVIDE_DIM_FLOOR so Drift 0 no longer means black.
+                    vv = v * max(dim_frac * self.drift_amount, SUBDIVIDE_DIM_FLOOR)
                 return colorsys.hsv_to_rgb(hh, s, vv)
 
             def group_blend(d, w, si):
