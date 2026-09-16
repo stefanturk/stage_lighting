@@ -15393,7 +15393,59 @@ class SceneEngine:
                 self._set_slot(slot, *sec)
         return True
 
-    def _checker_groups(self, rows):
+    # Chunky segments (2026-09-16). The ropes turned out to carry 42 addressable zones, not the
+    # 15 the cloud API reports (see the segment-count note), which left the two DISCRETE scenes
+    # far too fine-grained: Checkers alternated 42 times down a single rope and Disco scattered
+    # 42 independent hues along it, so both read as noise rather than as a pattern. Those two
+    # scenes now paint BLOCKS of adjacent segments as one visual cell. Every other scene either
+    # flows continuously (Rainbow, Aurora, Shift) or already derives its geometry from the strip
+    # length, so none of them needed this.
+    #
+    # The counts are baked in per scene (user request 2026-09-16: "14 seems good for checkers,
+    # and 7 for Disco"), but each is a TARGET, not a literal — see _block_size.
+    CHECKERS_BLOCKS = 14
+    DISCO_BLOCKS = 7
+
+    @staticmethod
+    def _block_size(n, want):
+        """Segments per visual block: the divisor of `n` whose block count sits nearest `want`.
+
+        Equal-width blocks are the entire point, so the COUNT is snapped to a divisor rather
+        than the width being rounded off. A strip whose last block came out a different width
+        from the rest would show a seam at exactly the place the pattern is meant to be most
+        regular. 42 lands on 14 and 7 exactly; a 15-segment guest strip snaps to 15 and 5, which
+        is what these scenes already looked like there, so nothing regresses for other hardware.
+        Ties break toward the larger count, i.e. the finer and more conservative look."""
+        if n <= 1:
+            return 1
+        best = min((d for d in range(1, n + 1) if n % d == 0),
+                   key=lambda d: (abs(d - want), -d))
+        return n // best
+
+    def _seg_blocks(self, want):
+        """Group every continuous strip's segments into equal blocks of about `want` per strip.
+
+        Returns (lead, members, bindex): `lead` maps each strip segment slot to the slot LEADING
+        its block, `members` maps a leading slot to every slot in its block, and `bindex` gives a
+        slot's block number within its own device (0-based). Slots that are not on a continuous
+        strip appear in none of the three — a caller treats those as a block of one, which is
+        exactly what a bulb already is. A strip whose block size works out to 1 is skipped too,
+        so a device that was already coarse enough behaves precisely as it did before."""
+        lead, members, bindex = {}, {}, {}
+        for dev in self._comet_strip_indices:
+            segs = self._dev_slot_list(dev)
+            bs = self._block_size(len(segs), want)
+            if bs <= 1:
+                continue
+            for k, s in enumerate(segs):
+                bi = k // bs
+                head = segs[bi * bs]
+                lead[s] = head
+                bindex[s] = bi
+                members.setdefault(head, []).append(s)
+        return lead, members, bindex
+
+    def _checker_groups(self, rows, block=1):
         """Split render slots into the two alternating checkerboard groups.
 
         Parity comes from each slot's REAL (x, y) on the stage, never from its index within its
@@ -15406,11 +15458,32 @@ class SceneEngine:
 
         Stage coordinates are immune to row membership: a vertical strip has one x and
         consecutive y, so it alternates cleanly down its whole length no matter what shares its
-        rows, and neighbouring strips stay in counter-phase because their x differs."""
+        rows, and neighbouring strips stay in counter-phase because their x differs.
+
+        `block` above 1 chunks each strip (see _seg_blocks), and a chunked strip takes its parity
+        from the BLOCK INDEX instead of from coordinates. It cannot use the block leader's own
+        (x, y): leaders sit `bs` cells apart, so any EVEN block size gives every leader on a
+        strip the same coordinate parity and paints the whole rope a single colour. Counting
+        blocks alternates correctly for every block size. Segment 0's cell still seeds the
+        parity, which is what keeps neighbouring strips in counter-phase as before."""
+        override = {}
+        if block > 1:
+            _lead, _members, bindex = self._seg_blocks(block)
+            for dev in self._comet_strip_indices:
+                segs = self._dev_slot_list(dev)
+                if not segs or segs[0] not in bindex:
+                    continue
+                x0, y0 = self._cell_slot(segs[0])
+                base = (int(round(x0)) + int(round(y0))) % 2
+                for s in segs:
+                    override[s] = (base + bindex[s]) % 2
         group_a, group_b = [], []
         for slot in (s for row in rows for s in row):
-            x, y = self._cell_slot(slot)
-            (group_a if (int(round(x)) + int(round(y))) % 2 == 0 else group_b).append(slot)
+            p = override.get(slot)
+            if p is None:
+                x, y = self._cell_slot(slot)
+                p = (int(round(x)) + int(round(y))) % 2
+            (group_a if p == 0 else group_b).append(slot)
         return group_a, group_b
 
     def _checkers_loop(self, r, g, b):
@@ -15419,7 +15492,7 @@ class SceneEngine:
             # 2-beat cycle. Uses slot rows so strip segments alternate within the strip.
             rows = self._rows_slots()
             C = self._cols()
-            group_a, group_b = self._checker_groups(rows)
+            group_a, group_b = self._checker_groups(rows, self.CHECKERS_BLOCKS)
             r, g, b = self.staged_color
             sec = self._faded_complement((r, g, b))
             # Entry: sweep device-columns, revealing each slot's final alternating color as it lands.
@@ -15548,8 +15621,14 @@ class SceneEngine:
         # its segments, in segment order, at wherever the anchor cell falls in front/back.
         front = self._front(); back = self._back()
         all_slots = [s for dev in (back + front) for s in self._cell_slots(dev)]
-        even_slots = all_slots[0::2]
-        odd_slots  = all_slots[1::2]
+        # Alternate per BLOCK, not per segment (see _seg_blocks): walk one entry per block —
+        # its leader — and expand each back out to its members afterwards, so a whole block
+        # lands in the same group. Anything that isn't a chunked strip segment leads a block
+        # of one and so is picked up unchanged by the same walk.
+        _lead, _members, _bi = self._seg_blocks(self.CHECKERS_BLOCKS)
+        heads = [s for s in all_slots if _lead.get(s, s) == s]
+        even_slots = [m for s in heads[0::2] for m in _members.get(s, (s,))]
+        odd_slots  = [m for s in heads[1::2] for m in _members.get(s, (s,))]
         r, g, b = self.staged_color
         sec = self._faded_complement((r, g, b))
         # Entry: sweep device-columns, each slot reveals its final alternating color.
@@ -16566,9 +16645,17 @@ class SceneEngine:
     # instead of smearing into a blur). Ultra is exactly 1/4 of Slow (user request 2026-08-26: "4x
     # more of them" at Ultra than Slow).
     # Shortened 2026-09-10 from [12, 9, 6, 3] ("the strips can have shorter tails, they are pretty
-    # long") — on the rig's 15-segment strips the old Slow tail covered 80% of the strip, so the
-    # comet read as a moving gradient rather than a streak. Ultra is still exactly Slow/4.
-    STRIP_COMET_TAIL_LEN = [8, 6, 4, 2]
+    # long") — on the rig's then-15-segment strips the old Slow tail covered 80% of the strip, so
+    # the comet read as a moving gradient rather than a streak. Ultra is still exactly Slow/4.
+    #
+    # Expressed as a FRACTION of the strip since 2026-09-16, not a cell count. The ropes turned
+    # out to have 42 zones rather than 15, which silently cut every tail to a third of its
+    # intended length — a fixed cell count is not a length, it only looks like one while every
+    # strip on the rig happens to be the same size. A fraction renders the same streak on a
+    # 42-zone rope, a 15-zone strip and whatever turns up next. The values are the 2026-09-10
+    # cell counts re-measured against 42 and then tripled, per the 2026-09-16 request for a
+    # "~3x longer tail": Slow now covers a bit over half the rope. Ultra is still Slow/4.
+    STRIP_COMET_TAIL_FRAC = [0.57, 0.43, 0.29, 0.14]
     # Fraction of one blast interval a comet takes to cross its whole strip. Under 1.0 so the
     # strip is guaranteed dark for a moment before the next blast launches; near 1.0 so most of
     # the interval has a lit comet in it. 0.85 sits inside the old random range's middle.
@@ -16599,7 +16686,7 @@ class SceneEngine:
         if not strips:
             return
         speed_idx = self.scene_speeds.get('fireworks', 1)
-        tail_len = self.STRIP_COMET_TAIL_LEN[speed_idx]
+        tail_frac = self.STRIP_COMET_TAIL_FRAC[speed_idx]
         spread_s = max(0.05, self.tap.beat_seconds * self.SPEED_EXPLODE[speed_idx])
         t = time.monotonic()
         # ONE unified head colour for every comet this frame — the value-maxed blast color (same
@@ -16614,19 +16701,34 @@ class SceneEngine:
         # every comet, so overlaps still can't color-flicker; precompute one color per tail cell.
         h0, s0, _ = colorsys.rgb_to_hsv(cr0 / 255.0, cg0 / 255.0, cb0 / 255.0)
         span = self.drift_amount / 2.0
-        if span > 0.0:
-            k_rgb = []
-            for k in range(tail_len + 1):
-                hh = (h0 - span * k / tail_len) % 1.0   # -hue: purple → blue
-                rv, gv, bv = colorsys.hsv_to_rgb(hh, s0, 1.0)
-                k_rgb.append((rv * 255.0, gv * 255.0, bv * 255.0))
-        else:
-            k_rgb = [(cr0, cg0, cb0)] * (tail_len + 1)
+        # Memoised per tail length rather than computed once: the tail is a fraction of each
+        # strip's own length now, so two strips of different sizes want different gradients.
+        # In practice every strip on a rig is the same length and this runs exactly once.
+        grad = {}
+
+        def _tail_colors(tail_len):
+            k_rgb = grad.get(tail_len)
+            if k_rgb is not None:
+                return k_rgb
+            if span > 0.0:
+                k_rgb = []
+                for k in range(tail_len + 1):
+                    hh = (h0 - span * k / tail_len) % 1.0   # -hue: purple → blue
+                    rv, gv, bv = colorsys.hsv_to_rgb(hh, s0, 1.0)
+                    k_rgb.append((rv * 255.0, gv * 255.0, bv * 255.0))
+            else:
+                k_rgb = [(cr0, cg0, cb0)] * (tail_len + 1)
+            grad[tail_len] = k_rgb
+            return k_rgb
         pools = self._fw_comets
 
         for dev, cells in strips.items():
             ip = self.light_map[dev]
             n = self._strip_n.get(ip, len(cells)) or 1
+            # Tail length in cells for THIS strip. Floored at 1 so the gamma falloff below
+            # (which divides by tail_len) can never divide by zero on a very short fixture.
+            tail_len = max(1, int(round(n * tail_frac)))
+            k_rgb = _tail_colors(tail_len)
             pool = pools.setdefault(dev, {"list": [], "last_t": t, "spawned": False})
             dt = max(0.0, min(0.25, t - pool["last_t"]))
             pool["last_t"] = t
@@ -17559,19 +17661,26 @@ class SceneEngine:
         n = self._n_slots()
         light_hues = [None] * n
         # Strip segments draw from the same drift palette as bulbs but are pushed apart from their
-        # neighbours (see _disco_hue), so a 15-segment strip looks as random as the scattered bulbs
-        # instead of a clustered gradient — while still only using the colours drift allows.
+        # neighbours (see _disco_hue), so a strip looks as random as the scattered bulbs instead
+        # of a clustered gradient — while still only using the colours drift allows.
+        #
+        # A strip is chunked into DISCO_BLOCKS blocks first (see _seg_blocks), and everything
+        # below — the shuffle order, the hue-avoidance, the pacing — works in BLOCK space: only
+        # a block's leader is scheduled, and its hue is then stamped onto every segment in the
+        # block by _paint. On a 42-zone rope that is 7 fat colour patches rather than 42 specks.
+        lead, members, _bi = self._seg_blocks(self.DISCO_BLOCKS)
         strip_slots = set()
         strip_neighbors = {}
         for dev in self._comet_strip_indices:
             segs = self._dev_slot_list(dev)
-            for k, s in enumerate(segs):
+            heads = [s for s in segs if lead.get(s, s) == s]
+            for k, s in enumerate(heads):
                 strip_slots.add(s)
                 nb = []
                 if k > 0:
-                    nb.append(segs[k - 1])
-                if k < len(segs) - 1:
-                    nb.append(segs[k + 1])
+                    nb.append(heads[k - 1])
+                if k < len(heads) - 1:
+                    nb.append(heads[k + 1])
                 strip_neighbors[s] = nb
 
         def _hue_for(slot, base):
@@ -17586,7 +17695,11 @@ class SceneEngine:
         # Empty cells / excluded segments used to be in this order too, so a beat-tick landing on
         # one recolored nothing visible — a randomly skipped beat ("sometimes 1, sometimes none").
         # Reshuffled each time every live slot has been hit once.
-        order = self._live_slot_list() or list(range(n))
+        # Block leaders only — a block is one unit of change, so the whole strip is not
+        # recoloured 42 times per pass. n_live therefore counts BLOCKS, which is what keeps
+        # _density's per-tick count and the decay time tau paced by what the eye actually sees.
+        order = [s for s in (self._live_slot_list() or list(range(n)))
+                 if lead.get(s, s) == s]
         random.shuffle(order)
         n_live = len(order)
         h0, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
@@ -17600,6 +17713,16 @@ class SceneEngine:
         desc_tau = None              # the tau the live recipes were written with
         described = set()            # slots whose recipe currently stands on the bus
 
+        def _paint(slot, hue, when):
+            """Stamp one block's new hue and envelope start onto every segment in it. Each
+            member keeps its OWN light_hues/slot_t0 entry holding the identical value, so the
+            render loop below, _desc_write and the crossfade all stay plain per-slot code —
+            a block is a scheduling idea here, never a new kind of thing to draw."""
+            for s in members.get(slot, (slot,)):
+                light_hues[s] = hue
+                slot_t0[s] = when
+                recolored.append(s)
+
         # Entry: NO separate blocking cascade phase — slots are revealed by the exact same shuffled
         # per-tick recolor that drives ongoing motion below (light_hues starts all-None, dark, and
         # fills in at the steady-state pace). That's what makes this a genuinely SLOW, graceful
@@ -17611,8 +17734,7 @@ class SceneEngine:
         pos = 0
         if self._instant:
             for i in order:
-                light_hues[i] = _hue_for(i, h0)
-                slot_t0[i] = now
+                _paint(i, _hue_for(i, h0), now)
             pos = n_live
 
         # Density: change several slots per beat-quantized tick on a big stage — sized on the
@@ -17666,9 +17788,7 @@ class SceneEngine:
                     scanned += 1
                     if outgoing and target in self._reveal_claimed:
                         continue
-                    light_hues[target] = _hue_for(target, h)
-                    slot_t0[target] = now
-                    recolored.append(target)
+                    _paint(target, _hue_for(target, h), now)
                     changed += 1
             # Each slot decays from its last recolor toward the floor over the time it takes the
             # shuffle to come back around to it (~n/per_tick ticks) — "fade until replaced". 2x'd
