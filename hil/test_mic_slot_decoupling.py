@@ -160,6 +160,9 @@ def browser_checks():
 %s
 %s
 %s
+%s
+%s
+%s
 function _micSlotForChannel(ch) { return micSlots.findIndex(s => s && s.channel === ch); }
 function _micNote() {}
 let micDefaultThreshold = 1000;   // what /state publishes; the panel reads it from there
@@ -167,6 +170,7 @@ let micDefaultThreshold = 1000;   // what /state publishes; the panel reads it f
 function _renderMicDetail() {}
 function _buildInputsPanel() {}
 function applyMicSlots() {}
+let beatChannels = [];            // _inputRoles labels kick/snare from this
 let micSlots = [
   { channel: 11, threshold: 1500, lights: [1, 2], enabled: true },
   { channel: 12, threshold: 2600, lights: [5],    enabled: false },
@@ -176,19 +180,34 @@ let _micSel = 11;
 toggleMicLight(1);            // 11 keeps light 2
 toggleMicLight(2);            // 11 now drives nothing at all
 const after = JSON.parse(JSON.stringify(micSlots));
-_micSel = 20;                 // a channel with no slot yet
-const madeSlot = _ensureMicSlot();
-// Fill every remaining slot, then ask for one more. This is the check that would have caught
-// a cap raised in one place and left at 4 in another.
-let ch = 30;
-while (micSlots.length < MIC_SLOTS) { _micSel = ch++; _ensureMicSlot(); }
+const roles = _inputRoles();
+// The slot 11 just gave up must be REUSED, not added to. This is the whole request: with 8
+// slots on the rig, a channel driving nothing cannot be allowed to hold one.
+_micSel = 20;
+const reused = _ensureMicSlot();
+const lenAfterReuse = micSlots.length;
+const reusedThresh = micSlots[reused] && micSlots[reused].threshold;
+toggleMicLight(3);            // give it a light, so it is genuinely spent now
+// Fill every remaining slot -- each with a light, or it would be free and reused forever.
+// This is the check that would have caught a cap raised in one place and left at 4 in another.
+let ch = 30, guard = 0;
+while (micSlots.length < MIC_SLOTS && guard++ < 50) {
+  _micSel = ch++;
+  if (_ensureMicSlot() >= 0) toggleMicLight(9);
+}
 const filledTo = micSlots.length;
 const canEditWhenFull = (() => { _micSel = 99; return _micCanEdit(); })();
-console.log(JSON.stringify({ after, madeSlot, made: micSlots[3] || null, filledTo,
-                             slots: MIC_SLOTS, canEditWhenFull,
-                             deflt: _micDefaultThreshold() }));
+// ...and giving one back opens the door again, without the list ever changing length.
+micSlots[2].lights = [];
+const canEditAfterFree = (() => { _micSel = 99; return _micCanEdit(); })();
+const lenAfterFree = micSlots.length;
+console.log(JSON.stringify({ after, roles, reused, lenAfterReuse, reusedThresh, filledTo,
+                             slots: MIC_SLOTS, canEditWhenFull, canEditAfterFree,
+                             lenAfterFree, deflt: _micDefaultThreshold() }));
 """ % (_grab(js, "toggleMicLight"), _grab(js, "_ensureMicSlot"),
        _grab(js, "_micCanEdit"), _grab(js, "_micDefaultThreshold"),
+       _grab(js, "_micSlotFree"), _grab(js, "_micFreeSlotIndex"),
+       _grab(js, "_inputRoles"),
        re.search(r"^\s*const MIC_SLOTS = \d+;", js, re.M).group(0).strip())
     out = subprocess.check_output(["node", "-e", harness]).decode()
     r = json.loads(out)
@@ -203,15 +222,41 @@ console.log(JSON.stringify({ after, madeSlot, made: micSlots[3] || null, filledT
           after[1] == {"channel": 12, "threshold": 2600, "lights": [5], "enabled": False},
           "%s" % (after[1],))
     check("slot 2 is still channel 13", after[2]["channel"] == 13)
-    check("a channel with no slot gets one on first edit, at the default",
-          r["madeSlot"] == 3 and r["made"]["threshold"] == r["deflt"]
-          and r["made"]["lights"] == [], "%s" % (r["made"],))
+
+    # ── Unpicking every light gives the slot back (2026-09-15) ────────────────────
+    # Reported: channel 23 still read "mic 5" after every light was deselected, and only
+    # "Clear this channel" would release it. With 8 slots on the rig that is a slot lost to a
+    # channel that cannot light anything.
+    print("a channel that drives nothing has given its slot back")
+    check("it is no longer announced as a mic light", "11" not in r["roles"],
+          "%s" % (r["roles"],))
+    check("...while a channel that still drives lights is", r["roles"].get("13") == "mic 3",
+          "%s" % (r["roles"],))
+    check("the next channel REUSES that slot rather than spending a new one",
+          r["reused"] == 0 and r["lenAfterReuse"] == 3,
+          "claimed slot %s, list length %s" % (r["reused"], r["lenAfterReuse"]))
+    check("...starting at the default threshold, not the old tenant's",
+          r["reusedThresh"] == r["deflt"], "%s" % (r["reusedThresh"],))
     check("the page and ui24_audio agree on how many slots there are",
           r["slots"] == ui24_audio.MIC_SLOTS,
           "page %s, ui24_audio %s" % (r["slots"], ui24_audio.MIC_SLOTS))
     check("...and that many can actually be filled", r["filledTo"] == ui24_audio.MIC_SLOTS,
           "%s" % r["filledTo"])
     check("one more than that is refused", r["canEditWhenFull"] is False)
+    check("but unpicking one slot's lights lets a new channel in again",
+          r["canEditAfterFree"] is True)
+    # The point of the whole design: freeing never shortens the list, because a slot's index is
+    # an address in the capture child's shared memory.
+    check("...and freeing it did not renumber anything",
+          r["lenAfterFree"] == ui24_audio.MIC_SLOTS, "%s" % r["lenAfterFree"])
+
+    print("clearing a channel resets the slot in place, it never splices")
+    clr = _grab(js, "clearMicSlot")
+    check("clearMicSlot() exists", clr is not None)
+    if clr:
+        check("it does not splice the slot list", "splice" not in _strip_js_comments(clr))
+        check("...it writes a fresh empty slot at the same index",
+              "micSlots[slot] = {" in _strip_js_comments(clr))
 
     print("the threshold slider only ever produces multiples of 100")
     curve = js[js.index("const MIC_SLIDER_MAX_RAW"):js.index("function _renderMicDetail")]

@@ -5105,7 +5105,11 @@
     };
     if (beatChannels.length >= 2) { put(beatChannels[0], 'kick'); put(beatChannels[1], 'snare'); }
     else beatChannels.forEach(c => put(c, 'beat'));
-    micSlots.forEach((sl, i) => { if (sl && sl.channel != null) put(sl.channel, `mic ${i + 1}`); });
+    // Only a slot that actually DRIVES something is announced as a mic light here. A channel
+    // whose lights have all been unpicked has given the slot back (see _micSlotFree), and
+    // labelling it "mic 5" was the visible half of the bug: the panel claimed one of the 8
+    // slots was spent on a channel that could not light anything.
+    micSlots.forEach((sl, i) => { if (sl && sl.channel != null && !_micSlotFree(sl)) put(sl.channel, `mic ${i + 1}`); });
     return roles;
   }
 
@@ -5244,19 +5248,48 @@
   // the mic_env shared-memory array, so clearing mic 2 quietly moved mic 3 and 4's meters.
   // Created lazily on the first edit rather than on channel select, so merely looking at a
   // channel does not spend one of the slots.
+  //
+  // A slot is FREE when it drives no lights. That is the whole rule, and it is the same rule the
+  // server already uses -- set_mic_lights gives a slot with no lights no devices, so a free slot
+  // cannot fire. Unpicking every light is therefore how you hand a slot back (asked for
+  // 2026-09-15: "I want unselecting all lights to clear it too", after a channel sat labelled
+  // "mic 5" with nothing assigned and only Clear would release it).
+  //
+  // Freeing it by emptying the list rather than by SPLICING the entry out is not a style choice.
+  // A slot's index is its index into the mic_env / mic_level_raw / mic_threshold shared-memory
+  // arrays the capture child writes, so removing an entry renumbers every slot after it and
+  // silently re-points another singer's meter and gate (2026-09-14). The entry stays put; only
+  // its contents are reset, and the next channel that needs one takes it over.
+  function _micSlotFree(sl) { return !sl || !(sl.lights || []).length; }
+
+  // Where a new claim goes. A free slot that is not even holding a channel is spent first, so
+  // that a channel you are part-way through tuning (slot made, threshold dialled, no light
+  // picked yet) is not stolen out from under you while any truly spare slot remains.
+  function _micFreeSlotIndex() {
+    const spare = micSlots.findIndex(sl => _micSlotFree(sl) && !(sl && sl.channel != null));
+    return spare >= 0 ? spare : micSlots.findIndex(_micSlotFree);
+  }
+
   function _ensureMicSlot() {
     if (_micSel === null) return -1;
     const slot = _micSlotForChannel(_micSel);
     if (slot >= 0) return slot;
+    const free = _micFreeSlotIndex();
+    if (free >= 0) {
+      micSlots[free] = { channel: _micSel, threshold: _micDefaultThreshold(), lights: [], enabled: true };
+      return free;
+    }
     if (micSlots.length >= MIC_SLOTS) { _micNote(`all ${MIC_SLOTS} mic slots are in use`); return -1; }
     micSlots.push({ channel: _micSel, threshold: _micDefaultThreshold(), lights: [], enabled: true });
     return micSlots.length - 1;
   }
 
-  // Can this channel be edited at all? Only "every slot is taken and none of them is this
-  // channel" says no -- having no lights picked yet does not.
+  // Can this channel be edited at all? Only "every slot is DRIVING LIGHTS and none of them is
+  // this channel" says no -- having no lights picked yet does not, and neither does a full list
+  // that contains a slot nobody is using any more.
   function _micCanEdit() {
-    return _micSel !== null && (_micSlotForChannel(_micSel) >= 0 || micSlots.length < MIC_SLOTS);
+    return _micSel !== null && (_micSlotForChannel(_micSel) >= 0
+                                || micSlots.length < MIC_SLOTS || _micFreeSlotIndex() >= 0);
   }
 
   function _renderMicDetail() {
@@ -5265,10 +5298,13 @@
     box.hidden = false;
     let slot = _micSlotForChannel(_micSel);
     document.getElementById('mic-detail-ch').textContent = `Channel ${_micSel}`;
+    // "mic N" is a claim that this channel owns a slot, so it is only said while the slot is
+    // actually driving lights. Unpick them all and it reverts to the invitation, because that
+    // is now literally true again -- the slot is back in the pool.
     document.getElementById('mic-detail-slot').textContent =
-      slot >= 0 ? `mic ${slot + 1}`
-                : (micSlots.length >= MIC_SLOTS ? `all ${MIC_SLOTS} slots in use — clear one first`
-                                                : 'tap a light below to assign one');
+      (slot >= 0 && !_micSlotFree(micSlots[slot])) ? `mic ${slot + 1}`
+                : (_micCanEdit() ? 'tap a light below to assign one'
+                                 : `all ${MIC_SLOTS} slots in use — clear one first`);
     const thresh = slot >= 0 ? micSlots[slot].threshold : _micDefaultThreshold();
     document.getElementById('mic-thresh-slider').value = _rawToSlider(thresh);
     document.getElementById('mic-thresh-slider').disabled = !_micCanEdit();
@@ -5399,8 +5435,10 @@
     const cur = new Set(micSlots[slot].lights || []);
     if (cur.has(dev)) cur.delete(dev); else cur.add(dev);
     micSlots[slot].lights = [...cur].sort((a, b) => a - b);
-    // A slot with no lights is kept, threshold and all. "Clear this channel" is how you give
-    // the slot back; emptying the list is how you re-pick which lights it drives.
+    // Emptying the list IS how you give the slot back (see _micSlotFree) -- the entry stays at
+    // its index so nothing is renumbered, but it stops being announced as a mic light and the
+    // next channel to need a slot takes it over. The threshold stays put meanwhile, so unpicking
+    // a light while you are still tuning this channel does not throw your number away.
     _renderMicDetail();                        // optimistic: the tap must feel instant
     _buildInputsPanel();
     await applyMicSlots();
@@ -5409,7 +5447,10 @@
   function clearMicSlot() {
     const slot = _micSlotForChannel(_micSel);
     if (slot < 0) return;
-    micSlots.splice(slot, 1);
+    // Reset in place, never splice -- the index is a shared-memory address, see _micSlotFree.
+    // Clear is now only a shortcut: unpicking the last light frees the slot just as well. What
+    // it adds is dropping the channel and the tuning too, which is what "clear" means.
+    micSlots[slot] = { channel: null, threshold: _micDefaultThreshold(), lights: [], enabled: true };
     _renderMicDetail();
     _buildInputsPanel();
     applyMicSlots();
