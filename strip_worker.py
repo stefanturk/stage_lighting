@@ -71,6 +71,18 @@ _STRIP_STAT_N = 6
 #       exactly as it always has.
 #   DESC_MODE_SAW (1) — sawtooth brightness envelope: full at t0, falling linearly to the
 #       floor at t0+tau. The arithmetic is SceneEngine._saw_frac + _set_slot_env, ported.
+#   DESC_MODE_REST (2) — this segment is a DARK_REST_SCENES background rest: the scene turned
+#       it OFF, and instead of true black it shows the dim ambient level (see
+#       SceneEngine._dark_rest_rgb). Carries no colour of its own — it paints whatever rest
+#       colour was published alongside the brightness table, which is the same value for every
+#       resting segment on the stage.
+#
+#       This mode is why Sparkle can use recipes at all. _bri_lut_apply deliberately holds only
+#       the LIT path, so until now a scene with dark cells was refused outright by
+#       _desc_active — and Sparkle is 70% dark cells by design, i.e. exactly the scene that had
+#       the most to gain. The rest level is a pure function of the brightness window and
+#       live_color, both of which the worker already holds, so it is published rather than
+#       re-derived: SceneEngine._dark_rest_rgb applies a clamp this side must not guess at.
 #
 # Stored struct-of-arrays rather than one interleaved block: each array is indexed
 # slot*STRIP_MAX_SEGS + (seg-1), and the hot path reads only the two or three it needs.
@@ -81,6 +93,7 @@ _STRIP_STAT_N = 6
 # are bounded small values and are safe narrow.
 DESC_MODE_COLOUR = 0
 DESC_MODE_SAW = 1
+DESC_MODE_REST = 2
 
 # BRI_REF_MIN, duplicated from SceneEngine for the same reason STRIP_ENTRY_FADE_S is: the
 # envelope arithmetic needs it and this module cannot import SceneEngine. SceneEngine takes its
@@ -532,6 +545,12 @@ _LAYOUT = (
     # APPENDED for the same reason as dmode above — anything inserted higher silently shifts
     # every array after it under a worker running an older build.
     ("rest", ctypes.c_ubyte, STRIP_MAX_DEVICES * STRIP_MAX_SEGS),
+    # The DARK_REST_SCENES rest colour (see DESC_MODE_REST) — ONE rgb triple for the whole
+    # stage, not a per-segment value, because SceneEngine._dark_rest_rgb is a function of the
+    # brightness window and live_color only. Written inside set_bri_table's seqlock (before the
+    # generation bump) so a worker can never pair this frame's rest colour with last frame's
+    # table. Appended, for the reason given above `dmode`.
+    ("drest", ctypes.c_double, 3),
 )
 
 
@@ -697,6 +716,15 @@ class StripBus:
         # bytes with no lock, and this ordering is what makes that safe.
         self.dmode[i] = DESC_MODE_SAW
 
+    def write_desc_rest(self, slot, seg):
+        """Describe one segment as a background rest (see DESC_MODE_REST).
+
+        No colour, no clock: a resting segment shows the published rest colour and holds it
+        until its mode changes. That is the whole reason a mostly-dark scene is cheap to
+        describe — Sparkle's ~70% dark segments become one byte each, written once when they
+        go dark rather than repainted black on every one of the render loop's frames."""
+        self.dmode[slot * STRIP_MAX_SEGS + (seg - 1)] = DESC_MODE_REST
+
     def clear_desc(self, slot, seg):
         """Drop one segment's recipe — the `frame` array becomes authoritative for it again."""
         self.dmode[slot * STRIP_MAX_SEGS + (seg - 1)] = DESC_MODE_COLOUR
@@ -716,7 +744,7 @@ class StripBus:
         o = slot * STRIP_MAX_SEGS
         return any(self.dmode[o:o + n])
 
-    def set_bri_table(self, tbl, ceiling, live_color):
+    def set_bri_table(self, tbl, ceiling, live_color, rest_color=(0, 0, 0)):
         """Publish the strip brightness table for the workers (main process only).
 
         Cheap and rare: SceneEngine._bri_new_v_table already caches on the thumb positions, so
@@ -730,10 +758,13 @@ class StripBus:
         self.brimeta[1] = float(live_color[0])
         self.brimeta[2] = float(live_color[1])
         self.brimeta[3] = float(live_color[2])
+        self.drest[0] = float(rest_color[0])
+        self.drest[1] = float(rest_color[1])
+        self.drest[2] = float(rest_color[2])
         self.brimeta[4] += 1
 
     def read_bri(self):
-        """(generation, table, ceiling, live_color) — or None if nothing has been published yet.
+        """(generation, table, ceiling, live_color, rest_color) — or None if nothing published.
 
         Returns None rather than a default table on purpose: a worker that evaluates recipes
         against a made-up brightness window would paint plausible-looking wrong colours, which
@@ -745,9 +776,10 @@ class StripBus:
         tbl = list(self.britbl)
         ceiling = self.brimeta[0]
         live = (self.brimeta[1], self.brimeta[2], self.brimeta[3])
+        rest = (int(self.drest[0]), int(self.drest[1]), int(self.drest[2]))
         if self.brimeta[4] != gen:
             return None                  # torn read; the caller keeps what it had
-        return gen, tbl, ceiling, live
+        return gen, tbl, ceiling, live, rest
 
     def set_pulse(self, blend, cap, bump=False):
         self.pulse[0] = blend
@@ -822,16 +854,24 @@ def _desc_target(bus, slot, n, now, bri, frame):
 
     `frame` is what bus.read(slot, n) gave — the authority for every segment still in
     DESC_MODE_COLOUR, so a strip can be half-described without anything special happening at
-    the boundary. `bri` is (tbl, live_color) from read_bri(); with no table published this is
-    never called and the frame bytes stand.
+    the boundary. `bri` is (tbl, live_color, rest_color) from read_bri(); with no table
+    published this is never called and the frame bytes stand.
 
     This is the whole point of Lever B: these colours change on every one of the worker's own
     40Hz ticks without the render loop touching them."""
-    tbl, live_color = bri
+    tbl, live_color, rest_color = bri
     base = slot * STRIP_MAX_SEGS
     out = frame
     for i in range(n):
-        if bus.dmode[base + i] != DESC_MODE_SAW:
+        mode = bus.dmode[base + i]
+        if mode == DESC_MODE_REST:
+            # Static by design — it does NOT animate (see SceneEngine._dark_rest_rgb). It is
+            # still evaluated here every tick rather than written into the frame array once,
+            # because the rest colour follows live_color and the brightness thumbs, and this
+            # is the only place that sees them change without the render loop being involved.
+            out[i] = rest_color
+            continue
+        if mode != DESC_MODE_SAW:
             continue
         j = base + i
         o = j * 3
@@ -1070,7 +1110,7 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 # 40Hz tick, instead of being repainted by the render loop every frame. With no
                 # recipes (or no published brightness table) this is exactly the old path.
                 if bri is not None and bus.has_desc(slot, n):
-                    target = _desc_target(bus, slot, n, now, (bri[1], bri[3]), target)
+                    target = _desc_target(bus, slot, n, now, (bri[1], bri[3], bri[4]), target)
                 colors = _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now)
                 # Beat Light rest mask for this strip, read every tick alongside the colors so a
                 # segment crossing in/out of "resting" takes effect on the very next frame.

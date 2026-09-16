@@ -7568,6 +7568,14 @@ class SceneEngine:
     # whole-device color, with nothing to single out — so it is deliberately left out and keeps
     # today's behaviour, flashing its floor in sync like any other lit pixel.
     PULSE_HERO_SCENES = frozenset({"sparkle", "fireworks", "chase"})
+    # Of DARK_REST_SCENES, the ones whose dark cells the WORKERS can now paint themselves
+    # (strip_worker.DESC_MODE_REST), so the scene is no longer refused recipes outright.
+    # _desc_active used to say no to every DARK_REST_SCENES scene, because the published
+    # brightness table carries only the lit path — which excluded exactly the scenes that had
+    # the most to gain, since a scene that is mostly dark is mostly segments doing nothing.
+    # A scene qualifies only if its dark cells are the PLAIN rest (on=False -> _dark_rest_rgb)
+    # and nothing else in the main process is animating them.
+    DESC_DARK_REST_SCENES = frozenset({"sparkle"})
     DARK_REST_MIN = 0.03
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
@@ -10905,16 +10913,21 @@ class SceneEngine:
 
         The two scene-level exclusions are not conservatism but correctness: 'off' bypasses the
         brightness window entirely, and DARK_REST_SCENES substitute a min-thumb rest floor for
-        cells the scene turned off, which is not expressible as a table entry (the worker's
-        published table only carries the LIT path). Neither recipe scene is in either set — see
-        hil/test_envelope_parity.py."""
+        cells the scene turned off, which is not expressible as a table ENTRY (the worker's
+        published table only carries the LIT path) — see hil/test_envelope_parity.py.
+
+        DESC_DARK_REST_SCENES is the exemption to that second rule: the rest level is published
+        alongside the table as a colour, so a scene in that set may describe its dark cells with
+        DESC_MODE_REST instead of being refused. It is an allow-list, not a blanket lift — a
+        DARK_REST scene that animates its dark cells some other way would still be wrong."""
         if not self.strip_recipes_enabled:
             self._desc_veto = "off"
             return False
         if self._strip_bus is None:
             self._desc_veto = "no-bus"
             return False
-        if self.current == 'off' or self.current in self.DARK_REST_SCENES:
+        if self.current == 'off' or (self.current in self.DARK_REST_SCENES
+                                     and self.current not in self.DESC_DARK_REST_SCENES):
             self._desc_veto = "scene"
             return False
         if self._highlight or self._highlight_fade or self._highlight_segs or self._strip_roll:
@@ -10974,10 +10987,16 @@ class SceneEngine:
         rec = self._desc_state.get((ip, seg))
         if rec is None:
             return None
-        r, g, b, t0, tau, peak = rec
         tbl = self._bri_tbl.get(True)
         if tbl is None:
             return None
+        if rec == "rest":
+            # A resting segment shows the static rest colour, so there is nothing to evaluate —
+            # but it must still be answered here, or the UI falls back to _strip_buf and shows
+            # whatever colour the segment had before it went dark, frozen, for as long as it
+            # stays dark. tbl is (key, table, ceiling, eff_min).
+            return self._dark_rest_rgb(tbl[2], tbl[3])
+        r, g, b, t0, tau, peak = rec
         frac = sw._saw_frac(t0, tau, time.monotonic() if now is None else now)
         er, eg, eb = sw._env_rgb(r, g, b, frac, peak)
         cr, cg, cb, on = sw._bri_lut_apply(er, eg, eb, tbl[1], self.live_color)
@@ -11022,7 +11041,36 @@ class SceneEngine:
         self._strip_bus.clear_desc(bus_slot, seg)
         self._desc_state.pop((ip, seg), None)
 
-    def _desc_write(self, slot, r, g, b, t0_wall, tau, peak=1.0):
+    def _desc_write_rest(self, slot):
+        """Describe one slot's segment as a DARK_REST_SCENES background rest.
+
+        The counterpart to _desc_write for a cell the scene turned OFF. Cheap on purpose: no
+        colour and no clock cross the bus, because every resting segment on the stage shows the
+        same published rest colour (see _desc_publish_bri). Written when the segment GOES dark,
+        not every frame — which is the whole saving, since a mostly-dark scene spends most of
+        its render loop repainting black over black.
+
+        Also stamps the Beat Light rest flag, which main still owns: the workers read it every
+        tick to decide which pixels the per-beat flash skips, and with recipes live nothing else
+        in this process is writing that segment any more. Returns False if this slot cannot be
+        described, exactly like _desc_write, and the caller then paints it the old way."""
+        bus = self._strip_bus
+        if bus is None:
+            return False
+        if self._stale_writer(getattr(self._tls, 'gen', -1)):
+            return False                    # see _desc_write for why a late RECIPE is worse
+        t = self._desc_target(slot)
+        if t is None:
+            return False
+        bus_slot, seg, ip = t
+        bus.write_desc_rest(bus_slot, seg)
+        # A rest pixel is background, never the scene's hero pixel — same value _bri_apply
+        # returns for this cell, arrived at without needing the scene's own colour.
+        self._bus_write_rest(ip, seg, self.current in self.PULSE_HERO_SCENES)
+        self._desc_state[(ip, seg)] = "rest"
+        return True
+
+    def _desc_write(self, slot, r, g, b, t0_wall, tau, peak=1.0, resting=False):
         """Describe one render slot's segment as a sawtooth envelope.
 
         t0 arrives on the WALL clock, because that is what the scene loops keep their
@@ -11050,6 +11098,10 @@ class SceneEngine:
         bus_slot, seg, ip = t
         t0_mono = time.monotonic() - (time.time() - t0_wall)
         bus.write_desc(bus_slot, seg, (r, g, b), t0_mono, tau, peak)
+        # Clears a rest flag the same segment may be carrying from when it was dark — a lit
+        # segment in a PULSE_HERO scene is the hero pixel, and leaving the flag set would make
+        # Beat Light skip exactly the pixels it exists to flash.
+        self._bus_write_rest(ip, seg, resting)
         # Kept so /state can show what this segment is doing without the workers having to
         # write their frames back across the bus — see _desc_ui_color.
         self._desc_state[(ip, seg)] = (r, g, b, t0_mono, tau, peak)
@@ -11072,8 +11124,12 @@ class SceneEngine:
         key = (self.bri_min_strip, self.bri_max_strip, live)
         if key == self._desc_bri_key:
             return
-        tbl, ceiling, _eff_min = self._bri_new_v_table(True)
-        bus.set_bri_table(tbl, ceiling, live)
+        tbl, ceiling, eff_min = self._bri_new_v_table(True)
+        # The DARK_REST_SCENES rest colour rides along (see strip_worker.DESC_MODE_REST). It is
+        # a function of exactly the same two things as the table — the thumbs and live_color —
+        # so the key above already covers it, and publishing it here rather than letting the
+        # worker re-derive it keeps _dark_rest_rgb's clamp in one place.
+        bus.set_bri_table(tbl, ceiling, live, self._dark_rest_rgb(ceiling, eff_min))
         self._desc_bri_key = key
 
     def _cell(self, i):
@@ -17043,7 +17099,20 @@ class SceneEngine:
         floor for the same speed (_chase_floor_rgb, on=True — 2026-09-15). A dark STRIP segment is
         true black with on=False, so it flows through _bri_apply's DARK_REST_SCENES substitution
         like every other scene's dark cells — see DARK_REST_MIN for why that also makes it flash
-        with Beat Light."""
+        with Beat Light.
+
+        Lever B (2026-09-16). Sparkle is the scene recipes fit best and were refused longest.
+        Every strip segment here is CONSTANT between twinkles — a lit one holds one colour for
+        its whole on-span, a dark one holds the rest level indefinitely — so with recipes on,
+        each segment is described once when it changes and the workers draw the frames in
+        between. What had blocked it was not the animation but the dark cells: _desc_active
+        refused every DARK_REST_SCENES scene because the published brightness table carries only
+        the lit path, which excluded precisely the scene that is ~70% dark cells and therefore
+        spent most of its render loop repainting black over black. strip_worker.DESC_MODE_REST
+        removes that, and DESC_DARK_REST_SCENES is the allow-list that lets Sparkle through it.
+
+        BULBS are never describable (the recipe carries the STRIP brightness curve) and keep
+        being painted every frame exactly as before."""
         live = self._live_slot_list()
         if not live:
             return
@@ -17128,6 +17197,15 @@ class SceneEngine:
         for pool in pools:
             seed_pool(pool, now0)
 
+        # Lever B bookkeeping: slot -> what the bus currently says about it, either the lit
+        # colour tuple or the string "rest". A segment whose entry already matches is not
+        # touched at all — no bus write, no brightness pass, nothing. The lit colour is keyed on
+        # the COLOUR rather than on lit/dark, which is what makes a live colour change land
+        # without any extra machinery: hi follows _live_color_eased, so an ease moves every lit
+        # segment's colour and every lit segment restates on its own, for the length of the ease.
+        desc_state = {}
+        desc_live = False
+
         while not self._tls.stop.is_set() and self._is_current():
             hue_variance = SPARKLE_HUE_VARIANCE_BASE + self.drift_amount * (SPARKLE_HUE_VARIANCE_MAX - SPARKLE_HUE_VARIANCE_BASE)
             r, g, b = self._live_color_eased()
@@ -17144,16 +17222,52 @@ class SceneEngine:
             # "Sparkle's low level light on bulbs should be the same as chase, not totally zero").
             # Dark STRIP segments stay truly off, so a Min slider at zero still blacks them out.
             floor = self._chase_floor_rgb(speed, r, g, b)
+            desc = self._desc_active()
+            if desc:
+                self._desc_publish_bri()
+                if not desc_live:
+                    desc_live = True
+                    desc_state.clear()      # first described frame: state everything once
+            elif desc_live:
+                self._desc_clear_all()      # hand every segment back before repainting it
+                desc_state.clear()
+                desc_live = False
+
             for pool in pools:
                 step_pool(pool, on_span, tm)
                 is_bulbs = pool["slots"] is bulb_slots
                 for s in pool["slots"]:
                     if s in pool["lit"]:
                         col = self._hue_shift_rgb(*hi, slot_hue_unit.get(s, 0.0) * hue_variance)
-                        self._set_slot(s, *col)
+                        if desc and not is_bulbs:
+                            if desc_state.get(s) == col:
+                                continue          # the worker is already drawing this
+                            if self._desc_write(s, col[0], col[1], col[2], 0.0, 0.0):
+                                desc_state[s] = col
+                                continue
+                        # tau=0 above means "hold at full freshness" (see _saw_frac), so the
+                        # recipe is a flat colour. _set_slot_env with frac 1.0 is the SAME
+                        # arithmetic the worker runs for that recipe (_env_rgb), which is why
+                        # it is used here in place of a plain _set_slot: a lit segment must
+                        # look identical whether or not recipes happen to be on this frame,
+                        # and hue-shifting a value-maxed colour can land a channel on 254
+                        # rather than 255, which the two paths would otherwise round apart.
+                        # Bulbs are never described, so they are deliberately left on the plain
+                        # _set_slot they have always used — there is no second path for them to
+                        # agree with, and changing their arithmetic would change their look.
+                        if is_bulbs:
+                            self._set_slot(s, *col)
+                        else:
+                            self._set_slot_env(s, col[0], col[1], col[2], 1.0)
                     elif is_bulbs:
                         self._set_slot(s, *floor)
                     else:
+                        if desc:
+                            if desc_state.get(s) == "rest":
+                                continue
+                            if self._desc_write_rest(s):
+                                desc_state[s] = "rest"
+                                continue
                         self._set_slot(s, 0, 0, 0, on=False)
 
             self._tls.stop.wait(self._frame_wait_dt())

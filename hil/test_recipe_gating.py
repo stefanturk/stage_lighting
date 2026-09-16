@@ -50,7 +50,11 @@ def main():
             self.cleared += 1
         def write_desc(self, slot, seg, col, t0, tau, peak=1.0):
             self.written.append((slot, seg, col, t0, tau, peak))
-        def set_bri_table(self, tbl, ceiling, live):
+        def set_bri_table(self, tbl, ceiling, live, rest=(0, 0, 0)):
+            pass
+        def write_desc_rest(self, slot, seg):
+            self.written.append((slot, seg, "rest"))
+        def write_rest(self, slot, seg, resting):
             pass
 
     bus = _Bus()
@@ -82,8 +86,11 @@ def main():
     cases = [
         ("the 'off' scene bypasses the brightness window",
          lambda: setattr(eng, "current", "off")),
+        # Fireworks, not Sparkle: Sparkle is on the DESC_DARK_REST_SCENES allow-list as of
+        # 2026-09-16 (its dark cells are described with DESC_MODE_REST instead of being
+        # refused), so it is no longer an example of this rule. See hil/test_sparkle_recipes.py.
         ("a DARK_REST scene substitutes a min-thumb floor for off cells",
-         lambda: setattr(eng, "current", "sparkle")),
+         lambda: setattr(eng, "current", "fireworks")),
         ("a bulb/device hold is spotlighting something",
          lambda: eng._highlight.add(0)),
         ("a hold is fading out",
