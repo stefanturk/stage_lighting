@@ -6080,16 +6080,73 @@ def _lan_iface():
         pass
     return None
 
+# The router's client-mode ("bridge") interface, by name. sta1 is what this GL.iNet actually
+# calls it — verified live 2026-09-16, `wireless.sta.ifname='sta1'` on radio1. The other two are
+# the names other OpenWrt/GL builds use, kept so a re-flash or a different box still self-detects.
+# settings.bridge_iface overrides the lot.
+BRIDGE_IFACE_CANDIDATES = ('sta1', 'wlan-sta0', 'apcli0')
+
+# Ceiling on the bridged unicast sweep (see _bridge_sweep_targets). A /22 uplink — which is what
+# HomeNet hands out — is 1016 host addresses, and sweeping all of them would make every Map
+# scan a multi-second flood of someone else's network for no added reach in practice. 512 is two
+# /24s' worth: enough for a normal home LAN, bounded enough to stay polite.
+BRIDGE_SWEEP_MAX = 512
+# Gap between probes. The sweep leaves the Pi over ETHERNET and crosses to the bridged net over
+# the router's 5GHz uplink, so unlike an on-LAN broadcast it never touches the 2.4GHz air the
+# lights live in — but it is still a stranger's network, so it goes out paced rather than burst.
+BRIDGE_SWEEP_PACE_S = 0.002
+
+def _bridge_sweep_targets(prefixes, cap=BRIDGE_SWEEP_MAX, skip=()):
+    """Every host address (.1-.254) under each /24-shaped prefix, in order, capped at `cap`.
+
+    Why a sweep is needed at all: a bridged light sits behind the router's NAT, so a broadcast
+    cannot reach it (broadcasts do not cross a routed boundary) and it never appears in
+    _arp_ips() either (ARP only ever holds hosts on the rig's own wire). A unicast probe is the
+    only one that arrives. Verified on the rig 2026-09-16: a UDP round trip from the Pi to a
+    third-party host on the bridged subnet comes home through the router's NAT on conntrack.
+
+    That covers getting a probe OUT. Getting the reply BACK needs a router change this file
+    cannot make: a Govee device answers on fixed port 4002, not on the port the probe came from
+    (measured against a live rope 2026-09-16), so its reply does not match the conntrack entry
+    the probe created and arrives at the router's own uplink address instead, where nothing
+    relays it. See router-config/govee-bridge.md for the DNAT redirect that completes the path.
+    Until that is applied, this sweep is addressed correctly and still hears nothing back."""
+    out = []
+    for p in prefixes:
+        # Only a full three-octet prefix names a sweepable /24. A shorter one ("192.168.")
+        # would describe 65k addresses, and expanding it here is not what the caller meant.
+        if not p.endswith('.') or p.count('.') != 3:
+            continue
+        for host in range(1, 255):
+            ip = "%s%d" % (p, host)
+            if ip in skip:
+                continue
+            out.append(ip)
+            if len(out) >= cap:
+                return out
+    return out
+
 def _bridge_iface_prefixes(name=None):
     """Auto-detect the subnet(s) of the router's wireless-uplink interface — the "bridge" to
     whatever other wifi its Govee bulbs happen to live on (a different venue's home network,
     someone else's router, etc.) — as dotted-octet prefixes discover_govee() already understands
     (e.g. ["192.168.68.", "192.168.69."] for a /22). No one has to type a subnet in: this reads
-    the interface's live IP/CIDR instead. Honors settings.bridge_iface (default "wlan-sta0", the
-    GL.iNet client-mode radio). Returns [] if that interface doesn't exist/isn't up (no bridge
-    right now, or running off-router in dev) or spans wider than a /16 (almost certainly not a
-    home LAN — bail rather than accidentally scanning a huge range)."""
-    name = name or load_settings().get('bridge_iface', 'wlan-sta0')
+    the interface's live IP/CIDR instead. Honors settings.bridge_iface; with that unset it tries
+    BRIDGE_IFACE_CANDIDATES in order and takes the first that answers.
+
+    Returns [] if no candidate exists/is up — which is the normal case on the Pi, where the rig
+    reaches the bridged subnet through the router rather than over an interface of its own, so
+    settings.bridge_prefixes has to be set by hand there. Also [] for anything wider than a /16
+    (almost certainly not a home LAN — bail rather than accidentally scanning a huge range)."""
+    names = [name] if name else list(BRIDGE_IFACE_CANDIDATES)
+    for name in names:
+        got = _bridge_iface_prefixes_one(name)
+        if got:
+            return got
+    return []
+
+def _bridge_iface_prefixes_one(name):
+    """_bridge_iface_prefixes for exactly one interface name."""
     try:
         out = subprocess.check_output(['ip', '-4', 'addr', 'show', name],
                                       universal_newlines=True, stderr=subprocess.DEVNULL)
@@ -6398,6 +6455,22 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
                 tx.close()
             except OSError:
                 pass
+
+        # Bridged subnets get a unicast sweep on top, because nothing above can reach them: the
+        # broadcast cannot cross the router, and _arp_ips() cannot see past it either. Without
+        # this a light on the house wifi is simply invisible to the rig — which is exactly what
+        # has been true since the app moved to the Pi (the Pi holds no address on that subnet at
+        # all, so even the directed-broadcast branch above finds no interface to send from).
+        # Full scans only: the strip watchdog passes broadcast=False and must stay cheap.
+        if broadcast and bridge_prefixes:
+            tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for ip in _bridge_sweep_targets(bridge_prefixes, skip=unicast_targets):
+                try:
+                    tx.sendto(SCAN_MSG, (ip, 4001))
+                except OSError:
+                    pass        # one unroutable address must not end the sweep
+                time.sleep(BRIDGE_SWEEP_PACE_S)
+            tx.close()
 
         # Every probe is now on the wire; the clock for round-trip starts here. See _RADIO.
         _probe_t0 = time.monotonic()
