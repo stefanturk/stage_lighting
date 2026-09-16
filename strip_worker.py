@@ -83,6 +83,22 @@ _STRIP_STAT_N = 6
 #       the most to gain. The rest level is a pure function of the brightness window and
 #       live_color, both of which the worker already holds, so it is published rather than
 #       re-derived: SceneEngine._dark_rest_rgb applies a clamp this side must not guess at.
+#   DESC_MODE_COMET (3) — Fireworks' strip comet: a head travelling along the strip at a
+#       constant rate with a gamma-decaying, hue-sliding tail behind it, resting between
+#       comets. dt0 is when the HEAD reaches THIS segment and dtau is the head's rate in
+#       cells/sec, so the only per-segment state is those two numbers; everything about the
+#       tail's shape and colour is one published table shared by every segment of every strip.
+#
+#       Why this is exact rather than an approximation, which is the whole reason it is worth
+#       doing. In _fireworks_strips every tail cell k is splatted across the two segments
+#       either side of `pos - k`, with weights taken from frac(pos - k). Because k is an
+#       integer, floor and frac of `pos - k` differ from those of `pos` only by k — every tail
+#       cell shares ONE fractional weight. So a segment s is touched by exactly two tail cells,
+#       k = floor(j) and k+1, where j = pos - s is that segment's own distance behind the head,
+#       and it keeps whichever contribution is larger (ties to the nearer cell, because the
+#       render loop scans k ascending and overwrites only on a strict >). j is recoverable here
+#       as rate * (now - t0), which is why this mode needs no per-frame help from the render
+#       loop at all.
 #
 # Stored struct-of-arrays rather than one interleaved block: each array is indexed
 # slot*STRIP_MAX_SEGS + (seg-1), and the hot path reads only the two or three it needs.
@@ -94,6 +110,7 @@ _STRIP_STAT_N = 6
 DESC_MODE_COLOUR = 0
 DESC_MODE_SAW = 1
 DESC_MODE_REST = 2
+DESC_MODE_COMET = 3
 
 # BRI_REF_MIN, duplicated from SceneEngine for the same reason STRIP_ENTRY_FADE_S is: the
 # envelope arithmetic needs it and this module cannot import SceneEngine. SceneEngine takes its
@@ -551,6 +568,15 @@ _LAYOUT = (
     # generation bump) so a worker can never pair this frame's rest colour with last frame's
     # table. Appended, for the reason given above `dmode`.
     ("drest", ctypes.c_double, 3),
+    # Fireworks' comet tail (see DESC_MODE_COMET), shared by every segment of every strip: the
+    # per-tail-cell colour and brightness falloff, plus the tail length and a generation.
+    # Doubles, not bytes, for the colour: the render loop authors int(colour * value) from an
+    # UNROUNDED gradient, so rounding it here first would round the two paths apart.
+    # Republished once per blast, which is the only time either can change. Appended, for the
+    # reason given above `dmode`.
+    ("dgrad", ctypes.c_double, (STRIP_MAX_SEGS + 1) * 3),
+    ("dfall", ctypes.c_double, STRIP_MAX_SEGS + 1),
+    ("dgmeta", ctypes.c_double, 2),          # tail_len, generation
 )
 
 
@@ -725,6 +751,52 @@ class StripBus:
         go dark rather than repainted black on every one of the render loop's frames."""
         self.dmode[slot * STRIP_MAX_SEGS + (seg - 1)] = DESC_MODE_REST
 
+    def write_desc_comet(self, slot, seg, t0, rate):
+        """Describe one segment as a point on Fireworks' comet path (see DESC_MODE_COMET).
+
+        `t0` is the CLOCK_MONOTONIC instant the comet's head reaches THIS segment and `rate` is
+        the head's speed in cells/sec. Between them they give the worker the segment's distance
+        behind the head at any later instant, which is all it needs — the tail's shape and
+        colour come from the published table. Written once per blast per segment, and it covers
+        the whole blast: before the head arrives and after the tail has passed, the same recipe
+        evaluates to the rest level."""
+        i = slot * STRIP_MAX_SEGS + (seg - 1)
+        self.dt0[i] = float(t0)
+        self.dtau[i] = float(rate)
+        self.dmode[i] = DESC_MODE_COMET     # mode last — see write_desc
+
+    def set_comet_table(self, grad, fall, tail_len):
+        """Publish Fireworks' tail: colour and brightness falloff per tail cell (main only).
+
+        Once per blast, not per frame — the gradient only moves when the blast colour, the
+        drift or the tail length does. The generation is bumped LAST and read on both sides of
+        the copy, the same seqlock set_bri_table uses, so a worker can never pair half of one
+        blast's gradient with half of the next one's."""
+        n = min(len(fall), STRIP_MAX_SEGS + 1)
+        for k in range(n):
+            o = k * 3
+            self.dgrad[o] = float(grad[k][0])
+            self.dgrad[o + 1] = float(grad[k][1])
+            self.dgrad[o + 2] = float(grad[k][2])
+            self.dfall[k] = float(fall[k])
+        self.dgmeta[0] = float(tail_len)
+        self.dgmeta[1] += 1
+
+    def read_comet(self):
+        """(generation, tail_len, grad, fall) — or None if no tail has been published yet.
+
+        None rather than a default for the same reason read_bri returns None: a worker drawing
+        a made-up tail would paint a convincing wrong comet."""
+        gen = self.dgmeta[1]
+        if gen <= 0:
+            return None
+        tail_len = int(self.dgmeta[0])
+        grad = list(self.dgrad)
+        fall = list(self.dfall)
+        if self.dgmeta[1] != gen:
+            return None                  # torn read; the caller keeps what it had
+        return gen, tail_len, grad, fall
+
     def clear_desc(self, slot, seg):
         """Drop one segment's recipe — the `frame` array becomes authoritative for it again."""
         self.dmode[slot * STRIP_MAX_SEGS + (seg - 1)] = DESC_MODE_COLOUR
@@ -849,21 +921,63 @@ def _bri_lut_apply(r, g, b, tbl, live_color):
     return int(r * scale), int(g * scale), int(b * scale), True
 
 
+def _comet_rgb(t0, rate, comet, tbl, live_color, rest_color, now):
+    """One segment of Fireworks' comet, evaluated (see DESC_MODE_COMET).
+
+    `t0` is when the head reached this segment and `rate` its speed in cells/sec, so
+    j = rate * (now - t0) is how far behind the head this segment is, in cells, right now.
+    `comet` is (tail_len, grad, fall) as published by SceneEngine._desc_publish_comet; None
+    means no tail has been published and the segment rests rather than inventing one.
+
+    Transcribed from _fireworks_strips' seg_val/seg_rgb loop and exact, not equivalent —
+    see the DESC_MODE_COMET note for why two table lookups reproduce that whole loop."""
+    v = 0.0
+    k = 0
+    grad = None
+    if comet is not None:
+        tail_len, grad, fall = comet
+        j = (now - t0) * rate
+        # Floor, not truncation: a segment just AHEAD of the head sits at a slightly negative
+        # j and still catches the head cell's fractional weight, exactly as floor(pos - k)
+        # does in the render loop. int() rounds toward zero and would light its neighbour.
+        k1 = int(j // 1.0)
+        phi = j - k1
+        a = fall[k1] * (1.0 - phi) if 0 <= k1 <= tail_len else 0.0
+        k2 = k1 + 1
+        b = fall[k2] * phi if 0 <= k2 <= tail_len else 0.0
+        # Ties go to k1: the render loop scans tail cells head-first and overwrites only on a
+        # strict >, so the cell nearer the head keeps the segment.
+        k, v = (k1, a) if a >= b else (k2, b)
+    if v <= 0.001 or grad is None:
+        return rest_color                   # between comets — the same dark rest
+    o = k * 3
+    r, g, b, on = _bri_lut_apply(int(grad[o] * v), int(grad[o + 1] * v), int(grad[o + 2] * v),
+                                 tbl, live_color)
+    return (r, g, b) if on else (0, 0, 0)
+
+
 def _desc_target(bus, slot, n, now, bri, frame):
     """The target colours for one strip, evaluating any segments that carry a recipe.
 
     `frame` is what bus.read(slot, n) gave — the authority for every segment still in
     DESC_MODE_COLOUR, so a strip can be half-described without anything special happening at
-    the boundary. `bri` is (tbl, live_color, rest_color) from read_bri(); with no table
-    published this is never called and the frame bytes stand.
+    the boundary. `bri` is (tbl, live_color, rest_color, comet) — the first three from
+    read_bri(), the last from read_comet() (or None, in which case comet recipes fall back to
+    the rest level rather than inventing a tail). With no table published this is never called
+    and the frame bytes stand.
 
     This is the whole point of Lever B: these colours change on every one of the worker's own
     40Hz ticks without the render loop touching them."""
-    tbl, live_color, rest_color = bri
+    tbl, live_color, rest_color, comet = bri
     base = slot * STRIP_MAX_SEGS
     out = frame
     for i in range(n):
         mode = bus.dmode[base + i]
+        if mode == DESC_MODE_COMET:
+            j = base + i
+            out[i] = _comet_rgb(bus.dt0[j], bus.dtau[j], comet, tbl, live_color, rest_color,
+                                now)
+            continue
         if mode == DESC_MODE_REST:
             # Static by design — it does NOT animate (see SceneEngine._dark_rest_rgb). It is
             # still evaluated here every tick rather than written into the frame array once,
@@ -1073,7 +1187,9 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
     wire = {}                            # slot -> [(r,g,b) floats] currently displayed
     dim_snap = {}                        # slot -> (dim_until, [target floats]) for the dim ease
     delay_hist = {}
-    bri = None                           # (generation, table, ceiling, live_color)
+    bri = None                           # (generation, table, ceiling, live_color, rest_color)
+    comet = None                         # (tail_len, grad, fall) — Fireworks' tail, or None
+    comet_gen = -1.0
     last_pulse_seq = -1.0
     sbase = wid * _STRIP_STAT_N
     stats = bus.stats
@@ -1098,6 +1214,12 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 fresh = bus.read_bri()
                 if fresh is not None:
                     bri = fresh
+            # Same shape, same reason — once per blast rather than once per tick, and a torn
+            # read leaves the previous tail standing for one tick.
+            if bus.dgmeta[1] != comet_gen:
+                fresh = bus.read_comet()
+                if fresh is not None:
+                    comet_gen, comet = fresh[0], fresh[1:]
             sent = 0
             for ip, slot in cfg["ips"].items():
                 if slot % n_workers != wid or ip in cfg["suppress"]:
@@ -1110,7 +1232,8 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 # 40Hz tick, instead of being repainted by the render loop every frame. With no
                 # recipes (or no published brightness table) this is exactly the old path.
                 if bri is not None and bus.has_desc(slot, n):
-                    target = _desc_target(bus, slot, n, now, (bri[1], bri[3], bri[4]), target)
+                    target = _desc_target(bus, slot, n, now,
+                                          (bri[1], bri[3], bri[4], comet), target)
                 colors = _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now)
                 # Beat Light rest mask for this strip, read every tick alongside the colors so a
                 # segment crossing in/out of "resting" takes effect on the very next frame.

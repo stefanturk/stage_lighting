@@ -117,7 +117,7 @@ def main():
             bus.write_seg(slot, i + 1, c)
         now = 1000.0
         bus.write_desc(slot, 2, (255, 0, 0), t0=now, tau=1.0, peak=1.0)
-        out = sw._desc_target(bus, slot, 4, now, (got[1], got[3], got[4]), bus.read(slot, 4))
+        out = sw._desc_target(bus, slot, 4, now, (got[1], got[3], got[4], None), bus.read(slot, 4))
         check("the described segment is evaluated, not read",
               out[1] == _reference(eng, 255, 0, 0, 1.0, 1.0)[:3], str(out[1]))
         check("undescribed segments keep their frame bytes",
@@ -127,7 +127,7 @@ def main():
         vals = []
         for k in range(6):
             o = sw._desc_target(bus, slot, 4, now + k * 0.025,
-                                (got[1], got[3], got[4]), bus.read(slot, 4))
+                                (got[1], got[3], got[4], None), bus.read(slot, 4))
             vals.append(o[1][0])
         check("six worker ticks give six different reds, with no repaint",
               len(set(vals)) == 6, str(vals))

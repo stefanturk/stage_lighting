@@ -7575,7 +7575,11 @@ class SceneEngine:
     # the most to gain, since a scene that is mostly dark is mostly segments doing nothing.
     # A scene qualifies only if its dark cells are the PLAIN rest (on=False -> _dark_rest_rgb)
     # and nothing else in the main process is animating them.
-    DESC_DARK_REST_SCENES = frozenset({"sparkle"})
+    # Fireworks joined 2026-09-16: its comet tail is a travelling shape, not a flat cell, but it
+    # is still a pure function of (when the head reached this segment, how fast it is moving)
+    # plus one published tail table — see strip_worker.DESC_MODE_COMET. Its dark cells between
+    # comets are the same plain rest as Sparkle's.
+    DESC_DARK_REST_SCENES = frozenset({"sparkle", "fireworks"})
     DARK_REST_MIN = 0.03
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
@@ -8024,6 +8028,11 @@ class SceneEngine:
         # _desc_publish_bri. None means nothing has been published, which read_bri() reports
         # honestly rather than defaulting to a made-up window.
         self._desc_bri_key = None
+        # Fireworks' published comet tail: the key it was published under, and main's own copy
+        # of (tail_len, grad, fall) so _desc_ui_color can evaluate a comet without the workers
+        # writing their frames back. See _desc_publish_comet.
+        self._desc_comet_key = None
+        self._desc_comet_tbl = None
         # Monotonic time of the newest slot claim — see _set_slot / _desc_active.
         self._reveal_last_claim = 0.0
         # (ip, seg) -> the recipe currently on the bus for it. Main's own copy of what it told
@@ -10990,6 +10999,15 @@ class SceneEngine:
         tbl = self._bri_tbl.get(True)
         if tbl is None:
             return None
+        if isinstance(rec, tuple) and rec and rec[0] == "comet":
+            # Same arithmetic the worker runs, called through strip_worker so there is one
+            # implementation — see _desc_ui_color's docstring.
+            ct = self._desc_comet_tbl
+            if ct is None:
+                return None
+            return sw._comet_rgb(rec[1], rec[2], ct, tbl[1], self.live_color,
+                                 self._dark_rest_rgb(tbl[2], tbl[3]),
+                                 time.monotonic() if now is None else now)
         if rec == "rest":
             # A resting segment shows the static rest colour, so there is nothing to evaluate —
             # but it must still be answered here, or the UI falls back to _strip_buf and shows
@@ -11068,6 +11086,52 @@ class SceneEngine:
         # returns for this cell, arrived at without needing the scene's own colour.
         self._bus_write_rest(ip, seg, self.current in self.PULSE_HERO_SCENES)
         self._desc_state[(ip, seg)] = "rest"
+        return True
+
+    def _desc_publish_comet(self, grad, fall, tail_len):
+        """Make sure the workers hold the CURRENT Fireworks tail. Safe to call per frame.
+
+        The tail moves only when the blast colour, the drift span or the strip's tail length
+        does — i.e. once per blast — so the key short-circuits every other frame. Published
+        rather than re-derived for the same reason as the brightness table: the gradient is a
+        hue sweep, and a worker re-deriving it would need colorsys per segment per tick, which
+        is the per-frame cost this whole design exists to remove."""
+        bus = self._strip_bus
+        if bus is None:
+            return
+        key = (tail_len, grad[0], grad[-1], fall[-1] if fall else 0.0, len(grad))
+        if key == self._desc_comet_key:
+            return
+        bus.set_comet_table(grad, fall, tail_len)
+        self._desc_comet_key = key
+        # Kept FLAT, the way the bus stores it and the way _comet_rgb indexes it. Keeping the
+        # per-cell triples here instead would read three channels of the wrong tail cell — and
+        # only ever in the UI, which is the one place nobody would notice it was wrong.
+        self._desc_comet_tbl = (tail_len, [c for px in grad for c in px], fall)
+
+    def _desc_write_comet(self, slot, t0_mono, rate):
+        """Describe one slot's segment as a point on Fireworks' comet path.
+
+        t0 arrives on the MONOTONIC clock here, unlike _desc_write's wall clock: the comet's
+        position is tracked in monotonic time by _fireworks_strips already (it is a physical
+        travel time, not a musical one), so converting to wall and back would only add a chance
+        to get it wrong. Returns False if this slot cannot be described."""
+        bus = self._strip_bus
+        if bus is None:
+            return False
+        if self._stale_writer(getattr(self._tls, 'gen', -1)):
+            return False                    # see _desc_write for why a late RECIPE is worse
+        t = self._desc_target(slot)
+        if t is None:
+            return False
+        bus_slot, seg, ip = t
+        bus.write_desc_comet(bus_slot, seg, t0_mono, rate)
+        # A comet segment is the scene's hero pixel wherever it is lit, and its own dark stretch
+        # between comets is background. The flash cares about the moment, not the recipe, and
+        # nothing in main is painting this segment any more — so mark it resting and let
+        # DARK_REST_MIN's floor carry it, exactly as an unlit cell would be.
+        self._bus_write_rest(ip, seg, self.current in self.PULSE_HERO_SCENES)
+        self._desc_state[(ip, seg)] = ("comet", t0_mono, rate)
         return True
 
     def _desc_write(self, slot, r, g, b, t0_wall, tau, peak=1.0, resting=False):
@@ -16712,6 +16776,11 @@ class SceneEngine:
                          for dev in self._comet_strip_indices for s in self._dev_slot_list(dev)}
         self._fw_entry = {'t0': time.monotonic(), 'prev': strip_prev_fw}
         self._fw_comets = {}   # dev -> comet pool state for _fireworks_strips, fresh each scene entry
+        # Whether the comets were described on the previous frame. The edge matters: when the
+        # gate closes mid-blast (a hold, a crossfade) the live recipes must be SCRUBBED before
+        # the render loop starts repainting those segments, or both processes drive them at
+        # once. Reset here so a re-entry can never inherit the last visit's answer.
+        self._fw_desc_live = False
 
         def _dev_of(idx):
             return slots[idx][0] if idx < len(slots) else idx
@@ -16986,7 +17055,46 @@ class SceneEngine:
                 k_rgb = [(cr0, cg0, cb0)] * (tail_len + 1)
             grad[tail_len] = k_rgb
             return k_rgb
+
+        falls = {}
+
+        def _tail_falloff(tail_len):
+            """The per-tail-cell brightness factor — the same `(1 - k/tail_len) ** 1.6` the
+            render loop computes inline below, lifted out so it can be published to the workers
+            as a table instead of being recomputed per segment per frame."""
+            f = falls.get(tail_len)
+            if f is None:
+                f = [(1.0 - k / tail_len) ** 1.6 for k in range(tail_len + 1)]
+                falls[tail_len] = f
+            return f
+
         pools = self._fw_comets
+
+        # Lever B for Fireworks' strips. A comet is a pure function of when it launched, how
+        # fast it travels, and one tail table shared by every segment — so with recipes on it
+        # is stated ONCE per blast and the workers draw every frame of its flight themselves.
+        # Before that it was the most expensive thing on the stage: every segment of every rope
+        # repainted 40 times a second for the whole blast interval, most of them dark.
+        #
+        # The tail table is global while tail_len is per-strip (it is a fraction of each strip's
+        # own length), so strips whose tail length differs from the published one keep the old
+        # per-frame path rather than being drawn against someone else's gradient. On a rig where
+        # every rope is the same length — which is every rig so far — that is all of them.
+        desc = self._desc_active()
+        desc_tail = None
+        if desc:
+            self._desc_publish_bri()
+            _d0 = next(iter(strips))
+            _ip0 = self.light_map[_d0]
+            _n0 = self._strip_n.get(_ip0, len(strips[_d0])) or 1
+            desc_tail = max(1, int(round(_n0 * tail_frac)))
+            self._desc_publish_comet(_tail_colors(desc_tail), _tail_falloff(desc_tail),
+                                     desc_tail)
+        elif self._fw_desc_live:
+            self._desc_clear_all()          # hand every segment back before repainting it
+            for p in pools.values():
+                p.pop("desc_key", None)
+        self._fw_desc_live = desc
 
         for dev, cells in strips.items():
             ip = self.light_map[dev]
@@ -16995,9 +17103,7 @@ class SceneEngine:
             # (which divides by tail_len) can never divide by zero on a very short fixture.
             tail_len = max(1, int(round(n * tail_frac)))
             k_rgb = _tail_colors(tail_len)
-            pool = pools.setdefault(dev, {"list": [], "last_t": t, "spawned": False})
-            dt = max(0.0, min(0.25, t - pool["last_t"]))
-            pool["last_t"] = t
+            pool = pools.setdefault(dev, {"list": [], "spawned": False})
             if wrapped:
                 pool["spawned"] = False   # new blast — the strip may launch a fresh comet pair
 
@@ -17026,12 +17132,25 @@ class SceneEngine:
                 pool["list"].append({
                     "pos": 0.0, "dir": 1,
                     "speed": speed,
+                    # Launch instant, on the monotonic clock. The position below is derived
+                    # from it rather than accumulated, which is what lets a worker evaluate
+                    # this comet without being told where it is every frame — see
+                    # _desc_write_comet / strip_worker.DESC_MODE_COMET.
+                    "t0": t,
                 })
 
             pad = tail_len + 1
             alive = []
             for c in pool["list"]:
-                c["pos"] += c["dir"] * c["speed"] * dt
+                # Derived from the launch instant, not accumulated frame by frame. Two reasons,
+                # and the second is the load-bearing one:
+                #   - a recipe can only describe a comet whose position is a function of the
+                #     clock, and this is that function;
+                #   - the old `pos += speed * dt` clamped dt at 0.25s, so a stalled frame left
+                #     the comet permanently BEHIND where the blast cadence says it should be,
+                #     and the error accumulated for the life of the comet. Deriving it means a
+                #     stall costs a dropped frame, not a lasting drift.
+                c["pos"] = (t - c["t0"]) * c["speed"]
                 if -pad <= c["pos"] <= (n - 1) + pad:
                     alive.append(c)
             pool["list"] = alive
@@ -17057,6 +17176,31 @@ class SceneEngine:
 
             entry = self._fw_entry
             entry_e = min(1.0, (t - entry['t0']) / self.FIREWORKS_STRIP_ENTRY_FADE_S) if entry else 1.0
+
+            # Describe this strip's whole blast in one go, then skip its per-frame paint
+            # entirely. Conditions, each of them a case the recipe genuinely cannot express:
+            # the entry fade is a main-process blend over the strip's PREVIOUS colours; two
+            # live comets would need a max() across two recipes; and a tail length that differs
+            # from the published one would be drawn against the wrong gradient.
+            if (desc and entry_e >= 1.0 and tail_len == desc_tail
+                    and len(pool["list"]) == 1):
+                c = pool["list"][0]
+                key = (c["t0"], c["speed"], tail_len)
+                if pool.get("desc_key") != key:
+                    # t0 per SEGMENT is the instant the head reaches it: the comet starts at
+                    # spatial index 0 and travels at a constant rate, so that is t0 + k/speed.
+                    # Indexed by k (spatial), never by seg - 1 — see the note below for why
+                    # that distinction is what makes Flip ⇄ work.
+                    ok = all(self._desc_target(si) is not None for si, _seg in cells)
+                    if ok:
+                        for k, (si, _seg) in enumerate(cells):
+                            if not self._desc_write_comet(si, c["t0"] + k / c["speed"],
+                                                          c["speed"]):
+                                ok = False
+                                break
+                    pool["desc_key"] = key if ok else None
+                if pool.get("desc_key") == key:
+                    continue                # the workers own this strip until the next blast
             # `cells` is in SPATIAL order (it was built by walking self._slots, and _build_slots
             # appends a strip's slots nearest-the-mapped-cell first). seg_val/seg_rgb are authored
             # in that same spatial space by the comet above — c["pos"] 0 is "the near end of the
