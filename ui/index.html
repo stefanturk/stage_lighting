@@ -5955,6 +5955,16 @@
     ['proc_cpu_pct', 'process cpu', '%', '#e8a33d', 100],
     ['frame_late_flush', 'late strip ticks', '/s', '#f66', null],
     ['threads', 'threads', '', '#888', null],
+    // The air rather than the box (2026-09-16). tx blocked is what the show asked to say and
+    // the 20-packets/sec/bulb cap refused; probe round-trip is how long the same UDP, to the
+    // same lights, on the same channel, takes to come back — late replies lead lost ones.
+    ['tx_blocked_pps', 'sends blocked by rate cap', '/s', '#e8a33d', null],
+    ['probe_ms', 'light probe round-trip', 'ms', '#6cf', null],
+    // Read alongside "lights probed": the two loops that issue this probe cover different
+    // populations, so 25% missed is one rope out of four armed strips, or five lights out of
+    // twenty mapped, depending on which one produced the sample.
+    ['probe_miss_pct', 'probes unanswered', '%', '#f66', 100],
+    ['probe_n', 'lights probed', '', '#888', null],
   ];
 
   function openHealth() {

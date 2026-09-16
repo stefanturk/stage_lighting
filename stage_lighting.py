@@ -4401,6 +4401,11 @@ class GoveeDriver:
             if same and since < self.KEEPALIVE_S:
                 return  # already at this color and keepalive not yet due
             if not same and since < self.min_send_s:
+                # A colour change the wire refused to carry yet. Counted (see _RADIO): this is
+                # the demand side of airtime — how much the show wanted to say versus how much
+                # 20 packets/sec/bulb allows — and it is the number an airtime governor would
+                # have to be built against. Free: this branch was already returning.
+                _RADIO["tx_blocked"] += 1
                 return  # rate cap: a newer frame will carry the latest color in <min_send_s
             if min_delta and not same and last is not None and \
                max(abs(r - last[0]), abs(g - last[1]), abs(b - last[2])) < min_delta:
@@ -4979,6 +4984,13 @@ TM_SERIES = (
     # proc_cpu_pct minus every attributed bucket: what is still unaccounted for. A residual
     # series is the only guard against an attribution table that quietly stops adding up.
     "cpu_unattributed",
+    # ── The air, not the box (2026-09-16; see _RADIO) ────────────────────────────
+    # tx_blocked_pps is a RATE and zero at rest. The probe series are HELD between probes (the
+    # strip watchdog's is every 1.5s, the health monitor's every 30s, against a 1Hz ring), so
+    # probe_age_s ships with them and says how old the reading is. Read a high probe_age_s as
+    # "no fresh answer", never as "healthy": both probes stand down while mapping and in --sim.
+    # probe_n is how many lights the reading covers — without it a miss PERCENTAGE is unreadable.
+    "tx_blocked_pps", "probe_ms", "probe_ms_max", "probe_miss_pct", "probe_age_s", "probe_n",
 )
 # Series where a decimation bucket must report its MAX, not its mean: these are spike
 # detectors, and averaging a 400ms stall across a 20-sample bucket erases the thing we
@@ -4990,6 +5002,9 @@ TM_SERIES_MAX = frozenset((
     # A spike detector: the complaint is that the error VARIES, so a decimation bucket that
     # averaged a 300ms miss across 20 samples would erase the thing the series exists to find.
     "scene_beat_off_ms",
+    # The worst round-trip within one probe. Averaging that across a decimation bucket would
+    # erase the single slow reply that says the air was busy — which is the whole point.
+    "probe_ms_max",
 ))
 
 # Diag kinds from the audio capture CHILD that belong on the timeline, and their severity.
@@ -5027,6 +5042,74 @@ _PACE = {
     # rig was measured delivering 8.5 fps per strip against a 40Hz target.
     "scene_ticks": 0,
 }
+
+# ── Radio instrumentation (2026-09-16) ───────────────────────────────────────────
+#
+# Everything above measures the BOX: is the frame too expensive, is the loop keeping its rate.
+# Nothing measured the AIR, and the rig is about to go from ~12 ropes to 30+ on one shared
+# 2.4GHz channel. The next thing anyone will want to build is an airtime governor — something
+# that pushes the send rate down when the channel is full — and building that without numbers
+# means it will throttle a perfectly good show on a hunch. So: measure first, govern later.
+#
+# Two numbers, both free at steady state, in the same style as _PACE:
+#
+#   tx_blocked  Colour changes the per-bulb rate cap (min_send_s) SWALLOWED. Not errors — this
+#               is the wire being asked for more than 20 packets/sec/bulb and saying no. It is
+#               the demand side of airtime: how much the show WANTED to say versus how much it
+#               was allowed to. Counted only inside the branch that was already returning, so
+#               it costs one increment on a path that was doing nothing anyway.
+#
+#   probe_*     Round-trip of the health monitor's unicast scan probe. Same UDP, same channel,
+#               same lights as the colour traffic, so its latency is a direct read of how long
+#               a packet is queueing for the air. A busy channel makes replies LATE well before
+#               it makes them vanish, which is why this is the leading indicator and the
+#               existing offline count is the lagging one.
+#
+# TWO loops issue that probe, and both are recorded — they are the same UDP to the same lights,
+# and more samples is strictly better here. The strip watchdog dominates: it probes the armed
+# strips every STRIP_WATCH_S (1.5s), against the health monitor's every-30s sweep of the whole
+# map. So the series updates every second or two in practice, NOT every 30s. Measured live
+# 2026-09-16: probe_age_s median 1.27s.
+#
+# The two probe DIFFERENT populations, which is why `probe_n` is published alongside: 25% missed
+# out of 4 armed strips is one rope, and 25% out of 20 mapped lights is five. Without n, the
+# percentage alone cannot be read.
+#
+# probe_* is HELD between probes rather than zeroed, because even 1.5s is slower than the ring's
+# 1Hz and a probe can stop entirely (the watchdog stands down when no strip is armed, the monitor
+# while mapping). Zeroing would fill those gaps with a rig that has no latency at all, which
+# reads as healthy. Held, the series steps to each probe's real
+# answer and stays there until the next one replaces it — it can go down as freely as up, which
+# is what separates this from the latched-telemetry bug this file has been bitten by twice
+# (see _refresh_last_exit and the "restarts 214" crash-log scan). `probe_age_s` is published
+# alongside so a stale reading can never be mistaken for a fresh one.
+_RADIO = {
+    "tx_blocked": 0,       # read-and-zeroed by the sampler, like _PACE
+}
+# Written whole (never mutated field by field) so a reader can never see half of one probe's
+# result next to half of the previous one's. The sampler only ever rebinds this name.
+_PROBE = {"mean_ms": 0.0, "max_ms": 0.0, "miss_pct": 0.0, "n": 0, "at": 0.0}
+
+def _probe_record(sent, replies, t_send):
+    """One targeted health probe's result. `replies` is [(ip, monotonic_reply_time)].
+
+    Called from every unicast-only scan — the strip watchdog's 1.5s liveness probe of armed
+    strips and the health monitor's 30s sweep of the whole map alike. Deliberately NOT from a
+    full broadcast scan, whose latency is dominated by the ARP sweep and the broadcast storm it
+    sets off, and which would therefore not be comparable sample to sample."""
+    global _PROBE
+    if not sent:
+        return
+    lat = sorted(max(0.0, (t - t_send) * 1000.0) for _, t in replies)
+    _PROBE = {
+        "mean_ms": (sum(lat) / len(lat)) if lat else 0.0,
+        "max_ms": (lat[-1] if lat else 0.0),
+        # Of what we asked, how much never answered. A reply lost to collision and a light that
+        # is genuinely gone look identical here on purpose: both mean the air did not carry it.
+        "miss_pct": 100.0 * (len(sent) - len(lat)) / len(sent),
+        "n": len(sent),
+        "at": time.monotonic(),
+    }
 
 # ── Frame-phase accounting (Phase 0 of the render-split work, 2026-09-09) ────────
 #
@@ -5692,6 +5775,12 @@ def _metrics_sampler(engine):
             # GET /diag?stack=1 — and zeroing it here left that endpoint showing whatever
             # fraction of a second had elapsed since the last sample, which is how the first
             # local run reported 19 frames for a 30-second window.
+            # Read-and-zero, like _PACE above: each sample reports its own interval. Rebinding
+            # the key is one bytecode op, so a send racing this can only ever be counted into
+            # the next window, never lost twice or double-counted.
+            blocked = _RADIO["tx_blocked"]
+            _RADIO["tx_blocked"] = 0
+            probe = _PROBE          # one atomic read of a dict that is only ever replaced whole
             phase_now = dict(_PHASE)
             phase = {k: phase_now[k] - phase_prev.get(k, 0) for k in phase_now}
             phase_prev = phase_now
@@ -5787,6 +5876,22 @@ def _metrics_sampler(engine):
                 # the flush loop runs HERE and competes for THIS GIL. Measured 2026-09-10 via
                 # GET /diag?threads=1: flush was 2.61% of a 4.76% residual — 55% of the
                 # "unexplained 40%" was a bucket we were declining to count.
+                # ── The air (see _RADIO) ─────────────────────────────────────────
+                # Colour changes per second the per-bulb rate cap swallowed. Zero means the
+                # show is asking for less than the wire allows; a big number means the scene
+                # WANTS more airtime than 20 packets/sec/bulb gives it, which is the case an
+                # airtime governor would have to be sized against.
+                "tx_blocked_pps": blocked / TM_SAMPLE_S,
+                # Held between probes, by design — the probe runs every 30s. probe_age_s is
+                # how stale the reading is; treat anything old as "no answer", not as "good".
+                "probe_ms": probe["mean_ms"],
+                "probe_ms_max": probe["max_ms"],
+                "probe_miss_pct": probe["miss_pct"],
+                "probe_age_s": (now - probe["at"]) if probe["at"] else -1.0,
+                # How many lights that reading covers. The watchdog probes armed strips and the
+                # monitor probes the whole map, so miss_pct alone means different things at
+                # different moments — 25%% of 4 strips is one rope, 25%% of 20 lights is five.
+                "probe_n": float(probe["n"]),
                 "cpu_unattributed": max(0.0, proc_pct
                     - sum(_loop_pct(b) for b in _CPU_BUCKETS_IN_PROC)
                     - (0.0 if wk_now is not None else _loop_pct("flush"))),
@@ -6294,10 +6399,15 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
             except OSError:
                 pass
 
+        # Every probe is now on the wire; the clock for round-trip starts here. See _RADIO.
+        _probe_t0 = time.monotonic()
+        _probe_replies = []
+
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
                 data, addr = sock.recvfrom(4096)
+                _probe_rx = time.monotonic()
                 try:
                     msg_data = json.loads(data).get('msg', {}).get('data', {})
                     ip = msg_data.get('ip', addr[0])
@@ -6310,6 +6420,10 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
                 if allowed_prefixes and not any(ip.startswith(p) for p in allowed_prefixes):
                     continue  # ignore WAN/house responders outside the LAN + bridged subnets
                 if ip not in found:
+                    # Timed before the whitelist/SKU filtering below on purpose: this measures
+                    # the AIR, and a packet that crossed the room and came back took just as
+                    # long whether or not we go on to accept the device it came from.
+                    _probe_replies.append((ip, _probe_rx))
                     _last_scan_devices[ip] = sku
                     if device_id:
                         _last_scan_ids[ip] = device_id
@@ -6330,6 +6444,14 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
             except socket.timeout:
                 pass  # keep polling until deadline
         sock.close()
+        # Only the targeted probe is recorded. A full broadcast scan's latency is dominated by
+        # the ARP sweep and the broadcast storm it sets off, so mixing the two would make the
+        # series mean different things at different times — see _probe_record.
+        if not broadcast and hint_ips:
+            try:
+                _probe_record(list(hint_ips), _probe_replies, _probe_t0)
+            except Exception:
+                pass    # an instrument must never be able to break discovery
     except OSError as e:
         print("  Discovery error: {}".format(e))
     finally:
