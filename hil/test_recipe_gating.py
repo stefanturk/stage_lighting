@@ -8,8 +8,10 @@ plain colour inside _set_slot — a hold, the rollout wave, a crossfade's second
 scene-entry reveal gate. If a recipe stayed live through any of those, the worker and the render
 loop would both be driving the same segment and the strip would flicker between two answers.
 
-Also pins the master switch, which is the whole reason this can ship unwatched: it is OFF by
-default, and turning it off must SCRUB live recipes, not merely stop writing new ones.
+Also pins the master switch. It shipped OFF on 2026-09-09 and is ON as of 2026-09-16 (approved
+by eye on the rig, and the only measured configuration that holds 40Hz at 50 ropes). What stays
+load-bearing either way: turning it off must SCRUB live recipes, not merely stop writing new
+ones, or the workers keep evaluating stale envelopes while the render loop paints over the top.
 
     python3 hil/test_recipe_gating.py
 """
@@ -30,10 +32,14 @@ def main():
 
     eng = sl.SceneEngine(sl.VirtualDriver(4), None, sl.TapTempo())
 
-    print("the switch is off until someone turns it on")
-    check("defaults to off", eng.strip_recipes_enabled is False,
-          "nobody has looked at the rig with this on yet")
-    check("...and _desc_active refuses", not eng._desc_active())
+    print("the switch is on by default, and still scrubs when turned off")
+    check("defaults to on", eng.strip_recipes_enabled is True,
+          "approved by eye 2026-09-09, and the only thing that holds 40Hz at 50 ropes")
+    # Every gating assertion below is written against a fresh engine with the switch ON, so the
+    # default flip does not change what this file actually pins — only the starting point.
+    eng.strip_recipes_enabled = False
+    check("...and off still makes _desc_active refuse", not eng._desc_active())
+    eng.strip_recipes_enabled = True
 
     class _Bus(object):
         def __init__(self):

@@ -60,7 +60,13 @@ SCRIPT=/root/stage_lighting/run.py
 # without it the startup headroom check refuses to spawn them at the rig's normal ~15MB free.
 # See _spawn_headroom_mb in stage_lighting.py. If zram is ever lost (a firmware update wipes
 # opkg packages), this drops back to the in-process loop rather than failing loudly.
-STRIP_WORKERS=2
+# SUPERSEDED 2026-09-16: this is now `auto`, and the table above is the reason it has a FLOOR of
+# 2 rather than a curve. Re-measured on the Pi against a 50-rope sim with recipes on, 2/4/6
+# workers all held a flat 40Hz on both the wire and the scene loop, and 1 collapsed to 18 —
+# so the rig sizes itself from the saved map (one worker per 1000 zones, clamped [2,4]; see
+# _auto_worker_count) instead of carrying a number that has to be edited when ropes are added.
+# Set a literal number here to override it.
+STRIP_WORKERS=auto
 
 start_service() {
     procd_open_instance

@@ -4701,6 +4701,70 @@ def _sweep_stale_strip_buses():
             pass
 
 
+# ── How many workers this rig actually needs ────────────────────────────────────
+# Measured on the Pi 2026-09-16 against a 50-rope sim (2100 zones), recipes on:
+#
+#     1 worker  -> flush_hz 18    (fails — the wire rate collapses)
+#     2 workers -> flush_hz 40.0, scene_hz 40.0
+#     4 workers -> flush_hz 40.0, scene_hz 40.0
+#     6 workers -> flush_hz 40.0, scene_hz 40.0
+#
+# So the worker count is a FLOOR, not a curve. Below two the wire starves; above two nothing
+# further is bought, because with recipes on the workers are send-bound and the sends are not
+# what saturates. That is why this scales so gently, and why the cap is 4 rather than
+# STRIP_MAX_WORKERS: past the core count more processes are measurably WORSE (w3 lost to w2 on
+# the 4-core router, 2026-09-09 — main is GIL-bound to about one core no matter what, so
+# main + workers + the audio child simply oversubscribe the box).
+#
+# What the scaling is for is headroom, not throughput: each worker owns `slot %% n_workers`, so
+# one worker's share of the per-segment slew and packet build grows linearly with rope count,
+# and a box slower than this Pi will hit its floor earlier than this one did.
+STRIP_WORKER_MIN = 2
+STRIP_WORKER_MAX = 4
+STRIP_ZONES_PER_WORKER = 1000
+
+
+def _auto_worker_count(settings=None):
+    """Worker count for the saved light map: one per STRIP_ZONES_PER_WORKER zones, clamped to
+    [STRIP_WORKER_MIN, STRIP_WORKER_MAX]. Returns (n_workers, zones_counted).
+
+    Deliberately reads the SAVED map rather than asking the engine: this runs at spawn time,
+    which is before discovery, so _resolve_seg_counts has not run yet and _seg_counts is empty.
+    The sources used here are the same persisted ones that method falls back to when a light
+    sleeps through a scan (device_id_map -> id_skus -> sku_segments), and that is exactly the
+    situation this has to survive — a whole rig powering on at once, half of it not yet awake.
+
+    Consequences of being wrong are small in both directions, which is why an estimate is
+    acceptable: too few workers and the count is still at least the floor that measured fine at
+    50 ropes; too many and the cost is ~5MB of RSS and an idle process. A rig whose map has
+    never been built counts zero zones and gets STRIP_WORKER_MIN — what the service asked for
+    by hand before this existed."""
+    s = settings if settings is not None else load_settings()
+    ids = s.get("device_id_map", {}) or {}
+    id_skus = s.get("id_skus", {}) or {}
+    ip_skus = s.get("ip_skus", {}) or {}
+    # device_segments() is NOT used here on purpose: it resolves against load_settings(), i.e.
+    # whatever is on disk, and would silently ignore the dict we were handed. That difference is
+    # invisible on the rig (the dict IS the disk copy) and wrong everywhere else — a test, a
+    # second install, or any caller passing a hypothetical map. Same precedence, same clamp.
+    learned = s.get("sku_segments", {}) or {}
+    zones = 0
+    for idx, ip in enumerate(s.get("light_map", []) or []):
+        if not ip:
+            continue
+        sku = id_skus.get(ids.get(str(idx), ""), "") or ip_skus.get(ip, "")
+        # A bulb is one zone and still costs a send, so it counts. An unknown SKU resolves to 1,
+        # which is the safe direction: this can only ever UNDER-count, and under-counting lands
+        # on STRIP_WORKER_MIN, which is the configuration that measured fine at 50 ropes.
+        try:
+            n_seg = int(learned.get(sku, SKU_SEGMENTS.get(sku, 1))) if sku else 1
+        except (TypeError, ValueError):
+            n_seg = 1
+        zones += max(SEG_MIN, min(SEG_MAX, n_seg))
+    n = -(-zones // STRIP_ZONES_PER_WORKER)      # integer ceil
+    return max(STRIP_WORKER_MIN, min(STRIP_WORKER_MAX, n)), zones
+
+
 def _strip_workers_spawn(n):
     """Spawn N strip workers and return the bundle the engine adopts. None if n <= 0.
 
@@ -7798,14 +7862,24 @@ class SceneEngine:
         self.strip_flush_hz = 40.0
         # See STRIP_MOTION_SLEW_S. 0 restores the old hard-snap behaviour exactly.
         self.strip_motion_slew_s = self.STRIP_MOTION_SLEW_S
-        # Lever B master switch, OFF by default and persisted. On, a strip segment running a
-        # sawtooth envelope is described to the workers ONCE per behaviour change and evaluated
-        # on their own 40Hz ticks, instead of being repainted by the render loop every frame.
-        # Off, every strip is driven exactly as it was. Deliberately a switch rather than a
-        # migration: the arithmetic is proven byte-for-byte identical
-        # (hil/test_envelope_parity.py), but nobody has yet LOOKED at the rig with it on, and
-        # flipping one setting is a far better answer to "that looks wrong" than a rollback.
-        self.strip_recipes_enabled = False
+        # Lever B master switch, ON by default (2026-09-16) and persisted. On, a strip segment
+        # running a sawtooth envelope is described to the workers ONCE per behaviour change and
+        # evaluated on their own 40Hz ticks, instead of being repainted by the render loop every
+        # frame. Off, every strip is driven exactly as it was.
+        #
+        # It shipped off on 2026-09-09 because the arithmetic was proven byte-for-byte identical
+        # (hil/test_envelope_parity.py) but nobody had LOOKED at the rig with it on. Both of
+        # those have since been answered, so the default follows:
+        #   - by eye, on the rig, Disco with desc_segs=60: "feels pretty on time and working
+        #     well" (2026-09-09).
+        #   - by measurement, on the Pi, a 50-rope sim (2026-09-16): recipes off renders the
+        #     scene loop at 12Hz with a 61ms body against a 25ms budget; recipes on holds a flat
+        #     40.0Hz with a 1.7ms body and zero late frames. Nothing else tested comes close —
+        #     lowering target_fps does not help at all, because the loop is body-bound, not
+        #     pacing-bound (fps20 measured SLOWER, 9Hz).
+        # This is what makes a 30+ rope rig possible at all, so it is no longer opt-in. Still a
+        # live switch and still persisted: "that looks wrong" is one POST, not a rollback.
+        self.strip_recipes_enabled = True
         # Wake a beat-locked scene loop ON the grid boundary instead of at whatever frame happens
         # to follow it (see _frame_wait_dt's beat_s argument). ON by default — an edge that lands
         # late is a defect, not a look — but live-switchable and persisted so the rig can be A/B'd
@@ -9778,9 +9852,23 @@ class SceneEngine:
         if bus is None:
             return
         if bus.attach(ip, n) is None:
-            _crash_log("strip bus full at %d devices — %s stays on the in-process path"
-                       % (STRIP_MAX_DEVICES, ip))
+            # Both channels on purpose. A ceiling that is hit silently is the worst kind: the
+            # strip keeps working (the in-process path never stopped existing) but at the old
+            # ~20Hz, so the symptom is "some of the ropes look slower than the others" with
+            # nothing in front of anyone's eyes to explain it.
+            msg = ("strip bus full at %d devices — %s stays on the in-process path (slower). "
+                   "Raise STRIP_MAX_DEVICES in strip_worker.py." % (STRIP_MAX_DEVICES, ip))
+            _crash_log(msg)
+            print("[Strips] " + msg)
             return
+        if n > STRIP_MAX_SEGS:
+            # StripBus.attach clamps silently, and the segments past the clamp go DARK rather
+            # than wrong — see segment-count-is-not-the-cloud-number. Say so.
+            msg = ("%s reports %d segments but the bus carries %d — segments %d+ will be dark. "
+                   "Raise STRIP_MAX_SEGS in strip_worker.py."
+                   % (ip, n, STRIP_MAX_SEGS, STRIP_MAX_SEGS + 1))
+            _crash_log(msg)
+            print("[Strips] " + msg)
         # Force the current buffer onto the freshly-attached slot. Slots are recycled by
         # StripBus.detach and the frame array is NOT cleared on attach, so a new tenant would
         # otherwise start life showing the previous strip's last frame — and with
@@ -20737,12 +20825,13 @@ def main():
     ap.add_argument("--sim-wire", default="loopback", choices=("loopback", "drop"),
                     help="loopback (default): really sendto() a discard port, so the syscall "
                          "cost stays in the measurement. drop: skip the syscall entirely.")
-    ap.add_argument("--strip-workers", type=int, default=0, metavar="N",
+    ap.add_argument("--strip-workers", default="0", metavar="N",
                     help="Drive the strips from N separate worker processes instead of the "
                          "in-process flush thread. The main process is GIL-bound to about one "
-                         "core, so this is what lets the router's other cores carry the "
-                         "per-segment slew and packet build. 0 (default) keeps the original "
-                         "single-process path.")
+                         "core, so this is what lets the box's other cores carry the "
+                         "per-segment slew and packet build. 'auto' sizes it from the saved "
+                         "light map — see _auto_worker_count — and is what the service uses. "
+                         "0 (default) keeps the original single-process path.")
     ap.add_argument("--stack-sample", action="store_true",
                     help="Run the scene-thread stack sampler (see _stack_sampler_loop) and "
                          "serve its tally at GET /diag?stack=1. A bring-up diagnostic: it is "
@@ -20949,6 +21038,21 @@ def main():
             print(f"[Sim] bad --sim spec {args.sim!r}: {e}")
     # After the map (and --sim) exist, so the workers start with the real slot table and the
     # right wire mode in their first config rather than adopting them a push later.
+    # Resolve --strip-workers to a number. Done here rather than at parse time because 'auto'
+    # reads the saved map, and `settings` above is that same load — no second disk read, and no
+    # chance of the two disagreeing.
+    _sw = str(args.strip_workers).strip().lower()
+    if _sw == "auto":
+        args.strip_workers, _zones = _auto_worker_count(settings)
+        print("[Strips] auto: %d zone(s) in the saved map -> %d worker(s)"
+              % (_zones, args.strip_workers))
+    else:
+        try:
+            args.strip_workers = int(_sw)
+        except ValueError:
+            # Never fail to boot over a launcher typo — the show matters more than the flag.
+            print("[Strips] bad --strip-workers %r — staying on the in-process path" % _sw)
+            args.strip_workers = 0
     if args.strip_workers > 0:
         # The runtime guard in _strip_worker_watchdog cannot help here: it protects workers that
         # are already running, and startup is when the box is at its most crowded (discovery,

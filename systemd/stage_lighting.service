@@ -1,0 +1,17 @@
+[Unit]
+Description=Stage Lighting Controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stefan
+WorkingDirectory=/home/stefan/stage_lighting
+ExecStart=/usr/bin/python3 /home/stefan/stage_lighting/run.py --strip-workers auto
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/stefan/stage_lighting/service.log
+StandardError=append:/home/stefan/stage_lighting/service.log
+
+[Install]
+WantedBy=multi-user.target
