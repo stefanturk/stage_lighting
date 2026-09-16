@@ -29,6 +29,8 @@ import stage_lighting as sl                                        # noqa: E402
 
 ROPE = "10.97.0.1"     # an H61D3 rope
 BULB = "10.97.0.2"     # an H14A1 bulb
+ROPE_ID = "AA:BB:5C:E7:53:D8:74:48"   # the serial, which no DHCP lease can change
+BULB_ID = "CC:DD:5C:E7:53:FF:0A:24"
 
 
 class _Wire(object):
@@ -70,12 +72,15 @@ def main():
     sl.SETTINGS_PATH = Path(tmp) / "settings.json"
     sl.SETTINGS_PATH.write_text("{}")
     saved_scan = dict(sl._last_scan_devices)
+    saved_ids = dict(sl._last_scan_ids)
     wire = _Wire()
     wire.install()
     try:
         print("the rope #19 sequence, replayed")
         sl._last_scan_devices.pop(ROPE, None)            # missed the boot scan
+        sl._last_scan_ids.pop(ROPE, None)
         sl._last_scan_devices[BULB] = "H14A1"
+        sl._last_scan_ids[BULB] = BULB_ID
         eng = _engine()
         eng._resolve_seg_counts()
         check("a rope with no SKU on a fresh process is filed as a bulb", 0 not in eng._strip_indices,
@@ -84,6 +89,7 @@ def main():
         check("...and the bulb driver paints it", wire.colorwc(ROPE) == 1)
 
         sl._last_scan_devices[ROPE] = "H61D3"           # the next scan hears it
+        sl._last_scan_ids[ROPE] = ROPE_ID
         eng._resolve_seg_counts()
         check("the next scan makes it a strip", 0 in eng._strip_indices)
         check("...which re-arms its stream exactly once", eng.rearmed == [ROPE], repr(eng.rearmed))
@@ -110,11 +116,12 @@ def main():
         # save_settings_keys writes on a daemon thread; wait for it.
         for _ in range(50):
             persisted = json.loads(sl.SETTINGS_PATH.read_text())
-            if persisted.get("ip_skus", {}).get(ROPE):
+            if persisted.get("id_skus", {}).get(ROPE_ID):
                 break
             sl.time.sleep(0.02)
-        check("the rope's SKU is persisted", persisted.get("ip_skus", {}).get(ROPE) == "H61D3",
-              repr(persisted.get("ip_skus")))
+        check("the rope's SKU is persisted under its serial",
+              persisted.get("id_skus", {}).get(ROPE_ID) == "H61D3",
+              repr(persisted.get("id_skus")))
 
         sl._last_scan_devices.pop(ROPE, None)            # same process, a scan misses it
         eng._resolve_seg_counts()
@@ -133,6 +140,8 @@ def main():
         sl.SETTINGS_PATH = real_path
         sl._last_scan_devices.clear()
         sl._last_scan_devices.update(saved_scan)
+        sl._last_scan_ids.clear()
+        sl._last_scan_ids.update(saved_ids)
 
     print("PASS" if all(results) else "FAIL")
     return 0 if all(results) else 1

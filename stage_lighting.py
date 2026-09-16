@@ -9092,29 +9092,54 @@ class SceneEngine:
         bulb_string_idx = set()
         # A light that misses a scan is still the same device. Without this, a strip that was
         # off the air for the boot scan came up with SKU "" and was driven as a bulb (colorwc),
-        # which freezes it — rope #19, 2026-09-15. The last SKU each ip answered with is persisted
-        # so a restart during an outage remembers it too.
+        # which freezes it — rope #19, 2026-09-15.
+        #
+        # Keyed by the Govee hardware serial, NOT by IP: an address is a DHCP lease, not an
+        # identity. On a cold power-on the router's lease table (it lives in /tmp) is gone and
+        # lights come back on new addresses — 3 of 14 did on 2026-09-16. An ip-keyed cache knows
+        # nothing about the rope at its NEW address, so it was filed as a bulb and took colorwc
+        # (the frozen-rope failure again, by a different door); and its stale entry never expired,
+        # so whatever device DHCP handed that address to next inherited the rope's SKU and would
+        # be driven as a 15-segment strip — the guest-light case.
+        #
+        # ip_skus is kept only to carry a light that was mapped before device ids were recorded.
+        # Both maps are rebuilt from the live map each pass, so no entry outlives its device.
         saved_skus = dict(s.get("ip_skus", {}) or {})
-        known_skus = dict(saved_skus)
+        saved_id_skus = dict(s.get("id_skus", {}) or {})
+        dev_ids = s.get("device_id_map", {}) or {}
+        known_skus, known_id_skus = {}, dict(saved_id_skus)
         for idx, ip in enumerate(self.light_map):
             if ip is None:
                 continue
+            # This session's scan is the freshest truth; the id saved at mapping time survives a
+            # scan the light slept through, which is exactly when this cache has to work.
+            dev_id = _last_scan_ids.get(ip) or dev_ids.get(str(idx)) or ""
             sku = _last_scan_devices.get(ip, "")
+            if not sku:
+                # No ip fallback once we know the serial — that is what let a retired address
+                # speak for a device that no longer holds it.
+                sku = known_id_skus.get(dev_id, "") if dev_id else saved_skus.get(ip, "")
             if sku:
                 known_skus[ip] = sku
-            else:
-                sku = known_skus.get(ip, "")
+                if dev_id:
+                    known_id_skus[dev_id] = sku
             n = device_segments(sku)
             counts[idx] = n
             if n > 1:
                 strips.add(idx)
                 if sku in self._bulb_string_skus:
                     bulb_string_idx.add(idx)
+        # Forget every serial that is no longer mapped: a device that leaves the rig takes its
+        # remembered type with it rather than lying in wait for a future address collision.
+        live_ids = {(_last_scan_ids.get(ip) or dev_ids.get(str(idx)) or "")
+                    for idx, ip in enumerate(self.light_map) if ip is not None} - {""}
+        known_id_skus = {d: sk for d, sk in known_id_skus.items() if d in live_ids}
         # sw._SIM_IPS rather than _sim_devices: sim_devices() resolves BEFORE it sets that flag,
         # and a simulated rig must never write its fake 10.99.0.x map into settings.json.
-        if known_skus != saved_skus and not getattr(self, "_sim_devices", False) \
+        if (known_skus != saved_skus or known_id_skus != saved_id_skus) \
+                and not getattr(self, "_sim_devices", False) \
                 and not (sw._SIM_IPS & set(known_skus)):
-            save_settings_keys(ip_skus=known_skus)
+            save_settings_keys(ip_skus=known_skus, id_skus=known_id_skus)
         self._seg_counts = counts
         self._strip_indices = strips
         self._bulb_string_indices = bulb_string_idx
