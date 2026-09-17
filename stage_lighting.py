@@ -12095,11 +12095,18 @@ class SceneEngine:
     # of one beat. Beat Light commonly flashes every 4th beat, and spanning a single beat there
     # left three beats of nothing either side — "ramps up from the bottom and comes back down
     # over the course of the beat(s) it's allowed to" is the ask, and the gap is what it is
-    # allowed. They sum to 0.95, leaving a small margin so the fall's forced restore lands
-    # before the next rise claims the token.
-    PULSE_SOFT_RISE_FRAC = 0.45
+    # allowed.
+    #
+    # 2026-09-16, HALVED (0.45/0.50 -> 0.225/0.25): filling the whole gap meant the stage never
+    # really went dark, so the beat did not pop. User: "not occupy the whole period ... but
+    # instead just 50% of the period. This way it will be darker for longer and the beat light
+    # will be slightly more pronounced." Still fractions of the whole gap, still symmetric around
+    # the beat -- the outer half of each gap now sits dark. The sum is 0.475, so the fall's forced
+    # restore lands long before the next rise claims the token. Fastest case (stride 1 at 120bpm)
+    # is a 0.125s fall, still above PULSE_DECAY_MIN_S, so nothing clamps.
+    PULSE_SOFT_RISE_FRAC = 0.225
     PULSE_SOFT_RISE_DEPTH = 1.0      # all the way to peak BY the beat — no snap at all
-    PULSE_SOFT_DECAY_FRACTION = 0.50
+    PULSE_SOFT_DECAY_FRACTION = 0.25
     PULSE_SOFT_DECAY_EXPONENT = 1.0
     # "Reverse" mode: builds UP across most of the beat gap (opposite of every other mode, which
     # decays FROM a peak) then snaps back near-instantly — reuses hard mode's snap-back mechanics

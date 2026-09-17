@@ -289,10 +289,11 @@ def main():
 
     print("a long fall gets proportionally more steps, not the same ten spread thinner")
     quarter = _run_decay(0.25)       # Quarter Note at 120bpm: stride 1, span 0.5s
-    twobars = _run_decay(2.00)       # Two Bars at 120bpm would be 4.0s; 2.0s keeps the test short
+    twobars = _run_decay(4.00)       # Two Bars at 120bpm: stride 8, span 4.0s. The real value --
+                                     # a 2.0s stand-in stopped clearing 4x once Soft was halved
     nq, nt = len(quarter.writes), len(twobars.writes)
     check("the short fall still runs", nq >= 4, "%d steps" % nq)
-    check("the 8x-longer fall gets many more steps, not a fixed ceiling",
+    check("the 16x-longer fall gets many more steps, not a fixed ceiling",
           nt > nq * 4, "%d steps vs %d — a count cap would have pinned both at 10" % (nt, nq))
     check("...and more than the old PULSE_DECAY_STEPS ceiling of 10", nt > 10, "%d" % nt)
 
@@ -301,7 +302,7 @@ def main():
     # short to hold four steps at PULSE_STEP_MIN_S it wins, and the steps come out TIGHTER than
     # the rate cap (some are then silently dropped by the bulb, which is the state of the world
     # before and after this change). Everything longer than that is governed by spacing alone.
-    for label, e, span in (("quarter", quarter, 0.25), ("two bars", twobars, 2.00)):
+    for label, e, span in (("quarter", quarter, 0.25), ("two bars", twobars, 4.00)):
         decay_s = max(sl.SceneEngine.PULSE_DECAY_MIN_S, span * FRAC)
         n = len(e.writes)
         want = max(4, min(sl.SceneEngine.PULSE_STEPS_MAX,
@@ -354,18 +355,18 @@ def main():
           "the old ceiling is gone from the code")
 
     print("a committed cycle always gets its fall, even after the gate closes")
-    # stride 4 at beat_s 0.5 -> a 2.0s flash gap, so Soft's rise window is 2.0 * 0.45 = 0.9s.
+    # stride 4 at beat_s 0.5 -> a 2.0s flash gap, so Soft's rise window is 2.0 * 0.225 = 0.45s.
     # Pass 1 is too early to arm, pass 2 sits exactly on the window's leading edge, pass 3 is the
     # beat the rise was armed for.
-    SCRIPT = [(1, 0.0), (2, 0.2), (4, 0.0)]
+    SCRIPT = [(1, 0.0), (3, 0.1), (4, 0.0)]
 
     e = _LoopEng(SCRIPT)
     logged, errors = _run_loop(e)
     check("the loop swallowed nothing — every tick really ran", errors == [],
           "a stub gap shows up here, not as a failing check below: %s" % (errors[:1],))
     check("exactly one rise is armed across the three passes, on the window's edge",
-          e.armed == [(4, 0.9)],
-          "armed %s — pass 1 is 1.5s out, outside the 0.9s window" % (e.armed,))
+          e.armed == [(4, 0.45)],
+          "armed %s — pass 1 is 1.5s out, outside the 0.45s window" % (e.armed,))
     check("pass 3 fires its fall", e.fired == [4], "fired %s" % (e.fired,))
 
     e = _LoopEng(SCRIPT)
@@ -398,7 +399,7 @@ def main():
           e.fired == [4], "fired %s" % (e.fired,))
 
     print("a rise is only joined at the leading edge of its window, never partway through")
-    e = _LoopEng([(1, 0.0), (3, 0.2), (4, 0.0)])   # pass 2 sits 0.4s out, deep inside the 0.9s
+    e = _LoopEng([(1, 0.0), (3, 0.6), (4, 0.0)])   # pass 2 sits 0.2s out, deep inside the 0.45s
     _run_loop(e)
     check("mid-window, so no rise is armed", e.armed == [],
           "armed %s — this is what stops a mid-gap switch-on giving Soft a 20ms rise"
@@ -407,7 +408,7 @@ def main():
           "fired %s — a soft flash with no rise starts AT the peak, which is the snap-on the "
           "style exists to avoid. It waits for the next clean window." % (e.fired,))
 
-    e = _LoopEng([(1, 0.0), (3, 0.2), (4, 0.0)], style="hard")
+    e = _LoopEng([(1, 0.0), (3, 0.6), (4, 0.0)], style="hard")
     _run_loop(e)
     check("hard has no pre-rise, so it is unaffected and still fires on its beat",
           e.fired == [None], "fired %s" % (e.fired,))
