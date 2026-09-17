@@ -6,6 +6,7 @@ the owner's requests, one section each:
   2. Chase's strip animation 2x faster.
   3. Sparkle's dark BULBS rest at Chase's dim level for the same speed; dark strip segments stay off.
   4. Split sparkles in the opposite colour on its pale side.
+  4b. (2026-09-16) ...and white sparkles on its coloured side.
   5. Subdivide glides nonstop (no whole-stage pause each step), 4x faster, dim stripes keep colour.
   6. Subdivide's roll-out stops flashing lights a wrong colour.
 
@@ -259,6 +260,58 @@ def crossfade_arbitration(eng):
               "%d segments overwritten" % stats["strip_segs"])
 
 
+def split_white(eng):
+    print("4b. Split sparkles white on its coloured side (2026-09-16)")
+    eng.scene_speeds["split"] = 2
+    eng.drift_amount = 0.0
+    eng._update_staged_color(255, 0, 0)
+    log = []                         # (kind, slot) in call order
+    described = set()
+    orig = (eng._set_slot, eng._desc_active, eng._desc_write, eng._desc_clear,
+            eng._desc_publish_bri, eng._desc_clear_all)
+
+    def spy(slot, r, g, b, on=True, force=False, raw=False):
+        if (int(r), int(g), int(b)) == (255, 255, 255):
+            log.append(("white", slot, slot in described))
+        return orig[0](slot, r, g, b, on=on, force=force, raw=raw)
+
+    # Lever B stood in for: every coloured-side slot is "described" to a worker, which is the
+    # production case on strips. _desc_write honours its contract (True = the worker now owns the
+    # segment); _desc_clear hands it back. A white spark painted while a slot is still described
+    # is invisible on a real strip, which is exactly the failure this pins.
+    def write(slot, *a):
+        described.add(slot)
+        return True
+
+    def clear(slot):
+        described.discard(slot)
+
+    eng._set_slot = spy
+    eng._desc_active = lambda: True
+    eng._desc_write = write
+    eng._desc_clear = clear
+    eng._desc_publish_bri = lambda: None
+    eng._desc_clear_all = lambda: described.clear()
+    try:
+        eng.set_scene("split", instant=True, reason="test")
+        time.sleep(4.0)
+    finally:
+        eng.set_scene("off", instant=True, reason="test")
+        time.sleep(0.3)
+        (eng._set_slot, eng._desc_active, eng._desc_write, eng._desc_clear,
+         eng._desc_publish_bri, eng._desc_clear_all) = orig
+        for k in ("_set_slot", "_desc_active", "_desc_write", "_desc_clear",
+                  "_desc_publish_bri", "_desc_clear_all"):
+            eng.__dict__.pop(k, None)
+
+    whites = [w for w in log if w[0] == "white"]
+    check("white sparkles are painted on the coloured side", len(whites) > 20,
+          "%d white writes over %d slots" % (len(whites), len({w[1] for w in whites})))
+    stuck = [w[1] for w in whites if w[2]]
+    check("...and every one released its recipe first (else strips never show it)",
+          not stuck, "%d painted under a live recipe, e.g. slots %s" % (len(stuck), stuck[:5]))
+
+
 def main():
     real_path = sl.SETTINGS_PATH
     sl.SETTINGS_PATH = Path(tempfile.mkdtemp()) / "settings.json"
@@ -268,6 +321,7 @@ def main():
         eng = _engine()
         sparkle(eng)
         split(eng)
+        split_white(eng)
         subdivide(eng)
         crossfade_arbitration(eng)
     finally:
