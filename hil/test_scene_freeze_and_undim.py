@@ -61,11 +61,12 @@ class _SlotEng(object):
     _highlight_color = sl.SceneEngine._highlight_color
     _highlight_blend = sl.SceneEngine._highlight_blend
     _roll_seg_boosted = sl.SceneEngine._roll_seg_boosted
+    _blend_s = sl.SceneEngine._blend_s
     _warm_white = sl.SceneEngine._warm_white
     for _n in ("BRI_REF_MIN", "STRIP_REF_MIN", "STRIP_MIN_GAIN", "DARK_REST_SCENES",
                "PULSE_HERO_SCENES", "DARK_REST_MIN", "HIGHLIGHT_BULB_WARM_WHITE",
                "COOL_WHITE_RGB", "HIGHLIGHT_FADE_S", "HL_ROLL_STEP_S", "BLEND_S",
-               "CHASE_SPARKLE_BLEND_S"):
+               "CHASE_SPARKLE_BLEND_S", "LONG_BLEND_SCENES"):
         locals()[_n] = getattr(sl.SceneEngine, _n)
     del _n
 

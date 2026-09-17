@@ -7890,7 +7890,13 @@ class SceneEngine:
     # Every unlisted scene enters by plain fade (bulb hardware fade + the strip entry window above).
     SCENE_ROLLOUT = {
         "disco":       {"kind": "dissolve", "gate_strips": True},
-        "fireworks":   {"kind": "bloom"},
+        # Fireworks is deliberately NOT here. It ran a centre-out bloom reveal gate, which the
+        # user read as "a Split-like rollout" and did not want (2026-09-16): the blast is already
+        # a centre-out event of its own, so gating the entry centre-out too staged it twice.
+        # It now enters the way Chase and Sparkle do -- no spatial reveal, just the per-slot
+        # crossfade from the outgoing scene, at LONG_BLEND_S. Removing it from here also drops
+        # it out of SCENE_ENTRY below, which is what turns off the soft handoff as well.
+        # "fireworks": {"kind": "bloom"},
         "ocean":       {"kind": "bloom", "gate_strips": True},
         # Sparkle: no entry here at all (falls through to "every unlisted scene enters by plain
         # fade") — the 2026-09 ground-up rewrite (_sparkle_loop) seeds its shuffle-bag twinkle
@@ -7945,6 +7951,12 @@ class SceneEngine:
     # 0.5s, then per user request reverted back to the original 2s feel, just via this shorter/
     # simpler per-slot mechanism instead of the old STRIP_ENTRY_FADE_S machinery.
     CHASE_SPARKLE_BLEND_S = 2.0
+    # Which scenes get that longer per-slot crossfade instead of the generic BLEND_S. These are
+    # the scenes with no spatial reveal of their own: the whole of their entry IS this fade, so
+    # it has to be long enough to read as one. Fireworks joined them 2026-09-16 when its bloom
+    # reveal gate was removed (see SCENE_ROLLOUT). Read through _blend_s() only -- _set_slot and
+    # _desc_active must never disagree about how long a blend lasts.
+    LONG_BLEND_SCENES = {"chase", "sparkle", "fireworks"}
     # Sawtooth brightness envelope: on these mostly-one-color scenes, each light/segment snaps to
     # full the instant it gets a new color, then decays linearly toward the min-thumb floor over the
     # time until it's next due to change — highlighting the active change and dimming stale lights.
@@ -11025,7 +11037,7 @@ class SceneEngine:
         Two callers, and they MUST agree: _set_slot, which runs the blend, and _desc_active,
         which has to refuse to describe a segment while one is running. See the note there for
         what happens when they disagree."""
-        return (self.CHASE_SPARKLE_BLEND_S if self.current in ("chase", "sparkle")
+        return (self.CHASE_SPARKLE_BLEND_S if self.current in self.LONG_BLEND_SCENES
                 else self.BLEND_S)
 
     def _desc_active(self):
@@ -13351,6 +13363,16 @@ class SceneEngine:
         self._switch_stop_ms = 1000 * (time.monotonic() - t_switch0)
         self._reveal_claimed = set()
         self._reveal_claimed_at = {}
+        # Stamped with the switch, NOT left holding the outgoing scene's last claim. _desc_active
+        # refuses to describe a segment while a per-slot entry blend is running, and it measures
+        # that from here -- so a stale value meant the very first frame of the new scene looked
+        # like "the last claim was ages ago", the workers took the strips before a single slot
+        # had been claimed, and they painted the finished colour. Nothing ever entered the blend
+        # window, so the entry fade did not merely end early, it never started: on Chase and
+        # Sparkle (2.0s, CHASE_SPARKLE_BLEND_S) the strips snapped while the bulbs eased.
+        # Reported 2026-09-16, still visible after the blend LENGTH was fixed -- the length was
+        # right and the window was empty.
+        self._reveal_last_claim = time.monotonic()
         self._strip_seg_outgoing = set()
         if self._strip_bus is not None:
             self._strip_bus.clear_outgoing()
