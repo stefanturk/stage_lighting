@@ -104,7 +104,7 @@ def main():
               fall[0] == 1.0 and fall[-1] == 0.0, "%r … %r" % (fall[0], fall[-1]))
 
         eng._desc_comet_key = None
-        eng._desc_publish_comet(grad, fall, TAIL)
+        eng._desc_publish_comet(grad, fall, TAIL, 2.5)
         got = bus.read_comet()
         check("a tail comes back", got is not None)
         check("...with its length", got is not None and got[1] == TAIL)
@@ -112,8 +112,10 @@ def main():
         check("...its colour unrounded", got is not None and got[2][:len(flat)] == flat,
               "rounding it to bytes here would round the two paths apart")
         check("...and its falloff", got is not None and got[3][:len(fall)] == fall)
+        check("...and the train's launch interval", got is not None and got[4] == 2.5,
+              "one number for the whole stage — every strip launches on the same blast cadence")
         check("republishing the same tail is a no-op",
-              (lambda before: (eng._desc_publish_comet(grad, fall, TAIL),
+              (lambda before: (eng._desc_publish_comet(grad, fall, TAIL, 2.5),
                                bus.dgmeta[1] == before)[1])(bus.dgmeta[1]),
               "it is republished per blast, and the key is what keeps it per blast")
         check("no tail published means rest, not an invented comet",
@@ -218,6 +220,36 @@ def main():
               rest == eng._bri_apply(0, 0, 0, False, strip=True)[:3],
               "one dark level for the whole stage, not a second one for Fireworks")
 
+        print("comets come in a TRAIN: the nearest head wins, and none arrives early")
+        # Far enough apart that each tail has fully passed before the next head arrives, so
+        # "dark between comets" is still true and the checks below are about the wrap, not
+        # about overlapping tails.
+        PER = (TAIL + 4) / RATE
+        # Inside the first period nothing has been passed but the FIRST head, so the wrap must
+        # be a no-op. This is what stops a segment showing a comet from before the train began
+        # — the bug the old single-comet recipe produced from the other direction.
+        same = all(sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest, t_launch + d)
+                   == sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest, t_launch + d, PER)
+                   for d in (0.0, 0.05, 0.5, PER * 0.5, PER - 0.01))
+        check("the first period is identical to a single comet", same)
+        check("nothing is lit before the first head arrives",
+              sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest,
+                            t_launch - 5.0, PER) == rest,
+              "wrapping a NEGATIVE age would invent a comet that never launched")
+        # A whole period later the segment must be showing exactly what it showed a period ago:
+        # that IS the train. With no period it has long since gone dark and stayed dark.
+        per_ok = all(sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest,
+                                   t_launch + d, PER)
+                     == sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest,
+                                      t_launch + d + PER * 3, PER)
+                     for d in (0.0, 0.05, 0.5, PER * 0.5, PER - 0.01))
+        check("every later period repeats it exactly", per_ok,
+              "%d comets in flight cost the same two numbers per segment as one" % 3)
+        check("...and without a period the segment would be dark by then",
+              sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest,
+                            t_launch + PER * 3) == rest,
+              "so the check above is really seeing a later head, not a stuck first one")
+
         print("the recipe reaches the bus and the worker reads it back")
         eng._slots = [(0, 1), (0, 2), (0, 3), (0, 4)]
         eng.light_map = ["10.0.0.1"]
@@ -237,7 +269,8 @@ def main():
               bus.read_rest(slot, 4)[1] is True,
               "its dark stretch between comets is background, like any other dark cell")
         now = t_launch + 1.0 / RATE + 0.001
-        out = sw._desc_target(bus, slot, 4, now, (tbl, live, rest, comet), bus.read(slot, 4))
+        out = sw._desc_target(bus, slot, 4, now, (tbl, live, rest, comet, 0.0),
+                              bus.read(slot, 4))
         check("the worker draws it", out[1] == sw._comet_rgb(t_launch + 1 / RATE, RATE, comet,
                                                              tbl, live, rest, now), str(out[1]))
         check("its neighbours keep their frame bytes",
@@ -262,6 +295,16 @@ def main():
     check("position is derived from t0, not accumulated",
           'c["pos"] = (t - c["t0"]) * c["speed"]' in body and 'c["pos"] +=' not in body)
     check("...and the dt clamp it needed is gone", "min(0.25, t - pool" not in body)
+    # The recipe used to refuse a strip with two comets in flight and fall back to the render
+    # loop — while its stale recipe kept drawing, so the fallback painted nothing and the new
+    # comet only appeared once the old one died, part way down the strip with a full tail
+    # (2026-09-16). The train removes the reason for the condition; pinned because reinstating
+    # it would look like conservatism and would silently bring the bug back.
+    check("the recipe no longer refuses a strip with comets overlapping",
+          'len(pool["list"]) == 1' not in body)
+    check("...and a strip it stops describing is handed back, not left live",
+          'pool["desc_key"] = None' in body and "self._desc_clear(si)" in body,
+          "a recipe is not overwritten by the next frame the way a colour is")
 
     print("PASS" if all(results) else "FAIL")
     return 0 if all(results) else 1

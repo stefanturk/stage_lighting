@@ -96,6 +96,22 @@ _STRIP_STAT_N = 6
 #       cells/sec, so the only per-segment state is those two numbers; everything about the
 #       tail's shape and colour is one published table shared by every segment of every strip.
 #
+#       Comets come in a TRAIN, not one at a time: they launch at a fixed interval (`period`,
+#       published in dgmeta) at a fixed rate, so several are in flight at once and dt0 is when
+#       the FIRST one reached this segment. Every later head reaches it exactly `period` after
+#       the one before, which is why wrapping the age into a single period is exact rather than
+#       an approximation: it measures from the NEAREST head behind the segment, and the nearest
+#       head is precisely the one the render loop's max-blend keeps. A whole pool of overlapping
+#       comets therefore still costs two numbers per segment.
+#
+#       Before this, a second comet in flight made the recipe inexpressible, so the strip fell
+#       back to the render loop mid-blast WHILE ITS STALE RECIPE KEPT DRAWING — the workers own
+#       a described segment outright, so main's frames went nowhere and the new comet only
+#       became visible when the old one died, already half way down the strip with its tail
+#       fully formed. Reported 2026-09-16, worse the slower the speed (a longer tail keeps the
+#       previous comet alive further into the next blast). See also
+#       [[a-recipe-outlives-a-stale-frame]].
+#
 #       Why this is exact rather than an approximation, which is the whole reason it is worth
 #       doing. In _fireworks_strips every tail cell k is splatted across the two segments
 #       either side of `pos - k`, with weights taken from frac(pos - k). Because k is an
@@ -583,7 +599,11 @@ _LAYOUT = (
     # reason given above `dmode`.
     ("dgrad", ctypes.c_double, (STRIP_MAX_SEGS + 1) * 3),
     ("dfall", ctypes.c_double, STRIP_MAX_SEGS + 1),
-    ("dgmeta", ctypes.c_double, 2),          # tail_len, generation
+    # tail_len, generation, period. `period` is the comet TRAIN's launch interval in seconds
+    # (see DESC_MODE_COMET) — one number for the whole stage, because every strip launches on
+    # the same blast cadence. Widening the LAST array in the table moves no other offset, which
+    # is why the period goes here rather than into a new appended array.
+    ("dgmeta", ctypes.c_double, 3),
 )
 
 
@@ -772,7 +792,7 @@ class StripBus:
         self.dtau[i] = float(rate)
         self.dmode[i] = DESC_MODE_COMET     # mode last — see write_desc
 
-    def set_comet_table(self, grad, fall, tail_len):
+    def set_comet_table(self, grad, fall, tail_len, period=0.0):
         """Publish Fireworks' tail: colour and brightness falloff per tail cell (main only).
 
         Once per blast, not per frame — the gradient only moves when the blast colour, the
@@ -787,10 +807,11 @@ class StripBus:
             self.dgrad[o + 2] = float(grad[k][2])
             self.dfall[k] = float(fall[k])
         self.dgmeta[0] = float(tail_len)
+        self.dgmeta[2] = float(period)
         self.dgmeta[1] += 1
 
     def read_comet(self):
-        """(generation, tail_len, grad, fall) — or None if no tail has been published yet.
+        """(generation, tail_len, grad, fall, period) — or None if no tail is published yet.
 
         None rather than a default for the same reason read_bri returns None: a worker drawing
         a made-up tail would paint a convincing wrong comet."""
@@ -800,9 +821,10 @@ class StripBus:
         tail_len = int(self.dgmeta[0])
         grad = list(self.dgrad)
         fall = list(self.dfall)
+        period = self.dgmeta[2]
         if self.dgmeta[1] != gen:
             return None                  # torn read; the caller keeps what it had
-        return gen, tail_len, grad, fall
+        return gen, tail_len, grad, fall, period
 
     def clear_desc(self, slot, seg):
         """Drop one segment's recipe — the `frame` array becomes authoritative for it again."""
@@ -928,11 +950,16 @@ def _bri_lut_apply(r, g, b, tbl, live_color):
     return int(r * scale), int(g * scale), int(b * scale), True
 
 
-def _comet_rgb(t0, rate, comet, tbl, live_color, rest_color, now):
+def _comet_rgb(t0, rate, comet, tbl, live_color, rest_color, now, period=0.0):
     """One segment of Fireworks' comet, evaluated (see DESC_MODE_COMET).
 
-    `t0` is when the head reached this segment and `rate` its speed in cells/sec, so
-    j = rate * (now - t0) is how far behind the head this segment is, in cells, right now.
+    `t0` is when the FIRST head reached this segment and `rate` its speed in cells/sec, so
+    j = rate * (now - t0) is how far behind that head this segment is, in cells, right now.
+    `period` is the train's launch interval: with it the age is wrapped into one period, so j
+    is measured from the NEAREST head instead — the one the render loop's max-blend keeps.
+    period <= 0 means a single comet and is byte-for-byte the old behaviour. The wrap is a
+    no-op for the first period after t0 (age // period is 0 there), so a segment can never show
+    a phantom comet from before the train actually started.
     `comet` is (tail_len, grad, fall) as published by SceneEngine._desc_publish_comet; None
     means no tail has been published and the segment rests rather than inventing one.
 
@@ -943,7 +970,17 @@ def _comet_rgb(t0, rate, comet, tbl, live_color, rest_color, now):
     grad = None
     if comet is not None:
         tail_len, grad, fall = comet
-        j = (now - t0) * rate
+        age = now - t0
+        if period > 0.0 and age >= 0.0:
+            age -= period * (age // period)      # measure from the nearest head behind us
+            # An age that is an EXACT multiple of the period can floor one short in binary
+            # floating point, leaving a residue of very nearly a whole period rather than zero
+            # -- i.e. reporting "the tail has just finished passing" at the very instant a head
+            # arrives, which is a dark frame in the middle of the comet, not a rounding error.
+            # Snap it. The window is 1us, which at any real rate is under 1e-5 of a cell.
+            if age > period - 1e-6:
+                age = 0.0
+        j = age * rate
         # Floor, not truncation: a segment just AHEAD of the head sits at a slightly negative
         # j and still catches the head cell's fractional weight, exactly as floor(pos - k)
         # does in the render loop. int() rounds toward zero and would light its neighbour.
@@ -968,14 +1005,14 @@ def _desc_target(bus, slot, n, now, bri, frame):
 
     `frame` is what bus.read(slot, n) gave — the authority for every segment still in
     DESC_MODE_COLOUR, so a strip can be half-described without anything special happening at
-    the boundary. `bri` is (tbl, live_color, rest_color, comet) — the first three from
-    read_bri(), the last from read_comet() (or None, in which case comet recipes fall back to
-    the rest level rather than inventing a tail). With no table published this is never called
+    the boundary. `bri` is (tbl, live_color, rest_color, comet, comet_period) — the first
+    three from read_bri(), the last two from read_comet() (comet None, in which case comet
+    recipes fall back to the rest level rather than inventing a tail). With no table published this is never called
     and the frame bytes stand.
 
     This is the whole point of Lever B: these colours change on every one of the worker's own
     40Hz ticks without the render loop touching them."""
-    tbl, live_color, rest_color, comet = bri
+    tbl, live_color, rest_color, comet, comet_period = bri
     base = slot * STRIP_MAX_SEGS
     out = frame
     for i in range(n):
@@ -983,7 +1020,7 @@ def _desc_target(bus, slot, n, now, bri, frame):
         if mode == DESC_MODE_COMET:
             j = base + i
             out[i] = _comet_rgb(bus.dt0[j], bus.dtau[j], comet, tbl, live_color, rest_color,
-                                now)
+                                now, comet_period)
             continue
         if mode == DESC_MODE_REST:
             # Static by design — it does NOT animate (see SceneEngine._dark_rest_rgb). It is
@@ -1197,6 +1234,7 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
     bri = None                           # (generation, table, ceiling, live_color, rest_color)
     comet = None                         # (tail_len, grad, fall) — Fireworks' tail, or None
     comet_gen = -1.0
+    comet_period = 0.0                   # the train's launch interval — see DESC_MODE_COMET
     last_pulse_seq = -1.0
     sbase = wid * _STRIP_STAT_N
     stats = bus.stats
@@ -1226,7 +1264,7 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
             if bus.dgmeta[1] != comet_gen:
                 fresh = bus.read_comet()
                 if fresh is not None:
-                    comet_gen, comet = fresh[0], fresh[1:]
+                    comet_gen, comet, comet_period = fresh[0], fresh[1:4], fresh[4]
             sent = 0
             for ip, slot in cfg["ips"].items():
                 if slot % n_workers != wid or ip in cfg["suppress"]:
@@ -1240,7 +1278,8 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
                 # recipes (or no published brightness table) this is exactly the old path.
                 if bri is not None and bus.has_desc(slot, n):
                     target = _desc_target(bus, slot, n, now,
-                                          (bri[1], bri[3], bri[4], comet), target)
+                                          (bri[1], bri[3], bri[4], comet, comet_period),
+                                          target)
                 colors = _strip_worker_slew(bus, wire, dim_snap, slot, target, dt, now)
                 # Beat Light rest mask for this strip, read every tick alongside the colors so a
                 # segment crossing in/out of "resting" takes effect on the very next frame.

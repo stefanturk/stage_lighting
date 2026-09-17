@@ -8110,6 +8110,10 @@ class SceneEngine:
         # writing their frames back. See _desc_publish_comet.
         self._desc_comet_key = None
         self._desc_comet_tbl = None
+        # The comet train's launch interval, kept beside the tail for the same reason: the UI
+        # re-evaluates a comet recipe itself (_desc_ui_color) and needs every input the worker
+        # has, or /state draws a different comet from the one on the wall.
+        self._desc_comet_period = 0.0
         # Monotonic time of the newest slot claim — see _set_slot / _desc_active.
         self._reveal_last_claim = 0.0
         # (ip, seg) -> the recipe currently on the bus for it. Main's own copy of what it told
@@ -10891,7 +10895,7 @@ class SceneEngine:
                 # slot (1500 at the 100x15 target).
                 self._reveal_last_claim = t0
             elapsed = time.monotonic() - t0
-            blend_s = self.CHASE_SPARKLE_BLEND_S if self.current in ("chase", "sparkle") else self.BLEND_S
+            blend_s = self._blend_s()
             if elapsed < blend_s:
                 pr, pg, pb = self._slot_last_color(slot)
                 e = elapsed / blend_s
@@ -11015,6 +11019,15 @@ class SceneEngine:
         self._set_slot(slot, r, g, b, on)
 
     # ── Lever B: segment recipes ────────────────────────────────────────────
+    def _blend_s(self):
+        """How long _set_slot eases a newly claimed slot from the outgoing scene's colour.
+
+        Two callers, and they MUST agree: _set_slot, which runs the blend, and _desc_active,
+        which has to refuse to describe a segment while one is running. See the note there for
+        what happens when they disagree."""
+        return (self.CHASE_SPARKLE_BLEND_S if self.current in ("chase", "sparkle")
+                else self.BLEND_S)
+
     def _desc_active(self):
         """Whether the workers may own envelope evaluation on THIS frame.
 
@@ -11053,10 +11066,18 @@ class SceneEngine:
         if time.monotonic() < self._outgoing_deadline:
             self._desc_veto = "crossfade"
             return False                    # a crossfade has two writers
-        # A slot claimed within BLEND_S is still being eased FROM the outgoing scene's colour
-        # by _set_slot itself. That blend is per-slot state in the main process and cannot be
-        # expressed as a recipe, so no frame is described until the newest one has landed.
-        if (time.monotonic() - self._reveal_last_claim) < self.BLEND_S:
+        # A slot claimed within the scene's blend length is still being eased FROM the
+        # outgoing scene's colour by _set_slot itself. That blend is per-slot state in the main
+        # process and cannot be expressed as a recipe, so no frame is described until the newest
+        # claim has landed.
+        #
+        # It has to be the SAME length _set_slot uses, which is why both go through _blend_s()
+        # rather than naming a constant here. Chase and Sparkle ease over CHASE_SPARKLE_BLEND_S
+        # (2.0s), not the generic BLEND_S (0.2s), so with BLEND_S here the workers took their
+        # segments over one tenth of the way into the fade and painted the finished colour: the
+        # strips popped straight to full while the bulbs kept easing. That is both scenes losing
+        # their roll-out the moment they moved onto recipes, reported 2026-09-16.
+        if (time.monotonic() - self._reveal_last_claim) < self._blend_s():
             self._desc_veto = "blend"
             return False
         self._desc_veto = ""
@@ -11112,7 +11133,8 @@ class SceneEngine:
                 return None
             return sw._comet_rgb(rec[1], rec[2], ct, tbl[1], self.live_color,
                                  self._dark_rest_rgb(tbl[2], tbl[3]),
-                                 time.monotonic() if now is None else now)
+                                 time.monotonic() if now is None else now,
+                                 self._desc_comet_period)
         if rec == "rest":
             # A resting segment shows the static rest colour, so there is nothing to evaluate —
             # but it must still be answered here, or the UI falls back to _strip_buf and shows
@@ -11193,7 +11215,7 @@ class SceneEngine:
         self._desc_state[(ip, seg)] = "rest"
         return True
 
-    def _desc_publish_comet(self, grad, fall, tail_len):
+    def _desc_publish_comet(self, grad, fall, tail_len, period=0.0):
         """Make sure the workers hold the CURRENT Fireworks tail. Safe to call per frame.
 
         The tail moves only when the blast colour, the drift span or the strip's tail length
@@ -11204,11 +11226,12 @@ class SceneEngine:
         bus = self._strip_bus
         if bus is None:
             return
-        key = (tail_len, grad[0], grad[-1], fall[-1] if fall else 0.0, len(grad))
+        key = (tail_len, grad[0], grad[-1], fall[-1] if fall else 0.0, len(grad), period)
         if key == self._desc_comet_key:
             return
-        bus.set_comet_table(grad, fall, tail_len)
+        bus.set_comet_table(grad, fall, tail_len, period)
         self._desc_comet_key = key
+        self._desc_comet_period = period
         # Kept FLAT, the way the bus stores it and the way _comet_rgb indexes it. Keeping the
         # per-cell triples here instead would read three channels of the wrong tail cell — and
         # only ever in the UI, which is the one place nobody would notice it was wrong.
@@ -17100,6 +17123,13 @@ class SceneEngine:
     # strip is guaranteed dark for a moment before the next blast launches; near 1.0 so most of
     # the interval has a lit comet in it. 0.85 sits inside the old random range's middle.
     STRIP_COMET_CROSS_FRAC = 0.85
+    # How many comets launch per blast. It was 1 until 2026-09-16, when the user asked for
+    # comets "shot twice as often for all speeds, so that there are always 2 comets for the most
+    # part (maybe 3 for an instant, or 1 for an instant)". A crossing takes
+    # (1 + tail_frac) * STRIP_COMET_CROSS_FRAC of a blast interval, which at 2 launches per
+    # blast is 1.9 (Ultra) to 2.7 (Slow) launch periods — exactly that. The strip no longer
+    # waits for one comet to clear the far end before the next may start.
+    FIREWORKS_COMETS_PER_BLAST = 2
     # Fireworks-comet-local entry fade — NOT the generic strip entry-fade window (that one is
     # STRIP_ENTRY_FADE_S at :4941; this used to shadow that exact class attribute name, silently
     # cutting the real generic window from 2.0s to 0.8s everywhere, which was the root cause of
@@ -17128,6 +17158,9 @@ class SceneEngine:
         speed_idx = self.scene_speeds.get('fireworks', 1)
         tail_frac = self.STRIP_COMET_TAIL_FRAC[speed_idx]
         spread_s = max(0.05, self.tap.beat_seconds * self.SPEED_EXPLODE[speed_idx])
+        # How often a comet launches: a FRACTION of the blast interval rather than the whole of
+        # it, so several are in flight at once. See the spawn site below.
+        period = max(0.05, spread_s / self.FIREWORKS_COMETS_PER_BLAST)
         t = time.monotonic()
         # ONE unified head colour for every comet this frame — the value-maxed blast color (same
         # per-blast hue wobble as the bulb shockwave, see _fireworks_loop), so the burst reads as a
@@ -17194,7 +17227,7 @@ class SceneEngine:
             _n0 = self._strip_n.get(_ip0, len(strips[_d0])) or 1
             desc_tail = max(1, int(round(_n0 * tail_frac)))
             self._desc_publish_comet(_tail_colors(desc_tail), _tail_falloff(desc_tail),
-                                     desc_tail)
+                                     desc_tail, period)
         elif self._fw_desc_live:
             self._desc_clear_all()          # hand every segment back before repainting it
             for p in pools.values():
@@ -17208,32 +17241,42 @@ class SceneEngine:
             # (which divides by tail_len) can never divide by zero on a very short fixture.
             tail_len = max(1, int(round(n * tail_frac)))
             k_rgb = _tail_colors(tail_len)
-            pool = pools.setdefault(dev, {"list": [], "spawned": False})
-            if wrapped:
-                pool["spawned"] = False   # new blast — the strip may launch a fresh comet pair
-
-            # Spawn: ONE comet per blast — it launches from the FIRST segment at ignition and flies
-            # toward the last. The travelling comet is the ONLY light; spawning a comet from every
-            # segment (the old behaviour) lit the whole strip at once instead of a moving streak.
-            if not pool["spawned"]:
-                pool["spawned"] = True
-                # Speed is derived from the strip length and the ACTUAL blast interval (not a
-                # fixed random range) so the comet always fully clears the strip well before the
-                # next blast launches — guarantees a real dark gap between comets. A fixed random
-                # speed could still be mid-strip when the next one fired on a long strip or a fast
-                # cadence, which read as "no space between comets" even once launches were on-beat
-                # (user request 2026-08-26). cross_frac keeps some of the old speed variety while
-                # guaranteeing the crossing uses well under the full interval.
-                # CONSTANT, derived from the scene speed setting (user request 2026-09-10:
-                # "the same speed every time, depending on the speed of the scene"). It used to be
-                # random.uniform(0.45, 0.65) / random.uniform(0.5, 0.75), a ~2.2x spread between
-                # consecutive comets — the crossing took anywhere from 0.60x to 1.30x the blast
-                # interval, so one comet sauntered and the next tore across, and at the slow end it
-                # had not even cleared the strip before the next blast launched (the exact overlap
-                # the derived-speed change was meant to prevent). One fraction removes both:
-                # spread_s already carries the speed tier via SPEED_EXPLODE, so the comet is fast at
-                # Ultra and slow at Slow without any roll.
-                speed = max(1.0, n / max(0.05, spread_s * self.STRIP_COMET_CROSS_FRAC))
+            pool = pools.setdefault(dev, {"list": [], "anchor": None, "next_t": None})
+            # Speed is derived from the strip length and the ACTUAL blast interval (not a
+            # fixed random range) so the comet always fully clears the strip well before the
+            # next blast launches — guarantees a real dark gap between comets. A fixed random
+            # speed could still be mid-strip when the next one fired on a long strip or a fast
+            # cadence, which read as "no space between comets" even once launches were on-beat
+            # (user request 2026-08-26). cross_frac keeps some of the old speed variety while
+            # guaranteeing the crossing uses well under the full interval.
+            # CONSTANT, derived from the scene speed setting (user request 2026-09-10:
+            # "the same speed every time, depending on the speed of the scene"). It used to be
+            # random.uniform(0.45, 0.65) / random.uniform(0.5, 0.75), a ~2.2x spread between
+            # consecutive comets — the crossing took anywhere from 0.60x to 1.30x the blast
+            # interval, so one comet sauntered and the next tore across, and at the slow end it
+            # had not even cleared the strip before the next blast launched (the exact overlap
+            # the derived-speed change was meant to prevent). One fraction removes both:
+            # spread_s already carries the speed tier via SPEED_EXPLODE, so the comet is fast at
+            # Ultra and slow at Slow without any roll.
+            speed = max(1.0, n / max(0.05, spread_s * self.STRIP_COMET_CROSS_FRAC))
+            # Spawn: a TRAIN of comets, one every `period`, each launching from the FIRST
+            # segment and flying toward the last. The blast re-anchors the train, so the
+            # first comet of every blast still ignites with the bulbs; the rest of the
+            # interval is filled at an even cadence rather than left dark.
+            #
+            # It used to be ONE comet per blast, gated on a `spawned` flag that cleared on
+            # `wrapped`. Two things came out of that. The look: at every speed but Ultra a
+            # crossing outlasts the blast interval, so the strip WAS waiting for the old
+            # comet before starting the next. And the bug: the recipe could only describe a
+            # single comet, so those overlaps fell back to the render loop while the stale
+            # recipe kept drawing, which is why the comet seemed to appear part way down
+            # the strip with its tail already formed, and worse the longer the tail (Slow
+            # worst, Ultra clean). Both are gone: the train is evenly spaced by
+            # construction and a period is all the worker needs to place every head.
+            if wrapped or pool["anchor"] is None:
+                pool["anchor"] = t
+                pool["next_t"] = t
+            while pool["next_t"] <= t:
                 pool["list"].append({
                     "pos": 0.0, "dir": 1,
                     "speed": speed,
@@ -17241,8 +17284,9 @@ class SceneEngine:
                     # from it rather than accumulated, which is what lets a worker evaluate
                     # this comet without being told where it is every frame — see
                     # _desc_write_comet / strip_worker.DESC_MODE_COMET.
-                    "t0": t,
+                    "t0": pool["next_t"],
                 })
+                pool["next_t"] += period
 
             pad = tail_len + 1
             alive = []
@@ -17282,30 +17326,47 @@ class SceneEngine:
             entry = self._fw_entry
             entry_e = min(1.0, (t - entry['t0']) / self.FIREWORKS_STRIP_ENTRY_FADE_S) if entry else 1.0
 
-            # Describe this strip's whole blast in one go, then skip its per-frame paint
-            # entirely. Conditions, each of them a case the recipe genuinely cannot express:
-            # the entry fade is a main-process blend over the strip's PREVIOUS colours; two
-            # live comets would need a max() across two recipes; and a tail length that differs
-            # from the published one would be drawn against the wrong gradient.
-            if (desc and entry_e >= 1.0 and tail_len == desc_tail
-                    and len(pool["list"]) == 1):
-                c = pool["list"][0]
-                key = (c["t0"], c["speed"], tail_len)
+            # Describe this strip's whole train in one go, then skip its per-frame paint
+            # entirely. Two conditions, each a case the recipe genuinely cannot express: the
+            # entry fade is a main-process blend over the strip's PREVIOUS colours, and a tail
+            # length differing from the published one would be drawn against the wrong
+            # gradient. Overlapping comets are no longer one of them — the train's period tells
+            # the worker where EVERY head is, not just the newest one.
+            if desc and entry_e >= 1.0 and tail_len == desc_tail:
+                key = (pool["anchor"], speed, tail_len, period)
                 if pool.get("desc_key") != key:
-                    # t0 per SEGMENT is the instant the head reaches it: the comet starts at
-                    # spatial index 0 and travels at a constant rate, so that is t0 + k/speed.
+                    # t0 per SEGMENT is the instant the train's FIRST head reaches it:
+                    # comets launch at spatial index 0 and travel at a constant rate, so that is
+                    # the anchor + k/speed. Every later head arrives one period after the one
+                    # before, which the worker derives for itself.
                     # Indexed by k (spatial), never by seg - 1 — see the note below for why
                     # that distinction is what makes Flip ⇄ work.
                     ok = all(self._desc_target(si) is not None for si, _seg in cells)
                     if ok:
                         for k, (si, _seg) in enumerate(cells):
-                            if not self._desc_write_comet(si, c["t0"] + k / c["speed"],
-                                                          c["speed"]):
+                            if not self._desc_write_comet(si, pool["anchor"] + k / speed,
+                                                          speed):
                                 ok = False
                                 break
+                    if not ok:
+                        # A half-described strip is the worst of both: the segments that DID
+                        # land keep being drawn by the workers while the paint below is thrown
+                        # away. Hand them all back.
+                        for si, _seg in cells:
+                            self._desc_clear(si)
                     pool["desc_key"] = key if ok else None
                 if pool.get("desc_key") == key:
                     continue                # the workers own this strip until the next blast
+            elif pool.get("desc_key") is not None:
+                # The recipe no longer describes what this strip is doing (recipes turned off
+                # mid-scene, an entry fade started, the tail length moved). A recipe is NOT
+                # overwritten by the next frame the way a colour is, so leaving it live means
+                # the workers keep drawing the old train and every frame painted below goes
+                # nowhere. Hand the segments back BEFORE repainting them.
+                # [[a-recipe-outlives-a-stale-frame]]
+                for si, _seg in cells:
+                    self._desc_clear(si)
+                pool["desc_key"] = None
             # `cells` is in SPATIAL order (it was built by walking self._slots, and _build_slots
             # appends a strip's slots nearest-the-mapped-cell first). seg_val/seg_rgb are authored
             # in that same spatial space by the comet above — c["pos"] 0 is "the near end of the

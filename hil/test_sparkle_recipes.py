@@ -101,7 +101,7 @@ def main():
         for i in range(4):
             bus.write_seg(slot, i + 1, (9, 9, 9))
         bus.write_desc_rest(slot, 2)
-        out = sw._desc_target(bus, slot, 4, 1000.0, (got[1], got[3], got[4], None),
+        out = sw._desc_target(bus, slot, 4, 1000.0, (got[1], got[3], got[4], None, 0.0),
                               bus.read(slot, 4))
         check("the resting segment shows the rest colour", out[1] == rest, str(out[1]))
         check("its neighbours keep their frame bytes",
@@ -109,7 +109,7 @@ def main():
         # A rest is static BY DESIGN (see _dark_rest_rgb — it replaced a breathe that the user
         # asked to have removed from exactly this scene). A future "improvement" that animates
         # it here would be re-introducing that, invisibly, in the other process.
-        later = sw._desc_target(bus, slot, 4, 1600.0, (got[1], got[3], got[4], None),
+        later = sw._desc_target(bus, slot, 4, 1600.0, (got[1], got[3], got[4], None, 0.0),
                                 bus.read(slot, 4))
         check("...and it does not animate", later[1] == out[1],
               "the rest level replaced a breathe the user asked to remove")
