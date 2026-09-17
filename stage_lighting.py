@@ -16770,13 +16770,24 @@ class SceneEngine:
             _strip_c_ema[slot] = (nr, ng, nb)
             self._set_slot(slot, int(nr), int(ng), int(nb))
 
-        # 2026-08-27: Chase had the same rollout problem Sparkle did — a fixed fade-in from the
-        # prior scene's colors before the dot/tail/floor animation took over (user request, "Chase
-        # had the same problem that sparkle had. Just remove the rollout I guess" — mirrors
-        # Sparkle's own entry_e_for() fix, which cut its equivalent fade-in the same way).
-        # e stays pinned at 1.0 below (fade_dur <= 0), so every `if e < 1.0:` entry-blend branch
-        # in this loop is now permanently skipped — the dots/floor/blobs render live from frame one.
-        fade_dur = 0.0
+        # 2026-08-27: Chase's fade-in was removed outright (user request, "Chase had the same
+        # problem that sparkle had. Just remove the rollout I guess"), pinning fade_dur at 0.0 so
+        # every `if e < 1.0:` branch below was skipped and the dots/floor/blobs rendered live
+        # from frame one.
+        #
+        # 2026-09-16: put back, deliberately reversing that, because the complaint underneath it
+        # was never "I want no fade" — it was that the fade ran on the DOTS, so the scene itself
+        # crawled in instead of appearing. Restated: "they may have appeared right away, but the
+        # old scene faded behind it... I would like 2 second". The branches below already do
+        # exactly that and always did: the dots are authored at full and the blend eases from the
+        # PRIOR scene's colours, so what moves is the background behind them.
+        #
+        # The blend writes on=True (see the strip-blob branch, where `on` is only cleared once
+        # the fade is over), which is what keeps it out of _bri_apply's on=False path — that path
+        # substitutes the flat rest colour and discards the blend, and is why Sparkle needed the
+        # same fade authored by hand rather than left to _set_slot. See _sparkle_loop's entry
+        # note for the full account of both walls.
+        fade_dur = 0.0 if self._instant else self.CHASE_SPARKLE_BLEND_S
         t0 = time.monotonic()
         last_beat = self._beat_index(self.tap.beat_seconds *
                                      self.SPEED_CHASE[self.scene_speeds.get('chase', 1)])
@@ -17152,11 +17163,12 @@ class SceneEngine:
     # blast is 1.9 (Ultra) to 2.7 (Slow) launch periods — exactly that. The strip no longer
     # waits for one comet to clear the far end before the next may start.
     FIREWORKS_COMETS_PER_BLAST = 2
-    # Fireworks-comet-local entry fade — NOT the generic strip entry-fade window (that one is
-    # STRIP_ENTRY_FADE_S at :4941; this used to shadow that exact class attribute name, silently
-    # cutting the real generic window from 2.0s to 0.8s everywhere, which was the root cause of
-    # Mirror's 3-phase entry glitch — see :4941's comment. Renamed 2026-08-26, value unchanged.
-    FIREWORKS_STRIP_ENTRY_FADE_S = 0.8   # strip's prior colors fade to dark over this long at scene entry
+    # FIREWORKS_STRIP_ENTRY_FADE_S (0.8s) lived here until 2026-09-16, when the strip's timed
+    # entry fade was replaced by the comet's own positional wipe — see _fireworks_strips. The
+    # name is worth a tombstone rather than a silent deletion: it was ORIGINALLY called
+    # STRIP_ENTRY_FADE_S, shadowing the generic strip entry-fade window of that exact name
+    # (:4941) and silently cutting it from 2.0s to 0.8s for every scene, which was the root cause
+    # of Mirror's 3-phase entry glitch. Renamed 2026-08-26. Do not reintroduce either spelling.
 
     def _fireworks_strips(self, phase, wrapped):
         """Drive each mapped strip as a shockwave-triggered comet cascade (see class comment above).
@@ -17263,7 +17275,8 @@ class SceneEngine:
             # (which divides by tail_len) can never divide by zero on a very short fixture.
             tail_len = max(1, int(round(n * tail_frac)))
             k_rgb = _tail_colors(tail_len)
-            pool = pools.setdefault(dev, {"list": [], "anchor": None, "next_t": None})
+            pool = pools.setdefault(dev, {"list": [], "anchor": None, "next_t": None,
+                                          "anchor0": None})
             # Speed is derived from the strip length and the ACTUAL blast interval (not a
             # fixed random range) so the comet always fully clears the strip well before the
             # next blast launches — guarantees a real dark gap between comets. A fixed random
@@ -17298,6 +17311,11 @@ class SceneEngine:
             if wrapped or pool["anchor"] is None:
                 pool["anchor"] = t
                 pool["next_t"] = t
+                # The FIRST anchor of this scene entry, stamped once and never re-stamped: it is
+                # what the entry wipe below measures head arrival from. Left None on a
+                # hold/preview entry (_instant), which reads downstream as "already wiped".
+                if pool["anchor0"] is None and not self._instant:
+                    pool["anchor0"] = t
             while pool["next_t"] <= t:
                 pool["list"].append({
                     "pos": 0.0, "dir": 1,
@@ -17346,7 +17364,18 @@ class SceneEngine:
                                 seg_rgb[s] = k_rgb[k]
 
             entry = self._fw_entry
-            entry_e = min(1.0, (t - entry['t0']) / self.FIREWORKS_STRIP_ENTRY_FADE_S) if entry else 1.0
+            # The comet WIPES the old scene out as it passes, rather than the whole strip dimming
+            # together on a timer (2026-09-16 user request: "Fireworks also seems to have a 'Split
+            # like' rollout, which I dont want"; "Id instead like the commet to 'take out' the old
+            # scene as it passes by"). Every segment dimming at once read as a transition
+            # happening TO the strip; now the head's arrival IS the transition, so the wipe runs
+            # at whatever speed the scene is set to instead of a fixed 0.8s.
+            #
+            # A segment at spatial index k is reached at anchor0 + k/speed — deliberately the same
+            # expression _desc_write_comet uses for per-segment head arrival, so the wipe and the
+            # comet can never disagree about where the head is.
+            a0 = pool.get("anchor0")
+            wiped_all = a0 is None or t >= a0 + max(0, n - 1) / speed
 
             # Describe this strip's whole train in one go, then skip its per-frame paint
             # entirely. Two conditions, each a case the recipe genuinely cannot express: the
@@ -17354,7 +17383,7 @@ class SceneEngine:
             # length differing from the published one would be drawn against the wrong
             # gradient. Overlapping comets are no longer one of them — the train's period tells
             # the worker where EVERY head is, not just the newest one.
-            if desc and entry_e >= 1.0 and tail_len == desc_tail:
+            if desc and wiped_all and tail_len == desc_tail:
                 key = (pool["anchor"], speed, tail_len, period)
                 if pool.get("desc_key") != key:
                     # t0 per SEGMENT is the instant the train's FIRST head reaches it:
@@ -17400,10 +17429,13 @@ class SceneEngine:
             for k, (si, seg) in enumerate(cells):
                 v = seg_val[k] if k < n else 0.0
                 if v <= 0.001:
-                    if entry_e < 1.0:
-                        pr, pg, pb = entry['prev'].get(si, (0, 0, 0))
-                        f = 1.0 - (entry_e * entry_e * (3 - 2 * entry_e))
-                        self._set_slot(si, int(pr * f), int(pg * f), int(pb * f))
+                    if not (a0 is None or t >= a0 + k / speed):
+                        # Not yet reached by the first head: hold the previous scene's colour
+                        # EXACTLY, with no dimming of its own. Anything else here is a second
+                        # transition competing with the comet, which is what the old timed fade
+                        # was. Written lit, so _bri_apply cannot substitute the rest level for it.
+                        pr, pg, pb = entry['prev'].get(si, (0, 0, 0)) if entry else (0, 0, 0)
+                        self._set_slot(si, int(pr), int(pg), int(pb))
                     else:
                         self._set_slot(si, 0, 0, 0, on=False)   # true gap → black
                 else:
@@ -17529,6 +17561,40 @@ class SceneEngine:
         for pool in pools:
             seed_pool(pool, now0)
 
+        # Entry fade (2026-09-16). The twinkles appear from frame one, as asked — what fades is
+        # the OUTGOING scene BEHIND them: every cell Sparkle would otherwise leave dark eases
+        # from the previous scene's colour down to its rest level over CHASE_SPARKLE_BLEND_S.
+        # User report: "they may have appeared right away, but the old scene faded behind it...
+        # right now 0.2 second fade is too little, which is what I see. I would like 2 second".
+        #
+        # Authored HERE rather than in _set_slot, whose entry-blend block reads exactly like the
+        # thing being asked for and cannot do it, for two independent reasons:
+        #   1. it is gated on `my_gen == self._handoff_gen`, and _handoff_gen is only ever
+        #      assigned in the soft-handoff branch, which requires the scene to be in
+        #      SCENE_ENTRY — Sparkle deliberately is not (see :7901), so the block is dead code
+        #      for this scene and every constant it names (CHASE_SPARKLE_BLEND_S included) is
+        #      unreachable from here;
+        #   2. even if it ran, a dark strip segment is written on=False, and _bri_apply's
+        #      DARK_REST_SCENES branch returns the flat rest colour and DISCARDS the blend.
+        # Ramping here and writing the result LIT clears both walls at once. This is the same
+        # idiom Mirror, Pulse and Subdivide already use, and the reason those scenes fade
+        # correctly today — see _mirror_loop's strip_prev/entry_e_for.
+        #
+        # Endpoints are authored (pre-window) values, never post-window ones: _strip_raw_buf
+        # holds the PRE-window colour, so blending raw-with-raw and letting _set_slot run the
+        # single _bri_apply is what avoids double-windowing (and the visible dip that caused).
+        # For strips the ramp lands on authored black, which at the default Min thumb hits the
+        # table's -1.0 sentinel and so resolves to exactly _dark_rest_rgb — the same cell the
+        # steady state shows, with no step at the seam. Bulbs ramp to `floor` directly.
+        ENTRY_FADE_S = 0.0 if self._instant else self.CHASE_SPARKLE_BLEND_S
+        bulb_prev_dev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
+        bulb_prev = {}
+        for s in bulb_slots:
+            dev = self._slots[s][0] if self._slots and s < len(self._slots) else s
+            bulb_prev[s] = bulb_prev_dev[dev] if dev < len(bulb_prev_dev) else (0, 0, 0)
+        strip_prev = {s: self._strip_raw_buf.get(s, (0, 0, 0, False))[:3] for s in strip_slots}
+        t_entry0 = time.monotonic()
+
         # Lever B bookkeeping: slot -> what the bus currently says about it, either the lit
         # colour tuple or the string "rest". A segment whose entry already matches is not
         # touched at all — no bus write, no brightness pass, nothing. The lit colour is keyed on
@@ -17554,7 +17620,16 @@ class SceneEngine:
             # "Sparkle's low level light on bulbs should be the same as chase, not totally zero").
             # Dark STRIP segments stay truly off, so a Min slider at zero still blacks them out.
             floor = self._chase_floor_rgb(speed, r, g, b)
-            desc = self._desc_active()
+            # A zero-length fade is DONE, not 0% in — guarding the division instead would render
+            # one frame of pure previous-scene colour on a hold/preview entry.
+            # [[a-zero-length-fade-is-done-not-zero-percent]]
+            entry_e = 1.0 if ENTRY_FADE_S <= 0 else min(1.0, (tm - t_entry0) / ENTRY_FADE_S)
+            entry_e = entry_e * entry_e * (3 - 2 * entry_e)      # smoothstep, as every other entry
+            # No segment may be described while the fade runs: the ramp is a main-process blend
+            # over colours the workers have never seen, and a recipe is not overwritten by the
+            # next frame the way a colour is, so a described segment would sit out the whole
+            # fade showing its finished state. [[a-recipe-outlives-a-stale-frame]]
+            desc = self._desc_active() and entry_e >= 1.0
             if desc:
                 self._desc_publish_bri()
                 if not desc_live:
@@ -17592,7 +17667,22 @@ class SceneEngine:
                         else:
                             self._set_slot_env(s, col[0], col[1], col[2], 1.0)
                     elif is_bulbs:
-                        self._set_slot(s, *floor)
+                        if entry_e < 1.0:
+                            pr, pg, pb = bulb_prev.get(s, (0, 0, 0))
+                            self._set_slot(s,
+                                           int(pr + (floor[0] - pr) * entry_e),
+                                           int(pg + (floor[1] - pg) * entry_e),
+                                           int(pb + (floor[2] - pb) * entry_e))
+                        else:
+                            self._set_slot(s, *floor)
+                    elif entry_e < 1.0:
+                        # The outgoing colour ramped down and written LIT. on=False here is the
+                        # whole bug: _bri_apply would throw the ramp away and substitute the
+                        # flat rest level, which is precisely "no fade at all". See the entry
+                        # note above.
+                        pr, pg, pb = strip_prev.get(s, (0, 0, 0))
+                        f = 1.0 - entry_e
+                        self._set_slot(s, int(pr * f), int(pg * f), int(pb * f))
                     else:
                         if desc:
                             if desc_state.get(s) == "rest":

@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Sparkle, Chase and Fireworks fade the OLD scene out as they come in.
+
+Reported 2026-09-16: *"Chase and sparkle seem to have lost their roll outs when we moved them to
+recipes"*, and then, decisively, *"When Sparkle and Chase used to come in (how i want it), they
+may have appeared right away, but the old scene faded behind it... right now 0.2 second fade is
+too little, which is what I see. I would like 2 second"*. For Fireworks: *"Id instead like the
+commet to 'take out' the old scene as it passes by"*.
+
+Two fixes shipped before this file existed and neither changed anything visible, because both sat
+behind a wall neither had found. This file exists so the third attempt is measured rather than
+reasoned about, and so a future refactor cannot quietly delete the fade again.
+
+WHY THE OBVIOUS PLACE DOES NOT WORK. _set_slot has an entry-blend block that reads exactly like
+the thing being asked for -- _reveal_claimed_at, _slot_last_color, a smoothstep, even a constant
+named CHASE_SPARKLE_BLEND_S. It is dead code for these three scenes, twice over:
+
+  1. It is gated on `my_gen == self._handoff_gen`, and _handoff_gen is only ever assigned inside
+     the soft-handoff branch, which requires the scene to be in SCENE_ENTRY. Sparkle, Chase and
+     Fireworks are all absent from it.
+  2. Even if it ran, a dark strip segment is written on=False, and _bri_apply's DARK_REST_SCENES
+     branch returns the flat rest colour and DISCARDS the blended r,g,b outright.
+
+So the fade has to be authored inside each scene's own loop, ramping the previous colours and
+writing the result LIT -- which is what Mirror, Pulse and Subdivide already do and why those
+scenes fade correctly today. That shape is what this file pins, from the outside: it never looks
+at a private attribute, only at what the stage actually shows.
+
+This drives a REAL server (--sim, no hardware) over HTTP and watches /state, rather than calling
+the loops directly. The two shipped non-fixes were both written against the code rather than
+against the lights; a test that stubbed its way to the scene loop could have passed with the
+stage still snapping. [[drive-the-real-server-not-just-the-methods]]
+
+    python3 hil/test_entry_fades.py
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+PORT = 9098
+# Eight bulbs, deliberately, not the default suite's single one. The statistic below is "the
+# DIMMEST bulb on stage", and with one bulb that is a coin flip on whether it happens to be
+# twinkling; with eight, Sparkle's ~30% lit target makes some bulb dark on essentially every
+# frame. Four strips so the Fireworks comet has somewhere to travel.
+SIM_SPEC = "4x15,8x1"
+FAILED = []
+CHECKS = []
+
+
+def check(label, ok, detail=""):
+    print("  %-4s %-58s %s" % ("ok" if ok else "FAIL", label, detail))
+    CHECKS.append(label)
+    if not ok:
+        FAILED.append(label)
+
+
+def _url(path):
+    return "http://127.0.0.1:%d%s" % (PORT, path)
+
+
+def _get(path, timeout=5):
+    with urllib.request.urlopen(_url(path), timeout=timeout) as r:
+        return json.load(r)
+
+
+def _scene(name):
+    req = urllib.request.Request(_url("/scene/" + name), data=b"", method="POST")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        r.read()
+
+
+def _value(light):
+    """A light's brightness, 0..255 -- the max channel, which is what `value` means in HSV."""
+    return max(int(light.get("r", 0)), int(light.get("g", 0)), int(light.get("b", 0)))
+
+
+def _capture(scene, secs, hz=50.0):
+    """Switch to `scene` and record (elapsed, lights, strips) as fast as the server will answer.
+
+    t=0 is the instant the POST returns, so every elapsed time below is measured from the switch
+    itself rather than from some later first sample."""
+    _scene(scene)
+    t0 = time.monotonic()
+    out = []
+    while True:
+        el = time.monotonic() - t0
+        if el > secs:
+            return out
+        try:
+            st = _get("/state", timeout=3)
+        except Exception:
+            continue
+        out.append((el, st.get("lights") or [], st.get("strip_colors") or {}))
+        time.sleep(max(0.0, 1.0 / hz - (time.monotonic() - t0 - el)))
+
+
+def _settle_floor(samples, frac=1.25):
+    """When the dimmest bulb on stage first reaches its settled dark level.
+
+    This is the whole report in one number. Coming out of Disco every bulb is bright; in Sparkle
+    and Chase most bulbs rest at a dim floor. If the old scene fades out behind the new one, the
+    dimmest bulb DESCENDS to that floor over the fade; if it snaps, it is there on the first
+    frame. Returns None if it never settles."""
+    if len(samples) < 10:
+        return None
+    mins = [(el, min((_value(l) for l in lights), default=0)) for el, lights, _ in samples]
+    floor = min(v for _el, v in mins[-len(mins) // 4:])       # the settled level, from the tail
+    for el, v in mins:
+        if v <= max(2, floor * frac):
+            return el
+    return None
+
+
+def _start_server():
+    proc = subprocess.Popen(
+        [sys.executable, "-u", os.path.join(ROOT, "stage_lighting.py"),
+         "--sim", SIM_SPEC, "--port", str(PORT), "--strip-workers", "0"],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for _ in range(200):
+        if proc.poll() is not None:
+            raise SystemExit("server exited early:\n" + proc.stdout.read().decode("utf8", "replace"))
+        try:
+            _get("/state", timeout=1)
+            return proc
+        except Exception:
+            time.sleep(0.1)
+    proc.kill()
+    raise SystemExit("server never answered /state on port %d" % PORT)
+
+
+def main():
+    proc = _start_server()
+    try:
+        # Auto Scene rotates the scene AND the colour underneath a measurement; every switch
+        # below has to be the only one happening. [[auto-scene-confounds-color-tests]]
+        # The route is POST /auto with a JSON body, NOT /auto/off — an earlier draft guessed the
+        # latter, got a 404, and swallowed it in a bare except, so the file claimed a guard it
+        # was not providing. Asserted rather than attempted, for that reason.
+        rq = urllib.request.Request(_url("/auto"), data=json.dumps({"on": False}).encode(),
+                                    headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(rq, timeout=5) as r:
+            auto = json.load(r).get("auto")
+        check("auto scene is off for the measurement", auto is False, "auto=%r" % (auto,))
+
+        for scene in ("sparkle", "chase"):
+            print("%s: the old scene fades out behind it" % scene)
+            _scene("disco")
+            time.sleep(2.5)                      # let Disco fully own the stage first
+            before = max((_value(l) for l in _get("/state").get("lights") or []), default=0)
+            samples = _capture(scene, 3.4)
+            t_floor = _settle_floor(samples)
+            check("captured a usable run", t_floor is not None and before > 40,
+                  "%d samples, %d bulbs, pre-switch peak %d"
+                  % (len(samples), len(samples[0][1]) if samples else 0, before))
+            if t_floor is None:
+                continue
+            # The number the owner asked for is 2 seconds. Accepting anything over 1.5 leaves room
+            # for the smoothstep's shallow tail (the last few percent of a 2.0s ease is below
+            # the 25% band this measures) without accepting the 0.2s he said was too little.
+            check("the dimmest bulb takes ~2s to reach the floor", t_floor >= 1.5,
+                  "reached it at %.2fs" % t_floor)
+            # The other half of the request, and the half easiest to break while fixing the
+            # first: the twinkles themselves are NOT faded in. They are full from frame one.
+            early = [max((_value(l) for l in lights), default=0)
+                     for el, lights, _ in samples if el < 0.4]
+            check("...while the new scene is already at full", early and max(early) >= before * 0.7,
+                  "brightest bulb in the first 0.4s: %d vs %d before" % (max(early or [0]), before))
+
+        print("fireworks: the comet takes the old scene out as it passes")
+        _scene("disco")
+        time.sleep(2.5)
+        st = _get("/state")
+        prev_strips = {k: list(v) for k, v in (st.get("strip_colors") or {}).items()}
+        check("the sim publishes per-segment strip colour", bool(prev_strips),
+              "%d strips" % len(prev_strips))
+        if prev_strips:
+            # Long enough for the head to cross a whole strip at the DEFAULT speed: spread_s is
+            # beat_seconds * SPEED_EXPLODE[1] (~4.0s here), so the crossing is
+            # (n-1) / (n / (spread_s * STRIP_COMET_CROSS_FRAC)) ~= 3.2s. An earlier draft of this
+            # file stopped at 3.0s and read the far segment as "never wiped", which was the test
+            # being too impatient rather than the strip being stuck.
+            samples = _capture("fireworks", 5.0)
+            key = max(prev_strips, key=lambda k: len(prev_strips[k]))
+            was = prev_strips[key]
+            n = len(was)
+            # Departure time per segment: when it stops showing what Disco left there. Compared
+            # with a TOLERANCE, never exact equality — the first draft used `cur[-1] == was[-1]`
+            # and a one-unit drift in a single channel (the outgoing colour ease still settling)
+            # read as "the old scene is already gone", reporting a 0.03s snap for a strip that
+            # was in fact holding its colour perfectly. That artifact is the whole reason this
+            # comparison is written out rather than inlined.
+            def _far(a, b):
+                return max(abs(int(x) - int(y)) for x, y in zip(a, b)) > 8
+
+            probes = (0, n // 2, n - 1)
+            dep = {}
+            seen = 0
+            for el, _lights, strips in samples:
+                cur = strips.get(key)
+                if not cur or len(cur) != n:
+                    continue
+                seen += 1
+                for k in probes:
+                    if k not in dep and _far(cur[k], was[k]):
+                        dep[k] = el
+            check("captured a strip end to end", seen > 40 and n >= 8,
+                  "%d samples over %d segments" % (seen, n))
+            check("every segment is eventually wiped", len(dep) == len(probes),
+                  "wiped: %s" % sorted(dep))
+            if len(dep) == len(probes):
+                near, mid, far = (dep[k] for k in probes)
+                # THE signature of a wipe, and what separates it from the 0.8s whole-strip fade
+                # this replaced: the far end lets go LATER than the near end, because the head
+                # reaches it later. Under a timed fade every segment departs together, so this
+                # ordering is what fails if the fade is ever reinstated.
+                check("the wipe sweeps along the strip, near end first",
+                      near < mid < far,
+                      "near %.2fs, mid %.2fs, far %.2fs" % (near, mid, far))
+                # Generous, because it is speed-dependent: at the default tier the head takes
+                # ~3.2s to cross. What it rules out is everything fading at once.
+                check("...so the far end keeps the old scene much longer than the near end",
+                      far - near >= 0.8,
+                      "%.2fs apart" % (far - near))
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+    print("\n%s (%d checks, %d failed)" % ("FAIL" if FAILED else "PASS",
+                                           len(CHECKS), len(FAILED)))
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
