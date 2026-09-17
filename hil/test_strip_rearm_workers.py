@@ -16,6 +16,13 @@ That makes this a test about a source of truth, not about a timing bug, so it pi
 the accessor answers correctly in both process layouts, and the loop built on it really does
 re-arm a returning strip when workers are driving.
 
+2026-09-16 adds the other half: this loop must send NO razer-ON of its own. It used to re-assert
+one at every bridge-subnet strip every 10s, to bound a freeze it cannot detect. That blinked the
+rope it was pointed at, once per resend, forever — a redundant razer-ON visibly re-inits the
+H61D3, and the A/B that cleared the mechanism as safe had measured an H618F at the same address
+months earlier. Recovery is manual now (POST /strips/resync), so the ABSENCE of that packet is
+the behaviour worth pinning: nothing else makes it visible until someone reports a blink.
+
     python3 hil/test_strip_rearm_workers.py
 """
 import os
@@ -81,10 +88,6 @@ def main():
     razer_sends = []
     eng.strips._send_razer = lambda ip, pt: razer_sends.append(ip)
     eng.STRIP_WATCH_S = 0.02                          # spin the loop fast
-    # Scale the bridge strip's 10s defensive cadence down to the same fast clock. It is a real
-    # wall-clock interval on the rig; here it would simply never come due inside the test.
-    real_rearm_s = sl.StripDriver.BRIDGE_RAZER_REARM_S
-    sl.StripDriver.BRIDGE_RAZER_REARM_S = 0.05
     try:
         t = sl.threading.Thread(target=sl.SceneEngine._strip_watchdog_loop, args=(eng,),
                                 daemon=True)
@@ -102,14 +105,22 @@ def main():
         check("a returning strip IS re-armed under workers", set(eng.rearmed) == {LOCAL, BRIDGE},
               "%r" % (sorted(set(eng.rearmed)),))
 
-        # The bridge strip's unconditional defensive re-assertion (a silent streaming-mode exit
-        # never registers a miss at all) also rides on the armed list, so it died with it.
-        check("the bridge strip's defensive razer-ON still fires", BRIDGE in razer_sends)
-        check("...and only for the bridge strip", LOCAL not in razer_sends,
-              "a blind re-arm visibly re-inits streaming on some SKUs")
+        # This loop must NEVER put a razer-ON on the wire by itself. Until 2026-09-16 it sent one
+        # at every bridge strip every 10s to bound a silent streaming-mode exit; the strip now on
+        # the bridge is an H61D3, which visibly re-inits on every redundant razer-ON, so the user
+        # saw the rope blink dark on exactly that cadence. The protection moved to a manual
+        # /strips/resync. The phases above ran healthy, absent and returning strips past this loop
+        # many times over -- on the old code BRIDGE would be in here.
+        check("the watchdog never sends a razer-ON on a timer", razer_sends == [],
+              "%r -- a periodic razer-ON blinks the H61D3 rope" % (razer_sends,))
+        # rearm() is the ONE thing it may still do, and only for a strip that actually went away
+        # and came back (asserted above). Different mechanism: it pops _razer_t so the next frame
+        # redoes activation, rather than blindly re-sending the bit at a strip that is fine.
+        check("...and re-arms only on a real absence, never for being bridged",
+              sorted(set(eng.rearmed)) == sorted([LOCAL, BRIDGE]),
+              "both went absent and returned; %r" % (sorted(set(eng.rearmed)),))
     finally:
         eng._strip_watch_stop.set()
-        sl.StripDriver.BRIDGE_RAZER_REARM_S = real_rearm_s
         sl.discover_govee, sl.load_settings, sl._diag_record = (real_discover, real_settings,
                                                                real_diag)
 

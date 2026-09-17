@@ -6065,10 +6065,11 @@ def _lan_iface():
     # off-router leaves `lan` None, and allowed_prefixes then collapses to bridge_prefixes
     # alone — so discovery REJECTS every responder on the actual stage LAN and the rig comes
     # up empty. Measured 2026-09-10 driving the rig from a Mac. The tempting workaround is to
-    # add the LAN's own prefix to bridge_prefixes, and it is a trap: the strip watchdog re-arms
-    # anything matching a bridge prefix every BRIDGE_RAZER_REARM_S, and a redundant razer-ON
-    # makes an H61D3 rope visibly blink — the rig flashed every 10s until this was fixed
-    # properly. Set settings.lan_iface (e.g. "en0") to point this at the right interface.
+    # add the LAN's own prefix to bridge_prefixes, and it is a trap: bridge_prefixes also picks
+    # the tighter STRIP_WATCH_MISSES_BRIDGE threshold and (until 2026-09-16) drove a periodic
+    # razer-ON that made an H61D3 rope visibly blink — the whole rig flashed every 10s until it
+    # was fixed properly. Set settings.lan_iface (e.g. "en0") to point this at the right
+    # interface.
     try:
         out = subprocess.check_output(['ifconfig', name], universal_newlines=True,
                                       stderr=subprocess.DEVNULL)
@@ -10329,6 +10330,32 @@ class SceneEngine:
     def _strip_worker_rearm(self, ip):
         self._worker_send_all({"rearm": [ip]})
 
+    def resync_strips(self):
+        """Force every armed strip to re-enter streaming mode. The manual recovery for a freeze.
+
+        A strip can silently exit razer/streaming mode while staying perfectly reachable, and then
+        sits frozen on one colour until something forces a fresh activation (~1-2x/week). Nothing
+        can DETECT that state — see _strip_watchdog_loop's docstring and StripDriver's comment
+        block — and the periodic razer-ON that used to bound it blinked the H61D3 rope every 10s,
+        so it was removed 2026-09-16 in favour of this button.
+
+        Deliberately just a loop over _strips_razer_exit: that is razer-OFF followed by a worker
+        rearm, so the owning worker redoes the full first-time activation (brightness pin,
+        razer-ON, settle, repaint) on its next frame. That exact sequence is what re-synced a
+        stuck strip live on 2026-08-29, and _strips_razer_exit is the one path here already proven
+        correct under workers — it routes through the process that owns the wire, which is the
+        rule a hand-rolled sequence would break (and did, in the reverted ff18fd4).
+
+        Costs a visible re-init on every strip, and the wake ritual holds the worker's driver lock
+        through two 0.1s sleeps per strip, serially. Fine for a button pressed about once a week;
+        that cost is precisely why it must not go back on a timer."""
+        ips = self._armed_strip_ips()
+        for ip in ips:
+            self._strips_razer_exit(ip)
+        if ips:
+            _diag_record("RESYNC", "manual strip re-sync: %s" % (", ".join(ips),))
+        return len(ips)
+
     def _armed_strip_ips(self):
         """The strips this rig is currently streaming — whichever process is doing the streaming.
 
@@ -10700,18 +10727,22 @@ class SceneEngine:
         UNreachable and comes back — it does nothing for a strip that silently exits streaming
         mode while staying fully reachable the whole time (proven live: `lan=Y` never flipped,
         ping had 0% loss, yet the strip was frozen). No probe can distinguish "still obeying
-        razer frames" from "still on the LAN" (see StripDriver's BRIDGE_RAZER_REARM_S comment for
-        the live A/B that proved this is safe for the HomeNet strip's SKU). So bridge strips
-        additionally get an unconditional defensive razer-ON resend on that cadence, independent
-        of the miss-counter above — the only way to bound how long a SILENT drop can persist
-        without a manual restart."""
+        razer frames" from "still on the LAN". That gap is REAL and still open; this loop cannot
+        close it.
+
+        2026-09-16: from 2026-08-29 until now, bridge strips also got an unconditional razer-ON
+        every BRIDGE_RAZER_REARM_S to bound that silent exit. It has been removed — it was
+        blinking the rope it was pointed at, once per resend, forever. A redundant razer-ON
+        visibly re-inits streaming on the H61D3, and the H61D3 is what is on the bridge now; the
+        A/B that cleared this as safe measured an H618F at the same address, months ago. Recovery
+        from a silent streaming-mode exit is now MANUAL: POST /strips/resync (the "Re-sync Strips"
+        button in the Health panel). Do not put a timer back without solving the blink first —
+        see StripDriver's comment block for the full history and the constraint."""
         misses = {}
-        bridge_razer_last = {}
         while not self._strip_watch_stop.is_set():
             _loop_cpu("stripwatch")
             self._strip_watch_stop.wait(self.STRIP_WATCH_S)
             try:
-                now = time.monotonic()
                 bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
                 # Refresh _strip_flush_loop's bridge-ip cache here (this loop already pays the
                 # load_settings() disk read every STRIP_WATCH_S) so the 40Hz flush loop never
@@ -10742,13 +10773,6 @@ class SceneEngine:
                         misses[ip] = 0
                     else:
                         misses[ip] = misses.get(ip, 0) + 1
-                    # Defensive re-assertion for bridge strips only (see docstring above and
-                    # StripDriver.BRIDGE_RAZER_REARM_S) — fires regardless of the miss counter,
-                    # since a silent streaming-mode exit never registers a miss at all.
-                    if any(ip.startswith(p) for p in bridge_prefixes) \
-                            and now - bridge_razer_last.get(ip, 0) >= StripDriver.BRIDGE_RAZER_REARM_S:
-                        self.strips._send_razer(ip, StripDriver.RAZER_ON_PT)
-                        bridge_razer_last[ip] = now
             except Exception:
                 pass
 
@@ -21132,6 +21156,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             body.get("channels", 30)))
                 except (ValueError, TypeError, RuntimeError) as e:
                     self._json({"error": str(e)})
+            elif self.path == "/strips/resync":
+                # Manual recovery for a strip frozen out of streaming mode. Unauthenticated on
+                # purpose: this is a light-control action like /scene, not an admin one like
+                # /deploy. The worst a stranger on the LAN can do with it is make the strips
+                # re-init, which is what the button is for.
+                self._json({"ok": True, "n": engine.resync_strips()})
             elif self.path == "/tapchase/start":
                 engine.tapchase_start()
                 self._json({"tapchase": True})

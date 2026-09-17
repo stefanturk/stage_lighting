@@ -296,30 +296,53 @@ class StripDriver:
     # fallback"). Removed 2026-09-09 at the user's direction — they never accepted the
     # send-rate root cause, and they want every strip driven identically.
     #
-    # The real, confirmed fix for the freeze is not either of these: it is
-    # BRIDGE_RAZER_REARM_S below, which re-asserts the razer-ON bit periodically because the
-    # strip can silently drop out of streaming mode while staying pingable. That one STAYS.
     # So what comes back if the bridged strip misbehaves again is the 12Hz cap
     # (min_interval=1/12.0) or a 0.35s keepalive, passed per-ip at the two frame() call sites —
     # here in worker_main and in SceneEngine._strip_flush_loop. Do not re-add them globally:
     # 0.35s across every strip measurably raised idle CPU (~3x more resends/sec, all the time).
-    # Defensive periodic re-assertion of the razer-ON bit, for bridge strips only — added
-    # 2026-08-29 after root-causing the "HomeNet strip stuck on one color, ignoring every
-    # command, until a fresh deploy" recurrence (happening ~1-2x/week, 5GHz move alone didn't
-    # fully fix it). Root cause: the physical strip can silently exit streaming mode (trigger
-    # not fully pinned down — link tested clean this time via ping, so likely a brief bridge-hop
-    # blip too short to show in a snapshot) while our _razer_t bookkeeping still believes it's
-    # armed; frame() only sends razer-ON once per arming BY DESIGN (a redundant one visibly
-    # re-inits streaming on the H61D3 rope), and the only watchdog (_strip_watchdog_loop) probes
-    # discovery (port 4001/4002), which stays reachable the whole time — it can never detect a
-    # device that dropped streaming while staying otherwise alive. Confirmed live: manually
-    # replaying razer-OFF/ON re-synced a stuck strip instantly with zero restart. Confirmed via
-    # a live A/B (4 redundant razer-ON pulses, 5s apart, strip solid-on) that THIS strip's SKU
-    # (H618F) — unlike the H61D3 — shows no visible blink on a redundant activation. So unlike a
-    # blind global re-arm (rejected for the H61D3 case), a periodic defensive resend scoped to
-    # ONLY bridge strips is safe here and bounds how long a silent drop can persist instead of
-    # requiring a manual restart. See _strip_watchdog_loop for where this fires.
-    BRIDGE_RAZER_REARM_S = 10.0
+    #
+    # ── The silent streaming-mode exit, and why nothing re-asserts automatically ──────────────
+    #
+    # THE BUG, which is real and still OPEN: the physical strip can silently exit streaming mode
+    # while staying perfectly reachable, and then sits frozen on one colour until something
+    # forces a fresh activation. ~1-2x/week. Root-caused live 2026-08-29: replaying
+    # razer-OFF/ON re-synced a stuck strip instantly, with no restart, proving our own state was
+    # never corrupt — the STRIP had dropped out on its own. Trigger still unpinned; a brief
+    # bridge-hop blip is the leading suspect (the link tested clean by ping during the incident,
+    # so whatever it is, it is shorter than a snapshot).
+    #
+    # IT CANNOT BE DETECTED. _strip_watchdog_loop probes discovery (4001/4002), which proves
+    # reachability and nothing else — `lan=Y` never flipped while the strip was frozen. Govee's
+    # devStatus query on 4003 times out for a HEALTHY device just as it does for a stuck one
+    # (measured 2026-08-29 against three known-good lights), so it is not a liveness signal.
+    # Razer frames are unacknowledged. There is no probe. Do not go looking for one again
+    # without new information — that ground is covered.
+    #
+    # WHAT WE DID, AND WHY IT IS GONE. 2026-08-29 added BRIDGE_RAZER_REARM_S = 10.0: an
+    # unconditional razer-ON at every bridge-subnet strip every 10s, to bound the freeze. It was
+    # cleared as safe by a live A/B showing no visible blink on a redundant activation — but
+    # that A/B measured an H618F, the device at that address AT THAT TIME. Device identity is
+    # the serial, not the address, and the address now holds a 42-segment H61D3: precisely the
+    # SKU documented below as blinking on every redundant razer-ON, forever. The user reported
+    # the rope "flickers dark every 10 seconds or so". It was this, aimed at the one SKU it was
+    # proven unsafe for. Removed 2026-09-16.
+    #
+    # A 2026-09-16 attempt to keep it but fire only on evidence (missed probe / uplink change,
+    # with a slow backstop) was reverted: it fired MORE, because this rope chronically misses
+    # probes across the bridge so the "recent miss" gate was permanently true, and because the
+    # re-assertion was broadcast to every worker and each one transmitted — two razer-ONs per
+    # trigger, the second landing inside the first's re-init.
+    #
+    # RECOVERY IS NOW MANUAL: POST /strips/resync ("Re-sync Strips" in the Health panel) runs
+    # razer-OFF then a full re-arm on every armed strip — the exact sequence proven to unstick
+    # it live. The user chose this trade knowingly: a freeze now persists until he presses the
+    # button, rather than self-healing within 10s, because he is normally at the rig and the
+    # blink was constant while the freeze is weekly.
+    #
+    # Before re-adding ANY automatic resend: it must not blink the H61D3. That is the whole
+    # constraint, and no amount of cleverness about WHEN to fire addresses it — the packet
+    # itself is what costs a visible re-init. Per-SKU special-casing is ruled out by the user
+    # ("don't treat this rope as special"); every strip is driven identically.
     # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
     # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
     # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).

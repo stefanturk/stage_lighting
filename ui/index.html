@@ -1442,7 +1442,14 @@
     .health-head h3 { margin: 0; font-size: 12px; color: #aaa; text-transform: uppercase;
                       letter-spacing: 2px; font-weight: 700; }
     .health-sub { font-size: 9px; color: #555; letter-spacing: 0.8px; }
-    .health-close { margin-left: auto; font-size: 10px; font-weight: 700; letter-spacing: 2px;
+    /* margin-left:auto lives HERE, not on .health-close: it absorbs the free space so this and
+       Close sit together at the right. Moving it back to .health-close strands this button next
+       to the title with a gap between them. */
+    .health-resync { margin-left: auto; font-size: 10px; font-weight: 700; letter-spacing: 1px;
+                     text-transform: uppercase; color: #6a6; background: #111;
+                     border: 1px solid #2a5a2a; border-radius: 8px; padding: 6px 14px; }
+    .health-resync:disabled { color: #555; border-color: #262626; }
+    .health-close { font-size: 10px; font-weight: 700; letter-spacing: 2px;
                     text-transform: uppercase; color: #888; background: #111;
                     border: 1px solid #262626; border-radius: 8px; padding: 6px 14px; }
     /* Warnings band + the "how far behind" readout */
@@ -2418,6 +2425,12 @@
       <div class="health-head">
         <h3>Health</h3>
         <span class="health-sub" id="health-uptime"></span>
+        <!-- Manual recovery for a strip that has silently dropped out of streaming mode and is
+             frozen on one colour. Nothing can detect that state, so this cannot be automatic —
+             the periodic version of it blinked the rope every 10s and was removed 2026-09-16.
+             Lives here because Health is the "something looks wrong" panel. -->
+        <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
+                title="Force every strip back into streaming mode. Use when a strip is stuck on one colour.">Re-sync Strips</button>
         <button class="health-close" onclick="closeHealth()">Close</button>
       </div>
 
@@ -6038,6 +6051,23 @@
     document.getElementById('health-modal').classList.add('hidden');
     if (_healthTimer) { clearInterval(_healthTimer); _healthTimer = null; }
     if (_healthPollSaved !== null) { _pollIntervalMs = _healthPollSaved; _healthPollSaved = null; }
+  }
+
+  // Every strip leaves streaming mode and re-enters it. Deliberately blocking-looking: the
+  // server holds the driver lock through a ~0.2s wake ritual per strip, so with several strips
+  // this takes about a second and the strips visibly re-init. That is the button working, not a
+  // fault — say so by disabling it and reporting the count rather than failing silently.
+  function resyncStrips() {
+    const b = document.getElementById('health-resync-btn');
+    if (!b || b.disabled) return;
+    const label = 'Re-sync Strips';
+    b.disabled = true;
+    b.textContent = 'syncing…';
+    fetch('/strips/resync', { method: 'POST' })
+      .then(r => r.json())
+      .then(d => { b.textContent = 're-synced ' + (d.n || 0); })
+      .catch(() => { b.textContent = 'failed'; })
+      .then(() => setTimeout(() => { b.textContent = label; b.disabled = false; }, 2000));
   }
 
   function _healthBuildRange() {
