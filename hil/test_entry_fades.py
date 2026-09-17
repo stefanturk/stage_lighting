@@ -174,6 +174,26 @@ def main():
             check("...while the new scene is already at full", early and max(early) >= before * 0.7,
                   "brightest bulb in the first 0.4s: %d vs %d before" % (max(early or [0]), before))
 
+        # The generic strip entry fade is a SECOND, independent transition, and it is the reason
+        # the wipe below measured perfect here while the real strips still faded (2026-09-16).
+        # It lives in the flush loop (_slew_toward eases every segment toward its target with a
+        # STRIP_ENTRY_FADE_S ~2s time constant); strip_colors is _strip_buf, upstream of it. So
+        # every colour assertion in this file is blind to it by construction, and no amount of
+        # sampling /state harder would have found it. It has to be asserted directly.
+        print("fireworks: the generic 2s strip entry fade stays out of the way")
+        _scene("mirror")
+        time.sleep(0.25)
+        armed = _get("/state").get("strip_entry_s")
+        _scene("fireworks")
+        time.sleep(0.25)
+        fw_entry = _get("/state").get("strip_entry_s")
+        # Both halves, deliberately: without the first, a typo that zeroed the window for every
+        # scene would pass the second and quietly delete Mirror's entry fade too.
+        check("a scene that wants the generic entry fade still gets it",
+              armed is not None and armed > 1.0, "mirror: %.2fs left" % (armed or -1))
+        check("...and fireworks does not, so its comet owns the transition",
+              fw_entry == 0.0, "fireworks: %r" % (fw_entry,))
+
         print("fireworks: the comet takes the old scene out as it passes")
         _scene("disco")
         time.sleep(2.5)

@@ -13431,7 +13431,18 @@ class SceneEngine:
         # Chase and Sparkle skip it too (2026-09 user request: both scenes' own twinkle/chase
         # machinery already eases things in on its own terms — this generic 2s window on top of
         # that just read as an unwanted slow "rollout" before the real animation kicked in).
-        self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off", "chase", "sparkle"))
+        # Fireworks joined them 2026-09-16, for the same reason and after the same report. Its
+        # comet now takes the old scene out positionally (_fireworks_strips holds each segment's
+        # previous colour until its own head-arrival time), and this window fights that directly:
+        # the flush loop eases EVERY segment toward its target with a 2.0s time constant, so the
+        # comet's sharp prev->black edge is smeared across two seconds and the whole strip reads
+        # as one slow fade instead of a wipe -- exactly the "Fireworks still seems to have some
+        # kind of fade out, I dont see the commet taking out the next scene as it goes" report
+        # that survived the wipe landing. Note the wipe measured CLEAN in --sim while the rig
+        # looked wrong, because /state's strip_colors publishes _strip_buf, which is upstream of
+        # this ease; see the entry-window check in hil/test_entry_fades.py.
+        self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off", "chase", "sparkle",
+                                                               "fireworks"))
                                     else time.monotonic() + self.STRIP_ENTRY_FADE_S)
         # Mirror/Subdivide ease in from a DIMMED version of the leftover color, not full black —
         # see STRIP_ENTRY_FROM_BLACK's comment for why a flat leftover color needed dimming down
@@ -20552,6 +20563,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Grid-extension ("Strip" checked) devices: dev_idx -> every segment's live
                     # color, so the UI can paint the single square as a blur of N sub-squares.
                     "strip_colors": engine._strip_square_colors(),
+                    # Seconds left on the generic scene-entry strip fade (_strip_entry_until /
+                    # STRIP_ENTRY_FADE_S), 0.0 when it is not running. Published because
+                    # strip_colors above is _strip_buf, i.e. what the scene WANTS -- the entry
+                    # window lives downstream in _slew_toward, so nothing else in /state can
+                    # distinguish "the scene painted a sharp edge" from "the flush loop spent
+                    # two seconds easing it away". A wipe measured perfect in --sim while the
+                    # real strips faded, for exactly that reason. Not used by the UI.
+                    "strip_entry_s": max(0.0, engine._strip_entry_until - time.monotonic()),
                     "mapping": {
                         "active": engine._mapping_active,
                         "scanning": engine._mapping_scanning,
