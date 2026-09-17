@@ -394,7 +394,7 @@
     .audio-tempo-label {
       font-size: 6px;
       letter-spacing: 1px;
-      text-transform: lowercase;
+      text-transform: capitalize;
       color: #888;
       white-space: nowrap;
     }
@@ -494,7 +494,7 @@
     .pulse-label {
       font-size: 6px;
       letter-spacing: 1px;
-      text-transform: lowercase;
+      text-transform: capitalize;
       color: #888;
       white-space: nowrap;
     }
@@ -549,7 +549,7 @@
     .pulse-style-label {
       font-size: 6px;
       letter-spacing: 1px;
-      text-transform: lowercase;
+      text-transform: capitalize;
       color: #888;
       white-space: nowrap;
     }
@@ -609,7 +609,7 @@
     .silence-fallback-label {
       font-size: 6px;
       letter-spacing: 1px;
-      text-transform: lowercase;
+      text-transform: capitalize;
       color: #888;
       white-space: nowrap;
     }
@@ -690,7 +690,7 @@
     .level-meter-row-label {
       font-size: 6px;
       letter-spacing: 0.5px;
-      text-transform: lowercase;
+      text-transform: capitalize;
       color: #666;
       width: 26px;
       flex-shrink: 0;
@@ -746,7 +746,7 @@
     .colour-label {
       font-size: 7px;
       letter-spacing: 1px;
-      text-transform: lowercase;
+      text-transform: capitalize;
       color: #999;
       flex-shrink: 0;
     }
@@ -798,7 +798,7 @@
     .drift-label {
       font-size: 7px;
       letter-spacing: 1px;
-      text-transform: lowercase;
+      text-transform: capitalize;
       color: #999;
       flex-shrink: 0;
       width: 24px;
@@ -931,7 +931,7 @@
     /* ── Speed row ── */
     .speed-row {
       display: flex;
-      align-items: center;
+      align-items: flex-start;   /* labels sit on top now, so line them up on one row */
       justify-content: space-between;
       gap: 24px;
       width: 100%;
@@ -1015,6 +1015,7 @@
       letter-spacing: 1px;
       color: #aaa;
       white-space: nowrap;
+      text-transform: capitalize;
     }
 
     /* ── Scene grid ── */
@@ -2203,16 +2204,16 @@
     <!-- Speed + beat rhythm (flash style/rate only — Beat Light itself lives in the switch row) -->
     <div class="speed-row">
       <div class="pulse-style-block" id="speed-block" title="Scene animation speed">
+        <div class="pulse-style-label">scene speed</div>
         <div class="speed-btns" id="speed-btns"></div>
-        <div class="pulse-style-label">speed</div>
       </div>
-      <div class="pulse-style-block disabled" id="pulse-style-block" title="Beat Light flash shape: soft (rises and falls across the whole beat, no snap), med (long held tail, short pre-rise), hard (instant strobe), reverse (builds up, snaps off)">
-        <div class="pulse-style-btns" id="pulse-style-btns"></div>
+      <div class="pulse-style-block disabled" id="pulse-style-block" title="Beat Light flash shape: soft (rises and falls across half the gap between flashes, no snap), med (long held tail, short pre-rise), hard (instant strobe), reverse (builds up, snaps off)">
         <div class="pulse-style-label">flash style</div>
+        <div class="pulse-style-btns" id="pulse-style-btns"></div>
       </div>
       <div class="pulse-style-block disabled" id="pulse-rate-block" title="Beat Light rate: how often it fires on the same beat grid, relative to normal">
-        <div class="pulse-style-btns" id="pulse-rate-btns"></div>
         <div class="pulse-style-label">flash rate</div>
+        <div class="pulse-style-btns" id="pulse-rate-btns"></div>
       </div>
     </div>
 
