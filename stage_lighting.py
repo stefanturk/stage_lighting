@@ -7545,7 +7545,7 @@ class SceneEngine:
     # latency issues") — was [4.0, 2.0, 1.0, 0.5]. Ultra at 120 BPM is a 62ms half-period, still
     # above GoveeDriver.MIN_SEND_S (50ms); _strobe_loop's 30ms floor is unchanged.
     SPEED_STROBE     = [2.0, 1.0, 0.5, 0.25]
-    SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # beats per location switch (slow→ultra)
+    SPEED_EVERYWHERE = [2, 1, 0.5, 0.25]   # beats per location switch (slow→ultra); halved 2026-09-16, "twice as fast"
     SPEED_PULSE   = [64.0, 32.0, 16.0, 8.0]   # 2x'd across the board — was too fast for a breathing scene
     # beats per pulse cycle (== spread): Slow = 2 bars, Med = 1 bar (kept — the "right ratio"
     # reference), Fast = half a bar, Ultra = every beat. Slow raised from 6->8 beats so comets
@@ -13722,7 +13722,7 @@ class SceneEngine:
                     self._repaint_or_sweep(mid, lambda: self._set_indices(mid, *self.live_color))
             self._start(_mid_thread)
         elif name == "everywhereallatonce":
-            EVERYWHERE_FLASH_S = 0.2   # each switch snaps to a full-bright highlight, then eases to the live color
+            EVERYWHERE_FLASH_S = 0.1   # halved with SPEED_EVERYWHERE: Ultra now holds 0.125s at 120bpm, so 0.2 would outlast the hold. Each switch snaps to a full-bright highlight, then eases to the live color
             def _everywhere_thread():
                 if self._back():
                     CYCLE = ['left', 'right', 'front', 'back', 'center',
