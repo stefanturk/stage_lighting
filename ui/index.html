@@ -1319,6 +1319,21 @@
       color: #888;
       white-space: nowrap;
     }
+    /* Editable since 2026-09-16 — see the comment where this is rendered for why the automatic
+       count can't be trusted as final. Wide enough for three digits so a 120 isn't clipped. */
+    .device-seg-input {
+      width: 46px;
+      background: #161616;
+      border: 1px solid #2a2a2a;
+      border-radius: 6px;
+      color: #ddd;
+      font-size: 12px;
+      padding: 4px 6px;
+      text-align: center;
+    }
+    .device-seg-input:focus { outline: none; border-color: #4a9; }
+    /* Flashed green by applySegCount when the change has landed on the rig. */
+    .device-seg-input.saved { border-color: #4a9; }
     /* Which wifi a device type is reachable over. Replaced the "Strip" checkbox here on
        2026-09-10 — a strip is always a strip now, and the network is the thing worth knowing at
        a glance. Shows the real SSID when the router can tell us (see _wifi_names server-side),
@@ -4940,6 +4955,8 @@
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
       const seedSeg = setResp.seed_segments || {};
+      // Server-published so the box's ceiling can't drift from the clamp the server applies.
+      const SEG_MAX_UI = setResp.seg_max || 120;
       // Real SSIDs when the router could read them, else the plain words. "Local" is the rig's
       // own access point; "Bridged" is the network the router joined as a client.
       const wifi = setResp.wifi_names || {};
@@ -4965,10 +4982,15 @@
         const checked = whitelist.length === 0 || whitelist.includes(sku);
         const qty = bySku[sku].length;
         const name = savedNames[sku] || SKU_NAMES[sku] || '';
-        // Segment count is fully automatic now: resolved via cloud/seed table, or auto-guessed
-        // server-side (GUESS_SEGMENTS, see _resolve_unknown_segments) for any SKU the cloud can't
-        // see (e.g. registered to someone else's Govee account). Nothing to type here — just show
-        // the resulting count as a badge when it's a real strip (>1).
+        // Segment count resolves automatically (cloud/seed table, or GUESS_SEGMENTS server-side
+        // for a SKU registered to someone else's Govee account), but automatic is not always
+        // RIGHT: the count Govee reports is the granularity of its own app editor, not the
+        // number of cells the strip actually lights. Getting it wrong is invisible in software
+        // and obvious on the wall — too low leaves the far end dark (the razer packet declares
+        // len(colors) and the firmware simply doesn't light past it), too high squashes the
+        // pattern. So it is an editable box: type a number, watch the strip, keep the one that
+        // reaches the end. Shown for every type, including ones currently resolved to 1, because
+        // a strip mis-resolved AS a flood is exactly the case you need to be able to correct.
         const seg = learnedSeg[sku] ?? seedSeg[sku] ?? 1;
         // Network badge, where the "Strip" checkbox used to sit. One label when every light of
         // this type is on the same wifi; both, joined, when they straddle.
@@ -4988,7 +5010,9 @@
           <input type="text" class="device-name-input" data-sku="${sku}"
                  value="${escAttr(name)}" placeholder="name this type…">
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
-          ${seg > 1 ? `<span class="device-seg" title="Addressable segments on this device — resolved automatically (cloud API, built-in table, or an auto-guess for devices we can't see in our own Govee account).">${seg} segs</span>` : ''}
+          <span class="device-seg" title="How many segments this type of light is driven as. Applies the moment you change it — watch the strip and keep the number that lights it end to end. 1 = a plain flood (one colour for the whole device).">
+            <input type="number" class="device-seg-input" data-sku="${sku}" min="1" max="${SEG_MAX_UI}"
+                   value="${seg}" onchange="applySegCount(this)">segs</span>
           <span class="device-net ${netCls}" title="${escAttr(netTitle)}">${escAttr(netText)}</span>
         </div>`;
       }).join('');
@@ -5022,6 +5046,33 @@
 
   function closeDeviceFilter() {
     document.getElementById('device-filter-modal').classList.add('hidden');
+  }
+
+  // Live-apply the segment count the moment it changes, like applyRowToggle below and NOT as
+  // part of Save. The whole point is to find the right number by eye — type, look at the strip,
+  // adjust — and that loop only works if the rig changes under your hands. Save is for the
+  // whitelist and names; leaving this to it would mean closing the panel to see each attempt.
+  //
+  // The server re-resolves segment counts on receipt (_resolve_seg_counts), which re-attaches
+  // the strip to the output bus at its new width and re-arms it, so the next rendered frame is
+  // already the new shape. No restart, no re-map.
+  async function applySegCount(input) {
+    const max = parseInt(input.max, 10) || 120;
+    let n = parseInt(input.value, 10);
+    if (!Number.isFinite(n)) n = 1;
+    n = Math.max(1, Math.min(max, n));
+    input.value = n;                      // show the clamp rather than letting it happen silently
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sku_segments: { [input.dataset.sku]: n } }),
+      });
+      // A brief green edge is the only confirmation there's room for in this row, and without it
+      // a typed number that did nothing looks identical to one that worked.
+      input.classList.add('saved');
+      setTimeout(() => input.classList.remove('saved'), 600);
+    } catch (e) { /* offline: the next open re-reads the real value from the server */ }
   }
 
   // ── Rows panel ────────────────────────────────────────────────────────

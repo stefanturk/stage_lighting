@@ -43,10 +43,21 @@ def main():
     for n, c, k in sw._LAYOUT:
         offs[n] = off
         off += ctypes.sizeof(c) * k
+    # `frame` is the one offset that must NEVER move: everything before it is fixed-size, so a
+    # shift here means something was inserted above, which is the silent cross-build corruption
+    # this file exists to catch.
     check("frame still starts at byte 5528", offs["frame"] == 5528, str(offs["frame"]))
-    check("outg still starts at byte 30104", offs["outg"] == 30104, str(offs["outg"]))
-    check("recipes start after everything that predates them", offs["dmode"] == 38296,
-          "%d — the old BUS_BYTES, i.e. appended exactly at the old end" % offs["dmode"])
+    # The two below DO move when STRIP_MAX_SEGS changes, because every per-segment array is that
+    # many entries wide. They were 30104 and 38296 at STRIP_MAX_SEGS=64; raising it to 128 on
+    # 2026-09-16 (a strip with more than 64 cells lit only its first stretch) slid them down by
+    # exactly one extra frame-array's worth. Pinned as literals on purpose — deriving them from
+    # the constant would make the check tautological, and the whole risk being guarded is a
+    # PARENT AND WORKER BUILT AGAINST DIFFERENT CONSTANTS, which no self-consistent formula can
+    # see. If you change STRIP_MAX_SEGS, these numbers change with it and every worker must be
+    # restarted alongside the parent.
+    check("outg still starts at byte 54680", offs["outg"] == 54680, str(offs["outg"]))
+    check("recipes start after everything that predates them", offs["dmode"] == 71064,
+          "%d — the end of the pre-recipe fields, i.e. appended exactly at that end" % offs["dmode"])
 
     print("t0 has the precision an absolute monotonic clock needs")
     t0type = dict((n, c) for n, c, _k in sw._LAYOUT)["dt0"]
@@ -57,8 +68,14 @@ def main():
     check("...because float32 would quantise a 20ms step away", q == 0.0,
           "a 20ms advance at t=1.2e6 survives as %.4fs in float32" % q)
 
-    print("the bus stays small enough to live in tmpfs on 118MB of RAM")
-    check("under 256KB", sw.BUS_BYTES < 256 * 1024, "%.1f KB" % (sw.BUS_BYTES / 1024.0))
+    # The 256KB budget came from the router, which had 118MB of RAM total and no headroom to
+    # spare. The rig moved to a Raspberry Pi 4 in 2026-09, so the ceiling that matters now is
+    # "still obviously small", not "fits beside everything else on a 118MB box". Raised with
+    # STRIP_MAX_SEGS 64 -> 128, which took the bus from ~176KB to ~364KB. Kept as a budget at all
+    # because this mapping is per-rig-process and grows with every appended per-segment array —
+    # an unbounded one would be noticed only as memory pressure months later.
+    print("the bus stays small enough for the Pi's tmpfs")
+    check("under 512KB", sw.BUS_BYTES < 512 * 1024, "%.1f KB" % (sw.BUS_BYTES / 1024.0))
 
     path = os.path.join(tempfile.mkdtemp(), "bus")
     bus = sw.StripBus(path, create=True)

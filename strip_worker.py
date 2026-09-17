@@ -47,7 +47,14 @@ from collections import deque
 # the same mapping, so a skew between two copies of these numbers would not raise anything —
 # it would quietly paint the wrong strip the wrong color.
 STRIP_MAX_DEVICES = 128        # ceiling on simultaneously-driven strips
-STRIP_MAX_SEGS = 64            # >= SEG_MAX (56), so any real strip fits
+STRIP_MAX_SEGS = 128           # >= SEG_MAX (120), so any real strip fits. Raised from 64 on
+                               # 2026-09-16: 64 was chosen when 42 was believed to be the largest
+                               # real count, and it silently capped strips that have more cells
+                               # than that (the H619Z lit only its first stretch because the razer
+                               # packet declares len(colors) and the firmware leaves the rest
+                               # dark). Both processes index the same bytes of this mapping, so
+                               # changing it shifts every array offset — parent and workers must
+                               # always be restarted together, which a deploy already does.
 STRIP_MAX_WORKERS = 8          # ceiling on workers, for the stats block's size
 # Per-strip control block, 4 doubles: slew seconds, entry-fade deadline, dim deadline, dim
 # fraction. The dim ease (STRIP_ENTRY_FROM_BLACK) targets a dimmed copy of what the strip is

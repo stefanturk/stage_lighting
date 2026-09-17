@@ -7254,11 +7254,15 @@ SKU_SEGMENTS = {
     "H70C5": 10, "H70C7": 10, "H70D1": 10, "H70D2": 10, "H805C": 9, "H8072": 8, "H808A": 5,
     "H80A1": 14, "H80C5": 10, "H80D1": 1,
 }
-SEG_MIN, SEG_MAX = 1, 56
+# SEG_MAX was 56 until 2026-09-16, which silently clamped any hand-entered count above it: the
+# Devices panel would accept 84, save 56, and the strip would keep looking half-lit with no
+# indication why. Kept <= strip_worker.STRIP_MAX_SEGS (128), which is the hard shared-memory
+# ceiling — a count above that would index off the end of the bus.
+SEG_MIN, SEG_MAX = 1, 120
 
 def device_segments(sku):
     """Resolve a SKU's addressable-segment count. >1 ⇒ multi-zone device that extends the
-    grid; 1 ⇒ a plain flood. Precedence: learned cache > seed table > 1. Clamped [1, 56]."""
+    grid; 1 ⇒ a plain flood. Precedence: learned cache > seed table > 1. Clamped [SEG_MIN, SEG_MAX]."""
     if not sku:
         return 1
     n = load_settings().get("sku_segments", {}).get(sku)
@@ -18928,7 +18932,7 @@ class SceneEngine:
         """Adjust the in-progress strip's segment count live (the operator bumps it until the
         traveling dot reaches the strip's real end). Records it in the per-bulb store so the chase
         restart reflects it immediately (no disk race), AND persists it for this SKU so every device
-        of that type is recognized from now on. Clamped to [1, 56]; 1 = a plain flood."""
+        of that type is recognized from now on. Clamped to [SEG_MIN, SEG_MAX]; 1 = a plain flood."""
         if not self._mapping_active or self._mapping_current >= len(self._mapping_ips):
             return
         if value is not None:
@@ -19981,6 +19985,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # Devices menu can show + edit them). The Govee API key is baked in.
                             "sku_segments": s.get("sku_segments", {}),
                             "seed_segments": SKU_SEGMENTS,
+                            # The clamp the Devices panel's segment box must honour. Published
+                            # rather than hardcoded in the UI so the two can't drift: a box that
+                            # let you type 200 while the server quietly saved 120 would look
+                            # exactly like the bug this box exists to fix.
+                            "seg_max": SEG_MAX,
                             # Real SSIDs for the two networks a light can be on, so the Devices
                             # panel can label a light with the wifi the operator knows it by
                             # rather than Local/Bridged. Either may be None — see _wifi_names.
