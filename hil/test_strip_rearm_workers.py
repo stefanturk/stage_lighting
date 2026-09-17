@@ -46,8 +46,17 @@ def _engine(bus):
     eng._strip_delay = {LOCAL: 0.0, BRIDGE: 0.0}
     eng._bridge_strip_ips = set()
     eng._strip_watch_stop = sl.threading.Event()
+    eng._strip_reassert_log = {}
+    # None, not a dict: the loop treats a CHANGE of uplink SSID as evidence, and starting from
+    # None means the first tick sees no change. The uplink trigger is exercised explicitly below
+    # rather than being accidentally armed by the first tick of every other phase.
+    eng._cached_uplink = None
     eng.rearmed = []
+    eng.reasserted = []
     eng._strip_worker_rearm = lambda ip: eng.rearmed.append(ip)
+    # _strip_reassert routes through the worker bus when one exists -- that routing is the fix
+    # for the blink, so the test has to go through it rather than around it.
+    eng._worker_send_all = lambda msg: (eng.reasserted.extend(msg.get("reassert", ())) or True)
     return eng
 
 
@@ -81,35 +90,76 @@ def main():
     razer_sends = []
     eng.strips._send_razer = lambda ip, pt: razer_sends.append(ip)
     eng.STRIP_WATCH_S = 0.02                          # spin the loop fast
-    # Scale the bridge strip's 10s defensive cadence down to the same fast clock. It is a real
-    # wall-clock interval on the rig; here it would simply never come due inside the test.
+    # Scale the bridge strip's real wall-clock intervals down to the same fast clock; at their
+    # true values none of them would come due inside the test.
     real_rearm_s = sl.StripDriver.BRIDGE_RAZER_REARM_S
-    sl.StripDriver.BRIDGE_RAZER_REARM_S = 0.05
+    real_idle_s = sl.StripDriver.BRIDGE_RAZER_IDLE_S
+    real_miss_s = sl.StripDriver.BRIDGE_RAZER_AFTER_MISS_S
+    sl.StripDriver.BRIDGE_RAZER_REARM_S = 0.05        # the rate limit between re-assertions
+    sl.StripDriver.BRIDGE_RAZER_AFTER_MISS_S = 0.05   # how long a miss stays "recent"
+    # Deliberately NOT scaled down: the idle backstop must stay out of reach for the phases
+    # below, or it fires on its own and every "fires only on evidence" check passes for the
+    # wrong reason. It is asserted separately, by lowering it at that point.
+    sl.StripDriver.BRIDGE_RAZER_IDLE_S = 1e9
     try:
         t = sl.threading.Thread(target=sl.SceneEngine._strip_watchdog_loop, args=(eng,),
                                 daemon=True)
         t.start()
         time.sleep(0.2)
         check("a healthy strip is left alone", eng.rearmed == [], "%r" % (eng.rearmed,))
+        # THE behaviour the owner asked for, and the one the old code got wrong: with every strip
+        # reachable and the uplink steady, there is no reason to touch the strip at all. The
+        # previous version re-asserted every 10s regardless, which is what he saw as a blink.
+        check("...and gets NO defensive re-assertion with nothing wrong", eng.reasserted == [],
+              "%r" % (eng.reasserted,))
 
         reachable.clear()                             # both strips unplugged
         time.sleep(0.2)
         check("...and an ABSENT strip is not re-armed either", eng.rearmed == [],
               "nothing to re-arm while it is still gone")
+        # A missed probe IS evidence: a bridge-hop blip is the leading suspect for what knocks
+        # this strip out of streaming mode, and unlike the exit itself, it is observable.
+        check("a missing bridge strip DOES get a defensive re-assertion",
+              BRIDGE in eng.reasserted,
+              "why=%r" % (eng._strip_reassert_log.get(BRIDGE, {}).get("why"),))
+        check("...and only for the bridge strip", LOCAL not in eng.reasserted,
+              "a blind re-assert visibly re-inits streaming on some SKUs")
 
         reachable.update([LOCAL, BRIDGE])             # plugged back in
         time.sleep(0.2)
         check("a returning strip IS re-armed under workers", set(eng.rearmed) == {LOCAL, BRIDGE},
               "%r" % (sorted(set(eng.rearmed)),))
 
-        # The bridge strip's unconditional defensive re-assertion (a silent streaming-mode exit
-        # never registers a miss at all) also rides on the armed list, so it died with it.
-        check("the bridge strip's defensive razer-ON still fires", BRIDGE in razer_sends)
-        check("...and only for the bridge strip", LOCAL not in razer_sends,
-              "a blind re-arm visibly re-inits streaming on some SKUs")
+        # The shared bridged uplink re-associating is the other real signal. Every bridged light
+        # rides that one link, so a change of SSID means the path the strip is reached through
+        # was just rebuilt underneath it.
+        n_before = len(eng.reasserted)
+        eng._cached_uplink = {"ssid": "HomeNet"}
+        time.sleep(0.2)
+        check("an uplink re-association triggers one",
+              len(eng.reasserted) > n_before
+              and eng._strip_reassert_log.get(BRIDGE, {}).get("why") == "uplink-change",
+              "why=%r" % (eng._strip_reassert_log.get(BRIDGE, {}).get("why"),))
+
+        # And the backstop, which is the whole reason this mechanism may not become purely
+        # evidence-driven: a silent streaming-mode exit produces NO evidence by construction, so
+        # something unconditional has to remain or the freeze goes back to being indefinite.
+        n_before = len(eng.reasserted)
+        sl.StripDriver.BRIDGE_RAZER_IDLE_S = 0.05
+        time.sleep(0.2)
+        check("the slow backstop still fires when nothing else has",
+              len(eng.reasserted) > n_before
+              and eng._strip_reassert_log.get(BRIDGE, {}).get("why") == "idle-backstop",
+              "why=%r" % (eng._strip_reassert_log.get(BRIDGE, {}).get("why"),))
+        check("...and the engine's own socket is never used under workers", razer_sends == [],
+              "the repaint only happens if the WORKER sends it: %r" % (razer_sends,))
     finally:
         eng._strip_watch_stop.set()
         sl.StripDriver.BRIDGE_RAZER_REARM_S = real_rearm_s
+        # All three, or the scaled-down values leak into every later file in the sweep -- these
+        # are class attributes, and the suite shares one interpreter per file at best.
+        sl.StripDriver.BRIDGE_RAZER_IDLE_S = real_idle_s
+        sl.StripDriver.BRIDGE_RAZER_AFTER_MISS_S = real_miss_s
         sl.discover_govee, sl.load_settings, sl._diag_record = (real_discover, real_settings,
                                                                real_diag)
 

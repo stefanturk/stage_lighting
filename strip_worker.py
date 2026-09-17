@@ -319,7 +319,29 @@ class StripDriver:
     # blind global re-arm (rejected for the H61D3 case), a periodic defensive resend scoped to
     # ONLY bridge strips is safe here and bounds how long a silent drop can persist instead of
     # requiring a manual restart. See _strip_watchdog_loop for where this fires.
+    #
+    # 2026-09-16: this fired every 10s FOREVER, at every bridge-subnet strip, with no evidence
+    # that any of them needed it -- and the user reported the HomeNet strip "flickers dark
+    # every 10 seconds or so". Two things were wrong. The blink is fixed by StripDriver.reassert
+    # (the resend used to come from the engine's driver while a worker owned the wire, so nothing
+    # repainted after the firmware re-inited). The blind cadence is fixed here: 10s is now the
+    # rate LIMIT for an evidence-triggered re-assertion, not a timer, and REARM_IDLE_S below is
+    # the slow backstop for when no evidence has appeared at all. The A/B that justified the
+    # original blind version measured an H618F showing no blink -- true, and still beside the
+    # point, because it predates the worker split that removed the repaint.
     BRIDGE_RAZER_REARM_S = 10.0
+    # The backstop. A silent streaming-mode exit is genuinely undetectable -- no probe can tell
+    # "still obeying razer frames" from "still on the LAN" -- so something unconditional has to
+    # remain or the freeze becomes indefinite again, which is the bug the whole mechanism exists
+    # for (~1-2x/week, only a restart cleared it). 300s keeps that guarantee bounded while firing
+    # 1/30th as often as the blind version did.
+    BRIDGE_RAZER_IDLE_S = 300.0
+    # How long after a missed liveness probe a re-assertion is considered warranted. A brief
+    # bridge-hop blip is the leading suspect for what knocks this strip out of streaming mode in
+    # the first place (the link tested clean during the live incident, so whatever it is, it is
+    # shorter than a snapshot) -- which makes a missed probe the closest thing to real evidence
+    # available. Wider than STRIP_WATCH_S so one dropped reply still lands inside the window.
+    BRIDGE_RAZER_AFTER_MISS_S = 30.0
     # Razer activation is sent ONCE per arming (first frame after start/rearm/razer_exit), never
     # periodically: a redundant razer-ON mid-stream makes some SKUs visibly re-init streaming mode
     # (the H61D3 rope blinked once per re-send, forever — confirmed by tcpdump + live A/B).
@@ -488,6 +510,35 @@ class StripDriver:
         with self._lock:
             self._razer_t.pop(ip, None)
             self._last_frame.pop(ip, None)
+            self._last_wire.pop(ip, None)
+            self._last_t.pop(ip, None)
+
+    def reassert(self, ip):
+        """Re-send the razer-ON bit WITHOUT the wake ritual, and force the next frame to repaint.
+
+        This is the defensive re-assertion for a strip that can silently leave streaming mode
+        (see BRIDGE_RAZER_REARM_S). Deliberately NOT rearm(): rearm() pops _razer_t, so the next
+        frame() runs the full first-time activation — a standalone brightness command plus two
+        0.1s sleeps held under this very lock — which stalls the flush loop far worse than the
+        blink it would be fixing.
+
+        The load-bearing half is the cache drop. Until 2026-09-16 this resend was issued from the
+        ENGINE's driver while a worker owned the wire, so the streaming side never learned it had
+        happened: if the razer-ON makes the firmware re-init and drop dark for an instant, frame()'s
+        dedupe will not re-send an UNCHANGED frame until KEEPALIVE_S (1.0s). On a still scene that
+        is up to a second of darkness; on a moving one the next changed frame covers it in ~25ms,
+        which reads as a sharp blink. That is the reported bug: "the strip on HomeNet flickers
+        dark every 10 seconds or so". Dropping _last_wire/_last_t makes the very next flush tick
+        repaint unconditionally.
+
+        _razer_t is left alone on purpose — the strip IS armed, this only re-asserts it. The
+        worker's slew buffer is left alone too: forgetting that slot would make the strip SNAP to
+        its target instead of continuing its ease (see the `cur is None` branch in
+        _strip_worker_slew), turning one bug into another."""
+        if ip is None:
+            return
+        with self._lock:
+            self._send_razer(ip, self.RAZER_ON_PT)
             self._last_wire.pop(ip, None)
             self._last_t.pop(ip, None)
 
@@ -1187,7 +1238,7 @@ def apply_msgs(cfg, msgs):
     quietly holding stale state (which strips it owns, whether one is armed), which is how the
     strips ended up black after a remap.
     """
-    rearm, forget = [], []
+    rearm, forget, reassert = [], [], []
     for msg in msgs:
         # "rearm"/"forget" are events, not state, so they're collected out of the message
         # rather than merged into cfg. rearm exists because the razer-activation handshake
@@ -1196,6 +1247,14 @@ def apply_msgs(cfg, msgs):
         # remap), so it has to forward that here or this worker goes on streaming frames at a
         # strip that stopped listening.
         rearm.extend(msg.pop("rearm", ()))
+        # "reassert" is the cheap cousin of "rearm": re-send the razer-ON bit and force one
+        # repaint, without the wake ritual or the slew reset. It has to be forwarded here for
+        # the same reason "rearm" does — the razer bit and the dedupe caches live in whichever
+        # process owns the wire, and the parent is the one running the watchdog that decides a
+        # re-assertion is due. Sending it from the parent's own driver instead (what happened
+        # until 2026-09-16) reaches the strip but leaves this worker's dedupe untouched, so
+        # nothing repaints after the firmware re-inits. See StripDriver.reassert.
+        reassert.extend(msg.pop("reassert", ()))
         forget.extend(msg.pop("forget", ()))
         if "sim_wire" in msg:
             sim_set(msg.pop("sim_wire"), msg.pop("sim_ips", ()))
@@ -1204,7 +1263,7 @@ def apply_msgs(cfg, msgs):
             if key in msg:
                 msg[key] = set(msg[key])
         cfg.update(msg)
-    return rearm, forget
+    return rearm, forget, reassert
 
 
 def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
@@ -1343,10 +1402,14 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
             _worker_log(log_path, "strip worker %d: control channel closed, exiting" % wid)
             break
         try:
-            rearm, forget = apply_msgs(cfg, msgs)
+            rearm, forget, reassert = apply_msgs(cfg, msgs)
             for ip in rearm:
                 drv.rearm(ip)
                 forget.append(cfg["ips"].get(ip, -1))
+            # Note these do NOT join `forget`: a re-assertion keeps the strip's ease running,
+            # where a rearm deliberately restarts it from scratch.
+            for ip in reassert:
+                drv.reassert(ip)
             for slot in forget:
                 wire.pop(slot, None)
                 dim_snap.pop(slot, None)
