@@ -8421,13 +8421,6 @@ class SceneEngine:
         # (already reloads bridge_prefixes every STRIP_WATCH_S), read by _strip_flush_loop to
         # pick each strip's keepalive without ever touching disk from the 40Hz hot loop.
         self._bridge_strip_ips = set()
-        # Defensive razer re-assertions, per strip ip: {"t": monotonic of the last one, "n": how
-        # many since boot, "why": what triggered it}. Kept on the engine rather than local to
-        # _strip_watchdog_loop purely so /state can publish it (see the "strip_reassert" field).
-        # Without that, "it only re-asserts when a strip needs it now" is unfalsifiable from
-        # outside the process -- and every previous bug in this subsystem has had the same shape,
-        # where the broken state and the healthy state looked identical from the outside.
-        self._strip_reassert_log = {}
         # _stage_lighting_process_count()'s own docstring called it "cheap enough to check every
         # /state poll since /proc is small on this router" — measured live 2026-08-29 as false,
         # the same category of mistake as "iwinfo is local/free": listing /proc and opening every
@@ -10336,30 +10329,6 @@ class SceneEngine:
     def _strip_worker_rearm(self, ip):
         self._worker_send_all({"rearm": [ip]})
 
-    def _strip_reassert(self, ip):
-        """Re-assert a strip's razer-ON bit, from whichever process actually owns the wire.
-
-        The defensive re-assertion for a strip that can silently leave streaming mode. This is the
-        same rule _strips_razer_exit exists to enforce -- anything that touches a strip's physical
-        razer state has to go through the streaming side -- and until 2026-09-16 this one path
-        broke it: _strip_watchdog_loop called self.strips._send_razer() directly, on the ENGINE's
-        socket, while a worker owned the wire.
-
-        The packet still reached the strip, so the protection "worked". What did not happen was the
-        repaint. The worker's frame() dedupes an unchanged frame for up to KEEPALIVE_S (1.0s), and
-        it had no idea a re-assertion had occurred, so a firmware re-init that momentarily blanked
-        the strip was left standing until the next genuinely changed frame -- a sharp blink on a
-        moving scene, up to a second of darkness on a still one. That is the reported
-        "flickers dark every 10 seconds or so" on the HomeNet strip. StripDriver.reassert drops
-        the dedupe caches so the very next flush tick repaints; routing it here is what lets the
-        right process do that."""
-        if ip is None:
-            return
-        if self._strip_bus is not None:
-            self._worker_send_all({"reassert": [ip]})
-        else:
-            self.strips.reassert(ip)
-
     def _armed_strip_ips(self):
         """The strips this rig is currently streaming — whichever process is doing the streaming.
 
@@ -10737,22 +10706,12 @@ class SceneEngine:
         of the miss-counter above — the only way to bound how long a SILENT drop can persist
         without a manual restart."""
         misses = {}
-        last_miss = {}      # ip -> monotonic of its most recent missed probe
-        last_ssid = None    # the bridged uplink's SSID, to notice a re-association
+        bridge_razer_last = {}
         while not self._strip_watch_stop.is_set():
             _loop_cpu("stripwatch")
             self._strip_watch_stop.wait(self.STRIP_WATCH_S)
             try:
                 now = time.monotonic()
-                # Did the bridged uplink re-associate since the last tick? Every bridged strip
-                # rides this one link, and a re-association is the closest thing to a visible
-                # version of the blip suspected of knocking the strip out of streaming mode. The
-                # SSID is the honest field to watch: signal/quality jitter constantly and would
-                # make this fire like the blind timer it replaces. None -> a name (or back) counts,
-                # which also covers the link dropping entirely and returning.
-                _ssid = (self._cached_uplink or {}).get("ssid")
-                uplink_changed = (_ssid != last_ssid)
-                last_ssid = _ssid
                 bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
                 # Refresh _strip_flush_loop's bridge-ip cache here (this loop already pays the
                 # load_settings() disk read every STRIP_WATCH_S) so the 40Hz flush loop never
@@ -10780,45 +10739,16 @@ class SceneEngine:
                             _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes")
                             self.strips.rearm(ip)
                             self._strip_worker_rearm(ip)
-                            # A full re-arm already re-sent the razer-ON, so stamp the defensive
-                            # record too -- otherwise the block below immediately fires a second
-                            # re-assertion at a strip that was just re-armed this very tick.
-                            rec = self._strip_reassert_log.setdefault(ip, {"t": 0.0, "n": 0,
-                                                                          "why": ""})
-                            rec.update(t=now, n=rec["n"] + 1, why="rearm")
                         misses[ip] = 0
                     else:
                         misses[ip] = misses.get(ip, 0) + 1
-                        last_miss[ip] = now
-                    # Defensive re-assertion, bridge strips only — the only thing that can rescue
-                    # a strip which silently left streaming mode while staying perfectly
-                    # reachable. Nothing can DETECT that state (see the docstring above), so this
-                    # cannot wait for proof; what it can do is stop firing blindly.
-                    #
-                    # Until 2026-09-16 it was a flat 10s timer: every bridge strip got a razer-ON
-                    # forever, needed or not, and the user reported the HomeNet strip blinking
-                    # dark on exactly that cadence. Now it fires on evidence — a probe this strip
-                    # just missed, or the shared uplink re-associating — with a slow backstop for
-                    # the failure mode that by construction leaves no evidence at all.
-                    if any(ip.startswith(p) for p in bridge_prefixes):
-                        rec = self._strip_reassert_log.setdefault(ip, {"t": 0.0, "n": 0, "why": ""})
-                        if misses.get(ip, 0):
-                            why = "probe-miss"
-                        elif now - last_miss.get(ip, -1e9) <= StripDriver.BRIDGE_RAZER_AFTER_MISS_S:
-                            why = "recent-miss"
-                        elif uplink_changed:
-                            why = "uplink-change"
-                        elif now - rec["t"] >= StripDriver.BRIDGE_RAZER_IDLE_S:
-                            why = "idle-backstop"
-                        else:
-                            why = ""
-                        # BRIDGE_RAZER_REARM_S is a rate LIMIT here, not a schedule. Evidence
-                        # repeats — a strip missing probes misses one every STRIP_WATCH_S — and
-                        # re-asserting on every tick would be the blind timer again, only 6x
-                        # faster. One re-assertion per 10s while trouble persists is the cap.
-                        if why and now - rec["t"] >= StripDriver.BRIDGE_RAZER_REARM_S:
-                            self._strip_reassert(ip)
-                            rec.update(t=now, n=rec["n"] + 1, why=why)
+                    # Defensive re-assertion for bridge strips only (see docstring above and
+                    # StripDriver.BRIDGE_RAZER_REARM_S) — fires regardless of the miss counter,
+                    # since a silent streaming-mode exit never registers a miss at all.
+                    if any(ip.startswith(p) for p in bridge_prefixes) \
+                            and now - bridge_razer_last.get(ip, 0) >= StripDriver.BRIDGE_RAZER_REARM_S:
+                        self.strips._send_razer(ip, StripDriver.RAZER_ON_PT)
+                        bridge_razer_last[ip] = now
             except Exception:
                 pass
 
@@ -20641,17 +20571,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # two seconds easing it away". A wipe measured perfect in --sim while the
                     # real strips faded, for exactly that reason. Not used by the UI.
                     "strip_entry_s": max(0.0, engine._strip_entry_until - time.monotonic()),
-                    # Defensive razer re-assertions per strip ip: seconds since the last one, how
-                    # many have fired since boot, and WHICH trigger fired it. This used to be a
-                    # blind 10s timer whose only external evidence was the strip visibly blinking;
-                    # now that it fires on evidence, the trigger has to be visible or there is no
-                    # way to tell "correctly quiet" from "silently stopped working" -- which is
-                    # precisely how _strip_watchdog_loop went dead for a day in 2026-09.
-                    # Not used by the UI.
-                    "strip_reassert": {
-                        ip: {"ago_s": round(max(0.0, time.monotonic() - rec.get("t", 0.0)), 1),
-                             "n": rec.get("n", 0), "why": rec.get("why", "")}
-                        for ip, rec in (engine._strip_reassert_log or {}).items()},
                     "mapping": {
                         "active": engine._mapping_active,
                         "scanning": engine._mapping_scanning,

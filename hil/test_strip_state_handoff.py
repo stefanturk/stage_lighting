@@ -116,7 +116,7 @@ def _engine(tmp, n_workers=2):
 def _worker_view(eng, wid=0):
     """Fold everything the parent has sent worker `wid` through the worker's own parser."""
     cfg = {"ips": {}, "delay": {}, "bridge": set(), "disabled": {}, "suppress": set()}
-    rearm, forget, _reassert = sw.apply_msgs(cfg, eng._strip_worker_procs[wid].messages())
+    rearm, forget = sw.apply_msgs(cfg, eng._strip_worker_procs[wid].messages())
     return cfg, rearm, forget
 
 
