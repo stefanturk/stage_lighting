@@ -9430,6 +9430,9 @@ class SceneEngine:
                 and not getattr(self, "_sim_devices", False) \
                 and not (sw._SIM_IPS & set(known_skus)):
             save_settings_keys(ip_skus=known_skus, id_skus=known_id_skus)
+        # Kept to spot a strip whose segment COUNT changed under it (below) — a strip that is
+        # still a strip, so `promoted` will never see it.
+        prev_counts = dict(getattr(self, "_seg_counts", None) or {})
         self._seg_counts = counts
         self._strip_indices = strips
         self._bulb_string_indices = bulb_string_idx
@@ -9448,6 +9451,31 @@ class SceneEngine:
                 self._strip_worker_rearm(ip)
                 _diag_record("REARM", f"{ip} reclassified bulb->strip")
                 print(f"[Strips] {ip} reclassified bulb->strip — re-arming")
+            # A strip whose SEGMENT COUNT changed is armed for the wrong device. The razer
+            # packet declares len(colors), and activation is sent ONCE per arming and never
+            # mid-stream by design (a redundant razer-ON visibly re-inits some SKUs — see
+            # StripDriver.frame). So when the count moves, the firmware keeps the cell count it
+            # was woken with while we start sending frames of a different length: observed
+            # 2026-09-16 as the H619Z going unresponsive the moment its count was hand-edited
+            # in the Devices panel, with frames still leaving the Pi and the light pinging fine.
+            #
+            # This is exactly the promotion case one line up — the device we armed is not the
+            # device we are now driving — and it needs the same answer. It cannot reuse
+            # `promoted`, which only sees bulb->strip: a strip that stays a strip is in neither
+            # set. Gated on an ACTUAL change so a routine re-resolve (every scan) can't blink
+            # every strip on the rig; re-arming costs one visible re-init, which is the right
+            # price exactly once, when the number in the box moves.
+            for idx in strips:
+                ip = self.light_map[idx]
+                if ip is None or ip in promoted:
+                    continue
+                was = prev_counts.get(idx)
+                if was is None or was == counts[idx]:
+                    continue
+                self.strips.rearm(ip)
+                self._strip_worker_rearm(ip)
+                _diag_record("REARM", f"{ip} segments {was}->{counts[idx]}")
+                print(f"[Strips] {ip} segments {was} -> {counts[idx]} — re-arming")
         # Per-segment ("Strip" unchecked) devices are still multi-slot hardware (stay in
         # _strip_indices for addressing/output purposes above), but each of their segments is
         # user-placed at its own independent stage position — so scene ANIMATION should treat
