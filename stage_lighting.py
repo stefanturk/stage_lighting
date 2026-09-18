@@ -1017,6 +1017,38 @@ AUDIO_DSP_DEVICE_SNARE = "/dev/dsp1"  # optional second dongle, dedicated snare 
                                # absent, snare falls back to being derived from the kick
                                # dongle's own buffer exactly as it always has (see
                                # AudioTempo._snare_capture_loop).
+
+
+def _detect_usb_dongle_dsp_paths():
+    """Map the two mono-to-USB dongles to their OSS-compat /dev/dsp<N> nodes, in ascending ALSA
+    card-index order -- L/kick first, R/snare second, matching how they're wired.
+
+    /dev/dsp<N> corresponds 1:1 with ALSA card index N (confirmed on the Pi: /proc/asound/cards
+    and /proc/asound/oss/devices agree that each card gets exactly one dsp minor, assigned in
+    card order). AUDIO_DSP_DEVICE_KICK/SNARE assume the dongles ARE cards 0/1 -- true on the old
+    OpenWrt router, which has no onboard sound, but false on the Pi: bcm2835 Headphones and two
+    HDMI outputs claim cards 0-2 before any USB device enumerates, so the dongles land on
+    /dev/dsp3+ and the hardcoded paths silently open the Pi's own (captureless) audio outputs
+    instead -- no error, just permanently-zero levels. Skips the Ui24 itself (it never goes
+    through this path -- see _ui24_source) and anything that isn't a USB-Audio card."""
+    try:
+        with open("/proc/asound/cards") as f:
+            text = f.read()
+    except Exception:
+        return []
+    paths = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or not line[0].isdigit():
+            continue
+        try:
+            idx = int(line.split(None, 1)[0])
+        except ValueError:
+            continue
+        if "USB-Audio" not in line or "Ui24" in line:
+            continue
+        paths.append("/dev/dsp%d" % idx)
+    return paths
 AUDIO_MIC_GAIN = 8             # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
                                 # against a line-level aux source on the Sabrent adapter: the
                                 # OSS default (0, i.e. muted) hears nothing, and typical "loud mic"
@@ -2921,7 +2953,10 @@ class _AudioCaptureWorker:
             return src.kick
         if ossaudiodev is None:
             return None
-        device = self.device or AUDIO_DSP_DEVICE_KICK
+        if self.device:
+            return self.device if os.path.exists(self.device) else None
+        dongles = _detect_usb_dongle_dsp_paths()
+        device = dongles[0] if dongles else AUDIO_DSP_DEVICE_KICK
         return device if os.path.exists(device) else None
 
     def _ui24_source(self):
@@ -3050,7 +3085,10 @@ class _AudioCaptureWorker:
             return src.snare
         if ossaudiodev is None:
             return None
-        device = self.snare_device or AUDIO_DSP_DEVICE_SNARE
+        if self.snare_device:
+            return self.snare_device if os.path.exists(self.snare_device) else None
+        dongles = _detect_usb_dongle_dsp_paths()
+        device = dongles[1] if len(dongles) > 1 else AUDIO_DSP_DEVICE_SNARE
         return device if os.path.exists(device) else None
 
     def _run(self):
