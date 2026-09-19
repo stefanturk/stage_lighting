@@ -34,13 +34,29 @@ def _src(np, slots, **kw):
 
     open() is what normally installs the filter taps and per-feed tail state; these tests drive
     _process directly so they have to stand in for that much of it, and nothing else."""
+    # Every slot here defaults to filter "none" unless it says otherwise. These tests are about
+    # the THRESHOLD -- what opens a gate and what shuts it -- and they feed DC blocks, which any
+    # band filter correctly rejects entirely. Band behaviour has its own suite
+    # (hil/test_mic_filters.py); mixing the two would only mean neither is pinned.
+    slots = [dict(sl, **({} if "filter" in sl else {"filter": "none"})) for sl in slots]
     cfg = {"beat_channels": [9, 10], "beat_mode": "split", "mic_lights": slots}
     cfg.update(kw)
     src = u.Ui24Source(cfg)
     src._np = np
     src._taps = u._lowpass_taps(np)
     src._tail = {}
+    _install_mic_taps(np, src)
     return src
+
+
+def _install_mic_taps(np, src):
+    """What open() normally does for the band filters; these tests never call open()."""
+    src._vox_taps = u._bandpass_taps(np, u.VOX_BAND_HZ[0], u.VOX_BAND_HZ[1],
+                                     u.MIC_TAPS_16K, u.OUTPUT_RATE)
+    src._toms_taps = u._bandpass_taps(np, u.TOMS_BAND_HZ[0], u.TOMS_BAND_HZ[1],
+                                      u.MIC_TAPS_4K, u.MIC_RATE2)
+    src._vox_low_taps = u._lowpass_taps(np, u.MIC_TAPS_4K, u.VOX_LOW_HZ, u.MIC_RATE2)
+    src._aa2_taps = u._lowpass_taps(np, 33, u.MIC_ANTIALIAS2_HZ, u.OUTPUT_RATE)
 
 
 def _block(np, n_ch, levels):
@@ -121,10 +137,11 @@ def main():
     # would drop a light that happened to be mid-hold at the instant of the edit, which on
     # stage reads as a glitch rather than as a config change.
     gate_before = live._gates[0]
-    live.set_mic_slots([{"channel": 9, "threshold": 3000.0}] + [{"channel": None, "threshold": 50.0}] * 3)
+    live.set_mic_slots([{"channel": 9, "threshold": 3000.0, "filter": "none"}]
+                       + [{"channel": None, "threshold": 50.0, "filter": "none"}] * 3)
     check("the gate object survives the edit", live._gates[0] is gate_before)
     check("the new channel and threshold are in place",
-          live.mic_slots[0] == {"channel": 9, "threshold": 3000.0})
+          live.mic_slots[0] == {"channel": 9, "threshold": 3000.0, "filter": "none"})
     # The surviving gate carries its OPEN state across the edit on purpose -- replacing it would
     # drop a lit light at the instant of a config change, which on stage reads as a glitch. What
     # it must not carry is the old channel's ability to keep it open.
@@ -192,7 +209,8 @@ def main():
     # -- see hil/test_mic_light.py. Everything the operator actually set is carried across
     # untouched.
     check("a file already on the new shape keeps everything it set",
-          kept == [{"channel": 9, "threshold": 3000.0, "lights": [1], "enabled": True}],
+          kept == [{"channel": 9, "threshold": 3000.0, "lights": [1], "enabled": True,
+                    "filter": "vox"}],
           "%s" % kept)
 
     print("the engine inverts slots to a per-device lookup the render path can use")

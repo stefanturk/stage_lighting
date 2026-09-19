@@ -309,8 +309,13 @@ def server_checks():
 
     print("it round-trips through the settings file shape unchanged")
     migrated = sl._migrate_mic_lights({"mic_lights": posted})
+    # Migration ADDS one key the posted shape has not got: the band filter, defaulted. That is
+    # deliberate and is what makes filtering arrive on every slot already on the rig.
     check("_migrate_mic_lights preserves all three, lights and thresholds included",
-          migrated == posted, "%s" % (migrated,))
+          [{k: v for k, v in m.items() if k != "filter"} for m in migrated] == posted,
+          "%s" % (migrated,))
+    check("...and defaults the band filter it did not have",
+          [m["filter"] for m in migrated] == ["vox"] * 3)
     check("...including the empty light list", migrated[0]["lights"] == [])
 
     print("every slot the server accepts is a slot the capture child can fire")

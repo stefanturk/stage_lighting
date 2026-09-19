@@ -191,9 +191,14 @@ def main():
     check("exactly MIC_SLOTS slots exist regardless of how many were configured",
           len(src.mic_slots) == u.MIC_SLOTS, "%d slots" % len(src.mic_slots))
     check("a configured slot keeps its own channel and threshold",
-          src.mic_slots[0] == {"channel": 7, "threshold": 3000.0})
+          src.mic_slots[0] == {"channel": 7, "threshold": 3000.0, "filter": "vox"})
     check("a slot given a channel but no threshold gets the default",
-          src.mic_slots[1] == {"channel": 21, "threshold": u.DEFAULT_MIC_THRESHOLD})
+          src.mic_slots[1] == {"channel": 21, "threshold": u.DEFAULT_MIC_THRESHOLD,
+                               "filter": "vox"})
+    # A slot with no "filter" key is every settings file written before band filters existed.
+    # It must come up on the DEFAULT band, not unfiltered -- see _mic_filter in stage_lighting.
+    check("a slot written before filters existed comes up on the default band",
+          src.mic_slots[0]["filter"] == u.DEFAULT_MIC_FILTER == "vox")
     check("an unconfigured slot has no channel at all",
           src.mic_slots[3]["channel"] is None)
     # THE DEFAULT THAT HAS COST TWO SESSIONS, in both directions. It was 5000/6400 when the desk

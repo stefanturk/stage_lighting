@@ -1738,6 +1738,20 @@
       background: #1a1a1a; border: 1px solid #333; color: #888; border-radius: 6px;
       padding: 6px 12px; font-size: 11px; cursor: pointer;
     }
+    /* The band filter picker. Three segments of one control rather than three loose buttons,
+       because they are mutually exclusive and one of them is always on — a row of independent
+       buttons reads as "any combination", which this is not. */
+    .mic-filter-row { display: flex; gap: 8px; align-items: center; margin: 0 0 10px; }
+    .mic-filter-row > span { font-size: 11px; color: #888; }
+    .mic-filter { display: flex; border: 1px solid #333; border-radius: 6px; overflow: hidden; }
+    .mic-filter button {
+      background: #1a1a1a; border: 0; border-right: 1px solid #333; color: #888;
+      padding: 6px 12px; font-size: 11px; cursor: pointer;
+    }
+    .mic-filter button:last-child { border-right: 0; }
+    .mic-filter button.on { background: #2a2312; color: #e0a944; }
+    .mic-filter button:disabled { opacity: 0.45; cursor: default; }
+    .mic-filter-hint { font-size: 10px; color: #666; margin: -4px 0 10px; }
     .inputs-assign { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
     .inputs-assign label { font-size: 11px; color: #888; display: flex; gap: 5px; align-items: center; }
     .inputs-assign select {
@@ -2380,6 +2394,21 @@
                    oninput="onMicThreshInput()" onchange="applyMicSlots()">
             <!-- Directly under the slider, on request 2026-09-13: these two act on the channel
                  the slider is tuning, and they used to sit below the whole light picker. -->
+            <!-- Which band this input is listened to on. The threshold below is measured
+                 AFTER this, so changing it changes what the bar reads — that is why it sits
+                 above the actions and right under the slider it affects. -->
+            <div class="mic-filter-row">
+              <span>Listen for</span>
+              <div class="mic-filter" id="mic-filter">
+                <button id="mic-filter-vox" onclick="setMicFilter('vox')"
+                        title="300-1500 Hz, the band where a voice beats the bleed">Voice</button>
+                <button id="mic-filter-toms" onclick="setMicFilter('toms')"
+                        title="80-400 Hz, for toms and other low drums">Toms</button>
+                <button id="mic-filter-none" onclick="setMicFilter('none')"
+                        title="No filtering — reacts to whatever is loudest on this channel">All</button>
+              </div>
+            </div>
+            <p class="mic-filter-hint" id="mic-filter-hint"></p>
             <div class="mic-detail-actions">
               <!-- Switching a slot OFF keeps its mapping and its threshold exactly as they are;
                    it just stops owning any lights. That is the "this band has no second singer
@@ -3448,6 +3477,7 @@
     }
     if (data.mic_level_raw !== undefined) {
       micLevelRaw = data.mic_level_raw ?? micLevelRaw;
+      micLiveRaw = data.mic_live_raw ?? micLiveRaw;
       micThreshold = data.mic_threshold ?? micThreshold;
       micEnv = data.mic_env ?? micEnv;
       micArmed = data.mic_armed ?? micArmed;
@@ -4074,6 +4104,9 @@
   let audioLevelRaw = 0, audioGate = 1000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
   let micLevelRaw = [], micThreshold = [], micEnv = [], micSlots = [], micHeld = [];
+  // Post-filter, short peak-held — the number the gate actually decides on. Separate from
+  // micLevelRaw on purpose; see the mic_live_raw comment in stage_lighting.py.
+  let micLiveRaw = [];
   let micLightEnabled = true, micArmed = false, micLit = false;
   let channelLevels = [], beatChannels = [];
   // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
@@ -5341,11 +5374,11 @@
     if (slot >= 0) return slot;
     const free = _micFreeSlotIndex();
     if (free >= 0) {
-      micSlots[free] = { channel: _micSel, threshold: _micDefaultThreshold(), lights: [], enabled: true };
+      micSlots[free] = { channel: _micSel, threshold: _micDefaultThreshold(), lights: [], enabled: true, filter: 'vox' };
       return free;
     }
     if (micSlots.length >= MIC_SLOTS) { _micNote(`all ${MIC_SLOTS} mic slots are in use`); return -1; }
-    micSlots.push({ channel: _micSel, threshold: _micDefaultThreshold(), lights: [], enabled: true });
+    micSlots.push({ channel: _micSel, threshold: _micDefaultThreshold(), lights: [], enabled: true, filter: 'vox' });
     return micSlots.length - 1;
   }
 
@@ -5379,8 +5412,34 @@
     en.textContent = armed ? 'Enabled' : 'Disabled';
     en.classList.toggle('off', !armed);
     en.disabled = !_micCanEdit();
+    _renderMicFilter(slot >= 0 ? (micSlots[slot].filter || 'vox') : 'vox');
     _renderMicStage();
     _updateMicTune();
+  }
+
+  const MIC_FILTER_HINTS = {
+    vox: 'Only 300–1500 Hz, and only when that is more than the low end could be leaking. Kick and bass will not open it.',
+    toms: 'Only 80–400 Hz. Cymbals and voices will not open it.',
+    none: 'Reacts to whatever is loudest on this channel, bleed included.',
+  };
+
+  function _renderMicFilter(cur) {
+    for (const f of ['vox', 'toms', 'none']) {
+      const b = document.getElementById(`mic-filter-${f}`);
+      if (!b) continue;
+      b.classList.toggle('on', f === cur);
+      b.disabled = !_micCanEdit();
+    }
+    const hint = document.getElementById('mic-filter-hint');
+    if (hint) hint.textContent = MIC_FILTER_HINTS[cur] || '';
+  }
+
+  async function setMicFilter(f) {
+    const slot = _ensureMicSlot();
+    if (slot < 0) return;
+    micSlots[slot].filter = f;
+    _renderMicDetail();                        // optimistic: the tap must feel instant
+    await applyMicSlots();
   }
 
   async function toggleMicSlotEnabled() {
@@ -5395,9 +5454,16 @@
   function _updateMicTune() {
     if (_micSel === null) return;
     const slot = _micSlotForChannel(_micSel);
-    // Read the LIVE channel meter, not the slot's peak-held one: tuning wants what is arriving
-    // now, and a 3s peak hold makes the bar lag every adjustment by three seconds.
-    const raw = channelLevels[_micSel - 1] || 0;
+    // Read the slot's POST-FILTER live level, not the raw channel meter. Both halves matter:
+    //   - live, not micLevelRaw: that one is peak-held for 3s, which makes the bar lag every
+    //     slider drag by three seconds.
+    //   - filtered, not channelLevels: the gate decides on the filtered number now, and tuning
+    //     a threshold against a bar that is not what decides is a failure this rig has already
+    //     had once (see the peak-hold comment in ui24_audio._process) — it fails silently, as
+    //     a slider that never lands on a value that works.
+    // With no slot yet there is nothing filtering this channel, so the raw meter IS the honest
+    // number, and it is what the "sing and watch which bar moves" step is looking at anyway.
+    const raw = (slot >= 0 ? micLiveRaw[slot] : channelLevels[_micSel - 1]) || 0;
     const thresh = slot >= 0 ? micSlots[slot].threshold : _micDefaultThreshold();
     const fill = document.getElementById('mic-tune-fill');
     const tick = document.getElementById('mic-tune-tick');

@@ -51,6 +51,93 @@ def _lowpass_taps(np, ntaps=33, cutoff_hz=7200.0, rate=CAPTURE_RATE):
     return (h / h.sum()).astype("float32")
 
 
+# -- mic-light input filters ------------------------------------------------------------------
+#
+# WHY. A mic light fires on the peak of one desk channel. Unfiltered, that peak is whatever is
+# loudest on stage -- on a vocal mic that is very often the kick drum, not the singer. Giving
+# each slot a band tells the gate WHICH instrument it is aimed at.
+#
+# WHERE THE FILTERING HAPPENS. On the DECIMATED (16kHz) stream, not the raw 48kHz one. Both
+# bands sit far below the 8kHz Nyquist of that stream, and it is ~9x cheaper: a third of the
+# samples, and a third of the taps for the same sharpness. The low band and the toms band go
+# through a SECOND decimation to 4kHz for the same reason -- a 250Hz corner needs an
+# impractically long filter at 16kHz (transition width is ~3.3/ntaps of the sample rate), and
+# a perfectly ordinary one at 4kHz.
+
+VOX_BAND_HZ = (300.0, 1500.0)
+# 300-1500 is where voice-to-bleed is BEST, which is not the same as where voice is loudest or
+# most intelligible. It holds the first formant (the power peak of a sung vowel), sits above
+# kick/bass/floor-tom fundamentals, and below snare crack and hi-hat -- and those cymbals are
+# usually closer to the vocal mic than the singer's own low end is. A narrower 750-1500 was
+# considered and rejected: it throws away the loudest octave of the voice to reject bleed that
+# mostly lives below 300 anyway. Proximity effect does boost the voice under 250Hz, but that is
+# also the most VARIABLE region (it vanishes the moment the singer backs off the mic), so the
+# trigger must not depend on it.
+
+VOX_LOW_HZ = 200.0
+# The low-band measurement for the leak test below: everything under 200Hz, flat. Deliberately
+# a low-pass rather than a band-pass -- the question is "how big is the thump", and a band-pass
+# with a soft bottom edge would answer it differently for a 60Hz kick than for a 150Hz tom.
+#
+# 200 and not 250, because the low band is only useful where the vox filter's rejection is
+# genuinely deep. Measured through these exact taps, vox passes 60Hz at 1/400, 150Hz at 1/480
+# and 200Hz at 1/160 -- but 250Hz at only 1/8, which is not leakage any more, it is the filter
+# skirt. Content up around 250Hz (a rack tom, a snare's body) therefore CAN open a vox gate;
+# that is the honest cost of a 300Hz lower edge, and it is why this is a bleed filter and not a
+# voice detector.
+
+VOX_LOW_LEAK_RATIO = 0.03
+# The leak test, and the part most easily got backwards. It is NOT "the voice must be louder
+# than the drums" -- a cardioid mic is nearly omnidirectional at low frequencies, so a vocal mic
+# hears plenty of kick, and that rule would shut the light every time the drummer hit one.
+#
+# What it actually asks is: is the vocal-band reading MORE than the low band could have leaked?
+# A band-pass is a door with a gap under it. A big enough thump seeps a little energy through
+# even after filtering, and on a sensitive threshold that seepage alone can trip the gate. So:
+# open only if vox_peak >= VOX_LOW_LEAK_RATIO * low_peak.
+#
+# DERIVED, NOT TUNED BY TASTE: it is the vox band-pass's worst-case stopband leakage (~1/100 at
+# 60Hz) with ~3x margin. The right value MOVES if the taps or the band edges move, so
+# hil/test_mic_filters.py measures the actual leak through these taps and asserts this constant
+# still clears it -- change the filter and that test fails, instead of the rig going quietly
+# deaf mid-song.
+
+TOMS_BAND_HZ = (80.0, 400.0)
+# Wider and lower than vox, and with NO leak test -- toms ARE the low band, so there is nothing
+# to compare them against.
+
+MIC_FILTERS = ("vox", "toms", "none")
+DEFAULT_MIC_FILTER = "vox"
+
+MIC_DECIM2 = 4                       # 16kHz -> 4kHz, for the low and toms bands
+MIC_RATE2 = OUTPUT_RATE // MIC_DECIM2
+MIC_ANTIALIAS2_HZ = 1600.0           # before that second decimation
+MIC_TAPS_16K = 255                   # ~207Hz transition at 16kHz. 127 was tried first and is
+                                     # not enough: it leaves 200Hz only 17dB down, inside the vox
+                                     # skirt rather than in its stopband
+MIC_TAPS_4K = 127                    # ~104Hz transition at 4kHz
+
+
+def _bandpass_taps(np, lo_hz, hi_hz, ntaps, rate):
+    """Windowed-sinc band-pass: the difference of two low-pass sincs, Hamming-windowed.
+
+    Same construction as _lowpass_taps, with one difference that matters: a band-pass's taps
+    sum to ~0, so normalising by sum() (as the low-pass does) is meaningless here. Normalise by
+    the measured gain at the band's geometric centre instead, so a tone in the passband comes
+    out at the amplitude it went in at -- the gate's threshold is in raw int16 units and must
+    keep meaning the same thing.
+    """
+    n = np.arange(ntaps) - (ntaps - 1) / 2.0
+    fl, fh = lo_hz / rate, hi_hz / rate
+    h = (2.0 * fh * np.sinc(2.0 * fh * n)) - (2.0 * fl * np.sinc(2.0 * fl * n))
+    h *= np.hamming(ntaps)
+    fc = (lo_hz * hi_hz) ** 0.5 / rate
+    gain = abs(np.sum(h * np.exp(-2j * np.pi * fc * n)))
+    if gain > 0:
+        h = h / gain
+    return h.astype("float32")
+
+
 class _Consumer:
     """One beat-detection feed, shaped exactly like an ossaudiodev handle.
 
@@ -177,7 +264,14 @@ class _MicGate:
         self._gate = False
         self._raw_t = 0.0
 
-    def update(self, peak_raw, now, open_raw):
+    def update(self, peak_raw, now, open_raw, allow=True):
+        """`allow` is the band filter's veto (see MIC_FILTERS in this module).
+
+        Defaults True so every caller that does not filter -- the --sim desk, the HIL gate
+        tests -- is untouched. When it is False the gate is forced shut, but level_raw is still
+        updated from peak_raw, because the meter's job is to report what arrived, not what the
+        gate decided about it. A meter that went quiet whenever the veto fired would make the
+        threshold slider impossible to tune."""
         self.open_raw = open_raw
         # Peak-hold for the meter, same 3s idea the UI uses: a glance while playing should show
         # the loudest recent hit, not whichever instant it happened to sample.
@@ -185,7 +279,13 @@ class _MicGate:
             self.level_raw = peak_raw
             self._raw_t = now
 
-        if open_raw <= 0:
+        if not allow:
+            # Rejected by the band filter: whatever this is, it is not the instrument this slot
+            # is aimed at. Shut, and shut immediately -- no hysteresis, because hysteresis
+            # exists to stop a signal ON the threshold from chattering, not to keep a light lit
+            # on bleed.
+            self._gate = False
+        elif open_raw <= 0:
             # No threshold means no slot -- an unassigned or cleared slot must not stay latched
             # open at whatever it last reached. Neither branch below can reopen OR close it once
             # open_raw is 0, so this case has to be stated outright.
@@ -239,8 +339,15 @@ def _parse_mic_slots(cfg):
         if not isinstance(d, dict):
             d = {}
         ch = d.get("channel")
+        # An unknown filter name falls back to the DEFAULT rather than to "none". A typo in
+        # settings.json must not silently turn the filtering off -- that failure would present
+        # as "the mic light fires on the drums again", with nothing anywhere saying why.
+        filt = d.get("filter", DEFAULT_MIC_FILTER)
+        if filt not in MIC_FILTERS:
+            filt = DEFAULT_MIC_FILTER
         out.append({"channel": int(ch) if ch is not None else None,
-                    "threshold": float(d.get("threshold", DEFAULT_MIC_THRESHOLD))})
+                    "threshold": float(d.get("threshold", DEFAULT_MIC_THRESHOLD)),
+                    "filter": filt})
     return out
 
 
@@ -258,6 +365,12 @@ class Ui24Source:
         self._gates = [_MicGate() for _ in range(MIC_SLOTS)]
         self.mic = [0.0] * MIC_SLOTS
         self.mic_raw = [0.0] * MIC_SLOTS
+        # The FILTERED live level per slot, peak-held over LEVEL_HOLD_S like channel_levels --
+        # not over 3s like mic_raw. This is what the threshold slider has to be drawn against
+        # once filtering exists: channel_levels is the raw channel and mic_raw lags a drag by
+        # three seconds, so neither of them tells the truth about what the gate is deciding on.
+        self.mic_live = [0.0] * MIC_SLOTS
+        self._mic_live_t = 0.0
         # Set by the capture worker to publish into shared memory; left None when this source is
         # driven standalone (the tuning harness), so the module stays usable without the engine.
         self.on_mic = None
@@ -276,6 +389,10 @@ class Ui24Source:
         self._np = None
         self._taps = None
         self._tail = None
+        self._vox_taps = None
+        self._vox_low_taps = None
+        self._toms_taps = None
+        self._aa2_taps = None
         self._lock = threading.Lock()   # guards self.mic_slots against a live re-config
 
     def set_mic_slots(self, slots):
@@ -304,6 +421,14 @@ class Ui24Source:
         self._n_channels = info["max_input_channels"]
         self.channel_levels = [0.0] * self._n_channels
         self._taps = _lowpass_taps(np)
+        # Built once per source, not per block. All four run on already-decimated audio: the
+        # vox band at 16kHz, and the low/toms bands at 4kHz behind _aa2_taps.
+        self._vox_taps = _bandpass_taps(np, VOX_BAND_HZ[0], VOX_BAND_HZ[1],
+                                        MIC_TAPS_16K, OUTPUT_RATE)
+        self._toms_taps = _bandpass_taps(np, TOMS_BAND_HZ[0], TOMS_BAND_HZ[1],
+                                         MIC_TAPS_4K, MIC_RATE2)
+        self._vox_low_taps = _lowpass_taps(np, MIC_TAPS_4K, VOX_LOW_HZ, MIC_RATE2)
+        self._aa2_taps = _lowpass_taps(np, 33, MIC_ANTIALIAS2_HZ, OUTPUT_RATE)
         # Filter state per decimated feed, so block boundaries do not produce a click that the
         # onset detector would happily report as a drum hit.
         self._tail = {}
@@ -353,6 +478,40 @@ class Ui24Source:
         filtered = np.convolve(padded, self._taps, mode="valid")
         self._tail[key] = padded[-(len(self._taps) - 1):]
         return filtered[::DECIM]
+
+    def _decimate2(self, key, mono16k):
+        """16kHz -> 4kHz, same shape as _decimate: anti-alias, keep every MIC_DECIM2'th sample.
+
+        The anti-alias corner (1.6kHz) is above the 2kHz Nyquist's worth of transition room, so
+        a little of the 2.0-2.4kHz band does fold down -- deliberately ignored, because it folds
+        to 1.6-2.0kHz, which both consumers of this stream (the 200Hz low-pass and the 80-400Hz
+        toms band) reject by more than 60dB anyway."""
+        np = self._np
+        ntap = len(self._aa2_taps)
+        tail = self._tail.get(key)
+        if tail is None:
+            tail = np.zeros(ntap - 1, dtype="float32")
+        padded = np.concatenate((tail, mono16k))
+        filtered = np.convolve(padded, self._aa2_taps, mode="valid")
+        self._tail[key] = padded[-(ntap - 1):]
+        return filtered[::MIC_DECIM2]
+
+    def _fir(self, key, mono, taps):
+        """One FIR, carrying its state across blocks.
+
+        The state is the whole point. Without it every 8ms block starts from silence, and the
+        filter's own ramp-up at the seam is a step edge -- which a peak detector reports as a
+        hit, 125 times a second, forever. Same self._tail pattern _decimate uses, keyed by
+        name so two slots watching one channel cannot stamp on each other."""
+        np = self._np
+        ntap = len(taps)
+        tail = self._tail.get(key)
+        if tail is None:
+            tail = np.zeros(ntap - 1, dtype="float32")
+        padded = np.concatenate((tail, mono))
+        out = np.convolve(padded, taps, mode="valid")
+        self._tail[key] = padded[-(ntap - 1):]
+        return out
 
     def _run(self):
         np = self._np
@@ -404,25 +563,63 @@ class Ui24Source:
         if self.on_levels is not None:
             self.on_levels(self.channel_levels)
 
-        # Mic lights first: this is the latency-critical half, and it is cheap -- one peak
-        # per assigned channel off the raw block, no filtering and no decimation. A presence
-        # gate needs to know "is this input live", which peak answers immediately; fidelity
-        # buys it nothing.
+        # Mic lights first: this is the latency-critical half. A presence gate needs to know "is
+        # this input live", which a peak answers immediately; fidelity buys it nothing.
+        #
+        # Each slot's "filter" decides how that peak is taken (see MIC_FILTERS above):
+        #   "none" -- the raw full-band peak, exactly as this loop worked before filters
+        #             existed. No decimation, no convolution, no cost.
+        #   "vox"  -- the 300-1500Hz peak, vetoed when it is small enough to be nothing but the
+        #             low band leaking through the filter skirt.
+        #   "toms" -- the 80-400Hz peak, no veto.
+        # The decimated streams are cached PER CHANNEL for the block, so two slots watching one
+        # channel pay for the decimation once -- and, more importantly, so the filter state
+        # kept in self._tail advances exactly once per block per channel rather than twice.
         slots = self.mic_slots        # one read; set_mic_slots swaps the list rather than
                                       # mutating it, so this cannot tear mid-loop
+        dt_live = now - self._mic_live_t
+        k_live = 0.0 if dt_live >= LEVEL_HOLD_S else (1.0 - max(0.0, dt_live) / LEVEL_HOLD_S)
+        self._mic_live_t = now
+        dec16, dec4 = {}, {}
         for i, slot in enumerate(slots):
             ch = slot["channel"]
+            allow = True
             if ch is None or ch > n_ch:
                 # Unassigned, or pointed past what this stream actually offers. Feed the gate
                 # silence rather than skipping it, so a gate that was open shuts instead of
                 # staying stuck on at whatever it last reached.
-                self.mic[i] = self._gates[i].update(0.0, now, slot["threshold"])
+                peak_raw = 0.0
             else:
-                peak_raw = float(np.abs(data[:, ch - 1]).max()) * 32767.0
-                self.mic[i] = self._gates[i].update(peak_raw, now, slot["threshold"])
+                filt = slot["filter"]
+                if filt == "none":
+                    peak_raw = float(np.abs(data[:, ch - 1]).max()) * 32767.0
+                else:
+                    d16 = dec16.get(ch)
+                    if d16 is None:
+                        d16 = dec16[ch] = self._decimate("mic_ch%d" % ch, data[:, ch - 1])
+                    if filt == "toms":
+                        d4 = dec4.get(ch)
+                        if d4 is None:
+                            d4 = dec4[ch] = self._decimate2("mic_d4_%d" % ch, d16)
+                        band = self._fir("mic_toms%d" % ch, d4, self._toms_taps)
+                        peak_raw = float(np.abs(band).max()) * 32767.0
+                    else:
+                        band = self._fir("mic_vox%d" % ch, d16, self._vox_taps)
+                        peak_raw = float(np.abs(band).max()) * 32767.0
+                        d4 = dec4.get(ch)
+                        if d4 is None:
+                            d4 = dec4[ch] = self._decimate2("mic_d4_%d" % ch, d16)
+                        lo = self._fir("mic_low%d" % ch, d4, self._vox_low_taps)
+                        low_raw = float(np.abs(lo).max()) * 32767.0
+                        allow = peak_raw >= VOX_LOW_LEAK_RATIO * low_raw
+            self.mic[i] = self._gates[i].update(peak_raw, now, slot["threshold"], allow)
             self.mic_raw[i] = self._gates[i].level_raw
+            # Bleed-off peak hold, the same shape channel_levels uses, so the tune bar behaves
+            # exactly as it does today -- just on the filtered number the gate actually saw.
+            self.mic_live[i] = (peak_raw if peak_raw >= self.mic_live[i]
+                                else self.mic_live[i] * k_live)
         if self.on_mic is not None:
-            self.on_mic(self.mic, self.mic_raw, [s["threshold"] for s in slots])
+            self.on_mic(self.mic, self.mic_raw, [s["threshold"] for s in slots], self.mic_live)
 
         if self.beat_mode == "split" and len(self.beat_channels) >= 2:
             feeds = (("kick", self.kick, data[:, self.beat_channels[0] - 1]),

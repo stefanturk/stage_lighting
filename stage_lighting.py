@@ -2118,6 +2118,16 @@ class _AudioShared(ctypes.Structure):
         # tick too. A meter you cannot compare against the others is a meter you cannot read.
         ("mic_level_raw", ctypes.c_double * 8),
         ("mic_threshold", ctypes.c_double * 8),
+        # The same peak AFTER that slot's band filter, held for only ~0.4s instead of
+        # mic_level_raw's 3s. Two separate numbers on purpose: the main page's mic meters want
+        # the slow one (a glance mid-song should show the loudest recent hit), and the threshold
+        # slider wants the fast one (a 3s hold makes every drag lag by three seconds). Before
+        # filtering existed the slider borrowed channel_levels for that -- which is now the
+        # WRONG number, because it is the unfiltered channel and the gate no longer decides on
+        # it. Tuning against a bar that is not what decides is a documented failure on this rig
+        # (see the peak-hold comment in ui24_audio._process), and it fails silently, as a
+        # slider that does nothing sensible.
+        ("mic_live_raw", ctypes.c_double * 8),
         # Live peak of EVERY input channel the desk stream offers, regardless of assignment --
         # what the config panels draw as a meter beside each channel, so choosing the right one
         # is "watch which bar moves" instead of trial and error against a running show. Fixed at
@@ -2292,6 +2302,12 @@ class AudioTempoDetector:
         return [float(v) for v in self.shared.mic_threshold]
 
     @property
+    def mic_live_raw(self):
+        """Post-filter peak per slot, short-held -- what the threshold slider is drawn against.
+        Equals the raw peak for a slot whose filter is "none"."""
+        return [float(v) for v in self.shared.mic_live_raw]
+
+    @property
     def channel_levels(self):
         """Live peak of every input channel the desk offers, in the same raw 0..32767 units as
         kick_level_raw. Empty with no multichannel source, and trimmed to the channel count the
@@ -2354,6 +2370,7 @@ class AudioTempoDetector:
             self.shared.mic_env[i] = 0.0
             self.shared.mic_level_raw[i] = 0.0
             self.shared.mic_threshold[i] = 0.0
+            self.shared.mic_live_raw[i] = 0.0
         return {"sim_desk": False}
 
     def sim_desk_set(self, channel, level):
@@ -2421,6 +2438,11 @@ class AudioTempoDetector:
             self.shared.mic_env[slot] = g.value
             self.shared.mic_level_raw[slot] = g.level_raw
             self.shared.mic_threshold[slot] = thresh
+            # The sim has no band filter -- it injects a level, not a waveform -- so the live
+            # number is the injected peak itself. Publishing it anyway matters: the threshold
+            # slider reads mic_live_raw now, and a sim that left it at zero would make the
+            # slider untestable without a desk, which is the whole point of --sim.
+            self.shared.mic_live_raw[slot] = peak
 
     @property
     def kick_level_raw(self):
@@ -2606,7 +2628,12 @@ class AudioTempoDetector:
         the config on disk still wins at restart."""
         try:
             self.cmd_q.put_nowait(("mic_cfg", [
-                {"channel": s.get("channel"), "threshold": float(s.get("threshold", 50.0))}
+                {"channel": s.get("channel"), "threshold": float(s.get("threshold", 50.0)),
+                 # Carried here as well as into settings.json. Dropping it here would fail in
+                 # the nastiest possible way: correct after a restart, silently ignored
+                 # mid-show, so changing a slot's filter would appear to do nothing until the
+                 # next reboot made it retroactively true.
+                 "filter": s.get("filter", ui24_audio.DEFAULT_MIC_FILTER)}
                 for s in (slots or [])]))
             return True
         except Exception:
@@ -3022,13 +3049,15 @@ class _AudioCaptureWorker:
             return None
         shared = self.shared
 
-        def _publish(values, raws, thresholds):
+        def _publish(values, raws, thresholds, lives=None):
             for i, v in enumerate(values[:8]):
                 shared.mic_env[i] = float(v)
             for i, v in enumerate(raws[:8]):
                 shared.mic_level_raw[i] = float(v)
             for i, v in enumerate(thresholds[:8]):
                 shared.mic_threshold[i] = float(v)
+            for i, v in enumerate((lives or raws)[:8]):
+                shared.mic_live_raw[i] = float(v)
 
         def _publish_levels(levels):
             n = min(len(levels), 32)
@@ -7491,6 +7520,19 @@ def _hsv_lerp_rgb(c1, c2, frac):
     return r * 255, g * 255, b * 255
 
 
+def _mic_filter(value):
+    """One place that decides what a slot's band filter is, used by all four of the code paths
+    that rebuild a mic-slot dict (migration, set_mic_lights, POST /mic_lights, set_mic_slots).
+
+    Anything unrecognised -- missing, misspelt, null, a stale value from an older UI -- becomes
+    the DEFAULT, never "none". A typo must not silently switch the filtering off: that failure
+    presents only as "the mic light started firing on the drums again", with nothing logged and
+    nothing visibly wrong in the config."""
+    if value in ui24_audio.MIC_FILTERS:
+        return value
+    return ui24_audio.DEFAULT_MIC_FILTER
+
+
 def _migrate_mic_lights(ui24):
     """settings.ui24 -> the mic_lights slot list, converting an older file on the way.
 
@@ -7514,7 +7556,13 @@ def _migrate_mic_lights(ui24):
                  "lights": [int(d) for d in (sl.get("lights") or [])],
                  # Missing means ON -- see set_mic_lights. Every file written before the
                  # per-slot switch existed is in that shape.
-                 "enabled": bool(sl.get("enabled", True))}
+                 "enabled": bool(sl.get("enabled", True)),
+                 # Missing means the default band filter (vox), including for the slots already
+                 # tuned on the live rig. Those thresholds were measured UNFILTERED and will
+                 # read lower once a band is applied, so they need one pass of re-tuning by ear
+                 # -- accepted deliberately when this was chosen, because the alternative is a
+                 # feature that is off everywhere nobody thought to switch it on.
+                 "filter": _mic_filter(sl.get("filter"))}
                 for sl in slots][:ui24_audio.MIC_SLOTS]
     out = []
     vox_lights = ui24.get("vox_lights") or {}
@@ -14771,7 +14819,8 @@ class SceneEngine:
             lights = [int(d) for d in (sl.get("lights") or [])]
             enabled = bool(sl.get("enabled", True))
             cfg.append({"channel": int(ch) if ch is not None else None,
-                        "threshold": thresh, "lights": lights, "enabled": enabled})
+                        "threshold": thresh, "lights": lights, "enabled": enabled,
+                        "filter": _mic_filter(sl.get("filter"))})
             if not enabled:
                 continue
             for d in lights:
@@ -20578,6 +20627,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "mic_env": [round(v, 3) for v in engine.audio_tempo.mic_env],
                     "mic_level_raw": [int(v) for v in engine.audio_tempo.mic_level_raw],
                     "mic_threshold": [int(v) for v in engine.audio_tempo.mic_threshold],
+                    # Post-filter, short-held: what the threshold slider draws against. The
+                    # unfiltered channel_levels below is still right for a channel with no slot.
+                    "mic_live_raw": [int(v) for v in engine.audio_tempo.mic_live_raw],
                     "mic_lights": {str(k): v for k, v in engine._mic_lights.items()},
                     "mic_lights_cfg": engine._mic_lights_cfg,
                     "mic_light_enabled": engine.mic_light_enabled,
@@ -21152,7 +21204,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                               "threshold": float(sl.get("threshold",
                                                         ui24_audio.DEFAULT_MIC_THRESHOLD)),
                               "lights": [int(d) for d in (sl.get("lights") or [])],
-                              "enabled": bool(sl.get("enabled", True))}
+                              "enabled": bool(sl.get("enabled", True)),
+                              "filter": _mic_filter(sl.get("filter"))}
                              for sl in (body.get("slots") or [])][:ui24_audio.MIC_SLOTS]
                     _cfg["mic_lights"] = slots
                     engine.set_mic_lights(slots)
@@ -21161,7 +21214,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # process -- so a re-aimed mic or a moved threshold takes effect the instant
                     # it is set, mid-show, with no restart.
                     _mic_live = engine.audio_tempo.set_mic_slots(
-                        [{"channel": sl["channel"], "threshold": sl["threshold"]}
+                        [{"channel": sl["channel"], "threshold": sl["threshold"],
+                          "filter": sl["filter"]}
                          for sl in slots])
                 for _k in ("enabled", "device", "beat_channels", "beat_mode"):
                     if _k in body:
