@@ -139,6 +139,10 @@ def main():
     check("...and on filter 'none' that same kick still does, as it always did", p_gate == 1.0)
 
     print("the leak test: all four cases from the design table")
+    # Forced ON for this section rather than assumed: VOX_LOW_LEAK_TEST is an A/B switch meant
+    # to be flipped on the rig, and these four cases have to stay pinned whichever way it ships.
+    _was = u.VOX_LOW_LEAK_TEST
+    u.VOX_LOW_LEAK_TEST = True
     a = _src(np, [{"channel": 21, "threshold": 500.0, "filter": "vox"}])
     _, a_gate = _settle(np, a, 21, [(500.0, 4000.0)])
     check("500Hz tone, quiet low band -> opens", a_gate == 1.0)
@@ -159,6 +163,24 @@ def main():
     d = _src(np, [{"channel": 21, "threshold": 500.0, "filter": "vox"}])
     _, d_gate = _settle(np, d, 21, [(500.0, 1500.0), (60.0, 30000.0)])
     check("500Hz voice UNDERNEATH a 20x louder 60Hz kick -> still opens", d_gate == 1.0)
+
+    print("VOX_LOW_LEAK_TEST = False is the plain band-pass, no second opinion")
+    # The other half of the A/B. With the veto off nothing is ever rejected for being small
+    # relative to the low band -- a loud enough thump CAN leak its way in, which is exactly the
+    # trade being offered. Pinned so the switch cannot quietly stop meaning anything.
+    u.VOX_LOW_LEAK_TEST = False
+    off = _src(np, [{"channel": 21, "threshold": 100.0, "filter": "vox"}])
+    off_lvl, off_gate = _settle(np, off, 21, [(60.0, 30000.0)])
+    check("the same 60Hz thump now DOES open a sensitive gate", off_gate == 1.0,
+          "vox band read %.0f against a threshold of 100" % off_lvl)
+    off2 = _src(np, [{"channel": 21, "threshold": 2000.0, "filter": "vox"}])
+    _, off2_gate = _settle(np, off2, 21, [(60.0, 9000.0)])
+    check("...but the band-pass itself still does the heavy lifting", off2_gate == 0.0,
+          "a realistic kick against a realistic threshold is still rejected")
+    off3 = _src(np, [{"channel": 21, "threshold": 2000.0, "filter": "vox"}])
+    _, off3_gate = _settle(np, off3, 21, [(500.0, 9000.0)])
+    check("...and a voice still opens it", off3_gate == 1.0)
+    u.VOX_LOW_LEAK_TEST = True
 
     print("VOX_LOW_LEAK_RATIO is consistent with the taps it was derived from")
     # The constant is the vox filter's worst-case leak from the low band, plus margin. Measure
@@ -221,11 +243,13 @@ def main():
           "%.0f raw" % pair.mic_live[1])
 
     print("the meter still tells the truth when the leak test vetoes")
+    u.VOX_LOW_LEAK_TEST = True          # forced, like the leak section above
     veto = _src(np, [{"channel": 21, "threshold": 100.0, "filter": "vox"}])
     v_lvl, v_gate = _settle(np, veto, 21, [(60.0, 30000.0)])
     check("the gate is shut", v_gate == 0.0)
     check("...but the level is still published, so the slider stays tunable",
           veto._gates[0].level_raw > 0.0, "%.1f raw" % veto._gates[0].level_raw)
+    u.VOX_LOW_LEAK_TEST = _was
 
     print("'filter' survives every place a slot dict gets rebuilt")
     # Four separate code paths narrow a slot to a fixed key set. A field missed in any one of

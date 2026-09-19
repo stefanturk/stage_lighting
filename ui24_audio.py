@@ -86,6 +86,18 @@ VOX_LOW_HZ = 200.0
 # that is the honest cost of a 300Hz lower edge, and it is why this is a bleed filter and not a
 # voice detector.
 
+VOX_LOW_LEAK_TEST = True
+# THE A/B SWITCH. Set this False to make "vox" a plain 300-1500Hz band-pass with no second
+# opinion at all -- the low band is then neither measured nor computed, so it also costs less.
+# It is here to be flipped on the rig and listened to, because the two settings fail in opposite
+# directions and only a real room can say which is worse:
+#   True  -- a huge thump on a sensitive threshold cannot trip the light through the filter's
+#            skirt, but a genuine low-ish voice sitting just over the threshold might get
+#            vetoed along with it.
+#   False -- nothing is ever vetoed, so the quietest real voice still opens it, but a loud
+#            enough kick can leak its way in.
+# Changing it needs a redeploy (it is read per block, but it is a module constant, not config).
+
 VOX_LOW_LEAK_RATIO = 0.03
 # The leak test, and the part most easily got backwards. It is NOT "the voice must be louder
 # than the drums" -- a cardioid mic is nearly omnidirectional at low frequencies, so a vocal mic
@@ -606,12 +618,13 @@ class Ui24Source:
                     else:
                         band = self._fir("mic_vox%d" % ch, d16, self._vox_taps)
                         peak_raw = float(np.abs(band).max()) * 32767.0
-                        d4 = dec4.get(ch)
-                        if d4 is None:
-                            d4 = dec4[ch] = self._decimate2("mic_d4_%d" % ch, d16)
-                        lo = self._fir("mic_low%d" % ch, d4, self._vox_low_taps)
-                        low_raw = float(np.abs(lo).max()) * 32767.0
-                        allow = peak_raw >= VOX_LOW_LEAK_RATIO * low_raw
+                        if VOX_LOW_LEAK_TEST:
+                            d4 = dec4.get(ch)
+                            if d4 is None:
+                                d4 = dec4[ch] = self._decimate2("mic_d4_%d" % ch, d16)
+                            lo = self._fir("mic_low%d" % ch, d4, self._vox_low_taps)
+                            low_raw = float(np.abs(lo).max()) * 32767.0
+                            allow = peak_raw >= VOX_LOW_LEAK_RATIO * low_raw
             self.mic[i] = self._gates[i].update(peak_raw, now, slot["threshold"], allow)
             self.mic_raw[i] = self._gates[i].level_raw
             # Bleed-off peak hold, the same shape channel_levels uses, so the tune bar behaves
