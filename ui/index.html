@@ -94,6 +94,14 @@
     .view-row .map-btn {
       flex: 1;
       text-align: center;
+      /* .map-btn's own 20px side padding is sized for a button that hugs its label. Here the
+         buttons are equal quarters of a fixed row, and "Favorites" (74px of letter-spaced caps)
+         is wider than the 59px that padding leaves -- so it overflowed its content box and sat
+         visibly shoved to the right, 21px of gap on one side and 4px on the other. Shrink the
+         gutter instead of the text: every label now fits and centres for real. Measured at
+         1194x834, the iPad the rig is driven from. */
+      padding-left: 8px;
+      padding-right: 8px;
     }
 
     .stage-map {
@@ -1249,11 +1257,11 @@
        columns at all. Wide gives the meters one row per ten channels and the picker room to
        be an actual map. Collapses back to one column on a phone/portrait iPad. */
     .device-filter-inner.wide-panel { width: min(1100px, 94vw); }
-    /* The Audio page stacks two sections (Mic Light, BPM Detect) in one panel, so every
-       heading after the first needs the gap and the rule that used to be the edge of its
-       own overlay -- without them the two halves read as one long list of controls. */
-    .audio-section-head { margin-top: 26px !important; padding-top: 20px;
-                          border-top: 1px solid #242424; }
+    /* The Audio page's two view buttons. Same box as the rest of .device-filter-actions;
+       .on is the lit state, and it is the only thing besides the heading that says which of the
+       two channel grids you are looking at. */
+    .audio-tab { background: #111; color: #777; }
+    .audio-tab.on { background: #1b2a1b; color: #8c8; border-color: #2a5a2a !important; }
     .wide-panel .inputs-grid { grid-template-columns: repeat(10, 1fr); }
     .mic-detail-cols { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 22px;
                        align-items: start; }
@@ -2311,15 +2319,15 @@
 
     <!-- Views: Health / Map / Audio / Favorites — each opens a different view, same size -->
     <div class="view-row">
-      <!-- Health sits to the LEFT of Map. .view-row is flex with .map-btn{flex:1}, so a third
-           button shares the width automatically — no CSS change needed. -->
+      <!-- Order is the owner's, set 2026-09-19: the two you reach for mid-set (Health, Favorites)
+           lead, and the two you open between songs (Map, Audio) trail. .view-row is flex with
+           .map-btn{flex:1}, so the four just split the row. -->
       <button class="map-btn" id="health-btn" onclick="openHealth()"
               title="Session performance: what broke, when, and what you were doing">Health</button>
+      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which dark/normal/crazy scenes Auto Scene is allowed to use">Favorites</button>
       <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
-      <!-- .view-row .map-btn is flex:1, so a fourth button just shares the width -- no CSS. -->
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
               title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
-      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which dark/normal/crazy scenes Auto Scene is allowed to use">Favorites</button>
     </div>
 
     <div class="divider"></div>
@@ -2400,6 +2408,10 @@
        inputs. BPM Detect was split out of it the same day. -->
   <div id="audio-modal" class="device-filter-modal hidden">
     <div class="device-filter-inner wide-panel">
+      <!-- One section on screen at a time, chosen by the footer below. They are siblings rather
+           than two overlays because they are two views of the SAME thing (the desk's channels),
+           and because a panel over a panel is how you end up unable to see what you are tuning. -->
+      <section id="audio-sec-mic">
       <h3>Mic Light</h3>
       <p class="device-filter-hint">Live peak level on every input the desk is sending, whether or not it is assigned to anything. Sing into a channel and watch which bar moves — that is the channel to tap.</p>
       <div id="inputs-grid" class="inputs-grid"></div>
@@ -2450,7 +2462,10 @@
           <div id="mic-detail-stage" class="mic-stage"></div>
         </div>
       </div>
-      <h3 class="audio-section-head">BPM Detect</h3>
+      </section>
+
+      <section id="audio-sec-bpm" hidden>
+      <h3>BPM Detect</h3>
       <p class="device-filter-hint">Which channels the beat detector listens to. Hit the kick and watch which bar moves — that is the kick channel.</p>
       <div id="bpm-grid" class="inputs-grid"></div>
       <div class="inputs-assign">
@@ -2458,8 +2473,15 @@
         <label>Snare <select id="snare-ch-select" onchange="applyBeatChannels()"></select></label>
         <span class="inputs-assign-note" id="inputs-assign-note"></span>
       </div>
+      </section>
+
+      <!-- Two views and a way out, in the shape the Map footer already taught: the buttons that
+           SWITCH what you are looking at lead, the one that backs out trails. The lit button is
+           the only thing that says which view you are in besides its heading. -->
       <div class="device-filter-actions">
-        <button class="device-filter-cancel" onclick="closeAudioPanel()" style="flex: 1;">Close</button>
+        <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light</button>
+        <button id="audio-tab-bpm" class="audio-tab" onclick="setAudioTab('bpm')">BPM Detect</button>
+        <button class="device-filter-cancel" onclick="closeAudioPanel()">Close</button>
       </div>
     </div>
   </div>
@@ -5216,9 +5238,10 @@
     } catch (e) { /* the meters still work; only assignment needs the map */ }
   }
 
+  // Does NOT clear _micSel: switching to BPM Detect and back must land you on the same channel
+  // you were tuning. closeAudioPanel clears it, because leaving the page really is done with it.
   function _closeMicLightSection() {
     _inputsPanelOpen = false;
-    _micSel = null;
   }
 
   // What each channel is currently doing, by desk channel number. Built from the same /state
@@ -5316,17 +5339,33 @@
   }
 
   // ── The Audio page ────────────────────────────────────────
-  // One overlay holding both sections above. Deliberately does NOT throttle the poll the way
-  // openHealth does -- both sections' meters ARE the poll.
+  // One overlay, two views, one on screen at a time. Deliberately does NOT throttle the poll the
+  // way openHealth does -- the meters in both views ARE the poll.
+  //
+  // _inputsPanelOpen / _bpmPanelOpen keep meaning exactly what they always meant: "this view is
+  // on screen". Five things gate work on them (the /state guard that stops a 30Hz poll
+  // overwriting a threshold slider mid-drag, the two poll repaints, _paintMicStage,
+  // applyBeatChannels), and with one view up at a time they are now literally true rather than
+  // nearly true -- the hidden view costs nothing per poll.
+  function setAudioTab(tab) {
+    const mic = tab !== 'bpm';
+    document.getElementById('audio-sec-mic').hidden = !mic;
+    document.getElementById('audio-sec-bpm').hidden = mic;
+    document.getElementById('audio-tab-mic').classList.toggle('on', mic);
+    document.getElementById('audio-tab-bpm').classList.toggle('on', !mic);
+    if (mic) { _closeBpmSection(); _openMicLightSection(); }
+    else     { _closeMicLightSection(); _openBpmSection(); }
+  }
+
   function openAudioPanel() {
     document.getElementById('audio-modal').classList.remove('hidden');
-    _openBpmSection();
-    _openMicLightSection();   // async, and the only one that fetches; started last on purpose
+    setAudioTab('mic');   // always opens on Mic Light, whichever view you left it on
   }
 
   function closeAudioPanel() {
     _closeMicLightSection();
     _closeBpmSection();
+    _micSel = null;
     document.getElementById('audio-modal').classList.add('hidden');
   }
 
