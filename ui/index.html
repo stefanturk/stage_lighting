@@ -1050,11 +1050,15 @@
       color: #e0c866;
     }
     /* Same grid look as .scenes, just three section-pairs (Dark/Normal/Crazy) instead of five —
-       favoriting only ever concerns AUTO_SCENES (see SceneEngine.AUTO_SCENES). */
+       favoriting only ever concerns AUTO_SCENES (see SceneEngine.AUTO_SCENES). The columns are a
+       fixed 4 x 90px inherited from .scenes, so inside the Favorites window (which is a centred
+       card, not a column) it has to be centred explicitly or it hugs the left edge. */
     .favorites-grid {
       grid-template-rows: repeat(3, 18px 72px);
+      justify-content: center;
+      margin-top: 10px;
     }
-    .scenes.hidden, .favorites-grid.hidden { display: none; }
+    .scenes.hidden { display: none; }
 
     .section-label {
       grid-column: 1 / -1;
@@ -2181,7 +2185,6 @@
   <!-- Left column: scene grid -->
   <div class="left-col">
     <div class="scenes" id="scenes"></div>
-    <div class="scenes favorites-grid hidden" id="favorites-grid"></div>
     <!-- Audio meters, moved here from .status-row 2026-09-13. They used to be squeezed into a
          third of the right column beside BPM and TAP, and they GREW downward as mic slots were
          configured (the four mic rows below start hidden), shoving the Map row and the sliders
@@ -2324,7 +2327,7 @@
            .map-btn{flex:1}, so the four just split the row. -->
       <button class="map-btn" id="health-btn" onclick="openHealth()"
               title="Session performance: what broke, when, and what you were doing">Health</button>
-      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which dark/normal/crazy scenes Auto Scene is allowed to use">Favorites</button>
+      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which dark/normal/crazy scenes Auto Scene is allowed to use">Favorites</button>
       <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
               title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
@@ -2392,6 +2395,25 @@
     </div>
   </div>
 
+
+  <!-- Favorites: which of the twelve Auto Scene scenes it is allowed to rotate through. Its own
+       window since 2026-09-19 -- it used to REPLACE the scene grid in place, which meant the
+       board you were playing from vanished and came back, and the only clue you were in the
+       other mode was the amber button off to the side. A window with a Close is unambiguous.
+
+       The tiles are the same render as the main board (buildSceneBtn), but a tap toggles
+       favorite status instead of switching scenes, and the white ring means "favorited" rather
+       than "playing". Nothing here can change what is on stage. -->
+  <div id="favorites-modal" class="device-filter-modal hidden">
+    <div class="device-filter-inner">
+      <h3>Favorites</h3>
+      <p class="device-filter-hint">The scenes Auto Scene is allowed to pick from. Tap to include or drop one. Each row keeps at least one — the rig needs something to play at every energy level.</p>
+      <div class="scenes favorites-grid" id="favorites-grid"></div>
+      <div class="device-filter-actions">
+        <button class="device-filter-cancel" onclick="closeFavorites()" style="flex: 1;">Close</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Audio: everything about what the rig LISTENS to, on one screen. Opened by the "Audio"
        button in the main view row (2026-09-19).
@@ -3189,11 +3211,15 @@
     });
   }
 
-  // ── Favorites view ───────────────────────────────────────────────────
+  // ── Favorites window ─────────────────────────────────────────────────
   // A separate, simpler render of just the Dark/Normal/Crazy scenes (SceneEngine.AUTO_SCENES) —
   // same buttons as the main board, but a tap here toggles favorite status (Auto Scene rotation
   // eligibility) instead of switching scenes, and the white "selected" ring instead marks which
   // scenes are currently favorited. Independent of currentScene/setScene entirely.
+  //
+  // showingFavorites means "the window is up". It gates the ring repaint in the /state poll, so
+  // it must stay in step with #favorites-modal's hidden class -- open/close are the only two
+  // places that touch either.
   let favoriteScenes = new Set();
   let showingFavorites = false;
 
@@ -3228,11 +3254,19 @@
     });
   }
 
-  function toggleFavoritesView() {
-    showingFavorites = !showingFavorites;
-    document.getElementById('scenes')?.classList.toggle('hidden', showingFavorites);
-    document.getElementById('favorites-grid')?.classList.toggle('hidden', !showingFavorites);
-    document.getElementById('favorites-toggle-btn')?.classList.toggle('active', showingFavorites);
+  function openFavorites() {
+    showingFavorites = true;
+    document.getElementById('favorites-modal').classList.remove('hidden');
+    document.getElementById('favorites-toggle-btn')?.classList.add('active');
+    // The rings are repainted on every /state that carries favorite_scenes, but that is gated on
+    // this flag now, so the window has to catch up once on the way in.
+    _updateFavoritesRings();
+  }
+
+  function closeFavorites() {
+    showingFavorites = false;
+    document.getElementById('favorites-modal').classList.add('hidden');
+    document.getElementById('favorites-toggle-btn')?.classList.remove('active');
   }
 
   async function tapFavorite(sceneId) {
@@ -3570,7 +3604,7 @@
     }
     if (data.favorite_scenes !== undefined) {
       favoriteScenes = new Set(data.favorite_scenes);
-      _updateFavoritesRings();
+      if (showingFavorites) _updateFavoritesRings();   // 12 tiles at 30Hz behind a shut window
     }
     // While auto is driving from the server, follow its color on the swatches so the
     // highlighted swatch matches what's actually playing.
