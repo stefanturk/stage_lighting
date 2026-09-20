@@ -7827,16 +7827,24 @@ class SceneEngine:
     # changes nobody could see = "phantom" changes.) Lists mirror the UI's SCENE_GROUPS
     # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
     # Energy-level groupings for the 16-bar confidence state machine (see _auto_choose_group /
-    # _auto_loop): CHILL/SOLID/CRAZY are picked from based on how confidently the PLL has been
+    # _auto_loop): DARK/NORMAL/CRAZY are picked from based on how confidently the PLL has been
     # tracking a beat over the last 16 bars, not by blind rotation. AUTO_SCENES is the flat union,
-    # kept for code that just needs "any auto-eligible scene" (SONG_START's SOLID pick below is
+    # kept for code that just needs "any auto-eligible scene" (SONG_START's NORMAL pick below is
     # the only place group matters).
+    # Membership regrouped 2026-09-19 at the owner's request (rows were Chill/Solid/Crazy, grouped
+    # by how busy a scene looks; they are now grouped by how DARK it leaves the stage). The
+    # energy-ladder wiring below is deliberately unchanged, so the busiest-looking scenes
+    # (sparkle/chase/fireworks) are now what a WEAK beat earns. Called out and chosen knowingly
+    # -- if it sounds wrong on stage, swap the group names in _auto_choose_group, not here.
+    # KEEP IN SYNC with the SCENES list in ui/index.html: same three row names, same members.
+    # hil/test_auto_rotation.py cross-checks the two files, so drift fails a test rather than
+    # rendering an empty Favorites grid on stage.
     SCENE_GROUPS = {
-        "CHILL": ["aurora", "mirror", "rainbow", "ocean"],
-        "SOLID": ["split", "checkers", "subdivide", "disco"],
-        "CRAZY": ["chase", "sparkle", "heartbeat", "fireworks"],
+        "DARK": ["ocean", "sparkle", "chase", "fireworks"],
+        "NORMAL": ["aurora", "subdivide", "mirror", "rainbow"],
+        "CRAZY": ["split", "checkers", "heartbeat", "disco"],
     }
-    AUTO_SCENES = SCENE_GROUPS["CHILL"] + SCENE_GROUPS["SOLID"] + SCENE_GROUPS["CRAZY"]
+    AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["NORMAL"] + SCENE_GROUPS["CRAZY"]
 
     # Scenes whose STRIPS ease (soft ~0.5s fade) instead of hard-cutting — the abrupt all-at-once
     # looks (a solid flood, the checkers 2-beat swap, a location zone, everywhere). off/strobe stay
@@ -8065,17 +8073,17 @@ class SceneEngine:
     # 16-bar confidence window: every AUTO_WINDOW_BEATS (16 bars @ 4 beats/bar), Auto Scene
     # averages the audio tempo confidence sampled over that window (PLL-unlocked ticks count as 0
     # — see _auto_loop) and picks the next scene GROUP from the average, instead of rotating
-    # blindly on a timer. A prolonged loss of lock naturally drags the average down to CHILL with
+    # blindly on a timer. A prolonged loss of lock naturally drags the average down to DARK with
     # no separate "how long has it been unlocked" timer needed. See _auto_choose_group.
     AUTO_WINDOW_BEATS = 64
     # 2026-09: raised from 0.30/0.60 — tracking got good enough that confidence sat above 0.60
-    # almost all the time, so CHILL had effectively stopped firing. Shifted the whole scheme up:
-    # CHILL now needs genuinely uncertain tracking (<0.70) to fire, and CRAZY only becomes
+    # almost all the time, so DARK had effectively stopped firing. Shifted the whole scheme up:
+    # DARK now needs genuinely uncertain tracking (<0.70) to fire, and CRAZY only becomes
     # reachable once tracking is quite confident (>=0.85 first-decision-guaranteed; 0.70-0.85 is
-    # a coin flip between SOLID/CRAZY, giving CRAZY a real chance starting right at ~70%).
-    AUTO_CONF_CHILL_MAX = 0.70   # window average below this -> CHILL
-    AUTO_CONF_SOLID_MAX = 0.85   # below this -> SOLID; at/above -> CRAZY (first decision after a
-                                 # song start) or random(SOLID, CRAZY) (every decision after that)
+    # a coin flip between NORMAL/CRAZY, giving CRAZY a real chance starting right at ~70%).
+    AUTO_CONF_DARK_MAX = 0.70   # window average below this -> DARK
+    AUTO_CONF_NORMAL_MAX = 0.85  # below this -> NORMAL; at/above -> CRAZY (first decision after a
+                                 # song start) or random(NORMAL, CRAZY) (every decision after that)
     # How long a gap after the last tap means "that was the final tap of the sequence" (see
     # note_tap_tempo_tap). Well under TapTempo.RESET_AFTER (4.0s, which starts a whole new tap
     # window) — this only needs to outlast the operator's own tapping rhythm, not their patience.
@@ -8354,10 +8362,10 @@ class SceneEngine:
         self._auto_window_conf_n = 0
         # True from a song start (SONG_START, Auto-Dim resume) or an Auto Scene enable until the
         # FIRST window-boundary decision fires; only changes which branch a high-confidence
-        # average takes (CRAZY outright vs random(SOLID, CRAZY) on every decision after). See
+        # average takes (CRAZY outright vs random(NORMAL, CRAZY) on every decision after). See
         # _auto_choose_group.
         self._auto_first_decision = True
-        # Last group a window boundary actually decided on ("CHILL"/"SOLID"/"CRAZY"), None before
+        # Last group a window boundary actually decided on ("DARK"/"NORMAL"/"CRAZY"), None before
         # the first decision. Published in /state (see _auto_state_readout) so the UI can show
         # what Auto Scene is doing, not just that it's on.
         self._auto_current_group = None
@@ -8374,6 +8382,15 @@ class SceneEngine:
         # random rotation. Defaults to everything favorited so a fresh install behaves exactly like
         # today until the operator un-favorites something. See _set_favorite/_auto_pick_scene.
         self.favorite_scenes = set(load_settings().get("favorite_scenes", list(self.AUTO_SCENES)))
+        # Safety net for a SCENE_GROUPS reshuffle (2026-09-19 moved every scene to a different
+        # row). favorite_scenes is a flat set of scene NAMES, so it survives a regrouping intact
+        # -- but a row can come out of it with zero favorites, and that row then silently never
+        # plays again. set_favorite refuses to create that state; only a regroup can. _favorite_pool's
+        # `or list(names)` fallback keeps it from crashing, which is exactly what would hide it.
+        # Re-favorite a row we find empty rather than leaving it dead.
+        for _names in self.SCENE_GROUPS.values():
+            if not any(_s in self.favorite_scenes for _s in _names):
+                self.favorite_scenes.update(_names)
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
         self._auto_thread.start()
 
@@ -12558,13 +12575,13 @@ class SceneEngine:
                 return
             # Every resume — a brief dip or a long pause — is a potential change point in the
             # song (a breakdown lifting, a drop landing): pick a NEW scene, and reset to the
-            # normal (SOLID) energy tier rather than staying wherever the window average left
+            # middle (NORMAL) energy tier rather than staying wherever the window average left
             # off — explicit user call 2026-08-25: any length of silence defaults back to
             # normal, not just the momentum from before the gap — and restart the 16-bar
             # confidence window fresh from here.
             if self.auto_on:
                 self._auto_pick_color()
-            group = "SOLID"
+            group = "NORMAL"
             pool = self._favorite_pool(group)
             candidates = [s for s in pool if s != restore] or pool
             bi = self._beat_index(max(0.05, self.tap.beat_seconds))
@@ -13171,7 +13188,7 @@ class SceneEngine:
             # Auto Dim's enter/exit above but not gated on silence_fallback_enabled — so the
             # SILENCE readout and the "any length of silence resets to normal" rule below both
             # work with Auto Dim switched off (reported live 2026-08-25: with Auto Dim off, the
-            # readout stayed on a stale "CHILL n/16" through a genuinely silent room instead of
+            # readout stayed on a stale "DARK n/16" through a genuinely silent room instead of
             # showing SILENCE, and never reset the group when sound came back).
             if not self._auto_silent_active and quiet_since is not None \
                     and now - quiet_since >= AUDIO_DIM_ENTER_S:
@@ -13179,12 +13196,12 @@ class SceneEngine:
             elif self._auto_silent_active and loud_since is not None \
                     and now - loud_since >= AUDIO_DIM_EXIT_S:
                 self._auto_silent_active = False
-                # Any length of silence -> the next pick defaults back to the normal (SOLID)
+                # Any length of silence -> the next pick defaults back to the middle (NORMAL)
                 # energy tier rather than resuming wherever the window average left off. When
                 # Auto Dim is managing this same edge, _exit_pulse_fallback(resumed=True) above
                 # already did this and picked the actual scene; this just makes the same reset
                 # happen unconditionally, including with Auto Dim off (where nothing else does).
-                self._auto_current_group = "SOLID"
+                self._auto_current_group = "NORMAL"
                 self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
                 self._auto_window_conf_sum = 0.0
                 self._auto_window_conf_n = 0
@@ -14276,36 +14293,36 @@ class SceneEngine:
 
     def _auto_choose_group(self):
         """Which scene GROUP the just-finished 16-bar window earns, per the auto-scene state
-        machine spec: a low average confidence (PLL mostly unlocked) means CHILL, a middling
-        one means SOLID, and a confidently-tracked window means CRAZY on the very first
-        decision after a song start — but only a coin flip between SOLID and CRAZY on every
+        machine spec: a low average confidence (PLL mostly unlocked) means DARK, a middling
+        one means NORMAL, and a confidently-tracked window means CRAZY on the very first
+        decision after a song start — but only a coin flip between NORMAL and CRAZY on every
         decision after that, so a confident song doesn't get stuck rotating CRAZY forever."""
         n = self._auto_window_conf_n
         avg = (self._auto_window_conf_sum / n) if n else 0.0
-        if avg < self.AUTO_CONF_CHILL_MAX:
-            return "CHILL"
-        if avg < self.AUTO_CONF_SOLID_MAX:
-            return "SOLID"
+        if avg < self.AUTO_CONF_DARK_MAX:
+            return "DARK"
+        if avg < self.AUTO_CONF_NORMAL_MAX:
+            return "NORMAL"
         if self._auto_first_decision:
             return "CRAZY"
-        return random.choice(("SOLID", "CRAZY"))
+        return random.choice(("NORMAL", "CRAZY"))
 
     def _auto_state_readout(self):
         """Compact snapshot of the 16-bar state machine for the UI's readout under Auto Tap's
         confidence %: the group the last window decision landed on (None before Auto Scene has
         ever decided), how far into the current window we are (1-indexed bar / total bars), and
         the running average confidence so far this window — the same average _auto_choose_group
-        will judge against AUTO_CONF_CHILL_MAX/AUTO_CONF_SOLID_MAX at the next boundary.
+        will judge against AUTO_CONF_DARK_MAX/AUTO_CONF_NORMAL_MAX at the next boundary.
 
         SILENCE pre-empts the normal readout while the room is silent: _auto_loop keeps rolling
         the window's beat targets forward the whole time it's silent, so the group/average below
         would otherwise just be a frozen leftover from the instant silence began, not a live
         number. Keyed on _auto_silent_active rather than _pulse_fallback_active so this still
         works with Auto Dim switched off — reported live 2026-08-25: with Auto Dim off, this kept
-        showing a stale "CHILL n/16" through a genuinely quiet room instead of SILENCE. There is
+        showing a stale "DARK n/16" through a genuinely quiet room instead of SILENCE. There is
         deliberately no separate "NEW SONG" state here — coming back from any length of silence
-        forces the group to SOLID (see _exit_pulse_fallback and _beat_pulse_loop) exactly like a
-        real SOLID decision would, and behaves identically from here on (same scene pool, same
+        forces the group to NORMAL (see _exit_pulse_fallback and _beat_pulse_loop) exactly like a
+        real NORMAL decision would, and behaves identically from here on (same scene pool, same
         _auto_first_decision-gated CRAZY-outright rule in _auto_choose_group); the only thing a
         resume does differently is already done by the time this reads _auto_current_group, so
         there's nothing distinct left to show the operator."""
@@ -14328,12 +14345,12 @@ class SceneEngine:
             # Preview which tier the average is currently sitting in rather than showing nothing —
             # but CRAZY is a random bonus _auto_choose_group only grants at the actual boundary
             # (first-decision-outright, or a coin flip after that), so a live preview would flicker
-            # between SOLID and CRAZY every poll if it called that logic early. Collapse the top
-            # tier to SOLID here — CRAZY only ever appears once really earned at the boundary.
+            # between NORMAL and CRAZY every poll if it called that logic early. Collapse the top
+            # tier to NORMAL here — CRAZY only ever appears once really earned at the boundary.
             # On a hand-tapped tempo there are no tiers at all — the pick is random across
             # every favourited scene — so previewing one would be a lie. Say so instead.
             group = ("RANDOM" if self.tempo_source != "audio"
-                     else ("CHILL" if avg < self.AUTO_CONF_CHILL_MAX else "SOLID"))
+                     else ("DARK" if avg < self.AUTO_CONF_DARK_MAX else "NORMAL"))
         return {
             "auto_group": group,
             "auto_window_bar": bar,
@@ -14412,7 +14429,7 @@ class SceneEngine:
                     # treated as a potential change point), but this usage was missed, left
                     # referencing a deleted constant — NameError on every tick Auto Dim was
                     # parked, since 2026-08-23, silently skipping this push (caught by the loop's
-                    # blanket try/except) and letting the exact "stuck on SOLID forever" class of
+                    # blanket try/except) and letting the exact "stuck on NORMAL forever" class of
                     # bug that commit fixed creep back in for the Auto-Dim-parked case specifically.
                     #
                     # A MANUAL HOLD (Off / All) stands the whole cycler down the same way, and for
@@ -14440,7 +14457,7 @@ class SceneEngine:
                     # 16-bar confidence window (see the auto-scene state machine spec and
                     # _auto_choose_group): sample the instantaneous tempo confidence every tick,
                     # counting an unlocked PLL as 0, so a prolonged loss of lock drags the
-                    # window's average down toward CHILL on its own — no separate lock-loss
+                    # window's average down toward DARK on its own — no separate lock-loss
                     # timer needed. Only sampled while a song is actually deemed to be playing
                     # (not parked/held), same gate the old relock logic used.
                     if self.tempo_source == "audio" and not parked and not held:
@@ -14467,7 +14484,7 @@ class SceneEngine:
                     # 2026-09-13 (auto=True, tempo_source=manual, nothing ever changing).
                     if bi >= self._auto_window_next_beat and not parked and not held:
                         # No audio means no confidence to judge energy from, and scoring an
-                        # absent signal as 0 would have pinned the rig in CHILL for ever. So a
+                        # absent signal as 0 would have pinned the rig in DARK for ever. So a
                         # hand-tapped tempo deliberately drops the state machine and picks at
                         # random from every favourited scene across all three groups — explicit
                         # call 2026-09-13: "completely random between all 3 rows, dependent on
@@ -21289,6 +21306,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # /deploy. The worst a stranger on the LAN can do with it is make the strips
                 # re-init, which is what the button is for.
                 self._json({"ok": True, "n": engine.resync_strips()})
+            elif self.path == "/restart":
+                # The Health panel's "Restart" button (5-second hold to fire). Same sequence a
+                # code deploy uses, minus the file write -- see _restart_for_supervisor.
+                #
+                # Unauthenticated, like /strips/resync and unlike /deploy. The iPad UI holds no
+                # token and deliberately never receives one, and the worst this does is take the
+                # stage dark for the ~15s systemd needs to bring us back (Restart=always,
+                # RestartSec=5). /deploy stays gated because it WRITES CODE; this only restarts
+                # the code already on disk. Reply first: the process is about to vanish, and a
+                # button with no answer looks like a rig that failed to hear you.
+                self._json({"ok": True})
+                _restart_for_supervisor("manual restart")
             elif self.path == "/tapchase/start":
                 engine.tapchase_start()
                 self._json({"tapchase": True})
@@ -21406,90 +21435,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # two, which is the one kind of skew that paints the wrong strip the wrong
                 # colour instead of raising.
                 if fname in ('stage_lighting.py', 'strip_worker.py', 'run.py'):
-                    def _restart():
-                        time.sleep(1.5)
-                        # The audio capture subsystem runs in its OWN OS process (see
-                        # AudioTempoDetector/router-is-4-core-multiprocessing-plan in memory) —
-                        # os.execv only replaces THIS process's image, so without this the child
-                        # is silently orphaned still holding /dev/dsp open (OSS capture devices
-                        # are exclusive-open) and the freshly execv'd process would never be able
-                        # to capture again.
-                        # Strip workers are orphaned by execv for exactly the same reason, and
-                        # an orphan keeps streaming to strips the new instance also owns — two
-                        # processes fighting over one strip, which reads as "the strip glitches
-                        # after a deploy" with nothing in any log.
-                        _terminate_own_children("deploy restart")
-                        # Bracket the restart. A deploy has repeatedly left NOTHING running,
-                        # and the only trace was "workers giving up" followed by silence: no
-                        # STARTED line, no execv error, no OOM in dmesg. That silence spans two
-                        # very different failures -- execv never returning at all, versus the
-                        # fresh image dying during startup -- and without a line here they are
-                        # indistinguishable after the fact.
-                        #
-                        # The window it dies in is the RECOMPILE. Since 2026-09-10 the service is
-                        # launched via run.py so stage_lighting is IMPORTED and its bytecode
-                        # caches — but a deploy has just replaced the source, so this one restart
-                        # still finds the cache stale and pays the full ~41MB compile. Every
-                        # restart after it (watchdog, reboot, crash) loads 1.7MB of cached
-                        # bytecode instead. See run.py for the measurements.
-                        # Give the kernel a moment to actually reclaim what those children
-                        # were holding. This is not politeness: measured on the rig at 67
-                        # minutes uptime, the audio child alone held 14.9MB RSS and 16.0MB of
-                        # zram swap, with system MemAvailable down to 10.9MB. execv fired
-                        # immediately after the kill, i.e. potentially before any of that came
-                        # back, and the fresh interpreter then has to COMPILE 1.16MB of source
-                        # (the cache is stale the moment a deploy replaces it), which peaks at
-                        # ~41MB — measured, and linear in file size. Deploys correlate perfectly
-                        # with this: every one onto a process running over an hour died, every
-                        # one onto a process running a few minutes survived, 7 for 7 on
-                        # 2026-09-09/10, and the avail= figures below straddle that 41MB.
-                        time.sleep(1.0)
-                        try:
-                            _mi = {}
-                            with open("/proc/meminfo") as _f:
-                                for _line in _f:
-                                    _k, _, _v = _line.partition(":")
-                                    _mi[_k] = _v.strip().split(" ")[0]
-                            _mem = "avail=%skB free=%skB swapfree=%skB" % (
-                                _mi.get("MemAvailable", "?"), _mi.get("MemFree", "?"),
-                                _mi.get("SwapFree", "?"))
-                        except (OSError, ValueError):
-                            _mem = "meminfo unavailable"
-                        # EXIT AND LET THE SUPERVISOR START US, rather than os.execv'ing in
-                        # place (which this did until 2026-09-10).
-                        #
-                        # Why: startup has to compile 1.16MB of source whenever a deploy has just
-                        # replaced it, and that peaks around 46MB. execv restarts IN PLACE, so the
-                        # fresh interpreter only ever gets whatever was free at that instant —
-                        # measured across four trials at 27MB (died), 33MB (lived), 36MB (lived)
-                        # and, before the settle delay existed, 20MB (died). A coin flip on a
-                        # margin of a few MB.
-                        #
-                        # Exiting first hands the whole process image back before the new one
-                        # starts. Measured by doing exactly this by hand: MemAvailable at the
-                        # moment of a supervisor start is ~49MB, comfortably clear of the compile.
-                        # That is the same procedure that has shipped every large change today
-                        # without a single failure.
-                        #
-                        # This is only safe because procd genuinely respawns this service, which
-                        # was RE-TESTED 2026-09-10 the way the watchdog comment demands: watchdog
-                        # stood down via wd.off, SIGKILL the pid procd itself reports as the
-                        # instance (NOT the first ps match — the audio child shares the cmdline
-                        # and killing it proves nothing), and a new pid was serving 33s later.
-                        # An older note in this file claimed procd here has no respawn at all;
-                        # the instance now reports {threshold 3600, timeout 5, retry 100} and
-                        # demonstrably acts on it. The 1-minute watchdog remains the backstop if
-                        # that ever regresses — it is what makes this change recoverable rather
-                        # than a gamble.
-                        #
-                        # NOTE FOR ANYONE READING crash.log: the pid CHANGES across a deploy now.
-                        # It used to stay the same (execv preserves it), and "STARTED pid == the
-                        # restarting pid" was the test for whether a deploy survived. That test is
-                        # inverted now — see scratchpad/zram_trial.sh.
-                        _crash_log("deploy: exiting for supervisor restart (pid=%d) %s"
-                                   % (os.getpid(), _mem))
-                        os._exit(0)
-                    threading.Thread(target=_restart, daemon=True).start()
+                    _restart_for_supervisor('deploy')
             else:
                 self.send_response(404); self.end_headers()
 
@@ -21627,6 +21573,103 @@ def _terminate_own_children(why):
     except Exception:
         pass
 
+
+def _restart_for_supervisor(reason, delay=1.5):
+    """Bring this process down so the supervisor starts a fresh one. Fires on a thread so the
+    HTTP response that asked for it is already on the wire.
+
+    Two callers: POST /deploy (after writing new code) and POST /restart (the Health panel's
+    Restart button, added 2026-09-19). Extracted from the /deploy handler unchanged -- every
+    comment below was earned by a deploy that left NOTHING running, and the sequence
+    (kill children, let the kernel reclaim, log the memory, exit) is the one that stopped it.
+
+    `reason` is a short tag for crash.log; it also names who killed the children.
+
+    This does not return."""
+    def _run():
+        time.sleep(delay)
+        # The audio capture subsystem runs in its OWN OS process (see
+        # AudioTempoDetector/router-is-4-core-multiprocessing-plan in memory) —
+        # os.execv only replaces THIS process's image, so without this the child
+        # is silently orphaned still holding /dev/dsp open (OSS capture devices
+        # are exclusive-open) and the freshly execv'd process would never be able
+        # to capture again.
+        # Strip workers are orphaned by execv for exactly the same reason, and
+        # an orphan keeps streaming to strips the new instance also owns — two
+        # processes fighting over one strip, which reads as "the strip glitches
+        # after a deploy" with nothing in any log.
+        _terminate_own_children(reason)
+        # Bracket the restart. A deploy has repeatedly left NOTHING running,
+        # and the only trace was "workers giving up" followed by silence: no
+        # STARTED line, no execv error, no OOM in dmesg. That silence spans two
+        # very different failures -- execv never returning at all, versus the
+        # fresh image dying during startup -- and without a line here they are
+        # indistinguishable after the fact.
+        #
+        # The window it dies in is the RECOMPILE. Since 2026-09-10 the service is
+        # launched via run.py so stage_lighting is IMPORTED and its bytecode
+        # caches — but a deploy has just replaced the source, so this one restart
+        # still finds the cache stale and pays the full ~41MB compile. Every
+        # restart after it (watchdog, reboot, crash) loads 1.7MB of cached
+        # bytecode instead. See run.py for the measurements.
+        # Give the kernel a moment to actually reclaim what those children
+        # were holding. This is not politeness: measured on the rig at 67
+        # minutes uptime, the audio child alone held 14.9MB RSS and 16.0MB of
+        # zram swap, with system MemAvailable down to 10.9MB. execv fired
+        # immediately after the kill, i.e. potentially before any of that came
+        # back, and the fresh interpreter then has to COMPILE 1.16MB of source
+        # (the cache is stale the moment a deploy replaces it), which peaks at
+        # ~41MB — measured, and linear in file size. Deploys correlate perfectly
+        # with this: every one onto a process running over an hour died, every
+        # one onto a process running a few minutes survived, 7 for 7 on
+        # 2026-09-09/10, and the avail= figures below straddle that 41MB.
+        time.sleep(1.0)
+        try:
+            _mi = {}
+            with open("/proc/meminfo") as _f:
+                for _line in _f:
+                    _k, _, _v = _line.partition(":")
+                    _mi[_k] = _v.strip().split(" ")[0]
+            _mem = "avail=%skB free=%skB swapfree=%skB" % (
+                _mi.get("MemAvailable", "?"), _mi.get("MemFree", "?"),
+                _mi.get("SwapFree", "?"))
+        except (OSError, ValueError):
+            _mem = "meminfo unavailable"
+        # EXIT AND LET THE SUPERVISOR START US, rather than os.execv'ing in
+        # place (which this did until 2026-09-10).
+        #
+        # Why: startup has to compile 1.16MB of source whenever a deploy has just
+        # replaced it, and that peaks around 46MB. execv restarts IN PLACE, so the
+        # fresh interpreter only ever gets whatever was free at that instant —
+        # measured across four trials at 27MB (died), 33MB (lived), 36MB (lived)
+        # and, before the settle delay existed, 20MB (died). A coin flip on a
+        # margin of a few MB.
+        #
+        # Exiting first hands the whole process image back before the new one
+        # starts. Measured by doing exactly this by hand: MemAvailable at the
+        # moment of a supervisor start is ~49MB, comfortably clear of the compile.
+        # That is the same procedure that has shipped every large change today
+        # without a single failure.
+        #
+        # This is only safe because procd genuinely respawns this service, which
+        # was RE-TESTED 2026-09-10 the way the watchdog comment demands: watchdog
+        # stood down via wd.off, SIGKILL the pid procd itself reports as the
+        # instance (NOT the first ps match — the audio child shares the cmdline
+        # and killing it proves nothing), and a new pid was serving 33s later.
+        # An older note in this file claimed procd here has no respawn at all;
+        # the instance now reports {threshold 3600, timeout 5, retry 100} and
+        # demonstrably acts on it. The 1-minute watchdog remains the backstop if
+        # that ever regresses — it is what makes this change recoverable rather
+        # than a gamble.
+        #
+        # NOTE FOR ANYONE READING crash.log: the pid CHANGES across a deploy now.
+        # It used to stay the same (execv preserves it), and "STARTED pid == the
+        # restarting pid" was the test for whether a deploy survived. That test is
+        # inverted now — see scratchpad/zram_trial.sh.
+        _crash_log("%s: exiting for supervisor restart (pid=%d) %s"
+                   % (reason, os.getpid(), _mem))
+        os._exit(0)
+    threading.Thread(target=_run, daemon=True).start()
 
 def _install_child_reaping_signal_handlers():
     """Make SIGTERM/SIGINT take our children with us. procd's `stop` sends SIGTERM and then

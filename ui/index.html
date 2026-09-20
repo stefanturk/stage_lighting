@@ -85,7 +85,7 @@
       width: 100%;
       margin: -1px 0;
     }
-    /* ── Views: Map / SNR / Favorites — each opens a different view, evenly filling the row ── */
+    /* ── Views: Health / Map / Audio / Favorites — each opens a different view, evenly filling the row ── */
     .view-row {
       display: flex;
       gap: 8px;
@@ -106,7 +106,7 @@
          3 * 6px gaps = 114px. .stage-map sizes to its own content (right-col isn't height-
          constrained, so flex:1 above has no slack to distribute), so a 2-row layout (2 * 38px
          + 1 gap = 82px) or 3-row layout (3 * 30px + 2 gaps = 102px) used to leave the map
-         shorter, which shortened .right-col overall and pulled the Map/SNR/Favorites row up
+         shorter, which shortened .right-col overall and pulled the Health/Map/Audio/Favorites row up
          with it. min-height pins the footprint so that row lands in the same place regardless
          of how many bulb rows the venue is configured with; justify-content centers the actual
          dots within that reserved space. */
@@ -638,7 +638,7 @@
       flex: 1;
       min-width: 0;
     }
-    /* ── The bottom rack: left meters and the right Health/Map/Favorites row, on one line ──
+    /* ── The bottom rack: left meters and the right Health/Map/Audio/Favorites row, on one line ──
        Both start at --rack-top. They sit in different flex columns so nothing can align them
        automatically; this variable is the single place to move the line, and the two offsets
        below are each measured from that column's own fixed content above (the scene grid on the
@@ -1023,7 +1023,7 @@
       display: grid;
       grid-template-columns: repeat(4, 90px);
       /* One (header, buttons) pair per section, and SCENES in the script below declares five of
-         them — Location, Chill, Solid, Crazy, Dynamic. The list used to name four pairs
+         them — Location, Dark, Normal, Crazy, Dynamic. The list used to name four pairs
          and stop, so when a fifth section was added the last two tracks fell through to implicit
          auto-sizing and the Dynamic row (All/Strobe/Pulse/Off) shrank to fit its content while
          every row above it stayed 72px. repeat() ties the count to the sections; grid-auto-rows
@@ -1041,7 +1041,7 @@
       border-color: #8a7a3a;
       color: #e0c866;
     }
-    /* Same grid look as .scenes, just three section-pairs (Chill/Solid/Crazy) instead of five —
+    /* Same grid look as .scenes, just three section-pairs (Dark/Normal/Crazy) instead of five —
        favoriting only ever concerns AUTO_SCENES (see SceneEngine.AUTO_SCENES). */
     .favorites-grid {
       grid-template-rows: repeat(3, 18px 72px);
@@ -1169,7 +1169,7 @@
     .s-all      { background: #ffffff; color: #999; text-shadow: 0 0 4px #000; box-shadow: 0 0 18px 4px rgba(255,255,255,0.55); }
     .s-off      { background: #0c0c0c; border-color: #181818; color: #666; }
 
-    /* ── Map / SNR / Favorites buttons — see .view-row ── */
+    /* ── Health / Map / Audio / Favorites buttons — see .view-row ── */
     .map-btn {
       position: relative;
       overflow: hidden;
@@ -1249,6 +1249,11 @@
        columns at all. Wide gives the meters one row per ten channels and the picker room to
        be an actual map. Collapses back to one column on a phone/portrait iPad. */
     .device-filter-inner.wide-panel { width: min(1100px, 94vw); }
+    /* The Audio page stacks two sections (Mic Light, BPM Detect) in one panel, so every
+       heading after the first needs the gap and the rule that used to be the edge of its
+       own overlay -- without them the two halves read as one long list of controls. */
+    .audio-section-head { margin-top: 26px !important; padding-top: 20px;
+                          border-top: 1px solid #242424; }
     .wide-panel .inputs-grid { grid-template-columns: repeat(10, 1fr); }
     .mic-detail-cols { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 22px;
                        align-items: start; }
@@ -1443,10 +1448,23 @@
     .health-head h3 { margin: 0; font-size: 12px; color: #aaa; text-transform: uppercase;
                       letter-spacing: 2px; font-weight: 700; }
     .health-sub { font-size: 9px; color: #555; letter-spacing: 0.8px; }
-    /* margin-left:auto lives HERE, not on .health-close: it absorbs the free space so this and
-       Close sit together at the right. Moving it back to .health-close strands this button next
-       to the title with a gap between them. */
-    .health-resync { margin-left: auto; font-size: 10px; font-weight: 700; letter-spacing: 1px;
+    /* margin-left:auto lives on the FIRST button of the right-hand cluster, not on
+       .health-close: it absorbs the free space so the whole cluster sits together at the right.
+       Put it on a later button instead and the earlier ones strand next to the title with a gap
+       between them. It moved from .health-resync to .health-restart 2026-09-19 when Restart was
+       added to the left of Re-sync — if the order ever changes again, this moves with it. */
+    .health-restart { margin-left: auto; position: relative; overflow: hidden;
+                      font-size: 10px; font-weight: 700; letter-spacing: 1px;
+                      text-transform: uppercase; color: #c55; background: #111;
+                      border: 1px solid #5a2a2a; border-radius: 8px; padding: 6px 14px; }
+    .health-restart:disabled { color: #555; border-color: #262626; }
+    /* The hold bar. A child rather than ::after so the JS can drive it with one style write and
+       snap it back on release without fighting a keyframe animation's own timeline. It sits
+       UNDER the label (z-index) and is why .health-restart is position:relative;overflow:hidden. */
+    .health-restart .hold-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0;
+                                 background: #5a2a2a; z-index: 0; }
+    .health-restart > span.hold-label { position: relative; z-index: 1; }
+    .health-resync { font-size: 10px; font-weight: 700; letter-spacing: 1px;
                      text-transform: uppercase; color: #6a6; background: #111;
                      border: 1px solid #2a5a2a; border-radius: 8px; padding: 6px 14px; }
     .health-resync:disabled { color: #555; border-color: #262626; }
@@ -2128,11 +2146,13 @@
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
     <!-- All controls in one bottom toolbar. Order is the owner's, set 2026-09-13: the two buttons
-         that START something (Search Again, Remap) lead, the four panels sit in the middle, and
+         that START something (Search Again, Remap) lead, the panels sit in the middle, and
          the three that BACK OUT of something (Simulate, Undo, Cancel) trail — so the destructive
          end of the row is always the same end, which matters when reaching for it in the dark.
          Search Again and Simulate keep their existing show/hide logic; they just occupy new
-         positions when shown. -->
+         positions when shown.
+         BPM Detect and Mic Light left this row 2026-09-19 for their own Audio page -- neither
+         has anything to do with mapping lights, and this row had grown to ten buttons. -->
     <div class="mapping-footer">
       <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
       <!-- Remap hands this session's scan straight to the pick screen, so there is no second
@@ -2143,10 +2163,6 @@
       <!-- Moved here from the main screen's view-row 2026-09 — only needed while mapping/checking
            reception, no reason to spend main-screen space on it permanently. -->
       <button id="signals-btn" class="map-footer-btn" onclick="openSignalModal()">SNR</button>
-      <!-- Labelled "Mic Light" (was "Inputs") 2026-09-13 — "Inputs" described the panel's plumbing,
-           not what you open it to do. The function names behind it are unchanged. -->
-      <button class="map-footer-btn" onclick="openBpmPanel()">BPM Detect</button>
-      <button class="map-footer-btn" onclick="openInputsPanel()">Mic Light</button>
       <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
       <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
       <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
@@ -2293,14 +2309,17 @@
 
     <div class="divider"></div>
 
-    <!-- Views: Map / SNR / Favorites — each opens a different view, same size -->
+    <!-- Views: Health / Map / Audio / Favorites — each opens a different view, same size -->
     <div class="view-row">
       <!-- Health sits to the LEFT of Map. .view-row is flex with .map-btn{flex:1}, so a third
            button shares the width automatically — no CSS change needed. -->
       <button class="map-btn" id="health-btn" onclick="openHealth()"
               title="Session performance: what broke, when, and what you were doing">Health</button>
       <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
-      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which chill/solid/crazy scenes Auto Scene is allowed to use">★ Favorites</button>
+      <!-- .view-row .map-btn is flex:1, so a fourth button just shares the width -- no CSS. -->
+      <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
+              title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
+      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="toggleFavoritesView()" title="Favorites: pick which dark/normal/crazy scenes Auto Scene is allowed to use">Favorites</button>
     </div>
 
     <div class="divider"></div>
@@ -2366,11 +2385,20 @@
   </div>
 
 
-  <!-- Mic Light: a live peak meter for every channel the desk offers, assigned or not. Titled to
-       match the footer button that opens it (renamed from "Inputs" 2026-09-13). The kick/snare
-       pickers used to live here too; they moved to their own BPM Detect panel 2026-09-13 so that
-       one screen does one job. Both panels share the meter grid component below. -->
-  <div id="inputs-panel-modal" class="device-filter-modal hidden">
+  <!-- Audio: everything about what the rig LISTENS to, on one screen. Opened by the "Audio"
+       button in the main view row (2026-09-19).
+
+       Both halves used to be their own full-screen overlays, launched from two buttons in the
+       Map footer. They were only there because that footer was where panels went, and it had
+       grown to ten buttons -- but "which channel is the kick" has nothing to do with mapping
+       lights. They are plain SECTIONS here, not nested overlays: there is one Close, for the
+       page, and nothing can end up stacked over anything else.
+
+       Both sections' meters are fed by channelLevels from the /state poll, so this page must
+       NOT throttle it the way openHealth does.
+       Mic Light was renamed from "Inputs" 2026-09-13; the function names behind it still say
+       inputs. BPM Detect was split out of it the same day. -->
+  <div id="audio-modal" class="device-filter-modal hidden">
     <div class="device-filter-inner wide-panel">
       <h3>Mic Light</h3>
       <p class="device-filter-hint">Live peak level on every input the desk is sending, whether or not it is assigned to anything. Sing into a channel and watch which bar moves — that is the channel to tap.</p>
@@ -2422,20 +2450,7 @@
           <div id="mic-detail-stage" class="mic-stage"></div>
         </div>
       </div>
-      <div class="device-filter-actions">
-        <button class="device-filter-cancel" onclick="closeInputsPanel()" style="flex: 1;">Close</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- BPM Detect: which desk channels the beat detector listens to. Split out of the Mic Light
-       panel 2026-09-13 — the two shared a screen only because they shared the meter grid, and
-       "which channel is the kick" and "which lights does this singer own" are different jobs.
-       The meters are here for the same reason they were there: you pick the channel whose bar
-       moves, instead of typing a number into a config file and restarting to find out. -->
-  <div id="bpm-panel-modal" class="device-filter-modal hidden">
-    <div class="device-filter-inner wide-panel">
-      <h3>BPM Detect</h3>
+      <h3 class="audio-section-head">BPM Detect</h3>
       <p class="device-filter-hint">Which channels the beat detector listens to. Hit the kick and watch which bar moves — that is the kick channel.</p>
       <div id="bpm-grid" class="inputs-grid"></div>
       <div class="inputs-assign">
@@ -2444,7 +2459,7 @@
         <span class="inputs-assign-note" id="inputs-assign-note"></span>
       </div>
       <div class="device-filter-actions">
-        <button class="device-filter-cancel" onclick="closeBpmPanel()" style="flex: 1;">Close</button>
+        <button class="device-filter-cancel" onclick="closeAudioPanel()" style="flex: 1;">Close</button>
       </div>
     </div>
   </div>
@@ -2459,6 +2474,11 @@
              frozen on one colour. Nothing can detect that state, so this cannot be automatic —
              the periodic version of it blinked the rope every 10s and was removed 2026-09-16.
              Lives here because Health is the "something looks wrong" panel. -->
+        <!-- Restart the whole server process. Held for 5s rather than tapped: this takes the
+             stage dark for ~15s, and the Health panel is something you open mid-show. The hold
+             is wired by attachHoldConfirm() at load, not by an onclick. -->
+        <button class="health-restart" id="health-restart-btn"
+                title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart</span></button>
         <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
                 title="Force every strip back into streaming mode. Use when a strip is stuck on one colour.">Re-sync Strips</button>
         <button class="health-close" onclick="closeHealth()">Close</button>
@@ -2561,21 +2581,27 @@
       ], col: true
     },
     { id: 'everywhereallatonce', cls: 's-everywhereallatonce', label: 'Everywhere all at once', icon: '✦' },
-    { section: 'Chill' },
+    // Rows regrouped 2026-09-19 (was Chill/Solid/Crazy, grouped by how busy a scene looks).
+    // These three names and their membership MUST match SceneEngine.SCENE_GROUPS in
+    // stage_lighting.py -- the server picks a ROW from beat confidence (DARK when the beat is
+    // weak, CRAZY when it is confident, see _auto_choose_group) and publishes the row name to
+    // /state, which the Auto readout prints verbatim. hil/test_auto_rotation.py cross-checks
+    // this list against the server's groups so the two cannot drift apart silently.
+    { section: 'Dark' },
+    { id: 'ocean', cls: 's-ocean',label: 'Ocean',      icon: '🌊' },
+    { id: 'sparkle',   cls: 's-sparkle',  label: 'Sparkle',    icon: '✦' },
+    { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
+    { id: 'fireworks', cls: 's-explode',  label: 'Fireworks',  icon: '💥' },
+    { section: 'Normal' },
     { id: 'aurora',    cls: 's-aurora',   label: 'Aurora',     icon: '🌌' },
+    { id: 'subdivide', cls: 's-subdivide',label: 'Subdivide',  icon: '▦' },
     { id: 'mirror',    cls: 's-mirror',   label: 'Mirror',     icon: '⇋' },
     { id: 'rainbow',   cls: 's-rainbow',  label: 'Rainbow',    icon: '◑' },
-    { id: 'ocean', cls: 's-ocean',label: 'Ocean',      icon: '🌊' },
-    { section: 'Solid' },
+    { section: 'Crazy' },
     { id: 'split',     cls: 's-checkers', label: 'Split',      icon: '⇄' },
     { id: 'checkers',  cls: 's-split',    label: 'Checkers',   icon: '◑' },
-    { id: 'subdivide', cls: 's-subdivide',label: 'Subdivide',  icon: '▦' },
-    { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
-    { section: 'Crazy' },
-    { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
-    { id: 'sparkle',   cls: 's-sparkle',  label: 'Sparkle',    icon: '✦' },
     { id: 'heartbeat', cls: 's-heartbeat',label: 'Heartbeat',  icon: '❤' },
-    { id: 'fireworks', cls: 's-explode',  label: 'Fireworks',  icon: '💥' },
+    { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
     { section: 'Dynamic' },
     { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
     { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
@@ -3142,7 +3168,7 @@
   }
 
   // ── Favorites view ───────────────────────────────────────────────────
-  // A separate, simpler render of just the Chill/Solid/Crazy scenes (SceneEngine.AUTO_SCENES) —
+  // A separate, simpler render of just the Dark/Normal/Crazy scenes (SceneEngine.AUTO_SCENES) —
   // same buttons as the main board, but a tap here toggles favorite status (Auto Scene rotation
   // eligibility) instead of switching scenes, and the white "selected" ring instead marks which
   // scenes are currently favorited. Independent of currentScene/setScene entirely.
@@ -3155,7 +3181,7 @@
     let section = null;
     SCENES.forEach(s => {
       if (s.section !== undefined) { section = s.section; return; }
-      if (!['Chill', 'Solid', 'Crazy'].includes(section)) return;
+      if (!['Dark', 'Normal', 'Crazy'].includes(section)) return;
       const btn = buildSceneBtn(s, (btn, sceneId) => {
         btn.onclick = () => tapFavorite(sceneId);
       });
@@ -5168,8 +5194,11 @@
   // DOM work behind a closed modal is 30Hz of nothing.
   let _inputsPanelOpen = false;
 
-  async function openInputsPanel() {
-    document.getElementById('inputs-panel-modal').classList.remove('hidden');
+  // Section-level, NOT overlay-level: showing/hiding the page itself is openAudioPanel's job.
+  // _inputsPanelOpen still means exactly what it always did -- "this section is on screen" --
+  // which is what the five gates that read it (the /state slot-adoption guard, the two poll
+  // repaints, _paintMicStage, applyBeatChannels) actually care about.
+  async function _openMicLightSection() {
     _inputsPanelOpen = true;
     _buildInputsPanel();
     _updateInputsPanel();
@@ -5187,10 +5216,9 @@
     } catch (e) { /* the meters still work; only assignment needs the map */ }
   }
 
-  function closeInputsPanel() {
+  function _closeMicLightSection() {
     _inputsPanelOpen = false;
     _micSel = null;
-    document.getElementById('inputs-panel-modal').classList.add('hidden');
   }
 
   // What each channel is currently doing, by desk channel number. Built from the same /state
@@ -5276,17 +5304,30 @@
   // "kick" on one screen and "open this channel's lights" on another is a mode you cannot see.
   let _bpmPanelOpen = false;
 
-  function openBpmPanel() {
-    document.getElementById('bpm-panel-modal').classList.remove('hidden');
+  function _openBpmSection() {
     _bpmPanelOpen = true;
     _buildMeterGrid('bpm-grid', 'bpm', false);
     _updateMeterGrid('bpm-grid', 'bpm', false);
     _buildBeatSelects(channelLevels.length);
   }
 
-  function closeBpmPanel() {
+  function _closeBpmSection() {
     _bpmPanelOpen = false;
-    document.getElementById('bpm-panel-modal').classList.add('hidden');
+  }
+
+  // ── The Audio page ────────────────────────────────────────
+  // One overlay holding both sections above. Deliberately does NOT throttle the poll the way
+  // openHealth does -- both sections' meters ARE the poll.
+  function openAudioPanel() {
+    document.getElementById('audio-modal').classList.remove('hidden');
+    _openBpmSection();
+    _openMicLightSection();   // async, and the only one that fetches; started last on purpose
+  }
+
+  function closeAudioPanel() {
+    _closeMicLightSection();
+    _closeBpmSection();
+    document.getElementById('audio-modal').classList.add('hidden');
   }
 
   // ── Mic Lights, inside the Inputs panel ──────────────────────────────────
@@ -6137,6 +6178,57 @@
       .then(() => setTimeout(() => { b.textContent = label; b.disabled = false; }, 2000));
   }
 
+  // ── Hold-to-confirm ──────────────────────────────────────────────────
+  // A generic 5s-hold gate for a button whose action you must not be able to fat-finger.
+  // Deliberately NOT built on attachHoldBehavior (the 200ms scene-preview gesture): that one is
+  // welded to setScene/tapchase and its threshold is a preview delay, not a confirmation.
+  //
+  // The button must contain <i class="hold-fill"></i> — that bar is the only feedback that the
+  // hold is counting, and without it a 5s press is indistinguishable from a dead button.
+  // Pointer capture is what makes a finger sliding off the button still register as a release.
+  function attachHoldConfirm(btn, seconds, onFire) {
+    if (!btn) return;
+    const fill = btn.querySelector('.hold-fill');
+    let timer = null, fired = false;
+    const reset = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (fill) { fill.style.transition = 'none'; fill.style.width = '0'; }
+    };
+    btn.addEventListener('pointerdown', (e) => {
+      if (btn.disabled) return;
+      e.preventDefault();
+      try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+      fired = false;
+      if (fill) {
+        // Force a reflow between the reset and the transition, or the browser coalesces the
+        // two style writes and the bar jumps straight to 100%.
+        fill.style.transition = 'none';
+        fill.style.width = '0';
+        void fill.offsetWidth;
+        fill.style.transition = 'width ' + seconds + 's linear';
+        fill.style.width = '100%';
+      }
+      timer = setTimeout(() => { fired = true; reset(); onFire(); }, seconds * 1000);
+    });
+    // `fired` guards the double-fire: the release that follows a successful hold must not undo
+    // anything, and lostpointercapture arrives after pointerup for the same press.
+    ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture'].forEach(ev =>
+      btn.addEventListener(ev, () => { if (!fired) reset(); }));
+  }
+
+  // Restart the whole server. The process exits and systemd (Restart=always, RestartSec=5)
+  // starts a fresh one, so the stage is dark for roughly 15s. Nothing comes back on this fetch
+  // — the server is gone before it would answer — so the button stays disabled and the normal
+  // poll picks the rig back up when it returns.
+  function restartServer() {
+    const b = document.getElementById('health-restart-btn');
+    if (!b || b.disabled) return;
+    const label = b.querySelector('.hold-label');
+    b.disabled = true;
+    if (label) label.textContent = 'restarting…';
+    fetch('/restart', { method: 'POST' }).catch(() => {});
+  }
+
   function _healthBuildRange() {
     const row = document.getElementById('health-range');
     row.innerHTML = '';
@@ -6601,6 +6693,8 @@
   updatePulseRateBtns(pulseRate);
   buildScenes();
   buildFavoritesView();
+  // Health's Restart is a 5-second hold, not a click — see attachHoldConfirm.
+  attachHoldConfirm(document.getElementById('health-restart-btn'), 5, restartServer);
   document.getElementById('btn-off')?.classList.add('active');
   applyNoDriftState(PRESETS[selectedSwatch]);
   // Self-scheduling poll at ~10 Hz (_pollIntervalMs); the server caps the real animation

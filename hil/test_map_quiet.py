@@ -56,8 +56,8 @@ class _Eng(object):
     MANUAL_HOLD_SCENES = sl.SceneEngine.MANUAL_HOLD_SCENES
     AUTO_WINDOW_BEATS = sl.SceneEngine.AUTO_WINDOW_BEATS
     SCENE_GROUPS = sl.SceneEngine.SCENE_GROUPS
-    AUTO_CONF_CHILL_MAX = sl.SceneEngine.AUTO_CONF_CHILL_MAX
-    AUTO_CONF_SOLID_MAX = sl.SceneEngine.AUTO_CONF_SOLID_MAX
+    AUTO_CONF_DARK_MAX = sl.SceneEngine.AUTO_CONF_DARK_MAX
+    AUTO_CONF_NORMAL_MAX = sl.SceneEngine.AUTO_CONF_NORMAL_MAX
     _beat_index = sl.SceneEngine._beat_index
     _auto_choose_group = sl.SceneEngine._auto_choose_group
     _favorite_pool = sl.SceneEngine._favorite_pool
