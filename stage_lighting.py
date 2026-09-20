@@ -721,6 +721,17 @@ AUDIO_HEAL_MAX_INTERVAL_S = 600.0  # ceiling on the self-heal's escalating retry
 AUDIO_UI24_RETRY_S = 5.0       # cooldown between attempts to open the Ui24 desk feed. Matches
                                # _find_device's own 5s /dev/dsp poll, so a desk that comes up late
                                # is picked up on the same cadence a dongle is.
+AUDIO_SOURCE_RECHECK_S = 15.0  # while a /dev/dsp dongle (the aux input) is happily capturing, how
+                               # often to ask whether the Ui24 desk has been plugged in since. The
+                               # source used to be chosen ONCE per capture-loop entry, and a loop
+                               # that is hearing audio never ends -- so a desk plugged in mid-set
+                               # was invisible until the process restarted (reported 2026-09-19:
+                               # "it needs a restart for USB to work"). This is the whole reason
+                               # that restart is no longer needed. 15s rather than the 5s
+                               # _find_device polls at, because this runs INSIDE the realtime
+                               # capture loop: the desk waits a few extra seconds, and a rig that
+                               # is running fine pays a /proc read three times a minute. See
+                               # _AudioCaptureWorker._better_source_available.
 AUDIO_UI24_DEAD_S = 3.0        # how long Ui24Source.error may stay set before _ui24_source() tears
                                # the source down and reopens it. Long enough to ride out a hiccup,
                                # short enough that a replugged cable comes back while you are still
@@ -1016,7 +1027,21 @@ AUDIO_DSP_DEVICE_KICK = AUDIO_DSP_DEVICE  # kick capture keeps the historical si
 AUDIO_DSP_DEVICE_SNARE = "/dev/dsp1"  # optional second dongle, dedicated snare feed. When
                                # absent, snare falls back to being derived from the kick
                                # dongle's own buffer exactly as it always has (see
-                               # AudioTempo._snare_capture_loop).
+                               # _AudioCaptureWorker._snare_capture_loop).
+
+
+def _asound_cards_text():
+    """The ALSA card list, or None where there is no /proc to read (i.e. not Linux).
+
+    One reader for the two callers that need it -- _detect_usb_dongle_dsp_paths, which maps the
+    aux dongles to /dev/dspN, and _AudioCaptureWorker._usb_desk_present, which asks whether the
+    Ui24 has been plugged in. Also the seam the hil tests substitute a fake card list at.
+    """
+    try:
+        with open("/proc/asound/cards") as f:
+            return f.read()
+    except Exception:
+        return None
 
 
 def _detect_usb_dongle_dsp_paths():
@@ -1031,10 +1056,8 @@ def _detect_usb_dongle_dsp_paths():
     /dev/dsp3+ and the hardcoded paths silently open the Pi's own (captureless) audio outputs
     instead -- no error, just permanently-zero levels. Skips the Ui24 itself (it never goes
     through this path -- see _ui24_source) and anything that isn't a USB-Audio card."""
-    try:
-        with open("/proc/asound/cards") as f:
-            text = f.read()
-    except Exception:
+    text = _asound_cards_text()
+    if text is None:
         return []
     paths = []
     for line in text.splitlines():
@@ -2810,6 +2833,9 @@ class _AudioCaptureWorker:
         self._ui24_error_since = None   # monotonic time the live source started erroring, so a dead
                                         # stream (desk unplugged) gets rebuilt rather than handed
                                         # back broken forever. See _ui24_source.
+        self._desk_hint_warned = False  # one-shot: the desk hint matched no USB-Audio card. See
+                                        # _usb_desk_present -- a silent mismatch would quietly
+                                        # disable hot-plug switching for the whole process.
         self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
         self.snare_device = snare_device  # optional dedicated snare dongle; None -> auto-detect
                                   # AUDIO_DSP_DEVICE_SNARE, and if that's absent too, snare stays
@@ -3120,6 +3146,56 @@ class _AudioCaptureWorker:
         device = dongles[1] if len(dongles) > 1 else AUDIO_DSP_DEVICE_SNARE
         return device if os.path.exists(device) else None
 
+    def _usb_desk_present(self):
+        """Cheap "has the Ui24 been plugged in?" probe: one /proc/asound/cards read, no PortAudio.
+
+        Deliberately NOT `_ui24_source()`. That opens the desk for real, and on a miss
+        ui24_audio._find_device pays a full PortAudio _terminate()/_initialize() to defeat its
+        cached device list -- hundreds of milliseconds, inside the realtime capture loop, which
+        would splice the audio timeline and show up as AUDIO-LAG drops every recheck. This runs
+        first so that price is only ever paid when there is actually something new to open.
+
+        The match is the same hint ui24_audio.Ui24Source uses (cfg["device"], default "Ui24"),
+        looked for in the ALSA card name. That the desk appears in this file at all is already
+        relied on by _detect_usb_dongle_dsp_paths, which excludes it BY THAT NAME.
+
+        A card list we cannot read at all (no /proc, i.e. not Linux) answers True: better to fall
+        through to the real open than to disable switching entirely on an unknown box.
+        """
+        text = _asound_cards_text()
+        if text is None:
+            return True
+        hint = ((self.ui24_cfg or {}).get("device") or "Ui24").lower()
+        usb = [ln.strip() for ln in text.splitlines()
+               if ln.strip() and ln.strip()[0].isdigit() and "USB-Audio" in ln]
+        if any(hint in ln.lower() for ln in usb):
+            return True
+        # A hint that matches nothing would silently disable hot-plug switching forever, and
+        # "the USB still needs a restart" is exactly the bug this whole path exists to kill. Say
+        # so once per process, naming what WAS there, so it is a log line and not a mystery.
+        if usb and not self._desk_hint_warned:
+            self._desk_hint_warned = True
+            _diag_record("AUDIO-SOURCE",
+                         "desk hint %r matches no USB-Audio card; saw %s" % (hint, usb))
+        return False
+
+    def _better_source_available(self, device):
+        """True when we are on the aux dongle and the Ui24 desk is now open and live.
+
+        One-directional on purpose. The desk is the preferred source (that is what _find_device
+        has always said), so it preempts a working dongle; a dongle never preempts the desk. A
+        desk that DIES is already handled without this -- Ui24Source.error / feeds_closed rebuild
+        it in _ui24_source(), and a closed _Consumer pipe hands the capture loop an empty read,
+        which it already treats as "device closed/unplugged" and breaks on.
+        """
+        if not isinstance(device, str):
+            return False        # already on the desk; nothing outranks it
+        if not self.ui24_cfg.get("enabled"):
+            return False
+        if not self._usb_desk_present():
+            return False
+        return self._ui24_source() is not None
+
     def _run(self):
         while self._enabled:
             device = self._find_device()
@@ -3182,7 +3258,13 @@ class _AudioCaptureWorker:
     def _mixer_for_dsp(dsp_device):
         """OSS pairs /dev/dspN with /dev/mixerN (N omitted for card 0) — the two dongles need
         their OWN mixer node, or setting gain on one after opening the other just hits whichever
-        card /dev/mixer happens to default to."""
+        card /dev/mixer happens to default to.
+
+        Passing the device is not optional on the Pi. The bare default is /dev/mixer == ALSA card
+        0, and card 0 is only the kick dongle on a box with no onboard sound (the old OpenWrt
+        router). The Pi registers bcm2835 Headphones and two HDMI outputs first, so the dongles
+        land on card 4+ and the bare call trims a headphone OUTPUT while the capture keeps the
+        driver's default gain. Silent in every way except the level — see _capture_loop."""
         return dsp_device.replace("/dsp", "/mixer", 1) if dsp_device else "/dev/mixer"
 
     def _apply_mixer_gain(self, dsp_device=None):
@@ -3239,6 +3321,7 @@ class _AudioCaptureWorker:
             skew_lo = None
             skew_lo_wall = t0
             last_slew_wall = t0
+            next_src_check = t0 + AUDIO_SOURCE_RECHECK_S   # see _capture_loop's copy
             samples_seen = 0
             chunk_bytes = AUDIO_CAPTURE_CHUNK * 2
             chunk_s = AUDIO_CAPTURE_CHUNK / capture_rate
@@ -3378,6 +3461,16 @@ class _AudioCaptureWorker:
                     _diag_record("AUDIO-HEAL-SNARE",
                                  f"silent {self._heal_snare.quiet_for:.0f}s, reopening {device}")
                     break   # _run_snare reopens the device on the next pass
+
+                # Same desk hot-plug probe the kick loop runs, for the same reason. Both loops
+                # need it: they pick their devices independently, so leaving this one pinned to
+                # the snare dongle while the kick moved to the desk would mix two sources.
+                if wall >= next_src_check:
+                    next_src_check = wall + AUDIO_SOURCE_RECHECK_S
+                    if self._better_source_available(device):
+                        _diag_record("AUDIO-SOURCE-SNARE",
+                                     f"Ui24 desk available, leaving {device} for it")
+                        break   # _run_snare re-picks via _find_snare_device
         finally:
             self._snare_proc = None
             try:
@@ -3410,7 +3503,13 @@ class _AudioCaptureWorker:
             if abs(capture_rate - AUDIO_SAMPLE_RATE) > 1:
                 _diag_record("AUDIO-RATE",
                              f"asked {AUDIO_SAMPLE_RATE}Hz, granted {capture_rate:.0f}Hz")
-            self._apply_mixer_gain()
+            # `device`, NOT the bare default. Omitting it sends the gain to /dev/mixer -- ALSA
+            # card 0 -- which on the OpenWrt router happened to BE the kick dongle and on the Pi
+            # is the board's own headphone output. The effect on the Pi was that AUDIO_MIC_GAIN
+            # was never applied to the aux capture at all: it sat at the driver default, which is
+            # far hotter, and the desk's aux send had to be pulled ~20dB to compensate (reported
+            # 2026-09-19). _snare_capture_loop always passed it; this one did not.
+            self._apply_mixer_gain(device)
 
             kick_filt = _BandFilter(rate, "lp")
             high_filt = _BandFilter(rate, "hp")
@@ -3471,6 +3570,10 @@ class _AudioCaptureWorker:
             last_tempo_est = 0.0
             last_clock_log = t0
             last_level_log = t0
+            # One full interval of grace before the first probe: we only just chose this device,
+            # so asking again immediately is pure cost. Local, not instance state, because the
+            # only thing the probe can do is END this loop. See AUDIO_SOURCE_RECHECK_S.
+            next_src_check = t0 + AUDIO_SOURCE_RECHECK_S
             # Rolling "how loud has the music been" envelope, in raw sample units. Jumps straight to
             # any new peak and decays with AUDIO_LOUD_DECAY_S; the relative half of the level gate
             # is measured against it. Starts at 0 so the gate is purely absolute until the mic has
@@ -4265,12 +4368,25 @@ class _AudioCaptureWorker:
                 if _act == "gain":
                     _diag_record("AUDIO-HEAL",
                                  f"silent {self._heal.quiet_for:.0f}s, re-applying mixer "
-                                 f"gain -> {self._apply_mixer_gain()}")
+                                 f"gain -> {self._apply_mixer_gain(device)}")
                 elif _act == "reopen":
                     self._benign_reopen = True   # tell _run this wasn't a real error
                     _diag_record("AUDIO-HEAL",
                                  f"silent {self._heal.quiet_for:.0f}s, reopening {device}")
                     break   # _run reopens the device on the next pass
+
+                # Has the Ui24 desk turned up while we have been listening to the aux dongle?
+                # Without this the answer is only ever asked at loop ENTRY, and a loop that is
+                # hearing audio never exits -- which is why plugging the desk in used to need a
+                # restart. Benign, like the self-heal reopen above: this is not an error and must
+                # not cost heard_sound_ever (see the comment block in _run).
+                if wall >= next_src_check:
+                    next_src_check = wall + AUDIO_SOURCE_RECHECK_S
+                    if self._better_source_available(device):
+                        self._benign_reopen = True
+                        _diag_record("AUDIO-SOURCE",
+                                     f"Ui24 desk available, leaving {device} for it")
+                        break   # _run re-picks, and _find_device prefers the desk
 
                 if AUDIO_LEVEL_LOG_S and wall - last_level_log >= AUDIO_LEVEL_LOG_S and lvl_chunks:
                     # The only window into what the mic is actually hearing. peak/mean/rms are raw
@@ -4281,7 +4397,8 @@ class _AudioCaptureWorker:
                                  f"rms={(lvl_sumsq / lvl_chunks) ** 0.5:.0f} "
                                  f"above={100.0 * lvl_above / lvl_chunks:.0f}% "
                                  f"gate={gate:.0f} clip={lvl_clipped} "
-                                 f"mic_gain={self._mixer_gain_readback()} "
+                                 f"mic_gain={self._mixer_gain_readback(device)}"
+                                 f"@{self._mixer_for_dsp(device) if isinstance(device, str) else 'ui24'} "
                                  f"no_signal={self.shared.no_signal}")
                     last_level_log = wall
                     lvl_peak = lvl_sum = lvl_sumsq = 0.0
