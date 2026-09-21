@@ -34,10 +34,22 @@ def check(label, ok, detail=""):
 
 
 class _FakeShared(object):
+    """The shared-memory block, to the extent _ui24_source() touches it.
+
+    The mic/channel arrays are here because tearing a desk down BLANKS them (see
+    _zero_desk_levels): a stub that does not carry them would make this file fail for a reason
+    that has nothing to do with what it tests, and a stub that silently absorbed the writes
+    would hide whether the blanking happened at all."""
+
     def __init__(self):
         self.vox_env = [0.0] * 8
         self.vox_level_raw = [0.0] * 8
         self.vox_gate = 0.0
+        self.mic_env = [0.0] * 8
+        self.mic_level_raw = [0.0] * 8
+        self.mic_live_raw = [0.0] * 8
+        self.channel_levels = [0.0] * 32
+        self.channel_count = 0
 
 
 class _FakeSrc(object):

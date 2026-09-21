@@ -732,6 +732,33 @@ AUDIO_SOURCE_RECHECK_S = 15.0  # while a /dev/dsp dongle (the aux input) is happ
                                # capture loop: the desk waits a few extra seconds, and a rig that
                                # is running fine pays a /proc read three times a minute. See
                                # _AudioCaptureWorker._better_source_available.
+AUDIO_FEED_STALL_S = 3.0       # a capture device that delivers NO bytes at all for this long is
+                               # dead, and the loop reading it gives up so the source can be
+                               # rebuilt. Silence is not absence: every source here streams
+                               # continuously and sends zeros when the room is quiet, so "nothing
+                               # arrived" can only mean the device went away.
+                               #
+                               # Without this, unplugging the mixer froze the whole rig.
+                               # Ui24Source._run() catches the read error, sets .error and sleeps
+                               # forever against a handle bound to a device index that no longer
+                               # exists; its _Consumer pipes stay OPEN, so the capture loops never
+                               # see EOF, never break, and sit in `if not ready: continue` for
+                               # ever. Nothing then calls _ui24_source() -- _better_source_available
+                               # returns False immediately when the desk is already the device --
+                               # so the rebuild-on-.error path it documents could never actually
+                               # run, and the fallback to the aux dongle never happened. Worse,
+                               # every published number (level, silent_for, mic_env, channel_levels)
+                               # kept whatever value it held at the instant of the unplug, so Auto
+                               # Dim read a permanently loud room and un-parked the stage.
+                               # Reported and reproduced 2026-09-21 ("frozen, they update one more
+                               # time after unplug and then stay... it appears to unsilence the rig
+                               # because levels are pinned high").
+                               #
+                               # 3.0s, against a 0.5s select timeout: long enough that no scheduling
+                               # hiccup on a loaded Pi can trip it (the desk delivers a block every
+                               # 8ms), short enough that a yanked cable costs a few seconds rather
+                               # than the rest of the show.
+
 AUDIO_UI24_DEAD_S = 3.0        # how long Ui24Source.error may stay set before _ui24_source() tears
                                # the source down and reopens it. Long enough to ride out a hiccup,
                                # short enough that a replugged cable comes back while you are still
@@ -1042,6 +1069,16 @@ def _asound_cards_text():
             return f.read()
     except Exception:
         return None
+
+
+def _device_name(device):
+    """What to call a capture device in a log line: a /dev/dsp path, or the desk feed's name.
+
+    A _Consumer has no path -- printing its repr would put an object address in the log, which
+    tells the next reader nothing about which input just died."""
+    if isinstance(device, str):
+        return device
+    return "ui24:%s" % getattr(device, "name", "?")
 
 
 def _detect_usb_dongle_dsp_paths():
@@ -3021,6 +3058,22 @@ class _AudioCaptureWorker:
         device = dongles[0] if dongles else AUDIO_DSP_DEVICE_KICK
         return device if os.path.exists(device) else None
 
+    def _zero_desk_levels(self):
+        """Blank the desk-only readouts the moment the desk goes away.
+
+        mic_env / mic_level_raw / mic_live_raw / channel_levels have exactly one writer -- the
+        Ui24 reader thread -- so a desk that dies leaves every mic light latched at whatever it
+        was showing and every input meter frozen on its last bar. Zeroing here is what makes an
+        unplug LOOK like an unplug in the UI instead of like a room that is still singing.
+        Nothing else publishes these, so there is no writer to race with."""
+        for i in range(8):
+            self.shared.mic_env[i] = 0.0
+            self.shared.mic_level_raw[i] = 0.0
+            self.shared.mic_live_raw[i] = 0.0
+        for i in range(self.shared.channel_count):
+            self.shared.channel_levels[i] = 0.0
+        self.shared.channel_count = 0
+
     def _ui24_source(self):
         """The multichannel desk feed, opened lazily and rebuilt on death, or None.
 
@@ -3048,6 +3101,7 @@ class _AudioCaptureWorker:
                     self._ui24.close()
                 except Exception:
                     pass
+                self._zero_desk_levels()
                 self._ui24 = None
                 self._ui24_error_since = None
                 self._ui24_next_try = 0.0   # fall straight through to the reopen below
@@ -3065,6 +3119,7 @@ class _AudioCaptureWorker:
                     self._ui24.close()
                 except Exception:
                     pass
+                self._zero_desk_levels()
                 self._ui24 = None
                 self._ui24_error_since = None
                 self._ui24_next_try = 0.0   # rebuild now, not after another cooldown
@@ -3205,12 +3260,42 @@ class _AudioCaptureWorker:
             return False
         return self._ui24_source() is not None
 
+    def _no_device_silence(self, gone_since):
+        """Keep the published audio picture honest while there is nothing to listen to.
+
+        Every other writer of these fields is a capture loop, so when no device can be opened
+        they simply STOP being written and hold whatever they said at the instant the cable came
+        out. Auto Dim reads `silent_for` (see AUDIO_DIM_QUIET_S) and would keep reading the last
+        loud value for ever, which is the "it appears to unsilence the rig because levels are
+        pinned high" half of the 2026-09-21 unplug report: the stall break below ends the loop,
+        but something still has to say the room has gone quiet.
+
+        Deliberately the opposite of the carry-over in _run's restart path. That case is a
+        reopen of a device that is still there and says nothing new about the room; this one is
+        "we cannot hear anything at all", which is real evidence of silence and is what the
+        stage should act on."""
+        self.shared.silent_for = max(0.0, time.time() - gone_since)
+        self.shared.level = 0.0
+        self.shared.audible = False
+        self.shared.no_signal = True
+        for i in range(8):
+            self.shared.mic_env[i] = 0.0
+            self.shared.mic_level_raw[i] = 0.0
+            self.shared.mic_live_raw[i] = 0.0
+        for i in range(self.shared.channel_count):
+            self.shared.channel_levels[i] = 0.0
+
     def _run(self):
+        gone_since = None
         while self._enabled:
             device = self._find_device()
             if not device:
+                if gone_since is None:
+                    gone_since = time.time()
+                self._no_device_silence(gone_since)
                 time.sleep(5)   # no dongle plugged in yet — keep polling, never crash the rig
                 continue
+            gone_since = None
             self._benign_reopen = False
             try:
                 self._capture_loop(device)
@@ -3408,13 +3493,19 @@ class _AudioCaptureWorker:
             silence_started = None
             settle_until = t0 + AUDIO_REOPEN_SETTLE_S   # see AUDIO_REOPEN_SETTLE_S / _capture_loop
 
+            last_data_wall = t0        # see AUDIO_FEED_STALL_S
             while self._enabled:
                 ready, _, _ = select.select([dsp], [], [], 0.5)
                 if not ready:
+                    if time.time() - last_data_wall >= AUDIO_FEED_STALL_S:
+                        _diag_record("AUDIO-ERR", "snare feed silent %.1fs on %s, giving it up"
+                                     % (time.time() - last_data_wall, _device_name(device)))
+                        break
                     continue
                 raw = dsp.read(chunk_bytes)
                 if not raw:
                     break   # device closed/unplugged
+                last_data_wall = time.time()
 
                 pending = [raw]
                 while len(pending) < drain_max_chunks:
@@ -3639,6 +3730,7 @@ class _AudioCaptureWorker:
             # so asking again immediately is pure cost. Local, not instance state, because the
             # only thing the probe can do is END this loop. See AUDIO_SOURCE_RECHECK_S.
             next_src_check = t0 + AUDIO_SOURCE_RECHECK_S
+            last_data_wall = t0        # see AUDIO_FEED_STALL_S
             # Rolling "how loud has the music been" envelope, in raw sample units. Jumps straight to
             # any new peak and decays with AUDIO_LOUD_DECAY_S; the relative half of the level gate
             # is measured against it. Starts at 0 so the gate is purely absolute until the mic has
@@ -3733,10 +3825,18 @@ class _AudioCaptureWorker:
                 # silence, rather than sitting in read() until the next sample arrives.
                 ready, _, _ = select.select([dsp], [], [], 0.5)
                 if not ready:
+                    # Nothing at all, for long enough that the device must be gone. See
+                    # AUDIO_FEED_STALL_S -- this is the ONLY thing that ends this loop when the
+                    # desk is unplugged, because its pipe never closes.
+                    if time.time() - last_data_wall >= AUDIO_FEED_STALL_S:
+                        _diag_record("AUDIO-ERR", "feed silent %.1fs on %s, giving it up"
+                                     % (time.time() - last_data_wall, _device_name(device)))
+                        break
                     continue
                 raw = dsp.read(chunk_bytes)
                 if not raw:
                     break   # device closed/unplugged
+                last_data_wall = time.time()
 
                 # ---- catch up with the room -------------------------------------------------
                 # /dev/dsp buffers whatever this loop was too slow to collect, and until this
