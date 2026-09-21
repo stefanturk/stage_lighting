@@ -1728,8 +1728,15 @@
     }
     .input-cell-head { display: flex; justify-content: space-between; align-items: baseline; }
     .input-cell-ch { font-size: 11px; font-weight: 600; color: #888; }
-    .input-cell-bar { width: 100%; height: 4px; border-radius: 2px; background: #242424; overflow: hidden; }
-    .input-cell-bar i { display: block; height: 100%; width: 0%; background: #4a4a4a; transition: width 80ms linear; }
+    .input-cell-bar { position: relative; width: 100%; height: 4px; border-radius: 2px; background: #242424; }
+    .input-cell-bar i { display: block; height: 100%; width: 0%; background: #4a4a4a; transition: width 80ms linear;
+                        border-radius: 2px; }
+    /* The silence threshold, drawn only on the two channels it actually judges (see
+       _updateMeterGrid). Same amber as the mic-light tick, because it means the same thing:
+       "this is the line the bar has to clear". overflow:hidden came off the bar above so this
+       can overhang it by a pixel and stay visible against a full-width fill. */
+    .input-cell-bar u { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #e0a944;
+                        text-decoration: none; border-radius: 1px; }
     /* A channel that is doing a job is named, so you can tell "nothing is patched here" from
        "this is the kick and it is silent" -- the two look identical on a bar alone, and telling
        them apart is exactly what cost a debugging session. */
@@ -1799,6 +1806,15 @@
       padding: 3px 6px; font-size: 12px;
     }
     .inputs-assign-note { font-size: 10px; color: #6a8; }
+    /* The silence threshold row. Always on screen under the two selects -- it is not per
+       channel, so it has no detail panel to hide in the way a mic light's threshold does. */
+    .silence-row { border-top: 1px solid #222; padding-top: 12px; margin-top: 2px; }
+    .silence-row .silence-head { display: flex; justify-content: space-between; align-items: baseline;
+                                 font-size: 11px; color: #888; margin-bottom: 6px; }
+    .silence-row .silence-head b { color: #e0a944; font-weight: 600; }
+    .silence-row .silence-head span.silence-now { color: #6a8; }
+    .silence-row input[type=range] { width: 100%; }
+    .silence-hint { font-size: 10px; color: #666; margin: 6px 0 0; line-height: 1.45; }
     /* Disabled position dot in mapping assign step (cross out with ✕) */
     .mapping-dot.disabled-pos {
       border-style: dashed;
@@ -2504,6 +2520,20 @@
         <label>Kick <select id="kick-ch-select" onchange="applyBeatChannels()"></select></label>
         <label>Snare <select id="snare-ch-select" onchange="applyBeatChannels()"></select></label>
         <span class="inputs-assign-note" id="inputs-assign-note"></span>
+      </div>
+      <!-- Always visible, and deliberately NOT inside a per-channel detail panel: one number
+           gates both feeds, so there is nothing to select before you can set it. -->
+      <div class="silence-row">
+        <div class="silence-head">
+          <span>Anything quieter than this is silence</span>
+          <span class="silence-now" id="silence-now">now 0</span>
+          <b id="silence-thresh">5000</b>
+        </div>
+        <input type="range" id="silence-slider" min="0" max="1000" step="1" value="0"
+               oninput="onSoundFloorInput()" onchange="applySoundFloor()">
+        <p class="silence-hint">The amber line on the kick and snare meters above. Play at the
+          volume you will actually be at, then drag the line to just under where those two bars
+          sit — below it the rig calls the room silent, and Auto Dim parks the stage.</p>
       </div>
       </section>
 
@@ -3563,6 +3593,9 @@
     if (data.audio_level_raw !== undefined || data.audio_gate !== undefined) {
       audioLevelRaw = data.audio_level_raw ?? audioLevelRaw;
       audioGate = data.audio_gate ?? audioGate;
+      // Not while the BPM view is up: the local copy is the one being dragged, and a 30Hz poll
+      // would fight every move of the slider. Same rule micSlots already follows.
+      if (!_bpmPanelOpen) soundFloor = data.audio_sound_floor ?? soundFloor;
       audioKickLevelRaw = data.audio_kick_level_raw ?? audioKickLevelRaw;
       audioSnareLevelRaw = data.audio_snare_level_raw ?? audioSnareLevelRaw;
       _updateAudioLevelGate();
@@ -4214,6 +4247,10 @@
   // the same raw int16-peak units as AUDIO_SOUND_FLOOR (stage_lighting.py) — lets sensitivity be
   // tuned from real numbers instead of guesswork.
   let audioLevelRaw = 0, audioGate = 1000;
+  // The silence threshold the operator set, as against audioGate which is what the capture loop
+  // last used. Identical today; kept separate so that if they ever diverge the slider still
+  // shows what YOU chose rather than quietly redrawing itself to something else.
+  let soundFloor = 5000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
   let micLevelRaw = [], micThreshold = [], micEnv = [], micSlots = [], micHeld = [];
   // Post-filter, short peak-held — the number the gate actually decides on. Separate from
@@ -4513,6 +4550,7 @@
     if (_inputsPanelOpen) { _updateInputsPanel(); _paintMicStage(); }
     if (_bpmPanelOpen) {
       _updateMeterGrid('bpm-grid', 'bpm', false);
+      _paintSoundFloor();       // the "now" readout is the poll, same as every meter here
       // The desk can appear while the panel is up; an empty picker would stay empty.
       const ks = document.getElementById('kick-ch-select');
       if (ks && ks.options.length !== channelLevels.length + 1) _buildBeatSelects(channelLevels.length);
@@ -5354,7 +5392,8 @@
       html += `<div class="input-cell${roles[ch] ? ' assigned' : ''}${sel}${tappable ? '' : ' inert'}"`
            +  ` id="${prefix}-cell-${ch}"${tap}>`
            +  `<div class="input-cell-head"><span class="input-cell-ch">${ch}</span></div>`
-           +  `<div class="input-cell-bar"><i id="${prefix}-bar-${ch}"></i></div>`
+           +  `<div class="input-cell-bar"><i id="${prefix}-bar-${ch}"></i>`
+           +  `<u id="${prefix}-tick-${ch}" hidden></u></div>`
            +  `<div class="input-cell-role">${roles[ch] || ''}</div></div>`;
     }
     grid.innerHTML = html;
@@ -5380,6 +5419,20 @@
       // and it is indistinguishable from a dead feed if you only draw the bar.
       cell.classList.toggle('open', _micSlotForChannel(ch) >= 0
                                     && (micEnv[_micSlotForChannel(ch)] || 0) > 0);
+      // The silence line, on the two channels it judges and nowhere else. A tick on channel 17
+      // would be drawn against a threshold that has nothing to say about channel 17 -- the same
+      // mistake the mic ticks already had to be talked out of, one comment up in
+      // _updateLevelMeterBar.
+      const tick = document.getElementById(`${prefix}-tick-${ch}`);
+      if (tick) {
+        const judged = !tappable && (ch === beatChannels[0] || ch === beatChannels[1]);
+        tick.hidden = !judged;
+        // The grid's own LINEAR scale, not the slider's cubed one. The tick has to line up with
+        // the bar it is drawn on; matching the slider's curve instead would put the line
+        // somewhere the bar never reaches.
+        if (judged) tick.style.left =
+          `${Math.max(0, Math.min(100, (soundFloor / LEVEL_METER_MAX) * 100))}%`;
+      }
     }
   }
 
@@ -5400,10 +5453,49 @@
     _buildMeterGrid('bpm-grid', 'bpm', false);
     _updateMeterGrid('bpm-grid', 'bpm', false);
     _buildBeatSelects(channelLevels.length);
+    _paintSoundFloor();
   }
 
   function _closeBpmSection() {
     _bpmPanelOpen = false;
+  }
+
+  // ── The silence threshold ─────────────────────────────────
+  // One number for both feeds, so there is no slot to create and nothing to select first. Same
+  // cubed slider curve as a mic light's threshold (see _sliderToRaw): almost all of the useful
+  // range is under 5000, and a linear slider spends 75% of its travel on values nobody wants.
+  function _paintSoundFloor() {
+    const now = Math.max(audioKickLevelRaw || 0, audioSnareLevelRaw || 0);
+    const nowEl = document.getElementById('silence-now');
+    const thEl = document.getElementById('silence-thresh');
+    if (nowEl) nowEl.textContent = `now ${Math.round(now)}`;
+    if (thEl) thEl.textContent = String(Math.round(soundFloor));
+    const sl = document.getElementById('silence-slider');
+    // Never while it is being dragged -- writing .value under the finger is what makes a slider
+    // jump back a step every poll.
+    if (sl && document.activeElement !== sl) sl.value = String(_rawToSlider(soundFloor));
+  }
+
+  function onSoundFloorInput() {
+    soundFloor = _sliderToRaw(Number(document.getElementById('silence-slider').value));
+    _paintSoundFloor();
+    // Dragging must move the line NOW, not a POST later.
+    _updateMeterGrid('bpm-grid', 'bpm', false);
+  }
+
+  async function applySoundFloor() {
+    const note = document.getElementById('inputs-assign-note');
+    try {
+      const r = await fetch('/mic_lights', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sound_floor: soundFloor }),
+      }).then(x => x.json());
+      soundFloor = r.sound_floor ?? soundFloor;
+      // Unlike the channel selects, this one has no saved-vs-live ambiguity to report: it is a
+      // number the running capture loops re-read every chunk, so it is always live.
+      if (note) note.textContent = 'silence threshold applied';
+      _paintSoundFloor();
+    } catch (e) { if (note) note.textContent = 'failed'; }
   }
 
   // ── The Audio page ────────────────────────────────────────

@@ -661,10 +661,9 @@ AUDIO_AUDIBLE_HOLD_MAX_S = 2.0 # Light goes dark in well under a second instead 
                                # and off between drum hits on exactly the cleanest signal we can be
                                # given. Two beats sits through any normal gap; the MAX clamp keeps
                                # a very slow tempo from making "immediate" mean two seconds.
-AUDIO_SOUND_FLOOR = 5000       # raw |sample| above this = "something is playing" (of 32767). The
-                               # ABSOLUTE half of the level gate — its real job is the
-                               # dead-mic/unplugged case; see AUDIO_SILENCE_REL for the half that
-                               # actually catches a stop in a loud room.
+AUDIO_SOUND_FLOOR = 5000       # raw |sample| above this = "something is playing" (of 32767).
+                               # The whole level gate, as of 2026-09-22 -- there used to be a
+                               # second, relative half; see the note where AUDIO_SILENCE_REL was.
                                #
                                # Measured on the rig against a REAL kit (scratchpad/rig_watch.py,
                                # 2026-08-19, ~190s of a drummer alternating playing and stopping),
@@ -690,26 +689,28 @@ AUDIO_SOUND_FLOOR = 5000       # raw |sample| above this = "something is playing
                                # makes it easy to see when a channel is sitting under this line
                                # instead of just inferring it from Auto Dim's behavior.
                                #
-                               # WHAT TO WATCH, since this is the sharp edge: the gate is
-                               # max(this, loud_ema * AUDIO_SILENCE_REL), so at gig volume the
-                               # relative half computes to ~160-800 and THIS constant is often
-                               # still what is actually in force. If Auto Dim now feels too SLOW to
-                               # react to a real stop (rather than too eager), this constant is the
-                               # first thing to raise back up. Note "unlocked" still reads purple,
-                               # not red, for anything above the gate the PLL can't find a beat in.
-AUDIO_SILENCE_REL = 0.06       # ...and the RELATIVE half: a chunk also has to clear this fraction
-                               # (~-24dB) of the recent music level to count as sound. A fixed
-                               # absolute floor cannot detect "the music stopped" at gig volume —
-                               # the room's own noise floor sits far above 200/32767 — while a floor
-                               # high enough for a loud room would call a quiet studio silent. Gating
-                               # on level RELATIVE to what has been playing makes the TIMING of
-                               # silence detection work at any volume, which is what actually matters
-                               # (see AUDIO_LOUD_DECAY_S).
-AUDIO_LOUD_DECAY_S = 6.0       # time constant of the "recent music level" envelope behind
-                               # AUDIO_SILENCE_REL. Rises instantly to any new peak (so a quiet intro
-                               # can't hold the gate low once the track kicks in) and decays this
-                               # slowly, so a genuine stop is measured against how loud things WERE,
-                               # not against the silence itself.
+                               # As of 2026-09-22 this is only the DEFAULT. The number actually
+                               # in force is settings `sound_floor`, carried live in
+                               # _AudioShared.sound_floor and set from the slider on the BPM
+                               # Detect page, so it can be tuned against the meter in the room
+                               # rather than edited here and deployed. This constant is what a
+                               # rig with no setting yet starts at. Note "unlocked" still reads
+                               # purple, not red, for anything above the gate the PLL can't find
+                               # a beat in.
+# AUDIO_SILENCE_REL (0.06) lived here: a second, RELATIVE half of the gate, so a chunk also had
+# to clear 6% of the recent music level. Removed 2026-09-22 on the owner's "get rid of that noise
+# percentage", together with the loud_ema envelope that fed it.
+#
+# It was there because a fixed floor cannot be right at every volume, and nobody could reach the
+# floor to change it. That is no longer true: the floor is now a slider on the BPM Detect page
+# (settings `sound_floor`, live through _AudioShared.sound_floor), so the person standing in the
+# room sets it against the meter they are looking at. Two thresholds where one is adjustable is
+# the worse arrangement -- the relative half silently out-voted the slider at gig volume, which
+# would have presented as a slider that does nothing, on some nights only.
+#
+# If silence detection ever feels wrong again, the answer is now the slider, not a constant here.
+# AUDIO_LOUD_DECAY_S (6.0) lived here -- the time constant of the "recent music level" envelope
+# that AUDIO_SILENCE_REL measured against. It has no other reader, so it went with it.
 AUDIO_SIGNAL_RECHECK_S = 30.0  # once no_signal has held this long, re-apply the mixer gain (and at
                                # 2x this, reopen the device) once each, in case the dongle's gain
                                # collapsed or the capture went deaf. See _capture_loop's self-heal.
@@ -2155,6 +2156,12 @@ class _AudioShared(ctypes.Structure):
                                                   # against AUDIO_SNARE_ONSET_ABS_THRESH — same
                                                   # live-number-not-a-guess reasoning as kick_env
         ("gate", ctypes.c_double),
+        # The silence threshold the operator set, in the same 0..32767 raw units as level_raw.
+        # Written by the MAIN process (from settings, and from the BPM Detect slider) and read
+        # by both capture loops on every chunk -- which is the whole reason it lives here rather
+        # than going through cmd_q: it has to land on a running loop with no restart and no
+        # queue drain, the same way a mic light's threshold does.
+        ("sound_floor", ctypes.c_double),
         ("confidence", ctypes.c_double),
         ("backlog_s", ctypes.c_double),
         ("shed_s", ctypes.c_double),
@@ -2306,6 +2313,7 @@ class AudioTempoDetector:
         # these two — matching _AudioCaptureWorker's/_SnarePattern's own fresh-start defaults so
         # a read before the child's first published chunk isn't misleading.
         self.shared.gate = AUDIO_SOUND_FLOOR
+        self.shared.sound_floor = AUDIO_SOUND_FLOOR
         self.shared.snare_period = 1
         self.shared.snare_contrast = 1.0
         self.cmd_q = multiprocessing.Queue()
@@ -2489,8 +2497,10 @@ class AudioTempoDetector:
             self.shared.channel_levels[i] = float(v)
         self.shared.channel_count = len(levels)
         # Same floor the real capture path uses for "something is playing", so the simulated
-        # room is quiet or loud by the rig's own definition rather than a second one.
-        if any(v >= AUDIO_SOUND_FLOOR for v in levels):
+        # room is quiet or loud by the rig's own definition rather than a second one -- and the
+        # LIVE floor, so dragging the slider in --sim does what it does on the rig.
+        _floor = self.shared.sound_floor or AUDIO_SOUND_FLOOR
+        if any(v >= _floor for v in levels):
             d["last_sound_t"] = now
         self.shared.silent_for = now - d["last_sound_t"]
         # Slot channel and threshold come from the engine's own live config, the same place the
@@ -2681,6 +2691,22 @@ class AudioTempoDetector:
             self.cmd_q.put_nowait(("hint_from_tap", bpm, t))
         except Exception:
             pass
+
+    @property
+    def sound_floor(self):
+        return self.shared.sound_floor or AUDIO_SOUND_FLOOR
+
+    def set_sound_floor(self, raw):
+        """The silence threshold, in raw int16-peak units. Applies to the running capture loops
+        immediately.
+
+        Straight into shared memory rather than through cmd_q, unlike set_beat_channels and
+        set_mic_slots below: those ask the child to rebuild something, this is a number the
+        capture loops re-read on every chunk. No queue to fill, nothing to go wrong when the
+        child is busy, and it cannot arrive out of order with a second drag of the slider."""
+        raw = max(0.0, min(32767.0, float(raw)))
+        self.shared.sound_floor = raw
+        return raw
 
     def set_beat_channels(self, channels):
         """Re-point kick/snare at different desk channels in the capture child. Best-effort:
@@ -3489,7 +3515,6 @@ class _AudioCaptureWorker:
             # Same target ~64Hz bin rate as _capture_loop's snare_per_bin*decim, computed
             # directly since this loop has no decimated `rate` of its own to derive it from.
             snare_raw_per_bin = max(1, int(round(capture_rate / AUDIO_ODF_RATE)))
-            loud_ema = 0.0
             silence_started = None
             settle_until = t0 + AUDIO_REOPEN_SETTLE_S   # see AUDIO_REOPEN_SETTLE_S / _capture_loop
 
@@ -3583,9 +3608,11 @@ class _AudioCaptureWorker:
                 if wall >= settle_until:
                     self._snare_level_raw = peak   # published for _capture_loop's silence gate
                     self._snare_level_t = wall
-                loud_ema = max(float(peak),
-                               loud_ema * (1.0 - (len(raw_buf) / capture_rate) / AUDIO_LOUD_DECAY_S))
-                gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
+                # Read every chunk, never cached: the slider on the BPM Detect page writes
+                # straight into shared memory, and a value read once at loop entry would only
+                # take effect on the next reopen. `or` covers a shared block that predates the
+                # field being initialised.
+                gate = self.shared.sound_floor or AUDIO_SOUND_FLOOR
                 if peak > gate:
                     silence_started = None
                 elif silence_started is None:
@@ -3731,11 +3758,6 @@ class _AudioCaptureWorker:
             # only thing the probe can do is END this loop. See AUDIO_SOURCE_RECHECK_S.
             next_src_check = t0 + AUDIO_SOURCE_RECHECK_S
             last_data_wall = t0        # see AUDIO_FEED_STALL_S
-            # Rolling "how loud has the music been" envelope, in raw sample units. Jumps straight to
-            # any new peak and decays with AUDIO_LOUD_DECAY_S; the relative half of the level gate
-            # is measured against it. Starts at 0 so the gate is purely absolute until the mic has
-            # actually heard something.
-            loud_ema = 0.0
             # AUDIO-LEVEL accumulators, reset each log window.
             lvl_peak = lvl_sum = lvl_sumsq = 0.0
             lvl_chunks = lvl_above = lvl_clipped = 0
@@ -4106,13 +4128,11 @@ class _AudioCaptureWorker:
                 # used to) left the toggle red through any intro without strong sub-150Hz content,
                 # however loud the room was.
                 #
-                # The gate is absolute OR relative, whichever is higher. AUDIO_SOUND_FLOOR alone
-                # answers "is the mic alive"; it cannot answer "did the music stop", because at gig
-                # volume the room's own noise floor sits far above it and the gate never closes.
-                # AUDIO_SILENCE_REL measures against how loud things have actually BEEN, so the
-                # timing of a stop is right at any absolute level — which is what matters, since
-                # studio and live volumes differ by more than any fixed floor could span.
-                chunk_dt = len(buf) / rate
+                # The gate is one number: the floor the operator set on the BPM Detect page.
+                # It used to be max(that, 6% of the recent music level), and the relative half
+                # is gone (see the note where AUDIO_SILENCE_REL was) -- two thresholds where
+                # only one is reachable from the room meant the unreachable one could silently
+                # out-vote the slider at gig volume.
                 peak = max(max(buf), -min(buf)) if buf else 0
                 self.shared.kick_level_raw = peak   # this device's own peak, for the level meter —
                                                      # published before the cross-channel max below
@@ -4127,8 +4147,8 @@ class _AudioCaptureWorker:
                 self.shared.snare_level_raw = self._snare_level_raw if snare_fresh else 0.0
                 if snare_fresh:
                     peak = max(peak, self._snare_level_raw)
-                loud_ema = max(float(peak), loud_ema * (1.0 - chunk_dt / AUDIO_LOUD_DECAY_S))
-                gate = max(AUDIO_SOUND_FLOOR, loud_ema * AUDIO_SILENCE_REL)
+                # Read every chunk, never cached -- see the snare loop's copy.
+                gate = self.shared.sound_floor or AUDIO_SOUND_FLOOR
                 self.shared.level = peak / 32767.0
                 self.shared.level_raw = peak   # raw int16 peak, same units as AUDIO_SOUND_FLOOR
                 self.shared.gate = gate        # current effective silence threshold, same units
@@ -4523,7 +4543,7 @@ class _AudioCaptureWorker:
                     pll.release_tap_octave("silence")
                     _diag_record("AUDIO-SILENCE",
                                  f"no sound for {quiet_after:.1f}s (gate={gate:.0f} "
-                                 f"peak={peak} loud_ema={loud_ema:.0f})")
+                                 f"peak={peak})")
 
                 # Bounded self-heal for a capture that has gone deaf — gain re-apply, then a
                 # device reopen, escalating while the silence lasts and reset by any real sound.
@@ -21526,6 +21546,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # instead of the normalized 0-1 audio_level above.
                     "audio_level_raw": round(getattr(engine.audio_tempo, "level_raw", 0.0)),
                     "audio_gate": round(getattr(engine.audio_tempo, "gate", AUDIO_SOUND_FLOOR)),
+                    # What the operator SET, as against audio_gate which is what the running
+                    # loop last used. They are the same number now that the relative half is
+                    # gone, and publishing both is what would make it obvious if they ever
+                    # stopped being -- the slider is drawn from this one.
+                    "audio_sound_floor": round(getattr(engine.audio_tempo, "sound_floor",
+                                                       AUDIO_SOUND_FLOOR)),
                     # Per-channel raw peaks (same units) for the kick/snare level meter — lets the
                     # operator see at a glance whether either dongle is getting input at all.
                     "audio_kick_level_raw": round(getattr(engine.audio_tempo, "kick_level_raw", 0.0)),
@@ -22218,6 +22244,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         [{"channel": sl["channel"], "threshold": sl["threshold"],
                           "filter": sl["filter"]}
                          for sl in slots])
+                # The silence threshold. Top-level, not inside the ui24 block: it gates BOTH
+                # sources, and the aux dongle has nothing to do with the desk's config.
+                if "sound_floor" in body:
+                    _floor = engine.audio_tempo.set_sound_floor(body.get("sound_floor"))
+                    save_settings_keys(sound_floor=_floor)
                 for _k in ("enabled", "device", "beat_channels", "beat_mode"):
                     if _k in body:
                         _cfg[_k] = body[_k]
@@ -22233,6 +22264,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "mic_light_enabled": engine.mic_light_enabled,
                                     "device_to_mic_slots": {str(k): v for k, v
                                                     in engine._mic_lights.items()},
+                            "sound_floor": engine.audio_tempo.sound_floor,
                             "mic_applied_live": _mic_live,
                             "beat_channels_applied_live": _live,
                             "note": "light assignment, mic channel/threshold and kick/snare "
@@ -22876,6 +22908,16 @@ def main():
     # the dongle isn't plugged in yet. The mode itself is persisted (never the BPM, which always
     # relocks live) so the rig comes back up the way it was left.
     engine.audio_tempo.start()
+    # Before anything can hear a chunk. The shared block is initialised to AUDIO_SOUND_FLOOR in
+    # AudioTempoDetector.__init__, so a rig with no setting yet behaves exactly as it always has;
+    # this only replaces it when the operator has moved the slider at some point.
+    try:
+        _floor = settings.get("sound_floor")
+        if _floor is not None:
+            print("[audio] Silence threshold %d (was %d by default)"
+                  % (engine.audio_tempo.set_sound_floor(_floor), AUDIO_SOUND_FLOOR))
+    except (TypeError, ValueError) as e:
+        print(f"[audio] Ignoring malformed sound_floor: {e}")
     if str(settings.get("tempo_source", "manual")) == "audio":
         engine.tempo_source = "audio"
         print("[audio-tempo] Restoring audio tempo mode (waiting for USB audio device)")
