@@ -10260,6 +10260,34 @@ class SceneEngine:
         min_x, min_y, _mx, _my, max_d, _sx = self._field_extents()
         return [((x - min_x) + (y - min_y)) / float(max_d) for (x, y) in self._slot_xy]
 
+    def _radial_map(self):
+        """[0..1 per slot] — how far the slot sits from the MIDDLE OF THE STAGE, normalized over
+        the FULL slot field (floods + every strip segment). 0 at the centre cell, 1 at the
+        furthest. The continuous coordinate a ring / ripple / shockwave scene samples.
+
+        Same expression _fireworks_loop already uses for its blast radius
+        (`math.hypot(y - cy, x - cx) / max_d`), lifted here so a ring scene does not have to
+        rebuild it and so the normalization comes off _field_extents() like _field_u_map's does.
+
+        Why this exists rather than _row_edge_weight(si, row_len): that helper measures rank
+        within a row out of _rows_slots(), which on this rig is 89 pseudo-rows of 1-5 slots (see
+        _field_u_map). It returns 0.0 for a row of length 1 but can return 1.0 the moment anything
+        else shares that y, so it FLIPS between the extremes wherever a neighbouring strip starts
+        or ends. Measured on the live map 2026-09-21, driving Mirror's ring: a jump of 0.96 of the
+        full 0..1 ring range between segments 12 and 13 of the 42-segment strip — exactly where
+        the 12-segment strip runs out — and 0.79 between segments 1 and 2 of the rope and of the
+        12-segment strip. Here the largest step between physically adjacent segments is 0.10, and
+        it is smooth by construction.
+
+        A list (slots are contiguous 0..n-1), built once per scene entry — the rig's shape cannot
+        change mid-scene, and a per-frame rebuild would put _field_extents' full scan in the
+        render loop."""
+        min_x, min_y, max_x, max_y, _max_d, _span_x = self._field_extents()
+        cx, cy = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
+        d = [math.hypot(y - cy, x - cx) for (x, y) in self._slot_xy]
+        far = max(d) if d else 0.0
+        return [v / far for v in d] if far > 0 else [0.0 for _ in d]
+
     def _depth_weight_map(self):
         """[0..1 per slot] — how far FROM THE MIDDLE OF THE STAGE the slot's FIXTURE sits, by the
         row its device is mapped to. 0 = a middle row, 1 = the front-most or back-most row.
@@ -11912,7 +11940,15 @@ class SceneEngine:
         """0.0 at a row's center slot, 1.0 at its outer ends — left/right distance from
         center, in SLOT space (works identically whether the row is bulbs, strip segments,
         or a mix, and for both 1-row and multi-row rigs since it's computed per-row). Used
-        by Subdivide to lerp stride/decay/brightness by position instead of a hard zone cut."""
+        by Subdivide to lerp stride/decay/brightness by position instead of a hard zone cut.
+
+        WARNING (2026-09-21): "works identically whether the row is bulbs, strip segments, or a
+        mix" is FALSE when the rows come from _rows_slots() on a rig with vertical strips. Those
+        are pseudo-rows bucketed by y (89 of them, 1-5 slots each, on the live map), not stage
+        rows, so this returns 0.0 for a lone segment and up to 1.0 for the same segment as soon
+        as a neighbouring strip happens to share its y — a hard flip partway down a strip. That
+        was Mirror's seam bug; Mirror now uses _radial_map() and this has no caller in a
+        _rows_slots() context. Anything spatial wants _radial_map / _field_u_map / _grid_pos."""
         if row_len <= 1:
             return 0.0
         center = (row_len - 1) / 2.0
@@ -18468,25 +18504,34 @@ class SceneEngine:
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _mirror_loop(self, r, g, b):
-        """Rings of brightness/color travel outward from each row's center toward its edges —
-        a ripple, not a fixed shape — with each row (1-4, i.e. depth) offset to its own phase
-        so the different rows visibly stagger instead of moving in lockstep. Always
-        left/right-symmetric at every instant since a slot's value is a pure function of its
-        distance from ITS row's center (_row_edge_weight), never of left/right position
-        itself — distinct from Aurora, whose whole point is independent per-slot noise with
-        no shared shape at all. Travel speed now scales with the live tap tempo (2026-08) —
-        continuous phase, not beat-index-quantized, since the ripple is inherently a smooth
-        traveling wave rather than a series of discrete steps."""
-        rows = self._rows_slots()
-        live = set(self._live_slot_list())
-        n_rows = max(1, len(rows))
-        row_cells = []   # (row_phase, [(slot, dist_from_center 0..1), ...])
-        for ri, row in enumerate(rows):
-            n = len(row)
-            cells = [(row[si], self._row_edge_weight(si, n)) for si in range(n) if row[si] in live]
-            if cells:
-                row_cells.append((ri / n_rows, cells))
-        if not row_cells:
+        """Rings of brightness/color travel outward from the MIDDLE OF THE STAGE toward its
+        edges — a ripple, not a fixed shape. A slot's value is a pure function of how far it
+        physically sits from the stage centre (_radial_map), so the pattern is symmetric about
+        that centre in every direction at every instant, and continuous everywhere: two
+        physically adjacent strip segments always get near-identical values. Distinct from
+        Aurora, whose whole point is independent per-slot noise with no shared shape at all.
+        Travel speed scales with the live tap tempo (2026-08) — continuous phase, not
+        beat-index-quantized, since the ripple is inherently a smooth traveling wave rather
+        than a series of discrete steps.
+
+        2026-09-21: was rank-within-row (_row_edge_weight over _rows_slots) plus a per-row phase
+        offset (ri / n_rows). Both are rank, not position, and on the live rig _rows_slots gives
+        89 pseudo-rows of 1-5 slots — so BOTH terms flipped partway down a strip, wherever a
+        shorter neighbour ran out. Reported as "discontinuities on the last segment and such",
+        the same fault Ocean had. Measured worst jump in `ring` between physically adjacent
+        segments: 0.96 of the full 0..1 range (segments 12|13 of the 42, where the 12-segment
+        strip ends), 0.79 on the rope and on the 12 at segments 1|2. Now 0.10, smooth by
+        construction — see hil/test_mirror_continuity.py.
+
+        The per-row phase offset is GONE rather than re-keyed to the device's grid row: a radial
+        field staggers fixtures by geometry already (two strips a grid column apart sit at
+        genuinely different radii and so ride different parts of the ripple), which is what the
+        old offset was faking. Adding a second stagger on top would only break the symmetry the
+        scene is named for."""
+        live = self._live_slot_list()
+        radial = self._radial_map()
+        cells = [(slot, radial[slot]) for slot in live if slot < len(radial)]
+        if not cells:
             return
         RING_VAL_SPAN  = 0.35    # +/- value swing — rings read as brightness pulses more than hue
         RING_SPAN_D    = 1.4     # how many rings fit across [0,1] distance at once (visual density)
@@ -18535,22 +18580,21 @@ class SceneEngine:
             # Ring tint spread scales with Color Drift: near-invisible at drift 0 (whole stage
             # reads as one color), up to a full 0.5 (exact complementary hue) at drift 1.0.
             ring_hue_span = 0.02 + self.drift_amount * 0.48
-            for row_phase, cells in row_cells:
-                for slot, d in cells:
-                    ring = 0.5 + 0.5 * math.cos(2 * math.pi * (t - d * RING_SPAN_D - row_phase))
-                    hh = (h_anchor + ring_hue_span * (ring - 0.5)) % 1.0
-                    vv = max(0.05, min(1.0, v * (1.0 - RING_VAL_SPAN * 0.5 + RING_VAL_SPAN * ring)))
-                    rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
-                    R, G, B = int(rr * 255), int(gg * 255), int(bb * 255)
-                    prev = strip_prev.get(slot)
-                    if prev is not None:
-                        e = entry_e_for(slot)
-                        if e < 1.0:
-                            pr, pg, pb = prev
-                            R = int(pr + (R - pr) * e)
-                            G = int(pg + (G - pg) * e)
-                            B = int(pb + (B - pb) * e)
-                    self._set_slot(slot, R, G, B)
+            for slot, d in cells:
+                ring = 0.5 + 0.5 * math.cos(2 * math.pi * (t - d * RING_SPAN_D))
+                hh = (h_anchor + ring_hue_span * (ring - 0.5)) % 1.0
+                vv = max(0.05, min(1.0, v * (1.0 - RING_VAL_SPAN * 0.5 + RING_VAL_SPAN * ring)))
+                rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
+                R, G, B = int(rr * 255), int(gg * 255), int(bb * 255)
+                prev = strip_prev.get(slot)
+                if prev is not None:
+                    e = entry_e_for(slot)
+                    if e < 1.0:
+                        pr, pg, pb = prev
+                        R = int(pr + (R - pr) * e)
+                        G = int(pg + (G - pg) * e)
+                        B = int(pb + (B - pb) * e)
+                self._set_slot(slot, R, G, B)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _subdivide_loop(self, r, g, b):
