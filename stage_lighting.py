@@ -4573,6 +4573,14 @@ class GoveeDriver:
     # — see _send_ip's min_delta. Keeps the decay tail from bursting the whole fleet per step.
     NUDGE_MIN_DELTA = 6
     strip_ips = frozenset()   # class default so a driver built without __init__ still has it
+    # Addresses a confirmed fault has PROVEN are not listening (SceneEngine.start_health_monitor
+    # keeps this current from self.faults; only lan_off / off_network land here, never the
+    # unproven not_replying). Such a bulb is dark and ignoring us, but at scene rate it was
+    # still taking ~10 packets/sec of 2.4 GHz airtime away from the lights that do work —
+    # measured on the rig 2026-09-21, four bulbs streaming at 9-15/s while answering nothing.
+    quiet_ips = frozenset()
+    QUIET_RETRY_S = 5.0   # trickle rate for those. Slow enough to stop shouting; often enough
+    # that a bulb is repainted within seconds of coming back, without waiting for a health sweep.
 
     def __init__(self, ips):
         self._ips = list(ips)
@@ -4634,6 +4642,13 @@ class GoveeDriver:
             r, g, b = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
         r, g, b = int(r), int(g), int(b)
         now = time.monotonic()
+        if ip in self.quiet_ips and now - self._last_t.get(ip, 0.0) < self.QUIET_RETRY_S:
+            # Proven deaf — see quiet_ips. This deliberately applies to FORCED sends too: a
+            # scene change is urgent for the stage, but a bulb that cannot hear us has no more
+            # use for an urgent packet than a routine one, and forced full-fleet repaints are
+            # exactly when the air is tightest. Counted as blocked, same as the rate cap.
+            _RADIO["tx_blocked"] += 1
+            return
         if not force:
             last = self._last.get(ip)
             same = last == (r, g, b)
@@ -20558,6 +20573,14 @@ class SceneEngine:
                         self._resolve_seg_counts()
                     self.offline_indices = confirmed
                 self.faults = faults
+                # Stop streaming at the ones we have PROVED are not listening. Rebuilt whole
+                # every sweep, so a light that recovers is un-quieted by the same assignment.
+                # not_replying is deliberately excluded — it is not proven, and a bulb that is
+                # merely having a bad 90 seconds should keep getting the show.
+                if self.real is not None:
+                    self.real.quiet_ips = frozenset(
+                        f["ip"] for f in faults
+                        if f["ip"] and f["state"] in ("lan_off", "off_network"))
                 self.lan_off = lan_off
                 self.dropped = dropped
 

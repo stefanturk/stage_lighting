@@ -42,6 +42,7 @@ Nothing here needs lights, a desk, or the router.
 import inspect
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -305,6 +306,49 @@ def main():
     many = time.time() - t0_n
     check("24 faulted lights cost about the same as 1",
           many < one + 0.35, "1 ip %.3fs vs 24 ips %.3fs" % (one, many))
+
+    print("a proven-deaf bulb stops being streamed at")
+    drv = sl.GoveeDriver.__new__(sl.GoveeDriver)
+    drv._ips, drv._lock = ["10.99.0.1"], threading.Lock()
+    drv._last, drv._last_t, drv._last_true, drv._resting = {}, {}, {}, {}
+    drv.pulse_blend, drv.pulse_cap = 1.0, 5.0
+    drv.min_send_s = sl.GoveeDriver.MIN_SEND_S
+    drv.strip_ips = frozenset()
+    sent = []
+    drv._sock = None
+    real_safe = sl._sendto_safe
+    sl._sendto_safe = lambda sock, pkt, ip, port, kind: (sent.append((ip, time.monotonic())), True)[1]
+    try:
+        drv.quiet_ips = frozenset()
+        with drv._lock:
+            drv._send_ip("10.99.0.1", 9, 9, 9, True, force=True)
+        check("a normal bulb is sent to", len(sent) == 1, "%d packets" % len(sent))
+        drv.quiet_ips = frozenset(["10.99.0.1"])
+        before = len(sent)
+        with drv._lock:
+            for v in range(20, 40):
+                drv._send_ip("10.99.0.1", v, v, v, True, force=True)
+        check("once proven deaf, 20 forced colour changes send nothing",
+              len(sent) == before, "%d extra packets" % (len(sent) - before))
+        # ...but it must still be repainted soon after it comes back, without waiting for a sweep.
+        drv._last_t["10.99.0.1"] = time.monotonic() - (sl.GoveeDriver.QUIET_RETRY_S + 0.01)
+        with drv._lock:
+            drv._send_ip("10.99.0.1", 50, 50, 50, True, force=True)
+        check("but the trickle still gets through, so a recovery is repainted",
+              len(sent) == before + 1, "%d extra packets" % (len(sent) - before))
+    finally:
+        sl._sendto_safe = real_safe
+    check("the trickle is slow enough to matter but fast enough to heal",
+          2.0 <= sl.GoveeDriver.QUIET_RETRY_S <= 10.0,
+          "%.1fs vs the ~0.1s scene rate it replaces" % sl.GoveeDriver.QUIET_RETRY_S)
+
+    msrc2 = inspect.getsource(sl.SceneEngine.start_health_monitor)
+    check("only PROVEN faults are quieted — never the unproven not_replying",
+          'f["state"] in ("lan_off", "off_network")' in msrc2
+          and "self.real.quiet_ips = frozenset(" in msrc2)
+    dsrc = inspect.getsource(sl.GoveeDriver._send_ip)
+    check("and the driver applies it ahead of the force bypass",
+          dsrc.index("self.quiet_ips") < dsrc.index("if not force:"))
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
