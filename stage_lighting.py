@@ -20459,7 +20459,8 @@ class SceneEngine:
                     for i in recovered:
                         ip = self.light_map[i]
                         _diag_record("RECOVER",
-                            f"L{i} {ip} back online after {was_down.get(i, 0.0):.0f}s | "
+                            f"L{i} {ip} back online after "
+                            f"{('%.0fs' % was_down[i]) if i in was_down else '?'} | "
                             f"{_diag_bulb_trend(ip, worker_driven=self._worker_driven(ip))}")
                         print(f"[Health] Light {i} ({ip}) back online.")
                     if recovered:
