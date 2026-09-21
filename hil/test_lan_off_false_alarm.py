@@ -407,7 +407,12 @@ def main():
         return None
 
     real_burst, real_rec = sl._govee_probe_burst, sl._diag_record
-    sl._diag_record = lambda *a, **k: None
+    gate_lines = []
+    sl._diag_record = lambda kind, msg="", *a, **k: (
+        gate_lines.append(msg) if kind == "HEARDGATE" else None)
+
+    def _last_gate_line():
+        return gate_lines[-1] if gate_lines else ""
     try:
         sl._govee_probe_burst = lambda ips, rounds=5, wait_s=0.3: (set(), True)
         e = _engine(None)
@@ -421,6 +426,13 @@ def main():
         check("and the bulbs that answered are the ones now being streamed",
               set(e.real.heard_ips) == {"10.99.0.7", "10.99.0.8"},
               "heard=%r" % (sorted(e.real.heard_ips),))
+        # The log has to say WHY it lifted. An early lift and a ceiling lift both print the
+        # same counts, so without the reason the two are indistinguishable after the fact --
+        # which is exactly the ambiguity that made the 2026-09-21 slow-boot question hard.
+        check("the log line names the early lift, not just the counts",
+              "all answered" in _last_gate_line(), _last_gate_line())
+        check("and it says how long the gate was up",
+              "lifted after" in _last_gate_line(), _last_gate_line())
 
         # Nobody ever answers: the gate must still come down, on the ceiling alone.
         sl._govee_probe_burst = lambda ips, rounds=5, wait_s=0.3: (set(ips), True)
@@ -432,6 +444,9 @@ def main():
                   "%.2fs" % took2 if took2 is not None else "NEVER"))
         check("and it then streams to the ones it never heard, rather than abandoning them",
               not e2.real.heard_ips, "heard=%r" % (sorted(e2.real.heard_ips),))
+        check("a ceiling lift is logged as a ceiling lift, never as everyone answering",
+              "ceiling" in _last_gate_line() and "all answered" not in _last_gate_line(),
+              _last_gate_line())
 
         # The prober itself blows up: the `finally` is the only thing standing between that and
         # a permanently dark rig, so it is worth a test of its own.
@@ -450,6 +465,9 @@ def main():
         check("the prober raising still lifts the gate (the finally:, not the ceiling)",
               took3 is not None and took3 < 3.0, "lifted after %s" % (
                   "%.2fs" % took3 if took3 is not None else "NEVER"))
+        check("and a crashed prober is named as one, not passed off as a normal lift",
+              "prober failed" in _last_gate_line()
+              and "port 4002 is taken" in _last_gate_line(), _last_gate_line())
         threading.excepthook = real_hook
     finally:
         sl._govee_probe_burst, sl._diag_record = real_burst, real_rec

@@ -20426,25 +20426,40 @@ class SceneEngine:
             (see _govee_probe_burst). So this holds _discovery_lock for ~0.4s per pass against
             a 2.0s cycle, which the 1.5s strip watchdog can live with for the short time it runs.
             """
+            # Which of the three exits we took. Counts alone cannot tell them apart -- a rig
+            # where everybody answered on the last possible pass and one that sat out the whole
+            # ceiling print the identical "12 of 12". That ambiguity cost real diagnosis time on
+            # 2026-09-21, when the question was whether the gate had delayed a slow boot, so the
+            # reason is now part of the line.
+            reason, t0 = "unknown", time.monotonic()
             try:
-                deadline = time.monotonic() + self.HEARD_GATE_MAX_S
+                deadline = t0 + self.HEARD_GATE_MAX_S
                 while time.monotonic() < deadline:
                     mapped = {ip for ip in self.light_map if ip}
                     if not mapped - set(self.real.heard_ips):
+                        reason = "all answered"
                         return          # everyone has checked in — lift the gate early
                     silent, asked = _govee_probe_burst(sorted(mapped), rounds=1, wait_s=0.4)
                     if asked:
                         self.real.heard_ips = frozenset(
                             self.real.heard_ips | (mapped - silent))
                     time.sleep(1.6)
+                reason = "%.0fs ceiling" % self.HEARD_GATE_MAX_S
+            except BaseException as exc:
+                # Named, then re-raised: the traceback still goes to stderr (a silently
+                # swallowed probe failure is worse than a noisy one) but the log line no longer
+                # looks like an ordinary lift.
+                reason = "prober failed: %s" % (exc,)
+                raise
             finally:
                 # Always, on every path including an exception: the gate is a precaution and
                 # must never be the reason the stage stays dark. See HEARD_GATE_MAX_S.
                 self.real.unheard_gate = False
                 still = sorted({ip for ip in self.light_map if ip} - set(self.real.heard_ips))
                 _diag_record("HEARDGATE",
-                             "lifted — %d of %d mapped answered; streaming to %r unheard"
-                             % (len(self.real.heard_ips),
+                             "lifted after %.1fs [%s] — %d of %d mapped answered; "
+                             "streaming to %r unheard"
+                             % (time.monotonic() - t0, reason, len(self.real.heard_ips),
                                 len([ip for ip in self.light_map if ip]), still))
 
         if gated:
