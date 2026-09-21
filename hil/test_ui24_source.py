@@ -214,6 +214,55 @@ def main():
     check("...and well clear of an idle channel's floor",
           u.DEFAULT_MIC_THRESHOLD >= 100.0, "%.0f raw" % u.DEFAULT_MIC_THRESHOLD)
 
+    print("the desk feed has an input gain, and it moves everything together")
+    # Why this exists: measured on the rig 2026-09-21 across a live hot-plug switchover, same
+    # music through both sources within three minutes -- aux dongle peak 20131 / mean 18565, Ui24
+    # desk peak 13419 / mean 6254. ~10dB apart into the SAME fixed silence gate, which is why
+    # no_signal kept flickering True mid-song on the desk feed.
+    check("the desk starts out about 10dB hot, matching what the aux dongle delivers",
+          8.0 <= u.DEFAULT_INPUT_GAIN_DB <= 12.0,
+          "%.1f dB" % u.DEFAULT_INPUT_GAIN_DB)
+    src = u.Ui24Source({"beat_channels": [1, 2]})
+    check("...expressed as a linear factor the samples can just be multiplied by",
+          abs(src.input_gain - 10.0 ** (u.DEFAULT_INPUT_GAIN_DB / 20.0)) < 1e-9,
+          "x%.3f" % src.input_gain)
+    check("settings.json can re-trim it without a deploy",
+          abs(u.Ui24Source({"input_gain_db": 0.0}).input_gain - 1.0) < 1e-9)
+    check("a nonsense value in settings.json is clamped, not obeyed",
+          u.Ui24Source({"input_gain_db": 120.0}).input_gain_db <= 20.0
+          and u.Ui24Source({"input_gain_db": "loud"}).input_gain_db == u.DEFAULT_INPUT_GAIN_DB,
+          "%.1f dB" % u.Ui24Source({"input_gain_db": 120.0}).input_gain_db)
+
+    # Driven through the REAL _process, because the thing that matters is not the factor but
+    # that the meters, the mic gates and the beat feed all see the SAME louder block. A gain
+    # applied to the beat feed alone would silently halve the mic lights' sensitivity relative
+    # to their tuned thresholds.
+    def _levels(gain_db):
+        s2 = u.Ui24Source({"beat_channels": [1, 2], "beat_mode": "split",
+                           "input_gain_db": gain_db,
+                           "mic_lights": [{"channel": 1, "threshold": 1e9, "filter": "none"}]})
+        s2._np = np
+        s2._taps = u._lowpass_taps(np)
+        s2._tail = {}
+        tone = (np.sin(2 * np.pi * 220.0 * np.arange(4096) / u.CAPTURE_RATE) * 0.1
+                ).astype("float32")
+        block = np.stack([tone, tone], axis=1)
+        s2._process(np, block)
+        return s2.channel_levels[0], s2.mic_live[0], u_available(s2.kick)
+
+    flat_ch, flat_mic, flat_bytes = _levels(0.0)
+    hot_ch, hot_mic, hot_bytes = _levels(u.DEFAULT_INPUT_GAIN_DB)
+    want = 10.0 ** (u.DEFAULT_INPUT_GAIN_DB / 20.0)
+    check("the input meter reads the gain",
+          abs(hot_ch / max(flat_ch, 1e-9) - want) < 0.05 * want,
+          "%.0f -> %.0f (x%.2f, wanted x%.2f)" % (flat_ch, hot_ch, hot_ch / max(flat_ch, 1e-9),
+                                                  want))
+    check("and so does the number a mic gate is judged against",
+          abs(hot_mic / max(flat_mic, 1e-9) - want) < 0.05 * want,
+          "%.0f -> %.0f" % (flat_mic, hot_mic))
+    check("the beat feed is still produced, at the same size",
+          flat_bytes == hot_bytes and hot_bytes > 0, "%d bytes" % hot_bytes)
+
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
 

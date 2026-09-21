@@ -48,6 +48,7 @@ def main():
     src._np = np
     src.channel_levels = []
     src._lvl_hold, src._lvl_t = None, 0.0        # normally __init__'s; see LEVEL_HOLD_S
+    src.input_gain = 1.0                         # ditto; unity, so the levels below are the block's
     src.beat_channels, src.beat_mode = [9, 10], "split"
     src.vox_channels = [21]
     published = []

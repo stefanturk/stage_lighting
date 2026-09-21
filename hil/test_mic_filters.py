@@ -39,7 +39,11 @@ def _src(np, slots):
 
     open() is what normally installs the taps and the per-feed tail state; these tests drive
     _process directly, so they stand in for exactly that much of it and nothing else."""
-    src = u.Ui24Source({"beat_channels": [9, 10], "beat_mode": "split", "mic_lights": slots})
+    # Unity input gain on purpose: DEFAULT_INPUT_GAIN_DB exists to line the desk up with the aux
+    # dongle, and every absolute level asserted below was measured before it existed. Testing the
+    # filters through a gain stage would only mean neither is pinned.
+    src = u.Ui24Source({"beat_channels": [9, 10], "beat_mode": "split", "mic_lights": slots,
+                        "input_gain_db": 0.0})
     src._np = np
     src._taps = u._lowpass_taps(np)
     src._tail = {}

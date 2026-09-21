@@ -314,6 +314,24 @@ LEVEL_HOLD_S = 0.4   # how long an input meter holds its peak before bleeding ba
                      # enough that a 30Hz UI poll cannot miss a transient, short enough that the
                      # bar still tracks someone talking rather than smearing into a flat line.
 
+DEFAULT_INPUT_GAIN_DB = 10.0
+# Applied to the desk's samples once, before anything looks at them. The desk feed has always
+# run at unity while the aux dongle runs through an ALSA capture control, so the two sources
+# arrive at the SAME fixed gate (AUDIO_LEVEL_GATE) and the SAME mic thresholds at levels that
+# are nothing like each other. Measured on the rig 2026-09-21 across a live hot-plug switchover,
+# same music through both within three minutes:
+#
+#     aux dongle (/dev/dsp3)   peak 20131  mean 18565  above 100%  no_signal never
+#     Ui24 desk (ch 9/10)      peak 13419  mean  6254  above  75%  no_signal flickering True
+#
+# ~10dB apart on the mean, which is exactly the trim the owner reports having to add at the desk to
+# make the rig behave, and it is also why the silence detector kept declaring a quiet room in
+# the middle of a song on the desk feed.
+#
+# Applied to the WHOLE block rather than to the beat feeds alone, deliberately: raising the mic
+# channels and then raising their thresholds by the same factor would be a no-op. Leaving the
+# thresholds where they are is the whole point -- it means the trim can come back OUT of the
+# desk's sends and everything lands where it already sits today.
 MIC_SLOTS = 8     # Was 4 ("up to 4 instruments could have this light configured (for now,
                   # maybe more later)"); raised to 8 on request 2026-09-14, all four having
                   # filled up on the live rig. Free, because the shared-memory arrays were
@@ -372,6 +390,16 @@ class Ui24Source:
         self.beat_channels = [int(c) for c in cfg.get("beat_channels", [25, 26])]
         self.beat_mode = cfg.get("beat_mode", "split")
         self.mic_slots = _parse_mic_slots(cfg)
+        # settings.json's ui24.input_gain_db, so this can be re-trimmed without a deploy.
+        try:
+            gain_db = float(cfg.get("input_gain_db", DEFAULT_INPUT_GAIN_DB))
+        except (TypeError, ValueError):
+            gain_db = DEFAULT_INPUT_GAIN_DB
+        # Bounded: a typo in settings.json must not be able to hand the detector a signal 60dB
+        # hot (every block clipped, every gate open, every mic light stuck on).
+        gain_db = max(-20.0, min(20.0, gain_db))
+        self.input_gain_db = gain_db
+        self.input_gain = 10.0 ** (gain_db / 20.0)
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
         self._gates = [_MicGate() for _ in range(MIC_SLOTS)]
@@ -548,6 +576,12 @@ class Ui24Source:
 
     def _process(self, np, data):
         now = time.monotonic()
+
+        # One multiply, before any measurement, so the meters, the gates and the beat feeds all
+        # agree about how loud this block was. See DEFAULT_INPUT_GAIN_DB. Skipped entirely at
+        # unity so the no-gain case pays nothing.
+        if self.input_gain != 1.0:
+            data = data * self.input_gain
 
         # Every channel's peak, published unconditionally -- cheap (one vectorised max over the
         # block) and it is what lets the config UI show a live meter for a channel that is not

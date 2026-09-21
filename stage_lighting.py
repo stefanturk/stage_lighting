@@ -1072,11 +1072,20 @@ def _detect_usb_dongle_dsp_paths():
             continue
         paths.append("/dev/dsp%d" % idx)
     return paths
-AUDIO_MIC_GAIN = 8             # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
+AUDIO_MIC_GAIN = 23            # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
                                 # against a line-level aux source on the Sabrent adapter: the
                                 # OSS default (0, i.e. muted) hears nothing, and typical "loud mic"
                                 # gains like 90 clip a line-level signal solid at full-scale. 8
                                 # gave a clean ~3.5k-14.5k peak swing (of 32767) with zero clipping.
+                                # 8 -> 23 on 2026-09-21. The C-Media dongle's ALSA 'Mic' capture
+                                # control runs 0-35 in 1dB steps from -12dB, so this is the only
+                                # knob with real resolution: 8% lands on step 3 = -9.00dB, 23% on
+                                # step 8 = -4.00dB. +5dB, against the owner's "aux is okay but could
+                                # also be hotter, but not by quite as much" as the desk's 10dB.
+                                # Measured before the change: peak 20131 of 32767 (-4.2dBFS) with
+                                # clip=0, so the aux send at the desk wants ~5dB taken back OUT or
+                                # the loudest passages will start clipping. See _alsa_mic_gain --
+                                # on the Pi this goes through amixer, not /dev/mixer.
 # Snare dongle reads consistently hotter than kick for comparable hits (user report 2026-08-29:
 # "snare generally looks hotter than kick"). AUDIO_MIC_GAIN above is shared hardware mixer gain,
 # identical for both dongles — this is a snare-only SOFTWARE trim instead, applied to the raw

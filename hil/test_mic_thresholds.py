@@ -39,7 +39,11 @@ def _src(np, slots, **kw):
     # band filter correctly rejects entirely. Band behaviour has its own suite
     # (hil/test_mic_filters.py); mixing the two would only mean neither is pinned.
     slots = [dict(sl, **({} if "filter" in sl else {"filter": "none"})) for sl in slots]
-    cfg = {"beat_channels": [9, 10], "beat_mode": "split", "mic_lights": slots}
+    # Unity input gain on purpose: DEFAULT_INPUT_GAIN_DB exists to line the desk up with the aux
+    # dongle, and every absolute level asserted below was measured before it existed. Testing the
+    # filters through a gain stage would only mean neither is pinned.
+    cfg = {"beat_channels": [9, 10], "beat_mode": "split", "mic_lights": slots,
+           "input_gain_db": 0.0}
     cfg.update(kw)
     src = u.Ui24Source(cfg)
     src._np = np
