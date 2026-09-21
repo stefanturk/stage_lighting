@@ -228,10 +228,28 @@ def main():
         # Inside the first period nothing has been passed but the FIRST head, so the wrap must
         # be a no-op. This is what stops a segment showing a comet from before the train began
         # — the bug the old single-comet recipe produced from the other direction.
+        # The last cell-width before the next head is deliberately excluded: there the train
+        # legitimately differs from a single comet, because the approaching head is part way
+        # onto this segment and the render loop's max-blend lights it. See the check below.
         same = all(sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest, t_launch + d)
                    == sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest, t_launch + d, PER)
-                   for d in (0.0, 0.05, 0.5, PER * 0.5, PER - 0.01))
+                   for d in (0.0, 0.05, 0.5, PER * 0.5, PER - 1.5 / RATE))
         check("the first period is identical to a single comet", same)
+
+        # 2026-09-20. Wrapping measures from the nearest head BEHIND the segment, which used to
+        # throw away the cell the NEXT head is moving onto: it read as a whole period behind,
+        # far past the tail, and went dark. The render loop fades the head into each new cell
+        # instead of stepping it on, so this was a visible difference in the port — found by
+        # sweeping whole flights in hil/test_fireworks_reanchor.py.
+        nearly = t_launch + PER - 0.4 / RATE            # next head 0.4 of a cell away
+        lit = sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest, nearly, PER)
+        check("the cell the next head is moving onto is already lit", lit != rest, str(lit))
+        check("...and a SINGLE comet still leaves it dark",
+              sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest, nearly) == rest,
+              "no train means no next head to fade in")
+        check("it is only the ONE cell, not a phantom tail ahead of the head",
+              sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest,
+                            t_launch + PER - 1.2 / RATE, PER) == rest)
         check("nothing is lit before the first head arrives",
               sw._comet_rgb(t_launch, RATE, comet, tbl, live, rest,
                             t_launch - 5.0, PER) == rest,

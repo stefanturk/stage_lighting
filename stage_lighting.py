@@ -7438,6 +7438,34 @@ def ocean_hue_ripple(x, t):
     return h
 
 
+def comet_desc_t0(anchor, k, speed, period, now):
+    """The `t0` Fireworks publishes for the segment at spatial index `k` — the instant a head
+    reaches it — back-dated by whole train periods so it is never in the future.
+
+    The plain value is `anchor + k / speed`: where the FIRST head of the train launched at
+    `anchor` arrives. The catch is that every blast RE-ANCHORS the train (`pool["anchor"] = t`),
+    so at the instant a blast fires, that expression is in the future for every segment past
+    index 0 — up to a whole crossing ahead. strip_worker._comet_rgb deliberately refuses to wrap
+    a negative age (`if period > 0.0 and age >= 0.0`), so those segments fell through to
+    rest_color and went DARK, discarding the head that was genuinely in flight there. One head
+    per blast was lost, from about 0.59 of the way along the strip to its end: the previous
+    blast's second comet, which at that moment is exactly that far across. Reported 2026-09-20 as
+    "Fireworks at ultra on some BPM makes every other comet die at the midpoint".
+
+    Subtracting WHOLE PERIODS is phase-preserving: the worker measures age modulo `period`, and
+    the blast interval is exactly FIREWORKS_COMETS_PER_BLAST * period, so a back-dated t0
+    describes the identical set of head instants. Nothing moves; the comet simply stops being
+    erased. `now` only ever increases, so a t0 that is not in the future at publish time can
+    never become so while the description stands.
+
+    The worker's guard stays as it is — it is right for the single-comet and entry cases, where
+    a negative age really does mean "before this train existed"."""
+    t0 = anchor + k / speed
+    if period > 0.0 and t0 > now:
+        t0 -= period * math.ceil((t0 - now) / period)
+    return t0
+
+
 def ocean_ripple_span(drift):
     """How far Ocean's colour is allowed to travel, in turns of the wheel, at this drift amount."""
     return OCEAN_HUE_RIPPLE_BASE + OCEAN_HUE_RIPPLE_DRIFT * max(0.0, min(1.0, float(drift)))
@@ -17865,8 +17893,14 @@ class SceneEngine:
                     ok = all(self._desc_target(si) is not None for si, _seg in cells)
                     if ok:
                         for k, (si, _seg) in enumerate(cells):
-                            if not self._desc_write_comet(si, pool["anchor"] + k / speed,
-                                                          speed):
+                            # Back-dated by whole periods so the worker never sees a t0 in the
+                            # future and blank the segment — see comet_desc_t0. Safe to do HERE
+                            # specifically because this branch is gated on `wiped_all`: the entry
+                            # wipe has finished and the train is genuinely running, so there is
+                            # no earlier-than-the-train head for the back-date to invent.
+                            if not self._desc_write_comet(
+                                    si, comet_desc_t0(pool["anchor"], k, speed, period, t),
+                                    speed):
                                 ok = False
                                 break
                     if not ok:

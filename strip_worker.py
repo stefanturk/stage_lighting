@@ -994,8 +994,10 @@ def _comet_rgb(t0, rate, comet, tbl, live_color, rest_color, now, period=0.0):
     if comet is not None:
         tail_len, grad, fall = comet
         age = now - t0
+        wrapped = False
         if period > 0.0 and age >= 0.0:
             age -= period * (age // period)      # measure from the nearest head behind us
+            wrapped = True
             # An age that is an EXACT multiple of the period can floor one short in binary
             # floating point, leaving a residue of very nearly a whole period rather than zero
             # -- i.e. reporting "the tail has just finished passing" at the very instant a head
@@ -1015,6 +1017,20 @@ def _comet_rgb(t0, rate, comet, tbl, live_color, rest_color, now, period=0.0):
         # Ties go to k1: the render loop scans tail cells head-first and overwrites only on a
         # strict >, so the cell nearer the head keeps the segment.
         k, v = (k1, a) if a >= b else (k2, b)
+        # The segment the NEXT head is moving onto. Wrapping measures from the nearest head
+        # BEHIND us, which loses the slightly-negative-j case above whenever a train is running:
+        # the cell the head is part way into reads as "a whole period behind", i.e. far past the
+        # tail, and goes dark. The render loop's max-blend lights it with the head cell's
+        # fractional weight, so the head fades into each new cell instead of stepping onto it.
+        # Only ever one cell per head, so the extra lookups are gated on that (2026-09-20, found
+        # by sweeping whole flights against the render loop in hil/test_fireworks_reanchor.py).
+        if wrapped:
+            jn = j - period * rate               # negative: the head has not arrived yet
+            if jn > -1.0:
+                phn = jn + 1.0                   # floor(jn) == -1, so phi is jn - (-1)
+                bn = fall[0] * phn               # k1 == -1 is out of range; only k2 == 0 lights
+                if bn > v:
+                    k, v = 0, bn
     if v <= 0.001 or grad is None:
         return rest_color                   # between comets — the same dark rest
     o = k * 3
