@@ -350,6 +350,125 @@ def main():
     check("and the driver applies it ahead of the force bypass",
           dsrc.index("self.quiet_ips") < dsrc.index("if not force:"))
 
+    print("a bulb that has not answered yet is not streamed at (the unheard-gate)")
+    # The startup counterpart of quiet_ips: that one is "we proved it stopped listening", this
+    # one is "it has never yet proved it is there". Off by default on the class, so every driver
+    # built by calibration, the simulator or a test is ungated by construction.
+    check("a fresh driver is ungated — the gate can never be the default",
+          sl.GoveeDriver.unheard_gate is False and not sl.GoveeDriver.heard_ips)
+    drv2 = sl.GoveeDriver.__new__(sl.GoveeDriver)
+    drv2._ips, drv2._lock = ["10.99.0.7"], threading.Lock()
+    drv2._last, drv2._last_t, drv2._last_true, drv2._resting = {}, {}, {}, {}
+    drv2.pulse_blend, drv2.pulse_cap = 1.0, 5.0
+    drv2.min_send_s = sl.GoveeDriver.MIN_SEND_S
+    drv2.strip_ips, drv2.quiet_ips, drv2._sock = frozenset(), frozenset(), None
+    sent2 = []
+    real_safe2 = sl._sendto_safe
+    sl._sendto_safe = lambda sock, pkt, ip, port, kind: (sent2.append(ip), True)[1]
+    try:
+        drv2.unheard_gate, drv2.heard_ips = True, frozenset()
+        with drv2._lock:
+            for v in range(10, 40):
+                drv2._send_ip("10.99.0.7", v, v, v, True, force=True)
+        check("gated and never heard from: 30 forced writes send NOTHING",
+              sent2 == [], "%d packets" % len(sent2))
+        drv2.heard_ips = frozenset(["10.99.0.7"])
+        with drv2._lock:
+            drv2._send_ip("10.99.0.7", 77, 77, 77, True, force=True)
+        check("one reply is enough — it is streamed the moment it checks in",
+              len(sent2) == 1, "%d packets" % len(sent2))
+    finally:
+        sl._sendto_safe = real_safe2
+    dsrc2 = inspect.getsource(sl.GoveeDriver._send_ip)
+    check("the gate is ahead of the force bypass, like the quiet guard",
+          dsrc2.index("self.unheard_gate") < dsrc2.index("if not force:"))
+
+    print("...and the gate ALWAYS lifts — a dark stage beats any packet we might save")
+    # The dangerous failure here is not a missed packet, it is a gate that sticks. So this drives
+    # the REAL start_health_monitor rather than a transcription of it (the M1 lesson below), with
+    # the prober stubbed, and watches what actually happens to the flag.
+    def _engine(hear, max_s=90.0):
+        """A bare SceneEngine wired to a bare driver. `hear` becomes _govee_probe_burst."""
+        e = sl.SceneEngine.__new__(sl.SceneEngine)
+        e._health_started, e._simulated, e._sim_devices = False, False, False
+        e.light_map = ["10.99.0.7", "10.99.0.8"]
+        d = sl.GoveeDriver.__new__(sl.GoveeDriver)
+        d.strip_ips, d.quiet_ips = frozenset(), frozenset()
+        e.real = d
+        e.HEARD_GATE_MAX_S = max_s
+        return e
+
+    def _wait_ungated(e, limit):
+        t0 = time.time()
+        while time.time() - t0 < limit:
+            if not e.real.unheard_gate:
+                return time.time() - t0
+            time.sleep(0.02)
+        return None
+
+    real_burst, real_rec = sl._govee_probe_burst, sl._diag_record
+    sl._diag_record = lambda *a, **k: None
+    try:
+        sl._govee_probe_burst = lambda ips, rounds=5, wait_s=0.3: (set(), True)
+        e = _engine(None)
+        e.start_health_monitor()
+        check("the gate is armed synchronously, before any thread can send",
+              e.real.unheard_gate is True)
+        took = _wait_ungated(e, 6.0)
+        check("everyone answers -> it lifts in a second or two, not in HEARD_GATE_MAX_S",
+              took is not None and took < 3.0, "lifted after %s" % (
+                  "%.2fs" % took if took is not None else "NEVER"))
+        check("and the bulbs that answered are the ones now being streamed",
+              set(e.real.heard_ips) == {"10.99.0.7", "10.99.0.8"},
+              "heard=%r" % (sorted(e.real.heard_ips),))
+
+        # Nobody ever answers: the gate must still come down, on the ceiling alone.
+        sl._govee_probe_burst = lambda ips, rounds=5, wait_s=0.3: (set(ips), True)
+        e2 = _engine(None, max_s=1.0)
+        e2.start_health_monitor()
+        took2 = _wait_ungated(e2, 8.0)
+        check("nobody answers -> HEARD_GATE_MAX_S lifts it anyway; the stage is never held dark",
+              took2 is not None, "lifted after %s" % (
+                  "%.2fs" % took2 if took2 is not None else "NEVER"))
+        check("and it then streams to the ones it never heard, rather than abandoning them",
+              not e2.real.heard_ips, "heard=%r" % (sorted(e2.real.heard_ips),))
+
+        # The prober itself blows up: the `finally` is the only thing standing between that and
+        # a permanently dark rig, so it is worth a test of its own.
+        def _boom(ips, rounds=5, wait_s=0.3):
+            raise RuntimeError("port 4002 is taken")
+        sl._govee_probe_burst = _boom
+        # The prober thread is SUPPOSED to let that escape and be logged — a silently swallowed
+        # probe failure is worse than a noisy one. Muffle it here only: the traceback goes to
+        # stderr from a daemon thread, and racing the interpreter's own shutdown for that
+        # stream aborts the process with exit 134 on a run where every check passed.
+        real_hook = threading.excepthook
+        threading.excepthook = lambda args: None
+        e3 = _engine(None)
+        e3.start_health_monitor()
+        took3 = _wait_ungated(e3, 6.0)
+        check("the prober raising still lifts the gate (the finally:, not the ceiling)",
+              took3 is not None and took3 < 3.0, "lifted after %s" % (
+                  "%.2fs" % took3 if took3 is not None else "NEVER"))
+        threading.excepthook = real_hook
+    finally:
+        sl._govee_probe_burst, sl._diag_record = real_burst, real_rec
+
+    check("the ceiling is bounded and short enough to survive a bad probe path",
+          10.0 <= sl.SceneEngine.HEARD_GATE_MAX_S <= 180.0,
+          "= %.0fs" % sl.SceneEngine.HEARD_GATE_MAX_S)
+
+    msrc3 = inspect.getsource(sl.SceneEngine.start_health_monitor)
+    # Source pins for the parts no stub can reach — same reasoning as the M1 pins below.
+    check("the simulator is never gated (the fake stage has nothing to answer a probe)",
+          "self._simulated or self._sim_devices" in msrc3 and "if gated:" in msrc3)
+    check("presence is proved by ONE reply, not a burst — absence is what needs five",
+          "rounds=1" in msrc3)
+    check("the lift is in a finally:, so no exception can strand the gate",
+          "finally:" in msrc3 and "self.real.unheard_gate = False" in msrc3)
+    check("and the 30s sweep feeds it too, so a late joiner is un-gated without the prober",
+          "self.real.heard_ips = frozenset(self.real.heard_ips | found_set)" in msrc3)
+
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
 

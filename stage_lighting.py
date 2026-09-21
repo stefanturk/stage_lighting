@@ -4582,6 +4582,21 @@ class GoveeDriver:
     QUIET_RETRY_S = 5.0   # trickle rate for those. Slow enough to stop shouting; often enough
     # that a bulb is repainted within seconds of coming back, without waiting for a health sweep.
 
+    # Addresses that have ANSWERED us at least once since this process started. Not the same
+    # question as quiet_ips: that one is "we proved it stopped listening", this one is "it has
+    # never yet proved it is there at all". A mapped address we have never heard from may be a
+    # bulb that is still booting, still finding the AP, or still bringing its LAN listener up.
+    # Streaming a scene at it through that window means every Govee bulb on the rig gets hit with
+    # a packet flood in the seconds it is least ready for one -- and an abrupt whole-rig power
+    # cut is exactly when every bulb is in that state at once. See SceneEngine._startup_listen
+    # for why this is the suspect and how the gate is lifted.
+    heard_ips = frozenset()
+    # ...but ONLY when someone has deliberately armed the gate. The class default is off so that
+    # every other way a driver gets built -- calibration, the simulator, a test -- is ungated by
+    # construction and can never be darkened by this. start_health_monitor arms it once, at
+    # startup, and _startup_listen is the only thing that ever disarms it.
+    unheard_gate = False
+
     def __init__(self, ips):
         self._ips = list(ips)
         self._lock = threading.Lock()
@@ -4647,6 +4662,16 @@ class GoveeDriver:
             # scene change is urgent for the stage, but a bulb that cannot hear us has no more
             # use for an urgent packet than a routine one, and forced full-fleet repaints are
             # exactly when the air is tightest. Counted as blocked, same as the rate cap.
+            _RADIO["tx_blocked"] += 1
+            return
+        if self.unheard_gate and ip not in self.heard_ips:
+            # Never heard from in this run -- see heard_ips. Total silence, not the quiet_ips
+            # trickle: a bulb we have PROVED is deaf cannot be harmed by a packet, but one that
+            # has not answered yet may simply be mid-boot, and not disturbing it is the entire
+            # point of the gate. Like the quiet guard this is ahead of `if not force`, so a scene
+            # change cannot punch through it either. The probe in _startup_listen is the one
+            # thing still talking to this address, at roughly one packet every two seconds
+            # against the ~250/sec the rig would otherwise be sending.
             _RADIO["tx_blocked"] += 1
             return
         if not force:
@@ -8122,6 +8147,12 @@ class SceneEngine:
     # its Govee listener is up, and would otherwise be accused of a setting nobody changed.
     # 45s on top of HEALTH_MISS_CONFIRM's three 30s sweeps means nothing is named inside ~90s.
     LAN_OFF_CERTAIN_S = 45.0
+    # How long _startup_listen may keep the unheard-gate armed. A HARD ceiling, not a target:
+    # the gate normally lifts in a couple of seconds, the moment every mapped bulb has answered
+    # once. This exists so that a rig whose probe path is broken -- port 4002 taken, discovery
+    # lock wedged, a bulb that listens fine but never answers a scan -- still lights up. A dark
+    # stage is a worse failure than any packet we might send, so the gate always loses ties.
+    HEARD_GATE_MAX_S = 90.0
     # Consecutive missed probes before a strip counts as "was down" and is re-armed.
     # Raised 2 -> 3 on 2026-09-20, matching STRIP_WATCH_MISSES_BRIDGE. Measured live on the Pi
     # that afternoon: probe_miss_pct averaged 12.4% with a max of 75% and bursts of 50%, while
@@ -20360,6 +20391,65 @@ class SceneEngine:
             return
         self._health_started = True
 
+        # Arm the unheard-gate ONCE, here, synchronously -- before any prober thread and before
+        # the first scene frame, or the flood we are trying to avoid has already gone out. This
+        # method is idempotent and is called again after every calibration; the _health_started
+        # guard above is what stops a re-arm darkening a working stage for HEARD_GATE_MAX_S.
+        # Never in the simulator (there is nothing on the wire to hear from, so the gate would
+        # simply hold the fake stage dark), and never with no map (nothing to gate).
+        gated = (self.real is not None and self.light_map
+                 and not (self._simulated or self._sim_devices))
+        if gated:
+            self.real.heard_ips = frozenset()
+            self.real.unheard_gate = True
+
+        def _startup_listen():
+            """Hold the scene off every mapped bulb until that bulb has answered us once.
+
+            Why this exists. The rig is powered from one switch, so an abrupt power-off is
+            followed by every bulb, the AP and the Pi coming back at the same moment. Measured
+            2026-09-21: the network path itself is clean end to end (3300 probes from the Pi and
+            3300 from the AP, in the same 90s window with Disco running -- zero lost on either
+            side, zero UDP errors, zero receive-buffer overflows, zero NIC drops), and the send
+            rate does not bother a bulb that is up and running (0% reply loss at every scene
+            including Strobe). What was never true is that we waited for the bulb: the driver
+            streamed colour at every mapped ADDRESS from its first frame, whether or not anything
+            was behind it yet. Four of eight H14A1 bulbs coming back with LAN Control switched
+            off, all of them getting identical traffic, is what a race looks like.
+
+            This is a hypothesis, not a proven cause -- the bulbs survive being unplugged one at
+            a time with the AP already up (tested 2026-09-21, all came back). What is certain is
+            that we were talking into a window where nobody was listening, and this stops it.
+
+            Cost: rounds=1 because a SINGLE reply is proof of presence -- a burst is only needed
+            to prove ABSENCE, where one lost packet is indistinguishable from a dead listener
+            (see _govee_probe_burst). So this holds _discovery_lock for ~0.4s per pass against
+            a 2.0s cycle, which the 1.5s strip watchdog can live with for the short time it runs.
+            """
+            try:
+                deadline = time.monotonic() + self.HEARD_GATE_MAX_S
+                while time.monotonic() < deadline:
+                    mapped = {ip for ip in self.light_map if ip}
+                    if not mapped - set(self.real.heard_ips):
+                        return          # everyone has checked in — lift the gate early
+                    silent, asked = _govee_probe_burst(sorted(mapped), rounds=1, wait_s=0.4)
+                    if asked:
+                        self.real.heard_ips = frozenset(
+                            self.real.heard_ips | (mapped - silent))
+                    time.sleep(1.6)
+            finally:
+                # Always, on every path including an exception: the gate is a precaution and
+                # must never be the reason the stage stays dark. See HEARD_GATE_MAX_S.
+                self.real.unheard_gate = False
+                still = sorted({ip for ip in self.light_map if ip} - set(self.real.heard_ips))
+                _diag_record("HEARDGATE",
+                             "lifted — %d of %d mapped answered; streaming to %r unheard"
+                             % (len(self.real.heard_ips),
+                                len([ip for ip in self.light_map if ip]), still))
+
+        if gated:
+            threading.Thread(target=_startup_listen, daemon=True).start()
+
         def _monitor():
             while True:
                 _loop_cpu("monitor")
@@ -20374,6 +20464,12 @@ class SceneEngine:
                 if found_set is None:
                     continue      # never asked — don't age anyone's miss counter. See none_on_skip.
                 found_set = set(found_set)
+                # Everything that answered has now proved it is there, which is all the
+                # unheard-gate ever wanted to know. Feeding it from here as well as from
+                # _startup_listen means a bulb that joins late is un-gated by the next sweep
+                # even if the startup prober has already given up and gone away.
+                if self.real is not None and getattr(self.real, "unheard_gate", False):
+                    self.real.heard_ips = frozenset(self.real.heard_ips | found_set)
 
                 # Auto-reconnect: if any device didn't respond, check whether it moved to
                 # a new DHCP IP (common for bridged 192.168.68.x devices). We match by the
