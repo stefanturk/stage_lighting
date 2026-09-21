@@ -65,6 +65,10 @@ def _worker():
     w.shared = sl._AudioShared()
     w.ui24_cfg = {}
     w.cmd_q = None
+    # Both of these are read by _find_snare_device before it can decide anything. On macOS
+    # ossaudiodev is absent so it returns early and never touches them, which hid the gap
+    # entirely until this file was run on the Pi -- where the REAL kick loop crashed on it.
+    w.device = w.snare_device = None
     w._proc = w._snare_proc = None
     w._pll = w._snare = None
     w._lag_max_chunks = w._snare_lag_max_chunks = 4
