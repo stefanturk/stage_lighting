@@ -3267,6 +3267,56 @@ class _AudioCaptureWorker:
         driver's default gain. Silent in every way except the level — see _capture_loop."""
         return dsp_device.replace("/dsp", "/mixer", 1) if dsp_device else "/dev/mixer"
 
+    # `amixer sget` prints e.g. "Mono: Playback 16 [52%] [-7.00dB] [off] Capture 20 [57%] [8.00dB]
+    # [on]" — we want the capture percent, which is the same 0-100 scale AUDIO_MIC_GAIN is in.
+    _AMIXER_CAPTURE_RE = re.compile(r"Capture\s+\d+\s+\[(\d+)%\]")
+
+    @staticmethod
+    def _alsa_mic_gain(dsp_device, set_pct=None):
+        """Read — and optionally set — the dongle's capture gain through ALSA, as a percent.
+        Returns the percent ALSA reports afterwards, or None if there is no such control.
+
+        Why this exists at all: OSS mixer nodes are not a given. The Pi has /dev/dsp0../dev/dsp5
+        but NO /dev/mixer* whatsoever (confirmed on the rig 2026-09-20), so every openmixer() call
+        in _apply_mixer_gain raises FileNotFoundError and AUDIO_MIC_GAIN has simply never been
+        applied since the app moved off the router — the dongles have been running at the driver
+        default the whole time. Measured on the same box: the default reads +8.00dB where
+        AUDIO_MIC_GAIN=8 asks for -9.00dB, a 17dB overshoot, which is the aux input the owner
+        reported having to pull ~20dB out of at the desk.
+
+        /dev/dspN pairs with ALSA card N (the 1:1 mapping _detect_usb_dongle_dsp_paths already
+        relies on via /proc/asound/oss/devices). The control is 'Mic' and is volume-joined on
+        these C-Media dongles, so the (unused, muted) playback side moves with it — harmless.
+        `amixer` is a fork, so this is only ever called on loop entry, on a self-heal, and once
+        per AUDIO-LEVEL log, never per chunk."""
+        if not isinstance(dsp_device, str):
+            return None
+        card = dsp_device.rsplit("/dsp", 1)[-1]
+        if not card.isdigit():
+            return None
+        try:
+            if set_pct is not None:
+                subprocess.call(["amixer", "-q", "-c", card, "sset", "Mic", "%d%%" % set_pct],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            out = subprocess.check_output(["amixer", "-c", card, "sget", "Mic"],
+                                          universal_newlines=True, stderr=subprocess.DEVNULL)
+        except Exception:
+            return None      # no amixer, no such card, or no 'Mic' control — capture still works
+        m = _AudioCaptureWorker._AMIXER_CAPTURE_RE.search(out)
+        return int(m.group(1)) if m else None
+
+    @staticmethod
+    def _gain_node(dsp_device):
+        """Which control the gain actually went through, for the AUDIO-LEVEL line. Saying
+        "/dev/mixer4" when the box has no OSS mixer nodes at all would point the next person
+        at a file that does not exist, which is how this stayed unnoticed for a week."""
+        if not isinstance(dsp_device, str):
+            return "ui24"
+        node = _AudioCaptureWorker._mixer_for_dsp(dsp_device)
+        if ossaudiodev is not None and os.path.exists(node):
+            return node
+        return "alsa:" + dsp_device.rsplit("/dsp", 1)[-1]
+
     def _apply_mixer_gain(self, dsp_device=None):
         """Set the dongle's OSS MIC gain to AUDIO_MIC_GAIN and return what the mixer reports back,
         or None if this dongle has no MIC control. The read-back is the point: it's the difference
@@ -3274,9 +3324,11 @@ class _AudioCaptureWorker:
         few things that can silently turn a working capture deaf. Also used by the self-heal path
         in _capture_loop/_snare_capture_loop after a long silence. `dsp_device` picks which
         dongle's mixer to touch — omit for the kick dongle (matches the historical default)."""
-        if ossaudiodev is None or (dsp_device is not None and not isinstance(dsp_device, str)):
-            return None   # Ui24 feed (or no OSS at all): digital line level, nothing to trim
+        if dsp_device is not None and not isinstance(dsp_device, str):
+            return None   # Ui24 feed: digital line level, nothing to trim
         try:
+            if ossaudiodev is None:
+                raise OSError("no ossaudiodev")
             mixer = ossaudiodev.openmixer(self._mixer_for_dsp(dsp_device))
             try:
                 mixer.set(ossaudiodev.SOUND_MIXER_MIC, (AUDIO_MIC_GAIN, AUDIO_MIC_GAIN))
@@ -3284,20 +3336,24 @@ class _AudioCaptureWorker:
             finally:
                 mixer.close()
         except OSError:
-            return None   # some dongles have no MIC mixer control — capture still works either way
+            # No OSS mixer node for this card — the Pi has none at all. Fall through to ALSA
+            # rather than giving up, or the gain is never applied. See _alsa_mic_gain.
+            return self._alsa_mic_gain(dsp_device, set_pct=AUDIO_MIC_GAIN)
 
     def _mixer_gain_readback(self, dsp_device=None):
         """What the mixer currently reports for MIC gain, without changing it. For AUDIO-LEVEL."""
-        if ossaudiodev is None or (dsp_device is not None and not isinstance(dsp_device, str)):
-            return None   # Ui24 feed (or no OSS at all): digital line level, nothing to trim
+        if dsp_device is not None and not isinstance(dsp_device, str):
+            return None   # Ui24 feed: digital line level, nothing to trim
         try:
+            if ossaudiodev is None:
+                raise OSError("no ossaudiodev")
             mixer = ossaudiodev.openmixer(self._mixer_for_dsp(dsp_device))
             try:
                 return mixer.get(ossaudiodev.SOUND_MIXER_MIC)[0]
             finally:
                 mixer.close()
         except OSError:
-            return None
+            return self._alsa_mic_gain(dsp_device)      # read-only; see _apply_mixer_gain
 
     def _snare_capture_loop(self, device):
         """Sibling of _capture_loop for the optional dedicated snare dongle. Produces the exact
@@ -4398,7 +4454,7 @@ class _AudioCaptureWorker:
                                  f"above={100.0 * lvl_above / lvl_chunks:.0f}% "
                                  f"gate={gate:.0f} clip={lvl_clipped} "
                                  f"mic_gain={self._mixer_gain_readback(device)}"
-                                 f"@{self._mixer_for_dsp(device) if isinstance(device, str) else 'ui24'} "
+                                 f"@{self._gain_node(device)} "
                                  f"no_signal={self.shared.no_signal}")
                     last_level_log = wall
                     lvl_peak = lvl_sum = lvl_sumsq = 0.0
@@ -6479,6 +6535,27 @@ def govee_lan_off(discovered_ips):
             result.append({"ip": ip, "mac": mac})
     return result
 
+def _icmp_alive(ip, timeout_s=1.0):
+    """True when `ip` answers a single ICMP echo. Best-effort — False on any error.
+
+    The point is to tell two confirmed faults apart when there is no AP association table to
+    consult. On the router `read_wifi_signal()` answered that authoritatively; on the Pi it is
+    structurally empty (iwinfo lives on the router, and the Pi is not the AP), so every fault
+    was landing in `dropped` and the "LAN Control is off" case had become invisible — which is
+    exactly the fault that keeps happening: a bulb yanked off power comes back on Wi-Fi with
+    LAN Control switched off in its own firmware, pings perfectly, and answers no Govee probe
+    ever again until it is re-enabled in the Govee app. Ping is the one signal the Pi does have
+    that separates "still on the network, not talking to us" from "gone".
+
+    One packet, one second, and only for devices already confirmed faulty (at most a handful,
+    once every 30s), so it adds no meaningful traffic to the air the lights use."""
+    try:
+        return subprocess.call(
+            ['ping', '-c', '1', '-W', str(max(1, int(round(timeout_s)))), ip],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    except Exception:
+        return False
+
 def _wifi_iface():
     """The AP's 2.4 GHz interface for signal readings (override settings.wifi_iface)."""
     return load_settings().get('wifi_iface', 'wlan0')
@@ -6557,12 +6634,23 @@ def read_uplink_signal(iface=None):
             "quality": int(q.group(1)) if q else None,
             "quality_max": int(q.group(2)) if q else None}
 
-def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
+def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
+                   none_on_skip=False):
     """Discover Govee bulbs on the travel router LAN via UDP scan. Returns list of IPs.
     hint_ips: previously known IPs to unicast in addition to the broadcast/ARP scan.
     on_found: optional callback(count) called each time a new bulb is found.
     broadcast: when False, skip the broadcast sweep + ARP probe and only unicast the
         hint_ips (a light, targeted health check — far less 2.4 GHz traffic).
+    none_on_skip: return None — not [] — when _discovery_lock is held by someone else and
+        this call never got to put a probe on the wire. The two outcomes are NOT the same
+        and callers that count consecutive misses must not confuse them: [] means "asked,
+        nobody answered", None means "never asked, we learned nothing". Conflating them is
+        what made the HomeNet rope blink (live-diagnosed 2026-09-20): every
+        "Discovery skipped — another scan in progress." line in service.log was immediately
+        followed by "[Strips] 192.168.68.60 back after 1 missed probes — razer re-armed",
+        i.e. a lock timeout was being scored as the strip having gone off the air, and the
+        re-arm visibly re-inits an H61D3. Default False so the callers that genuinely want
+        "whatever answered" (Map, calibration, one-shot scans) are unchanged.
     Scoped to the LAN subnet (br-lan) when it can be identified, so it never finds,
     probes, or accepts WAN/house bulbs — EXCEPT subnets opted in via settings.bridge_prefixes
     (e.g. ["192.168.68."]), which are swept and accepted too (for lights reachable across a
@@ -6575,7 +6663,7 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True):
     found = []
     if not _discovery_lock.acquire(timeout=5.0):
         print("  Discovery skipped — another scan in progress.")
-        return found
+        return None if none_on_skip else found
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -7879,7 +7967,18 @@ class SceneEngine:
     # over, so it still gets a twitchier watchdog than a directly-attached strip: one missed probe
     # (not two) is enough to call it "was down" and rearm — rearm() is a cheap, safe response to a
     # probe that already proved something's wrong, not a blind periodic action.
-    STRIP_WATCH_MISSES_BRIDGE = 1
+    #
+    # 2026-09-20: raised 1 -> 3. "rearm() is cheap and safe" stopped being true when the device on
+    # the bridge became an H61D3, which visibly re-inits on re-arm (the same SKU fact that got
+    # BRIDGE_RAZER_REARM_S deleted on 2026-09-16 — see _strip_watchdog_loop's history). Measured on
+    # the rig: probe round-trips to that rope run ~28ms median / 388ms worst against a 1.0s timeout,
+    # so a miss is never lateness — it is a genuinely lost UDP reply, and at ~1% loss a
+    # threshold of 1 fires a visible blink roughly once a minute for no reason. EVERY re-arm ever
+    # logged says "after 1 missed probes" — not one says 2 — so 3 consecutive losses (0.0001% at the
+    # measured rate) removes the false positives outright. The cost is that a bridged strip that
+    # really does power-cycle is noticed in 4.5s instead of 1.5s, which nobody can see; a blink
+    # mid-song is.
+    STRIP_WATCH_MISSES_BRIDGE = 3
     BRI_EASE_S  = 3.0              # ease the min/max scalars to new targets over this long
     # Signal (SNR margin) monitor: sample cadence, EMA smoothing, and dB thresholds.
     # 2.0s until 2026-08-29: "iwinfo is local/free" turned out to be false on this router (its
@@ -8696,6 +8795,10 @@ class SceneEngine:
         self.offline_indices = set()   # stage indices confirmed not responding (debounced)
         self.lan_off = []              # confirmed-fault bulbs still holding a Wi-Fi lease
         self.dropped = []              # confirmed-fault bulbs that lost their Wi-Fi lease
+        # Auto-reconnect throttle — see start_health_monitor. A device that is missing for a
+        # reason a rescan can never fix must not buy a full broadcast+bridge sweep every 30s.
+        self._reconnect_next_t = 0.0
+        self._reconnect_backoff_s = 60.0
         self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
         self.requires_remap = False
         self._simulated = False        # True when running a virtual grid with no real lights
@@ -10979,7 +11082,15 @@ class SceneEngine:
                 if not armed:
                     misses.clear()
                     continue
-                found = set(discover_govee(timeout=1.0, hint_ips=armed, broadcast=False))
+                found = discover_govee(timeout=1.0, hint_ips=armed, broadcast=False,
+                                       none_on_skip=True)
+                if found is None:
+                    # The lock was held elsewhere for the whole 5s and no probe ever left the
+                    # box. That says nothing about any strip, so the miss counters are left
+                    # exactly as they were — scoring it as a miss is what re-armed (and
+                    # blinked) the bridged rope roughly once a minute. See none_on_skip.
+                    continue
+                found = set(found)
                 for ip in armed:
                     threshold = (self.STRIP_WATCH_MISSES_BRIDGE
                                  if any(ip.startswith(p) for p in bridge_prefixes)
@@ -19830,7 +19941,11 @@ class SceneEngine:
                         or self._sim_devices):
                     continue
                 mapped = [ip for ip in self.light_map if ip is not None]
-                found_set = set(discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False))
+                found_set = discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False,
+                                           none_on_skip=True)
+                if found_set is None:
+                    continue      # never asked — don't age anyone's miss counter. See none_on_skip.
+                found_set = set(found_set)
 
                 # Auto-reconnect: if any device didn't respond, check whether it moved to
                 # a new DHCP IP (common for bridged 192.168.68.x devices). We match by the
@@ -19840,8 +19955,20 @@ class SceneEngine:
                     dev_id_map = load_settings().get('device_id_map', {})
                     missing_with_id = [i for i, ip in enumerate(self.light_map)
                                        if ip in missing_ips and dev_id_map.get(str(i))]
-                    if missing_with_id:
-                        fresh = set(discover_govee(timeout=3.0, broadcast=True))
+                    # Backoff. A full scan is not the cheap targeted probe above: it broadcasts,
+                    # ARP-sweeps br-lan AND unicasts up to BRIDGE_SWEEP_MAX addresses of the
+                    # bridged subnet, holding _discovery_lock for seconds. A device that is
+                    # missing for a REASON that rediscovery cannot fix — the usual one being a
+                    # bulb that came back from an abrupt power cut with LAN Control switched off,
+                    # which answers ping but no Govee probe, ever — otherwise re-ran that whole
+                    # flood every 30s forever, starving the 1.5s strip watchdog behind the same
+                    # lock. Measured on the rig 2026-09-20: that starvation was the dominant
+                    # source of bridged-rope re-arms. So back off 60s -> 900s while it keeps
+                    # failing, and drop straight back to eager on any success.
+                    if missing_with_id and time.time() >= self._reconnect_next_t:
+                        fresh = set(discover_govee(timeout=3.0, broadcast=True) or ())
+                        self._reconnect_next_t = time.time() + self._reconnect_backoff_s
+                        self._reconnect_backoff_s = min(900.0, self._reconnect_backoff_s * 2)
                         mapped_set = set(mapped)
                         for pos in missing_with_id:
                             old_ip = self.light_map[pos]
@@ -19877,6 +20004,10 @@ class SceneEngine:
                                     save_settings(list(self.light_map))
                                     print(f"[Reconnect] L{pos} {old_ip} → {new_ip} (auto)")
                                     _diag_record("RECONNECT", f"L{pos} {old_ip}→{new_ip} id={expected_id}")
+                                    # It worked, so the next device to go missing deserves an
+                                    # immediate look rather than inheriting this one's backoff.
+                                    self._reconnect_next_t = 0.0
+                                    self._reconnect_backoff_s = 60.0
                                     # Re-key the strip/bulb split to the new address.
                                     self._resolve_seg_counts()
                                     break
@@ -19903,11 +20034,18 @@ class SceneEngine:
                 # lease check under-reports Wi-Fi membership. Still associated → on Wi-Fi
                 # but not answering LAN (LAN Control off / firmware wedge); not associated
                 # → genuinely left Wi-Fi.
-                lan_off, dropped = [], []
+                # No AP table at all (we are not the AP — the normal case since the app moved to
+                # the Pi) means the association test above can only ever say "not associated",
+                # which would file every fault as GONE and hide the LAN-Control-off case
+                # completely. Fall back to ICMP: answers ping but not the Govee probe ⇒ it is on
+                # the network and simply not talking to us. See _icmp_alive.
+                lan_off, dropped, on_net_by_idx = [], [], {}
                 for i in sorted(confirmed):
                     ip = self.light_map[i]
                     entry = {"ip": ip, "mac": ip2mac.get(ip), "index": i}
-                    (lan_off if ip2mac.get(ip) in assoc else dropped).append(entry)
+                    on_net = (ip2mac.get(ip) in assoc) if assoc else _icmp_alive(ip)
+                    on_net_by_idx[i] = on_net
+                    (lan_off if on_net else dropped).append(entry)
 
                 if confirmed != self.offline_indices:
                     for i in confirmed - self.offline_indices:
@@ -19916,9 +20054,16 @@ class SceneEngine:
                         # Still associated at drop time ⇒ the link was up but the bulb
                         # stopped answering us (firmware/LAN wedge — points at something
                         # WE sent). Gone from the AP ⇒ it left Wi-Fi (RF/deauth).
-                        cause = ("ASSOCIATED (link up, stopped answering — flood/firmware?)"
-                                 if mac in assoc else
-                                 "GONE-FROM-AP (left Wi-Fi — RF/deauth?)")
+                        # Same evidence the lan_off/dropped split just used, so the log and the
+                        # UI can never disagree about which of the two faults this was.
+                        cause = (("ASSOCIATED (link up, stopped answering — LAN Control off "
+                                  "in the Govee app, or firmware wedge?)"
+                                  if assoc else
+                                  "PINGS-BUT-SILENT (on the network, ignoring Govee probes — "
+                                  "LAN Control off in the Govee app?)")
+                                 if on_net_by_idx.get(i) else
+                                 ("GONE-FROM-AP (left Wi-Fi — RF/deauth?)" if assoc else
+                                  "UNREACHABLE (no ping either — off, or off Wi-Fi)"))
                         _diag_record("DROP",
                             f"L{i} {ip} mac={mac} snr={assoc.get(mac, '?')} "
                             f"— {cause} | {_diag_bulb_trend(ip)}")
