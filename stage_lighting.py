@@ -22402,7 +22402,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # the worker half of the program the only part of it that could not be shipped
                 # over HTTP at all — it had to go by scp, i.e. by a path with none of this
                 # route's auth, size cap or restart handling.
-                ALLOWED = {'stage_lighting.py', 'strip_worker.py', 'run.py', 'ui/index.html'}
+                # ui24_audio.py was missing here for the same reason strip_worker.py was, and
+                # with the same consequence: the desk-input half of the program could only be
+                # shipped by scp, on a path with none of this route's auth, size cap or restart.
+                # Found 2026-09-21, shipping a gain change that lives entirely in that file.
+                ALLOWED = {'stage_lighting.py', 'strip_worker.py', 'run.py', 'ui24_audio.py',
+                           'ui/index.html'}
                 if fname not in ALLOWED:
                     self.send_response(400); self.end_headers(); return
                 content_length = int(self.headers.get('Content-Length', 0))
@@ -22418,7 +22423,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # sign that anything is out of step — and the bus layout is shared between the
                 # two, which is the one kind of skew that paints the wrong strip the wrong
                 # colour instead of raising.
-                if fname in ('stage_lighting.py', 'strip_worker.py', 'run.py'):
+                # ui24_audio.py is imported by the capture child at startup, so a push with no
+                # restart leaves the running child on the old code -- same skew argument as above.
+                if fname in ('stage_lighting.py', 'strip_worker.py', 'run.py', 'ui24_audio.py'):
                     _restart_for_supervisor('deploy')
             else:
                 self.send_response(404); self.end_headers()
