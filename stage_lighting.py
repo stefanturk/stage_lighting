@@ -8009,7 +8009,15 @@ class SceneEngine:
     # replace-latest semantics on the device — see StripDriver.)
     # Strip watchdog (event-driven razer re-arm — see _strip_watchdog_loop):
     STRIP_WATCH_S = 1.5            # unicast liveness-probe cadence for razer-armed strips
-    STRIP_WATCH_MISSES = 2         # consecutive missed probes before a strip counts as "was down"
+    # Consecutive missed probes before a strip counts as "was down" and is re-armed.
+    # Raised 2 -> 3 on 2026-09-20, matching STRIP_WATCH_MISSES_BRIDGE. Measured live on the Pi
+    # that afternoon: probe_miss_pct averaged 12.4% with a max of 75% and bursts of 50%, while
+    # probe_ms stayed at a median of 28ms against a 1.0s timeout -- so a miss is a LOST packet,
+    # not a late one, and losses come in bursts that eat two probes in a row easily. At 2 the two
+    # local strips (192.168.8.178 H61D3, 192.168.8.232 H618F) re-armed 7 times in 10 minutes, and
+    # a re-arm visibly re-inits an H61D3. 3 costs one extra probe interval of detection latency on
+    # a strip that has genuinely gone away.
+    STRIP_WATCH_MISSES = 3
     # A strip reached over settings.bridge_prefixes (e.g. the HomeNet strip) sits on a second
     # wifi hop the local rig's strips never cross — real-world contention there proved able to
     # silently starve its razer stream for minutes while still answering this exact liveness probe
@@ -8283,6 +8291,24 @@ class SceneEngine:
         "split":       {"kind": "author", "direction": "random"},      # random corner each entry
         "checkers":    {"kind": "author", "direction": "random"},      # random column direction
     }
+    # Scenes that own their OWN spatial reveal and so deserve the soft handoff even though they
+    # have no SCENE_ENTRY gate. Fireworks' comet IS its entry: the head "takes out" the old scene
+    # as it passes (2026-09-16 request). Handoff eligibility used to be `SCENE_ENTRY.get(name)`
+    # alone, so taking Fireworks out of SCENE_ROLLOUT in fc46253 -- done to kill a bloom reveal
+    # the user did not want -- silently turned the handoff off with it. The outgoing scene was
+    # hard-killed at the switch and the comet wiped a FROZEN SNAPSHOT of its last frame. Reported
+    # 2026-09-20: "while sparkle is still sparkling, fireworks should take over as the comet
+    # passes over the sparkles ... the first scene seems to pause as soon as fireworks start".
+    # A set, not a SCENE_ROLLOUT entry: putting it back there would restore the bloom gate.
+    SELF_REVEAL_SCENES = {"fireworks"}
+    # How long the outgoing scene may stay alive under a self-revealing scene, as a multiple of
+    # that scene's own reveal window. Fireworks' wipe finishes at anchor0 + (n-1)/speed, i.e.
+    # STRIP_COMET_CROSS_FRAC (0.85) of a blast interval after the first blast, and that first
+    # blast lands within one interval of the switch -- 1.85 intervals worst case. The scene
+    # shortens this itself the moment the wipe actually completes (see _fireworks_strips), so
+    # this is only the ceiling for a strip that never gets there.
+    SELF_REVEAL_HANDOFF_MULT = 2.0
+
     # Back-compat view for _build_entry_gate's existing "kind" lookup — derived from
     # SCENE_ROLLOUT so the gate-driven scenes' entry style still has exactly one source of truth.
     SCENE_ENTRY = {name: cfg["kind"] for name, cfg in SCENE_ROLLOUT.items()
@@ -11317,7 +11343,14 @@ class SceneEngine:
         # doesn't opt into combined gating skips BOTH the crossfade-generation arbitration and the
         # reveal-gate check below entirely and always paints — it is never "not yet revealed."
         # Bulb slots (seg == 0), and every slot when gate_strips is on, keep the exact checks below.
-        if seg != 0 and not self._gate_strips_flag:
+        # A SELF_REVEAL scene is the exception to the exemption: Fireworks' comet IS a reveal
+        # running along the strip, so its segments DO need generation arbitration. Without it
+        # both generations paint every already-wiped segment every frame and the last write of
+        # each frame wins, which reads as the comet flickering against the old scene. With it,
+        # the outgoing scene backs off a segment the moment the comet claims it and keeps
+        # animating only the ones ahead of the head. There is no entry gate to hold the incoming
+        # scene up, so the `else` branch below is a no-op for it.
+        if seg != 0 and not self._gate_strips_flag and self.current not in self.SELF_REVEAL_SCENES:
             pass
         # Live crossfade rollout arbitration (see _set_scene_locked / _is_current): while a
         # soft handoff is in progress, the OUTGOING generation and the INCOMING generation
@@ -13794,7 +13827,8 @@ class SceneEngine:
         # already behind — a warm-up episode's own SCENE-T lines showed a 151ms retire-join
         # stall the same night. A plain hard cut costs less right when it matters most; the
         # crossfade only affects how a switch LOOKS, never whether Auto Dim/Auto Scene work.
-        handoff = (bool(self.SCENE_ENTRY.get(name)) and not instant and self._n_slots() > 1
+        handoff = ((bool(self.SCENE_ENTRY.get(name)) or name in self.SELF_REVEAL_SCENES)
+                   and not instant and self._n_slots() > 1
                    and self._thread is not None and self._thread.is_alive()
                    and not self.audio_tempo.warmup_active)
         if handoff:
@@ -13947,7 +13981,16 @@ class SceneEngine:
         self._gate_strips_flag = self.SCENE_ROLLOUT.get(name, {}).get("gate_strips", False)
         if gate_kind and not instant and self._n_slots() > 1:
             self._entry_gate = self._build_entry_gate(gate_kind)
-        if handoff:
+        if handoff and name in self.SELF_REVEAL_SCENES:
+            # No entry gate to read a deadline off — the scene's own reveal is the deadline.
+            # Derived from the SAME expression the scene uses for its blast interval, so the two
+            # cannot disagree about how long the wipe can take. The scene cuts this short as soon
+            # as the wipe is genuinely done, so the ceiling only bites if a strip never finishes.
+            spread_s = max(0.05, self.tap.beat_seconds
+                           * self.SPEED_EXPLODE[self.scene_speeds.get(name, 1)])
+            self._outgoing_deadline = (time.monotonic()
+                                       + self.SELF_REVEAL_HANDOFF_MULT * spread_s)
+        elif handoff:
             # Root cause found 2026-08-26: OUTGOING_MAX_S (3.0s) could cut the outgoing thread
             # off BEFORE the entry gate's own "until" deadline on a strip-heavy rig — _n_slots()
             # counts every strip segment, so _cascade_plan's budget (up to CASCADE_BUDGET_MAX=6
@@ -16041,6 +16084,19 @@ class SceneEngine:
         self._outgoing_thread = None
         self._outgoing_stop = None
 
+    def _end_outgoing_window(self):
+        """Close the soft-handoff window NOW, without joining. Safe to call from a render loop.
+
+        _retire_outgoing() joins for up to JOIN_COURTESY_S, which is fine at a scene switch and
+        not fine inside a scene's own frame loop. Dropping the deadline is enough on its own:
+        _is_current() / _stale_writer() reject that generation immediately, and setting its stop
+        Event wakes it out of its wait rather than leaving it to time out. The thread object is
+        tidied by the next _retire_outgoing()."""
+        if self._outgoing_thread is not None:
+            self._outgoing_deadline = 0.0
+            if self._outgoing_stop is not None:
+                self._outgoing_stop.set()
+
     def _stale_writer(self, gen=None):
         """True when the CALLING thread is an abandoned scene generation — neither the current
         scene nor a crossfade's live outgoing one — and so must not paint the stage.
@@ -17694,6 +17750,12 @@ class SceneEngine:
         # it, so several are in flight at once. See the spawn site below.
         period = max(0.05, spread_s / self.FIREWORKS_COMETS_PER_BLAST)
         t = time.monotonic()
+        # Is a previous scene still running underneath us? While it is, un-reached segments are
+        # ITS to animate and this loop must not write them — see the v <= 0.001 branch below.
+        outgoing_live = (self._outgoing_thread is not None
+                         and self._outgoing_thread.is_alive()
+                         and t < self._outgoing_deadline)
+        still_wiping = False
         # ONE unified head colour for every comet this frame — the value-maxed blast color (same
         # per-blast hue wobble as the bulb shockwave, see _fireworks_loop), so the burst reads as a
         # single colour event and overlaps never colour-flicker.
@@ -17874,6 +17936,8 @@ class SceneEngine:
             # comet can never disagree about where the head is.
             a0 = pool.get("anchor0")
             wiped_all = a0 is None or t >= a0 + max(0, n - 1) / speed
+            if not wiped_all:
+                still_wiping = True
 
             # Describe this strip's whole train in one go, then skip its per-frame paint
             # entirely. Two conditions, each a case the recipe genuinely cannot express: the
@@ -17934,17 +17998,34 @@ class SceneEngine:
                 v = seg_val[k] if k < n else 0.0
                 if v <= 0.001:
                     if not (a0 is None or t >= a0 + k / speed):
-                        # Not yet reached by the first head: hold the previous scene's colour
-                        # EXACTLY, with no dimming of its own. Anything else here is a second
-                        # transition competing with the comet, which is what the old timed fade
-                        # was. Written lit, so _bri_apply cannot substitute the rest level for it.
-                        pr, pg, pb = entry['prev'].get(si, (0, 0, 0)) if entry else (0, 0, 0)
-                        self._set_slot(si, int(pr), int(pg), int(pb))
+                        # Not yet reached by the first head. Leave the segment ALONE if the
+                        # outgoing scene is still alive under us (soft handoff): not writing it
+                        # is what lets that scene keep animating it, so Sparkle goes on
+                        # sparkling right up until the head arrives instead of freezing at the
+                        # switch. _set_slot's crossfade arbitration gives the outgoing
+                        # generation the slot while _outgoing_deadline stands, so a write here
+                        # would either be dropped or fight it. See SELF_REVEAL_SCENES.
+                        #
+                        # The frozen snapshot stays as the fallback for the cases where there
+                        # is no outgoing scene to defer to (a hard cut, a warm-up episode, an
+                        # instant/preview entry): hold the previous colour EXACTLY, with no
+                        # dimming of its own, since anything else is a second transition
+                        # competing with the comet. Written lit, so _bri_apply cannot
+                        # substitute the rest level for it.
+                        if not outgoing_live:
+                            pr, pg, pb = entry['prev'].get(si, (0, 0, 0)) if entry else (0, 0, 0)
+                            self._set_slot(si, int(pr), int(pg), int(pb))
                     else:
                         self._set_slot(si, 0, 0, 0, on=False)   # true gap → black
                 else:
                     cr, cg, cb = seg_rgb[k]
                     self._set_slot(si, int(cr * v), int(cg * v), int(cb * v))
+
+        # The wipe is what the soft handoff was keeping the outgoing scene alive FOR, so retire
+        # it the moment every strip has been crossed rather than sitting on the ceiling deadline
+        # (up to 16s of two live scene threads at Slow, on a rig that is already CPU-tight).
+        if outgoing_live and not still_wiping:
+            self._end_outgoing_window()
 
     def _sparkle_loop(self, r, g, b):
         """Ground-up rewrite (2026-09, user request: the old scanning-band + comet-line design

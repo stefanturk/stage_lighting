@@ -207,21 +207,43 @@ def main():
             # (n-1) / (n / (spread_s * STRIP_COMET_CROSS_FRAC)) ~= 3.2s. An earlier draft of this
             # file stopped at 3.0s and read the far segment as "never wiped", which was the test
             # being too impatient rather than the strip being stuck.
-            samples = _capture("fireworks", 5.0)
+            # 9.0s, not 5.0: the wipe is measured from the FIRST BLAST, which itself lands up to
+            # one blast interval (~4.0s) after the switch, so the far end can legitimately be
+            # taken over as late as ~7.2s. The old 5.0s window only looked sufficient because the
+            # old measurement below fired early — see there.
+            samples = _capture("fireworks", 9.0)
             key = max(prev_strips, key=lambda k: len(prev_strips[k]))
             was = prev_strips[key]
             n = len(was)
-            # Departure time per segment: when it stops showing what Disco left there. Compared
-            # with a TOLERANCE, never exact equality — the first draft used `cur[-1] == was[-1]`
-            # and a one-unit drift in a single channel (the outgoing colour ease still settling)
-            # read as "the old scene is already gone", reporting a 0.03s snap for a strip that
-            # was in fact holding its colour perfectly. That artifact is the whole reason this
-            # comparison is written out rather than inlined.
-            def _far(a, b):
-                return max(abs(int(x) - int(y)) for x, y in zip(a, b)) > 8
+            # 2026-09-20: this used to measure DEPARTURE from `was`, the strip's colour at the
+            # instant of the switch. That was only ever a valid signal because the old scene was
+            # DEAD and its last frame frozen in place, so "stopped matching the snapshot" really
+            # did mean "the comet got here". Fireworks now keeps the outgoing scene alive under
+            # the wipe (see SELF_REVEAL_SCENES / hil/test_fireworks_handoff.py), so a segment
+            # ahead of the head changes colour constantly -- Disco going on being Disco -- and
+            # departure fires almost immediately everywhere. Measuring it now would assert the
+            # very freeze the user reported.
+            #
+            # Measure ARRIVAL instead: Fireworks is a DARK_REST scene, so once the comet's tail
+            # has gone past, a segment sits near black and stays there until the next comet.
+            # Disco is never dark, so "went dark and stayed dark" is an unambiguous "Fireworks
+            # owns this segment now" -- and it is ordered along the strip for the same reason
+            # departure used to be.
+            def _dark_at(series, thresh=40, hold=3):
+                run = 0
+                for el, c in series:
+                    if el < 0.2:            # skip the switch itself
+                        continue
+                    if max(int(x) for x in c) <= thresh:
+                        run += 1
+                        if run >= hold:     # held, not a single dim frame of the old scene
+                            return el
+                    else:
+                        run = 0
+                return None
 
             probes = (0, n // 2, n - 1)
-            dep = {}
+            series = {k: [] for k in probes}
             seen = 0
             for el, _lights, strips in samples:
                 cur = strips.get(key)
@@ -229,26 +251,43 @@ def main():
                     continue
                 seen += 1
                 for k in probes:
-                    if k not in dep and _far(cur[k], was[k]):
-                        dep[k] = el
+                    series[k].append((el, tuple(int(x) for x in cur[k])))
+            taken = {k: _dark_at(series[k]) for k in probes}
             check("captured a strip end to end", seen > 40 and n >= 8,
                   "%d samples over %d segments" % (seen, n))
-            check("every segment is eventually wiped", len(dep) == len(probes),
-                  "wiped: %s" % sorted(dep))
-            if len(dep) == len(probes):
-                near, mid, far = (dep[k] for k in probes)
+            check("every segment is eventually taken over by the comet",
+                  all(taken[k] is not None for k in probes),
+                  "taken at: %s" % {k: taken[k] for k in probes})
+            if all(taken[k] is not None for k in probes):
+                near, mid, far = (taken[k] for k in probes)
                 # THE signature of a wipe, and what separates it from the 0.8s whole-strip fade
-                # this replaced: the far end lets go LATER than the near end, because the head
-                # reaches it later. Under a timed fade every segment departs together, so this
+                # this replaced: the far end is taken LATER than the near end, because the head
+                # reaches it later. Under a timed fade every segment goes together, so this
                 # ordering is what fails if the fade is ever reinstated.
                 check("the wipe sweeps along the strip, near end first",
                       near < mid < far,
                       "near %.2fs, mid %.2fs, far %.2fs" % (near, mid, far))
                 # Generous, because it is speed-dependent: at the default tier the head takes
-                # ~3.2s to cross. What it rules out is everything fading at once.
+                # ~3.2s to cross. What it rules out is everything going dark at once.
                 check("...so the far end keeps the old scene much longer than the near end",
                       far - near >= 0.8,
                       "%.2fs apart" % (far - near))
+                # And the half that regressed: the old scene must still be PLAYING out there,
+                # not held as a photograph. Disco changes colour every beat, so the far segment
+                # shows several clearly different colours before the comet reaches it. A frozen
+                # snapshot shows exactly one. Counted with the same tolerance the rest of this
+                # file uses, and only on the FAR probe -- the near one is taken over so fast that
+                # what it shows is mostly the comet's own fade.
+                pal = []
+                for el, c in series[probes[-1]]:
+                    if el < 0.2 or el >= far:
+                        continue
+                    if not any(max(abs(x - y) for x, y in zip(c, p)) <= 40 for p in pal):
+                        pal.append(c)
+                check("...and it is still PLAYING out there, not frozen mid-frame",
+                      len(pal) >= 3,
+                      "%d distinct colours before the comet arrived (a frozen frame gives 1)"
+                      % len(pal))
     finally:
         proc.kill()
         proc.wait(timeout=10)
