@@ -76,16 +76,26 @@ class _Eng(object):
         self._fault_since = {}
         self.light_map = [STRIP, BULB]
 
-    def classify(self, confirmed, on_net, now_m):
+    def classify(self, confirmed, on_net, now_m, burst_silent=None, burst_asked=True):
         """The health monitor's three-state rule, as written. Same transcription caveat as
-        sweep() — the shipping copy lives in a closure; the source pins guard it."""
+        sweep() — the shipping copy lives in a closure; the source pins guard it.
+
+        burst_silent defaults to "everyone stayed silent", which is what the duration tests
+        below assume; pass a smaller set to model a light that answered the burst."""
         for i in list(self._fault_since):
             if i not in confirmed:
                 del self._fault_since[i]
+        if burst_silent is None:
+            burst_silent = {self.light_map[i] for i in confirmed}
         out = {}
         for i in sorted(confirmed):
+            ip = self.light_map[i]
+            if burst_asked and ip not in burst_silent:
+                self._miss_counts[ip] = 0
+                self._fault_since.pop(i, None)
+                continue                       # disproved by the burst — not a fault at all
             age = now_m - self._fault_since.setdefault(i, now_m)
-            if age < self.LAN_OFF_CERTAIN_S:
+            if age < self.LAN_OFF_CERTAIN_S or not burst_asked:
                 out[i] = "not_replying"
             else:
                 out[i] = "lan_off" if on_net.get(i) else "off_network"
@@ -185,13 +195,40 @@ def main():
     check("a fresh fault is young again, not inheriting 200s", st[0] == "not_replying",
           "state %r — without the reset this would already read lan_off" % st[0])
 
-    print("the certainty bar, pinned to a number and not to itself")
+    print("the burst is what proves it, and the bar is only a floor")
+    # A light that answers the burst is not faulted at all, however long it has been missing.
+    eng3 = _Eng()
+    eng3.classify({1}, {1: True}, t0)
+    st = eng3.classify({1}, {1: True}, t0 + 10 * eng3.LAN_OFF_CERTAIN_S,
+                       burst_silent=set())          # it replied
+    check("a light that answers the burst is cleared, not named",
+          st == {}, "states %r after 10x the bar" % st)
+    check("and its clock is reset, so a later fault is judged on its own age",
+          1 not in eng3._fault_since)
+    # No burst on the wire (discovery lock busy) must claim nothing, at any age.
+    eng4 = _Eng()
+    eng4.classify({1}, {1: True}, t0)
+    st = eng4.classify({1}, {1: True}, t0 + 10 * eng4.LAN_OFF_CERTAIN_S, burst_asked=False)
+    check("a burst we never sent names no cause",
+          st[1] == "not_replying", "state %r" % st[1])
+    # Both together: silent burst AND past the floor AND on the network.
+    eng5 = _Eng()
+    eng5.classify({1}, {1: True}, t0)
+    st = eng5.classify({1}, {1: True}, t0 + eng5.LAN_OFF_CERTAIN_S)
+    check("silent burst + past the floor + on the network = lan_off",
+          st[1] == "lan_off", "state %r" % st[1])
+
+    print("the floor, pinned to a number and not to itself")
     # Same trap as HEALTH_MISS_CONFIRM below: _Eng reads the constant off the class, so every
-    # check above moves WITH it and none would notice it being cut to 30s.
-    check("a cause is not named until the fault has lasted 5 minutes",
-          sl.SceneEngine.LAN_OFF_CERTAIN_S >= 300.0,
-          "= %.0fs (the false alarms were 32.0s; ten 30s sweeps is the bar)"
-          % sl.SceneEngine.LAN_OFF_CERTAIN_S)
+    # check above moves WITH it and none would notice it being cut to zero.
+    # 300s was the old bar, when duration WAS the evidence. The burst is the evidence now, so
+    # the floor only has to outlast the measured false-alarm class (32.0s) and give a
+    # rebooting bulb time to bring its Govee listener up.
+    check("the floor still outlasts the false alarms that caused all this",
+          sl.SceneEngine.LAN_OFF_CERTAIN_S >= 40.0,
+          "= %.0fs (the false alarms were 32.0s)" % sl.SceneEngine.LAN_OFF_CERTAIN_S)
+    check("and a burst is five probes, the number the rig measurement justifies",
+          sl.LAN_OFF_BURST_ROUNDS >= 5, "= %d" % sl.LAN_OFF_BURST_ROUNDS)
 
     print("the bar itself, pinned to a number and not to itself")
     # _Eng reads HEALTH_MISS_CONFIRM off the class, so every check above moves WITH the constant
@@ -220,8 +257,16 @@ def main():
           "self._strip_answering_now(ip)" in msrc)
     check("the monitor's bar is the named constant, not a literal 2",
           "self.HEALTH_MISS_CONFIRM" in msrc and ">= 2" not in msrc)
-    check("the monitor classifies by duration, not on the first confirmed sweep",
-          "age < self.LAN_OFF_CERTAIN_S" in msrc and "self._fault_since" in msrc,
+    # M1 (2026-09-21) proved this file's known weakness: neutering the shipping monitor's
+    # disproving branch left every _Eng-based check green, because _Eng is a transcription.
+    # Only a source pin on the branch ITSELF catches that.
+    check("the shipping monitor really does clear a fault the burst disproved",
+          "if burst_asked and ip not in burst_silent:" in msrc
+          and "disproved.add(i)" in msrc and "confirmed -= disproved" in msrc,
+          "the branch itself, not just a mention of burst_silent")
+    check("the monitor requires BOTH the floor and a burst it actually sent",
+          "age < self.LAN_OFF_CERTAIN_S or not burst_asked" in msrc
+          and "_govee_probe_burst(" in msrc and "self._fault_since" in msrc,
           "the age COMPARISON, not just a mention of the constant")
     check("it publishes all three states", msrc.count('"not_replying"') == 1
           and msrc.count('"lan_off"') >= 1 and msrc.count('"off_network"') >= 1)
@@ -238,6 +283,28 @@ def main():
           msrc.count("worker_driven=self._worker_driven(ip)") == msrc.count("_diag_bulb_trend("),
           "%d of %d call sites" % (msrc.count("worker_driven=self._worker_driven(ip)"),
                                    msrc.count("_diag_bulb_trend(")))
+
+    print("the burst prober itself")
+    # Nothing is listening on 127.0.0.1:4001, so a burst there must come back fully silent.
+    # If the port or the discovery lock is busy (a local sim, a parallel test) the call is
+    # entitled to say "never asked" — but it may NEVER say "asked and heard nothing".
+    silent, asked = sl._govee_probe_burst(["127.0.0.1"], rounds=2, wait_s=0.05)
+    check("an empty list is answered without probing anything",
+          sl._govee_probe_burst([]) == (set(), True))
+    check("an address with nothing behind it reads silent",
+          (silent == {"127.0.0.1"}) if asked else silent == set(),
+          "asked=%s silent=%r" % (asked, silent))
+
+    # The contract that keeps it off the strip watchdog's back: one burst covers every faulted
+    # address at once, so its cost is set by `rounds`, never by how many lights are broken.
+    t0_1 = time.time()
+    sl._govee_probe_burst(["127.0.0.1"], rounds=3, wait_s=0.05)
+    one = time.time() - t0_1
+    t0_n = time.time()
+    sl._govee_probe_burst(["127.0.0.%d" % (2 + i) for i in range(24)], rounds=3, wait_s=0.05)
+    many = time.time() - t0_n
+    check("24 faulted lights cost about the same as 1",
+          many < one + 0.35, "1 ip %.3fs vs 24 ips %.3fs" % (one, many))
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0

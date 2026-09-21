@@ -6543,6 +6543,70 @@ def govee_lan_off(discovered_ips):
             result.append({"ip": ip, "mac": mac})
     return result
 
+LAN_OFF_BURST_ROUNDS = 5   # how many back-to-back probes a "LAN Control is off" verdict costs.
+# Why a BURST rather than a long wait. Measured on the rig 2026-09-21, probing all 11 mapped
+# devices from the AP, 12 bursts of 5 each: a device with LAN Control ON never missed a whole
+# burst — 0/12 for every one of the nine live devices — even though single-probe loss ran as
+# high as 16.7% on one of them and 8.3% on another. The two bulbs with LAN Control OFF missed
+# every burst (12/12) and every single probe (0/60). The separation is total. So five
+# consecutive misses is positive PROOF, not a guess, and that is what lets the UI name the
+# fault in seconds instead of waiting out a five-minute timer that proved nothing either way.
+
+
+def _govee_probe_burst(ips, rounds=LAN_OFF_BURST_ROUNDS, wait_s=0.3):
+    """Fire `rounds` back-to-back unicast Govee scans at every ip and report who NEVER answered.
+
+    Returns (silent_set, asked). `asked` is False when the discovery lock was busy or port 4002
+    was unavailable, so no probe ever reached the wire — the same "never asked" vs "asked and
+    heard nothing" distinction discover_govee's none_on_skip exists for. A fault must never be
+    named from a burst we did not actually send.
+
+    Every ip shares the same rounds, so one call costs ~rounds * wait_s no matter how many
+    devices are faulted. That is deliberate: this holds _discovery_lock, which the 1.5s strip
+    watchdog also needs, so the cost must not scale with the number of faults.
+    """
+    ips = [ip for ip in ips if ip]
+    if not ips:
+        return set(), True
+    if not _discovery_lock.acquire(timeout=2.0):
+        return set(), False
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except (AttributeError, OSError):
+            pass
+        sock.settimeout(0.1)
+        try:
+            sock.bind(('', 4002))
+        except OSError:
+            sock.close()
+            return set(), False
+        msg = json.dumps({"msg": {"cmd": "scan",
+                                  "data": {"account_topic": "reserve"}}}).encode()
+        heard = set()
+        try:
+            for _ in range(rounds):
+                for ip in ips:
+                    try:
+                        sock.sendto(msg, (ip, 4001))
+                    except OSError:
+                        pass        # one unroutable address must not end the burst
+                deadline = time.time() + wait_s
+                while time.time() < deadline:
+                    try:
+                        _data, addr = sock.recvfrom(4096)
+                    except OSError:
+                        continue    # includes the per-recv timeout
+                    heard.add(addr[0])
+        finally:
+            sock.close()
+        return {ip for ip in ips if ip not in heard}, True
+    finally:
+        _discovery_lock.release()
+
+
 def _icmp_alive(ip, timeout_s=1.0):
     """True when `ip` answers a single ICMP echo. Best-effort — False on any error.
 
@@ -8029,18 +8093,20 @@ class SceneEngine:
     # setting in the Govee app (see _icmp_alive), so a third sweep costs 30s of latency on a real
     # one and removes a whole class of false alarm. Bulbs never tripped it; the strips did.
     HEALTH_MISS_CONFIRM = 3
-    # How long a confirmed fault must PERSIST before we are willing to name its cause.
-    # Under this, the UI says only "not replying" and offers no advice; past it, a light that is
-    # still on the network is reported as LAN Control being off and one that is not is reported
-    # as off Wi-Fi. 300s = ten 30s sweeps.
-    # The point is that naming a cause is a claim, and the claim we were making was wrong. The
-    # LAN-Control-off fault is PERMANENT by its own definition (_icmp_alive: the light "answers
-    # no Govee probe ever again until it is re-enabled in the Govee app"), so waiting five
-    # minutes costs nothing on a real one -- and on 2026-09-21 that warning fired 7 times in 17
-    # minutes, on strips that were visibly running scenes, every instance clearing after 32.0s.
-    # A fault that clears on its own was never the fault we named. Duration is the evidence that
-    # separates them, and nothing cheaper does.
-    LAN_OFF_CERTAIN_S = 300.0
+    # A FLOOR on how young a fault may be and still have its cause named -- no longer the
+    # evidence itself. Naming a cause is a claim, and the claim we were making was wrong: on
+    # 2026-09-21 the LAN-Control-off warning fired 7 times in 17 minutes on strips that were
+    # visibly running scenes, every instance clearing after 32.0s. A fault that clears on its
+    # own was never the fault we named.
+    # The first fix for that was a 300s wait, on the reasoning that the real fault is permanent
+    # (_icmp_alive: the light "answers no Govee probe ever again until it is re-enabled in the
+    # Govee app") so waiting costs nothing. True, but it made the UI useless in the moment --
+    # the operator is standing at the rig wanting to know whether to open the Govee app NOW.
+    # _govee_probe_burst replaced the wait with a positive test that settles it in ~1.5s, so
+    # this dropped 300 -> 45. What it still buys: a bulb that is mid-reboot answers ping before
+    # its Govee listener is up, and would otherwise be accused of a setting nobody changed.
+    # 45s on top of HEALTH_MISS_CONFIRM's three 30s sweeps means nothing is named inside ~90s.
+    LAN_OFF_CERTAIN_S = 45.0
     # Consecutive missed probes before a strip counts as "was down" and is re-armed.
     # Raised 2 -> 3 on 2026-09-20, matching STRIP_WATCH_MISSES_BRIDGE. Measured live on the Pi
     # that afternoon: probe_miss_pct averaged 12.4% with a max of 75% and bursts of 50%, while
@@ -20405,15 +20471,33 @@ class SceneEngine:
                 for i in list(self._fault_since):
                     if i not in confirmed:
                         del self._fault_since[i]        # recovered — do not age a stale fault
+                # One burst covering every confirmed fault at once — five back-to-back unicast
+                # probes each (see _govee_probe_burst). Silence across all five is the positive
+                # evidence that replaces the old five-minute wait; a single reply disproves the
+                # fault outright, which is the cheapest false alarm we can possibly kill.
+                burst_silent, burst_asked = _govee_probe_burst(
+                    [self.light_map[i] for i in sorted(confirmed)])
+                disproved = set()
                 lan_off, dropped, faults, on_net_by_idx = [], [], [], {}
                 for i in sorted(confirmed):
                     ip = self.light_map[i]
+                    if burst_asked and ip not in burst_silent:
+                        # It answered five probes in a row. Whatever the 30s sweep failed to
+                        # hear, this device is talking to us — clear it rather than carry a
+                        # fault we have just disproved, and let the miss counter start over.
+                        self._miss_counts[ip] = 0
+                        self._fault_since.pop(i, None)
+                        disproved.add(i)
+                        continue
                     entry = {"ip": ip, "mac": ip2mac.get(ip), "index": i}
                     on_net = (ip2mac.get(ip) in assoc) if assoc else _icmp_alive(ip)
                     on_net_by_idx[i] = on_net
                     since = self._fault_since.setdefault(i, now_m)
                     age = now_m - since
-                    if age < self.LAN_OFF_CERTAIN_S:
+                    # Both tests must pass. The floor stops us accusing a bulb that is merely
+                    # mid-reboot; the burst is what actually proves the listener is gone. With
+                    # no burst on the wire (lock busy) we claim nothing at all.
+                    if age < self.LAN_OFF_CERTAIN_S or not burst_asked:
                         state = "not_replying"
                     else:
                         state = "lan_off" if on_net else "off_network"
@@ -20426,6 +20510,7 @@ class SceneEngine:
                     elif state == "off_network":
                         dropped.append(entry)
 
+                confirmed -= disproved     # before the DROP/RECOVER bookkeeping reads it
                 if confirmed != self.offline_indices:
                     for i in confirmed - self.offline_indices:
                         ip = self.light_map[i]
