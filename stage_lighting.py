@@ -10189,6 +10189,31 @@ class SceneEngine:
         min_x, min_y, _mx, _my, max_d, _sx = self._field_extents()
         return [((x - min_x) + (y - min_y)) / float(max_d) for (x, y) in self._slot_xy]
 
+    def _depth_weight_map(self):
+        """[0..1 per slot] — how far FROM THE MIDDLE OF THE STAGE the slot's FIXTURE sits, by the
+        row its device is mapped to. 0 = a middle row, 1 = the front-most or back-most row.
+
+        Keyed on the DEVICE's grid row, not on the slot's row out of _rows_slots(). On a rig with
+        vertical strips those are wildly different things: _rows_slots() gives 89 pseudo-rows, so
+        _row_depth_weight() placed its centre INSIDE a strip's own run and one half of every strip
+        came out "centre" while the other came out "edge". Subdivide used that weight for both its
+        dim-phase brightness (a 4.6x swing, CENTER_DIM_FRAC 0.55 -> EDGE_DIM_FRAC 0.12) and its
+        accent gate (`w > 0.5`), so on the live rig the coloured accents fell on segments 23-44 of
+        the 45 and 20-41 of the 42s — a contiguous half — and the 12-segment strip never got one
+        at all. Reported 2026-09-20 as "they are sometimes all on the left side of the strip and
+        not on the right".
+
+        A fixture is the right unit for "outer vs middle" and always was — the docstring this
+        serves says "the two outermost ROWS". A whole strip now reads as one depth, so its packets
+        are uniform along its length and the bulbs in the middle rows stay the steady centre.
+        _row_depth_weight() itself is unchanged; other callers still use it."""
+        R = max(1, self.row_layout)
+        per_dev = {}
+        for dev in range(len(self.light_map)):
+            _col, row, _C, _R = self._grid_pos(dev)
+            per_dev[dev] = self._row_depth_weight(row, R)
+        return [per_dev.get(dev, 0.0) for (dev, _seg) in self._slots]
+
     def _dev_seg_slot(self, dev, seg):
         """The render slot driving PHYSICAL segment `seg` (1-based) of `dev`, or None. Position
         within _dev_slot_list is spatial order, which equals segment order only on an unflipped
@@ -18375,11 +18400,18 @@ class SceneEngine:
         different accent hue instead of the base color."""
         live = set(self._live_slot_list())
         rows = self._rows_slots()
-        n_rows = len(rows)
         C = max((len(row) for row in rows), default=0)
         if not rows or C == 0:
             return
-        row_weight = {ri: self._row_depth_weight(ri, n_rows) for ri in range(n_rows)}
+        # Per-SLOT, built once at entry. Both used to be read off the slot's pseudo-row index,
+        # which is not a stage position on a strip rig — see _depth_weight_map / _field_u_map.
+        slot_weight = self._depth_weight_map()
+        min_x, min_y, _mx, _my, _md, _sx = self._field_extents()
+        # The diagonal a cell sits on, in real grid cells from the back-left of the whole field.
+        # Was `ci + ri` — rank-within-row plus pseudo-row — which STALLED or jumped backwards
+        # wherever a row changed length: measured on the live map as steps of 0 and -3 along
+        # strips that are physically one cell apart end to end, replaying part of the pattern.
+        slot_diag = [(x - min_x) + (y - min_y) for (x, y) in self._slot_xy]
 
         CENTER_DIM_FRAC, EDGE_DIM_FRAC = 0.55, 0.12    # dim-phase brightness by depth weight
         EDGE_HUE_OFS_MAX = 0.45                        # outside rows' occasional accent hue
@@ -18393,16 +18425,35 @@ class SceneEngine:
         # alternating bright/dim, all sizes mixed together across the tile at once. Built once
         # per scene entry (not per frame) so the pattern itself holds still while the beat-step
         # cadence slides it along the diagonal, same as the old mod-3 version did.
-        # 2026-08-27: widened again (user request, "make subdivides sizes 3-10 instead") — was
+        # 2026-08-27: widened (user request, "make subdivides sizes 3-10 instead") — was
         # (2, 3, 4, 5, 6, 7) over a 32-cell pattern, itself widened from the original (1, 2, 3, 4)
-        # over 24. Pattern length scaled up to keep a similar run count at the new, larger average.
-        SUBDIVIDE_GROUP_SIZES = (3, 4, 5, 6, 7, 8, 9, 10)
+        # over 24.
+        # 2026-09-20 (user: "double the AMOUNT of splotches (packets of color)"): runs narrowed to
+        # 3-5, which roughly doubles how many packets fit in the tile. Minimum stays 3 because
+        # SUBDIVIDE_EDGE_W blends one cell either side of a boundary, so a 2-cell run is blended
+        # on both cells and has no pure core left.
         SUBDIVIDE_PATTERN_LEN = 48
+        SUBDIVIDE_RUN_MIN, SUBDIVIDE_RUN_MAX = 3, 5
+        # An EVEN number of runs, always. The tile is read cyclically (`idx = d % L`) and runs
+        # alternate starting bright, so an odd count makes the last run abut the first and MERGE.
+        # Measured at 50.7% of entries under the old random-draw builder, producing merged runs of
+        # up to 20 cells against an intended 3-10 — on a 45-segment strip that is half the strip
+        # stuck as one block for the whole scene. That is the "*sometimes* all on the left" half
+        # of the 2026-09-20 report. Both counts satisfy 3n <= 48 <= 5n, so a valid partition
+        # always exists; 16 is left out because it forces every run to exactly 3 (a uniform tile,
+        # which loses the uneven-band character this scene is built around).
+        n_runs = random.choice((12, 14))
+        sizes = [SUBDIVIDE_RUN_MIN] * n_runs
+        # Hand out the remaining cells one at a time to runs that still have headroom, so every
+        # run lands in [3, 5] and the total is exactly SUBDIVIDE_PATTERN_LEN by construction.
+        for _ in range(SUBDIVIDE_PATTERN_LEN - SUBDIVIDE_RUN_MIN * n_runs):
+            room = [i for i, sz in enumerate(sizes) if sz < SUBDIVIDE_RUN_MAX]
+            i = random.choice(room)
+            sizes[i] += 1
         SUBDIVIDE_EDGE_W = 1   # cells each side of a run boundary that blend toward the neighbor
         bright_arr = []
         bright = True
-        while len(bright_arr) < SUBDIVIDE_PATTERN_LEN:
-            size = min(random.choice(SUBDIVIDE_GROUP_SIZES), SUBDIVIDE_PATTERN_LEN - len(bright_arr))
+        for size in sizes:
             bright_arr.extend([bright] * size)
             bright = not bright
         L = len(bright_arr)
@@ -18512,10 +18563,12 @@ class SceneEngine:
                     slot = row[ci]
                     if slot not in live:
                         continue
-                    w = row_weight[ri]
-                    # Mixed 1-4 cell runs along the diagonal (see the pattern built above), each
+                    w = slot_weight[slot]
+                    # Mixed 3-5 cell runs along the diagonal (see the pattern built above), each
                     # with a soft spatial fade at its boundary toward the neighboring run's color.
-                    d_now = ci + ri + step_i
+                    # The diagonal is the slot's REAL position, so it advances by exactly one cell
+                    # per segment along a strip instead of stalling wherever a row changes length.
+                    d_now = slot_diag[slot] + step_i
                     r0, g0, b0 = group_blend(d_now, w, step_i)
                     r1, g1, b1 = group_blend(d_now + 1, w, step_i + 1)
                     rr = r0 + (r1 - r0) * mix
