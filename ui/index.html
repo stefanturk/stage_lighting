@@ -2479,7 +2479,7 @@
             <div class="mic-tune"><i id="mic-tune-fill"></i><u id="mic-tune-tick"></u></div>
             <div class="mic-tune-nums"><span id="mic-tune-now">now 0</span><b id="mic-tune-thresh">threshold 50</b></div>
             <input type="range" class="mic-thresh-slider" id="mic-thresh-slider" min="0" max="1000" step="1" value="0"
-                   oninput="onMicThreshInput()" onchange="applyMicSlots()">
+                   oninput="onMicThreshInput()">
             <!-- Directly under the slider, on request 2026-09-13: these two act on the channel
                  the slider is tuning, and they used to sit below the whole light picker. -->
             <!-- Which band this input is listened to on. The threshold below is measured
@@ -2530,7 +2530,7 @@
           <b id="silence-thresh">5000</b>
         </div>
         <input type="range" id="silence-slider" min="0" max="1000" step="1" value="0"
-               oninput="onSoundFloorInput()" onchange="applySoundFloor()">
+               oninput="onSoundFloorInput()">
         <p class="silence-hint">The amber line on the kick and snare meters above. Play at the
           volume you will actually be at, then drag the line to just under where those two bars
           sit — below it the rig calls the room silent, and Auto Dim parks the stage.</p>
@@ -5481,6 +5481,8 @@
     _paintSoundFloor();
     // Dragging must move the line NOW, not a POST later.
     _updateMeterGrid('bpm-grid', 'bpm', false);
+    // ...and the POST must not wait for `change`, which on an iPad may never come.
+    _commitSlider('floor', applySoundFloor);
   }
 
   async function applySoundFloor() {
@@ -5556,6 +5558,22 @@
   // The floor matters: raw 0 means "never open" in the child's gate (_MicGate.update refuses to
   // open on open_raw <= 0), so without the Math.max the whole left third of the slider would
   // quietly be a dead zone. Position 0 alone gives 0, and that reads as off.
+  // Committing a slider. NEVER from its `change` event: iOS Safari does not focus a range
+  // input at all (document.activeElement stays BODY through the whole interaction), and `change`
+  // then arrives late or not at all. Measured on WebKit with an iPad profile 2026-09-22 -- three
+  // taps in a row moved the thumb, the number and the line while the SERVER stayed on its old
+  // value, then a fourth posted once. Which is exactly the report: "I was able to change it once,
+  // then not again, till refresh", with the line lying about what the rig was actually using.
+  //
+  // `input` fires on every browser, so that is what commits -- debounced, so a drag is one POST
+  // when the finger settles rather than forty at pointer rate into a single-threaded server.
+  const SLIDER_COMMIT_MS = 250;
+  const _sliderCommit = {};
+  function _commitSlider(key, fn) {
+    clearTimeout(_sliderCommit[key]);
+    _sliderCommit[key] = setTimeout(fn, SLIDER_COMMIT_MS);
+  }
+
   const MIC_SLIDER_MAX_RAW = 20000;
   const MIC_SLIDER_POSITIONS = 1000;
   const MIC_THRESH_STEP = 100;
@@ -5723,6 +5741,7 @@
     micSlots[slot].threshold = _sliderToRaw(Number(document.getElementById('mic-thresh-slider').value));
     document.getElementById('mic-tune-thresh').textContent = `threshold ${Math.round(micSlots[slot].threshold)}`;
     _updateMicTune();                          // dragging must move the line, not wait for a POST
+    _commitSlider('mic', applyMicSlots);       // ...and the POST must not wait for `change`
   }
 
   function _micAssignedElsewhere(dev) {
