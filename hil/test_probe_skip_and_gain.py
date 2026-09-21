@@ -173,8 +173,16 @@ def main():
     check("isolated losses never accumulate into one", eng.strips.rearmed == [],
           "re-armed %s" % (eng.strips.rearmed,))
 
-    print("a local strip keeps its own, looser threshold")
-    check("local strips are unchanged at 2", sl.SceneEngine.STRIP_WATCH_MISSES == 2)
+    print("a local strip tolerates a burst of lost probes too")
+    # Was pinned at 2. Raised to 3 on 2026-09-20 after measuring 12.4% mean / 75% max
+    # probe_miss_pct on the Pi with probe_ms median 28ms against a 1.0s timeout -- losses are
+    # bursty, and two in a row is common enough that the two local strips re-armed 7 times in 10
+    # minutes. A re-arm visibly re-inits an H61D3, so a spurious one is not free. It now matches
+    # the bridged threshold; the pin is >= 3 so raising it further does not need a test edit,
+    # while dropping back to the burst-sensitive 2 does.
+    check("local strips tolerate at least 3 consecutive misses",
+          sl.SceneEngine.STRIP_WATCH_MISSES >= 3,
+          "= %d" % sl.SceneEngine.STRIP_WATCH_MISSES)
 
     print("discover_govee tells the two outcomes apart")
     got = {}
