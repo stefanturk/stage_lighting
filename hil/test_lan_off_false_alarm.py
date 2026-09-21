@@ -24,6 +24,17 @@ probe ever again until it is re-enabled in the Govee app".
 So the monitor now defers to the better-sampled loop, and the bar for reporting any light rose
 from 2 sweeps to HEALTH_MISS_CONFIRM.
 
+2026-09-21, second half: that stopped the false confirmations but not the false CLAIM. The moment
+a fault was confirmed the UI named a cause for it, on a single sweep's evidence. Naming
+"LAN Control is off" is a claim about a PERMANENT condition, so the only honest way to make it is
+to wait: three states now, and the first one offers no advice at all.
+
+    not_replying  confirmed missing, younger than LAN_OFF_CERTAIN_S.  grey, no cause named
+    lan_off       on the network and silent for the whole window.     amber, names the fix
+    off_network   not on the network, sustained.                      amber, power / Wi-Fi
+
+Every one of the seven false alarms lasted 32.0s and would now live and die as not_replying.
+
 Nothing here needs lights, a desk, or the router.
 
     python3 hil/test_lan_off_false_alarm.py
@@ -57,11 +68,28 @@ class _Eng(object):
     STRIP_PROBE_TRUST_S = sl.SceneEngine.STRIP_PROBE_TRUST_S
     HEALTH_MISS_CONFIRM = sl.SceneEngine.HEALTH_MISS_CONFIRM
     STRIP_WATCH_S = sl.SceneEngine.STRIP_WATCH_S
+    LAN_OFF_CERTAIN_S = sl.SceneEngine.LAN_OFF_CERTAIN_S
 
     def __init__(self):
         self._strip_probe_ok_t = {}
         self._miss_counts = {}
+        self._fault_since = {}
         self.light_map = [STRIP, BULB]
+
+    def classify(self, confirmed, on_net, now_m):
+        """The health monitor's three-state rule, as written. Same transcription caveat as
+        sweep() — the shipping copy lives in a closure; the source pins guard it."""
+        for i in list(self._fault_since):
+            if i not in confirmed:
+                del self._fault_since[i]
+        out = {}
+        for i in sorted(confirmed):
+            age = now_m - self._fault_since.setdefault(i, now_m)
+            if age < self.LAN_OFF_CERTAIN_S:
+                out[i] = "not_replying"
+            else:
+                out[i] = "lan_off" if on_net.get(i) else "off_network"
+        return out
 
     def sweep(self, found_set):
         """The health monitor's confirm rule, as written."""
@@ -123,6 +151,48 @@ def main():
           not sl.SceneEngine._strip_answering_now(eng, "10.0.0.1"),
           "no stamp means no opinion, not 'alive'")
 
+    print("a young fault says only that the light is not replying")
+    eng = _Eng()
+    t0 = 1000.0
+    # The exact false alarm: confirmed, still pinging, and 32 seconds old.
+    st = eng.classify({0}, {0: True}, t0)
+    check("the moment it is confirmed, no cause is named", st[0] == "not_replying",
+          "state %r at 0s" % st[0])
+    st = eng.classify({0}, {0: True}, t0 + 32.0)
+    check("still no cause at 32s — the length of all seven false alarms",
+          st[0] == "not_replying", "state %r" % st[0])
+    st = eng.classify({0}, {0: True}, t0 + eng.LAN_OFF_CERTAIN_S - 0.1)
+    check("nor one tick short of the bar", st[0] == "not_replying",
+          "state %r at %.1fs" % (st[0], eng.LAN_OFF_CERTAIN_S - 0.1))
+
+    print("a fault that OUTLASTS the bar earns its diagnosis")
+    st = eng.classify({0}, {0: True}, t0 + eng.LAN_OFF_CERTAIN_S)
+    check("on the network and silent all that time ⇒ LAN Control", st[0] == "lan_off",
+          "state %r at %.0fs" % (st[0], eng.LAN_OFF_CERTAIN_S))
+    eng2 = _Eng()
+    check("not on the network ⇒ off Wi-Fi, not a Govee setting",
+          eng2.classify({1}, {1: False}, t0)[1] == "not_replying"
+          and eng2.classify({1}, {1: False}, t0 + eng2.LAN_OFF_CERTAIN_S)[1] == "off_network",
+          "quiet first, then off_network")
+
+    print("recovery resets the clock — a later fault is judged on its OWN age")
+    eng = _Eng()
+    eng.classify({0}, {0: True}, t0)                      # fault starts
+    eng.classify(set(), {}, t0 + 200.0)                   # recovers at 200s
+    check("the start time is dropped on recovery", 0 not in eng._fault_since,
+          "left %s" % sorted(eng._fault_since))
+    st = eng.classify({0}, {0: True}, t0 + 260.0)         # 260s later it faults again
+    check("a fresh fault is young again, not inheriting 200s", st[0] == "not_replying",
+          "state %r — without the reset this would already read lan_off" % st[0])
+
+    print("the certainty bar, pinned to a number and not to itself")
+    # Same trap as HEALTH_MISS_CONFIRM below: _Eng reads the constant off the class, so every
+    # check above moves WITH it and none would notice it being cut to 30s.
+    check("a cause is not named until the fault has lasted 5 minutes",
+          sl.SceneEngine.LAN_OFF_CERTAIN_S >= 300.0,
+          "= %.0fs (the false alarms were 32.0s; ten 30s sweeps is the bar)"
+          % sl.SceneEngine.LAN_OFF_CERTAIN_S)
+
     print("the bar itself, pinned to a number and not to itself")
     # _Eng reads HEALTH_MISS_CONFIRM off the class, so every check above moves WITH the constant
     # and none of them notices it being lowered -- verified by mutating it to 2, which the whole
@@ -150,6 +220,24 @@ def main():
           "self._strip_answering_now(ip)" in msrc)
     check("the monitor's bar is the named constant, not a literal 2",
           "self.HEALTH_MISS_CONFIRM" in msrc and ">= 2" not in msrc)
+    check("the monitor classifies by duration, not on the first confirmed sweep",
+          "age < self.LAN_OFF_CERTAIN_S" in msrc and "self._fault_since" in msrc,
+          "the age COMPARISON, not just a mention of the constant")
+    check("it publishes all three states", msrc.count('"not_replying"') == 1
+          and msrc.count('"lan_off"') >= 1 and msrc.count('"off_network"') >= 1)
+    check("lan_off and dropped stay DERIVED from faults, not computed twice",
+          'if state == "lan_off"' in msrc and 'elif state == "off_network"' in msrc)
+    check("the fault clock is cleared on recovery",
+          "del self._fault_since[i]" in msrc)
+
+    print("and a DROP line no longer claims we stopped sending to a strip")
+    tsrc = inspect.getsource(sl._diag_bulb_trend)
+    check("worker-driven addresses print tx/s ? instead of a confident 0.0",
+          '"?" if worker_driven else' in tsrc)
+    check("the monitor passes that flag on every trend line it prints",
+          msrc.count("worker_driven=self._worker_driven(ip)") == msrc.count("_diag_bulb_trend("),
+          "%d of %d call sites" % (msrc.count("worker_driven=self._worker_driven(ip)"),
+                                   msrc.count("_diag_bulb_trend(")))
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0

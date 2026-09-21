@@ -6176,9 +6176,16 @@ def _metrics_payload(since=0, events_only=False):
     return out
 
 
-def _diag_bulb_trend(ip, n=8):
+def _diag_bulb_trend(ip, n=8, worker_driven=False):
     """Compact 'last n samples' trend for one bulb pulled from the ring: SNR history
-    and packets/sec history. Lets a DROP line carry its own before-picture."""
+    and packets/sec history. Lets a DROP line carry its own before-picture.
+
+    worker_driven: this address's frames are sent by a strip WORKER process, not by us, so
+    _TX_PKTS (which only counts the parent's own sendto) knows nothing about it and would read
+    0.0/s. That reads as "we stopped sending to it" on the exact line where that matters most,
+    when in fact the workers were streaming at ~40Hz. Print '?' instead — the same treatment the
+    already-dead lease=/snr= readouts get. Fixing it properly means plumbing the workers'
+    _TX_STRIP_FRAMES back per-IP, which is a separate job."""
     snrs, pps = [], []
     with _DIAG_LOCK:
         for e in list(_DIAG_RING)[-80:]:
@@ -6191,7 +6198,8 @@ def _diag_bulb_trend(ip, n=8):
             pps.append(b.get("pps"))
     snrs, pps = snrs[-n:], pps[-n:]
     fmt = lambda xs: "→".join("?" if x is None else str(x) for x in xs) or "—"
-    return f"snr[{fmt(snrs)}] tx/s[{fmt(pps)}]"
+    tx = "?" if worker_driven else fmt(pps)
+    return f"snr[{fmt(snrs)}] tx/s[{tx}]"
 
 def _ip_to_mac():
     """ip -> mac, from DHCP leases first then the ARP table — so we can still name a
@@ -8021,6 +8029,18 @@ class SceneEngine:
     # setting in the Govee app (see _icmp_alive), so a third sweep costs 30s of latency on a real
     # one and removes a whole class of false alarm. Bulbs never tripped it; the strips did.
     HEALTH_MISS_CONFIRM = 3
+    # How long a confirmed fault must PERSIST before we are willing to name its cause.
+    # Under this, the UI says only "not replying" and offers no advice; past it, a light that is
+    # still on the network is reported as LAN Control being off and one that is not is reported
+    # as off Wi-Fi. 300s = ten 30s sweeps.
+    # The point is that naming a cause is a claim, and the claim we were making was wrong. The
+    # LAN-Control-off fault is PERMANENT by its own definition (_icmp_alive: the light "answers
+    # no Govee probe ever again until it is re-enabled in the Govee app"), so waiting five
+    # minutes costs nothing on a real one -- and on 2026-09-21 that warning fired 7 times in 17
+    # minutes, on strips that were visibly running scenes, every instance clearing after 32.0s.
+    # A fault that clears on its own was never the fault we named. Duration is the evidence that
+    # separates them, and nothing cheaper does.
+    LAN_OFF_CERTAIN_S = 300.0
     # Consecutive missed probes before a strip counts as "was down" and is re-armed.
     # Raised 2 -> 3 on 2026-09-20, matching STRIP_WATCH_MISSES_BRIDGE. Measured live on the Pi
     # that afternoon: probe_miss_pct averaged 12.4% with a max of 75% and bursts of 50%, while
@@ -8883,8 +8903,16 @@ class SceneEngine:
         # Light mapping
         self.light_map = []            # ordered list of IPs by stage position
         self.offline_indices = set()   # stage indices confirmed not responding (debounced)
-        self.lan_off = []              # confirmed-fault bulbs still holding a Wi-Fi lease
-        self.dropped = []              # confirmed-fault bulbs that lost their Wi-Fi lease
+        self.lan_off = []              # derived from self.faults — state 'lan_off' (see classify)
+        self.dropped = []              # derived from self.faults — state 'off_network'
+        # [{index, ip, mac, state, since_s}] — every confirmed fault with the state we can
+        # actually defend, newest evidence each sweep. 'not_replying' lives only here: it is
+        # deliberately not in lan_off/dropped, which is what stops a young fault raising a
+        # red warning that names a cause. See start_health_monitor and LAN_OFF_CERTAIN_S.
+        self.faults = []
+        self._fault_since = {}         # stage index -> monotonic time its CURRENT fault began;
+                                       # cleared on recovery so a later fault is judged on its
+                                       # own age, never on a stale one.
         # Auto-reconnect throttle — see start_health_monitor. A device that is missing for a
         # reason a rescan can never fix must not buy a full broadcast+bridge sweep every 30s.
         self._reconnect_next_t = 0.0
@@ -11211,6 +11239,12 @@ class SceneEngine:
         better-sampled loop directly contradicts."""
         t = self._strip_probe_ok_t.get(ip)
         return t is not None and (time.monotonic() - t) <= self.STRIP_PROBE_TRUST_S
+
+    def _worker_driven(self, ip):
+        """True when this address's frames leave a strip WORKER process rather than this one.
+        Only used to keep a diag line honest — see _diag_bulb_trend's tx/s."""
+        bus = self._strip_bus
+        return bool(bus is not None and ip in getattr(bus, "slot_of", {}))
 
     def _strip_watchdog_loop(self):
         """Event-driven razer re-arm: every STRIP_WATCH_S, unicast the same harmless discovery
@@ -20358,13 +20392,39 @@ class SceneEngine:
                 # which would file every fault as GONE and hide the LAN-Control-off case
                 # completely. Fall back to ICMP: answers ping but not the Govee probe ⇒ it is on
                 # the network and simply not talking to us. See _icmp_alive.
-                lan_off, dropped, on_net_by_idx = [], [], {}
+                # Then by DURATION. Evidence says WHERE the light is; only persistence says
+                # what is wrong with it. Three states, in rising order of how much we claim:
+                #   not_replying — confirmed missing, but younger than LAN_OFF_CERTAIN_S. No
+                #                  cause named, no advice offered. Most real drops clear here.
+                #   lan_off      — on the network, and silent to every Govee probe for the whole
+                #                  window. Now worth telling the operator to check the app.
+                #   off_network  — not on the network, sustained. Powered off, or off Wi-Fi.
+                now_m = time.monotonic()
+                was_down = {i: now_m - t0 for i, t0 in self._fault_since.items()
+                            if i not in confirmed}     # for the RECOVER line, read before pruning
+                for i in list(self._fault_since):
+                    if i not in confirmed:
+                        del self._fault_since[i]        # recovered — do not age a stale fault
+                lan_off, dropped, faults, on_net_by_idx = [], [], [], {}
                 for i in sorted(confirmed):
                     ip = self.light_map[i]
                     entry = {"ip": ip, "mac": ip2mac.get(ip), "index": i}
                     on_net = (ip2mac.get(ip) in assoc) if assoc else _icmp_alive(ip)
                     on_net_by_idx[i] = on_net
-                    (lan_off if on_net else dropped).append(entry)
+                    since = self._fault_since.setdefault(i, now_m)
+                    age = now_m - since
+                    if age < self.LAN_OFF_CERTAIN_S:
+                        state = "not_replying"
+                    else:
+                        state = "lan_off" if on_net else "off_network"
+                    entry = dict(entry, state=state, since_s=round(age, 1))
+                    faults.append(entry)
+                    # lan_off/dropped stay DERIVED rather than separately computed, so the two
+                    # cannot disagree and nothing that already reads them breaks.
+                    if state == "lan_off":
+                        lan_off.append(entry)
+                    elif state == "off_network":
+                        dropped.append(entry)
 
                 if confirmed != self.offline_indices:
                     for i in confirmed - self.offline_indices:
@@ -20383,9 +20443,15 @@ class SceneEngine:
                                  if on_net_by_idx.get(i) else
                                  ("GONE-FROM-AP (left Wi-Fi — RF/deauth?)" if assoc else
                                   "UNREACHABLE (no ping either — off, or off Wi-Fi)"))
+                        # state/age are what the UI is showing right now; cause is the raw
+                        # evidence at drop time. Both on the line so the log and the panel can
+                        # be read against each other -- a DROP that says state=not_replying and
+                        # never reappears with state=lan_off is a false alarm, visibly.
+                        st = next((f["state"] for f in faults if f["index"] == i), "?")
                         _diag_record("DROP",
                             f"L{i} {ip} mac={mac} snr={assoc.get(mac, '?')} "
-                            f"— {cause} | {_diag_bulb_trend(ip)}")
+                            f"state={st} age=0.0s — {cause} | "
+                            f"{_diag_bulb_trend(ip, worker_driven=self._worker_driven(ip))}")
                         for ln in _ap_log_for_mac(mac):
                             _diag_record("APLOG", f"L{i} {ln}")
                         print(f"[Health] Light {i} ({ip}) went offline.")
@@ -20393,7 +20459,8 @@ class SceneEngine:
                     for i in recovered:
                         ip = self.light_map[i]
                         _diag_record("RECOVER",
-                            f"L{i} {ip} back online | {_diag_bulb_trend(ip)}")
+                            f"L{i} {ip} back online after {was_down.get(i, 0.0):.0f}s | "
+                            f"{_diag_bulb_trend(ip, worker_driven=self._worker_driven(ip))}")
                         print(f"[Health] Light {i} ({ip}) back online.")
                     if recovered:
                         # A device that missed the initial connect scan (e.g. a strip slower
@@ -20404,6 +20471,7 @@ class SceneEngine:
                         # true segment count without needing a manual Map.
                         self._resolve_seg_counts()
                     self.offline_indices = confirmed
+                self.faults = faults
                 self.lan_off = lan_off
                 self.dropped = dropped
 
@@ -21268,6 +21336,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "live_color": {"r": engine.live_color[0], "g": engine.live_color[1], "b": engine.live_color[2]},
                     "bulb_count": len(engine.real.bulb_ips) if engine.real else 0,
                     "offline": list(engine.offline_indices),
+                    # faults is the whole picture, one entry per confirmed fault with the
+                    # state we can defend and how long it has lasted. lan_off/dropped are
+                    # DERIVED slices of it (see start_health_monitor), kept so existing readers
+                    # keep working; 'not_replying' appears only in faults, which is what stops a
+                    # young fault raising a warning that names a cause.
+                    "faults": engine.faults,
                     "lan_off": engine.lan_off,
                     "dropped": engine.dropped,
                     "signal": engine.signal_levels(),

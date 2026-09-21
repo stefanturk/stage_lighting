@@ -137,6 +137,16 @@
       letter-spacing: 0;
       font-size: 9px;
     }
+    /* A fault we have confirmed but cannot yet explain (state 'not_replying'). Grey and
+       quiet on purpose: it is information, not a call to action, and most of them clear
+       on their own. Only once it has lasted LAN_OFF_CERTAIN_S does it graduate to an
+       amber lan-off-warn that names a cause. */
+    .fault-quiet {
+      color: #8a8f96;
+      text-transform: none;
+      letter-spacing: 0;
+      font-size: 9px;
+    }
     #offline-banner {
       display: none;
       position: fixed;
@@ -3671,16 +3681,36 @@
         } else {
           const offlineCount = data.offline ? data.offline.length : 0;
           const onlineCount = data.bulb_count - offlineCount;
-          const lanOff = (data.lan_off || []).length;
-          const dropped = (data.dropped || []).length;
+          const faults = data.faults || [];
+          // Three states, in rising order of what the server is willing to claim. Count off
+          // `faults` and fall back to lan_off/dropped only if an older server is answering
+          // (they are derived slices of the same list, so the counts agree either way).
+          const nState = (k) => faults.length
+            ? faults.filter(f => f.state === k).length
+            : (k === 'lan_off' ? (data.lan_off || []).length
+               : k === 'off_network' ? (data.dropped || []).length : 0);
+          const quiet = nState('not_replying');
+          const lanOff = nState('lan_off');
+          const dropped = nState('off_network');
+          // How long the longest-running quiet fault has gone on — the operator's cue that it
+          // is not just a blip, without us claiming a cause we cannot prove yet.
+          const quietAge = Math.max(0, ...faults.filter(f => f.state === 'not_replying')
+                                                .map(f => f.since_s || 0));
           let html = `${onlineCount} light${onlineCount === 1 ? '' : 's'} found` + simBadgeHtml;
-          // Distinct, debounced faults: a bulb still on Wi-Fi but not answering LAN
-          // vs one that dropped Wi-Fi entirely — they need different fixes.
+          // A confirmed fault we cannot yet explain. No advice offered — most of these clear
+          // on their own, and offering the LAN-Control fix for one was the false alarm.
+          if (quiet > 0) {
+            html += ` · <span class="fault-quiet">${quiet} light${quiet === 1 ? '' : 's'} not replying`
+                  + (quietAge >= 60 ? ` (${Math.round(quietAge / 60)} min)` : '')
+                  + `</span>`;
+          }
+          // Sustained faults, where the evidence has held long enough to name a cause. These
+          // two need different fixes, so they stay separate lines.
           if (lanOff > 0) {
             html += ` · <span class="lan-off-warn">⚠️ ${lanOff} on Wi-Fi but LAN Control is off — see Govee app settings</span>`;
           }
           if (dropped > 0) {
-            html += ` · <span class="lan-off-warn">⚠️ ${dropped} light${dropped === 1 ? '' : 's'} lost connection — reconnect to travel router wifi</span>`;
+            html += ` · <span class="lan-off-warn">⚠️ ${dropped} light${dropped === 1 ? '' : 's'} off the network — check power, or reconnect to travel router wifi</span>`;
           }
           st.innerHTML = html;
           st.className = 'lights-status found';
@@ -4720,6 +4750,10 @@
       document.getElementById('mapping-stage-area').innerHTML = '';
       document.getElementById('grid-config-panel').classList.add('hidden');
       document.getElementById('mapping-progress').textContent =
+        // NOTE: mapping.lan_off is a DIFFERENT count from data.faults above — it comes from
+        // govee_lan_off(), which reads the router-only /tmp/dhcp.leases and is therefore always
+        // 0 since the app moved to the Pi. Left as-is deliberately; it is a scan-time readout,
+        // not the live health panel.
         (mapping.lan_off || 0) > 0
           ? `⚠️ ${mapping.lan_off} on Wi-Fi but LAN Control is off, see Govee app settings`
           : '';

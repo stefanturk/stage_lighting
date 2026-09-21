@@ -26,6 +26,7 @@ Nothing here needs lights, a desk, or the router.
 
     python3 hil/test_probe_skip_and_gain.py
 """
+import inspect
 import os
 import re
 import subprocess
@@ -226,9 +227,12 @@ def main():
     check("...with the backoff growing to a cap", "min(900.0" in mon)
     check("...and the throttle resets after a reconnect actually works",
           mon.count("_reconnect_next_t = 0.0") == 1)
-    eng_src = SRC.split("self.lan_off = []", 1)[1][:700]
+    # The whole constructor, not a fixed-size window after a neighbouring line — that window
+    # broke on 2026-09-21 the moment a comment was added above these fields, reporting a
+    # regression that wasn't one.
+    eng_src = inspect.getsource(sl.SceneEngine.__init__)
     check("both throttle fields are initialised on the engine",
-          "_reconnect_next_t" in eng_src and "_reconnect_backoff_s" in eng_src)
+          "self._reconnect_next_t = " in eng_src and "self._reconnect_backoff_s = " in eng_src)
 
     print("a bulb that pings but ignores us reads as LAN-Control-off, not gone")
     check("the split falls back to ICMP when there is no AP table",
