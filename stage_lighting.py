@@ -8009,6 +8009,18 @@ class SceneEngine:
     # replace-latest semantics on the device — see StripDriver.)
     # Strip watchdog (event-driven razer re-arm — see _strip_watchdog_loop):
     STRIP_WATCH_S = 1.5            # unicast liveness-probe cadence for razer-armed strips
+    # How long a strip's last successful watchdog probe is trusted by the HEALTH MONITOR.
+    # Generous on purpose: the point is not to time anything, it is that the watchdog samples the
+    # very same probe every STRIP_WATCH_S while the monitor samples it every 30s, so on any strip
+    # the watchdog's answer is better evidence and should win. 10s is ~6 watchdog rounds.
+    STRIP_PROBE_TRUST_S = 10.0
+    # Consecutive 30s health sweeps a MAPPED LIGHT must miss before it is reported as faulty.
+    # Raised 2 -> 3 on 2026-09-21, alongside the watchdog cross-check above. At 2 the warning
+    # fired after ~60s of silence, and on this network 60s of silence from a busy device is not
+    # rare. The fault this reports is, by its own definition, permanent until someone changes a
+    # setting in the Govee app (see _icmp_alive), so a third sweep costs 30s of latency on a real
+    # one and removes a whole class of false alarm. Bulbs never tripped it; the strips did.
+    HEALTH_MISS_CONFIRM = 3
     # Consecutive missed probes before a strip counts as "was down" and is re-armed.
     # Raised 2 -> 3 on 2026-09-20, matching STRIP_WATCH_MISSES_BRIDGE. Measured live on the Pi
     # that afternoon: probe_miss_pct averaged 12.4% with a max of 75% and bursts of 50%, while
@@ -8878,6 +8890,11 @@ class SceneEngine:
         self._reconnect_next_t = 0.0
         self._reconnect_backoff_s = 60.0
         self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
+        # ip -> monotonic time a razer-armed strip last ANSWERED the watchdog's probe. Stamped by
+        # _strip_watchdog_loop (every STRIP_WATCH_S) and read by the health monitor, which probes
+        # the same devices with the same packet 20x less often — see _strip_answering_now.
+        self._strip_probe_ok_t = {}
+        self._strip_watch_last_err = None   # dedupe for the watchdog's error log
         self.requires_remap = False
         self._simulated = False        # True when running a virtual grid with no real lights
         # Distinct from _simulated on purpose. _simulated means "no driver at all", and every
@@ -11141,6 +11158,32 @@ class SceneEngine:
                 next_tick += period
             self._strip_flush_stop.wait(max(0.0, next_tick - time.monotonic()))
 
+    def _strip_answering_now(self, ip):
+        """True when a razer-armed strip answered the WATCHDOG's probe within the last
+        STRIP_PROBE_TRUST_S. The health monitor defers to this before filing a strip as faulty.
+
+        Why the monitor must not decide this for itself (2026-09-21). Both loops send the exact
+        same unicast discovery probe to the exact same devices; the watchdog sends it every 1.5s
+        and the monitor every 30s. Probe replies from the strips are lost heavily and in BURSTS --
+        measured on the Pi 2026-09-20 at 12.4% mean, 75% max, bursts of 50%, with probe_ms median
+        28ms against a 1.0s timeout, i.e. genuinely lost packets rather than late ones. Two
+        consecutive monitor misses is therefore an ordinary event, and it was being reported as a
+        confirmed hardware fault with a named cause: seven times in seventeen minutes, across all
+        three strips, "on Wi-Fi but LAN Control is off -- see Govee app settings", while the
+        scenes were visibly running on those very strips the whole time.
+
+        EVERY one of those faults cleared after exactly 32.0 seconds -- one monitor tick -- which
+        is the signature of a sampling threshold, not of a device. It is also the opposite of what
+        the fault it named means: see _icmp_alive, a light whose LAN Control is off "answers no
+        Govee probe ever again until it is re-enabled in the Govee app". A strip the watchdog
+        heard from seconds ago, that we are streaming razer frames to, cannot be that.
+
+        This does not paper over the loss -- the watchdog still re-arms on it, and the loss itself
+        is a real network problem worth fixing. It stops the monitor drawing a conclusion the
+        better-sampled loop directly contradicts."""
+        t = self._strip_probe_ok_t.get(ip)
+        return t is not None and (time.monotonic() - t) <= self.STRIP_PROBE_TRUST_S
+
     def _strip_watchdog_loop(self):
         """Event-driven razer re-arm: every STRIP_WATCH_S, unicast the same harmless discovery
         probe the health monitor uses to each razer-armed strip (proven not to disturb the light
@@ -11217,6 +11260,11 @@ class SceneEngine:
                                  if any(ip.startswith(p) for p in bridge_prefixes)
                                  else self.STRIP_WATCH_MISSES)
                     if ip in found:
+                        # Stamped for the health monitor, which asks the same question of the
+                        # same device with the same packet every 30s instead of every 1.5s and
+                        # would otherwise out-vote this loop on worse evidence. See
+                        # _strip_answering_now.
+                        self._strip_probe_ok_t[ip] = time.monotonic()
                         if misses.get(ip, 0) >= threshold:
                             print(f"[Strips] {ip} back after {misses[ip]} missed probes — razer re-armed")
                             _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes")
@@ -11225,8 +11273,18 @@ class SceneEngine:
                         misses[ip] = 0
                     else:
                         misses[ip] = misses.get(ip, 0) + 1
-            except Exception:
-                pass
+            except Exception as e:
+                # Was a bare `pass`. This loop is the only thing that re-arms a strip, so an
+                # exception in it does not degrade gracefully -- it silently stops recovery for
+                # the rest of the run, looking exactly like "the strips just never came back".
+                # Found 2026-09-21 the hard way: adding one line that touched an attribute a test
+                # stub lacked turned the whole loop into a no-op, and the only symptom anywhere
+                # was two tests reporting an empty re-arm list. Deduped by message so a permanent
+                # fault costs one line, not one every STRIP_WATCH_S.
+                msg = "%s: %s" % (type(e).__name__, e)
+                if msg != self._strip_watch_last_err:
+                    self._strip_watch_last_err = msg
+                    _diag_record("STRIPWATCH", "loop error, re-arm is not running — " + msg)
 
     def _dispatch_real(self, index, r, g, b, on, force=False, resting=False):
         """Write to the real driver, honoring this device's fixed output delay (resolved per-SKU
@@ -20233,11 +20291,17 @@ class SceneEngine:
                 for i, ip in enumerate(self.light_map):
                     if ip is None:
                         continue
-                    if ip in found_set:
+                    # A strip the 1.5s watchdog heard from seconds ago is answering, whatever
+                    # this 30s sweep just failed to hear. Same probe, same device, 20x the
+                    # sampling — so the watchdog wins. Without this, ordinary bursty probe loss
+                    # was being reported as "on Wi-Fi but LAN Control is off": 7 times in 17
+                    # minutes on 2026-09-21, on strips that were visibly running scenes, every
+                    # one clearing after exactly one tick. See _strip_answering_now.
+                    if ip in found_set or self._strip_answering_now(ip):
                         self._miss_counts[ip] = 0
                     else:
                         self._miss_counts[ip] = self._miss_counts.get(ip, 0) + 1
-                    if self._miss_counts[ip] >= 2:
+                    if self._miss_counts[ip] >= self.HEALTH_MISS_CONFIRM:
                         confirmed.add(i)
 
                 # Split confirmed faults by LIVE AP ASSOCIATION (authoritative), not the

@@ -53,6 +53,8 @@ def _engine(bus):
     eng._strip_delay = {LOCAL: 0.0, BRIDGE: 0.0}
     eng._bridge_strip_ips = set()
     eng._strip_watch_stop = sl.threading.Event()
+    # Stamped by the watchdog for the health monitor to consult (_strip_answering_now).
+    eng._strip_probe_ok_t = {}
     eng.rearmed = []
     eng._strip_worker_rearm = lambda ip: eng.rearmed.append(ip)
     return eng

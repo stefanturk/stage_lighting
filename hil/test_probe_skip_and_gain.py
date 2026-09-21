@@ -89,6 +89,10 @@ class _Eng(object):
         self._bridge_strip_ips = set()
         self.strips = _Strips()
         self.worker_rearmed = []
+        # Stamped by the watchdog for the health monitor to read (_strip_answering_now). Missing
+        # it used to make the loop raise into its own `except Exception: pass` and re-arm nothing,
+        # with no message anywhere -- which is why that handler now records the fault.
+        self._strip_probe_ok_t = {}
 
     def _armed_strip_ips(self):
         return self._armed
