@@ -106,8 +106,14 @@ def main():
     # A helper that exists but is never wired in is the failure this catches: the multi-row
     # (_depth_frame_slots) and the 1-2 row (_row_colors) paths are separate code.
     src = inspect.getsource(sl.SceneEngine._set_scene_locked)
+    # 2026-09-20: the two paths no longer each assemble a hue out of ocean_hue_ripple. They call
+    # the shared ocean_hue_at(), which is where the ripple is applied now -- so that they cannot
+    # drift apart, and so the spatial-continuity fix lands in both at once. See
+    # hil/test_ocean_continuity.py. ocean_hue_ripple itself is unchanged and still the field.
     check("the colour field is applied twice — one per render path",
-          src.count("ocean_hue_ripple(") == 2, "found %d call sites" % src.count("ocean_hue_ripple("))
+          src.count("ocean_hue_at(") == 2, "found %d call sites" % src.count("ocean_hue_at("))
+    check("and the shared helper is the only thing applying the ripple",
+          inspect.getsource(sl.ocean_hue_at).count("ocean_hue_ripple(") == 1)
     check("the span is read from live drift in both loops",
           src.count("ocean_ripple_span(self.drift_amount)") == 2,
           "found %d" % src.count("ocean_ripple_span(self.drift_amount)"))

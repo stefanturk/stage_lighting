@@ -7410,6 +7410,14 @@ OCEAN_HUE_RIPPLE_BASE  = 0.07   # colour travel at drift 0, in turns of the whee
                                 # as colour MOVING without leaving the chosen colour's family
 OCEAN_HUE_RIPPLE_DRIFT = 0.10   # extra travel added at full drift (±61° total — e.g. blue through
                                 # teal and back toward violet)
+OCEAN_HUE_SPREAD       = 0.125  # the fixed end-to-end hue tilt across the stage, in turns of the
+                                # wheel. Was `0.05 + drift * 0.15` (2026-09-20: 0.125 is exactly
+                                # that expression at mid-drift). Holding it constant is what makes
+                                # the drift slider LINEAR: two drift-scaled terms used to compound,
+                                # so the bottom of the slider was nearly flat and the top moved in
+                                # a rush. ocean_ripple_span() is now the only drift-driven term, so
+                                # total travel still lands where it did at full drift (0.125 tilt +
+                                # ±0.17 ripple) and the middle of the slider is finally usable.
 OCEAN_HUE_TIME_SCALE   = 2.6    # the colour field advances this many times slower than the swell.
                                 # Not an integer ratio on purpose: the two fields must never lock
                                 # into a fixed phase relationship, or they stop reading as separate.
@@ -7433,6 +7441,22 @@ def ocean_hue_ripple(x, t):
 def ocean_ripple_span(drift):
     """How far Ocean's colour is allowed to travel, in turns of the wheel, at this drift amount."""
     return OCEAN_HUE_RIPPLE_BASE + OCEAN_HUE_RIPPLE_DRIFT * max(0.0, min(1.0, float(drift)))
+
+
+def ocean_hue_at(base_h, u, ripple, hue_t):
+    """Ocean's hue for a light at normalized field position `u`, 0..1 across the WHOLE stage.
+
+    `u` is a PHYSICAL coordinate (see SceneEngine._field_u_map), never a rank within a row. That
+    distinction is the 2026-09-20 fix: the hue used to be driven by `ci / n_r` — a slot's rank
+    among whatever else shared its y bucket. On a rig whose strips are vertical and of unequal
+    length (this one: 45 / 12 / 42 segments, giving 89 pseudo-rows of 1-5 slots), a segment's rank
+    changes PARTWAY DOWN a strip every time a neighbouring strip runs out, so the hue jumped
+    mid-strip by tens of degrees. Reported as "each strip has a few segments (even just one) at a
+    totally different color". Sampling real position makes the field continuous by construction:
+    physically adjacent segments have adjacent `u`, so they cannot disagree.
+
+    Both render paths call this, and only this, so they cannot drift apart."""
+    return (base_h + (u - 0.5) * OCEAN_HUE_SPREAD + ripple * ocean_hue_ripple(u, hue_t)) % 1.0
 
 
 def save_settings_keys(**kwargs):
@@ -10146,6 +10170,24 @@ class SceneEngine:
         min_y, max_y = min(ys), max(ys)
         max_d = max((max_x - min_x) + (max_y - min_y), 1)
         return min_x, min_y, max_x, max_y, max_d, max(max_x - min_x, 1)
+
+    def _field_u_map(self):
+        """[0..1 per slot] — each slot's position along the stage diagonal, normalized over the
+        FULL slot field (floods + every strip segment). The continuous spatial coordinate a field
+        scene samples, in place of rank-within-row.
+
+        Rank-within-row (`ci`, `si / n_r` off _rows_slots) is NOT a position on this rig. Interior
+        columns make a strip vertical (_strip_arrow), so _rows_slots' multi-row branch buckets each
+        segment into its own y — 89 pseudo-rows of 1 to 5 slots for the live map, not 4 rows. A
+        slot's rank is then only its standing among whatever else happens to share that y, and it
+        shifts partway down a strip every time a shorter neighbour runs out. Anything indexed by
+        rank therefore jumps mid-strip. Sampling here instead is continuous by construction:
+        physically adjacent cells differ by 1/max_d.
+
+        A list (slots are contiguous 0..n-1), built once per scene entry — a per-frame rebuild
+        would put _field_extents' full scan in the render loop."""
+        min_x, min_y, _mx, _my, max_d, _sx = self._field_extents()
+        return [((x - min_x) + (y - min_y)) / float(max_d) for (x, y) in self._slot_xy]
 
     def _dev_seg_slot(self, dev, seg):
         """The render slot driving PHYSICAL segment `seg` (1-based) of `dev`, or None. Position
@@ -14276,22 +14318,22 @@ class SceneEngine:
                     # A rolling wave along the depth axis: each row samples _wave at its own depth
                     # position, so a crest visibly travels from the back row to the front (and a strip
                     # mounted along that axis continues the same wavefront through its segments).
-                    def _depth_frame_slots(rv, gv, bv, t, spread, dt=0.0, chop=1.0,
+                    def _depth_frame_slots(rv, gv, bv, t, umap, dt=0.0, chop=1.0,
                                            hue_t=0.0, ripple=0.0):
                         h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                         sr = self._rows_slots()
                         out = {}
                         for ri, row in enumerate(sr):
                             x = ri / max(len(sr) - 1, 1)
-                            n_r = max(len(row) - 1, 1)
                             hh = _wave(x, t, chop)
-                            for ci, slot in enumerate(row):
-                                # Colour rides its own field (ocean_hue_ripple), sampled at a
-                                # position that mixes depth and width so the colour patch travels
-                                # diagonally across the yard rather than along the same axis the
-                                # swell already uses.
-                                hue = (h + (ci / n_r - 0.5) * spread
-                                       + ripple * ocean_hue_ripple(x + 0.6 * ci / n_r, hue_t)) % 1.0
+                            for slot in row:
+                                # BRIGHTNESS still rides the depth axis (x = this row's depth):
+                                # that is the swell, and rows are the right unit for it. COLOUR
+                                # rides its own field at the slot's real stage position (umap),
+                                # NOT its rank in the row — see ocean_hue_at for why rank broke
+                                # the strips. The two fields stay decoupled, which was always the
+                                # point; they are now decoupled in space as well as in time.
+                                hue = ocean_hue_at(h, umap[slot], ripple, hue_t)
                                 r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                                 out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                         return out
@@ -14301,6 +14343,7 @@ class SceneEngine:
                     # slot every frame and the gate holds each one until the reveal reaches it.
                     wave_t = 0.0
                     hue_t = 0.0
+                    umap = self._field_u_map()   # once: the rig's shape can't change mid-scene
                     prev_t = time.time()
                     while not self._tls.stop.is_set() and self._is_current():
                         now = time.time()
@@ -14312,9 +14355,8 @@ class SceneEngine:
                         hue_t = (hue_t + dt / (beat_s * OCEAN_HUE_TIME_SCALE)) % 20.0
                         prev_t = now
                         rv, gv, bv = self._live_color_eased()
-                        spread = 0.05 + self.drift_amount * 0.15
                         ripple = ocean_ripple_span(self.drift_amount)
-                        for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, spread, dt,
+                        for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, umap, dt,
                                                             WAVE_CHOP[speed], hue_t, ripple).items():
                             self._set_slot(slot, *rgb)
                         self._tls.stop.wait(self._frame_wait_dt())
@@ -14325,18 +14367,19 @@ class SceneEngine:
                 # multi-component shape above instead of a fixed quarter-cycle sine offset.
                 X_BACK, X_FRONT = 0.15, 0.85
 
-                def _row_colors(row, x_row, t, spread, rv, gv, bv, dt=0.0, chop=1.0,
+                def _row_colors(row, x_row, t, umap, rv, gv, bv, dt=0.0, chop=1.0,
                                 hue_t=0.0, ripple=0.0):
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                     n_r = max(len(row) - 1, 1)
                     out = {}
                     for si, slot in enumerate(row):
-                        # Small per-slot spatial jitter breaks up synchronized pulsing
+                        # Small per-slot spatial jitter breaks up synchronized pulsing. Rank is
+                        # fine HERE — it only dithers the brightness sample by ±0.04 of a
+                        # wavelength, so a rank shift is invisible. Colour is a different matter:
+                        # it reads the slot's real position (umap), see the multi-row path above.
                         stagger = (si / n_r - 0.5) * 0.08
                         hh = _wave(x_row + stagger, t, chop)
-                        # Colour's own travelling field — see the multi-row path above.
-                        hue = (h + (si / n_r - 0.5) * spread
-                               + ripple * ocean_hue_ripple(x_row + 0.6 * si / n_r, hue_t)) % 1.0
+                        hue = ocean_hue_at(h, umap[slot], ripple, hue_t)
                         r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
                         out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                     return out
@@ -14357,6 +14400,7 @@ class SceneEngine:
                 # (same look as the old tier cascade here, now shared via SCENE_ENTRY).
                 wave_t = 0.0
                 hue_t = 0.0
+                umap = self._field_u_map()   # once: the rig's shape can't change mid-scene
                 prev_t = time.time()
                 while not self._tls.stop.is_set() and self._is_current():
                     now = time.time()
@@ -14369,14 +14413,13 @@ class SceneEngine:
                     prev_t = now
 
                     rv, gv, bv = self._live_color_eased()
-                    spread = 0.05 + self.drift_amount * 0.15
                     chop = WAVE_CHOP[speed]
                     ripple = ocean_ripple_span(self.drift_amount)
-                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, spread, rv, gv, bv, dt, chop,
+                    for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, umap, rv, gv, bv, dt, chop,
                                                  hue_t, ripple).items():
                         self._set_slot(slot, *rgb)
                     if back_slots is not None:
-                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, spread, rv, gv, bv, dt, chop,
+                        for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, umap, rv, gv, bv, dt, chop,
                                                      hue_t, ripple).items():
                             self._set_slot(slot, *rgb)
                     self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
