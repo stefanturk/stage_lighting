@@ -219,9 +219,20 @@ def main():
     # music through both sources within three minutes -- aux dongle peak 20131 / mean 18565, Ui24
     # desk peak 13419 / mean 6254. ~10dB apart into the SAME fixed silence gate, which is why
     # no_signal kept flickering True mid-song on the desk feed.
-    check("the desk starts out about 10dB hot, matching what the aux dongle delivers",
-          8.0 <= u.DEFAULT_INPUT_GAIN_DB <= 12.0,
+    # Both-sided, and both sides are reasoned rather than copied off the constant. It has to
+    # at least close the measured 10dB gap -- anything less and the desk still arrives quieter
+    # than the aux into the same gate, which is the bug. The upper bound is headroom: the desk's
+    # loudest measured transient was -7.8dBFS, so past ~18dB every kick clips solid rather than
+    # just topping out. Move these deliberately if the desk is re-gained; do not slide them to
+    # wherever the constant happens to sit, which would make this check prove nothing.
+    check("the desk comes up by at least the gap that was measured against the aux",
+          10.0 <= u.DEFAULT_INPUT_GAIN_DB <= 18.0,
           "%.1f dB" % u.DEFAULT_INPUT_GAIN_DB)
+    # The point of the number: desk gain minus the aux's own +5dB has to cancel the 10dB gap, so
+    # both sources land in the same place with NOTHING re-trimmed at the desk.
+    check("...so desk and aux arrive together, with the desk's sends left alone",
+          abs((u.DEFAULT_INPUT_GAIN_DB - 5.0) - 10.0) <= 1.0,
+          "desk +%.0fdB vs aux +5dB over a 10dB gap" % u.DEFAULT_INPUT_GAIN_DB)
     src = u.Ui24Source({"beat_channels": [1, 2]})
     check("...expressed as a linear factor the samples can just be multiplied by",
           abs(src.input_gain - 10.0 ** (u.DEFAULT_INPUT_GAIN_DB / 20.0)) < 1e-9,

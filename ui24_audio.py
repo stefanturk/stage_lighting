@@ -314,7 +314,7 @@ LEVEL_HOLD_S = 0.4   # how long an input meter holds its peak before bleeding ba
                      # enough that a 30Hz UI poll cannot miss a transient, short enough that the
                      # bar still tracks someone talking rather than smearing into a flat line.
 
-DEFAULT_INPUT_GAIN_DB = 10.0
+DEFAULT_INPUT_GAIN_DB = 15.0
 # Applied to the desk's samples once, before anything looks at them. The desk feed has always
 # run at unity while the aux dongle runs through an ALSA capture control, so the two sources
 # arrive at the SAME fixed gate (AUDIO_LEVEL_GATE) and the SAME mic thresholds at levels that
@@ -330,8 +330,20 @@ DEFAULT_INPUT_GAIN_DB = 10.0
 #
 # Applied to the WHOLE block rather than to the beat feeds alone, deliberately: raising the mic
 # channels and then raising their thresholds by the same factor would be a no-op. Leaving the
-# thresholds where they are is the whole point -- it means the trim can come back OUT of the
-# desk's sends and everything lands where it already sits today.
+# thresholds where they are is the whole point.
+#
+# 10 -> 15dB on the owner's ask, "add 5db more for mixer so they are the same". That is the
+# arithmetic of the table above plus the aux dongle's own +5dB (AUDIO_MIC_GAIN 8 -> 23, -9.00dB
+# -> -4.00dB): the desk arrives 10dB down, so 15dB up against the aux's 5dB up puts BOTH sources
+# at the same place with the desk's sends left exactly where they are. No re-trim at the desk,
+# which is what he actually wanted -- the earlier 10dB only equalised them if he first pulled
+# 10dB back out of the USB sends.
+#
+# Cost, stated plainly: the desk's loudest measured transient was peak 13419 of 32767 over a 20s
+# window (-7.8dBFS), so at x5.6 the top of a hard kick clips. That is the same place the aux
+# already sits (-4.2dBFS peak) and onset detection cares about the edge, not the top of the
+# peak -- but AUDIO-LEVEL counts clipped chunks, so watch `clip=` there before assuming it is
+# harmless.
 MIC_SLOTS = 8     # Was 4 ("up to 4 instruments could have this light configured (for now,
                   # maybe more later)"); raised to 8 on request 2026-09-14, all four having
                   # filled up on the live rig. Free, because the shared-memory arrays were
