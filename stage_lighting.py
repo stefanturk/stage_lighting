@@ -17206,23 +17206,62 @@ class SceneEngine:
         # twinkling instead of fading. Both pools intersect their eligibility with this set, so
         # SPLIT_SPARK_FRAC is now a fraction of the STRIP SEGMENT slots, not of the whole stage.
         spark_slots = {s for d in strip_devs for s in self._cell_slots(d)}
-        SPLIT_SPARK_FRAC = 0.30
+        # Slower, and softer (2026-09-21: "the sparkles in split (both white side and color
+        # side) need to be slowed down (and fading on and off, not as harsh too) to look like a
+        # slightly different effect than just sparkle"). A sparkle now lives SPLIT_SPARK_ON_MULT
+        # times as long as Sparkle's own on-span and rides a triangle envelope instead of
+        # snapping on and off, blended over whatever the slot would otherwise be showing rather
+        # than replacing it. The density comes DOWN by the same factor the life goes up: what
+        # the eye reads is steady-state occupancy, which is density x life, so leaving the
+        # density alone would simply have left the strip permanently half-lit.
+        SPLIT_SPARK_FRAC = 0.18
+        SPLIT_SPARK_ON_MULT = 3.0    # x Sparkle's SPARKLE_ON_BEATS for this speed
+        SPLIT_SPARK_ATTACK = 0.25    # fraction of the span spent fading IN; the rest fades out
         SPLIT_SPARK_HUE_BASE, SPLIT_SPARK_HUE_MAX = 0.03, 0.30   # Sparkle's variance range
-        spark_lit = {}                 # slot -> (off_at, hue_unit)
+        spark_lit = {}                 # slot -> (lit_at, off_at, hue_unit)
         spark_bag = [[], 0]            # [shuffled slots, next position]
         # ...and the mirror on the COLOURED side (2026-09-16: "Split still needs sparkles of white
         # on its colored side ... should be the same as the other side"). Same density, same
         # on-span and jitter, painted pure white. SPLIT_SPARK_FRAC is shared on purpose so the two
         # sides stay symmetric by construction rather than by two numbers that can drift apart.
-        wspark_lit = {}                # slot -> (off_at, unused)
+        wspark_lit = {}                # slot -> (lit_at, off_at, unused)
         wspark_bag = [[], 0]
+
+        def _spark_env(entry, now):
+            """Triangle envelope over one sparkle's own span: 0 at both ends, 1 at the peak
+            SPLIT_SPARK_ATTACK of the way in. 0 outside the span, so a just-expired entry can
+            never leave a slot stranded part-lit."""
+            t_on, t_off = entry[0], entry[1]
+            span = t_off - t_on
+            if span <= 0:
+                return 0.0
+            x = (now - t_on) / span
+            if x <= 0.0 or x >= 1.0:
+                return 0.0
+            return x / SPLIT_SPARK_ATTACK if x < SPLIT_SPARK_ATTACK \
+                else (1.0 - x) / (1.0 - SPLIT_SPARK_ATTACK)
+
+        def _mix(base, spark, env):
+            """`base` (what the wipe would paint) toward `spark` by `env`."""
+            return tuple(int(base[i] + (spark[i] - base[i]) * env) for i in range(3))
+
+        def _env_col(r, g, b, frac):
+            """_set_slot_env's value authoring, returned instead of painted — the comet trail
+            under a white sparkle has to be MIXED with it, which means having it in hand."""
+            m = max(r, g, b)
+            if m <= 0:
+                return (r, g, b)
+            f = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
+            target_v = self.BRI_REF_MIN + (1.0 - self.BRI_REF_MIN) * f
+            scale = (target_v * 255.0) / m
+            return (int(r * scale), int(g * scale), int(b * scale))
 
         def _spark_pool(lit, bag, eligible, now, on_s):
             # Expire, drop anything the wipe front has carried to the other side, then top the
             # pool back up to SPLIT_SPARK_FRAC of the eligible slots from a shuffle bag, so every
             # slot gets its turn before any repeats.
-            for li in [li for li, (off_at, _) in lit.items()
-                       if off_at <= now or li not in eligible]:
+            for li in [li for li, e in lit.items()
+                       if e[1] <= now or li not in eligible]:
                 del lit[li]
             target = round(len(eligible) * SPLIT_SPARK_FRAC)
             tries = 0
@@ -17235,7 +17274,7 @@ class SceneEngine:
                 bag[1] += 1
                 tries += 1
                 if li in eligible and li not in lit:
-                    lit[li] = (now + random.uniform(0.7, 1.3) * on_s,
+                    lit[li] = (now, now + random.uniform(0.7, 1.3) * on_s,
                                random.uniform(-1.0, 1.0))
 
         while not self._tls.stop.is_set() and self._is_current():
@@ -17286,7 +17325,8 @@ class SceneEngine:
             # entry on every frame it sparkles, so an ended spark always repaints its pale colour.
             sec_set = {li for j, li in enumerate(all_lights)
                        if j > b_int and li in spark_slots}
-            spark_on_s = max(0.05, self.tap.beat_seconds) * self.SPARKLE_ON_BEATS[speed]
+            spark_on_s = (max(0.05, self.tap.beat_seconds)
+                          * self.SPARKLE_ON_BEATS[speed] * SPLIT_SPARK_ON_MULT)
             _spark_pool(spark_lit, spark_bag, sec_set, now, spark_on_s)
             # White sparkles over the primary side (strictly before the edge slot, mirroring the
             # pale side's strictly-after). An ended white spark needs no bookkeeping either: the
@@ -17354,7 +17394,10 @@ class SceneEngine:
                             if light_idx in desc_prim:
                                 self._desc_clear(light_idx)
                                 desc_prim.discard(light_idx)
-                            self._set_slot(light_idx, 255, 255, 255)
+                            env = _spark_env(wspark_lit[light_idx], now)
+                            base = _env_col(rv, gv, bv,
+                                            1.0 - (cyc - j) / (2.0 * (n - j)))
+                            self._set_slot(light_idx, *_mix(base, (255, 255, 255), env))
                         elif light_idx in desc_prim:
                             pass                      # the worker is drawing this one
                         elif desc and self._desc_write(light_idx, rv, gv, bv,
@@ -17396,9 +17439,12 @@ class SceneEngine:
                             del bulb_dim_since[light_idx]   # ramp done — cached bulb_sec is final
                     spark = spark_lit.get(light_idx)
                     if spark is not None:
-                        sr, sg, sb = colorsys.hsv_to_rgb((spark_hue + spark[1] * spark_var) % 1.0,
+                        sr, sg, sb = colorsys.hsv_to_rgb((spark_hue + spark[2] * spark_var) % 1.0,
                                                          ps, 1.0)
-                        self._set_slot(light_idx, int(sr * 255), int(sg * 255), int(sb * 255))
+                        env = _spark_env(spark, now)
+                        self._set_slot(light_idx, *_mix(bulb_sec.get(light_idx, sec),
+                                                        (int(sr * 255), int(sg * 255),
+                                                         int(sb * 255)), env))
                         sec_written.pop(light_idx, None)
                         continue
                     col = bulb_sec.get(light_idx, sec)

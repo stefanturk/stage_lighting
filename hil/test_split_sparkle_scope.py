@@ -195,6 +195,48 @@ def main():
     check("strip segments still sparkle", len(spark_strips) > 5,
           "%d strip slots sparkled" % len(spark_strips))
 
+    print("a sparkle fades in and out instead of snapping")
+    # A white sparkle is a MIX of white over the comet trail's pure red, so a fading one paints
+    # colours in between: max at full but min well above the trail's zero and well below white.
+    # A hard on/off sparkle can only ever produce the two endpoints, never these. The floor is
+    # 600 rather than a handful: the anti-aliased wipe EDGE also lands between two colours, and
+    # measured ~170 such paints over this run with the envelope mutated flat.
+    inter = [1 for _f, s, r, g, b in painted
+             if s in strip_slots and max(r, g, b) >= 200
+             and 0.08 < min(r, g, b) / float(max(1, max(r, g, b))) < 0.92]
+    check("sparkles are painted at partial strength, not just on/off", len(inter) >= 600,
+          "%d partially-mixed paints" % len(inter))
+
+    print("and it lasts several times longer than a Sparkle-scene sparkle")
+    # Longest continuous stretch a strip slot spends lit by a white sparkle, in seconds of the
+    # fake clock. The bare Sparkle on-span at this speed is SPARKLE_ON_BEATS[1] * beat_seconds
+    # = 1.0s, jittered up to 1.3s; Split now multiplies that by SPLIT_SPARK_ON_MULT.
+    per_slot = {}
+    for f, s, r, g, b in painted:
+        if s in strip_slots:
+            per_slot.setdefault(s, {})[f] = (r, g, b)
+    runs = []
+    for s, frames in per_slot.items():
+        cur = 0
+        for f in sorted(frames):
+            r, g, b = frames[f]
+            m = max(r, g, b)
+            if m >= 200 and min(r, g, b) / float(max(1, m)) > 0.02:
+                cur += 1
+            else:
+                if cur:
+                    runs.append(cur)
+                cur = 0
+        if cur:
+            runs.append(cur)
+    runs.sort(reverse=True)
+    longest = [n / 40.0 for n in runs[:5]]        # 40 recorded frames per fake second
+    bare = sl.SceneEngine.SPARKLE_ON_BEATS[1] * 0.5 * 1.3    # Sparkle's own span, jitter and all
+    check("the five longest sparkles all outlast a jittered Sparkle span",
+          len(longest) == 5 and min(longest) > bare,
+          "longest %s s, Sparkle's own ceiling %.2f s"
+          % (["%.2f" % x for x in longest], bare))
+
     print("the bulbs still get the slow fade the sparkle used to cover")
     # Every bulb must be seen at several DIFFERENT brightnesses -- that is the comet decay and
     # the revert ramp. A bulb that only ever showed two levels would be snapping, not fading.
