@@ -115,14 +115,19 @@ def split(eng):
     eng._set_slot = spy
     try:
         eng.set_scene("split", instant=True, reason="test")
-        time.sleep(4.0)
+        # 9s, not 4: a Split sparkle lasts SPLIT_SPARK_ON_MULT (3x) longer since 2026-09-21, so
+        # a 4s window caught too few complete light-up-and-hand-back cycles to judge on.
+        time.sleep(9.0)
         t_end = time.monotonic()
     finally:
         eng._set_slot = orig
 
     def is_spark(c):
+        # v > 0.6, not > 0.9: the sparkle fades in and out since 2026-09-21, so full strength
+        # lasts an instant. Saturation is what actually separates it from the pale secondary
+        # (which is this same hue faded HARD toward white, s ~ 0.5, and capped at v 0.40).
         h, s, v = _hsv(c)
-        return v > 0.9 and s > 0.8 and abs(h - 0.5) < 0.12
+        return v > 0.6 and s > 0.8 and abs(h - 0.5) < 0.12
 
     def is_pale(c):
         h, s, v = _hsv(c)
@@ -137,11 +142,18 @@ def split(eng):
     # sparkle is repainted every frame, so a slot whose LAST write is a spark and is older than a
     # few frames is one that got stranded. (A spark reached by the wipe legitimately passes
     # through the anti-aliased edge blend, so "what comes next" is not a usable check.)
+    # Since 2026-09-21 a sparkle FADES out (SPLIT_SPARK_ATTACK), so the write right after a
+    # full-strength spark is a partial mix, not the pale colour — the hand-back is a few frames
+    # later. What matters is still that it happens at all, so the spark is remembered per slot
+    # and matched against the next pale write on that slot rather than the immediately next one.
     last = {}
+    sparked = set()
     handed_back = 0
     for t, slot, c in writes:
-        prev = last.get(slot)
-        if prev is not None and is_spark(prev[1]) and is_pale(c):
+        if is_spark(c):
+            sparked.add(slot)
+        elif is_pale(c) and slot in sparked:
+            sparked.discard(slot)
             handed_back += 1
         last[slot] = (t, c)
     stranded = [s for s, (t, c) in last.items() if is_spark(c) and t_end - t > 0.3]
@@ -271,7 +283,9 @@ def split_white(eng):
             eng._desc_publish_bri, eng._desc_clear_all)
 
     def spy(slot, r, g, b, on=True, force=False, raw=False):
-        if (int(r), int(g), int(b)) == (255, 255, 255):
+        # Near-white, not exactly white: the sparkle rides an envelope now and only touches
+        # (255,255,255) at the instant of its peak, which a 40Hz sampler will almost never see.
+        if min(r, g, b) >= 200 and max(r, g, b) - min(r, g, b) <= 12:
             log.append(("white", slot, slot in described))
         return orig[0](slot, r, g, b, on=on, force=force, raw=raw)
 

@@ -8,6 +8,7 @@ Real bulbs:          python3 stage_lighting.py --bulbs 192.168.68.62,192.168.68.
 
 import argparse
 import array
+import bisect
 import audioop
 import colorsys
 import ctypes
@@ -17120,12 +17121,35 @@ class SceneEngine:
                     out.append(d)
             return out
 
+        # How many wipe-steps a BULB costs (2026-09-21: "Split's animation goes over bulbs as
+        # fast as the segments ... I'd like bulbs to go 10x slower than they currently do. Keep
+        # strips as is"). The wipe's position is measured in WEIGHTED steps from here down: a
+        # strip segment still costs exactly 1, so the pace along a strip is bit-for-bit what it
+        # was, and the front simply crawls while it is crossing a bulb. A full ping-pong
+        # therefore takes much longer on a bulb-heavy rig — WT ~= n_segments + 10 * n_bulbs —
+        # which is the requested behaviour, not drift. Expect a visible change of pace at each
+        # bulb/strip boundary for the same reason.
+        SPLIT_BULB_STEP_MULT = 10.0
+
+        def _weights(track):
+            """(w, W, WT): each slot's step cost, the cumulative cost BEFORE it, and the total.
+            W is non-decreasing, which is what lets bisect find the front's slot each frame."""
+            w, W, tot = [], [], 0.0
+            for s in track:
+                d = self._slots[s][0] if s < len(self._slots) else s
+                wi = SPLIT_BULB_STEP_MULT if len(self._cell_slots(d)) <= 1 else 1.0
+                W.append(tot)
+                w.append(wi)
+                tot += wi
+            return w, W, tot
+
         all_lights = self._split_corner_track()
         dev_track = _devs_of(all_lights)
         n = len(all_lights)
         if n == 0:
             return
-        period = 2 * n
+        w_step, w_cum, w_total = _weights(all_lights)
+        period = 2 * w_total
         rv, gv, bv = self.live_color
 
         # Per-slot secondary color (the faded complement). A slot's secondary only updates when the
@@ -17178,7 +17202,7 @@ class SceneEngine:
                         return
             self._set_slot(slot, rv, gv, bv)
 
-        pos_f = float(n)   # continuous position, starts at full-color (== old step=n)
+        pos_f = w_total    # continuous WEIGHTED position, starts at full-color (== old step=n)
         prev_cyc = pos_f % period
         prev_t = time.time()
         # Lever B state. desc_prim holds the slots the workers are currently decaying for us;
@@ -17282,6 +17306,8 @@ class SceneEngine:
             # Size-aware: the wave still advances one slot/step, but the step ticks at a faster beat
             # fraction on big rigs (power-of-2 tier) so a full ping-pong stays ~the same duration at
             # 8 or 100 slots. Floor keeps it from outrunning the send cap. ≤15 slots → unchanged.
+            # _speed_tier still takes the SLOT count, not the weighted total: it exists to stop
+            # a big rig taking forever, and w_total already grows with the bulb count on its own.
             beat_s = max(0.03, self.tap.beat_seconds * self.SPEED_SPLIT[speed] / self._speed_tier(n))
 
             now = time.time()
@@ -17299,7 +17325,8 @@ class SceneEngine:
                 spark_slots = {s for d in dev_track
                                for s in self._cell_slots(d) if len(self._cell_slots(d)) > 1}
                 n = len(all_lights)
-                period = 2 * n
+                w_step, w_cum, w_total = _weights(all_lights)
+                period = 2 * w_total
                 # Do NOT reset bulb_sec here: every slot is currently showing the OLD secondary
                 # (a full rollout+rollback just completed), and it must keep showing it until the
                 # NEW primary's own rollout physically sweeps that slot (line below, j < b_int) —
@@ -17313,10 +17340,16 @@ class SceneEngine:
                 cyc = pos_f % period
             prev_cyc = cyc
 
-            boundary = cyc if cyc <= n else period - cyc
+            boundary = cyc if cyc <= w_total else period - cyc
             sec = self._faded_complement((rv, gv, bv))   # complement of the CURRENT primary
-            b_int = int(boundary)
-            b_frac = boundary - b_int
+            # The front's position is weighted; which SLOT that is takes a lookup now rather
+            # than a truncation. One bisect per frame, not per slot.
+            b_int = min(max(bisect.bisect_right(w_cum, boundary) - 1, 0), n - 1)
+            b_frac = (boundary - w_cum[b_int]) / w_step[b_int]
+            if b_frac < 0.0:
+                b_frac = 0.0
+            elif b_frac > 1.0:
+                b_frac = 1.0
 
             ramp_s = SPLIT_SEC_RAMP_BEATS * max(0.05, self.tap.beat_seconds)
 
@@ -17380,7 +17413,8 @@ class SceneEngine:
                 was_secondary[light_idx] = is_secondary_now
 
                 if j < b_int:
-                    if n - j > 0:
+                    remaining = w_total - w_cum[j]    # weighted steps until the front returns
+                    if remaining > 0:
                         # Freshness = time since the wipe front passed this slot (cyc==j) over how long
                         # it stays primary before the returning front reverts it (cyc==2n-j): a comet
                         # trail brightest just behind the front, decaying to the floor by revert.
@@ -17396,16 +17430,16 @@ class SceneEngine:
                                 desc_prim.discard(light_idx)
                             env = _spark_env(wspark_lit[light_idx], now)
                             base = _env_col(rv, gv, bv,
-                                            1.0 - (cyc - j) / (2.0 * (n - j)))
+                                            1.0 - (cyc - w_cum[j]) / (2.0 * remaining))
                             self._set_slot(light_idx, *_mix(base, (255, 255, 255), env))
                         elif light_idx in desc_prim:
                             pass                      # the worker is drawing this one
                         elif desc and self._desc_write(light_idx, rv, gv, bv,
-                                                       now - (cyc - j) * beat_s,
-                                                       2.0 * (n - j) * beat_s):
+                                                       now - (cyc - w_cum[j]) * beat_s,
+                                                       2.0 * remaining * beat_s):
                             desc_prim.add(light_idx)  # stated once, as the front passes
                         else:
-                            frac = 1.0 - (cyc - j) / (2.0 * (n - j))
+                            frac = 1.0 - (cyc - w_cum[j]) / (2.0 * remaining)
                             self._set_slot_env(light_idx, rv, gv, bv, frac)
                     else:
                         self._set_slot(light_idx, rv, gv, bv)
