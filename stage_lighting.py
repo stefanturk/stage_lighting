@@ -17199,6 +17199,13 @@ class SceneEngine:
         # Drift-scaled hue offset per light-up exactly like Sparkle. Eligibility changes every frame
         # as the wipe moves, so this is its own small pool rather than Sparkle's fixed-slot one:
         # a slot the front reaches simply stops sparkling.
+        # STRIP SEGMENTS ONLY (2026-09-21 user report: "Split also sparkles the bulbs and I
+        # dont want it to do this"). A sparkle on a bulb paints over the one thing the wipe is
+        # supposed to leave behind there -- the slow comet decay on the primary side and the
+        # SPLIT_SEC_FLOOR->SPLIT_SEC_VALUE revert ramp on the pale side -- so the bulb reads as
+        # twinkling instead of fading. Both pools intersect their eligibility with this set, so
+        # SPLIT_SPARK_FRAC is now a fraction of the STRIP SEGMENT slots, not of the whole stage.
+        spark_slots = {s for d in strip_devs for s in self._cell_slots(d)}
         SPLIT_SPARK_FRAC = 0.30
         SPLIT_SPARK_HUE_BASE, SPLIT_SPARK_HUE_MAX = 0.03, 0.30   # Sparkle's variance range
         spark_lit = {}                 # slot -> (off_at, hue_unit)
@@ -17250,6 +17257,8 @@ class SceneEngine:
                 rv, gv, bv = self._live_color_eased()
                 all_lights = self._split_corner_track(prev=all_lights)
                 dev_track = _devs_of(all_lights)
+                spark_slots = {s for d in dev_track
+                               for s in self._cell_slots(d) if len(self._cell_slots(d)) > 1}
                 n = len(all_lights)
                 period = 2 * n
                 # Do NOT reset bulb_sec here: every slot is currently showing the OLD secondary
@@ -17275,14 +17284,16 @@ class SceneEngine:
             # Sparkle pool over the secondary side (strictly past the anti-aliased edge slot).
             # No sec_written invalidation needed here: the spark branch below clears a slot's
             # entry on every frame it sparkles, so an ended spark always repaints its pale colour.
-            sec_set = {li for j, li in enumerate(all_lights) if j > b_int}
+            sec_set = {li for j, li in enumerate(all_lights)
+                       if j > b_int and li in spark_slots}
             spark_on_s = max(0.05, self.tap.beat_seconds) * self.SPARKLE_ON_BEATS[speed]
             _spark_pool(spark_lit, spark_bag, sec_set, now, spark_on_s)
             # White sparkles over the primary side (strictly before the edge slot, mirroring the
             # pale side's strictly-after). An ended white spark needs no bookkeeping either: the
             # next frame either restates the slot's recipe or repaints its trail.
             _spark_pool(wspark_lit, wspark_bag,
-                        {li for j, li in enumerate(all_lights) if j < b_int},
+                        {li for j, li in enumerate(all_lights)
+                         if j < b_int and li in spark_slots},
                         now, spark_on_s)
             if spark_lit:
                 ph, ps, _ = colorsys.rgb_to_hsv(rv / 255.0, gv / 255.0, bv / 255.0)
