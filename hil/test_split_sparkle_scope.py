@@ -112,6 +112,10 @@ def engine(clock, frames, frame_dt=1.0 / 40.0):
     eng.current = 'split'
     eng._outgoing_gen = -1
     eng._outgoing_deadline = 0.0
+    # No handoff in this fixture, but the scene loops call _end_outgoing_window() when their
+    # rollout finishes -- a stub has to answer for the collaborator it stands in for.
+    eng._outgoing_thread = None
+    eng._outgoing_stop = None
     eng._outgoing_live_color = (255, 0, 0)
     eng._outgoing_drift = 0.0
     eng._gen = 1

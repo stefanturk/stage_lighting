@@ -70,7 +70,9 @@ class _SlotEng(object):
                # 2026-09-20: _set_slot's strip-segment exemption now asks whether the current
                # scene reveals itself (Fireworks' comet). A stub that does not carry it raises
                # AttributeError from inside the real code, so it belongs here.
-               "SELF_REVEAL_SCENES"):
+               # 2026-09-21: the set grew to OWN_REVEAL_SCENES (the authored rollouts --
+               # Checkers, Split, the location scenes -- reveal segments one at a time too).
+               "SELF_REVEAL_SCENES", "OWN_REVEAL_SCENES"):
         locals()[_n] = getattr(sl.SceneEngine, _n)
     del _n
 

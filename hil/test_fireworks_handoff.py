@@ -53,7 +53,7 @@ def main():
           "putting it back would restore the bloom the user rejected")
     check("...so it still has no entry gate", eng.SCENE_ENTRY.get("fireworks") is None)
     src = inspect.getsource(sl.SceneEngine._set_scene_locked)
-    check("the handoff gate asks about both", "SELF_REVEAL_SCENES" in src
+    check("the handoff gate asks about both", "OWN_REVEAL_SCENES" in src
           and "self.SCENE_ENTRY.get(name)" in src)
 
     print("a real Sparkle -> Fireworks switch keeps the old thread alive")
@@ -109,7 +109,9 @@ def main():
     print("the outgoing scene backs off a segment once the comet claims it")
     ssrc = inspect.getsource(sl.SceneEngine._set_slot)
     check("strip segments are no longer exempt under a self-revealing scene",
-          "self.current not in self.SELF_REVEAL_SCENES" in ssrc)
+          "self.current not in self.OWN_REVEAL_SCENES" in ssrc,
+          "the set grew to cover the authored rollouts too (2026-09-21) -- "
+          "OWN_REVEAL_SCENES still contains fireworks")
     check("...and the exemption still stands for every other scene",
           "if seg != 0 and not self._gate_strips_flag" in ssrc,
           "most scenes' strip animation was never meant to wait for the bulb cascade")

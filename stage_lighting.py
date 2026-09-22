@@ -8587,6 +8587,24 @@ class SceneEngine:
     # SCENE_ROLLOUT so the gate-driven scenes' entry style still has exactly one source of truth.
     SCENE_ENTRY = {name: cfg["kind"] for name, cfg in SCENE_ROLLOUT.items()
                    if cfg["kind"] in ("dissolve", "bloom", "converge")}
+    # The other half of SCENE_ROLLOUT: the hand-authored cascades (_checkers_entry, the sched
+    # loop in _split_loop, _location_entry). They reveal the stage slot by slot exactly like a
+    # gate scene does, they just build their own schedule instead of reading _entry_gate -- so
+    # they deserve the same soft handoff. Reported 2026-09-21: "going from fireworks to checkers,
+    # the comets of fireworks pause as soon as the rollout starts". Derived from SCENE_ROLLOUT so
+    # a new location scene is covered automatically.
+    AUTHORED_REVEAL_SCENES = frozenset(
+        name for name, cfg in SCENE_ROLLOUT.items() if cfg["kind"] in ("author", "location"))
+    # Every scene that reveals itself: no _entry_gate, but still a spatial rollout.
+    OWN_REVEAL_SCENES = frozenset(SELF_REVEAL_SCENES) | AUTHORED_REVEAL_SCENES
+    # Ceiling on how long the outgoing scene may stay alive under an authored rollout. An
+    # authored schedule is built INSIDE the scene thread from a randomly chosen track, so it
+    # cannot be computed at switch time. _cascade_plan caps a bulb sweep at CASCADE_BUDGET_MAX
+    # (6.0) beats and _strip_reveal_beats caps a strip's own reveal at STRIP_REVEAL_BUCKETS' last
+    # bucket (5.5) beats, and the two run concurrently -- so no authored rollout outlasts this.
+    # Each entry calls _end_outgoing_window() the moment it finishes, which is what normally
+    # closes the window; this is only the backstop for a rollout that never gets there.
+    AUTHORED_HANDOFF_BEATS = 7.0
     # Live crossfade rollout (soft handoff): switching INTO a SCENE_ENTRY scene keeps the
     # outgoing scene's thread alive so it keeps animating not-yet-revealed slots instead of
     # freezing them; each slot then blends from the outgoing scene's live color to the
@@ -11705,14 +11723,15 @@ class SceneEngine:
         # doesn't opt into combined gating skips BOTH the crossfade-generation arbitration and the
         # reveal-gate check below entirely and always paints — it is never "not yet revealed."
         # Bulb slots (seg == 0), and every slot when gate_strips is on, keep the exact checks below.
-        # A SELF_REVEAL scene is the exception to the exemption: Fireworks' comet IS a reveal
-        # running along the strip, so its segments DO need generation arbitration. Without it
+        # An OWN_REVEAL scene is the exception to the exemption: Fireworks' comet IS a reveal
+        # running along the strip, and Checkers/Split/the location entries reveal strip segments
+        # one at a time too, so their segments DO need generation arbitration. Without it
         # both generations paint every already-wiped segment every frame and the last write of
         # each frame wins, which reads as the comet flickering against the old scene. With it,
         # the outgoing scene backs off a segment the moment the comet claims it and keeps
         # animating only the ones ahead of the head. There is no entry gate to hold the incoming
         # scene up, so the `else` branch below is a no-op for it.
-        if seg != 0 and not self._gate_strips_flag and self.current not in self.SELF_REVEAL_SCENES:
+        if seg != 0 and not self._gate_strips_flag and self.current not in self.OWN_REVEAL_SCENES:
             pass
         # Live crossfade rollout arbitration (see _set_scene_locked / _is_current): while a
         # soft handoff is in progress, the OUTGOING generation and the INCOMING generation
@@ -12595,6 +12614,17 @@ class SceneEngine:
                 sched.append((strip_t * j / len(slots), s))
             total = max(total, strip_t)
         sched.sort(key=lambda e: e[0])
+        # Claim the OFF-zone up front. Its rest-fade below goes out through _set_raw ->
+        # _dispatch_real, whose outgoing-generation back-off only triggers on a slot already in
+        # _reveal_claimed -- and only _set_slot ever puts one there. Without this the outgoing
+        # scene (kept alive on purpose, see OWN_REVEAL_SCENES) would keep repainting the
+        # off-zone and the two would alternate at the send cap: the "flashes a few lights a
+        # weird colour" fight the 2026-09-15 note in _dispatch_real describes. Zone slots are
+        # deliberately NOT claimed here -- those are exactly the ones the old scene is being
+        # kept alive to keep animating until the cascade reaches them.
+        for i in rest_cells:
+            for s_ in self._cell_slots(i):
+                self._reveal_claimed.add(s_)
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             el = time.monotonic() - t0
@@ -12614,6 +12644,8 @@ class SceneEngine:
             self._tls.stop.wait(self._frame_wait_dt())
         if self._tls.stop.is_set() or not self._is_current():
             return False
+        # Zone fully revealed and the off-zone fade is done: release the outgoing scene.
+        self._end_outgoing_window()
         for _, s in sched:                           # settle exactly on the target
             self._set_slot(s, r, g, b)
         for i in rest_cells:
@@ -14197,7 +14229,7 @@ class SceneEngine:
         # already behind — a warm-up episode's own SCENE-T lines showed a 151ms retire-join
         # stall the same night. A plain hard cut costs less right when it matters most; the
         # crossfade only affects how a switch LOOKS, never whether Auto Dim/Auto Scene work.
-        handoff = ((bool(self.SCENE_ENTRY.get(name)) or name in self.SELF_REVEAL_SCENES)
+        handoff = ((bool(self.SCENE_ENTRY.get(name)) or name in self.OWN_REVEAL_SCENES)
                    and not instant and self._n_slots() > 1
                    and self._thread is not None and self._thread.is_alive()
                    and not self.audio_tempo.warmup_active)
@@ -14360,6 +14392,12 @@ class SceneEngine:
                            * self.SPEED_EXPLODE[self.scene_speeds.get(name, 1)])
             self._outgoing_deadline = (time.monotonic()
                                        + self.SELF_REVEAL_HANDOFF_MULT * spread_s)
+        elif handoff and name in self.AUTHORED_REVEAL_SCENES:
+            # Also no entry gate, and no computable schedule either: an authored cascade picks
+            # its track inside the scene thread. AUTHORED_HANDOFF_BEATS is a ceiling the rollout
+            # cannot exceed; the entry calls _end_outgoing_window() when it actually finishes.
+            self._outgoing_deadline = (time.monotonic()
+                                       + self.AUTHORED_HANDOFF_BEATS * self.tap.beat_seconds)
         elif handoff:
             # Root cause found 2026-08-26: OUTGOING_MAX_S (3.0s) could cut the outgoing thread
             # off BEFORE the entry gate's own "until" deadline on a strip-heavy rig — _n_slots()
@@ -16798,6 +16836,10 @@ class SceneEngine:
                 else:
                     self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
             if i >= len(sched):
+                # The board is fully on stage: let the outgoing scene go now rather than at
+                # AUTHORED_HANDOFF_BEATS. Safe from inside a render loop -- it drops the
+                # deadline and wakes the old thread, it never joins.
+                self._end_outgoing_window()
                 return bi
             # Wake for the next reveal, or for the next frame, whichever comes first — the
             # frame cap is what keeps the envelope moving between two distant reveals.
@@ -17247,6 +17289,9 @@ class SceneEngine:
                     if self._tls.stop.is_set():
                         return
             self._set_slot(slot, rv, gv, bv)
+        # The wipe has reached every slot: release the outgoing scene now instead of waiting
+        # out AUTHORED_HANDOFF_BEATS.
+        self._end_outgoing_window()
 
         pos_f = w_total    # continuous WEIGHTED position, starts at full-color (== old step=n)
         prev_cyc = pos_f % period
