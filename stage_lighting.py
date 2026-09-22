@@ -16741,7 +16741,20 @@ class SceneEngine:
         of waiting on its device-index turn in the bulb sweep — matching _location_entry /
         _repaint_or_sweep. Each slot lands directly on its final alternating color (primary or
         faded complement), so no cell is painted twice. Honors hold/preview (_instant skips the
-        waits). Returns False if interrupted."""
+        waits). Returns the beat index the sweep ended on, or None if interrupted.
+
+        The board FLIPS WITH THE BEAT while it rolls out (2026-09-21: "Checkers seems to do a
+        quick flip right after the rollout is complete ... why doesnt it just flip the checkers
+        while it rolls out if needed, and why does it do a flip at the very end, even on slow").
+        It used to paint one FIXED parity for the whole sweep while the beat grid ran on
+        underneath, so the pattern it left behind was stale by however long the rollout took —
+        and the main loop's first frame snapped to the grid's current parity. That snap was the
+        flip. Two things caused it and both are fixed here: each slot now takes its parity from
+        the beat index AT THE MOMENT IT IS REVEALED, and a complement cell lands on its live
+        decay envelope rather than on a flat colour the loop would immediately re-flash.
+
+        The returned beat index is what stops the handover counting as a swap of its own: the
+        caller seeds `phase` with it, so the next swap happens at the next real beat boundary."""
         base_step_beats = self._rollout_step_beats()
         bulb_devs = [d for d in ordered_devs if len(self._cell_slots(d)) <= 1]
         strip_devs = [d for d in ordered_devs if len(self._cell_slots(d)) > 1]
@@ -16753,21 +16766,46 @@ class SceneEngine:
             for j, slot in enumerate(slots):
                 sched.append((strip_t * j / len(slots), slot))
         sched.sort(key=lambda e: e[0])
+        # The scene's OWN swap period, which is what the parity below alternates on — not
+        # `beat_s` above, which paces the reveal itself and is a plain beat.
+        swap_s = self.tap.beat_seconds * self.SPEED_BEATS[self.scene_speeds.get('checkers', 1)]
         t0 = time.monotonic()
-        for off, slot in sched:
+        bi = self._beat_index(swap_s)
+        revealed = []
+        i = 0
+        # A frame loop, not a walk down the schedule. Painting each slot ONCE as it lands is
+        # what left the earlier half of the board on a stale parity: a swap in the middle of a
+        # rollout has to flip the cells that are ALREADY on stage, not just change what the
+        # remaining ones land on. Measured on a Slow rollout with a swap landing halfway: 23 of
+        # 58 slots still flipped at the handover with a paint-once entry. So every revealed
+        # slot is repainted every frame here, exactly as the main loop does — for the second or
+        # two an entry lasts, that is the same cost the scene pays anyway.
+        while True:
             if self._tls.stop.is_set():
-                return False
-            if not self._instant:
-                dt = off - (time.monotonic() - t0)
-                if dt > 0:
-                    self._tls.stop.wait(dt)
-                    if self._tls.stop.is_set():
-                        return False
-            if slot_parity.get(slot, 0) == 0:
-                self._set_slot(slot, r, g, b)
-            else:
-                self._set_slot(slot, *sec)
-        return True
+                return None
+            elapsed = time.monotonic() - t0
+            while i < len(sched) and (self._instant or sched[i][0] <= elapsed):
+                revealed.append(sched[i][1])
+                i += 1
+            bi = self._beat_index(swap_s)
+            # Same grid-anchored swap time the loop uses, so a cell revealed mid-beat shows its
+            # decay part-way down instead of at the top of a fresh one.
+            swap_t = (self.phase_origin - self.beat_latency) + bi * swap_s
+            frac = self._saw_frac(swap_t, swap_s, time.time())
+            for slot in revealed:
+                if slot_parity.get(slot, 0) == (bi % 2):
+                    self._set_slot(slot, r, g, b)
+                else:
+                    self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
+            if i >= len(sched):
+                return bi
+            # Wake for the next reveal, or for the next frame, whichever comes first — the
+            # frame cap is what keeps the envelope moving between two distant reveals.
+            nxt = sched[i][0] - (time.monotonic() - t0)
+            # Floored at 1ms so the loop always moves forward. Without it a next-reveal that is
+            # a float hair away rounds the wait to ~0 and this spins, which a real clock hides
+            # (it advances on its own) and a test clock does not.
+            self._tls.stop.wait(max(0.001, min(nxt, self._frame_wait_dt(swap_s))))
 
     # Chunky segments (2026-09-16). The ropes turned out to carry 42 addressable zones, not the
     # 15 the cloud API reports (see the segment-count note), which left the two DISCRETE scenes
@@ -16880,10 +16918,15 @@ class SceneEngine:
             # Column sweep order in DEVICE space — _checkers_entry expands each device to its
             # slots itself, sweeping a strip's segments within the device's single step.
             ordered_devs = [drow[ci] for ci in cols for drow in dev_rows if ci < len(drow)]
-            if not self._checkers_entry(ordered_devs, slot_parity, r, g, b, sec):
+            entry_bi = self._checkers_entry(ordered_devs, slot_parity, r, g, b, sec)
+            if entry_bi is None:
                 return
-            phase = -1
-            swap_t = time.time()
+            # Hand over ON the beat the rollout ended on, not as a swap of its own: the board
+            # already shows that beat's parity and envelope (see _checkers_entry).
+            phase = entry_bi
+            swap_t = ((self.phase_origin - self.beat_latency)
+                      + entry_bi * self.tap.beat_seconds
+                      * self.SPEED_BEATS[self.scene_speeds.get('checkers', 1)])
             desc_key = None          # what the live recipes encode; see the Lever B block below
             desc_slots = frozenset()  # slots the workers cover; rebuilt on each restate
             while not self._tls.stop.is_set() and self._is_current():
@@ -17017,10 +17060,13 @@ class SceneEngine:
             col_devs = [[i] for i in front]
         col_devs = col_devs[::random.choice([1, -1])]
         ordered_devs = [dev for col in col_devs for dev in col]
-        if not self._checkers_entry(ordered_devs, slot_parity, r, g, b, sec):
+        entry_bi = self._checkers_entry(ordered_devs, slot_parity, r, g, b, sec)
+        if entry_bi is None:
             return
-        phase = -1
-        swap_t = time.time()
+        phase = entry_bi                      # see the multi-row branch
+        swap_t = ((self.phase_origin - self.beat_latency)
+                  + entry_bi * self.tap.beat_seconds
+                  * self.SPEED_BEATS[self.scene_speeds.get('checkers', 1)])
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('checkers', 1)
             beat_s = self.tap.beat_seconds * self.SPEED_BEATS[speed]
