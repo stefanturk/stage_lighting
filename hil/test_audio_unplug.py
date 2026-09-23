@@ -73,6 +73,8 @@ def _worker():
     w._pll = w._snare = None
     w._lag_max_chunks = w._snare_lag_max_chunks = 4
     w._learn_bursts = []
+    w._granule_dev = w._snare_granule_dev = None
+    w._granule_saved, w._snare_granule_saved = {}, {}
     w._heal, w._heal_snare = sl._SilenceHeal(), sl._SilenceHeal()
     w._snare_bins_ext = collections.deque()
     w._snare_level_raw = w._snare_level_t = 0.0

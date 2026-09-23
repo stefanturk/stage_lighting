@@ -2980,6 +2980,50 @@ class _AudioCaptureWorker:
                                   # `shared`) are published once an episode completes
         self._warmup_shed_at_start = 0.0
         self._warmup_last_behind_wall = 0.0
+        # Which input the learned granule above belongs to, and every other input's. The desk
+        # and the aux dongles deliver in very different granules (measured on the Pi 2026-09-23:
+        # desk 0.016s, dongle 0.512s), so a ceiling learned on one is wrong for the other — see
+        # _swap_granule.
+        self._granule_dev = None
+        self._granule_saved = {}
+        self._snare_granule_dev = None
+        self._snare_granule_saved = {}
+
+    @staticmethod
+    def _granule_key(device):
+        """The input a learned granule belongs to: the dongle's /dev/dsp path, or "desk" for the
+        Ui24 (whose consumer objects are rebuilt on every reopen, so the object is no key)."""
+        return device if isinstance(device, str) else "desk"
+
+    def _swap_granule(self, device, snare=False):
+        """Point the learned backlog ceiling at `device`'s own, before its capture loop reads it.
+
+        The granule is learned once per INPUT, not once per process. "Once per process" was right
+        while the rig only ever had one kind of input, and it is what stops the ~60s self-heal
+        reopen from resetting the learning (see _capture_loop). But hot-swapping desk -> aux
+        (2026-09-23) kept the desk's 0.19s ceiling on a dongle that delivers 0.51s at a time, so
+        every burst was cut to 0.19s and 0.32s thrown away — 0.64s of every second, on both
+        streams, for as long as aux ran. A reopen of the SAME input keeps its values, so the
+        self-heal case is unchanged; a different input restores its own, or learns fresh
+        (learning drops nothing).
+
+        The first input ever seen adopts whatever is already set, so a caller that pre-seeds the
+        ceiling (the hil tests do) is not overridden."""
+        key = self._granule_key(device)
+        if snare:
+            if self._snare_granule_dev is None:
+                self._snare_granule_dev = key
+            elif key != self._snare_granule_dev:
+                self._snare_granule_saved[self._snare_granule_dev] = self._snare_lag_max_chunks
+                self._snare_lag_max_chunks = self._snare_granule_saved.get(key)
+                self._snare_granule_dev = key
+            return
+        if self._granule_dev is None:
+            self._granule_dev = key
+        elif key != self._granule_dev:
+            self._granule_saved[self._granule_dev] = (self._lag_max_chunks, self._learn_bursts)
+            self._lag_max_chunks, self._learn_bursts = self._granule_saved.get(key, (None, []))
+            self._granule_dev = key
 
     def run_forever(self):
         """Child-process entry point (see _audio_capture_entry): starts the kick-capture,
@@ -3561,6 +3605,7 @@ class _AudioCaptureWorker:
             chunk_s = AUDIO_CAPTURE_CHUNK / capture_rate
             drain_max_chunks = max(2, int(AUDIO_CAPTURE_DRAIN_MAX_S / chunk_s))
             learn_cap = max(2, int(AUDIO_CAPTURE_LEARN_MAX_S / chunk_s))
+            self._swap_granule(device, snare=True)
             lag_max_chunks = self._snare_lag_max_chunks
             learn_iters = 0 if lag_max_chunks else AUDIO_CAPTURE_LEARN_ITERS
             learn_bursts = []
@@ -3853,8 +3898,10 @@ class _AudioCaptureWorker:
             # each time meant the counter reset every ~60s while the loop needed longer than that
             # to finish, so on an idle rig the granule was never learned at all and nothing was
             # ever dropped. The fragment is a property of the dongle and the driver; it does not
-            # change when the file descriptor does.
+            # change when the file descriptor does. It DOES change when the input does (desk vs
+            # aux dongle) — _swap_granule keeps one learned ceiling per input.
             learn_cap = max(2, int(AUDIO_CAPTURE_LEARN_MAX_S / chunk_s))
+            self._swap_granule(device)
             lag_max_chunks = self._lag_max_chunks
             # self._learn_bursts (not a fresh list) so a reopen mid-measurement resumes instead
             # of restarting — see its declaration in __init__ for why this matters under load.
