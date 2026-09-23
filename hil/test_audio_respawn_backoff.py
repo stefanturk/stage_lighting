@@ -69,8 +69,8 @@ def main():
         print("  %-3s %-54s %s" % ("ok" if ok else "FAIL", name, detail))
 
     spawned = []
-    real_process, real_crash = sl.multiprocessing.Process, sl._crash_log
-    sl.multiprocessing.Process = lambda *a, **k: spawned.append(1) or _Proc()
+    real_process, real_crash = sl._AUDIO_MP.Process, sl._crash_log
+    sl._AUDIO_MP.Process = lambda *a, **k: spawned.append(1) or _Proc()
     sl._crash_log = lambda *a, **k: None
     try:
         print("the zombie")
@@ -154,7 +154,7 @@ def main():
         check("a child we killed on purpose is not relaunched", not spawned,
               "execv/SIGTERM path — see terminate_child")
     finally:
-        sl.multiprocessing.Process = real_process
+        sl._AUDIO_MP.Process = real_process
         sl._crash_log = real_crash
 
     print("PASS" if all(results) else "FAIL")

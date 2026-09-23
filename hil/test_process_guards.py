@@ -137,12 +137,12 @@ def _audio_watchdog_case(shutting_down):
     else:
         det._proc.alive = False    # child died on its own (OOM) — must be relaunched
     relaunched = []
-    real_process = sl.multiprocessing.Process
-    sl.multiprocessing.Process = lambda *a, **k: relaunched.append(1) or _FakeProc()
+    real_process = sl._AUDIO_MP.Process
+    sl._AUDIO_MP.Process = lambda *a, **k: relaunched.append(1) or _FakeProc()
     try:
         det._watchdog()
     finally:
-        sl.multiprocessing.Process = real_process
+        sl._AUDIO_MP.Process = real_process
     return bool(relaunched)
 
 

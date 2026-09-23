@@ -2295,6 +2295,17 @@ class _SilenceHeal:
         return self._quiet_for
 
 
+# The audio capture child is SPAWNED (a fresh interpreter), never forked -- on every platform, not
+# just macOS where spawn is already the default. A forked child inherits every fd the parent has
+# open at that instant, and the watchdog relaunches it mid-show, when discover_govee's UDP 4002
+# probe socket is open ~2/3 of the time. That socket is SO_REUSEPORT, so the kernel then split
+# strip replies between the parent and the child's never-read copy: about half the answers
+# vanished, strips "missed 3 probes", and the strip watchdog re-armed (and visibly blinked) them
+# ~3 times a minute until the next restart. Seen live on the Pi 2026-09-23 after a USB unplug
+# crashed the child. Spawn costs ~0.2s and ~23MB on the Pi for the fresh import, per relaunch.
+_AUDIO_MP = multiprocessing.get_context("spawn")
+
+
 class AudioTempoDetector:
     """Main-process handle for the audio capture subsystem, which runs in its own OS process
     (see _audio_capture_entry/_AudioCaptureWorker below) instead of a thread — this is what gets
@@ -2328,8 +2339,10 @@ class AudioTempoDetector:
         self.shared.sound_floor = AUDIO_SOUND_FLOOR
         self.shared.snare_period = 1
         self.shared.snare_contrast = 1.0
-        self.cmd_q = multiprocessing.Queue()
-        self.diag_q = multiprocessing.Queue()
+        # Queues come from the SPAWN context the child is launched with (see _AUDIO_MP): a
+        # fork-context SemLock handed to a spawned child raises at start().
+        self.cmd_q = _AUDIO_MP.Queue()
+        self.diag_q = _AUDIO_MP.Queue()
         self._proc = None
         self._last_confirm_count = 0   # edge tracker for the confirmed-bpm poll, see poll()
         self._last_restart_attempt = 0.0   # watchdog cooldown, see poll()
@@ -2641,7 +2654,7 @@ class AudioTempoDetector:
         """Multichannel desk config for the capture child, read HERE in the parent.
 
         Read in the parent and passed explicitly rather than letting the child read settings.json
-        itself: the child is SPAWNED on macOS (not forked), so it re-imports this module from
+        itself: the child is SPAWNED (see _AUDIO_MP), not forked, so it re-imports this module from
         scratch, and two processes racing the same file for startup config is a bug waiting for a
         deploy to expose it. Used by both spawn sites -- start() and the watchdog's relaunch --
         so a relaunched child can never come back with different config from the one it replaced.
@@ -2666,7 +2679,7 @@ class AudioTempoDetector:
         # chronic OOM-killer pattern. Assigning only after .start() means _watchdog() only ever
         # observes self._proc as None (not yet started) or already-alive (fully started) — never
         # the in-between state that fooled it.
-        proc = multiprocessing.Process(
+        proc = _AUDIO_MP.Process(
             target=_audio_capture_entry,
             args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device,
                   self._ui24_settings()),
@@ -2821,7 +2834,7 @@ class AudioTempoDetector:
         _tm_event("AUDIO-RESTART",
                   f"capture child died (exit {self._proc.exitcode}) — relaunched", sev=3, gap=0)
         # Same start()-before-assign ordering as start() above, for the same reason.
-        proc = multiprocessing.Process(
+        proc = _AUDIO_MP.Process(
             target=_audio_capture_entry,
             args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device,
                   self._ui24_settings()),
@@ -2923,6 +2936,11 @@ class _AudioCaptureWorker:
         self._ui24 = None
         self._ui24_next_try = 0.0       # monotonic cooldown; replaces a one-shot latch that never
                                         # retried a failed open again for the life of the process
+        # Both capture threads (kick and snare) call _ui24_source(), and the command thread
+        # tears the source down on a beat-channel repoint. Unlocked, a desk unplug made BOTH
+        # capture threads see feeds_closed and close the same Ui24Source at once -> PortAudio
+        # "double free or corruption", exit -6 (Pi, 2026-09-23). One owner of the teardown.
+        self._ui24_lock = threading.RLock()
         self._ui24_error_since = None   # monotonic time the live source started erroring, so a dead
                                         # stream (desk unplugged) gets rebuilt rather than handed
                                         # back broken forever. See _ui24_source.
@@ -3077,16 +3095,17 @@ class _AudioCaptureWorker:
             return
         self.ui24_cfg = dict(self.ui24_cfg, beat_channels=chans)
         _diag_record("AUDIO-HEAL", "beat channels -> %s, rebuilding source" % (chans,))
-        src = self._ui24
-        if src is None:
-            return          # nothing open yet; the next open picks up the new config anyway
-        try:
-            src.close()
-        except Exception:
-            pass
-        self._ui24 = None
-        self._ui24_error_since = None
-        self._ui24_next_try = 0.0
+        with self._ui24_lock:
+            src = self._ui24
+            if src is None:
+                return      # nothing open yet; the next open picks up the new config anyway
+            try:
+                src.close()
+            except Exception:
+                pass
+            self._ui24 = None
+            self._ui24_error_since = None
+            self._ui24_next_try = 0.0
 
     def hint_from_tap(self, bpm, t):
         """A manual TAP while the listener is running: hand it to the PLL as an authoritative
@@ -3178,7 +3197,14 @@ class _AudioCaptureWorker:
         the cable does nothing -- that handle is still bound to a device index that is gone. Once
         .error has stayed set for AUDIO_UI24_DEAD_S the source is closed and reopened from
         scratch. The delay is what separates an unplug from a hiccup; Ui24Source._run clears
-        .error on any successful block, so a hiccup never reaches this branch."""
+        .error on any successful block, so a hiccup never reaches this branch.
+
+        Serialised on _ui24_lock: the second capture thread to arrive after an unplug must find
+        the source already rebuilt (or None), never close the one the first thread is closing."""
+        with self._ui24_lock:
+            return self._ui24_source_locked()
+
+    def _ui24_source_locked(self):
         now = time.monotonic()
         if self._ui24 is not None:
             # A closed beat feed is terminal and gets no grace period: unlike a read error, a

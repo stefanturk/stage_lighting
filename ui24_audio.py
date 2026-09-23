@@ -446,6 +446,8 @@ class Ui24Source:
         self._toms_taps = None
         self._aa2_taps = None
         self._lock = threading.Lock()   # guards self.mic_slots against a live re-config
+        self._close_lock = threading.Lock()
+        self._closed = False
 
     def set_mic_slots(self, slots):
         """Live re-point of channel/threshold, applied without reopening the stream.
@@ -505,6 +507,13 @@ class Ui24Source:
         return any(c is not None and c.closed for c in (self.kick, self.snare))
 
     def close(self):
+        """Idempotent: the first caller tears down, every later one returns. Two capture threads
+        closing the same source at once freed PortAudio's stream twice -- "double free or
+        corruption", a glibc abort that killed the whole capture child on a desk unplug."""
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)

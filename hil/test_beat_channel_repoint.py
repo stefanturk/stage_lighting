@@ -18,6 +18,7 @@ No hardware needed.
 """
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import stage_lighting as sl                                        # noqa: E402
@@ -41,6 +42,7 @@ class _Src(object):
 
 def _worker(beat=(25, 26)):
     w = sl._AudioCaptureWorker.__new__(sl._AudioCaptureWorker)
+    w._ui24_lock = threading.RLock()   # set by __init__, bypassed here
     w.ui24_cfg = {"enabled": True, "beat_channels": list(beat)}
     w._ui24 = _Src()
     w._ui24_next_try = 1e9        # deliberately far in the future: a rebuild must reset this,

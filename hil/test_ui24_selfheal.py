@@ -19,6 +19,7 @@ No hardware needed.
 """
 import os
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -74,6 +75,7 @@ def _detector(opens_ok=True):
     """A bare _AudioCaptureWorker with just the fields _ui24_source() reads, and ui24_audio's
     open_source stubbed so no hardware is touched."""
     d = sl._AudioCaptureWorker.__new__(sl._AudioCaptureWorker)
+    d._ui24_lock = threading.RLock()   # set by __init__, bypassed here
     d._ui24 = None
     d._ui24_next_try = 0.0
     d._ui24_error_since = None

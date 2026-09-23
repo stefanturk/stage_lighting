@@ -61,6 +61,7 @@ def _worker():
     process. Every attribute below is one the loops read; none of the logic under test is
     replaced."""
     w = sl._AudioCaptureWorker.__new__(sl._AudioCaptureWorker)
+    w._ui24_lock = threading.RLock()   # set by __init__, bypassed here
     w._enabled = True
     w.shared = sl._AudioShared()
     w.ui24_cfg = {}
@@ -192,7 +193,7 @@ def main():
           w.shared.channel_count == 0
           and not any(w.shared.channel_levels[i] for i in range(6))
           and not any(w.shared.mic_env[i] or w.shared.mic_live_raw[i] for i in range(8)))
-    src = inspect.getsource(sl._AudioCaptureWorker._ui24_source)
+    src = inspect.getsource(sl._AudioCaptureWorker._ui24_source_locked)
     check("both desk teardown paths blank them — a rebuild and a closed feed alike",
           src.count("self._zero_desk_levels()") == 2,
           "found %d call sites" % src.count("self._zero_desk_levels()"))

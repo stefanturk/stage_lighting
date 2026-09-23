@@ -53,6 +53,7 @@ def _worker():
     """A bare _AudioCaptureWorker, as hil/test_audio_unplug.py builds one. See there for why
     every attribute below is present."""
     w = sl._AudioCaptureWorker.__new__(sl._AudioCaptureWorker)
+    w._ui24_lock = threading.RLock()   # set by __init__, bypassed here
     w._enabled = True
     w.shared = sl._AudioShared()
     w.shared.sound_floor = sl.AUDIO_SOUND_FLOOR

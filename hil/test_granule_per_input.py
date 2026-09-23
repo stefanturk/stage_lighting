@@ -23,6 +23,7 @@ What this file pins:
 import inspect
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import stage_lighting as sl                                        # noqa: E402
@@ -38,6 +39,7 @@ def check(label, ok, detail=""):
 
 def _worker():
     w = sl._AudioCaptureWorker.__new__(sl._AudioCaptureWorker)
+    w._ui24_lock = threading.RLock()   # set by __init__, bypassed here
     w._lag_max_chunks = w._snare_lag_max_chunks = None
     w._learn_bursts = []
     w._granule_dev = w._snare_granule_dev = None
