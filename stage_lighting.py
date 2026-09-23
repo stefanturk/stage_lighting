@@ -4830,6 +4830,16 @@ class VirtualDriver:
             self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
             self._resting = [False] * n
 
+    def set_length(self, n):
+        """Grow or shrink to n lights, KEEPING the ones that stay. resize() blanks every light,
+        which is right for a new map but wrong for the air load test adding fake strips to a
+        running rig: the real lights would flash off for a frame."""
+        with self._lock:
+            k = min(n, len(self._lights))
+            self._lights = self._lights[:k] + [{"r": 0, "g": 0, "b": 0, "on": False}
+                                               for _ in range(n - k)]
+            self._resting = (self._resting[:k] + [False] * n)[:n]
+
     def state(self):
         with self._lock:
             if self.pulse_blend == 1.0:
@@ -6555,6 +6565,10 @@ def _metrics_payload(since=0, events_only=False, engine=None):
             out["health"] = engine.health_summary()
         except Exception as e:
             out["health"] = {"error": repr(e)}
+        try:
+            out["air"] = engine.air_status()
+        except Exception as e:
+            out["air"] = {"error": repr(e)}
     if not events_only and _TM is not None:
         out.update(_TM.snapshot(since))
     return out
@@ -7740,6 +7754,9 @@ def _write_settings_durably(data):
 
 def save_settings(light_map):
     """Persist light_map to disk, preserving other settings keys."""
+    # The air load test appends fake strips to the live map; they are session-only and always
+    # the tail, so dropping them leaves the real map's indices exactly as they are.
+    light_map = [ip for ip in light_map if ip is None or ip not in sw._AIR_IPS]
     def _write():
         try:
             with _settings_write_lock:
@@ -9430,6 +9447,11 @@ class SceneEngine:
         # anything. _sim_devices means "fake devices, real drivers": everything still runs,
         # only the final sendto is diverted. See sim_devices().
         self._sim_devices = False
+        # Air load test: the index where its fake strips start, i.e. the real rig's device count.
+        # None whenever the test is not running. See air_test_start.
+        self._air_tail_start = None
+        self._air = None               # the running test's bookkeeping; see air_catch_report
+        self._air_lock = threading.RLock()
         self._health_started = False   # guards start_health_monitor() (idempotent)
         self.signal_ema = {}           # mac_lower -> smoothed SNR (dB margin); see signal monitor
         self._cached_uplink = None     # read_uplink_signal(), refreshed by _signal_monitor
@@ -10039,6 +10061,16 @@ class SceneEngine:
     def _n(self):
         return len(self.virtual._lights)
 
+    def _n_geom(self):
+        """The device count the stage GEOMETRY is laid out from — rows, columns, the front/back
+        split, the stage extents. Equal to _n() except during the air load test, whose fake strips
+        are appended to the map (see air_test_start): counting them here would widen the
+        grid and move every REAL light to a different cell for the length of the test. Stopping
+        at the real count keeps the real stage cell-for-cell identical and parks the fakes past
+        its last row, where slot-based scenes still render them."""
+        t = getattr(self, "_air_tail_start", None)   # geometry can run before __init__ sets it
+        return t if t is not None else self._n()
+
     FPS_MIN, FPS_MAX = 6.0, 40.0
     # How often each strip is handed a whole-strip razer frame. Separate from target_fps, which
     # paces the SCENE loop: the motion slew interpolates between scene frames, so the scene rate
@@ -10226,7 +10258,7 @@ class SceneEngine:
         persisted row_layout (not a light-count guess) so a 1×8 reads as a single row — left/right/
         center run along the one row and there is no bogus front/back split. False for 3–4 rows
         (those take the _multi_row grid paths)."""
-        return self.row_layout == 2 and self._n() >= 2
+        return self.row_layout == 2 and self._n_geom() >= 2
 
     # ── (row, col) grid model (R ≥ 3) ───────────────────────────────────────────
     # R ≤ 2 keeps the historical n//2 front/back split untouched — the byte-for-byte safety
@@ -10235,7 +10267,7 @@ class SceneEngine:
 
     def _multi_row(self):
         """3- or 4-row stage → use the generalized grid paths."""
-        return self.row_layout >= 3 and self._n() >= 3
+        return self.row_layout >= 3 and self._n_geom() >= 3
 
     def _row_slots(self):
         """Named row slots present, ordered back → front (see SLOT_*). 3-row is 4-row with one
@@ -10259,7 +10291,7 @@ class SceneEngine:
         fits, ceil(n / R). This keeps an intentionally-wide grid (4×25 with trailing nulls) while
         never collapsing a grown rig down to a sliver."""
         R = max(1, self.row_layout)
-        need = -(-self._n() // R)   # ceil(n / R) — min cols to fit all lights
+        need = -(-self._n_geom() // R)   # ceil(n / R) — min cols to fit all lights
         if self.grid_cols and self.grid_cols >= need:
             return self.grid_cols
         return max(1, need)
@@ -10267,7 +10299,7 @@ class SceneEngine:
     def _rows(self):
         """Active rows as lists of global light indices, back → front, row-major by column. R ≤ 2
         reproduces the historical split exactly (back = [0, n//2), front = [n//2, n))."""
-        n = self._n()
+        n = self._n_geom()
         if not self._multi_row():
             if not self._two_rows():
                 return [list(range(n))]
@@ -10301,7 +10333,8 @@ class SceneEngine:
         indices = set()
         if whitelist:
             for i, ip in enumerate(self.light_map):
-                if ip is not None and _last_scan_devices.get(ip, "") not in whitelist:
+                if (ip is not None and ip not in sw._AIR_IPS
+                        and _last_scan_devices.get(ip, "") not in whitelist):
                     indices.add(i)
         self._disabled_sku_indices = indices
         self._disabled_sku_ips = {self.light_map[i] for i in indices}
@@ -10391,7 +10424,7 @@ class SceneEngine:
         # and a simulated rig must never write its fake 10.99.0.x map into settings.json.
         if (known_skus != saved_skus or known_id_skus != saved_id_skus) \
                 and not getattr(self, "_sim_devices", False) \
-                and not (sw._SIM_IPS & set(known_skus)):
+                and not ((sw._SIM_IPS | sw._AIR_IPS) & set(known_skus)):
             save_settings_keys(ip_skus=known_skus, id_skus=known_id_skus)
         # Kept to spot a strip whose segment COUNT changed under it (below) — a strip that is
         # still a strip, so `promoted` will never see it.
@@ -10546,9 +10579,10 @@ class SceneEngine:
         desc_live = self._desc_live
         with self._strip_lock:
             bufs = {ip: list(buf) for ip, buf in self._strip_buf.items()}
+        n_real = self._n_geom()     # not the air load test's fakes — see /state "lights"
         for dev in self._strip_indices:
             ip = self.light_map[dev] if dev < len(self.light_map) else None
-            if ip is None or self._seg_counts.get(dev, 1) <= 1:
+            if ip is None or dev >= n_real or self._seg_counts.get(dev, 1) <= 1:
                 continue
             placement = self._seg_placements.get(ip)
             if placement and _last_scan_devices.get(ip, "") in self._per_segment_skus:
@@ -10908,7 +10942,7 @@ class SceneEngine:
         """(min_x, min_y, max_x, max_y) from device cells only — ignores strip segment extensions.
         Used so geometry that should reflect the real stage size (explosion center, etc.) isn't
         skewed by a strip that extends far off to one side."""
-        pts = [self._cell(i) for i in range(self._n())
+        pts = [self._cell(i) for i in range(self._n_geom())
                if self.light_map and i < len(self.light_map) and self.light_map[i] is not None]
         if not pts:
             return 0, 0, 0, 0
@@ -11284,6 +11318,10 @@ class SceneEngine:
             # fake 10.99 addresses. Carried in the config instead of relying on launch timing.
             "sim_wire": sw._SIM_WIRE,
             "sim_ips": sorted(sw._SIM_IPS),
+            # The air load test's redirect rides in the SAME message as "ips" above, so a worker
+            # can never hold a fake strip's slot without also knowing where its packets go.
+            "air_ips": sorted(sw._AIR_IPS),
+            "air_catcher": list(sw._AIR_CATCHER) if sw._AIR_CATCHER else None,
             # The wire rate. Workers own the wire whenever they are running, so the knob has to
             # reach them or it would silently do nothing on the router (which runs 2 workers)
             # while appearing to work on a workers-off machine.
@@ -11910,6 +11948,8 @@ class SceneEngine:
                     misses.clear()
                     continue
                 armed = self._armed_strip_ips()   # worker-aware — see _armed_strip_ips
+                # The air test's fakes cannot answer a probe; asking would re-arm them forever.
+                armed = [ip for ip in armed if ip not in sw._AIR_IPS]
                 if not armed:
                     misses.clear()
                     continue
@@ -12567,7 +12607,7 @@ class SceneEngine:
             row, col = divmod(i, C)
             return (col, row)
         if self._two_rows():
-            half = self._n() // 2
+            half = self._n_geom() // 2
             return (i, 0) if i < half else (i - half, 1)
         return (i, 0)
 
@@ -12576,7 +12616,7 @@ class SceneEngine:
         the true C×R grid; R==2 the historical back/front split (2 rows); R==1 a single row. Used to
         place the strip's POSITIONAL arrow (see _strip_arrow)."""
         R = max(1, self.row_layout)
-        n = self._n()
+        n = self._n_geom()
         if self._multi_row():
             C = self._cols()
             row, col = divmod(idx, C)
@@ -12675,7 +12715,7 @@ class SceneEngine:
 
     def _front(self):
         if not self._multi_row():
-            n = self._n()
+            n = self._n_geom()
             return list(range(n)) if not self._two_rows() else list(range(n // 2, n))
         out = []
         for row in self._rows_for(FRONT_SIDE_SLOTS):
@@ -12684,7 +12724,7 @@ class SceneEngine:
 
     def _back(self):
         if not self._multi_row():
-            n = self._n()
+            n = self._n_geom()
             return [] if not self._two_rows() else list(range(0, n // 2))
         out = []
         for row in self._rows_for(BACK_SIDE_SLOTS):
@@ -12785,7 +12825,7 @@ class SceneEngine:
 
     def _circle(self):
         if not self._multi_row():
-            n = self._n()
+            n = self._n_geom()
             front = list(range(n // 2, n))
             back = list(range(n // 2 - 1, -1, -1))
             return front + back
@@ -20217,6 +20257,8 @@ class SceneEngine:
     def start_mapping(self):
         if self._mapping_active or self._mapping_scanning:
             return  # already in progress — ignore double-tap
+        if getattr(self, "_air", None) is not None:
+            self.air_test_stop("Map opened")   # a Map must never see, place or save a fake strip
         # Re-read sku_per_segment/sku_segments fresh off disk before this session's
         # discovery/grid-sizing uses them — cancel_mapping/rescan_mapping/_finish_mapping/
         # simulate_mapping all already do this, but start_mapping (the "hold Map" long-press) never
@@ -20871,6 +20913,8 @@ class SceneEngine:
             return          # nothing mapped yet — that is a job for full Map, not Remap
         if self._mapping_touched_lights:
             return          # a full Map is already mid-placement; refuse rather than half-unwind it
+        if getattr(self, "_air", None) is not None:
+            self.air_test_stop("Remap opened")
         # Take over the map session's scan rather than starting a second one and making the
         # operator wait twice. Holding Map scans and never touches a light — that is exactly what
         # _mapping_touched_lights records — so the session can be dropped for free. cancel_mapping()
@@ -21183,7 +21227,8 @@ class SceneEngine:
                 if (not self.light_map or self._simulated or self._mapping_active
                         or self._sim_devices):
                     continue
-                mapped = [ip for ip in self.light_map if ip is not None]
+                mapped = [ip for ip in self.light_map
+                          if ip is not None and ip not in sw._AIR_IPS]
                 found_set = discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False,
                                            none_on_skip=True)
                 if found_set is None:
@@ -21269,7 +21314,7 @@ class SceneEngine:
                 # the warning. A successful probe clears it immediately.
                 confirmed = set()
                 for i, ip in enumerate(self.light_map):
-                    if ip is None:
+                    if ip is None or ip in sw._AIR_IPS:
                         continue
                     # A strip the 1.5s watchdog heard from seconds ago is answering, whatever
                     # this 30s sweep just failed to hear. Same probe, same device, 20x the
@@ -21724,6 +21769,7 @@ class SceneEngine:
 
         Addresses come from 10.99.0.x: RFC1918, off the router's own subnet, so a stray packet
         can never reach somebody's real bulb."""
+        self.air_test_stop("full simulation started")
         groups = []
         for part in str(spec).split(","):
             part = part.strip()
@@ -21777,6 +21823,7 @@ class SceneEngine:
     def sim_off(self):
         """Drop the simulated rig. Does not attempt to re-adopt real lights — the startup
         retry loop does that on its own once _sim_devices is clear."""
+        self.air_test_stop("simulation off")
         sw.sim_set(None, ())
         self._sim_devices = False
         self.light_map = []
@@ -21784,6 +21831,284 @@ class SceneEngine:
         self._resolve_seg_counts()
         _tm_event("SIM", "simulation off", sev=1, gap=0)
         return {"devices": 0}
+
+    # ── Air load test ────────────────────────────────────────────────────────────
+    # "How does the real rig cope with N more strips?" — asked of the Pi's CPU AND of the wifi.
+    # Fake strips are appended to the running map and driven exactly like real ones (render,
+    # slew, packet build, the workers, the 40Hz wire), and their packets really cross the air:
+    # to ONE catcher machine on the wifi (a laptop running hil/air_load.py), never to a light.
+    # The real lights keep their map, their cells, their driver state and their normal traffic.
+    # The catcher reports what it received (air_catch_report), so the Health panel can say how
+    # much of the extra traffic the air lost alongside how the real lights fared.
+    AIR_MAX_STRIPS = 64
+    AIR_IP_FMT = "10.98.0.%d"      # not --sim's 10.99.0.x, so the two can run together
+    AIR_LOSS_WARN_PCT = 2.0        # one window at or over this is worth a Health line
+    AIR_LOSS_WARN_GAP_S = 60.0
+
+    def _air_tx_total(self):
+        """Packets sent to the catcher so far, in-process path plus every worker."""
+        total = float(sw._AIR_TX)
+        bus = self._strip_bus
+        if bus is not None:
+            st = bus.stats
+            for wid in range(self._strip_worker_n):
+                total += st[wid * _STRIP_STAT_N + 6]
+        return total
+
+    def air_test_start(self, strips, catcher, segments=15, deadman_s=30.0):
+        """Add `strips` fake strips of `segments` each on top of the running rig, their traffic
+        sent to `catcher` = (ip, port). Calling it again while running changes the count (the
+        laptop's --ramp) without ending the test. Session-only: nothing reaches settings.json."""
+        strips = int(strips)
+        segments = int(segments)
+        if not 1 <= strips <= self.AIR_MAX_STRIPS:
+            raise ValueError("strips must be 1..%d" % self.AIR_MAX_STRIPS)
+        if not 1 <= segments <= STRIP_MAX_SEGS:
+            raise ValueError("segments must be 1..%d" % STRIP_MAX_SEGS)
+        try:
+            catcher = (str(catcher[0]), int(catcher[1]))
+            socket.inet_aton(catcher[0])
+        except (TypeError, ValueError, IndexError, OSError):
+            raise ValueError("catcher must be [ip, port]")
+        if self._simulated or self.real is None:
+            raise ValueError("air test needs a running rig (this one has no light driver)")
+        if self._mapping_active:
+            raise ValueError("air test refused while Map is open")
+        with self._air_lock:
+            prev = self._air
+            real_map = (self.light_map[:self._air_tail_start] if prev is not None
+                        else self.light_map)
+            if not any(ip for ip in real_map):
+                raise ValueError("air test needs a mapped rig")
+            if segments == 15:
+                sku = "H618F"          # the rig's real 15-segment strip, already in SKU_SEGMENTS
+            else:
+                sku = "SIM%d" % segments
+                SKU_SEGMENTS[sku] = segments
+            ips = [self.AIR_IP_FMT % (k + 1) for k in range(strips)]
+
+            def _attach():
+                if prev is not None:
+                    self._air_unmap()
+                base = len(self.light_map)
+                for ip in ips:
+                    _last_scan_devices[ip] = sku
+                    _last_scan_ids[ip] = "air-" + ip
+                # Redirect first: from here nothing addressed to 10.98.0.x can leave for real.
+                sw.air_set(ips, catcher)
+                self._air_tail_start = base        # before the map grows — see _n_geom
+                if self.real is not None:
+                    with self.real._lock:
+                        self.real.strip_ips = frozenset(set(self.real.strip_ips) | set(ips))
+                        self.real._ips = list(self.real._ips) + ips
+                    # The unheard-gate holds the scene off any light it has never heard
+                    # answer; a fake never answers, so it is let through by fiat.
+                    self.real.heard_ips = frozenset(set(self.real.heard_ips) | set(ips))
+                self.light_map = list(self.light_map) + ips
+                self.virtual.set_length(base + len(ips))
+                self._resolve_seg_counts()
+                self._strip_cfg_dirty = True
+
+            now = time.monotonic()
+            if prev is None:
+                # Recorded BEFORE the map changes, so that if the change fails half way there is
+                # always a record of what to take back off — never fakes on the map with no
+                # test to stop.
+                self._air = {"ips": ips, "catcher": catcher, "segments": segments,
+                             "t0": now, "t_report": now, "deadman_s": float(deadman_s),
+                             "tx_base": 0.0, "rx_base": None, "tx_last": 0.0, "rx_last": 0,
+                             "tx_sum": 0.0, "rx_sum": 0.0, "worst_pct": 0.0,
+                             "last_pct": None, "warn_t": None}
+            else:
+                prev["ips_old"] = prev["ips"]
+            try:
+                self._air_relayout(_attach)
+            except Exception:
+                # Put the real rig back whatever state the attach reached: the real map is
+                # always the prefix, so truncating to it is safe from any point.
+                a = self._air
+                a["ips_old"] = sorted(set(ips) | set(a.get("ips_old") or a["ips"]))
+                if self._air_tail_start is not None:
+                    try:
+                        self._air_relayout(self._air_unmap)
+                    except Exception as e:
+                        _crash_log("air test rollback failed: %r" % (e,))
+                sw.air_set((), None)
+                self._air = None
+                raise
+            finally:
+                if self._air is not None:
+                    self._air.pop("ips_old", None)
+            tx0 = self._air_tx_total()
+            if prev is None:
+                self._air.update({"tx_base": tx0, "tx_last": tx0})
+                _tm_event("SIM", "air test started: %d fake strips (%d segments) → %s"
+                          % (strips, strips * segments, catcher[0]), sev=1, gap=0)
+            else:
+                prev.update({"ips": ips, "catcher": catcher, "segments": segments,
+                             "t_report": now, "deadman_s": float(deadman_s)})
+                _tm_event("SIM", "air test: now %d fake strips (%d segments)"
+                          % (strips, strips * segments), sev=1, gap=0)
+            print("[Air] %d fake strip(s) x %d segments -> %s:%d"
+                  % (strips, segments, catcher[0], catcher[1]))
+            self._air_deadman_start()
+            return self.air_status()
+
+    def _air_relayout(self, mutate):
+        """Run `mutate` (which grows or shrinks the map) with no scene painting, then start the
+        same scene again. A running scene only picks up the slot table when it starts, so
+        without the restart the fakes would never be painted; and a scene still holding slot
+        numbers for strips that were just removed would index past the end and crash. The
+        restart is one visible re-entry of the current scene on the real lights, at the start,
+        end and each re-size of a test — never during it."""
+        with self._scene_lock:
+            self._kill()
+            self._gen += 1        # anything the stopped thread still writes is now stale
+            try:
+                mutate()
+            finally:
+                if self.current:
+                    self._set_scene_locked(self.current, instant=True, reason="air-test")
+
+    def _air_unmap(self):
+        """Take the fake strips back off the map. Caller holds _air_lock and runs this inside
+        _air_relayout. The real rig's entries are the prefix [0, _air_tail_start) and are kept
+        exactly as they are now — including any address the reconnect path moved meanwhile."""
+        base = self._air_tail_start
+        a = self._air
+        if base is None or a is None:
+            return
+        ips = set(a.get("ips_old") or a["ips"])
+        self.light_map = [ip for ip in self.light_map[:base]]
+        if self.real is not None:
+            with self.real._lock:
+                self.real._ips = list(self.real._ips[:base])
+                self.real.strip_ips = frozenset(set(self.real.strip_ips) - ips)
+                for d in (self.real._last, self.real._last_t, self.real._last_true,
+                          self.real._resting):
+                    for ip in ips:
+                        d.pop(ip, None)
+            self.real.heard_ips = frozenset(set(self.real.heard_ips) - ips)
+        self.virtual.set_length(base)
+        self._air_tail_start = None
+        self._resolve_seg_counts()             # rebuilds the slots, which detaches the bus slots
+        self._strip_cfg_dirty = True
+        for ip in ips:
+            _last_scan_devices.pop(ip, None)
+            _last_scan_ids.pop(ip, None)
+            self._strip_delay.pop(ip, None)
+            self._miss_counts.pop(ip, None)
+        # Last, so a frame already in flight for a fake strip is still caught rather than sent
+        # to 10.98.0.x for real. Workers get the same change with their next config push, in the
+        # same message as the detach.
+        sw.air_set((), None)
+
+    def air_test_stop(self, why=""):
+        """End the test and put the rig back to exactly its real map. Safe to call when idle."""
+        with self._air_lock:
+            a = self._air
+            if a is None:
+                return {"running": False}
+            summary = self._air_summary(a)
+            self._air_relayout(self._air_unmap)
+            self._air = None
+        _tm_event("SIM", "air test ended after %s%s: %s"
+                  % (_fmt_dur(time.monotonic() - a["t0"]), (" (" + why + ")") if why else "",
+                     summary), sev=1, gap=0)
+        print("[Air] stopped%s: %s" % ((" (" + why + ")") if why else "", summary))
+        return {"running": False, "summary": summary}
+
+    def _air_summary(self, a):
+        if a["tx_sum"] <= 0:
+            return "the laptop never reported what it caught"
+        lost = max(0.0, 100.0 * (1.0 - a["rx_sum"] / a["tx_sum"]))
+        return "%.1f%% of test messages lost overall, worst stretch %.1f%%" % (
+            lost, a["worst_pct"])
+
+    def air_catch_report(self, received):
+        """The catcher's running total of packets received. Paired with our own sent count at
+        this moment to give the loss over the stretch since the last report — a few ms of
+        packets in flight either side is noise at a 5s report interval."""
+        with self._air_lock:
+            a = self._air
+            if a is None:
+                return {"running": False}
+            received = int(received)
+            tx = self._air_tx_total()
+            now = time.monotonic()
+            a["t_report"] = now
+            if a["rx_base"] is None or received < a["rx_last"]:
+                # First report, or the catcher restarted its count: start the window here.
+                a["rx_base"] = received
+                a["rx_last"] = received
+                a["tx_last"] = tx
+                return self.air_status()
+            dtx = tx - a["tx_last"]
+            drx = received - a["rx_last"]
+            a["tx_last"], a["rx_last"] = tx, received
+            if dtx > 0:
+                pct = max(0.0, 100.0 * (1.0 - float(drx) / dtx))
+                a["tx_sum"] += dtx
+                a["rx_sum"] += min(drx, dtx)
+                a["last_pct"] = pct
+                a["worst_pct"] = max(a["worst_pct"], pct)
+                # None, not 0.0, for "never warned": monotonic time can start near zero (it does
+                # on macOS), and 0.0 would silence the first warning for a whole gap.
+                if pct >= self.AIR_LOSS_WARN_PCT and (
+                        a["warn_t"] is None or now - a["warn_t"] >= self.AIR_LOSS_WARN_GAP_S):
+                    a["warn_t"] = now
+                    _tm_event("AIR-LOSS", "air getting crowded: %.1f%% of test messages lost"
+                              % pct, sev=2, gap=0)
+            return self.air_status()
+
+    def air_status(self):
+        a = self._air
+        if a is None:
+            return {"running": False}
+        lost = (100.0 * (1.0 - a["rx_sum"] / a["tx_sum"])) if a["tx_sum"] > 0 else None
+        return {"running": True, "strips": len(a["ips"]), "segments": a["segments"],
+                "catcher": list(a["catcher"]), "sent": int(self._air_tx_total() - a["tx_base"]),
+                "loss_pct": None if lost is None else round(max(0.0, lost), 2),
+                "last_loss_pct": None if a["last_pct"] is None else round(a["last_pct"], 2),
+                "worst_loss_pct": round(a["worst_pct"], 2),
+                "running_s": round(time.monotonic() - a["t0"], 1)}
+
+    def _air_deadman_start(self):
+        """One watcher per test: ends it when the laptop stops reporting (asleep, walked off,
+        crashed), so a forgotten test can't keep loading the air all night."""
+        a = self._air
+        if a is None or a.get("watcher"):
+            return
+
+        def _watch(a=a):
+            while True:
+                time.sleep(1.0)
+                with self._air_lock:
+                    if self._air is not a:
+                        return
+                    late = time.monotonic() - a["t_report"] > a["deadman_s"]
+                if late:
+                    try:
+                        self.air_test_stop("laptop stopped answering")
+                    except Exception as e:
+                        _crash_log("air test dead-man stop failed: %r" % (e,))
+                    return
+
+        a["watcher"] = True
+        threading.Thread(target=_watch, name="air-deadman", daemon=True).start()
+
+    def air_hello(self, catcher, n=5):
+        """A few small packets to the catcher from a throwaway socket, so the laptop can tell
+        "nothing arrives" (firewall, wrong address) apart from "the air lost it" before a test."""
+        catcher = (str(catcher[0]), int(catcher[1]))
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            for k in range(int(n)):
+                s.sendto(b"stage-air-hello %d" % k, catcher)
+                time.sleep(0.05)
+        finally:
+            s.close()
+        return {"hello": int(n)}
 
     def simulate_mapping(self, grid_size, disabled_positions):
         """Set up a virtual stage grid with no real lights — session only, not saved."""
@@ -22220,7 +22545,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # against it without guessing at the grid.
                     "snare_slot": engine.audio_tempo.snare_slot,
                     "snare_anchor_t": engine.audio_tempo.snare_anchor_t,
-                    "lights": engine.virtual.state(),
+                    # The real stage only. The air load test's fake strips are appended after the
+                    # real devices (see air_test_start); the page sizes its stage map from this
+                    # list's length, so publishing them would re-grid every square on the iPad
+                    # for the length of a test. rig_map below still describes them.
+                    "lights": engine.virtual.state()[:engine._n_geom()],
                     "staged_color": {"r": sc[0], "g": sc[1], "b": sc[2]},
                     "speeds": engine.scene_speeds,
                     "scene_drifts": engine.scene_drifts,
@@ -22323,7 +22652,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                         "per_segment": engine.light_map[i] in engine._seg_placements
                                             and _last_scan_devices.get(engine.light_map[i], "")
                                                 in engine._per_segment_skus}
-                               for i in engine._strip_indices},
+                               for i in engine._strip_indices if i < engine._n_geom()},
                     # What the rig IS, as opposed to what it is currently doing: grid shape,
                     # every mapped device's kind/segments/position, and a --sim-syntax `spec`
                     # summarising the whole thing. Cached against the map generation, so this is
@@ -22892,6 +23221,31 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         self._json(engine.sim_devices(body.get("spec", "4x15,1x1"),
                                                       body.get("wire", "loopback")))
                 except (ValueError, TypeError) as e:
+                    self._json({"error": str(e)})
+            elif self.path in ("/air", "/air/catch"):
+                # The air load test (see SceneEngine.air_test_start). Auth-gated like /sim: it
+                # grows the live map and points traffic at an address of the caller's choosing.
+                #   /air        {"strips": N, "segments": 15, "catcher": [ip, port]} starts or
+                #               re-sizes it; {"off": true} stops it; {"hello": [ip, port]}
+                #               sends a few test packets so the laptop can check its firewall.
+                #   /air/catch  {"received": N}, the catcher's running total, every few seconds.
+                #               It is also the dead-man heartbeat.
+                if not _check_deploy_auth(self):
+                    self.send_response(401); self.end_headers(); return
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                try:
+                    if self.path == "/air/catch":
+                        self._json(engine.air_catch_report(body.get("received", 0)))
+                    elif body.get("off"):
+                        self._json(engine.air_test_stop(body.get("why") or "stopped from the laptop"))
+                    elif body.get("hello"):
+                        self._json(engine.air_hello(body["hello"]))
+                    else:
+                        self._json(engine.air_test_start(body.get("strips", 0), body.get("catcher"),
+                                                         body.get("segments", 15),
+                                                         body.get("deadman_s", 30.0)))
+                except (ValueError, TypeError, KeyError, OSError) as e:
                     self._json({"error": str(e)})
             elif self.path == "/sim/mic":
                 # Drive one fake desk channel's level. Deliberately NOT auth-gated the way /sim
@@ -23605,7 +23959,7 @@ def main():
             # three places where "fake devices, real drivers" has to suppress something —
             # the other two are the health monitor and the strip watchdog, both of which do
             # live discovery against IPs that cannot reply. Everything else stays live.
-            if engine._simulated or engine._sim_devices:
+            if engine._simulated or engine._sim_devices or engine._air is not None:
                 return False
             # Unicast the saved map as well as broadcasting. A light that is KNOWN but cannot
             # hear a broadcast — anything across the bridge, on its own subnet — otherwise comes

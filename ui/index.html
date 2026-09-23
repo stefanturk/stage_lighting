@@ -6415,6 +6415,10 @@
     'STALL':         ['bad',  'Lights froze — scene restarted', null],
     'SCENE-CRASH':   ['bad',  null, null],
     'BOOT':          ['info', 'Program started', 'restarts'],
+    // The air load test (hil/air_load.py): start / re-size / end lines, and loss in the air.
+    // No TONIGHT group: a test is not a strip problem and must not be counted as one.
+    'SIM':           ['info', null, null],
+    'AIR-LOSS':      ['warn', null, null],
   };
 
   function openHealth() {

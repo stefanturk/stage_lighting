@@ -62,9 +62,10 @@ STRIP_MAX_WORKERS = 8          # ceiling on workers, for the stats block's size
 # send the fraction and let the worker apply it to its own wire, rather than shipping a whole
 # target frame the main process would first have to reconstruct.
 _STRIP_CTL_N = 4
-# Per-worker stats, 6 doubles: ticks, frames sent, late ticks, worst lateness ms, cpu seconds,
-# heartbeat (monotonic) so the parent can tell a wedged worker from an idle one.
-_STRIP_STAT_N = 6
+# Per-worker stats, 7 doubles: ticks, frames sent, late ticks, worst lateness ms, cpu seconds,
+# heartbeat (monotonic) so the parent can tell a wedged worker from an idle one, and the
+# cumulative packets this worker sent to the air load test's catcher (_AIR_TX).
+_STRIP_STAT_N = 7
 
 # ── Segment recipes (Lever B) ────────────────────────────────────────────────────
 # A recipe says what a segment SHOULD BE DOING, rather than what colour it is this instant, so
@@ -168,6 +169,17 @@ _SIM_WIRE = None
 _SIM_IPS = set()
 _TX_STRIP_FRAMES = 0     # cumulative razer frames sent to strips (see StripDriver._send_razer)
 
+# ── Air load test ────────────────────────────────────────────────────────────────
+# Fake strips added ON TOP of a running rig (POST /sim with mixed=true). Their packets are built
+# exactly as a real strip's and then really sent — to one catcher machine on the wifi instead of
+# to a light, so they cost real airtime without aiming a single extra packet at a real device.
+# Separate from _SIM_* on purpose: the test can run over a real rig (no _SIM_WIRE at all) or over
+# a --sim one, and the two must not share a destination. _AIR_TX counts what the kernel accepted
+# for the catcher, so the catcher's own count gives the loss in the air.
+_AIR_IPS = set()
+_AIR_CATCHER = None      # (ip, port) or None
+_AIR_TX = 0
+
 # Set by stage_lighting to its _diag_tx_fail. Left None in a worker process, which has no
 # diagnostics ring to record into — and must not grow one, since the whole point of this
 # module is what it does NOT drag in.
@@ -179,6 +191,15 @@ def sim_set(wire, ips):
     global _SIM_WIRE, _SIM_IPS
     _SIM_WIRE = wire if wire in ("loopback", "drop") else None
     _SIM_IPS = set(ips or ())
+
+
+def air_set(ips, catcher=None):
+    """Start or stop the air load test's redirect in this process. The one writer of _AIR_IPS
+    and _AIR_CATCHER. No catcher means no redirect at all: fake addresses with nowhere to go are
+    dropped here rather than sent to 10.99.0.x."""
+    global _AIR_IPS, _AIR_CATCHER
+    _AIR_CATCHER = (str(catcher[0]), int(catcher[1])) if catcher else None
+    _AIR_IPS = set(ips or ())
 
 
 def _sendto_safe(sock, pkt, ip, port, kind):
@@ -198,6 +219,19 @@ def _sendto_safe(sock, pkt, ip, port, kind):
     SimGoveeDriver subclass would have had to override exactly this one call anyway, across
     six construction sites plus a StripDriver that is built inside SceneEngine.__init__ and
     never injected: strictly more code for strictly less fidelity."""
+    if ip in _AIR_IPS:
+        # Byte-for-byte what the fake strip would have got, across the air to the catcher.
+        # Counted only when the kernel took it, so sent-minus-caught is loss on the way rather
+        # than a local send error. Failures are swallowed for the same reason as loopback's below.
+        global _AIR_TX
+        dest = _AIR_CATCHER
+        if dest is not None:
+            try:
+                sock.sendto(pkt, dest)
+                _AIR_TX += 1
+            except OSError:
+                pass
+        return True
     if _SIM_WIRE is not None and ip in _SIM_IPS:
         if _SIM_WIRE == "drop":
             return True
@@ -1238,6 +1272,8 @@ def apply_msgs(cfg, msgs):
         forget.extend(msg.pop("forget", ()))
         if "sim_wire" in msg:
             sim_set(msg.pop("sim_wire"), msg.pop("sim_ips", ()))
+        if "air_ips" in msg:
+            air_set(msg.pop("air_ips"), msg.pop("air_catcher", None))
         # JSON has no set type, so the two set-valued fields arrive as lists.
         for key in ("bridge", "suppress"):
             if key in msg:
@@ -1356,6 +1392,7 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
             except (AttributeError, OSError):
                 pass
             stats[sbase + 5] = now
+            stats[sbase + 6] = float(_AIR_TX)
         except Exception as e:
             _worker_log(log_path, "strip worker %d error (continuing): %r" % (wid, e))
 
