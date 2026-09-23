@@ -16964,12 +16964,26 @@ class SceneEngine:
                 # someone else already owns the stage.
                 _crash_log("SCENE-THREAD-DIED scene=%s gen=%d — %r\n%s"
                            % (self.current, gen, e, traceback.format_exc()))
-                _tm_event("SCENE-CRASH", "%s: scene thread died (%r) — restarting"
-                                         % (self.current, e), sev=3, gap=0)
-                if self._gen == gen and self.current != "off":
-                    threading.Thread(
-                        target=lambda: self.set_scene(self.current, reason="thread-crash-restart"),
-                        daemon=True).start()
+                name, t_crash = self.current, time.monotonic()
+                label = name[:1].upper() + name[1:]   # "disco" -> "Disco", as on its button
+                if self._gen == gen and name != "off":
+                    def _restart():
+                        self.set_scene(name, reason="thread-crash-restart")
+                        # The Health line goes out AFTER the restart, fenced, so it can say how
+                        # long the stage was frozen and can never cost the restart itself (see
+                        # telemetry-must-not-gate-recovery). The error is in crash.log.
+                        try:
+                            out_s = time.monotonic() - t_crash
+                            _tm_event("SCENE-CRASH", "%s scene crashed — back after %s"
+                                      % (label, "%.1fs" % out_s if out_s < 10 else _fmt_dur(out_s)),
+                                      sev=3, gap=0)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_restart, daemon=True).start()
+                else:
+                    _tm_event("SCENE-CRASH", "%s scene crashed%s"
+                              % (label, "" if name == "off" else " (already replaced)"),
+                              sev=3, gap=0)
         self._thread = threading.Thread(target=_runner, daemon=True)
         self._thread.start()
 

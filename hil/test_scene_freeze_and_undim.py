@@ -27,6 +27,7 @@ Nothing here needs lights, a desk, or the router.
     python3 hil/test_scene_freeze_and_undim.py
 """
 import os
+import re
 import sys
 import threading
 import time
@@ -201,6 +202,7 @@ class _StartEng(object):
         pass
 
     def set_scene(self, name, instant=False, reason="?"):
+        time.sleep(0.05)          # a restart is not instant; the Health line must say how long
         self.restarts.append((name, reason))
 
 
@@ -209,7 +211,9 @@ def _run_start(eng, fn, bump_gen_after=False):
     logged, events = [], []
     real_crash, real_ev = sl._crash_log, sl._tm_event
     sl._crash_log = lambda line: logged.append(line)
-    sl._tm_event = lambda kind, msg, **kw: events.append((kind, msg))
+    # Each event also records how many restarts had happened when it was emitted, so a test can
+    # tell "after the restart" from "before it".
+    sl._tm_event = lambda kind, msg, **kw: events.append((kind, msg, len(eng.restarts)))
     try:
         eng._start(fn)
         if bump_gen_after:
@@ -239,16 +243,25 @@ def section_scene_thread():
           str(logged)[:160])
     check("...with a traceback, not just the repr",
           any("Traceback" in ln for ln in logged))
-    check("it lands on the session timeline too",
-          any(k == "SCENE-CRASH" for k, _ in events), str(events))
+    crash = [ev for ev in events if ev[0] == "SCENE-CRASH"]
+    check("it lands on the session timeline too", len(crash) == 1, str(events))
     check("and the current scene is respawned",
           e.restarts == [("disco", "thread-crash-restart")], str(e.restarts))
+    if crash:
+        _, msg, n_restarts = crash[0]
+        check("the Health line names the scene", msg.startswith("Disco scene crashed"), msg)
+        m = re.search(r"back after (\d+\.\d)s", msg)
+        check("...and says how long it was out", bool(m) and 0.04 <= float(m.group(1)) < 1.0, msg)
+        check("...and is emitted only AFTER the restart", n_restarts == 1, str(crash[0]))
 
     print("a superseded generation must NOT respawn — someone else owns the stage now")
     e = _StartEng()
-    logged, _ = _run_start(e, _boom, bump_gen_after=True)
+    logged, events = _run_start(e, _boom, bump_gen_after=True)
     check("the crash is still logged", any("SCENE-THREAD-DIED" in ln for ln in logged))
     check("but nothing is respawned", e.restarts == [], str(e.restarts))
+    check("Health still says which scene crashed",
+          any(ev[0] == "SCENE-CRASH" and "Disco scene crashed" in ev[1]
+              and "back after" not in ev[1] for ev in events), str(events))
 
     print("'off' is static by design and is not respawned")
     e = _StartEng()
