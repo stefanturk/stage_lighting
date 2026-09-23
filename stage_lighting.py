@@ -9502,8 +9502,8 @@ class SceneEngine:
         # gap and falls across the head of the next, so brightness moves for the whole beat and
         # the onset has no snap at all), "medium" (the UI's `med` — a long, held-near-peak tail
         # with a short partial pre-rise; this is what "soft" was before 2026-09-10, and the
-        # original medium is gone), "hard" (old uncapped scale-to-255 peak, a single instant with
-        # no decay ramp at all), "reverse" (builds up across the beat gap instead of decaying
+        # original medium is gone), "hard" (uncapped scale-to-255 peak, held briefly, then
+        # a quick straight slide off over half a beat), "reverse" (builds up across the beat gap instead of decaying
         # from a peak, then snaps back with virtually no tail). Every style's peak lands on the
         # same instant — the beat itself. Persisted independent of pulse_enabled so the choice
         # survives Beat Light being toggled off/on — see _fire_pulse_flash.
@@ -13255,13 +13255,20 @@ class SceneEngine:
     # step that lands inside a bulb's rate-cap window is silently dropped, so steps are spaced to
     # clear it — fast tempos get fewer, still-evenly-spaced steps instead of dropped ones.
     PULSE_STEP_MIN_S = 0.055
-    # "Hard" mode: no decay ramp at all, just the old uncapped scale-to-255 peak held briefly then
-    # released. 40ms is long enough for the UDP packet to land and the bulb to visibly register
-    # full brightness, short enough to still read as an instant strobe rather than a held flash.
     # How old the snare anchor may be and still be used to choose which beat to flash on. Beyond
     # this the grid it was measured against has probably been re-based (see _pulse_phase).
     PULSE_ANCHOR_MAX_AGE_S = 4.0
-    PULSE_HARD_HOLD_S = 0.04
+    # "Hard" mode: the uncapped scale-to-255 peak, held briefly, then a quick straight slide back
+    # to true colour. Until 2026-09-23 it snapped straight off after a 40ms hold; user request
+    # then: "make the Hard flash last a little longer and have a slide fade off (could be half the
+    # length of the medium fade off)". So the strip hold doubled and the release became a ramp
+    # over half of what Med's takes (PULSE_MED_DECAY_FRACTION ~ one beat).
+    PULSE_HARD_HOLD_S = 0.08
+    PULSE_HARD_FADE_FRACTION = 0.5
+    PULSE_HARD_FADE_EXPONENT = 1.0   # straight line: a slide, not Med's held plateau
+    # Reverse's snap-off borrowed PULSE_HARD_HOLD_S when both were 40ms. It keeps the 40ms: its
+    # "virtually no tail" is the point of reverse, and was not what the Hard change asked for.
+    PULSE_REVERSE_RELEASE_HOLD_S = 0.04
     # Bulbs need markedly longer than strips: a bulb only visibly reaches a value if it's HELD
     # there a while, so the strip-length hold reads weak on them. 5x, clamped per beat to
     # PULSE_HARD_HOLD_BULB_MAX_FRAC of the beat so fast tempos keep a dark gap between hits
@@ -13780,38 +13787,58 @@ class SceneEngine:
             self._fire_pulse_med(my_gen)
 
     def _fire_pulse_hard(self, my_gen):
-        # Hard mode: the old uncapped scale-to-255 peak, held for one instant with no decay ramp
-        # at all — a crisp strobe rather than an eased fade.
+        # Hard mode: the uncapped scale-to-255 peak, held, then a quick slide back to true colour
+        # over PULSE_HARD_FADE_FRACTION of a beat (half Med's fall).
         # Strips and bulbs release independently: the strip keeps its crisp PULSE_HARD_HOLD_S
-        # window, the bulb holds ~5x that so it has time to physically reach full brightness.
+        # hold, the bulb holds longer so it has time to physically reach full brightness. Each
+        # then slides off over the same fade_s, starting from the end of its own hold.
         beat_s = max(0.05, self.tap.beat_seconds)
         bulb_hold = min(self.PULSE_HARD_HOLD_BULB_S, self.PULSE_HARD_HOLD_BULB_MAX_FRAC * beat_s)
         bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
+        fade_s = max(self.PULSE_DECAY_MIN_S, beat_s * self.PULSE_HARD_FADE_FRACTION)
+        # Same step rule as _fire_pulse_decay: spaced to clear the bulbs' rate cap.
+        n = max(4, min(self.PULSE_STEPS_MAX, int(fade_s / self.PULSE_STEP_MIN_S) + 1))
+        d = self._pulse_depth()
+        # One timeline of (t, is_strip, blend, last) for both kinds, in time order. Step 0 of
+        # each fade is the peak itself (already on), so the slide starts at step 1.
+        steps = []
+        for hold, is_strip in ((self.PULSE_HARD_HOLD_S, True), (bulb_hold, False)):
+            for i in range(1, n):
+                x = i / (n - 1)
+                steps.append((hold + fade_s * x, is_strip,
+                              1.0 - d * (1.0 - x) ** self.PULSE_HARD_FADE_EXPONENT, i == n - 1))
+        steps.sort(key=lambda st: (st[0], not st[1]))
 
         def _flash():
             try:
-                # Every edge is `final` (forced), strips included (see _set_pulse_blend's force=):
-                # a strobe edge that waits out a rate cap or a flush tick wouldn't read as an
-                # instant hit, and 2 full bursts per beat is the load hard mode has always produced
-                # and the hardware demonstrably tolerates.
+                # The peak edge is `final` (forced), strips included (see _set_pulse_blend's
+                # force=): a strobe edge that waits out a rate cap or a flush tick wouldn't read
+                # as an instant hit.
                 self._set_pulse_cap(None)
                 # Confidence-scaled peak (see _pulse_depth). The cap stays None — a shallow flash
                 # still travels toward the same UNCAPPED peak, it just doesn't go all the way.
-                self._set_pulse_blend(1.0 - self._pulse_depth(), force=True)
+                self._set_pulse_blend(1.0 - d, force=True)
                 if self.real is not None:
                     self.real.pulse_reassert(final=True)
-                time.sleep(self.PULSE_HARD_HOLD_S)
-                if my_gen != self._pulse_gen:
-                    return   # superseded by the next beat — let it own pulse_blend/pulse_cap
-                self._set_pulse_cap(5.0, bulbs=False)          # strips release first...
-                self._set_pulse_blend(1.0, bulbs=False, force=True)
-                time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
-                if my_gen != self._pulse_gen:
-                    return
-                self._set_pulse_blend(1.0, strips=False)       # ...bulbs (and the UI) hold longer
-                self._set_pulse_cap(5.0, strips=False)
-                if self.real is not None:
-                    self.real.pulse_reassert(final=True)
+                t0 = time.time()
+                for t, is_strip, blend, last in steps:
+                    wait = t0 + t - time.time()
+                    if wait > 0:
+                        time.sleep(wait)
+                    if my_gen != self._pulse_gen:
+                        return   # superseded by the next beat — let it own pulse_blend/pulse_cap
+                    # Only each fade's last step is forced (the true-colour restore); the steps
+                    # between ride the flush loop / an unforced reassert, as Med's do.
+                    if is_strip:
+                        self._set_pulse_blend(blend, bulbs=False, force=last)
+                        if last:
+                            self._set_pulse_cap(5.0, bulbs=False)
+                    else:
+                        self._set_pulse_blend(blend, strips=False)
+                        if last:
+                            self._set_pulse_cap(5.0, strips=False)
+                        if self.real is not None:
+                            self.real.pulse_reassert(final=last)
             finally:
                 # The trough. `finally` so an exception can never wedge _pulse_cycle_open True and
                 # leave Beat Light unable to switch off — see _fire_pulse_decay for the full note.
@@ -14008,16 +14035,16 @@ class SceneEngine:
         my_gen = self._pulse_reverse_build_gen
         beat_s = max(0.05, self.tap.beat_seconds)
         bulb_hold = min(self.PULSE_HARD_HOLD_BULB_S, self.PULSE_HARD_HOLD_BULB_MAX_FRAC * beat_s)
-        bulb_hold = max(self.PULSE_HARD_HOLD_S, bulb_hold)
+        bulb_hold = max(self.PULSE_REVERSE_RELEASE_HOLD_S, bulb_hold)
 
         def _release():
             try:
-                time.sleep(self.PULSE_HARD_HOLD_S)
+                time.sleep(self.PULSE_REVERSE_RELEASE_HOLD_S)
                 if my_gen != self._pulse_gen:
                     return
                 self._set_pulse_cap(5.0, bulbs=False)
                 self._set_pulse_blend(1.0, bulbs=False, force=True)
-                time.sleep(bulb_hold - self.PULSE_HARD_HOLD_S)
+                time.sleep(bulb_hold - self.PULSE_REVERSE_RELEASE_HOLD_S)
                 if my_gen != self._pulse_gen:
                     return
                 self._set_pulse_blend(1.0, strips=False)

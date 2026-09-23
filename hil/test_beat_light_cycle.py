@@ -78,6 +78,7 @@ class _Eng(object):
         self._pulse_flash_span_s = None
         self._depth = depth
         self.writes = []            # (monotonic, blend, force)
+        self.calls = []             # (monotonic, blend, bulbs, strips, force) -- who it went to
         self.done = threading.Event()
         self._pulse_cycle_open = False
         self._pulse_cycle_t0 = 0.0
@@ -90,6 +91,7 @@ class _Eng(object):
 
     def _set_pulse_blend(self, blend, bulbs=True, strips=True, force=False):
         self.writes.append((time.monotonic(), blend, force))
+        self.calls.append((time.monotonic(), blend, bulbs, strips, force))
         if force:
             self.done.set()
 
@@ -514,6 +516,54 @@ def main():
     check("/state reports the REQUESTED rate too", "_pulse_rate_req" in st)
     check("/state also says what is actually driving the lights",
           "pulse_style_active" in st and "pulse_rate_active" in st)
+
+    print("hard: a held hit, then a quick slide off (2026-09-23), not a snap")
+    # beat 0.5s -> fade over 0.25s (half of Med's ~one beat); strip hold 0.08s, bulb hold 0.2s.
+    e = _Eng("hard")
+    e._pulse_gen = 1
+    e._pulse_cycle_open = True
+    t0 = time.monotonic()
+    e._fire_pulse_hard(1)
+    time.sleep(0.2 + 0.25 + 0.25)
+    peak = e.calls[0] if e.calls else None
+    check("it opens on the full peak, forced to both", peak is not None and peak[1] == 0.0
+          and peak[2] and peak[3] and peak[4], str(peak))
+    for name, want_hold, pick in (("strips", 0.08, lambda c: c[3] and not c[2]),
+                                  ("bulbs", 0.2, lambda c: c[2] and not c[3])):
+        fade = [c for c in e.calls[1:] if pick(c)]
+        bl = [round(c[1], 3) for c in fade]
+        check("%s: slides through in-between levels" % name,
+              len([b for b in bl if 0.0 < b < 1.0]) >= 2, str(bl))
+        check("%s: only ever gets dimmer-to-normal, never jumps back" % name,
+              bl == sorted(bl) and bl and bl[-1] == 1.0, str(bl))
+        if name == "strips":   # force= only steers the strip queue; bulbs force via reassert
+            check("%s: only the last step is forced" % name,
+                  fade and fade[-1][4] and not any(c[4] for c in fade[:-1]))
+        if fade:
+            start, end = fade[0][0] - t0, fade[-1][0] - t0
+            # The first write is one step INTO the slide: 0.25s / 4 steps (n=5) after the hold.
+            check("%s: holds the peak ~%.2fs before sliding" % (name, want_hold),
+                  abs(start - (want_hold + 0.0625)) < 0.025, "%.3fs" % start)
+            check("%s: back to normal about half a beat later" % name,
+                  abs(end - (want_hold + 0.25)) < 0.06, "%.3fs" % end)
+    check("the cycle closes at the bottom", e._pulse_cycle_open is False)
+
+    e = _Eng("hard")
+    e._pulse_gen = 1
+    e._pulse_cycle_open = True
+    e._fire_pulse_hard(1)
+    time.sleep(0.15)                 # mid strip-slide
+    e._pulse_gen = 2                 # the next beat lands
+    n_at = len(e.calls)
+    time.sleep(0.5)
+    check("a newer beat stops the slide where it is", len(e.calls) == n_at,
+          "%d writes after the newer beat claimed the token" % (len(e.calls) - n_at))
+    check("...and leaves the cycle to the newer beat", e._pulse_cycle_open is True)
+
+    print("reverse keeps its near-instant snap-off")
+    check("its release hold is still 40ms, not Hard's new one",
+          sl.SceneEngine.PULSE_REVERSE_RELEASE_HOLD_S == 0.04
+          and sl.SceneEngine.PULSE_HARD_HOLD_S > 0.04)
 
     print("no ramp snaps the envelope to true colour part-way any more")
     src2 = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
