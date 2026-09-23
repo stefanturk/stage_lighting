@@ -734,6 +734,16 @@
       background: #555;
     }
     .level-meter-fill.above { background: #44e07a; }
+    /* The level RIGHT NOW, drawn over the held peak: the peak (green/grey) pokes out past it
+       except at the moment a new peak lands. */
+    .level-meter-live {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      width: 0%;
+      background: #2bb3a0;
+    }
     /* A vocal channel with no light assigned still meters -- you need to see it to decide where
        to point it -- but it is dimmed so it never reads as "assigned and not working". */
     .level-meter-tick {
@@ -2257,6 +2267,7 @@
         <div class="level-meter" id="kick-level-meter">
           <div class="level-meter-tick" id="kick-level-tick"></div>
           <div class="level-meter-fill" id="kick-level-fill"></div>
+          <div class="level-meter-live" id="kick-level-live"></div>
         </div>
       </div>
       <div class="level-meter-row">
@@ -2264,6 +2275,7 @@
         <div class="level-meter" id="snare-level-meter">
           <div class="level-meter-tick" id="snare-level-tick"></div>
           <div class="level-meter-fill" id="snare-level-fill"></div>
+          <div class="level-meter-live" id="snare-level-live"></div>
         </div>
       </div>
       <!-- Mic light slots. Same component, same scale, same kind of threshold tick as Kick
@@ -4503,18 +4515,26 @@
   // capture rate/data is untouched — this only changes what's drawn.
   const LEVEL_PEAK_HOLD_MS = 3000;
   const _levelPeak = {};  // prefix -> { val, t }
-  function _updateLevelMeterBar(prefix, raw, gate) {
+  // `live` is the level right now, drawn as the blue-green bar over the held peak. Kick and
+  // snare pass nothing (their raw value IS the latest poll); mic rows pass the server's fast
+  // number, since their `raw` is already a 3s hold.
+  function _updateLevelMeterBar(prefix, raw, gate, live) {
     const now = Date.now();
     const st = _levelPeak[prefix] || (_levelPeak[prefix] = { val: 0, t: 0 });
+    if (live === undefined) live = raw;
     if (raw >= st.val || now - st.t > LEVEL_PEAK_HOLD_MS) {
       st.val = raw;
       st.t = now;
     }
-    const shown = st.val;
+    // The held bar never sits under the live one, even if the two numbers disagree briefly.
+    const shown = Math.max(st.val, live);
     const fill = document.getElementById(prefix + '-level-fill');
     const tick = document.getElementById(prefix + '-level-tick');
     if (!fill || !tick) return;
-    fill.style.width = `${Math.max(0, Math.min(100, (shown / LEVEL_METER_MAX) * 100))}%`;
+    const pct = v => `${Math.max(0, Math.min(100, (v / LEVEL_METER_MAX) * 100))}%`;
+    fill.style.width = pct(shown);
+    const liveEl = document.getElementById(prefix + '-level-live');
+    if (liveEl) liveEl.style.width = pct(live);
     // Which threshold this bar is judged against is now a parameter: kick and snare share Auto
     // Dim's silence gate, while each mic slot has its OWN open threshold. Hard-coding
     // audioGate here would have drawn a mic tick in a place that means nothing for that mic.
@@ -4545,6 +4565,7 @@
            +  `<div class="level-meter" id="mic${i}-level-meter">`
            +  `<div class="level-meter-tick" id="mic${i}-level-tick"></div>`
            +  `<div class="level-meter-fill" id="mic${i}-level-fill"></div>`
+           +  `<div class="level-meter-live" id="mic${i}-level-live"></div>`
            +  `</div></div>`;
     }
     box.innerHTML = html;
@@ -4578,7 +4599,8 @@
       }
       // Each slot's tick is ITS OWN threshold. A shared one would put the tick in a place that
       // means nothing for this channel, which is the whole bug this feature exists to fix.
-      _updateLevelMeterBar(`mic${i}`, micLevelRaw[i] || 0, micThreshold[i] || 0);
+      _updateLevelMeterBar(`mic${i}`, micLevelRaw[i] || 0, micThreshold[i] || 0,
+                           micLiveRaw[i] || 0);
     }
     if (_inputsPanelOpen) { _updateInputsPanel(); _paintMicStage(); }
     if (_bpmPanelOpen) {
