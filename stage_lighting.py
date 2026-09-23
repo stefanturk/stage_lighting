@@ -9503,7 +9503,7 @@ class SceneEngine:
         # the onset has no snap at all), "medium" (the UI's `med` — a long, held-near-peak tail
         # with a short partial pre-rise; this is what "soft" was before 2026-09-10, and the
         # original medium is gone), "hard" (uncapped scale-to-255 peak, held briefly, then
-        # a quick straight slide off over half a beat), "reverse" (builds up across the beat gap instead of decaying
+        # a quick straight slide off over a quarter beat), "reverse" (builds up across the beat gap instead of decaying
         # from a peak, then snaps back with virtually no tail). Every style's peak lands on the
         # same instant — the beat itself. Persisted independent of pulse_enabled so the choice
         # survives Beat Light being toggled off/on — see _fire_pulse_flash.
@@ -13262,9 +13262,10 @@ class SceneEngine:
     # to true colour. Until 2026-09-23 it snapped straight off after a 40ms hold; user request
     # then: "make the Hard flash last a little longer and have a slide fade off (could be half the
     # length of the medium fade off)". So the strip hold doubled and the release became a ramp
-    # over half of what Med's takes (PULSE_MED_DECAY_FRACTION ~ one beat).
+    # over half of what Med's takes (PULSE_MED_DECAY_FRACTION ~ one beat). Same day, after
+    # seeing it on the rig: "make the hard flash fade over half as much time" -> a quarter beat.
     PULSE_HARD_HOLD_S = 0.08
-    PULSE_HARD_FADE_FRACTION = 0.5
+    PULSE_HARD_FADE_FRACTION = 0.25
     PULSE_HARD_FADE_EXPONENT = 1.0   # straight line: a slide, not Med's held plateau
     # Reverse's snap-off borrowed PULSE_HARD_HOLD_S when both were 40ms. It keeps the 40ms: its
     # "virtually no tail" is the point of reverse, and was not what the Hard change asked for.
@@ -13788,7 +13789,7 @@ class SceneEngine:
 
     def _fire_pulse_hard(self, my_gen):
         # Hard mode: the uncapped scale-to-255 peak, held, then a quick slide back to true colour
-        # over PULSE_HARD_FADE_FRACTION of a beat (half Med's fall).
+        # over PULSE_HARD_FADE_FRACTION of a beat (a quarter of Med's fall).
         # Strips and bulbs release independently: the strip keeps its crisp PULSE_HARD_HOLD_S
         # hold, the bulb holds longer so it has time to physically reach full brightness. Each
         # then slides off over the same fade_s, starting from the end of its own hold.

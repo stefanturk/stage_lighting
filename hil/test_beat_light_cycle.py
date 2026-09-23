@@ -518,7 +518,7 @@ def main():
           "pulse_style_active" in st and "pulse_rate_active" in st)
 
     print("hard: a held hit, then a quick slide off (2026-09-23), not a snap")
-    # beat 0.5s -> fade over 0.25s (half of Med's ~one beat); strip hold 0.08s, bulb hold 0.2s.
+    # beat 0.5s -> fade over 0.125s (a quarter beat); strip hold 0.08s, bulb hold 0.2s.
     e = _Eng("hard")
     e._pulse_gen = 1
     e._pulse_cycle_open = True
@@ -541,11 +541,11 @@ def main():
                   fade and fade[-1][4] and not any(c[4] for c in fade[:-1]))
         if fade:
             start, end = fade[0][0] - t0, fade[-1][0] - t0
-            # The first write is one step INTO the slide: 0.25s / 4 steps (n=5) after the hold.
+            # The first write is one step INTO the slide: 0.125s / 3 steps (n=4) after the hold.
             check("%s: holds the peak ~%.2fs before sliding" % (name, want_hold),
-                  abs(start - (want_hold + 0.0625)) < 0.025, "%.3fs" % start)
-            check("%s: back to normal about half a beat later" % name,
-                  abs(end - (want_hold + 0.25)) < 0.06, "%.3fs" % end)
+                  abs(start - (want_hold + 0.0417)) < 0.02, "%.3fs" % start)
+            check("%s: back to normal a quarter beat later" % name,
+                  abs(end - (want_hold + 0.125)) < 0.04, "%.3fs" % end)
     check("the cycle closes at the bottom", e._pulse_cycle_open is False)
 
     e = _Eng("hard")
