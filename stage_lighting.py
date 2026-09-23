@@ -2211,7 +2211,18 @@ class _AudioShared(ctypes.Structure):
         # 32 for the same layout reason as mic_env above; the desk offers 30 inputs.
         ("channel_levels", ctypes.c_double * 32),
         ("channel_count", ctypes.c_int),
+        # WHICH input is live, for the Health panel's SOUND tile. Written only by
+        # _AudioCaptureWorker._run, at the moment it picks a device. Plain ints rather than a
+        # name: a char array here would need its own length discipline across the process
+        # boundary, and the parent only ever needs to turn it back into one of three words.
+        ("source_kind", ctypes.c_int),   # AUDIO_SOURCE_NONE / _DESK / _AUX
+        ("source_ch", ctypes.c_int),     # inputs that source is giving us (aux: 1 or 2 dongles)
     ]
+
+
+AUDIO_SOURCE_NONE, AUDIO_SOURCE_DESK, AUDIO_SOURCE_AUX = 0, 1, 2
+AUDIO_SOURCE_NAMES = {AUDIO_SOURCE_NONE: "none", AUDIO_SOURCE_DESK: "mixer",
+                      AUDIO_SOURCE_AUX: "Aux"}
 
 
 class _SilenceHeal:
@@ -2345,6 +2356,15 @@ class AudioTempoDetector:
     @property
     def no_signal(self):
         return bool(self.shared.no_signal)
+
+    @property
+    def source_name(self):
+        """"mixer" (the desk over USB), "Aux" (the dongles) or "none"."""
+        return AUDIO_SOURCE_NAMES.get(self.shared.source_kind, "none")
+
+    @property
+    def source_inputs(self):
+        return int(self.shared.source_ch)
 
     @property
     def audible(self):
@@ -3312,10 +3332,47 @@ class _AudioCaptureWorker:
         for i in range(self.shared.channel_count):
             self.shared.channel_levels[i] = 0.0
 
+    def _publish_source(self, device):
+        """Say which input is live, and put a change of input on the timeline.
+
+        Same desk-vs-dongle test _better_source_available uses: _find_device hands back the Ui24
+        consumer object for the desk and a /dev/dsp path STRING for a dongle. Called once per
+        device (re)open, so a routine self-heal reopen of the same input changes nothing and
+        emits nothing — only a real change of what we are listening to does."""
+        was = self.shared.source_kind
+        if not device:
+            kind, ch = AUDIO_SOURCE_NONE, 0
+        elif not isinstance(device, str):
+            kind, ch = AUDIO_SOURCE_DESK, 1
+        else:
+            kind = AUDIO_SOURCE_AUX
+            # _find_snare_device's dongle half, without its desk half: that would re-ask
+            # _ui24_source, which on a miss is the expensive PortAudio re-init this loop avoids.
+            if self.snare_device:
+                snare = self.snare_device
+            else:
+                dongles = _detect_usb_dongle_dsp_paths()
+                snare = dongles[1] if len(dongles) > 1 else AUDIO_DSP_DEVICE_SNARE
+            ch = 2 if os.path.exists(snare) else 1
+        self.shared.source_ch = ch
+        if kind == was:
+            return
+        self.shared.source_kind = kind
+        if kind == AUDIO_SOURCE_NONE:
+            _diag_record("AUDIO-GONE", "lost the %s input" % AUDIO_SOURCE_NAMES[was])
+        else:
+            _diag_record("AUDIO-SOURCE", "listening to %s%s" % (
+                AUDIO_SOURCE_NAMES[kind],
+                " (%d inputs)" % ch if kind == AUDIO_SOURCE_AUX else ""))
+
     def _run(self):
         gone_since = None
         while self._enabled:
             device = self._find_device()
+            try:
+                self._publish_source(device)
+            except Exception:
+                pass            # a readout; it must never be what stops us listening
             if not device:
                 if gone_since is None:
                     gone_since = time.time()
@@ -5423,6 +5480,10 @@ TM_SERIES_MAX = frozenset((
 _TM_AUDIO_EVENT_KINDS = {
     "AUDIO-DROP": 3, "AUDIO-LAG": 3, "AUDIO-LAG-SNARE": 2, "AUDIO-WARMUP": 2,
     "AUDIO-ERR": 3, "AUDIO-HEAL": 1, "AUDIO-SILENCE": 1, "AUDIO-LOCK": 1,
+    # The input itself: gone (cable out, desk off) and which one we are now listening to. Both
+    # emitted by _AudioCaptureWorker._run. AUDIO-GONE is what the Health panel counts as an
+    # "audio loss" — AUDIO-DROP is only the beat lock letting go, which every song ending does.
+    "AUDIO-GONE": 3, "AUDIO-SOURCE": 1,
 }
 
 # POST routes the action recorder skips, because they are already represented on the timeline
@@ -5436,6 +5497,10 @@ _TM_T0_MONO = time.monotonic()
 _TM_T0_WALL = time.time()
 _TM_EVENTS: deque = deque(maxlen=TM_EVENTS_MAX)
 _TM_EVENT_LAST: dict = {}         # kind -> (t_rel, entry) for storm collapsing
+# kind -> how many times it happened this session. Separate from _TM_EVENTS on purpose: that
+# ring evicts after TM_EVENTS_MAX and collapses storms into one row, and the Health panel's
+# TONIGHT line has to count every occurrence for the whole night regardless.
+_TM_KIND_COUNT: dict = {}
 _TM = None                        # the _SessionMetrics ring; None until _metrics_init()
 
 # Lock-free counters written from hot paths. Plain int/float updates on a plain dict: a lost
@@ -5973,6 +6038,7 @@ def _tm_event(kind, text, sev=1, dur=0.0, gap=TM_EVENT_GAP_S):
     t = _tm_rel()
     entry = [round(t, 3), kind, sev, text, dur, 1, 0]
     with _TM_LOCK:
+        _TM_KIND_COUNT[kind] = _TM_KIND_COUNT.get(kind, 0) + 1
         if gap > 0:
             prev = _TM_EVENT_LAST.get(kind)
             if prev is not None and t - prev[0] < gap:
@@ -5981,6 +6047,26 @@ def _tm_event(kind, text, sev=1, dur=0.0, gap=TM_EVENT_GAP_S):
         _TM_EVENTS.append(entry)
         _TM_EVENT_LAST[kind] = (t, entry)
     return entry
+
+
+# The DROP line's cause, in words for the Health panel. Keyed on the cause's leading token;
+# bulb_diag.log keeps the full engineering text.
+_DROP_CAUSE_WORDS = {
+    "ASSOCIATED": "on Wi-Fi but ignoring us",
+    "PINGS-BUT-SILENT": "on Wi-Fi but ignoring us",
+    "GONE-FROM-AP": "left Wi-Fi",
+    "UNREACHABLE": "off, or off Wi-Fi",
+}
+
+
+def _fmt_dur(s):
+    """90 -> "1m 30s", 42 -> "42s", 3700 -> "1h 1m". For event text a person reads."""
+    s = int(round(max(0.0, s)))
+    if s < 60:
+        return "%ds" % s
+    if s < 3600:
+        return "%dm %ds" % (s // 60, s % 60)
+    return "%dh %dm" % (s // 3600, (s % 3600) // 60)
 
 
 def _tm_close(entry, now=None):
@@ -6318,9 +6404,10 @@ def _metrics_sampler(engine):
             pass
 
 
-def _metrics_payload(since=0, events_only=False):
+def _metrics_payload(since=0, events_only=False, engine=None):
     """The GET /metrics body. Incremental by default — at 1Hz sampling and a 2s poll this is
-    two samples of 17 floats, regardless of how deep the ring is."""
+    two samples of 17 floats, regardless of how deep the ring is. With an engine it also
+    carries the Health panel's `health` block (SceneEngine.health_summary)."""
     now = time.monotonic()
     out = {
         "t0_wall": round(_TM_T0_WALL, 3),
@@ -6341,6 +6428,11 @@ def _metrics_payload(since=0, events_only=False):
             else:
                 events.append(list(e))
     out["events"] = events
+    if engine is not None:
+        try:
+            out["health"] = engine.health_summary()
+        except Exception as e:
+            out["health"] = {"error": repr(e)}
     if not events_only and _TM is not None:
         out.update(_TM.snapshot(since))
     return out
@@ -9178,6 +9270,13 @@ class SceneEngine:
         self._reconnect_next_t = 0.0
         self._reconnect_backoff_s = 60.0
         self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
+        # stage index -> {"drops", "down_s", "last_t", "cause", "down_since"} for the Health
+        # panel's PROBLEM LIGHTS. Lifetime-of-process and deliberately NOT reset on recovery,
+        # unlike _fault_since and _miss_counts above: "this light dropped three times tonight
+        # and is fine now" is the thing that panel exists to say. down_since is the monotonic
+        # time of the CURRENT drop, None while the light is up. Memory only, like every other
+        # telemetry store (see the _TM module comment).
+        self._drop_tally = {}
         # ip -> monotonic time a razer-armed strip last ANSWERED the watchdog's probe. Stamped by
         # _strip_watchdog_loop (every STRIP_WATCH_S) and read by the health monitor, which probes
         # the same devices with the same packet 20x less often — see _strip_answering_now.
@@ -11131,7 +11230,95 @@ class SceneEngine:
             self._strips_razer_exit(ip)
         if ips:
             _diag_record("RESYNC", "manual strip re-sync: %s" % (", ".join(ips),))
+            _tm_event("STRIP-RESYNC", "you re-synced %d strip%s"
+                      % (len(ips), "" if len(ips) == 1 else "s"), sev=1, gap=0)
         return len(ips)
+
+    def _light_label(self, ip):
+        """ "Light 7" — the number on the stage grid (1-based) — or the address if unmapped."""
+        try:
+            return "Light %d" % (self.light_map.index(ip) + 1)
+        except ValueError:
+            return ip
+
+    def _note_light_drop(self, i, cause, now=None):
+        """A confirmed light drop, for the Health panel: onto the timeline and into the tally.
+
+        Called by the health monitor beside its DROP diag line, with that line's `cause`. A
+        method rather than inline in the monitor only so a test can drive the real thing — the
+        monitor itself is a closure in a daemon thread."""
+        now = time.monotonic() if now is None else now
+        words = _DROP_CAUSE_WORDS.get(cause.split(" ", 1)[0], "not answering")
+        t = self._drop_tally.setdefault(i, {"drops": 0, "down_s": 0.0, "last_t": 0.0,
+                                            "cause": "", "down_since": None})
+        t["drops"] += 1
+        t["last_t"] = round(_tm_rel(now), 1)
+        t["cause"] = words
+        t["down_since"] = now
+        # gap=0: two lights dropping in the same second are two drops, not one row saying x2.
+        _tm_event("LIGHT-DROP", "Light %d dropped — %s" % (i + 1, words), sev=3, gap=0)
+
+    def _note_light_back(self, i, now=None):
+        """The recovery half of _note_light_drop. Adds this outage to the light's total and
+        leaves the drop COUNT alone — the tally is for the whole night, not the current fault."""
+        now = time.monotonic() if now is None else now
+        t = self._drop_tally.get(i)
+        down = None
+        if t is not None and t["down_since"] is not None:
+            down = max(0.0, now - t["down_since"])
+            t["down_s"] += down
+            t["down_since"] = None
+        _tm_event("LIGHT-BACK", "Light %d back%s" % (
+            i + 1, (" after %s" % _fmt_dur(down)) if down is not None else ""), sev=1, gap=0)
+
+    def health_summary(self):
+        """The Health panel's `health` block for GET /metrics: the four tiles' answers, the
+        TONIGHT counts, and PROBLEM LIGHTS. Cheap — a few dict reads; /metrics is cached 1s.
+
+        /metrics is unauthenticated (see its handler), so addresses go out as their last octet
+        only. The full address is in /diag, which is not."""
+        now = time.monotonic()
+        with _TM_LOCK:
+            counts = dict(_TM_KIND_COUNT)
+        mapped = [ip for ip in self.light_map if ip is not None]
+        problems = []
+        for i, t in self._drop_tally.items():
+            if not t["drops"]:
+                continue
+            ip = self.light_map[i] if i < len(self.light_map) else None
+            down_now = t["down_since"] is not None
+            problems.append({
+                "light": i + 1,
+                "ip": ("…." + ip.rsplit(".", 1)[-1]) if ip else "",
+                "drops": t["drops"],
+                "down_s": round(t["down_s"] + ((now - t["down_since"]) if down_now else 0.0), 1),
+                "last_t": t["last_t"],
+                "cause": t["cause"],
+                "down_now": down_now,
+            })
+        # Worst first: still down, then most drops, then most time down.
+        problems.sort(key=lambda p: (not p["down_now"], -p["drops"], -p["down_s"]))
+        at = self.audio_tempo
+        return {
+            "audio_source": at.source_name,
+            "audio_inputs": at.source_inputs,
+            "audio_no_signal": at.no_signal,
+            "lights_total": len(mapped),
+            "lights_down": len(self.offline_indices),
+            # _LAST_EXIT counts STARTS in the last CRASH_RESTART_WINDOW_S, and one of those is
+            # this process. A restart is every start after the first.
+            "restarts": max(0, int(_LAST_EXIT.get("restarts", 0) or 0) - 1),
+            "restart_window_h": round(CRASH_RESTART_WINDOW_S / 3600.0),
+            "strips": len(self._armed_strip_ips()),
+            # Load average only means something against the core count: 4.5 is a saturated Pi
+            # and an idle Mac.
+            "cores": os.cpu_count() or 1,
+            "light_drops": counts.get("LIGHT-DROP", 0),
+            "audio_losses": counts.get("AUDIO-GONE", 0) + counts.get("AUDIO-RESTART", 0),
+            "strip_resyncs": counts.get("STRIP-RESYNC", 0),
+            "strip_rearms": counts.get("STRIP-REARM", 0),
+            "problem_lights": problems,
+        }
 
     def _armed_strip_ips(self):
         """The strips this rig is currently streaming — whichever process is doing the streaming.
@@ -11592,6 +11779,14 @@ class SceneEngine:
                             _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes")
                             self.strips.rearm(ip)
                             self._strip_worker_rearm(ip)
+                            # After the re-arm, and fenced off from it: this loop is the only
+                            # thing that re-arms a strip, and a line for the Health panel must
+                            # never be the reason one did not happen.
+                            try:
+                                _tm_event("STRIP-REARM", "%s stopped answering, re-armed"
+                                          % self._light_label(ip), sev=2)
+                            except Exception:
+                                pass
                         misses[ip] = 0
                     else:
                         misses[ip] = misses.get(ip, 0) + 1
@@ -20970,6 +21165,10 @@ class SceneEngine:
                         # be read against each other -- a DROP that says state=not_replying and
                         # never reappears with state=lan_off is a false alarm, visibly.
                         st = next((f["state"] for f in faults if f["index"] == i), "?")
+                        try:        # telemetry must never cost the fault bookkeeping below
+                            self._note_light_drop(i, cause)
+                        except Exception:
+                            pass
                         _diag_record("DROP",
                             f"L{i} {ip} mac={mac} snr={assoc.get(mac, '?')} "
                             f"state={st} age=0.0s — {cause} | "
@@ -20980,6 +21179,10 @@ class SceneEngine:
                     recovered = self.offline_indices - confirmed
                     for i in recovered:
                         ip = self.light_map[i]
+                        try:
+                            self._note_light_back(i)
+                        except Exception:
+                            pass
                         _diag_record("RECOVER",
                             f"L{i} {ip} back online after "
                             f"{('%.0fs' % was_down[i]) if i in was_down else '?'} | "
@@ -21638,7 +21841,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     events = [e for e in entries
                               if e["kind"] in ("DROP", "RECOVER", "APLOG",
                                                "AUDIO-LOCK", "AUDIO-DROP", "AUDIO-ERR",
-                                               "AUDIO-WARMUP")]
+                                               "AUDIO-WARMUP", "AUDIO-GONE", "AUDIO-SOURCE")]
                     body = json.dumps({"now": now, "sample_s": DIAG_SAMPLE_S,
                                 "light_map": engine.light_map,
                                 "events": events, "entries": entries}).encode()
@@ -21652,6 +21855,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # memory, audio backlog/shed/skew, stalls, last_exit. Event text is scene and
                 # route names, not network topology. /diag stays gated because it sits beside
                 # /deploy and can dump the raw log and ARP/lease tables; this can't do either.
+                # The `health` block names light NUMBERS and carries only each problem light's
+                # last address octet — see SceneEngine.health_summary.
                 _qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 try:
                     _since = int(_qs.get("since", ["0"])[0])
@@ -21674,7 +21879,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     self._json_bytes(_cache["body"])
                     return
                 try:
-                    body = json.dumps(_metrics_payload(_since, _events_only)).encode()
+                    body = json.dumps(_metrics_payload(_since, _events_only, engine)).encode()
                 except Exception as e:
                     body = json.dumps({"error": repr(e)}).encode()
                 _cache["t"] = _now_m

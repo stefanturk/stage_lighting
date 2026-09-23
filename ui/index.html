@@ -1455,7 +1455,6 @@
       pointer-events: none;
       z-index: 2;
     }
-    /* ── Signal-level overlay (opened by the Signals button) ── */
     /* ── Health panel ──────────────────────────────────────────────────────────
        Full-screen overlay, same shape as .signal-modal / #mapping-overlay. It is NOT
        appended to .right-col: that column is align-self:flex-start under
@@ -1465,71 +1464,98 @@
     .health-modal.hidden { display: none; }
     .health-inner { background: #0b0b0b; border: 1px solid #262626; border-radius: 12px;
                     margin: 14px; padding: 14px 16px; width: 100%; max-width: 1100px;
-                    overflow-y: auto; -webkit-overflow-scrolling: touch; }
+                    overflow-y: auto; -webkit-overflow-scrolling: touch;
+                    display: flex; flex-direction: column; }
+    /* Column flex only so the button row can sit on the bottom edge (margin-top:auto) when the
+       content is short. Children must not shrink, or a tall night squashes instead of scrolls. */
+    .health-inner > * { flex-shrink: 0; }
     .health-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; }
     .health-head h3 { margin: 0; font-size: 12px; color: #aaa; text-transform: uppercase;
                       letter-spacing: 2px; font-weight: 700; }
     .health-sub { font-size: 9px; color: #555; letter-spacing: 0.8px; }
-    /* margin-left:auto lives on the FIRST button of the right-hand cluster, not on
-       .health-close: it absorbs the free space so the whole cluster sits together at the right.
-       Put it on a later button instead and the earlier ones strand next to the title with a gap
-       between them. It moved from .health-resync to .health-restart 2026-09-19 when Restart was
-       added to the left of Re-sync — if the order ever changes again, this moves with it. */
-    .health-restart { margin-left: auto; position: relative; overflow: hidden;
-                      font-size: 10px; font-weight: 700; letter-spacing: 1px;
-                      text-transform: uppercase; color: #c55; background: #111;
-                      border: 1px solid #5a2a2a; border-radius: 8px; padding: 6px 14px; }
-    .health-restart:disabled { color: #555; border-color: #262626; }
+    /* The bottom row. Size, padding and font come from .device-filter-actions button, like
+       every other menu; these only colour the two action buttons. `!important` on the border
+       for the same reason .device-filter-save needs it: the generic rule's border is more
+       specific. Sticky, because this panel can be taller than the iPad, and Close must never
+       be something you scroll to find. */
+    .health-actions { position: sticky; bottom: -14px; background: #0b0b0b;
+                      margin: auto -16px -14px; padding: 10px 16px 14px;
+                      border-top: 1px solid #1c1c1c; }
+    .health-restart { position: relative; overflow: hidden; color: #c55; background: #111;
+                      border-color: #5a2a2a !important; }
+    .health-restart:disabled { color: #555; border-color: #262626 !important; }
     /* The hold bar. A child rather than ::after so the JS can drive it with one style write and
        snap it back on release without fighting a keyframe animation's own timeline. It sits
        UNDER the label (z-index) and is why .health-restart is position:relative;overflow:hidden. */
     .health-restart .hold-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0;
                                  background: #5a2a2a; z-index: 0; }
     .health-restart > span.hold-label { position: relative; z-index: 1; }
-    .health-resync { font-size: 10px; font-weight: 700; letter-spacing: 1px;
-                     text-transform: uppercase; color: #6a6; background: #111;
-                     border: 1px solid #2a5a2a; border-radius: 8px; padding: 6px 14px; }
-    .health-resync:disabled { color: #555; border-color: #262626; }
-    .health-close { font-size: 10px; font-weight: 700; letter-spacing: 2px;
-                    text-transform: uppercase; color: #888; background: #111;
-                    border: 1px solid #262626; border-radius: 8px; padding: 6px 14px; }
-    /* Warnings band + the "how far behind" readout */
-    .health-warn-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
-    .health-chip { font-size: 9px; letter-spacing: 0.8px; text-transform: lowercase;
-                   border-radius: 8px; padding: 4px 9px; border: 1px solid #262626;
-                   background: #111; color: #888; }
-    .health-chip.bad { border-color: #a00; background: #3a0000; color: #f66; }
-    .health-chip.ok  { border-color: #1d3a24; background: #0d1a11; color: #44e07a; }
-    .health-behind { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px;
-                     border: 1px solid #262626; background: #111; border-radius: 8px;
-                     padding: 8px 12px; }
-    .health-behind b { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums;
-                       color: #e0e0e0; line-height: 1; }
-    .health-behind .why { font-size: 9px; color: #888; letter-spacing: 0.8px; }
-    .health-behind .sub { margin-left: auto; font-size: 9px; color: #666; text-align: right;
-                          letter-spacing: 0.8px; }
-    /* Timeline + charts */
-    .health-range { display: flex; gap: 6px; margin-bottom: 8px; }
+    .health-resync { color: #6a6; background: #111; border-color: #2a5a2a !important; }
+    .health-resync:disabled { color: #555; border-color: #262626 !important; }
+    /* Built for a two-second glance mid-show, and for "what did I miss" afterwards. Four tiles
+       that never move, a one-line count of tonight's trouble, a timeline read for SHAPE (detail
+       only on tap), and a problem-lights list that does not exist on a good night. The old panel
+       of ten engineering sparklines was replaced 2026-09-23; its numbers still live in /metrics
+       and hil/, just not here. */
+    .health-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+                    margin-bottom: 10px; }
+    @media (max-width: 820px) { .health-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .health-tile { border: 1px solid #262626; background: #111; border-radius: 10px;
+                   padding: 10px 12px; cursor: pointer; min-width: 0;
+                   -webkit-tap-highlight-color: transparent; }
+    .health-tile.open { border-color: #555; }
+    .health-tile .t-name { font-size: 9px; font-weight: 700; letter-spacing: 1.5px; color: #777; }
+    .health-tile .t-main { display: flex; align-items: center; gap: 8px; margin-top: 6px;
+                           font-size: 22px; font-weight: 700; color: #e8e8e8; line-height: 1.1;
+                           white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                           font-variant-numeric: tabular-nums; }
+    .health-tile .t-sub { font-size: 11px; color: #888; margin-top: 3px; white-space: nowrap;
+                          overflow: hidden; text-overflow: ellipsis; }
+    .health-dot { flex: 0 0 auto; width: 11px; height: 11px; border-radius: 50%; background: #444; }
+    .health-dot.ok { background: #44e07a; }
+    .health-dot.warn { background: #e8a33d; }
+    .health-dot.bad { background: #f33; box-shadow: 0 0 8px #f33; }
+    .health-tile.bad { border-color: #6a1a1a; background: #1a0b0b; }
+    .health-tile.warn { border-color: #5a4217; }
+    .health-spark { border: 1px solid #262626; background: #111; border-radius: 8px;
+                    padding: 6px 10px; margin: -2px 0 10px; }
+    .health-spark svg { display: block; width: 100%; }
+    .health-cap { font-size: 9px; font-weight: 700; letter-spacing: 1.5px; color: #777;
+                  margin: 4px 0 6px; display: flex; align-items: center; gap: 8px; }
+    .health-cap span { font-weight: 400; letter-spacing: 0.5px; color: #555; }
+    /* TONIGHT */
+    .health-tally { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+    .health-tally button { font-size: 13px; color: #aaa; background: #111;
+                           border: 1px solid #262626; border-radius: 8px; padding: 6px 12px; }
+    .health-tally button b { color: #e8e8e8; font-size: 15px; margin-right: 3px;
+                             font-variant-numeric: tabular-nums; }
+    .health-tally button.some b { color: #f66; }
+    .health-tally button.active { border-color: #888; background: #1c1c1c; }
+    /* Timeline */
+    .health-range { display: flex; gap: 6px; margin-left: auto; }
     .health-range button { font-size: 9px; font-weight: 700; letter-spacing: 1.5px;
                            text-transform: uppercase; color: #888; background: #111;
                            border: 1px solid #262626; border-radius: 8px; padding: 5px 11px; }
     .health-range button.active { color: #e0e0e0; border-color: #444; background: #181818; }
     .health-block { border: 1px solid #262626; background: #111; border-radius: 8px;
-                    padding: 8px 10px 4px; margin-bottom: 8px; }
-    .health-label { font-size: 7px; color: #999; letter-spacing: 1px;
-                    text-transform: lowercase; margin-bottom: 3px; }
-    .health-label span { color: #666; }
+                    padding: 8px 10px; margin-bottom: 12px; }
     .health-block svg { display: block; width: 100%; }
-    .health-charts { display: flex; flex-wrap: wrap; gap: 8px; }
-    .health-charts .health-block { flex: 1 1 300px; margin-bottom: 0; }
-    /* Insights + event detail */
-    .health-insight { font-size: 11px; color: #ccc; line-height: 1.55; padding: 2px 0; }
-    .health-insight b { color: #f66; font-weight: 600; }
-    .health-empty { font-size: 10px; color: #555; letter-spacing: 0.8px; padding: 4px 0; }
-    #health-detail { font-size: 10px; color: #aaa; line-height: 1.5; min-height: 14px;
-                     padding: 4px 0 0; }
-    #health-detail b { color: #e0e0e0; }
+    #health-timeline { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+    .health-hint { font-size: 11px; color: #555; padding: 6px 0 0; }
+    #health-detail { margin-top: 8px; border-top: 1px solid #222; padding-top: 6px; }
+    #health-detail .d-head { font-size: 11px; color: #888; margin-bottom: 4px; }
+    .health-row { display: flex; gap: 10px; font-size: 13px; color: #ccc; line-height: 1.6; }
+    .health-row .r-t { color: #666; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
+    .health-row .r-dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%;
+                         margin-top: 7px; }
+    /* PROBLEM LIGHTS */
+    .health-problem .health-row { border-top: 1px solid #1c1c1c; padding: 4px 0; }
+    .health-problem .health-row:first-of-type { border-top: 0; }
+    .health-problem .p-name { color: #e8e8e8; font-weight: 700; flex: 0 0 64px; }
+    .health-problem .p-ip { color: #555; flex: 0 0 44px; }
+    .health-problem .p-now { color: #f66; font-weight: 700; font-size: 10px; letter-spacing: 1px; }
 
+    /* ── Signal-level overlay (opened by the Signals button) ── */
     .signal-modal {
       position: fixed; inset: 0;
       background: rgba(0,0,0,0.75);
@@ -2548,50 +2574,51 @@
     </div>
   </div>
 
-  <!-- Signal-level overlay (opened by the Signals button) -->
+  <!-- Health panel (opened by the Health button) -->
   <div id="health-modal" class="health-modal hidden">
     <div class="health-inner">
       <div class="health-head">
         <h3>Health</h3>
         <span class="health-sub" id="health-uptime"></span>
-        <!-- Manual recovery for a strip that has silently dropped out of streaming mode and is
-             frozen on one colour. Nothing can detect that state, so this cannot be automatic —
-             the periodic version of it blinked the rope every 10s and was removed 2026-09-16.
-             Lives here because Health is the "something looks wrong" panel. -->
-        <!-- Restart the whole server process. Held for 5s rather than tapped: this takes the
-             stage dark for ~15s, and the Health panel is something you open mid-show. The hold
-             is wired by attachHoldConfirm() at load, not by an onclick. -->
+      </div>
+
+      <!-- 1. The glance: four tiles, always in the same place. Tap one for its recent history. -->
+      <div class="health-tiles" id="health-tiles"></div>
+      <div class="health-spark" id="health-spark" hidden></div>
+
+      <!-- 2. "I wasn't looking": tonight's counts. Tap one to show only that on the timeline. -->
+      <div class="health-cap">TONIGHT</div>
+      <div class="health-tally" id="health-tally"></div>
+
+      <!-- 3. When. Read for shape; tap it to open a small window of detail around that moment. -->
+      <div class="health-cap">WHAT HAPPENED <div class="health-range" id="health-range"></div></div>
+      <div class="health-block">
+        <div id="health-timeline"></div>
+        <div id="health-detail" hidden></div>
+        <div class="health-hint" id="health-hint">tap the timeline to see what happened there</div>
+      </div>
+
+      <!-- 4. Only exists when a light has dropped this session. -->
+      <div id="health-problem" class="health-problem" hidden>
+        <div class="health-cap">PROBLEM LIGHTS</div>
+        <div class="health-block" id="health-problem-list"></div>
+      </div>
+
+      <!-- Along the bottom, like every other menu: actions lead, the way out trails.
+           Restart the whole server process. Held for 5s rather than tapped: this takes the
+           stage dark for ~15s, and the Health panel is something you open mid-show. The hold
+           is wired by attachHoldConfirm() at load, not by an onclick.
+           Re-sync is the manual recovery for a strip that has silently dropped out of streaming
+           mode and is frozen on one colour. Nothing can detect that state, so this cannot be
+           automatic — the periodic version of it blinked the rope every 10s and was removed
+           2026-09-16. Lives here because Health is the "something looks wrong" panel. -->
+      <div class="device-filter-actions health-actions">
         <button class="health-restart" id="health-restart-btn"
-                title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart</span></button>
+                title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart (hold)</span></button>
         <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
                 title="Force every strip back into streaming mode. Use when a strip is stuck on one colour.">Re-sync Strips</button>
-        <button class="health-close" onclick="closeHealth()">Close</button>
+        <button class="device-filter-cancel" onclick="closeHealth()">Close</button>
       </div>
-
-      <!-- 1. What's wrong RIGHT NOW -->
-      <div class="health-warn-row" id="health-warns"></div>
-      <div class="health-behind">
-        <b id="health-behind-val">–</b>
-        <span class="why" id="health-behind-why"></span>
-        <span class="sub" id="health-behind-sub"></span>
-      </div>
-
-      <!-- 2. What broke, and when -->
-      <div class="health-range" id="health-range"></div>
-      <div class="health-block">
-        <div class="health-label">timeline <span id="health-tl-span"></span></div>
-        <div id="health-timeline"></div>
-        <div id="health-detail">tap a mark for detail</div>
-      </div>
-
-      <!-- 3. Insights -->
-      <div class="health-block">
-        <div class="health-label">insights</div>
-        <div id="health-insights"></div>
-      </div>
-
-      <!-- 4. Supporting series -->
-      <div class="health-charts" id="health-charts"></div>
     </div>
   </div>
 
@@ -6333,33 +6360,40 @@
   // either — the timeline needs hit-testing so a mark can be tapped for detail, which SVG
   // gives free via DOM events. And not CSS bars (the existing .level-meter-fill idiom):
   // 2000 points x 6 series is ~12000 DOM nodes, versus six <polyline> elements.
-  let _healthTimer = null, _healthData = null, _healthSince = 0, _healthRange = 600;
+  let _healthTimer = null, _healthData = null, _healthSince = 0, _healthRange = 0;
   let _healthPollSaved = null, _healthTimes = [];
+  // What the viewer has opened: one tile's history, one TONIGHT filter, one moment on the
+  // timeline (seconds since server start). All three survive the 2s re-render.
+  let _healthTile = null, _healthFilter = null, _healthSel = null, _healthWired = false;
 
-  const HEALTH_RANGES = [[60, '1m'], [600, '10m'], [3600, '1h'], [0, 'all']];
-  // Series shown as small multiples, in order. [key, label, unit, color, scaleHint]
-  const HEALTH_CHARTS = [
-    ['audio_backlog_s', 'audio backlog', 's', '#f66', null],
-    ['audio_shed_rate', 'audio dropped', 's/s', '#f33', null],
-    ['strip_fps', 'strip frames', '/s', '#44e07a', null],
-    ['proc_cpu_pct', 'process cpu', '%', '#e8a33d', 100],
-    ['frame_late_flush', 'late strip ticks', '/s', '#f66', null],
-    ['threads', 'threads', '', '#888', null],
-    // The air rather than the box (2026-09-16). tx blocked is what the show asked to say and
-    // the 20-packets/sec/bulb cap refused; probe round-trip is how long the same UDP, to the
-    // same lights, on the same channel, takes to come back — late replies lead lost ones.
-    ['tx_blocked_pps', 'sends blocked by rate cap', '/s', '#e8a33d', null],
-    ['probe_ms', 'light probe round-trip', 'ms', '#6cf', null],
-    // Read alongside "lights probed": the two loops that issue this probe cover different
-    // populations, so 25% missed is one rope out of four armed strips, or five lights out of
-    // twenty mapped, depending on which one produced the sample.
-    ['probe_miss_pct', 'probes unanswered', '%', '#f66', 100],
-    ['probe_n', 'lights probed', '', '#888', null],
-  ];
+  const HEALTH_RANGES = [[600, '10m'], [3600, '1h'], [0, 'all']];
+  const HEALTH_SEL_S = 60;          // the detail window is this far either side of the tap
+  const HEALTH_DETAIL_MAX = 6;      // rows, before "and N more"
+  const HEALTH_COLOR = { bad: '#f33', warn: '#e8a33d', ok: '#44e07a', info: '#6af' };
+
+  // The only event kinds this panel shows: the ones that answer "what broke". Everything else
+  // the server records (actions, holds, slow scenes, beat-lock comings and goings) stays in
+  // /metrics for hil/ and for /diag. [colour, plain title or null to use the server's own
+  // text, TONIGHT group]. A null title means the server already writes that text for people.
+  const HEALTH_KINDS = {
+    'LIGHT-DROP':    ['bad',  null, 'lights'],
+    'LIGHT-BACK':    ['ok',   null, 'lights'],
+    'AUDIO-GONE':    ['bad',  null, 'audio'],
+    'AUDIO-RESTART': ['bad',  'Sound input crashed and restarted', 'audio'],
+    'AUDIO-SOURCE':  ['info', null, 'audio'],
+    'AUDIO-LAG':     ['warn', 'Sound fell behind', 'audio'],
+    'STRIP-REARM':   ['warn', null, 'strips'],
+    'STRIP-RESYNC':  ['info', null, 'strips'],
+    'STRIP-WORKER':  ['warn', 'Strip sender restarted', 'strips'],
+    'STALL':         ['bad',  'Lights froze — scene restarted', null],
+    'SCENE-CRASH':   ['bad',  'A scene crashed — restarted', null],
+    'BOOT':          ['info', 'Program started', 'restarts'],
+  };
 
   function openHealth() {
     document.getElementById('health-modal').classList.remove('hidden');
     if (!document.getElementById('health-range').childNodes.length) _healthBuildRange();
+    if (!_healthWired) _healthWire();
     _healthSince = 0; _healthData = null;
     // The stage map is behind a full-screen overlay, so its 30Hz refresh is buying nothing.
     // Backing off while the panel is open keeps the observer from dominating what it observes.
@@ -6481,6 +6515,7 @@
         });
         _healthTimes = _healthTimes.slice(-keep);
         _healthData.events = d.events;
+        _healthData.health = d.health;
         _healthData.now_rel = d.now_rel; _healthData.uptime_s = d.uptime_s;
       }
       _healthSince = d.next;
@@ -6497,33 +6532,65 @@
     return (_healthTimes && i < _healthTimes.length) ? _healthTimes[i] : _healthData.now_rel;
   }
 
+  // "all" means since the program started, not since the oldest sample the ring still holds:
+  // events (BOOT among them) are stamped from 0, and a window that began at the first sample
+  // pushed them off the left edge.
   function _healthWindow() {
-    const d = _healthData, n = _healthSeries('cpu_load1').length;
-    const t1 = d.now_rel;
-    const t0 = _healthRange ? Math.max(0, t1 - _healthRange) : (n ? _healthT(0) : 0);
-    return [t0, t1];
+    const t1 = _healthData.now_rel;
+    return [_healthRange ? Math.max(0, t1 - _healthRange) : 0, t1];
   }
 
   function _fmtDur(s) {
-    if (s < 90) return Math.round(s) + 's';
-    if (s < 5400) return (s / 60).toFixed(s < 600 ? 1 : 0) + 'm';
-    return (s / 3600).toFixed(1) + 'h';
+    s = Math.max(0, Math.round(s));
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm' + (s < 600 && s % 60 ? ' ' + (s % 60) + 's' : '');
+    return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
   }
   function _fmtClock(tRel) {
     const d = new Date((_healthData.t0_wall + tRel) * 1000);
     return d.toTimeString().slice(0, 8);
   }
+  function _hEsc(t) {
+    return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  // One listener per container, attached once. The contents are rebuilt every 2s, so a
+  // listener on each tile/mark would be thrown away with it — and a tap landing mid-rebuild
+  // would be lost.
+  function _healthWire() {
+    _healthWired = true;
+    document.getElementById('health-tiles').addEventListener('click', (e) => {
+      const el = e.target.closest('[data-tile]');
+      if (!el) return;
+      const k = el.getAttribute('data-tile');
+      _healthTile = (_healthTile === k) ? null : k;
+      _healthRender();
+    });
+    document.getElementById('health-tally').addEventListener('click', (e) => {
+      const el = e.target.closest('[data-group]');
+      if (!el) return;
+      const g = el.getAttribute('data-group');
+      _healthFilter = (_healthFilter === g) ? null : g;
+      _healthRender();
+    });
+    document.getElementById('health-timeline').addEventListener('click', _healthTimelineTap);
+    document.getElementById('health-detail').addEventListener('click', (e) => {
+      if (e.target.closest('[data-close]')) { _healthSel = null; _healthRender(); }
+    });
+  }
 
   // ── Rendering ────────────────────────────────────────────────────────────────
   function _healthRender() {
     if (!_healthData) return;
-    _healthRenderNow();
+    const h = _healthData.health || {};
+    _healthRenderTiles(h);
+    _healthRenderSpark();
+    _healthRenderTally(h);
     _healthRenderTimeline();
-    _healthRenderInsights();
-    _healthRenderCharts();
+    _healthRenderDetail();
+    _healthRenderProblems(h);
     document.getElementById('health-uptime').textContent =
-      'session ' + _fmtDur(_healthData.uptime_s) +
-      ' · ' + _healthData.sample_s + 's samples' +
+      'running ' + _fmtDur(_healthData.uptime_s) +
       (_healthData.sim_devices ? ' · SIMULATED DEVICES' : '');
   }
 
@@ -6532,262 +6599,288 @@
     return a.length ? a[a.length - 1] : (dflt === undefined ? 0 : dflt);
   }
 
-  // The warning set is evaluated client-side from the same series the charts draw, so a chip
-  // and the chart under it can never disagree.
-  function _healthWarnings() {
-    const w = [];
-    const backlog = _last('audio_backlog_s'), shed = _last('audio_shed_rate');
-    const mem = _last('mem_avail_mb'), cpu = _last('cpu_load1');
-    const late = _last('frame_late_flush'), slip = _last('sample_slip_ms');
-    if (shed > 0.001) w.push(['dropping audio', 'bad']);
-    if (backlog > 1.0) w.push(['audio backlog ' + backlog.toFixed(1) + 's', 'bad']);
-    if (cpu > 4.0) w.push(['cpu load ' + cpu.toFixed(1), 'bad']);
-    if (mem >= 0 && mem < 20) w.push(['memory ' + mem.toFixed(0) + 'MB', 'bad']);
-    if (late > 2) w.push(['strip ticks late', 'bad']);
-    if (slip > 200) w.push(['server not keeping up', 'bad']);
-    return w;
-  }
+  // The four tiles. Each answers one question in one word, with the number behind it
+  // underneath, and a dot: green nothing to do, amber worth a look, red act now. `series` is
+  // what the tile draws when tapped — the one chart that survives on this panel.
+  function _healthTileData(h) {
+    const tiles = [];
 
-  function _healthRenderNow() {
-    const warns = _healthWarnings();
-    const box = document.getElementById('health-warns');
-    box.innerHTML = '';
-    if (!warns.length) {
-      const c = document.createElement('span');
-      c.className = 'health-chip ok'; c.textContent = 'no warnings';
-      box.appendChild(c);
-    } else warns.forEach(([txt, cls]) => {
-      const c = document.createElement('span');
-      c.className = 'health-chip ' + cls; c.textContent = txt;
-      box.appendChild(c);
+    // SOUND — which input we are listening to, and whether it is keeping up.
+    const src = h.audio_source || 'none';
+    const backlog = _last('audio_backlog_s'), shed = _last('audio_shed_rate');
+    let s = { key: 'sound', name: 'SOUND', dot: 'ok', main: src, sub: 'hearing music',
+              series: ['audio_backlog_s', 'how far behind the music, seconds', 's'] };
+    if (src === 'none') { s.dot = 'bad'; s.main = 'No input'; s.sub = 'nothing to listen to'; }
+    else if (shed > 0.001) { s.dot = 'bad'; s.sub = 'losing sound'; }
+    else if (backlog > 1.0) { s.dot = 'warn'; s.sub = backlog.toFixed(1) + 's behind the music'; }
+    else if (src === 'Aux' && h.audio_inputs === 1) { s.dot = 'warn'; s.sub = 'only 1 of 2 inputs'; }
+    else if (h.audio_no_signal) { s.sub = 'quiet — no music'; }
+    tiles.push(s);
+
+    // LIGHTS — how many are answering. Red the moment one is confirmed down (~90s).
+    const total = h.lights_total || 0, down = h.lights_down || 0;
+    tiles.push({
+      key: 'lights', name: 'LIGHTS',
+      dot: !total ? '' : (down ? 'bad' : 'ok'),
+      main: total ? (total - down) + ' of ' + total : 'none mapped',
+      sub: !total ? '' : (down ? down + ' not answering' : 'all answering'),
+      series: ['probe_miss_pct', 'replies missed, % — a little is normal on Wi-Fi', '%'],
     });
 
-    // "How far behind are we" — one number, and crucially the NAME of whichever term is
-    // dominating it, so it points at a cause instead of just being a scary figure.
-    const terms = [
-      [_last('audio_backlog_s'), 'audio backlog'],
-      [_last('sample_slip_ms') / 1000, 'server scheduling'],
-      [_last('frame_late_flush') * 0.025, 'late strip frames'],
-    ];
-    terms.sort((a, b) => b[0] - a[0]);
-    const [worst, why] = terms[0];
-    document.getElementById('health-behind-val').textContent = worst.toFixed(2) + 's';
-    document.getElementById('health-behind-why').textContent = worst > 0.05 ? '— ' + why : '— nominal';
-    const shed = _last('audio_shed_rate');
-    document.getElementById('health-behind-sub').innerHTML =
-      (shed > 0.001 ? 'dropping ' + shed.toFixed(2) + 's of audio per second'
-                    : 'no audio being dropped') +
-      '<br>cpu ' + _last('proc_cpu_pct').toFixed(0) + '% · ' +
-      (_last('mem_avail_mb') >= 0 ? _last('mem_avail_mb').toFixed(0) + 'MB free' : 'mem n/a');
+    // CPU — this program's share of one core, and the whole machine's load against its cores.
+    const pct = _last('proc_cpu_pct'), load = _last('cpu_load1'), cores = h.cores || 1;
+    tiles.push({
+      key: 'cpu', name: 'CPU',
+      dot: (pct >= 100 || load > cores) ? 'bad' : (pct >= 80 || load > 0.75 * cores) ? 'warn' : 'ok',
+      main: pct.toFixed(0) + '%',
+      sub: 'machine load ' + load.toFixed(1) + ' of ' + cores,
+      series: ['proc_cpu_pct', "this program's CPU, %", '%'],
+    });
+
+    // STRIPS — updates per second on the wire, which is what you see as smoothness.
+    // 30-40 reads as smooth by eye on this rig; under 30 you can see it.
+    const n = h.strips || 0, hz = _last('flush_hz');
+    tiles.push({
+      key: 'strips', name: 'STRIPS',
+      dot: !n ? '' : hz >= 30 ? 'ok' : hz >= 20 ? 'warn' : 'bad',
+      main: n ? hz.toFixed(0) + ' /s' : 'none',
+      sub: !n ? 'no strips running'
+              : (hz >= 30 ? 'smooth' : hz >= 20 ? 'a bit choppy' : 'choppy') + ' · ' + n +
+                ' strip' + (n === 1 ? '' : 's'),
+      series: ['flush_hz', 'strip updates per second', '/s'],
+    });
+    return tiles;
   }
 
-  const HEALTH_EVENT_COLOR = {
-    'AUDIO-DROP': '#f33', 'AUDIO-LAG': '#f33', 'AUDIO-LAG-SNARE': '#e8a33d',
-    'AUDIO-WARMUP': '#e8a33d', 'AUDIO-ERR': '#f33', 'AUDIO-RESTART': '#f33',
-    'STALL': '#f33', 'TXFAIL': '#e8a33d', 'SCENE-SLOW': '#e8a33d',
-    'BOOT': '#ccc', 'SIM': '#6af', 'AUDIO-HEAL': '#44e07a',
-    'AUDIO-SILENCE': '#555', 'AUDIO-LOCK': '#44e07a',
-  };
-  const HEALTH_ACTION_KINDS = { 'ACT': 1, 'HOLD': 1, 'TAPCHASE': 1 };
+  function _healthRenderTiles(h) {
+    document.getElementById('health-tiles').innerHTML = _healthTileData(h).map(t =>
+      '<div class="health-tile ' + (t.dot === 'ok' ? '' : t.dot) +
+      (_healthTile === t.key ? ' open' : '') + '" data-tile="' + t.key + '">' +
+      '<div class="t-name">' + t.name + '</div>' +
+      '<div class="t-main"><i class="health-dot ' + t.dot + '"></i>' + _hEsc(t.main) + '</div>' +
+      '<div class="t-sub">' + _hEsc(t.sub || ' ') + '</div></div>').join('');
+  }
+
+  // Axis text: small and grey on purpose — context for the marks, never competing with them.
+  const HEALTH_AXIS = 'font-size="9" fill="#666"';
+
+  // A round number at or above v, so an axis reads 0 / 25 / 50 rather than 0 / 23.4 / 46.8.
+  function _healthNiceMax(v) {
+    if (!(v > 0)) return 1;
+    const p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p;
+    return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
+  }
+  function _healthAxisNum(v) {
+    return v >= 100 || v === Math.round(v) ? v.toFixed(0) : v >= 10 ? v.toFixed(0) : v.toFixed(1);
+  }
+
+  // Clock labels under a chart: five of them, spanning [t0, t0+span], starting at pixel L.
+  function _healthXAxis(t0, span, L, W, y) {
+    const clk = span < 600 ? 8 : 5;
+    let s = '';
+    for (let i = 0; i <= 4; i++) {
+      const tt = t0 + span * i / 4, px = L + (W - L) * i / 4;
+      const anchor = i === 0 ? 'start' : i === 4 ? 'end' : 'middle';
+      s += '<text x="' + px.toFixed(1) + '" y="' + y + '" ' + HEALTH_AXIS +
+           ' text-anchor="' + anchor + '">' + _fmtClock(tt).slice(0, clk) + '</text>';
+    }
+    return s;
+  }
+
+  function _healthRenderSpark() {
+    const host = document.getElementById('health-spark');
+    const t = _healthTile && _healthTileData(_healthData.health || {})
+                               .find(x => x.key === _healthTile);
+    if (!t) { host.hidden = true; host.innerHTML = ''; return; }
+    host.hidden = false;
+    const [key, label, unit] = t.series, a = _healthSeries(key);
+    const [t0, t1] = _healthWindow(), span = Math.max(1, t1 - t0);
+    // L = room for the Y numbers on the left; the plot is [L, W] x [TOP, BOT].
+    const W = Math.max(280, host.clientWidth - 20), L = 34, TOP = 6, BOT = 62, H = BOT + 14;
+    let max = 0;
+    for (let i = 0; i < a.length; i++) if (_healthT(i) >= t0) max = Math.max(max, a[i]);
+    const top = _healthNiceMax(max);
+    const y = v => BOT - (Math.max(0, v) / top) * (BOT - TOP);
+    // Pixel coordinates, not viewBox+preserveAspectRatio="none" — that distorts stroke widths
+    // and needs vector-effect, which is unreliable on older iPad WebKit.
+    let s = '<svg viewBox="0 0 ' + W + ' ' + H + '" height="' + H + '">';
+    [0, top / 2, top].forEach(v => {
+      const yy = y(v).toFixed(1);
+      s += '<line x1="' + L + '" y1="' + yy + '" x2="' + W + '" y2="' + yy +
+           '" stroke="#222" stroke-width="1"/>';
+      s += '<text x="' + (L - 4) + '" y="' + (+yy + 3) + '" ' + HEALTH_AXIS +
+           ' text-anchor="end">' + _healthAxisNum(v) + unit + '</text>';
+    });
+    let pts = '';
+    for (let i = 0; i < a.length; i++) {
+      const tt = _healthT(i);
+      if (tt < t0) continue;
+      pts += (L + ((tt - t0) / span) * (W - L)).toFixed(1) + ',' + y(a[i]).toFixed(1) + ' ';
+    }
+    if (pts) s += '<polyline points="' + pts + '" fill="none" stroke="' +
+                  (HEALTH_COLOR[t.dot] || '#888') + '" stroke-width="1.5"/>';
+    s += _healthXAxis(t0, span, L, W, H - 2) + '</svg>';
+    const cur = a.length ? a[a.length - 1] : 0;
+    const f = v => v >= 100 ? v.toFixed(0) : v.toFixed(1);
+    host.innerHTML =
+      '<div class="health-cap">' + _hEsc(label) + '<span>now ' + f(cur) + unit +
+      ' · highest ' + f(max) + unit + '</span></div>' + s;
+  }
+
+  // TONIGHT: counts since the program started — except restarts, which by their nature have
+  // to be counted across starts (the server keeps them for 24h; see health_summary).
+  function _healthRenderTally(h) {
+    const hrs = h.restart_window_h || 24;
+    const items = [
+      ['lights',   h.light_drops || 0,   'light drop', 'light drops'],
+      ['audio',    h.audio_losses || 0,  'sound loss', 'sound losses'],
+      ['restarts', h.restarts || 0,      'restart in ' + hrs + 'h', 'restarts in ' + hrs + 'h'],
+      ['strips',   (h.strip_rearms || 0) + (h.strip_resyncs || 0), 'strip re-arm', 'strip re-arms'],
+    ];
+    document.getElementById('health-tally').innerHTML = items.map(([g, n, one, many]) =>
+      '<button data-group="' + g + '" class="' + (n ? 'some' : '') +
+      (_healthFilter === g ? ' active' : '') + '"><b>' + n + '</b>' +
+      (n === 1 ? one : many) + '</button>').join('');
+  }
+
+  // The events this panel shows, oldest first, narrowed by the TONIGHT filter if one is on.
+  function _healthEvents() {
+    return (_healthData.events || []).filter(e => {
+      const k = HEALTH_KINDS[e[1]];
+      // AUDIO-LAG carries two different lines: "behind the room, dropped …" is real lag; the
+      // "granule …" one is the capture loop calibrating itself on EVERY open, i.e. every boot.
+      // Showing that as "Sound fell behind" would put a false amber mark at each start.
+      if (e[1] === 'AUDIO-LAG' && String(e[3]).indexOf('behind') !== 0) return false;
+      return k && (!_healthFilter || k[2] === _healthFilter);
+    });
+  }
+  function _healthTitle(e) {
+    const k = HEALTH_KINDS[e[1]];
+    return (k && k[1]) || e[3];
+  }
+
+  let _healthTL = null;   // geometry of the last timeline draw, for hit-testing a tap
 
   function _healthRenderTimeline() {
     const host = document.getElementById('health-timeline');
-    const W = Math.max(320, host.clientWidth || host.parentNode.clientWidth - 20);
-    const H = 96, LANE_A = 20, LANE_B = 34, LANE_C = H - LANE_A - LANE_B;
+    const W = Math.max(280, host.clientWidth || host.parentNode.clientWidth - 20);
+    // L = room on the left for what a mark's HEIGHT means. The vertical is not a quantity
+    // here, it is how serious the event was, so that is what its axis says.
+    const L = 46, MARKS = 64, H = MARKS + 14;
     const [t0, t1] = _healthWindow(), span = Math.max(1, t1 - t0);
-    // Pixel coordinates, not viewBox+preserveAspectRatio="none" — that distorts stroke widths
-    // and needs vector-effect, which is unreliable on older iPad WebKit.
-    const x = t => ((t - t0) / span) * W;
+    const x = t => L + ((t - t0) / span) * (W - L);
+    const markH = { bad: MARKS - 12, warn: MARKS * 0.55, info: MARKS * 0.3, ok: MARKS * 0.3 };
     let s = '<svg viewBox="0 0 ' + W + ' ' + H + '" height="' + H + '">';
-    s += '<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="#0d0d0d"/>';
-    s += '<line x1="0" y1="' + LANE_A + '" x2="' + W + '" y2="' + LANE_A + '" stroke="#1c1c1c"/>';
-    s += '<line x1="0" y1="' + (LANE_A + LANE_B) + '" x2="' + W + '" y2="' +
-         (LANE_A + LANE_B) + '" stroke="#1c1c1c"/>';
-
-    const ev = (_healthData.events || []);
-    // Lane C first (background): where trouble actually has mass.
-    const shed = _healthSeries('audio_shed_rate'), late = _healthSeries('frame_late_flush');
-    const n = shed.length;
-    if (n > 1) {
-      const cy = LANE_A + LANE_B, ch = LANE_C;
-      const mx = Math.max(0.02, Math.max.apply(null, late.concat([1])));
-      let pts = '';
-      for (let i = 0; i < n; i++) {
-        const t = _healthT(i);
-        if (t < t0) continue;
-        pts += x(t).toFixed(1) + ',' + (cy + ch - (late[i] / mx) * ch).toFixed(1) + ' ';
-      }
-      if (pts) s += '<polyline points="' + pts + '" fill="none" stroke="#f66" stroke-width="1"/>';
-      let sp = '';
-      const smx = Math.max(0.01, Math.max.apply(null, shed.concat([0.01])));
-      for (let i = 0; i < n; i++) {
-        const t = _healthT(i);
-        if (t < t0) continue;
-        sp += x(t).toFixed(1) + ',' + (cy + ch - (shed[i] / smx) * ch).toFixed(1) + ' ';
-      }
-      if (sp) s += '<polyline points="' + sp + '" fill="none" stroke="#f33" stroke-width="1.5"/>';
-    }
-
-    // Lane A: actions. Holds/tapchase are BARS spanning their real duration — the whole reason
-    // the server records them as intervals rather than as the ~14 POSTs a hold actually sends.
-    ev.forEach((e, i) => {
-      if (!HEALTH_ACTION_KINDS[e[1]]) return;
-      const st = e[0], dur = e[4] || 0, open = e[6];
-      if (st + dur < t0) return;
-      if (e[1] === 'ACT') {
-        s += '<rect data-ev="' + i + '" x="' + (x(st) - 1).toFixed(1) + '" y="4" width="2.5" ' +
-             'height="' + (LANE_A - 8) + '" fill="#6af" opacity="0.85"/>';
-      } else {
-        const x0 = Math.max(0, x(st)), x1 = open ? W : Math.max(x0 + 3, x(st + dur));
-        s += '<rect data-ev="' + i + '" x="' + x0.toFixed(1) + '" y="3" width="' +
-             (x1 - x0).toFixed(1) + '" height="' + (LANE_A - 7) + '" rx="3" ' +
-             'fill="' + (e[1] === 'HOLD' ? '#2b6cb0' : '#7a4bbf') + '" opacity="0.9"/>';
-      }
+    s += '<rect x="' + L + '" y="0" width="' + (W - L) + '" height="' + MARKS +
+         '" fill="#0d0d0d" rx="4"/>';
+    [['problem', markH.bad], ['warning', markH.warn], ['info', markH.info]].forEach(([lab, h]) => {
+      const yy = (MARKS - 4 - h).toFixed(1);
+      s += '<line x1="' + L + '" y1="' + yy + '" x2="' + W + '" y2="' + yy +
+           '" stroke="#1c1c1c" stroke-dasharray="2 3"/>';
+      s += '<text x="' + (L - 4) + '" y="' + (+yy + 3) + '" ' + HEALTH_AXIS +
+           ' text-anchor="end">' + lab + '</text>';
     });
 
-    // Lane B: events. Anything sharing a pixel column collapses to one mark with a count,
-    // so a burst reads as a burst instead of as an unreadable picket fence.
-    const bucket = {};
-    ev.forEach((e, i) => {
-      if (HEALTH_ACTION_KINDS[e[1]]) return;
+    // The tapped moment, as a band — so it is obvious what the detail below is about.
+    if (_healthSel !== null) {
+      const a = Math.max(L, x(_healthSel - HEALTH_SEL_S)), b = Math.min(W, x(_healthSel + HEALTH_SEL_S));
+      const w = Math.max(8, b - a), bx = Math.min(W - w, Math.max(L, (a + b) / 2 - w / 2));
+      s += '<rect x="' + bx.toFixed(1) + '" y="0" width="' + w.toFixed(1) + '" height="' + MARKS +
+           '" fill="#fff" fill-opacity="0.10" stroke="#888" stroke-width="1"/>';
+    }
+
+    // Marks. Anything within 3px of another collapses to one mark with a count, so a burst
+    // reads as a burst instead of a picket fence; the worst colour in the bucket wins.
+    const rank = { bad: 3, warn: 2, info: 1, ok: 0 };
+    const buckets = {}, pts = [];
+    _healthEvents().forEach(e => {
       if (e[0] < t0) return;
-      const px = Math.round(x(e[0]));
-      (bucket[px] = bucket[px] || []).push(i);
+      const px = x(e[0]), b = Math.round(px / 3);
+      const cls = HEALTH_KINDS[e[1]][0];
+      const cur = buckets[b] || (buckets[b] = { px: px, n: 0, cls: cls });
+      cur.n += e[5] || 1;
+      if (rank[cls] > rank[cur.cls]) cur.cls = cls;
+      pts.push({ px: px, t: e[0] });
     });
-    Object.keys(bucket).forEach(px => {
-      const list = bucket[px], i0 = list[0], e = ev[i0];
-      const col = HEALTH_EVENT_COLOR[e[1]] || '#888';
-      s += '<line data-ev="' + i0 + '" x1="' + px + '" y1="' + (LANE_A + 4) + '" x2="' + px +
-           '" y2="' + (LANE_A + LANE_B - 6) + '" stroke="' + col + '" stroke-width="2"/>';
-      if (list.length > 1)
-        s += '<text x="' + (+px + 3) + '" y="' + (LANE_A + 11) + '" font-size="7" fill="' +
-             col + '">' + list.length + '</text>';
+    Object.keys(buckets).forEach(k => {
+      const b = buckets[k];
+      const h = markH[b.cls];
+      s += '<line x1="' + b.px.toFixed(1) + '" y1="' + (MARKS - 4) + '" x2="' + b.px.toFixed(1) +
+           '" y2="' + (MARKS - 4 - h).toFixed(1) + '" stroke="' + HEALTH_COLOR[b.cls] +
+           '" stroke-width="2.5" stroke-linecap="round"/>';
+      if (b.n > 1)
+        s += '<text x="' + (b.px + 3).toFixed(1) + '" y="10" font-size="9" fill="' +
+             HEALTH_COLOR[b.cls] + '">' + b.n + '</text>';
     });
-    s += '</svg>';
+
+    if (!pts.length)
+      s += '<text x="' + ((L + W) / 2) + '" y="' + (MARKS / 2 + 4) + '" font-size="11" fill="#555" ' +
+           'text-anchor="middle">' + (_healthFilter ? 'none of those' : 'nothing went wrong') +
+           '</text>';
+
+    s += _healthXAxis(t0, span, L, W, H - 2) + '</svg>';
     host.innerHTML = s;
-    host.querySelectorAll('[data-ev]').forEach(el => {
-      el.style.cursor = 'pointer';
-      el.addEventListener('click', () => _healthShowEvent(+el.getAttribute('data-ev')));
-    });
-    document.getElementById('health-tl-span').textContent =
-      '· ' + _fmtDur(span) + ' · actions on top, events below, trouble at the bottom';
+    _healthTL = { t0: t0, span: span, W: W, L: L, pts: pts };
   }
 
-  function _healthShowEvent(i) {
-    const ev = _healthData.events || [], e = ev[i];
-    if (!e) return;
-    // What you were doing in the 10s before it — the question the panel exists to answer.
-    const before = ev.filter(o => HEALTH_ACTION_KINDS[o[1]] && o !== e &&
-                                  o[0] <= e[0] && e[0] - (o[0] + (o[4] || 0)) < 10)
-                     .slice(-3).map(o => o[3]).join(' · ');
-    document.getElementById('health-detail').innerHTML =
-      '<b>' + _fmtClock(e[0]) + ' ' + e[1] + '</b> — ' + e[3] +
-      (e[5] > 1 ? ' <b>x' + e[5] + '</b>' : '') +
-      (e[4] ? ' (' + e[4].toFixed(1) + 's)' : '') +
-      (before ? '<br>preceded by: ' + before : '<br>no action in the preceding 10s');
-  }
-
-  // Insights: plain co-occurrence over the same arrays. Stated as correlation, because that
-  // is what it is — the value is that it points at a suspect, not that it proves one.
-  function _healthRenderInsights() {
-    const host = document.getElementById('health-insights');
-    const ev = _healthData.events || [], [t0] = _healthWindow();
-    const bad = ev.filter(e => !HEALTH_ACTION_KINDS[e[1]] && e[0] >= t0 &&
-                               ['AUDIO-DROP','AUDIO-LAG','AUDIO-ERR','STALL','AUDIO-RESTART',
-                                'AUDIO-WARMUP','SCENE-SLOW'].indexOf(e[1]) >= 0);
-    const acts = ev.filter(e => HEALTH_ACTION_KINDS[e[1]] && e[0] >= t0);
-    const out = [];
-
-    // Cluster incidents within 3s so one bad moment counts once.
-    const inc = [];
-    bad.forEach(e => {
-      if (inc.length && e[0] - inc[inc.length - 1].t < 3) inc[inc.length - 1].n++;
-      else inc.push({ t: e[0], n: 1, kind: e[1], text: e[3] });
-    });
-
-    if (!inc.length) {
-      out.push('Nothing went wrong in this window.');
+  // A tap anywhere on the timeline opens the ±HEALTH_SEL_S window around it. Snaps to the
+  // nearest mark within a fingertip, because at the "all" range one pixel can be a minute and
+  // nobody hits a 2px line on purpose. Tapping inside the open window closes it.
+  function _healthTimelineTap(e) {
+    const g = _healthTL;
+    if (!g) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const px = (e.clientX - r.left) * (g.W / Math.max(1, r.width));
+    let t = g.t0 + (Math.max(0, px - g.L) / (g.W - g.L)) * g.span;
+    if (_healthSel !== null &&
+        Math.abs(t - _healthSel) <= Math.max(HEALTH_SEL_S, g.span * 6 / (g.W - g.L))) {
+      _healthSel = null;
     } else {
-      out.push('<b>' + inc.length + '</b> incident' + (inc.length > 1 ? 's' : '') +
-               ' in ' + _fmtDur(_healthWindow()[1] - t0) + '.');
-      // Attribute each incident to the action that overlapped or just preceded it.
-      const byAction = {};
-      let attributed = 0;
-      inc.forEach(c => {
-        const a = acts.filter(o => o[0] <= c.t && c.t - (o[0] + (o[4] || 0)) < 10).pop();
-        if (!a) return;
-        attributed++;
-        const key = a[1] === 'ACT' ? a[3].split(' ')[0] : (a[1] + ' · ' + (a[3] || ''));
-        byAction[key] = (byAction[key] || 0) + 1;
+      let best = null;
+      g.pts.forEach(p => {
+        const d = Math.abs(p.px - px);
+        if (d <= 16 && (!best || d < best.d)) best = { d: d, t: p.t };
       });
-      if (attributed) {
-        const ranked = Object.keys(byAction).sort((a, b) => byAction[b] - byAction[a]);
-        out.push('<b>' + attributed + ' of ' + inc.length + '</b> happened within 10s of ' +
-                 'something you did — most often <b>' + ranked[0] + '</b> (' +
-                 byAction[ranked[0]] + 'x).');
-      } else {
-        out.push('None of them line up with anything you did — look upstream (audio, wifi, memory).');
-      }
-      const worst = inc[inc.length - 1];
-      out.push('Most recent: <b>' + _fmtClock(worst.t) + '</b> ' + worst.text + '.');
+      _healthSel = best ? best.t : t;
     }
-
-    // Held vs idle comparison, which is the specific claim worth testing.
-    const cmp = _healthCompareHolds();
-    if (cmp) out.push(cmp);
-
-    host.innerHTML = out.length
-      ? out.map(t => '<div class="health-insight">' + t + '</div>').join('')
-      : '<div class="health-empty">not enough data yet</div>';
+    _healthRender();
   }
 
-  // Median of a series while a hold was open vs while none was, so "it lags when I hold the
-  // strips" becomes a number instead of an impression.
-  function _healthCompareHolds() {
-    const ev = (_healthData.events || []).filter(e => e[1] === 'HOLD' || e[1] === 'TAPCHASE');
-    if (!ev.length) return null;
-    const held = t => ev.some(e => t >= e[0] && t <= e[0] + (e[4] || 0) + 0.5);
-    const pick = (key) => {
-      const a = _healthSeries(key), A = [], B = [];
-      for (let i = 0; i < a.length; i++) (held(_healthT(i)) ? A : B).push(a[i]);
-      const med = v => v.length ? v.slice().sort((p, q) => p - q)[Math.floor(v.length / 2)] : null;
-      return [med(A), med(B)];
-    };
-    const [hFps, iFps] = pick('strip_fps');
-    if (hFps === null || iFps === null || iFps <= 0) return null;
-    const drop = Math.round((1 - hFps / iFps) * 100);
-    if (drop < 5) return 'While holding, strip updates stayed within ' + Math.abs(drop) +
-                         '% of idle — holds are not costing frame rate here.';
-    return 'While holding, strips updated <b>' + drop + '% less often</b> (' +
-           hFps.toFixed(0) + '/s vs ' + iFps.toFixed(0) + '/s idle) — this is the lag, measured.';
-  }
-
-  function _healthRenderCharts() {
-    const host = document.getElementById('health-charts');
-    const [t0, t1] = _healthWindow(), span = Math.max(1, t1 - t0);
-    let html = '';
-    HEALTH_CHARTS.forEach(([key, label, unit, color, hint]) => {
-      const a = _healthSeries(key);
-      if (!a.length) return;
-      const W = 300, H = 40;
-      let max = hint || Math.max.apply(null, a);
-      if (!isFinite(max) || max <= 0) max = 1;
-      let pts = '';
-      for (let i = 0; i < a.length; i++) {
-        const t = _healthT(i);
-        if (t < t0) continue;
-        const px = ((t - t0) / span) * W, py = H - (Math.max(0, a[i]) / max) * (H - 2) - 1;
-        pts += px.toFixed(1) + ',' + py.toFixed(1) + ' ';
-      }
-      const cur = a[a.length - 1];
-      html += '<div class="health-block"><div class="health-label">' + label +
-              ' <span>· now ' + (cur >= 100 ? cur.toFixed(0) : cur.toFixed(2)) + unit +
-              ' · peak ' + (max >= 100 ? max.toFixed(0) : max.toFixed(2)) + unit +
-              '</span></div><svg viewBox="0 0 ' + W + ' ' + H + '" height="' + H +
-              '" preserveAspectRatio="none"><polyline points="' + pts +
-              '" fill="none" stroke="' + color + '" stroke-width="1"/></svg></div>';
+  function _healthRenderDetail() {
+    const box = document.getElementById('health-detail');
+    document.getElementById('health-hint').hidden = _healthSel !== null;
+    if (_healthSel === null) { box.hidden = true; box.innerHTML = ''; return; }
+    box.hidden = false;
+    const inWin = _healthEvents().filter(e => Math.abs(e[0] - _healthSel) <= HEALTH_SEL_S);
+    let html = '<div class="d-head">around <b>' + _fmtClock(_healthSel).slice(0, 5) +
+               '</b> · 1 minute either side · <a data-close href="javascript:void 0" ' +
+               'style="color:#888">close</a></div>';
+    if (!inWin.length) html += '<div class="health-row">nothing happened here</div>';
+    inWin.slice(0, HEALTH_DETAIL_MAX).forEach(e => {
+      html += '<div class="health-row"><span class="r-dot" style="background:' +
+              HEALTH_COLOR[HEALTH_KINDS[e[1]][0]] + '"></span><span class="r-t">' +
+              _fmtClock(e[0]) + '</span><span>' + _hEsc(_healthTitle(e)) +
+              (e[5] > 1 ? ' (×' + e[5] + ')' : '') + '</span></div>';
     });
-    host.innerHTML = html || '<div class="health-empty">collecting…</div>';
+    if (inWin.length > HEALTH_DETAIL_MAX)
+      html += '<div class="health-row" style="color:#666">and ' +
+              (inWin.length - HEALTH_DETAIL_MAX) + ' more in these two minutes</div>';
+    box.innerHTML = html;
+  }
+
+  // Only the lights that have dropped at least once this session, worst first (the server
+  // sorts). Hidden entirely on a good night: its presence is the signal.
+  function _healthRenderProblems(h) {
+    const list = h.problem_lights || [];
+    const wrap = document.getElementById('health-problem');
+    wrap.hidden = !list.length;
+    if (!list.length) return;
+    document.getElementById('health-problem-list').innerHTML = list.map(p =>
+      '<div class="health-row"><span class="p-name">Light ' + p.light + '</span>' +
+      '<span class="p-ip">' + _hEsc(p.ip) + '</span><span>' +
+      p.drops + ' drop' + (p.drops === 1 ? '' : 's') + ' · ' + _fmtDur(p.down_s) + ' down' +
+      ' · last ' + _fmtClock(p.last_t).slice(0, 5) + ' · ' + _hEsc(p.cause) +
+      (p.down_now ? ' · <span class="p-now">DOWN NOW</span>' : '') + '</span></div>').join('');
   }
 
   let _sigRefresh = null;
