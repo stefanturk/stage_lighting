@@ -252,7 +252,7 @@ def main():
     print("both loops are actually wired to it")
     wsrc = inspect.getsource(sl.SceneEngine._strip_watchdog_loop)
     check("the watchdog stamps a strip that answers",
-          "self._strip_probe_ok_t[ip] = time.monotonic()" in wsrc)
+          "now_ok = time.monotonic()" in wsrc and "self._strip_probe_ok_t[ip] = now_ok" in wsrc)
     msrc = inspect.getsource(sl.SceneEngine.start_health_monitor)
     check("the monitor consults it before counting a miss",
           "self._strip_answering_now(ip)" in msrc)

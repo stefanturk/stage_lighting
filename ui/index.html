@@ -1542,8 +1542,12 @@
     .health-block svg { display: block; width: 100%; }
     #health-timeline { cursor: pointer; -webkit-tap-highlight-color: transparent; }
     .health-hint { font-size: 11px; color: #555; padding: 6px 0 0; }
-    #health-detail { margin-top: 8px; border-top: 1px solid #222; padding-top: 6px; }
-    #health-detail .d-head { font-size: 11px; color: #888; margin-bottom: 4px; }
+    /* Every event in the tapped two minutes, not the first six: a busy patch scrolls inside
+       the box instead of pushing the rest of the panel off the screen. */
+    #health-detail { margin-top: 8px; border-top: 1px solid #222; padding-top: 6px;
+                     max-height: 220px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+    #health-detail .d-head { font-size: 11px; color: #888; margin-bottom: 4px;
+                             position: sticky; top: 0; background: #111; }  /* keeps "close" */
     .health-row { display: flex; gap: 10px; font-size: 13px; color: #ccc; line-height: 1.6; }
     .health-row .r-t { color: #666; font-variant-numeric: tabular-nums; flex: 0 0 auto; }
     .health-row .r-dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%;
@@ -1551,7 +1555,9 @@
     /* PROBLEM LIGHTS */
     .health-problem .health-row { border-top: 1px solid #1c1c1c; padding: 4px 0; }
     .health-problem .health-row:first-of-type { border-top: 0; }
-    .health-problem .p-name { color: #e8e8e8; font-weight: 700; flex: 0 0 64px; }
+    /* "Pedalboard (Light 4)": sized to the name, not a fixed 64px that only fit "Light 12" */
+    .health-problem .p-name { color: #e8e8e8; font-weight: 700; flex: 0 1 auto;
+                              min-width: 64px; max-width: 40%; }
     .health-problem .p-ip { color: #555; flex: 0 0 44px; }
     .health-problem .p-now { color: #f66; font-weight: 700; font-size: 10px; letter-spacing: 1px; }
 
@@ -6368,7 +6374,6 @@
 
   const HEALTH_RANGES = [[600, '10m'], [3600, '1h'], [0, 'all']];
   const HEALTH_SEL_S = 60;          // the detail window is this far either side of the tap
-  const HEALTH_DETAIL_MAX = 6;      // rows, before "and N more"
   const HEALTH_COLOR = { bad: '#f33', warn: '#e8a33d', ok: '#44e07a', info: '#6af' };
 
   // The only event kinds this panel shows: the ones that answer "what broke". Everything else
@@ -6379,7 +6384,7 @@
     'LIGHT-DROP':    ['bad',  null, 'lights'],
     'LIGHT-BACK':    ['ok',   null, 'lights'],
     'AUDIO-GONE':    ['bad',  null, 'audio'],
-    'AUDIO-RESTART': ['bad',  'Sound input crashed and restarted', 'audio'],
+    'AUDIO-RESTART': ['bad',  null, 'audio'],
     'AUDIO-SOURCE':  ['info', null, 'audio'],
     'AUDIO-LAG':     ['warn', 'Sound fell behind', 'audio'],
     'STRIP-REARM':   ['warn', null, 'strips'],
@@ -6470,15 +6475,27 @@
 
   // Restart the whole server. The process exits and systemd (Restart=always, RestartSec=5)
   // starts a fresh one, so the stage is dark for roughly 15s. Nothing comes back on this fetch
-  // — the server is gone before it would answer — so the button stays disabled and the normal
-  // poll picks the rig back up when it returns.
+  // — the server is gone before it would answer — so the button stays disabled until the
+  // Health poll sees a server younger than the press (_healthRestartSeen).
+  let _healthRestartAt = null;    // Date.now() of the press, while waiting for the new server
   function restartServer() {
     const b = document.getElementById('health-restart-btn');
     if (!b || b.disabled) return;
     const label = b.querySelector('.hold-label');
     b.disabled = true;
-    if (label) label.textContent = 'restarting…';
+    if (label) { b.dataset.label = label.textContent; label.textContent = 'restarting…'; }
+    _healthRestartAt = Date.now();
     fetch('/restart', { method: 'POST' }).catch(() => {});
+  }
+  // The new process is up: its uptime is shorter than the time since the press. (The old one
+  // answers for a moment after the press too, with a long uptime, so that cannot fool it.)
+  function _healthRestartSeen(uptime_s) {
+    if (_healthRestartAt === null || uptime_s > (Date.now() - _healthRestartAt) / 1000) return;
+    _healthRestartAt = null;
+    const b = document.getElementById('health-restart-btn');
+    const label = b && b.querySelector('.hold-label');
+    if (label && b.dataset.label) label.textContent = b.dataset.label;
+    if (b) b.disabled = false;
   }
 
   function _healthBuildRange() {
@@ -6497,6 +6514,13 @@
     try {
       const r = await fetch('/metrics?since=' + _healthSince);
       const d = await r.json();
+      _healthRestartSeen(d.uptime_s);
+      // A different server process (Restart, a deploy, a crash): its timeline starts over, and
+      // stitching it onto the old one would draw the new night on the old clock. Start clean.
+      if (_healthData && d.uptime_s + 5 < _healthData.uptime_s) {
+        _healthSince = 0; _healthData = null;
+        return _healthFetch();
+      }
       if (!_healthData || _healthSince === 0) {
         _healthData = d;
         // The first response may be DECIMATED (stride N), while every delta after it arrives
@@ -6756,7 +6780,18 @@
   }
   function _healthTitle(e) {
     const k = HEALTH_KINDS[e[1]];
-    return (k && k[1]) || e[3];
+    const text = String(e[3]);
+    // The server's line carries the number; the title says it in words. "dropped Ns" is all
+    // the sound skipped since the previous line (see the capture loop's lag_unlogged_s).
+    if (e[1] === 'AUDIO-LAG') {
+      const m = text.match(/dropped ([\d.]+)s/);
+      return k[1] + (m ? ' — skipped ' + (+m[1]).toFixed(1) + 's of sound to catch up' : '');
+    }
+    if (e[1] === 'BOOT') {
+      const m = text.match(/ — off for ([^(]+?) \(/);
+      return k[1] + (m ? ' — was off for ' + m[1] : '');
+    }
+    return (k && k[1]) || text;
   }
 
   let _healthTL = null;   // geometry of the last timeline draw, for hit-testing a tap
@@ -6856,15 +6891,12 @@
                '</b> · 1 minute either side · <a data-close href="javascript:void 0" ' +
                'style="color:#888">close</a></div>';
     if (!inWin.length) html += '<div class="health-row">nothing happened here</div>';
-    inWin.slice(0, HEALTH_DETAIL_MAX).forEach(e => {
+    inWin.forEach(e => {
       html += '<div class="health-row"><span class="r-dot" style="background:' +
               HEALTH_COLOR[HEALTH_KINDS[e[1]][0]] + '"></span><span class="r-t">' +
               _fmtClock(e[0]) + '</span><span>' + _hEsc(_healthTitle(e)) +
               (e[5] > 1 ? ' (×' + e[5] + ')' : '') + '</span></div>';
     });
-    if (inWin.length > HEALTH_DETAIL_MAX)
-      html += '<div class="health-row" style="color:#666">and ' +
-              (inWin.length - HEALTH_DETAIL_MAX) + ' more in these two minutes</div>';
     box.innerHTML = html;
   }
 
@@ -6876,7 +6908,8 @@
     wrap.hidden = !list.length;
     if (!list.length) return;
     document.getElementById('health-problem-list').innerHTML = list.map(p =>
-      '<div class="health-row"><span class="p-name">Light ' + p.light + '</span>' +
+      '<div class="health-row"><span class="p-name">' +
+      (p.name ? _hEsc(p.name) + ' (Light ' + p.light + ')' : 'Light ' + p.light) + '</span>' +
       '<span class="p-ip">' + _hEsc(p.ip) + '</span><span>' +
       p.drops + ' drop' + (p.drops === 1 ? '' : 's') + ' · ' + _fmtDur(p.down_s) + ' down' +
       ' · last ' + _fmtClock(p.last_t).slice(0, 5) + ' · ' + _hEsc(p.cause) +

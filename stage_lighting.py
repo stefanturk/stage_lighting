@@ -2350,6 +2350,7 @@ class AudioTempoDetector:
         # Set once we are deliberately killing the child (deploy execv, SIGTERM). One-way: the
         # process is on its way out either way, and a stale False here is what orphans a child.
         self._shutting_down = False
+        self._dead_since = None   # time.time() the watchdog first saw the child dead; see _watchdog
         self._poll_tick = 0   # see poll()'s POLL_SLOW_EVERY
         # Simulator-only fake desk; None on a real rig and on a sim that never asked for one.
         # See sim_desk_enable.
@@ -2797,8 +2798,13 @@ class AudioTempoDetector:
         if self._shutting_down:
             return          # we killed it on purpose — see terminate_child()
         if self._proc is None or self._proc.is_alive():
+            self._dead_since = None
             return
         now = time.time()
+        # When this death was first noticed, for "restarted after 4s" on the timeline — the
+        # backoff below can hold a relaunch back for many ticks. getattr: bare test detectors.
+        if getattr(self, "_dead_since", None) is None:
+            self._dead_since = now
         # Escalating backoff, not a flat 2s. The flat retry was fine for a one-off death and
         # actively harmful for the case that actually happens on this box: when the child is
         # OOM-killed, the system is out of memory, and forking a fresh ~26MB child every 2s is
@@ -2832,7 +2838,8 @@ class AudioTempoDetector:
         # Until now a relaunch left no counted trace anywhere — the child would die (OOM is the
         # usual cause on this box) and come back with only a crash.log line to show for it.
         _tm_event("AUDIO-RESTART",
-                  f"capture child died (exit {self._proc.exitcode}) — relaunched", sev=3, gap=0)
+                  f"Sound input crashed (exit {self._proc.exitcode}) — restarted after "
+                  f"{_fmt_dur(now - self._dead_since)}", sev=3, gap=0)
         # Same start()-before-assign ordering as start() above, for the same reason.
         proc = _AUDIO_MP.Process(
             target=_audio_capture_entry,
@@ -3428,12 +3435,19 @@ class _AudioCaptureWorker:
         if kind == was:
             return
         self.shared.source_kind = kind
+        # How long the rig had nothing to listen to, for the "listening to …" line that ends
+        # it. getattr: set only here, and bare test workers never run __init__.
+        gone_t = getattr(self, "_source_gone_t", None)
         if kind == AUDIO_SOURCE_NONE:
+            self._source_gone_t = time.monotonic()
             _diag_record("AUDIO-GONE", "lost the %s input" % AUDIO_SOURCE_NAMES[was])
         else:
-            _diag_record("AUDIO-SOURCE", "listening to %s%s" % (
+            self._source_gone_t = None
+            _diag_record("AUDIO-SOURCE", "listening to %s%s%s" % (
                 AUDIO_SOURCE_NAMES[kind],
-                " (%d inputs)" % ch if kind == AUDIO_SOURCE_AUX else ""))
+                " (%d inputs)" % ch if kind == AUDIO_SOURCE_AUX else "",
+                (" — no sound for %s" % _fmt_dur(time.monotonic() - gone_t))
+                if gone_t is not None else ""))
 
     def _run(self):
         gone_since = None
@@ -3937,6 +3951,10 @@ class _AudioCaptureWorker:
             lag_dropped_s = 0.0
             lag_events = 0
             lag_logged_t = 0.0
+            # Shed since the last AUDIO-LAG line. That line is rate-limited to one per
+            # AUDIO_CAPTURE_LAG_LOG_S, so the one drop it happened to fire on under-reports a bad
+            # patch; this sum is what the Health panel shows as "skipped 1.4s to catch up".
+            lag_unlogged_s = 0.0
             carry = array.array("h")   # raw samples left over from the last chunk's decimation
             # Snare signal (see _SnarePattern). `snare_bins` holds (bin_end_time, value) at the
             # raw rate / snare_raw_per_bin; `snare_last` is the LAST raw sample of the previous
@@ -4078,12 +4096,17 @@ class _AudioCaptureWorker:
                     # whatever it already was across the gap, instead of growing through it.
                     last_sound_t += gone_frames / capture_rate
                     lag_dropped_s += gone_frames / capture_rate
+                    lag_unlogged_s += gone_frames / capture_rate
                     lag_events += 1
                     if time.time() - lag_logged_t > AUDIO_CAPTURE_LAG_LOG_S:
                         lag_logged_t = time.time()
+                        # The Health panel reads "dropped Ns" as how much sound was skipped:
+                        # everything shed since the last line, not just this one drop.
                         _diag_record("AUDIO-LAG",
-                                     f"behind the room, dropped {gone_frames / capture_rate:.2f}s "
-                                     f"({lag_dropped_s:.1f}s total over {lag_events} events)")
+                                     f"behind the room, dropped {lag_unlogged_s:.2f}s since the "
+                                     f"last line ({lag_dropped_s:.1f}s total over "
+                                     f"{lag_events} events)")
+                        lag_unlogged_s = 0.0
                 self.shared.backlog_s = len(pending) * chunk_s  # /state: how far behind this read found us
                 self.shared.shed_s = lag_dropped_s              # /state: total audio dropped to catch up
 
@@ -6132,6 +6155,27 @@ _DROP_CAUSE_WORDS = {
 }
 
 
+_SKU_NAMES_CACHE = [None, {}]   # [settings.json mtime, sku_names] — see _light_nickname
+
+
+def _light_nickname(ip):
+    """The operator's nickname for this light's MODEL (settings "sku_names", edited in Settings >
+    Devices), or "" if it has none or its SKU is not known yet. The SKU comes from the last
+    scan/probe that heard it. settings.json is re-read only when its mtime changes: the Health
+    block asks for this on every /metrics build."""
+    sku = _last_scan_devices.get(ip) if ip else None
+    if not sku:
+        return ""
+    try:
+        mt = SETTINGS_PATH.stat().st_mtime
+        if mt != _SKU_NAMES_CACHE[0]:
+            _SKU_NAMES_CACHE[1] = load_settings().get("sku_names", {}) or {}
+            _SKU_NAMES_CACHE[0] = mt
+    except OSError:
+        return ""
+    return str(_SKU_NAMES_CACHE[1].get(sku, "") or "").strip()
+
+
 def _fmt_dur(s):
     """90 -> "1m 30s", 42 -> "42s", 3700 -> "1h 1m". For event text a person reads."""
     s = int(round(max(0.0, s)))
@@ -7241,7 +7285,8 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
 CRASH_LOG   = Path(__file__).parent / "crash.log"
 INIT_SCRIPT = "/etc/init.d/stage_lighting"
 _TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ")
-_LAST_EXIT = {"ts": None, "reason": None, "detail": None, "oom": False, "restarts": 0}
+_LAST_EXIT = {"ts": None, "reason": None, "detail": None, "oom": False, "restarts": 0,
+              "down_s": None}
 # The log is an operational record, not an archive. Left unbounded it reached 2.3MB / 20945
 # lines in two weeks, and _refresh_last_exit() re-read and re-parsed ALL of it on every single
 # write — including the audio watchdog's write on every respawn, which is to say once every two
@@ -7487,7 +7532,8 @@ def _refresh_last_exit():
         1 for r in records
         if r[20:].startswith("STARTED")
         and (_age(r) is None or _age(r) <= CRASH_RESTART_WINDOW_S))
-    _LAST_EXIT.update({"ts": None, "reason": None, "detail": None, "oom": False})
+    _LAST_EXIT.update({"ts": None, "reason": None, "detail": None, "oom": False,
+                       "down_s": None})
     # Only genuine failures count — STARTED and informational records (e.g. the
     # init.d patch note) must never mask the real last crash.
     FAIL = ("EXIT", "THREAD-DEATH", "OOM")
@@ -7499,6 +7545,21 @@ def _refresh_last_exit():
     # ended either the previous session or this one.
     starts = [i for i, r in enumerate(records) if r[20:].startswith("STARTED")]
     boundary = starts[-2] if len(starts) >= 2 else -1
+    # How long the rig was off between the previous session and this one, for the BOOT line
+    # ("off for 18s"). Only when the record right before this STARTED is the previous session
+    # actually ENDING — a restart request or a crash. A power cut or SIGKILL writes nothing, so
+    # the record before it could be hours older than the death and the gap would be a lie.
+    if starts and starts[-1] > 0:
+        prev = records[starts[-1] - 1][20:]
+        if "exiting for supervisor restart" in prev or prev.startswith(FAIL):
+            try:
+                t_end = time.mktime(time.strptime(records[starts[-1] - 1][:19],
+                                                  "%Y-%m-%d %H:%M:%S"))
+                t_start = time.mktime(time.strptime(records[starts[-1]][:19],
+                                                    "%Y-%m-%d %H:%M:%S"))
+                _LAST_EXIT["down_s"] = max(0.0, t_start - t_end)
+            except (ValueError, OverflowError):
+                pass
     for i in range(len(records) - 1, boundary, -1):    # most recent qualifying failure wins
         r = records[i]
         body = r[20:]
@@ -9343,6 +9404,8 @@ class SceneEngine:
         self._reconnect_next_t = 0.0
         self._reconnect_backoff_s = 60.0
         self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
+        self._light_heard_t = {}       # ip -> monotonic time the health sweep last heard it; the
+                                       # LIGHT-DROP line says how long it had been silent
         # stage index -> {"drops", "down_s", "last_t", "cause", "down_since"} for the Health
         # panel's PROBLEM LIGHTS. Lifetime-of-process and deliberately NOT reset on recovery,
         # unlike _fault_since and _miss_counts above: "this light dropped three times tonight
@@ -11308,13 +11371,18 @@ class SceneEngine:
         return len(ips)
 
     def _light_label(self, ip):
-        """ "Light 7" — the number on the stage grid (1-based) — or the address if unmapped."""
+        """ "Pedalboard (Light 4)" — the model's nickname from Settings > Devices plus the number
+        on the stage grid (1-based). "Light 4" when the model has no nickname (or has not
+        answered a scan yet), the address if unmapped. Nicknames are per MODEL, so eight floods
+        all read "Single Flood (Light n)" — the number is what tells them apart."""
         try:
-            return "Light %d" % (self.light_map.index(ip) + 1)
+            n = self.light_map.index(ip) + 1
         except ValueError:
             return ip
+        name = _light_nickname(ip)
+        return "%s (Light %d)" % (name, n) if name else "Light %d" % n
 
-    def _note_light_drop(self, i, cause, now=None):
+    def _note_light_drop(self, i, cause, now=None, silent_s=None):
         """A confirmed light drop, for the Health panel: onto the timeline and into the tally.
 
         Called by the health monitor beside its DROP diag line, with that line's `cause`. A
@@ -11329,7 +11397,12 @@ class SceneEngine:
         t["cause"] = words
         t["down_since"] = now
         # gap=0: two lights dropping in the same second are two drops, not one row saying x2.
-        _tm_event("LIGHT-DROP", "Light %d dropped — %s" % (i + 1, words), sev=3, gap=0)
+        # silent_s: since the health sweep last heard it. The drop is only CONFIRMED after
+        # HEALTH_MISS_CONFIRM missed sweeps, so the light went quiet well before this line.
+        _tm_event("LIGHT-DROP", "%s dropped — %s%s" % (
+            self._grid_label(i), words,
+            (" (silent %s)" % _fmt_dur(silent_s)) if silent_s is not None else ""),
+            sev=3, gap=0)
 
     def _note_light_back(self, i, now=None):
         """The recovery half of _note_light_drop. Adds this outage to the light's total and
@@ -11341,8 +11414,14 @@ class SceneEngine:
             down = max(0.0, now - t["down_since"])
             t["down_s"] += down
             t["down_since"] = None
-        _tm_event("LIGHT-BACK", "Light %d back%s" % (
-            i + 1, (" after %s" % _fmt_dur(down)) if down is not None else ""), sev=1, gap=0)
+        _tm_event("LIGHT-BACK", "%s back%s" % (
+            self._grid_label(i), (" after %s" % _fmt_dur(down)) if down is not None else ""),
+            sev=1, gap=0)
+
+    def _grid_label(self, i):
+        """_light_label for a grid index (0-based) rather than an address."""
+        ip = self.light_map[i] if 0 <= i < len(self.light_map) else None
+        return self._light_label(ip) if ip else "Light %d" % (i + 1)
 
     def health_summary(self):
         """The Health panel's `health` block for GET /metrics: the four tiles' answers, the
@@ -11362,6 +11441,7 @@ class SceneEngine:
             down_now = t["down_since"] is not None
             problems.append({
                 "light": i + 1,
+                "name": _light_nickname(ip),
                 "ip": ("…." + ip.rsplit(".", 1)[-1]) if ip else "",
                 "drops": t["drops"],
                 "down_s": round(t["down_s"] + ((now - t["down_since"]) if down_now else 0.0), 1),
@@ -11846,7 +11926,9 @@ class SceneEngine:
                         # same device with the same packet every 30s instead of every 1.5s and
                         # would otherwise out-vote this loop on worse evidence. See
                         # _strip_answering_now.
-                        self._strip_probe_ok_t[ip] = time.monotonic()
+                        now_ok = time.monotonic()
+                        last_ok = self._strip_probe_ok_t.get(ip)
+                        self._strip_probe_ok_t[ip] = now_ok
                         if misses.get(ip, 0) >= threshold:
                             print(f"[Strips] {ip} back after {misses[ip]} missed probes — razer re-armed")
                             _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes")
@@ -11856,8 +11938,10 @@ class SceneEngine:
                             # thing that re-arms a strip, and a line for the Health panel must
                             # never be the reason one did not happen.
                             try:
-                                _tm_event("STRIP-REARM", "%s stopped answering, re-armed"
-                                          % self._light_label(ip), sev=2)
+                                _tm_event("STRIP-REARM", "%s went quiet%s — re-armed" % (
+                                    self._light_label(ip),
+                                    (" for %s" % _fmt_dur(now_ok - last_ok))
+                                    if last_ok is not None else ""), sev=2)
                             except Exception:
                                 pass
                         misses[ip] = 0
@@ -21148,6 +21232,7 @@ class SceneEngine:
                     # one clearing after exactly one tick. See _strip_answering_now.
                     if ip in found_set or self._strip_answering_now(ip):
                         self._miss_counts[ip] = 0
+                        self._light_heard_t[ip] = time.monotonic()
                     else:
                         self._miss_counts[ip] = self._miss_counts.get(ip, 0) + 1
                     if self._miss_counts[ip] >= self.HEALTH_MISS_CONFIRM:
@@ -21239,7 +21324,10 @@ class SceneEngine:
                         # never reappears with state=lan_off is a false alarm, visibly.
                         st = next((f["state"] for f in faults if f["index"] == i), "?")
                         try:        # telemetry must never cost the fault bookkeeping below
-                            self._note_light_drop(i, cause)
+                            heard = self._light_heard_t.get(ip)
+                            self._note_light_drop(
+                                i, cause,
+                                silent_s=(time.monotonic() - heard) if heard else None)
                         except Exception:
                             pass
                         _diag_record("DROP",
@@ -23237,8 +23325,10 @@ def main():
         # you have to go read crash.log over SSH to discover.
         _le = _LAST_EXIT or {}
         _tm_event("BOOT",
-                  "started (prior exit: %s%s, restarts %s)"
-                  % (_le.get("reason") or "none recorded",
+                  "started%s (prior exit: %s%s, restarts %s)"
+                  % ((" — off for %s" % _fmt_dur(_le["down_s"]))
+                     if _le.get("down_s") is not None else "",
+                     _le.get("reason") or "none recorded",
                      ", OOM" if _le.get("oom") else "",
                      _le.get("restarts", "?")),
                   sev=(3 if _le.get("oom") else 1), gap=0)

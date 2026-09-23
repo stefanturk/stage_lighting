@@ -64,6 +64,7 @@ class _Eng(object):
     _note_light_back = sl.SceneEngine._note_light_back
     health_summary = sl.SceneEngine.health_summary
     _light_label = sl.SceneEngine._light_label
+    _grid_label = sl.SceneEngine._grid_label
 
     def __init__(self):
         self.light_map = ["192.168.68.51", "192.168.68.52", None, "192.168.68.54"]
@@ -157,8 +158,12 @@ def part_events_and_tally():
     drop_blk = mon.split("for i in confirmed - self.offline_indices:", 1)[-1].split(
         "recovered = self.offline_indices - confirmed", 1)[0]
     back_blk = mon.split("for i in recovered:", 1)[-1].split("if recovered:", 1)[0]
-    check("the DROP branch calls _note_light_drop(i, cause)",
-          "self._note_light_drop(i, cause)" in drop_blk)
+    check("the DROP branch calls _note_light_drop(i, cause, silent_s=…)",
+          "self._note_light_drop(" in drop_blk and "i, cause," in drop_blk
+          and "silent_s=" in drop_blk)
+    sweep = mon.split("for i, ip in enumerate(self.light_map):", 1)[-1][:1400]
+    check("...and the sweep stamps when it last heard each light",
+          "self._light_heard_t[ip] = time.monotonic()" in sweep)
     check("the RECOVER loop calls _note_light_back(i)", "self._note_light_back(i)" in back_blk)
 
 
@@ -255,6 +260,176 @@ def part_audio_source():
           [_D(k).source_name for k in (0, 1, 2, 9)] == ["none", "mixer", "Aux", "none"])
 
 
+def part_names_and_durations():
+    print("a light is named by its nickname AND its grid number")
+    tmp = tempfile.mkdtemp()
+    settings = os.path.join(tmp, "settings.json")
+    with open(settings, "w") as f:
+        json.dump({"sku_names": {"H619Z": "Pedalboard"}}, f)
+    saved_path, saved_cache = sl.SETTINGS_PATH, list(sl._SKU_NAMES_CACHE)
+    saved_scan = dict(sl._last_scan_devices)
+    sl.SETTINGS_PATH = sl.Path(settings)       # never the live settings.json
+    sl._SKU_NAMES_CACHE[:] = [None, {}]
+    try:
+        sl._last_scan_devices["192.168.68.54"] = "H619Z"
+        sl._last_scan_devices["192.168.68.51"] = "H14A1"      # a model with no nickname
+        eng = _Eng()
+        check("nickname + number", eng._light_label("192.168.68.54") == "Pedalboard (Light 4)",
+              repr(eng._light_label("192.168.68.54")))
+        check("no nickname: just the number", eng._light_label("192.168.68.51") == "Light 1",
+              repr(eng._light_label("192.168.68.51")))
+        t = time.monotonic()
+        eng._note_light_drop(3, "GONE-FROM-AP (left Wi-Fi)", now=t, silent_s=65.0)
+        txt = _events("LIGHT-DROP")[-1][3]
+        check("the drop line uses it", txt.startswith("Pedalboard (Light 4) dropped"), repr(txt))
+        check("...and says how long the light had been silent", "(silent 1m 5s)" in txt, repr(txt))
+        eng._note_light_back(3, now=t + 30.0)
+        txt = _events("LIGHT-BACK")[-1][3]
+        check("the back line uses it, with how long it was gone",
+              txt == "Pedalboard (Light 4) back after 30s", repr(txt))
+        eng._note_light_drop(3, "GONE-FROM-AP (left Wi-Fi)", now=t + 40.0)
+        check("no silence known: no number made up",
+              "silent" not in _events("LIGHT-DROP")[-1][3], _events("LIGHT-DROP")[-1][3])
+        pl = eng.health_summary()["problem_lights"]
+        check("PROBLEM LIGHTS carries the nickname", pl and pl[0].get("name") == "Pedalboard",
+              [p.get("name") for p in pl])
+        with open(settings, "w") as f:
+            json.dump({"sku_names": {"H619Z": "Pedals"}}, f)
+        os.utime(settings, (time.time() + 5, time.time() + 5))    # a new mtime, for certain
+        check("renaming in Settings shows up without a restart",
+              eng._light_label("192.168.68.54") == "Pedals (Light 4)",
+              repr(eng._light_label("192.168.68.54")))
+    finally:
+        sl.SETTINGS_PATH = saved_path
+        sl._SKU_NAMES_CACHE[:] = saved_cache
+        sl._last_scan_devices.clear()
+        sl._last_scan_devices.update(saved_scan)
+
+    print("a strip re-arm says how long the strip was quiet")
+    wd = SRC.split("def _strip_watchdog_loop", 1)[1].split("\n    def ", 1)[0]
+    rearm = wd.split('_diag_record("REARM"', 1)[-1][:1400]
+    check("the last answer is read BEFORE this answer overwrites it",
+          "last_ok = self._strip_probe_ok_t.get(ip)" in wd
+          and "self._strip_probe_ok_t[ip] = now_ok" in wd
+          and wd.index("last_ok = self._strip_probe_ok_t.get(ip)")
+          < wd.index("self._strip_probe_ok_t[ip] = now_ok"))
+    check("...and the STRIP-REARM line carries now_ok - last_ok",
+          "went quiet" in rearm and "now_ok - last_ok" in rearm, rearm[:300])
+
+    print("sound falling behind says how much was skipped, all of it")
+    # The kick loop's AUDIO-LAG (the snare's AUDIO-LAG-SNARE twin never reaches the panel).
+    kick = SRC.split('_diag_record("AUDIO-LAG",\n', 2)[-1]
+    lag = [SRC[:len(SRC) - len(kick)], kick.split('f"behind the room, dropped {', 1)[1]] \
+        if 'f"behind the room, dropped {' in kick[:200] else []
+    check("the line reports the sum since the last line, not the last drop",
+          len(lag) == 2 and lag[1].startswith("lag_unlogged_s"), lag[1][:40] if len(lag) == 2 else "")
+    body = lag[0].rsplit("lag_logged_t = time.time()", 1)[0][-600:] if len(lag) == 2 else ""
+    check("...every drop adds to that sum", "lag_unlogged_s += gone_frames / capture_rate" in body)
+    check("...and the sum restarts once logged",
+          len(lag) == 2 and "lag_unlogged_s = 0.0" in lag[1][:400])
+
+    print("sound input back: how long there was nothing to hear")
+    seen = []
+    saved = sl._diag_record
+    sl._diag_record = lambda kind, text, *a, **k: seen.append((kind, text))
+
+    class _W(object):
+        _publish_source = sl._AudioCaptureWorker._publish_source
+
+        def __init__(self):
+            self.shared = sl._AudioShared()
+            self.snare_device = "/nonexistent-snare"
+    try:
+        w = _W()
+        w._publish_source(object())
+        check("the first source at boot is not a comeback", seen[-1][1] == "listening to mixer",
+              seen[-1:])
+        w._publish_source(None)
+        w._source_gone_t -= 4.0                     # the desk was unplugged 4 seconds ago
+        w._publish_source("/dev/dsp3")
+        check("coming back says how long it was gone",
+              seen[-1] == ("AUDIO-SOURCE", "listening to Aux (1 inputs) — no sound for 4s"),
+              seen[-1:])
+        w._publish_source(object())
+        check("a straight switch (no gap) says nothing about a gap", "no sound" not in seen[-1][1],
+              seen[-1:])
+    finally:
+        sl._diag_record = saved
+
+    print("a crashed sound helper says how long the sound was off")
+
+    class _Dead(object):
+        exitcode = -6
+
+        def is_alive(self):
+            return False
+
+        def join(self, timeout=None):
+            pass
+
+    class _Up(_Dead):
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return True
+    det = sl.AudioTempoDetector.__new__(sl.AudioTempoDetector)
+    det._proc = _Dead()
+    det._restart_times = []
+    det._shutting_down = False
+    det.shared = det.cmd_q = det.diag_q = det.device = det.snare_device = None
+    det._ui24_settings = lambda: {}
+    now = [50000.0]
+    real = (sl.time.time, sl._AUDIO_MP.Process, sl._crash_log)
+    sl.time.time = lambda: now[0]
+    sl._AUDIO_MP.Process = lambda *a, **k: _Up()
+    sl._crash_log = lambda *a, **k: None
+    try:
+        det._last_restart_attempt = now[0] - 0.5    # inside the cooldown: noticed, held back
+        det._watchdog()
+        check("held back by the cooldown", isinstance(det._proc, _Dead))
+        now[0] += 5.0
+        det._watchdog()
+        ev = _events("AUDIO-RESTART")
+        txt = ev[-1][3] if ev else ""
+        check("relaunched, saying the sound was off 5s (from when it was first seen dead)",
+              isinstance(det._proc, _Up) and "restarted after 5s" in txt and "exit -6" in txt,
+              repr(txt))
+        det._watchdog()
+        check("a healthy child clears the clock", det._dead_since is None, det._dead_since)
+    finally:
+        sl.time.time, sl._AUDIO_MP.Process, sl._crash_log = real
+        try:
+            del sl._AUDIO_MP.Process      # back to the class's own method
+        except AttributeError:
+            pass
+
+    print("a program start says how long the rig was off")
+    log = os.path.join(tmp, "crash.log")
+    saved_log, saved_exit = sl.CRASH_LOG, dict(sl._LAST_EXIT)
+    sl.CRASH_LOG = sl.Path(log)
+    try:
+        def _refresh(lines):
+            with open(log, "w") as f:
+                f.write("".join(l + "\n" for l in lines))
+            sl._refresh_last_exit()
+            return sl._LAST_EXIT.get("down_s")
+        got = _refresh(["2026-09-23 19:00:00 STARTED pid=1",
+                        "2026-09-23 20:10:00 restart button: exiting for supervisor restart (pid=1)",
+                        "2026-09-23 20:10:18 STARTED pid=2"])
+        check("a restart request then a start: off for the gap", got == 18.0, got)
+        got = _refresh(["2026-09-23 19:00:00 STARTED pid=1",
+                        "2026-09-23 19:30:00 strip worker 0 died — relaunching (death 1)",
+                        "2026-09-23 20:10:18 STARTED pid=2"])
+        check("a power cut (no exit record): no number made up", got is None, got)
+    finally:
+        sl.CRASH_LOG = saved_log
+        sl._LAST_EXIT.clear()
+        sl._LAST_EXIT.update(saved_exit)
+    boot = SRC.split('_tm_event("BOOT",', 1)[1][:400]
+    check("the BOOT line carries it", '_le["down_s"]' in boot and "off for" in boot)
+
+
 def _get(path, timeout=3):
     with urllib.request.urlopen("http://127.0.0.1:%d%s" % (PORT, path), timeout=timeout) as r:
         return json.loads(r.read())
@@ -307,6 +482,7 @@ def part_server(proc):
 
 
 _DOCTOR_CALLS = [0]
+_DOCTOR_UPTIME = [None]    # set: pretend the server was just restarted, this many seconds ago
 
 
 def _doctor(route):
@@ -333,9 +509,16 @@ def _doctor(route):
         # Logged on every capture open, i.e. every boot — calibration, not lag.
         [n - 23, "AUDIO-LAG", 3, "granule 0.016s (1 chunks, p20 of 60); dropping past 0.19s",
          0, 1, 0],
-        [n - 22, "AUDIO-LAG", 3, "behind the room, dropped 0.40s (0.4s total over 1 events)",
+        [n - 22, "AUDIO-LAG", 3, "behind the room, dropped 0.40s since the last line "
+         "(1.2s total over 3 events)", 0, 1, 0],
+        [n - 21, "BOOT", 1, "started — off for 18s (prior exit: none recorded, restarts 2)",
          0, 1, 0],
-    ]
+    ] + [[n - 36 + k, "STRIP-REARM", 2, "Pedalboard (Light 4) went quiet for 6s — re-armed",
+          0, 1, 0] for k in range(8)]
+    d["events"].sort(key=lambda e: e[0])
+    d["health"]["problem_lights"][0]["name"] = "Stage Ropes"
+    if _DOCTOR_UPTIME[0] is not None:
+        d["uptime_s"] = _DOCTOR_UPTIME[0]
     route.fulfill(status=200, content_type="application/json", body=json.dumps(d))
 
 
@@ -379,6 +562,9 @@ def part_layout():
         check("PROBLEM LIGHTS appears when a light has dropped",
               pg.locator("#health-problem").is_visible()
               and "Light 7" in pg.inner_text("#health-problem"))
+        check("...by its nickname and grid number",
+              "Stage Ropes (Light 7)" in pg.inner_text("#health-problem"),
+              repr(pg.inner_text("#health-problem")[:120]))
         check("no detail until you tap", not pg.locator("#health-detail").is_visible())
         before = pg.inner_text("#health-tally [data-group=lights]")
         pg.wait_for_timeout(2500)
@@ -395,6 +581,13 @@ def part_layout():
         check("...only around the tap, not the whole night", "far away" not in det, repr(det[:200]))
         check("...and not the engineering events", "/scene" not in det, repr(det[:200]))
         check("real sound lag shows", det.count("Sound fell behind") == 1, repr(det[:300]))
+        check("...saying how much sound was skipped", "skipped 0.4s of sound" in det,
+              repr(det[:600]))
+        check("every event in the window is listed, not the first six",
+              det.count("went quiet for 6s") == 8 and "more in these" not in det,
+              "%d re-arm rows" % det.count("went quiet for 6s"))
+        check("a restart says how long the rig was off",
+              "Program started — was off for 18s" in det, repr(det[:900]))
         check("...but the start-up calibration line does not", "granule" not in det
               and det.count("Sound fell behind") == 1, repr(det[:300]))
         n_all = pg.locator("#health-timeline line").count()
@@ -445,6 +638,23 @@ def part_layout():
         check("the Restart hold is still wired", fill > 0, "fill %.1fpx after 0.6s" % fill)
         check("...and letting go early does not restart",
               not pg.evaluate("document.getElementById('health-restart-btn').disabled"))
+
+        # A real restart, with the server's side faked: /restart is swallowed (it would kill
+        # this test's server), and /metrics then reports a young process.
+        pg.route("**/restart", lambda r: r.fulfill(status=200, body="{}"))
+        label0 = pg.inner_text("#health-restart-btn .hold-label")
+        pg.evaluate("restartServer()")
+        pg.wait_for_timeout(2500)
+        check("Restart says restarting… while the old server is still answering",
+              pg.inner_text("#health-restart-btn .hold-label") == "restarting…"
+              and pg.evaluate("document.getElementById('health-restart-btn').disabled"))
+        _DOCTOR_UPTIME[0] = 0.5
+        pg.wait_for_timeout(2500)
+        check("...and goes back by itself once the new server answers",
+              pg.inner_text("#health-restart-btn .hold-label") == label0
+              and not pg.evaluate("document.getElementById('health-restart-btn').disabled"),
+              repr(pg.inner_text("#health-restart-btn .hold-label")))
+        _DOCTOR_UPTIME[0] = None
         b.close()
 
 
@@ -452,6 +662,7 @@ def main():
     part_events_and_tally()
     part_strips()
     part_audio_source()
+    part_names_and_durations()
     proc = _start_server()
     try:
         part_server(proc)
