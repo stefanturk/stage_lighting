@@ -120,8 +120,11 @@ def main():
             _with_cards(CARDS_PI_NO_DESK, d._usb_desk_present)
     finally:
         sl._diag_record = real_rec
-    check("the mismatch is logged", len(said) == 1 and said[0][0] == "AUDIO-SOURCE",
+    check("the mismatch is logged", len(said) == 1 and said[0][0] == "AUDIO-SOURCE-DBG",
           "%s" % (said,))
+    check("...as a debugging line that stays off Health",
+          "AUDIO-SOURCE-DBG" not in sl._TM_AUDIO_EVENT_KINDS,
+          "an unplugged desk trips it too, so on Health it read as an error every replug")
     check("...and names what it actually saw, so the fix is obvious",
           bool(said) and "scarlett" in said[0][1].lower() and "USB PnP" in said[0][1],
           "%s" % (said[0][1] if said else None,))
@@ -178,6 +181,10 @@ def main():
     check("switching sources is flagged benign, so Auto Dim can still arm",
           "self._benign_reopen = True" in branch.split("break")[0],
           "an unflagged break re-earns heard_sound_ever")
+    check("...and the 'desk available' line stays off Health",
+          '_diag_record("AUDIO-SOURCE-DBG"' in branch.split("break")[0]
+          and "AUDIO-SOURCE" in sl._TM_AUDIO_EVENT_KINDS,
+          "only the 'listening to …' line that follows belongs there")
 
     print("the aux gain goes to the aux dongle's own mixer node")
     # /dev/mixer is ALSA card 0. That was the kick dongle on the OpenWrt router and is the Pi's

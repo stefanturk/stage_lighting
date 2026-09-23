@@ -3363,7 +3363,10 @@ class _AudioCaptureWorker:
         # so once per process, naming what WAS there, so it is a log line and not a mystery.
         if usb and not self._desk_hint_warned:
             self._desk_hint_warned = True
-            _diag_record("AUDIO-SOURCE",
+            # AUDIO-SOURCE-DBG, not AUDIO-SOURCE: an unplugged desk trips this too (only the
+            # aux dongle is listed), so on Health it read as an error during every replug. It is
+            # a debugging line and stays in /diag and the log.
+            _diag_record("AUDIO-SOURCE-DBG",
                          "desk hint %r matches no USB-Audio card; saw %s" % (hint, usb))
         return False
 
@@ -4723,7 +4726,9 @@ class _AudioCaptureWorker:
                     next_src_check = wall + AUDIO_SOURCE_RECHECK_S
                     if self._better_source_available(device):
                         self._benign_reopen = True
-                        _diag_record("AUDIO-SOURCE",
+                        # Not on Health: the "listening to …" line that follows is the one a
+                        # person wants. This stays in /diag for debugging the switch itself.
+                        _diag_record("AUDIO-SOURCE-DBG",
                                      f"Ui24 desk available, leaving {device} for it")
                         break   # _run re-picks, and _find_device prefers the desk
 
