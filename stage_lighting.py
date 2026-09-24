@@ -19822,12 +19822,12 @@ class SceneEngine:
 
         Two Gaussian blobs start together on the middle segment and run out to both ends over
         HB_PULSE_TRAVEL_S (eased out: fast off the mark), carrying on past the ends so they
-        leave rather than park there. Width scales with the strip, at least 1.5 segments."""
+        leave rather than park there. Width scales with the strip, at least 3 segments."""
         if travel is None:
             travel = SceneEngine.HB_PULSE_TRAVEL_S
         if n <= 1:
             return 1.0 if elapsed < travel else 0.0
-        sigma = max(1.5, n / 10.0)
+        sigma = max(3.0, n / 5.0)     # twice the first cut's max(1.5, n/10) (user 2026-09-23)
         c = (n - 1) / 2.0
         p = min(1.0, max(0.0, elapsed / travel))
         p = 1.0 - (1.0 - p) * (1.0 - p)
