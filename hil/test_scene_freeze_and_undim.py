@@ -140,8 +140,8 @@ def section_held_strip():
     print("a held strip segment reaches the wire instead of raising")
 
     def _roll(e):
-        e._strip_roll[0] = {'t0': time.monotonic(), 'rel': None, 'n': 4,
-                            'step': e.HL_ROLL_STEP_S}
+        e._strip_roll[0] = [{'t0': time.monotonic(), 'rel': None, 'n': 4,
+                             'step': e.HL_ROLL_STEP_S}]
 
     def _seg_hold(e):
         e._highlight_segs.add((0, 1))

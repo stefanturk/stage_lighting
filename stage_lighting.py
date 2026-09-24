@@ -8792,6 +8792,9 @@ class SceneEngine:
     # release). Constant velocity (fixed per-segment step, not fixed total) so the wave looks the
     # same speed on a short strip and a long one. See set_highlight / _roll_tick / _roll_seg_boosted.
     HL_ROLL_STEP_S = 0.06
+    # Comets one strip can carry at once from quick repeated taps (set_highlight). A fifth tap
+    # while four are still travelling drops the oldest.
+    MAX_STRIP_COMETS = 4
 
     # Auto mode (server-side cycler). Lives on the engine — NOT per-browser — so it is
     # a single shared toggle and only ONE thing ever cycles the rig. (Previously each
@@ -9351,7 +9354,7 @@ class SceneEngine:
         # release, retired by the roll pump once the dark wave has passed the last segment. Governs
         # the rollout INDEPENDENTLY of self._highlight so the reverse wave keeps animating after
         # the finger lifts (dev leaves self._highlight the instant the release POST lands).
-        self._strip_roll = {}
+        self._strip_roll = {}   # dev -> list of comets {'t0','rel','n','step'} (see set_highlight)
         # Persistent rollout pump: idles cheaply until a strip is rolling, then repaints its
         # segments at ~30 Hz so the bright/dark waves advance even on a static scene. A persistent
         # thread (vs. spawn-on-demand) avoids a start/stop race that could strand a fresh rollout.
@@ -16769,20 +16772,22 @@ class SceneEngine:
         # Continuous strips: press starts (or a mid-release re-press restarts) the rollout; release
         # stamps the reverse wave. The rollout is governed by _strip_roll, not _highlight, so it keeps
         # animating after the finger lifts — hence we skip the fade/restore machinery for these below.
+        # Each press is its OWN comet (2026-09-23): a quick second tap used to reset the one
+        # already travelling back to the start, so short taps (fingers or a vox mic) wiped each
+        # other out. Now a press adds a comet alongside the ones still running, up to
+        # MAX_STRIP_COMETS (the oldest goes first), and a release stamps the newest one.
         for i in added:
             if self._dev_is_mode_a_strip(i):
-                entry = self._strip_roll.get(i)
-                if entry is None:
-                    self._strip_roll[i] = {'t0': now, 'rel': None,
-                                           'n': len(self._dev_slot_list(i)),
-                                           'step': roll_step if roll_step is not None else self.HL_ROLL_STEP_S}
-                elif entry['rel'] is not None:
-                    entry['t0'], entry['rel'] = now, None
-                    entry['step'] = roll_step if roll_step is not None else self.HL_ROLL_STEP_S
+                comets = self._strip_roll.setdefault(i, [])
+                comets.append({'t0': now, 'rel': None,
+                               'n': len(self._dev_slot_list(i)),
+                               'step': roll_step if roll_step is not None else self.HL_ROLL_STEP_S})
+                del comets[:-self.MAX_STRIP_COMETS]
         for i in removed:
-            entry = self._strip_roll.get(i)
-            if entry is not None and entry['rel'] is None:
-                entry['rel'] = now
+            for entry in reversed(self._strip_roll.get(i, ())):
+                if entry['rel'] is None:
+                    entry['rel'] = now
+                    break
         # Fade seeding + immediate push for the non-rollout devices only.
         for i in added:
             if i in self._strip_roll:
@@ -16911,7 +16916,10 @@ class SceneEngine:
         """True if segment k (0-based) is in a hold rollout's bright band right now. The forward
         (bright) wave from t0 lights every k<=front and holds them; after release a dark wave from
         rel un-lights k<=back, so the lit band is back < k <= front — its width stays fixed at the
-        number of segments lit when the finger lifted, and it shoots down the strip and off the end."""
+        number of segments lit when the finger lifted, and it shoots down the strip and off the end.
+        `entry` may be a strip's whole comet list (_strip_roll[dev]): lit if any comet lights k."""
+        if isinstance(entry, list):
+            return any(self._roll_seg_boosted(e, k, now) for e in entry)
         step = entry.get('step', self.HL_ROLL_STEP_S)
         front = (now - entry['t0']) / step
         if k > front:
@@ -16954,15 +16962,17 @@ class SceneEngine:
         _set_slot (its per-segment boost decision paints the band; the rest show the scene color)."""
         now = time.monotonic()
         for dev in list(self._strip_roll.keys()):
-            entry = self._strip_roll.get(dev)
-            if entry is None:
+            comets = self._strip_roll.get(dev)
+            if comets is None:
                 continue
-            if entry['rel'] is not None:
-                back = (now - entry['rel']) / entry.get('step', self.HL_ROLL_STEP_S)
-                if back >= entry['n'] - 1:   # dark wave has passed the last segment
-                    self._strip_roll.pop(dev, None)
-                    self._roll_restore(dev)
-                    continue
+            # Retire each comet whose dark wave has passed the last segment; the strip only goes
+            # back to the scene once the last of them has.
+            comets[:] = [e for e in comets if e['rel'] is None
+                         or (now - e['rel']) / e.get('step', self.HL_ROLL_STEP_S) < e['n'] - 1]
+            if not comets:
+                self._strip_roll.pop(dev, None)
+                self._roll_restore(dev)
+                continue
             for slot in self._dev_slot_list(dev):
                 raw = self._strip_raw_buf.get(slot)
                 if raw is None:

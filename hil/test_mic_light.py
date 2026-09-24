@@ -59,6 +59,7 @@ class _Eng(object):
     HIGHLIGHT_BULB_WARM_WHITE = sl.SceneEngine.HIGHLIGHT_BULB_WARM_WHITE
     COOL_WHITE_RGB = sl.SceneEngine.COOL_WHITE_RGB
     HL_ROLL_STEP_S = sl.SceneEngine.HL_ROLL_STEP_S
+    MAX_STRIP_COMETS = sl.SceneEngine.MAX_STRIP_COMETS
 
     mic_state = sl.SceneEngine.mic_state
     _mic_slot_live = sl.SceneEngine._mic_slot_live
@@ -211,7 +212,7 @@ def _run(clk):
     strip._strip_indices = {2}
     strip._dev_is_mode_a_strip = lambda i: i == 2
     strip.tick()
-    roll = strip._strip_roll.get(2)
+    roll = (strip._strip_roll.get(2) or [None])[-1]   # a strip carries a list of comets
     check("a mic opening starts the strip's rollout", roll is not None and roll['rel'] is None,
           "%s" % (roll,))
     check("...at the same constant rate a manual hold uses",
@@ -227,15 +228,15 @@ def _run(clk):
     finger._dev_is_mode_a_strip = lambda i: i == 2
     finger.set_ui_highlight([2])
     check("a finger produces the very same rollout entry",
-          {k: v for k, v in finger._strip_roll[2].items() if k != 't0'} ==
-          {k: v for k, v in strip._strip_roll[2].items() if k != 't0'},
+          {k: v for k, v in finger._strip_roll[2][-1].items() if k != 't0'} ==
+          {k: v for k, v in strip._strip_roll[2][-1].items() if k != 't0'},
           "%s" % (finger._strip_roll[2],))
 
     strip.audio_tempo.mic_env[0] = 0.0
     clk.t += sl.SceneEngine.MIC_HOLD_S + 0.01
     strip.tick()
     check("letting go stamps the reverse wave rather than cutting it",
-          strip._strip_roll[2]['rel'] is not None, "%s" % strip._strip_roll[2])
+          strip._strip_roll[2][-1]['rel'] is not None, "%s" % strip._strip_roll[2])
 
     print("a FINGER hold still eases in over HIGHLIGHT_FADE_S")
     # The two envelopes share one code path. If they ever stop differing here, changing the mic
