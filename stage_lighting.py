@@ -20318,7 +20318,7 @@ class SceneEngine:
         # unit four times and then a lone fifth on a stubby remainder tick — visibly lopsided,
         # and never the 1.25 average the fraction asks for. Dealing gives 5 -> [2,1,1,1] and
         # 13 -> [4,3,3,3], shuffled so the fuller stage lands in a different place each sweep.
-        HEARTBEAT_STAGES = 4
+        HEARTBEAT_STAGES = 3   # a third of the lights per beat (was a quarter until 2026-09-23)
 
         def stage_sizes(n):
             base, rem = divmod(n, HEARTBEAT_STAGES)
@@ -20381,7 +20381,7 @@ class SceneEngine:
                 if pos >= len(order):
                     random.shuffle(order)
                     pos = 0
-                    sizes = stage_sizes(len(units))   # re-deal the 4 stages for the new sweep
+                    sizes = stage_sizes(len(units))   # re-deal the stages for the new sweep
                     stage = 0
                     unit_hue_unit = [random.uniform(-1.0, 1.0) for _ in units]
                     # A sweep never repeats a unit within itself, but nothing used to stop the
