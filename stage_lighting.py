@@ -19455,7 +19455,12 @@ class SceneEngine:
             if self._instant:
                 return 1.0
             seg_t0 = gate_reveal.get(slot, t_entry0) if gate_reveal is not None else t_entry0
-            return min(1.0, (time.monotonic() - seg_t0) / ENTRY_FADE_S)
+            # Floored at 0: a segment whose reveal is still AHEAD gives a negative fraction, and
+            # blending with it extrapolates past the previous colour (live: -135, and >255 on the
+            # next scene), which _set_slot stores in _strip_raw_buf and _bri_apply then indexes its
+            # 256-entry table with — IndexError, scene thread dead, and every later scene that
+            # blends from the poisoned buffer dies the same way (Fireworks, hundreds a minute).
+            return max(0.0, min(1.0, (time.monotonic() - seg_t0) / ENTRY_FADE_S))
 
         phase = 0.0
         prev_t = time.time()
@@ -19607,7 +19612,12 @@ class SceneEngine:
             if self._instant:
                 return 1.0
             seg_t0 = gate_reveal.get(sl, t_entry0) if gate_reveal is not None else t_entry0
-            return min(1.0, (time.monotonic() - seg_t0) / ENTRY_FADE_S)
+            # Floored at 0: a segment whose reveal is still AHEAD gives a negative fraction, and
+            # blending with it extrapolates past the previous colour (live: -135, and >255 on the
+            # next scene), which _set_slot stores in _strip_raw_buf and _bri_apply then indexes its
+            # 256-entry table with — IndexError, scene thread dead, and every later scene that
+            # blends from the poisoned buffer dies the same way (Fireworks, hundreds a minute).
+            return max(0.0, min(1.0, (time.monotonic() - seg_t0) / ENTRY_FADE_S))
 
         # Continuous stripe position in diagonal cells (Mirror's accumulate-dt idiom). The old
         # version smoothstepped between beat-grid steps, which is flat at both ends of every step,
