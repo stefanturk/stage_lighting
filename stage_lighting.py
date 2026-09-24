@@ -19793,9 +19793,9 @@ class SceneEngine:
     # keep color for even longer than that"). Fractions of decay_s.
     HB_BRIGHT_HOLD = 0.50    # full brightness until here, then eases down to the floor by 1.0
     HB_COLOR_HOLD = 0.80     # the complement stays until here, then melts back to the base hue
-    HB_PULSE_TRAVEL_S = 7.0   # a strip's centre-out pulse reaches its ends in this long, at Slow
+    HB_PULSE_TRAVEL_S = 14.0  # a strip's centre-out pulse reaches its ends in this long, at Slow
     # ...and 2x/4x/8x faster at Medium/Fast/Ultra (user 2026-09-23; 0.35s everywhere was far too fast)
-    HB_PULSE_TRAVEL_BY_SPEED = [7.0, 3.5, 1.75, 0.875]
+    HB_PULSE_TRAVEL_BY_SPEED = [14.0, 7.0, 3.5, 1.75]   # all halved in speed again 2026-09-23
 
     @staticmethod
     def _hb_envelope(elapsed, decay_s):
