@@ -19794,7 +19794,6 @@ class SceneEngine:
     HB_BRIGHT_HOLD = 0.50    # full brightness until here, then eases down to the floor by 1.0
     HB_COLOR_HOLD = 0.80     # the complement stays until here, then melts back to the base hue
     HB_PULSE_TRAVEL_S = 7.0   # a strip's centre-out pulse reaches its ends in this long (0.35 was 20x too fast)
-    HB_STRIP_GLOW = 0.55      # a flashing strip's own level under the pulse (of the flash range)
 
     @staticmethod
     def _hb_envelope(elapsed, decay_s):
@@ -20434,26 +20433,32 @@ class SceneEngine:
                 uh = (h + ofs) % 1.0
                 bc = colorsys.hsv_to_rgb(uh, s, v)
                 ac = colorsys.hsv_to_rgb((uh + 0.5) % 1.0, s, v)
+                n_u = len(unit)
+                el = now - active.get(unit[0], now)
+                if n_u > 1 and unit[0] in active and el < self.HB_PULSE_TRAVEL_S:
+                    # A strip is ONLY its centre-out pulse, and the pulse outlives the strip's
+                    # turn in the cluster: it runs to the ends even after the flash has moved on.
+                    # (A whole-strip glow under it used to light and recolour every segment the
+                    # instant the flash landed, which read as "no motion" once the pulse slowed.)
+                    for k, slot in enumerate(unit):
+                        p = self._hb_pulse(k, n_u, el)
+                        x = floor_frac + (1.0 - floor_frac) * p
+                        self._set_slot(slot, int((bc[0] + (ac[0] - bc[0]) * p) * 255 * x),
+                                       int((bc[1] + (ac[1] - bc[1]) * p) * 255 * x),
+                                       int((bc[2] + (ac[2] - bc[2]) * p) * 255 * x))
+                    continue
                 if unit[0] not in cluster_set:
                     fr, fg, fb = bc[0] * 255 * floor_frac, bc[1] * 255 * floor_frac, bc[2] * 255 * floor_frac
                     for slot in unit:
                         self._set_slot(slot, int(fr), int(fg), int(fb))
                     continue
-                el = now - active.get(unit[0], now)
                 v_mix, c_mix = self._hb_envelope(el, decay_s)
                 # The colour: the unit's tint melting from the complement back to itself.
                 cr = (bc[0] + (ac[0] - bc[0]) * c_mix) * 255
                 cg = (bc[1] + (ac[1] - bc[1]) * c_mix) * 255
                 cb = (bc[2] + (ac[2] - bc[2]) * c_mix) * 255
-                n_u = len(unit)
-                for k, slot in enumerate(unit):
-                    if n_u > 1:
-                        # A strip: its own glow plus the centre-out pulse on top of it, so the
-                        # beat still lands on the whole strip but moves outward from the middle.
-                        level = max(self.HB_STRIP_GLOW * v_mix, self._hb_pulse(k, n_u, el))
-                    else:
-                        level = v_mix
-                    x = floor_frac + (1.0 - floor_frac) * level
+                for slot in unit:
+                    x = floor_frac + (1.0 - floor_frac) * v_mix
                     self._set_slot(slot, int(cr * x), int(cg * x), int(cb * x))
             self._tls.stop.wait(self._frame_wait_dt(stride_s))
 
