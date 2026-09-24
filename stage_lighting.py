@@ -19545,6 +19545,49 @@ class SceneEngine:
         f = 1.0 - e
         return f * f * (3 - 2 * f)
 
+    # Heartbeat's flash shape (2026-09-23, user: "brighter for longer", then "longer flash and
+    # keep color for even longer than that"). Fractions of decay_s.
+    HB_BRIGHT_HOLD = 0.50    # full brightness until here, then eases down to the floor by 1.0
+    HB_COLOR_HOLD = 0.80     # the complement stays until here, then melts back to the base hue
+    HB_PULSE_TRAVEL_S = 0.35  # a strip's centre-out pulse reaches its ends in this long
+    HB_STRIP_GLOW = 0.55      # a flashing strip's own level under the pulse (of the flash range)
+
+    @staticmethod
+    def _hb_envelope(elapsed, decay_s):
+        """(brightness, colour) mix for a Heartbeat flash `elapsed` s into its decay_s.
+
+        Both are 1.0 at the flash and 0.0 (the floor, in the base hue) at decay_s. Brightness
+        holds for HB_BRIGHT_HOLD of the decay and colour for HB_COLOR_HOLD, so a light stays
+        bright well after the flash and still shows the complement after it has dimmed. The old
+        single smoothstep from t=0 halved the brightness by mid-decay on both at once."""
+        if decay_s <= 0:
+            return 0.0, 0.0
+        e = min(1.0, max(0.0, elapsed / decay_s))
+
+        def fall(hold):
+            if e <= hold:
+                return 1.0
+            f = 1.0 - (e - hold) / (1.0 - hold)
+            return f * f * (3 - 2 * f)
+        return fall(SceneEngine.HB_BRIGHT_HOLD), fall(SceneEngine.HB_COLOR_HOLD)
+
+    @staticmethod
+    def _hb_pulse(k, n, elapsed):
+        """0..1 height of a strip's Heartbeat pulse at segment k of n, `elapsed` s after the flash.
+
+        Two Gaussian blobs start together on the middle segment and run out to both ends over
+        HB_PULSE_TRAVEL_S (eased out: fast off the mark), carrying on past the ends so they
+        leave rather than park there. Width scales with the strip, at least 1.5 segments."""
+        if n <= 1:
+            return 1.0 if elapsed < SceneEngine.HB_PULSE_TRAVEL_S else 0.0
+        sigma = max(1.5, n / 10.0)
+        c = (n - 1) / 2.0
+        p = min(1.0, max(0.0, elapsed / SceneEngine.HB_PULSE_TRAVEL_S))
+        p = 1.0 - (1.0 - p) * (1.0 - p)
+        reach = (c + 2.5 * sigma) * p
+        d = min(abs(k - (c - reach)), abs(k - (c + reach)))
+        return math.exp(-(d / sigma) ** 2)
+
     def _chase_floor_rgb(self, speed, r, g, b):
         """The dim background a mostly-dark scene rests its bulbs at: 30/20/10% of the colour at
         Slow/Med/Fast, and the bulb floor at Ultra. Chase's floor, shared with Sparkle's bulbs so
@@ -19991,7 +20034,8 @@ class SceneEngine:
         flashes), so it never overlaps the next flash regardless of Speed. Everything not
         currently flashing sits at a floor color that itself breathes — a single shared slow
         brightness oscillation, not a static wash — so the resting stage still reads as alive.
-        Uses the same per-slot decaying-flash bookkeeping as Subdivide (_flash_decay)."""
+        A flash holds its brightness, and its colour longer still (_hb_envelope); on a strip it
+        also fires two pulses from the middle segment out to both ends (_hb_pulse)."""
         if not self._slots:
             units = [[s] for s in range(self._n())]
         else:
@@ -20126,25 +20170,35 @@ class SceneEngine:
             # The floor/accent pair is now computed per UNIT rather than once for the whole stage,
             # so each light sits at its own tint of the live colour and flashes to the complement
             # OF THAT TINT. Cost is two hsv_to_rgb per unit per frame — units are whole bulbs and
-            # whole strips, so on this rig that is ~10, not one per segment.
+            # whole strips, so on this rig that is ~10, not one per segment. Everything below
+            # is a scale of those two full-value colours (HSV value is linear in RGB).
             cluster_set = set(cur_cluster)
             for ui, unit in enumerate(units):
                 ofs = unit_hue_unit[ui] * hue_variance
                 uh = (h + ofs) % 1.0
-                fc = colorsys.hsv_to_rgb(uh, s, v * floor_frac)
-                floor_col = (fc[0] * 255, fc[1] * 255, fc[2] * 255)
+                bc = colorsys.hsv_to_rgb(uh, s, v)
                 ac = colorsys.hsv_to_rgb((uh + 0.5) % 1.0, s, v)
-                accent_col = (ac[0] * 255, ac[1] * 255, ac[2] * 255)
-                for slot in unit:
-                    if slot in cluster_set:
-                        f = self._flash_decay(now - active.get(slot, now), decay_s)
-                        col = (floor_col[0] + (accent_col[0] - floor_col[0]) * f,
-                               floor_col[1] + (accent_col[1] - floor_col[1]) * f,
-                               floor_col[2] + (accent_col[2] - floor_col[2]) * f)
-                        self._set_slot(slot, int(col[0]), int(col[1]), int(col[2]))
+                if unit[0] not in cluster_set:
+                    fr, fg, fb = bc[0] * 255 * floor_frac, bc[1] * 255 * floor_frac, bc[2] * 255 * floor_frac
+                    for slot in unit:
+                        self._set_slot(slot, int(fr), int(fg), int(fb))
+                    continue
+                el = now - active.get(unit[0], now)
+                v_mix, c_mix = self._hb_envelope(el, decay_s)
+                # The colour: the unit's tint melting from the complement back to itself.
+                cr = (bc[0] + (ac[0] - bc[0]) * c_mix) * 255
+                cg = (bc[1] + (ac[1] - bc[1]) * c_mix) * 255
+                cb = (bc[2] + (ac[2] - bc[2]) * c_mix) * 255
+                n_u = len(unit)
+                for k, slot in enumerate(unit):
+                    if n_u > 1:
+                        # A strip: its own glow plus the centre-out pulse on top of it, so the
+                        # beat still lands on the whole strip but moves outward from the middle.
+                        level = max(self.HB_STRIP_GLOW * v_mix, self._hb_pulse(k, n_u, el))
                     else:
-                        self._set_slot(slot, int(floor_col[0]), int(floor_col[1]),
-                                       int(floor_col[2]))
+                        level = v_mix
+                    x = floor_frac + (1.0 - floor_frac) * level
+                    self._set_slot(slot, int(cr * x), int(cg * x), int(cb * x))
             self._tls.stop.wait(self._frame_wait_dt(stride_s))
 
     def _shift_loop(self, r, g, b):
