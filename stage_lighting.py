@@ -8101,6 +8101,45 @@ def ocean_hue_ripple(x, t):
     return h
 
 
+# Ocean's dark patches (2026-09-23 request: "small patches of a few segments of near darkness
+# with one of complete darkness in the middle, moving around. Similar to the way the colors move
+# around"). A third field, on its own clock again, so a dark patch drifts through the swell and
+# the colour ripple instead of riding either. Each patch follows its own Lissajous path over the
+# rig's real (x, y) extents. Frequencies are multiples of 0.05, so the clock wraps every 20.0.
+OCEAN_DARK_SIGMA      = 1.5   # patch radius, in slot cells (strip segments are 1 cell apart)
+OCEAN_DARK_CORE       = 0.5   # within this many sigmas of a centre a light is fully dark
+OCEAN_DARK_TIME_SCALE = 1.7   # dark clock runs this many times slower than the swell — not an
+                              # integer, and not 2.6 (the colour field's), so none of them lock
+OCEAN_DARK_SLOTS_PER_PATCH = 40   # one patch per this many lights, at least 2
+OCEAN_DARK_PATHS = (          # (x cycles, y cycles, x phase, y phase) per dark-clock unit
+    (0.10, 0.15, 0.0, 1.3), (0.15, 0.10, 2.1, 0.4), (0.05, 0.20, 4.0, 2.7),
+    (0.20, 0.05, 1.1, 5.2), (0.10, 0.05, 3.3, 0.8), (0.05, 0.15, 5.5, 3.9))
+
+
+def ocean_dark_centres(t, extents, n):
+    """Where Ocean's `n` dark patches are at dark-clock time `t`, over (min_x, min_y, max_x,
+    max_y). Each sweeps the whole rig back and forth on its own path."""
+    min_x, min_y, max_x, max_y = extents
+    out = []
+    for fx, fy, px, py in OCEAN_DARK_PATHS[:max(0, n)]:
+        out.append((min_x + (max_x - min_x) * (0.5 + 0.5 * math.sin(2 * math.pi * fx * t + px)),
+                    min_y + (max_y - min_y) * (0.5 + 0.5 * math.sin(2 * math.pi * fy * t + py))))
+    return out
+
+
+def ocean_dark_mask(x, y, centres, sigma=OCEAN_DARK_SIGMA):
+    """0..1 brightness multiplier for a light at (x, y): 1 far from every patch, easing down to
+    near black over about a sigma, and exactly 0 within OCEAN_DARK_CORE sigmas of a centre."""
+    m = 1.0
+    for cx, cy in centres:
+        d2 = ((x - cx) ** 2 + (y - cy) ** 2) / (sigma * sigma)
+        if d2 < OCEAN_DARK_CORE * OCEAN_DARK_CORE:
+            return 0.0
+        if d2 < 9.0:                 # beyond 3 sigma the dip is under 0.02%: skip the exp
+            m *= 1.0 - math.exp(-d2)
+    return m
+
+
 def comet_desc_t0(anchor, k, speed, period, now):
     """The `t0` Fireworks publishes for the segment at spatial index `k` — the instant a head
     reaches it — back-dated by whole train periods so it is never in the future.
@@ -15494,6 +15533,20 @@ class SceneEngine:
                     h += 0.15 * chop * math.sin(2 * math.pi * (3.1 * x - 0.35 * t) + 4.1)
                     return h
 
+                # Dark patches (module-level ocean_dark_*): sampled at each slot's real (x, y),
+                # never its row, so a patch runs continuously down a vertical strip. The multiplier
+                # lands AFTER _slot_v's floor/EMA — that floor is what keeps the swell off black,
+                # and a patch has to be able to reach black. Built once: the rig can't change
+                # shape mid-scene.
+                dark_xy = [self._cell_slot(s_) for s_ in range(self._n_slots())]
+                _fx0, _fy0, _fx1, _fy1, _d, _s = self._field_extents()
+                dark_ext = (_fx0, _fy0, _fx1, _fy1)
+                dark_n = max(2, int(round(len(dark_xy) / float(OCEAN_DARK_SLOTS_PER_PATCH))))
+
+                def _dark_field(dark_t):
+                    cs = ocean_dark_centres(dark_t, dark_ext, dark_n)
+                    return [ocean_dark_mask(x_, y_, cs) for (x_, y_) in dark_xy]
+
                 # Strip segments are ordinary render slots with real (x, y) coords, so they flow
                 # through the same wave field as bulbs — no separate strip render path. Razer
                 # streaming made per-segment repaint free (the old 4-block hack is gone).
@@ -15502,7 +15555,7 @@ class SceneEngine:
                     # position, so a crest visibly travels from the back row to the front (and a strip
                     # mounted along that axis continues the same wavefront through its segments).
                     def _depth_frame_slots(rv, gv, bv, t, umap, dt=0.0, chop=1.0,
-                                           hue_t=0.0, ripple=0.0):
+                                           hue_t=0.0, ripple=0.0, dark=None):
                         h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                         sr = self._rows_slots()
                         out = {}
@@ -15517,7 +15570,8 @@ class SceneEngine:
                                 # the strips. The two fields stay decoupled, which was always the
                                 # point; they are now decoupled in space as well as in time.
                                 hue = ocean_hue_at(h, umap[slot], ripple, hue_t)
-                                r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
+                                vv = v * _slot_v(slot, hh, dt) * (dark[slot] if dark else 1.0)
+                                r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, vv)
                                 out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                         return out
 
@@ -15526,6 +15580,7 @@ class SceneEngine:
                     # slot every frame and the gate holds each one until the reveal reaches it.
                     wave_t = 0.0
                     hue_t = 0.0
+                    dark_t = 0.0
                     umap = self._field_u_map()   # once: the rig's shape can't change mid-scene
                     prev_t = time.time()
                     while not self._tls.stop.is_set() and self._is_current():
@@ -15536,11 +15591,13 @@ class SceneEngine:
                         wave_t = (wave_t + dt / beat_s) % 20.0
                         # Second, slower clock for the colour field — see OCEAN_HUE_TIME_SCALE.
                         hue_t = (hue_t + dt / (beat_s * OCEAN_HUE_TIME_SCALE)) % 20.0
+                        dark_t = (dark_t + dt / (beat_s * OCEAN_DARK_TIME_SCALE)) % 20.0
                         prev_t = now
                         rv, gv, bv = self._live_color_eased()
                         ripple = ocean_ripple_span(self.drift_amount)
                         for slot, rgb in _depth_frame_slots(rv, gv, bv, wave_t, umap, dt,
-                                                            WAVE_CHOP[speed], hue_t, ripple).items():
+                                                            WAVE_CHOP[speed], hue_t, ripple,
+                                                            _dark_field(dark_t)).items():
                             self._set_slot(slot, *rgb)
                         self._tls.stop.wait(self._frame_wait_dt())
                     return
@@ -15551,7 +15608,7 @@ class SceneEngine:
                 X_BACK, X_FRONT = 0.15, 0.85
 
                 def _row_colors(row, x_row, t, umap, rv, gv, bv, dt=0.0, chop=1.0,
-                                hue_t=0.0, ripple=0.0):
+                                hue_t=0.0, ripple=0.0, dark=None):
                     h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
                     n_r = max(len(row) - 1, 1)
                     out = {}
@@ -15563,7 +15620,8 @@ class SceneEngine:
                         stagger = (si / n_r - 0.5) * 0.08
                         hh = _wave(x_row + stagger, t, chop)
                         hue = ocean_hue_at(h, umap[slot], ripple, hue_t)
-                        r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, v * _slot_v(slot, hh, dt))
+                        vv = v * _slot_v(slot, hh, dt) * (dark[slot] if dark else 1.0)
+                        r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, vv)
                         out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                     return out
 
@@ -15583,6 +15641,7 @@ class SceneEngine:
                 # (same look as the old tier cascade here, now shared via SCENE_ENTRY).
                 wave_t = 0.0
                 hue_t = 0.0
+                dark_t = 0.0
                 umap = self._field_u_map()   # once: the rig's shape can't change mid-scene
                 prev_t = time.time()
                 while not self._tls.stop.is_set() and self._is_current():
@@ -15593,17 +15652,19 @@ class SceneEngine:
                     wave_t = (wave_t + dt / beat_s) % 20.0
                     # Second, slower clock for the colour field — see OCEAN_HUE_TIME_SCALE.
                     hue_t = (hue_t + dt / (beat_s * OCEAN_HUE_TIME_SCALE)) % 20.0
+                    dark_t = (dark_t + dt / (beat_s * OCEAN_DARK_TIME_SCALE)) % 20.0
                     prev_t = now
 
                     rv, gv, bv = self._live_color_eased()
                     chop = WAVE_CHOP[speed]
                     ripple = ocean_ripple_span(self.drift_amount)
+                    dark = _dark_field(dark_t)
                     for slot, rgb in _row_colors(front_slots, X_FRONT, wave_t, umap, rv, gv, bv, dt, chop,
-                                                 hue_t, ripple).items():
+                                                 hue_t, ripple, dark).items():
                         self._set_slot(slot, *rgb)
                     if back_slots is not None:
                         for slot, rgb in _row_colors(back_slots, X_BACK, wave_t, umap, rv, gv, bv, dt, chop,
-                                                     hue_t, ripple).items():
+                                                     hue_t, ripple, dark).items():
                             self._set_slot(slot, *rgb)
                     self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
