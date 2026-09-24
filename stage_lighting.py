@@ -19793,7 +19793,7 @@ class SceneEngine:
     # keep color for even longer than that"). Fractions of decay_s.
     HB_BRIGHT_HOLD = 0.50    # full brightness until here, then eases down to the floor by 1.0
     HB_COLOR_HOLD = 0.80     # the complement stays until here, then melts back to the base hue
-    HB_PULSE_TRAVEL_S = 0.35  # a strip's centre-out pulse reaches its ends in this long
+    HB_PULSE_TRAVEL_S = 7.0   # a strip's centre-out pulse reaches its ends in this long (0.35 was 20x too fast)
     HB_STRIP_GLOW = 0.55      # a flashing strip's own level under the pulse (of the flash range)
 
     @staticmethod
