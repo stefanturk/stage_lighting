@@ -46,7 +46,10 @@ def main():
     # `frame` is the one offset that must NEVER move: everything before it is fixed-size, so a
     # shift here means something was inserted above, which is the silent cross-build corruption
     # this file exists to catch.
-    check("frame still starts at byte 5528", offs["frame"] == 5528, str(offs["frame"]))
+    # 5528 -> 5592 on 2026-09-23: the air load test grew the per-worker stats block from 6 to 7
+    # doubles (_STRIP_STAT_N, one cumulative air-TX counter), 8 workers x 8 bytes = 64. Deliberate,
+    # and parent and workers are always restarted together by a deploy.
+    check("frame still starts at byte 5592", offs["frame"] == 5592, str(offs["frame"]))
     # The two below DO move when STRIP_MAX_SEGS changes, because every per-segment array is that
     # many entries wide. They were 30104 and 38296 at STRIP_MAX_SEGS=64; raising it to 128 on
     # 2026-09-16 (a strip with more than 64 cells lit only its first stretch) slid them down by
@@ -55,8 +58,8 @@ def main():
     # PARENT AND WORKER BUILT AGAINST DIFFERENT CONSTANTS, which no self-consistent formula can
     # see. If you change STRIP_MAX_SEGS, these numbers change with it and every worker must be
     # restarted alongside the parent.
-    check("outg still starts at byte 54680", offs["outg"] == 54680, str(offs["outg"]))
-    check("recipes start after everything that predates them", offs["dmode"] == 71064,
+    check("outg still starts at byte 54744", offs["outg"] == 54744, str(offs["outg"]))
+    check("recipes start after everything that predates them", offs["dmode"] == 71128,
           "%d — the end of the pre-recipe fields, i.e. appended exactly at that end" % offs["dmode"])
 
     print("t0 has the precision an absolute monotonic clock needs")
