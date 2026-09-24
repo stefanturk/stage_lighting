@@ -3212,8 +3212,15 @@
     el.style.background = `rgb(${r},${g},${b})`;
   }
 
-  function applyNoDriftState(preset) {
+  // send=false: only the slider's look, no POST — for a colour tap a scene press took over (see
+  // cancelPendingColor), where the scene request carries the colour and its own drift.
+  function applyNoDriftState(preset, send = true) {
     _driftCommandedAt = Date.now();
+    if (!send) {
+      driftSlider.disabled = !!preset?.noDrift;
+      driftSlider.style.opacity = preset?.noDrift ? '0.25' : '1';
+      return;
+    }
     if (preset?.noDrift) {
       driftSlider.disabled = true;
       driftSlider.style.opacity = '0.25';
@@ -3254,22 +3261,48 @@
     });
   }
 
+  // A colour tap waits this long before it reaches the lights, so "tap a colour, then a scene"
+  // opens the NEW scene in that colour without first recolouring the old one (2026-09-23). A
+  // scene press inside the window cancels the wait (cancelPendingColor) and setScene sends the
+  // colour ahead of the scene instead, because selectedSwatch !== _appliedSwatch.
+  const COLOR_APPLY_DELAY_MS = 200;
+  let _pendingColorTimer = null;
+  let _pendingColorIdx = null;
+
+  // Returns true if a colour tap was still waiting. Its local half (the highlighted swatch) has
+  // already happened; only the POSTs are dropped.
+  function cancelPendingColor() {
+    if (_pendingColorTimer === null) return false;
+    clearTimeout(_pendingColorTimer);
+    _pendingColorTimer = null;
+    applyNoDriftState(PRESETS[_pendingColorIdx], false);
+    _pendingColorIdx = null;
+    return true;
+  }
+
   function selectColor(idx, r, g, b, isWhite) {
     selectColorLocal(idx);
     const preset = PRESETS[idx];
-    applyNoDriftState(preset);
     if (_holdActive) {
       // Mid-hold: apply immediately to the held scene, as if the → button was hit.
+      applyNoDriftState(preset);
       applyColor();
-    } else {
-      // Live is always on: stage on server now; loops pick up at their next cycle boundary
+      return;
+    }
+    // Live is always on: stage on the server after the short wait; loops pick it up then.
+    if (_pendingColorTimer !== null) clearTimeout(_pendingColorTimer);
+    _pendingColorIdx = idx;
+    _pendingColorTimer = setTimeout(() => {
+      _pendingColorTimer = null;
+      _pendingColorIdx = null;
+      applyNoDriftState(preset);
       fetch('/color', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ r, g, b, is_white: !!isWhite }),
       }).catch(() => {});
       setAppliedSwatch(idx);
-    }
+    }, COLOR_APPLY_DELAY_MS);
   }
 
   async function applyColor() {
@@ -3904,12 +3937,16 @@
       _released = false;
       _holdFired = false;
       _myPrevScene = currentScene;
+      // A colour tapped just before this press has not reached the lights yet: it now goes out
+      // with this scene instead (setScene), and it is not yet the "live" colour a hold reverts
+      // from — _appliedSwatch still is.
+      const _colorWasPending = cancelPendingColor();
       // The color to restore on release: if the user picked a color for THIS hold, that pick
       // already applied to the live scene, so the pre-hold look is ONE step back (blue → tap
       // red → hold → release returns to blue). If nothing was picked, the live color IS the
       // baseline — using one-step-back there restored the previous hold's color onto the main
       // scene on repeat holds.
-      _myPrevSwatch = _pickedSinceRelease ? _prevAppliedSwatch : _appliedSwatch;
+      _myPrevSwatch = (_pickedSinceRelease && !_colorWasPending) ? _prevAppliedSwatch : _appliedSwatch;
       _holdActive++;
       // Optimistic press feedback: light up the button now, lock polls so they don't revert it.
       // The actual scene fire is DEFERRED until we know tap vs hold — a tap rolls out, a hold
@@ -4053,7 +4090,7 @@
       await fetch('/color', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ r: p.r, g: p.g, b: p.b }),
+        body: JSON.stringify({ r: p.r, g: p.g, b: p.b, is_white: !!p.isWhite }),
       }).catch(() => {});
       setAppliedSwatch(selectedSwatch);
     }
