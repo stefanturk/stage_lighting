@@ -9045,6 +9045,12 @@ class SceneEngine:
     # own (see _live_color_eased): a quick wall-clock melt, not beat-tied, so it always feels
     # immediate regardless of tempo instead of a harsh snap on the very next render frame.
     COLOR_REAPPLY_FADE_S = 0.35
+    # Scenes with no beat step and no wash to carry a new colour on: a colour press fades in
+    # over COLOR_FADE_S instead (2026-09-23, user's pick: "~2s fade"). Pulse is the Auto Dim
+    # scene — it used to fade over one whole breath (16-40s), which read as "the first tap does
+    # nothing". Chase and Sparkle keep the 0.35s melt on purpose ("good as is").
+    COLOR_FADE_S = 2.0
+    FADE_COLOR_SCENES = frozenset({"pulse", "rainbow", "aurora", "heartbeat"})
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
     # Chase/Sparkle-only entry blend (2026-09): both scenes skip the generic ~2s
     # STRIP_ENTRY_FADE_S rollout (see _set_scene_locked) — a separate STRIP-only mechanism (never
@@ -9803,7 +9809,11 @@ class SceneEngine:
         if self._gliding:
             self._stop_drift()
         self._prev_staged = self.staged_color
-        self._prev_live = self.live_color   # actual on-screen color right now (may be mid-drift)
+        # What is ACTUALLY on screen right now: mid-drift, and mid-fade if the previous press is
+        # still easing in. Taking live_color here (the previous TARGET) made a second tap during a
+        # fade jump straight to the first pick, then fade from there — and in Pulse, whose fade
+        # used to last a whole breath, it made the second tap look like the only one that worked.
+        self._prev_live = self._live_color_eased()
         self._color_changed_at = time.time()
         self._color_dirty = True   # let the running scene flow the new color in via its sequence
         self.staged_color = (int(r), int(g), int(b))
@@ -9812,6 +9822,13 @@ class SceneEngine:
         # White is the one swatch that isn't a fixed RGB — it tracks the white_warmth knob live.
         # See _brightness_ease_loop, which re-stages _warm_white() every tick while this is set.
         self._live_color_is_white = is_white
+
+    def _color_fade_s(self):
+        """How long a colour press takes to melt in for the running scene: COLOR_FADE_S (~2s)
+        for the FADE_COLOR_SCENES, COLOR_REAPPLY_FADE_S (0.35s) for everything else."""
+        if self.current in self.FADE_COLOR_SCENES:
+            return self.COLOR_FADE_S
+        return self.COLOR_REAPPLY_FADE_S
 
     def _live_color_eased(self):
         """live_color, eased from the color that was showing at the moment of the last color
@@ -9823,9 +9840,10 @@ class SceneEngine:
         of the time."""
         if self._prev_live is None or self._color_changed_at is None:
             return self.live_color
-        e = (time.time() - self._color_changed_at) / self.COLOR_REAPPLY_FADE_S
+        e = (time.time() - self._color_changed_at) / self._color_fade_s()
         if e >= 1.0:
             return self.live_color
+        e = e * e * (3 - 2 * e)   # smoothstep: the ~2s FADE scenes read as a melt, not a ramp
         pr, pg, pb = self._prev_live
         r, g, b = self.live_color
         return (int(pr + (r - pr) * e), int(pg + (g - pg) * e), int(pb + (b - pb) * e))
@@ -17376,16 +17394,24 @@ class SceneEngine:
         phase = 0.0
         prev_t = time.time()
         t0 = time.monotonic()
+        glide = None   # (from_h, signed delta, t0) while a colour press glides the anchor
         while not self._tls.stop.is_set() and self._is_current():
             if self._color_dirty:
                 # A color change was otherwise invisible here: start_h was captured once at
                 # scene entry and never re-read, so a swatch press while Rainbow was running had
                 # no effect until the scene was re-entered. Re-anchor the traveling hue cycle to
-                # the newly picked color instead, no separate crossfade needed — the whole field
-                # is already a continuously moving spread of every hue, so an instant re-anchor
-                # doesn't read as a harsh solid-color snap the way it would elsewhere.
-                start_h, _, _ = colorsys.rgb_to_hsv(*(c / 255 for c in self.live_color))
+                # the newly picked color — GLIDING the anchor round the short way over
+                # COLOR_FADE_S (2026-09-23: it used to jump instantly, the one scene that
+                # snapped while the other FADE scenes melt over ~2s).
+                h_to, _, _ = colorsys.rgb_to_hsv(*(c / 255 for c in self.live_color))
+                glide = (start_h, ((h_to - start_h + 0.5) % 1.0) - 0.5, time.monotonic())
                 self._color_dirty = False
+            if glide is not None:
+                g_from, g_delta, g_t0 = glide
+                ge = min(1.0, (time.monotonic() - g_t0) / self.COLOR_FADE_S)
+                start_h = (g_from + g_delta * ge * ge * (3 - 2 * ge)) % 1.0
+                if ge >= 1.0:
+                    glide = None
             speed = self.scene_speeds.get('rainbow', 1)
             cycle_s = self.tap.beat_seconds * self.SPEED_RAINBOW[speed]
             now = time.time()
@@ -18255,18 +18281,11 @@ class SceneEngine:
         n = self._n()
         phase = 0.0
         prev_t = time.time()
-        # Mid-scene color change: fade smoothly from whatever color is ACTUALLY on screen right now
-        # (which may be mid-drift, e.g. red drifted to blue) to the new color — every light moves
-        # together, no per-light stagger, since Pulse breathes in sync and has no spatial story to
-        # tell. cfade_from is None except while a fade is in flight. Two earlier attempts at this
-        # both anchored on self._prev_staged (the OLD AUTHORED primary, e.g. "red") instead of the
-        # actual live/drifted color ("blue") — so the fade visibly snapped BACK to red for an
-        # instant before easing to the new color. self._prev_live (set in _update_staged_color,
-        # captured before live_color is overwritten) is the fix: the true on-screen color.
-        cfade_from, cfade_t0 = None, 0.0
-        def _begin_fade(frm):
-            nonlocal cfade_from, cfade_t0
-            cfade_from, cfade_t0 = frm, time.time()
+        # Mid-scene color change: every light fades together from whatever is ACTUALLY on screen
+        # (self._prev_live — mid-drift, mid-fade) to the new colour via _live_color_eased; Pulse
+        # breathes in sync and has no spatial story to tell, so there is no per-light stagger.
+        # Anchoring on self._prev_staged (the old AUTHORED primary) instead visibly snapped back
+        # to it for an instant — two earlier attempts did that.
         # Cinematic entry: melt the prior stage into Pulse's phase-0 (full-bright) frame over ~2 beats,
         # like Ocean/Rainbow, instead of snapping the new color on. Honors hold/preview (_instant snaps).
         # _crossfade_in is bulb-only and BLOCKS for the full ~2 beats — a strip would otherwise sit
@@ -18323,30 +18342,18 @@ class SceneEngine:
             beat_s = self.tap.beat_seconds * self.SPEED_PULSE[speed]
             phase = (phase + (now - prev_t) / beat_s) % 1.0
             prev_t = now
-            if self._color_dirty:
-                _begin_fade(self._prev_live if self._prev_live is not None else self.live_color)
-                self._color_dirty = False
-            rv, gv, bv = self.live_color
+            # A colour press melts in through _live_color_eased over COLOR_FADE_S — the same
+            # wall-clock fade as the other FADE scenes. It used to run its own fade lasting
+            # max(0.25, beat_s), but beat_s here is a whole BREATH (SPEED_PULSE is beats per
+            # cycle), so a press in Auto Dim crept in over 16-40s.
+            rv, gv, bv = self._live_color_eased()
             # +cos so phase 0 starts at MAX and pulses down, not up from the floor — exactly where
             # _crossfade_in just landed the stage, so the entry is continuous by construction. (The
             # old post-fade "ease from incoming stage brightness" ramp predated the crossfade and
             # yanked brightness back down to a pre-fade snapshot — the startup glitch.)
             v = MIN_V + (MAX_V - MIN_V) * (0.5 + 0.5 * math.cos(2 * math.pi * phase))
-            if cfade_from is not None:
-                fade_dur = max(0.25, beat_s)
-                frac = min(1.0, (now - cfade_t0) / fade_dur)
-                frac = frac * frac * (3 - 2 * frac)   # smoothstep — eases in/out instead of linear
-                fr, fg, fb = cfade_from
-                cr = fr + (rv - fr) * frac
-                cg = fg + (gv - fg) * frac
-                cb = fb + (bv - fb) * frac
-                for i in range(n):
-                    self._set_light(i, max(1, int(cr * v)), max(1, int(cg * v)), max(1, int(cb * v)))
-                if frac >= 1.0:
-                    cfade_from = None
-            else:
-                for i in range(n):
-                    self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
+            for i in range(n):
+                self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
             self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
     @staticmethod
@@ -19593,7 +19600,7 @@ class SceneEngine:
             speed = self.scene_speeds.get('aurora', 1)
             time_k = self.SPEED_AURORA[1] / max(1.0, self.SPEED_AURORA[speed])
             now = time.time()
-            rv, gv, bv = self.live_color
+            rv, gv, bv = self._live_color_eased()   # a colour press melts in over COLOR_FADE_S
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             e = 1.0 if fade_dur <= 0 else min(1.0, (time.monotonic() - t0) / fade_dur)
             e = e * e * (3 - 2 * e)   # smoothstep ease for the entry fade
