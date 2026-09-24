@@ -20418,8 +20418,11 @@ class SceneEngine:
                     picked.extend(units[order[pos]])
                     pos += 1
                 prev_picked = set(picked_units)
+                # One tint per beat, shared by everything that flashes on it (user 2026-09-23:
+                # "each beat gives all bulbs/strips the same color"); beats still differ.
+                beat_ofs = random.uniform(-1.0, 1.0)
                 for u in picked_units:
-                    unit_hue_unit[u] = random.uniform(-1.0, 1.0)
+                    unit_hue_unit[u] = beat_ofs
                     unit_hsv[u] = None
                 cur_cluster = picked
                 for slot in cur_cluster:
