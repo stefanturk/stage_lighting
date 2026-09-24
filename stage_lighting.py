@@ -19793,7 +19793,9 @@ class SceneEngine:
     # keep color for even longer than that"). Fractions of decay_s.
     HB_BRIGHT_HOLD = 0.50    # full brightness until here, then eases down to the floor by 1.0
     HB_COLOR_HOLD = 0.80     # the complement stays until here, then melts back to the base hue
-    HB_PULSE_TRAVEL_S = 7.0   # a strip's centre-out pulse reaches its ends in this long (0.35 was 20x too fast)
+    HB_PULSE_TRAVEL_S = 7.0   # a strip's centre-out pulse reaches its ends in this long, at Slow
+    # ...and 2x/4x/8x faster at Medium/Fast/Ultra (user 2026-09-23; 0.35s everywhere was far too fast)
+    HB_PULSE_TRAVEL_BY_SPEED = [7.0, 3.5, 1.75, 0.875]
 
     @staticmethod
     def _hb_envelope(elapsed, decay_s):
@@ -19815,17 +19817,19 @@ class SceneEngine:
         return fall(SceneEngine.HB_BRIGHT_HOLD), fall(SceneEngine.HB_COLOR_HOLD)
 
     @staticmethod
-    def _hb_pulse(k, n, elapsed):
+    def _hb_pulse(k, n, elapsed, travel=None):
         """0..1 height of a strip's Heartbeat pulse at segment k of n, `elapsed` s after the flash.
 
         Two Gaussian blobs start together on the middle segment and run out to both ends over
         HB_PULSE_TRAVEL_S (eased out: fast off the mark), carrying on past the ends so they
         leave rather than park there. Width scales with the strip, at least 1.5 segments."""
+        if travel is None:
+            travel = SceneEngine.HB_PULSE_TRAVEL_S
         if n <= 1:
-            return 1.0 if elapsed < SceneEngine.HB_PULSE_TRAVEL_S else 0.0
+            return 1.0 if elapsed < travel else 0.0
         sigma = max(1.5, n / 10.0)
         c = (n - 1) / 2.0
-        p = min(1.0, max(0.0, elapsed / SceneEngine.HB_PULSE_TRAVEL_S))
+        p = min(1.0, max(0.0, elapsed / travel))
         p = 1.0 - (1.0 - p) * (1.0 - p)
         reach = (c + 2.5 * sigma) * p
         d = min(abs(k - (c - reach)), abs(k - (c + reach)))
@@ -20435,13 +20439,14 @@ class SceneEngine:
                 ac = colorsys.hsv_to_rgb((uh + 0.5) % 1.0, s, v)
                 n_u = len(unit)
                 el = now - active.get(unit[0], now)
-                if n_u > 1 and unit[0] in active and el < self.HB_PULSE_TRAVEL_S:
+                travel = self.HB_PULSE_TRAVEL_BY_SPEED[speed]
+                if n_u > 1 and unit[0] in active and el < travel:
                     # A strip is ONLY its centre-out pulse, and the pulse outlives the strip's
                     # turn in the cluster: it runs to the ends even after the flash has moved on.
                     # (A whole-strip glow under it used to light and recolour every segment the
                     # instant the flash landed, which read as "no motion" once the pulse slowed.)
                     for k, slot in enumerate(unit):
-                        p = self._hb_pulse(k, n_u, el)
+                        p = self._hb_pulse(k, n_u, el, travel)
                         x = floor_frac + (1.0 - floor_frac) * p
                         self._set_slot(slot, int((bc[0] + (ac[0] - bc[0]) * p) * 255 * x),
                                        int((bc[1] + (ac[1] - bc[1]) * p) * 255 * x),
