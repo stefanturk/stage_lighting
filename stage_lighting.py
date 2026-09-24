@@ -20310,9 +20310,9 @@ class SceneEngine:
         if not units:
             return
 
-        CLUSTER_FRAC = 0.25   # ~1/4 of all light-units flash together each beat
-        # ...which means a full sweep of every unit is ALWAYS exactly 4 ticks, whatever the rig
-        # size — so deal the units into 4 stages per sweep instead of rounding a per-tick count.
+        # A third of the bulbs and a third of the strips flash each beat, so a full sweep is
+        # ALWAYS exactly HEARTBEAT_STAGES ticks, whatever the rig size — deal the units into
+        # stages per sweep instead of rounding a per-tick count.
         # Rounding was the bug (2026-09-07 report, "1/4 selected means sometimes two are
         # selected to light"): round(5 * 0.25) is 1 on every tick, so a 5-light rig flashed one
         # unit four times and then a lone fifth on a stubby remainder tick — visibly lopsided,
@@ -20322,9 +20322,11 @@ class SceneEngine:
 
         def stage_sizes(n):
             base, rem = divmod(n, HEARTBEAT_STAGES)
-            sizes = [s for s in ([base + 1] * rem + [base] * (HEARTBEAT_STAGES - rem)) if s > 0]
+            # Empty stages are kept: every deck's sweep is exactly HEARTBEAT_STAGES ticks, so a
+            # rig with 1-2 bulbs doesn't flash them every beat, and bulbs and strips stay in step.
+            sizes = [base + 1] * rem + [base] * (HEARTBEAT_STAGES - rem)
             random.shuffle(sizes)
-            return sizes or [n]   # n == 0 can't happen (units is non-empty), but never return []
+            return sizes
         FLOOR_FRAC_MIN, FLOOR_FRAC_MAX = 0.15, 0.35
         FLOOR_BREATHE_S = 4.0       # shared floor brightness cycle, independent of beat/speed
         # Per-UNIT hue variance (2026-09-10). Until now this loop never read drift_amount at all:
@@ -20345,11 +20347,6 @@ class SceneEngine:
         active = {}   # slot -> fire_time
         cur_bi = -1
         cur_cluster = []
-        order = list(range(len(units)))
-        random.shuffle(order)
-        pos = 0
-        sizes = stage_sizes(len(units))
-        stage = 0
         # Per-unit hue offsets, re-rolled when THAT unit flashes (not per frame, and not per
         # sweep): a unit's colour only ever changes on its own beat. Unlike Sparkle — where
         # re-rolling on every light-up is what makes the variance read as "instantaneous" —
@@ -20361,9 +20358,48 @@ class SceneEngine:
         # (user 2026-09-23: "maintain color until beats"). None = latch on the next frame. A
         # colour press is the exception: everyone follows its ~2s fade (see follow_tap below).
         unit_hsv = [None] * len(units)
-        # Units flashed on the PREVIOUS tick, so the next sweep's first stage can be kept clear of
-        # them — see the reshuffle block below.
-        prev_picked = set()
+        def deal(deck):
+            """The next stage of one deck's sweep. A full pass through `order` hits every unit
+            exactly once before any repeat (user request 2026-08-26: "goes through all possible
+            lights before restarting"); reshuffling happens strictly BETWEEN sweeps."""
+            if deck["stage"] >= len(deck["sizes"]):
+                order = deck["order"]
+                random.shuffle(order)
+                deck["pos"], deck["stage"] = 0, 0
+                deck["sizes"] = stage_sizes(len(order))
+                # Nothing used to stop the LAST stage of one sweep and the FIRST stage of the
+                # next from sharing units, so a light could flash on two consecutive ticks across
+                # the boundary (user request 2026-09-10: "make sure heartbeat cant beat on the
+                # same 1/4 two times in a row, even after the quad gets reshuffled"). Push any
+                # offender out of the opening stage by swapping it with a clean unit further
+                # back; prev and the opening stage are each at most a third, so one exists
+                # unless the deck is tiny (then accept it).
+                prev = deck["prev"]
+                head = deck["sizes"][0]
+                swap_from = head
+                for i in range(min(head, len(order))):
+                    if order[i] not in prev:
+                        continue
+                    while swap_from < len(order) and order[swap_from] in prev:
+                        swap_from += 1
+                    if swap_from >= len(order):
+                        break
+                    order[i], order[swap_from] = order[swap_from], order[i]
+                    swap_from += 1
+            take = deck["sizes"][deck["stage"]]
+            deck["stage"] += 1
+            got = deck["order"][deck["pos"]:deck["pos"] + take]
+            deck["pos"] += take
+            deck["prev"] = set(got)
+            return got
+
+        decks = []
+        for grp in ([u for u in range(len(units)) if len(units[u]) == 1],
+                    [u for u in range(len(units)) if len(units[u]) > 1]):
+            if grp:
+                random.shuffle(grp)
+                decks.append({"order": grp, "pos": 0, "stage": 0,
+                              "sizes": stage_sizes(len(grp)), "prev": set()})
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('heartbeat', 1)
@@ -20375,49 +20411,15 @@ class SceneEngine:
             if bi != cur_bi:
                 cur_bi = bi
                 self._beat_edge(stride_s)
-                # Never split a tick's draw across a reshuffle boundary — that used to risk
-                # picking the same unit twice within one pass (the last unit of the old order
-                # landing early in a freshly reshuffled one). Reshuffling happens strictly BETWEEN
-                # ticks now, so a full pass through `order` really does hit every unit exactly
-                # once before any repeat (user request 2026-08-26: "goes through all possible
-                # lights before restarting"), even if that means the very last tick of a pass
-                # lights fewer than k units.
-                if pos >= len(order):
-                    random.shuffle(order)
-                    pos = 0
-                    sizes = stage_sizes(len(units))   # re-deal the stages for the new sweep
-                    stage = 0
-                    # A sweep never repeats a unit within itself, but nothing used to stop the
-                    # LAST stage of one sweep and the FIRST stage of the next from sharing units
-                    # — so a light could flash on two consecutive ticks across the boundary (user
-                    # request 2026-09-10: "make sure heartbeat cant beat on the same 1/4 two times
-                    # in a row, even after the quad gets reshuffled"). Push any offender out of
-                    # the opening stage by swapping it with a clean unit further back.
-                    #
-                    # This can always find one: prev_picked holds at most a quarter of the units
-                    # and the opening stage is at most a quarter, so at least half of `order` is
-                    # available to swap in. `swap_from` only ever moves forward, so this is one
-                    # linear pass, once per sweep — nothing per frame.
-                    head = sizes[0] if sizes else len(order)
-                    swap_from = head
-                    for i in range(min(head, len(order))):
-                        if order[i] not in prev_picked:
-                            continue
-                        while swap_from < len(order) and order[swap_from] in prev_picked:
-                            swap_from += 1
-                        if swap_from >= len(order):
-                            break     # nothing clean left (a rig with <= 4 units) — accept it
-                        order[i], order[swap_from] = order[swap_from], order[i]
-                        swap_from += 1
-                take = min(sizes[stage] if stage < len(sizes) else 1, len(order) - pos)
-                stage += 1
-                picked = []
+                # Bulbs and strips are dealt SEPARATELY (user 2026-09-23: "if there are like 3
+                # bulbs and 30 strips, each time 1 bulb and 10 strips beat"), so each beat takes a
+                # third of the bulbs AND a third of the strips instead of a third of the lump.
                 picked_units = []
-                for _ in range(take):
-                    picked_units.append(order[pos])
-                    picked.extend(units[order[pos]])
-                    pos += 1
-                prev_picked = set(picked_units)
+                for deck in decks:
+                    picked_units.extend(deal(deck))
+                picked = []
+                for u in picked_units:
+                    picked.extend(units[u])
                 # One tint per beat, shared by everything that flashes on it (user 2026-09-23:
                 # "each beat gives all bulbs/strips the same color"); beats still differ.
                 beat_ofs = random.uniform(-1.0, 1.0)
