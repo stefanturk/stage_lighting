@@ -18816,7 +18816,10 @@ class SceneEngine:
         def _next_blast_color():
             # A small per-blast hue wobble around the live/drifting color — reads as "fireworks in
             # your color" with blast-to-blast variety, not independent random colors.
-            rv, gv, bv = self._live_color_eased()
+            # The TARGET colour, not _live_color_eased: a blast holds its colour for its whole
+            # life, so a blast launched inside the 0.35s melt after a colour press kept a
+            # half-blended mix of the old and new colours until the next one (up to 16 beats).
+            rv, gv, bv = self.live_color
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             h = (h + random.uniform(-BLAST_HUE_JITTER, BLAST_HUE_JITTER)) % 1.0
             nr, ng, nb = colorsys.hsv_to_rgb(h, s, v)
