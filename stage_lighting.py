@@ -20350,13 +20350,17 @@ class SceneEngine:
         pos = 0
         sizes = stage_sizes(len(units))
         stage = 0
-        # Per-unit hue offsets, re-rolled once per SWEEP (not per frame, and not per tick): a unit
-        # holds its tint for the whole time it takes every other unit to get a turn, so a flash
-        # can't change colour part-way through its own decay. Unlike Sparkle — where re-rolling on
-        # every light-up is what makes the variance read as "instantaneous" — Heartbeat's flashes
-        # are long and its floor is always visible, so a stable tint is what reads as colourful
-        # rather than noisy.
+        # Per-unit hue offsets, re-rolled when THAT unit flashes (not per frame, and not per
+        # sweep): a unit's colour only ever changes on its own beat. Unlike Sparkle — where
+        # re-rolling on every light-up is what makes the variance read as "instantaneous" —
+        # Heartbeat's flashes are long and its floor is always visible, so a stable tint is what
+        # reads as colourful rather than noisy.
         unit_hue_unit = [random.uniform(-1.0, 1.0) for _ in units]
+        # Each unit's colour (hue, sat, val), latched at its last flash and held until the next
+        # one, so drift and the per-sweep reshuffle no longer recolour lights that are resting
+        # (user 2026-09-23: "maintain color until beats"). None = latch on the next frame. A
+        # colour press is the exception: everyone follows its ~2s fade (see follow_tap below).
+        unit_hsv = [None] * len(units)
         # Units flashed on the PREVIOUS tick, so the next sweep's first stage can be kept clear of
         # them — see the reshuffle block below.
         prev_picked = set()
@@ -20383,7 +20387,6 @@ class SceneEngine:
                     pos = 0
                     sizes = stage_sizes(len(units))   # re-deal the stages for the new sweep
                     stage = 0
-                    unit_hue_unit = [random.uniform(-1.0, 1.0) for _ in units]
                     # A sweep never repeats a unit within itself, but nothing used to stop the
                     # LAST stage of one sweep and the FIRST stage of the next from sharing units
                     # — so a light could flash on two consecutive ticks across the boundary (user
@@ -20415,6 +20418,9 @@ class SceneEngine:
                     picked.extend(units[order[pos]])
                     pos += 1
                 prev_picked = set(picked_units)
+                for u in picked_units:
+                    unit_hue_unit[u] = random.uniform(-1.0, 1.0)
+                    unit_hsv[u] = None
                 cur_cluster = picked
                 for slot in cur_cluster:
                     active[slot] = now
@@ -20432,11 +20438,14 @@ class SceneEngine:
             # whole strips, so on this rig that is ~10, not one per segment. Everything below
             # is a scale of those two full-value colours (HSV value is linear in RGB).
             cluster_set = set(cur_cluster)
+            follow_tap = time.time() < ((self._color_changed_at or 0.0)
+                                        + self._color_fade_s() + 0.25)
             for ui, unit in enumerate(units):
-                ofs = unit_hue_unit[ui] * hue_variance
-                uh = (h + ofs) % 1.0
-                bc = colorsys.hsv_to_rgb(uh, s, v)
-                ac = colorsys.hsv_to_rgb((uh + 0.5) % 1.0, s, v)
+                if unit_hsv[ui] is None or follow_tap:
+                    unit_hsv[ui] = ((h + unit_hue_unit[ui] * hue_variance) % 1.0, s, v)
+                uh, us, uv = unit_hsv[ui]
+                bc = colorsys.hsv_to_rgb(uh, us, uv)
+                ac = colorsys.hsv_to_rgb((uh + 0.5) % 1.0, us, uv)
                 n_u = len(unit)
                 el = now - active.get(unit[0], now)
                 travel = self.HB_PULSE_TRAVEL_BY_SPEED[speed]
