@@ -5569,6 +5569,9 @@ TM_SERIES = (
     # "no fresh answer", never as "healthy": both probes stand down while mapping and in --sim.
     # probe_n is how many lights the reading covers — without it a miss PERCENTAGE is unreadable.
     "tx_blocked_pps", "probe_ms", "probe_ms_max", "probe_miss_pct", "probe_age_s", "probe_n",
+    # The bridge to the house wifi (see bridge_verdict). HELD between 30s polls; -1 before the
+    # first one, and when that poll had no answer to time.
+    "bridge_rtt_ms", "bridge_loss_pct",
 )
 # Series where a decimation bucket must report its MAX, not its mean: these are spike
 # detectors, and averaging a 400ms stall across a 20-sample bucket erases the thing we
@@ -6520,6 +6523,8 @@ def _metrics_sampler(engine):
                 # monitor probes the whole map, so miss_pct alone means different things at
                 # different moments — 25%% of 4 strips is one rope, 25%% of 20 lights is five.
                 "probe_n": float(probe["n"]),
+                "bridge_rtt_ms": (getattr(engine, "_bridge", None) or {}).get("rtt_ms"),
+                "bridge_loss_pct": (getattr(engine, "_bridge", None) or {}).get("loss_pct"),
                 "cpu_unattributed": max(0.0, proc_pct
                     - sum(_loop_pct(b) for b in _CPU_BUCKETS_IN_PROC)
                     - (0.0 if wk_now is not None else _loop_pct("flush"))),
@@ -6860,6 +6865,17 @@ def _wifi_names():
     try:
         out = subprocess.run(["uci", "-q", "show", "wireless"], stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, timeout=3.0).stdout.decode("utf-8", "replace")
+        names = _parse_wifi_names(out)
+    except Exception:
+        pass                      # not an OpenWrt box, or uci is unavailable — fall back to labels
+    _WIFI_NAMES_CACHE = (time.monotonic(), names)
+    return names
+
+def _parse_wifi_names(out):
+    """_wifi_names' parser, split out so the same `uci -q show wireless` text can come from the
+    router over SSH (see read_router_bridge) — on the Pi there is no local uci to run."""
+    names = {"local": None, "bridged": None}
+    try:
         # uci prints one flat "wireless.<section>.<option>='value'" line per option, so collect
         # each section's options and then pick sections by role rather than by section NAME —
         # names are vendor-specific (default_radio0, guest2g, sta, ...) and can't be relied on.
@@ -6881,8 +6897,7 @@ def _wifi_names():
             elif mode == 'sta' and not names["bridged"]:
                 names["bridged"] = opts['ssid']
     except Exception:
-        pass                      # not an OpenWrt box, or uci is unavailable — fall back to labels
-    _WIFI_NAMES_CACHE = (time.monotonic(), names)
+        pass
     return names
 
 def _device_net(ip, bridge_prefixes=None):
@@ -7064,6 +7079,7 @@ def read_wifi_signal(iface=None):
 _UPLINK_QUAL_RE = re.compile(r'Link Quality:\s*(\d+)\s*/\s*(\d+)')
 _UPLINK_SIG_RE = re.compile(r'Signal:\s*(-?\d+)\s*dBm')
 _UPLINK_NOISE_RE = re.compile(r'Noise:\s*(-?\d+)\s*dBm')
+_UPLINK_CHAN_RE = re.compile(r'Channel:\s*(\d+)\s*\(([\d.]+)\s*GHz\)')
 
 def _sta_iface():
     """The interface the router joins the upstream wifi with (override settings.sta_iface).
@@ -7087,6 +7103,12 @@ def read_uplink_signal(iface=None):
                                       stderr=subprocess.DEVNULL, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
+    return _parse_uplink_info(out)
+
+def _parse_uplink_info(out):
+    """read_uplink_signal's parser, split out so `iwinfo <sta> info` text fetched from the
+    router over SSH (read_router_bridge) goes through the same code. Adds the channel and band,
+    which is what says whether the bridge is on 5 GHz (right) or 2.4 (sharing the lights' air)."""
     if 'Mode: Client' not in out:
         return None               # not a client interface — nothing is bridged through it
     def _one(rx, cast=int):
@@ -7098,11 +7120,162 @@ def read_uplink_signal(iface=None):
     m = re.search(r'ESSID:\s*"([^"]*)"', out)
     sig, noise = _one(_UPLINK_SIG_RE), _one(_UPLINK_NOISE_RE)
     q = _UPLINK_QUAL_RE.search(out)
+    ch = _UPLINK_CHAN_RE.search(out)
     return {"ssid": m.group(1) if m else None,
             "signal_dbm": sig,
             "snr": (sig - noise) if (sig is not None and noise is not None) else None,
             "quality": int(q.group(1)) if q else None,
-            "quality_max": int(q.group(2)) if q else None}
+            "quality_max": int(q.group(2)) if q else None,
+            "channel": int(ch.group(1)) if ch else None,
+            "ghz": float(ch.group(2)) if ch else None}
+
+# ── The bridge, as the Pi sees it (Health panel BRIDGE tile) ─────────────────────────────────
+# On the Pi, read_uplink_signal() and _wifi_names() are structurally empty: iwinfo and uci live
+# on the ROUTER, and the Pi is just a box on its LAN. So the Pi asks the router, over SSH with a
+# key (one-time setup: a key in ~stefan/.ssh/router_key, its .pub appended to the router's
+# /etc/dropbear/authorized_keys — which a router firmware update wipes, see the party_machine
+# skill). One SSH round trip every BRIDGE_POLL_S carries all three answers.
+#
+# The router can say "associated, -55 dBm, channel 40" and still be passing nothing, so the
+# timing half — the Pi pinging the house router THROUGH the bridge — is measured independently
+# and needs no key at all. With no key it is the whole reading ("timing only").
+#
+# Checked live 2026-09-23: the bridge (sta1) is on 5 GHz, channel 40, which is RIGHT — the
+# lights are 2.4-only and travel router's AP is on the router's single 2.4 radio; a 2.4 bridge
+# would force both onto one channel and halve the lights' airtime. Hence warn on 2.4.
+BRIDGE_POLL_S = 30.0
+BRIDGE_PINGS = 5
+BRIDGE_SSH_TIMEOUT_S = 5.0
+BRIDGE_WARN_DBM = -70           # weaker than this and the bridge starts dropping rate
+BRIDGE_WARN_LOSS_PCT = 2.0
+BRIDGE_WARN_P90_MS = 50.0
+BRIDGE_WEAK_HOLD_S = 30.0       # a warn must persist this long (two polls) before it's an event
+BRIDGE_WEAK_GAP_S = 600.0       # and then not again for this long — it's a nudge, not a storm
+_BRIDGE_SEP = "@@@"
+_BRIDGE_ROUTER_CMD = ("iwinfo {sta} info; echo " + _BRIDGE_SEP +
+                      "; ip -4 route show default; echo " + _BRIDGE_SEP +
+                      "; uci -q show wireless")
+_ROUTE_GW_RE = re.compile(r'default via (\d+\.\d+\.\d+\.\d+)')
+_PING_RTT_RE = re.compile(r'time[=<]([\d.]+)\s*ms')
+
+
+def parse_router_bridge(text):
+    """The three sections of _BRIDGE_ROUTER_CMD's output -> {"uplink", "gateway", "names"}.
+    uplink is _parse_uplink_info's dict, or None when the client radio isn't associated (no
+    "Mode: Client" — iwinfo prints nothing useful for a down sta interface). Never raises."""
+    parts = (text or "").split(_BRIDGE_SEP)
+    parts += [""] * (3 - len(parts))
+    try:
+        uplink = _parse_uplink_info(parts[0])
+    except Exception:
+        uplink = None
+    if uplink is not None and not uplink.get("ssid"):
+        uplink = None               # a client interface with no ESSID is not associated
+    m = _ROUTE_GW_RE.search(parts[1])
+    return {"uplink": uplink, "gateway": m.group(1) if m else None,
+            "names": _parse_wifi_names(parts[2])}
+
+
+def _router_ssh_key():
+    return os.path.expanduser(load_settings().get('router_ssh_key', '~/.ssh/router_key'))
+
+
+def read_router_bridge():
+    """Ask the router about its bridge. Returns parse_router_bridge's dict, or None when the
+    router can't be asked (no key, SSH refused, timeout). Never raises; never blocks longer
+    than BRIDGE_SSH_TIMEOUT_S. The router's dropbear only speaks the legacy algorithms."""
+    key = _router_ssh_key()
+    if not os.path.exists(key):
+        return None
+    host = load_settings().get('router_host', '192.168.8.1')
+    cmd = ["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+           "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+           "-o", "LogLevel=ERROR",
+           "-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
+           "-o", "KexAlgorithms=+diffie-hellman-group14-sha1",
+           "root@" + host, _BRIDGE_ROUTER_CMD.format(sta=_sta_iface())]
+    try:
+        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, timeout=BRIDGE_SSH_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return parse_router_bridge(out.stdout.decode("utf-8", "replace"))
+
+
+def bridge_ping(ip, count=BRIDGE_PINGS):
+    """Ping `ip` `count` times, 0.2s apart. Returns the reply times in ms (one per answer), or
+    None if ping couldn't run at all — which is not the same as every ping being lost ([])."""
+    try:
+        out = subprocess.run(["ping", "-n", "-c", str(count), "-i", "0.2", "-W", "1", ip],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, timeout=count * 0.2 + 3.0)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return [float(x) for x in _PING_RTT_RE.findall(out.stdout.decode("utf-8", "replace"))]
+
+
+def _pctl(xs, q):
+    """Nearest-rank percentile of a small list; None when empty."""
+    if not xs:
+        return None
+    s = sorted(xs)
+    return s[min(len(s) - 1, max(0, int(math.ceil(q * len(s))) - 1))]
+
+
+def signal_word(dbm):
+    """-55 -> "great". Words the Health tile can show without a legend."""
+    if dbm is None:
+        return None
+    return "great" if dbm >= -60 else "good" if dbm >= BRIDGE_WARN_DBM else \
+        "weak" if dbm >= -80 else "bad"
+
+
+def bridge_verdict(router, rtts, sent):
+    """One poll's reading -> the dict the Health tile shows. Pure; the unit under test.
+
+    router: read_router_bridge()'s dict, or None if the router couldn't be asked.
+    rtts/sent: bridge_ping's answer times and how many were sent; rtts None = no ping ran.
+
+    state: "down" when the router says its client radio isn't associated, or — router silent —
+    when every ping through the bridge was lost. When the router says associated but the house
+    router ignores pings, that's a warning, not "down": the lights sit on the same wifi as that
+    router and may be answering fine. "unknown" when there is nothing to go on."""
+    up = router.get("uplink") if router else None
+    b = {"source": "router" if router else "timing",
+         "ssid": (up or {}).get("ssid") or ((router or {}).get("names") or {}).get("bridged"),
+         "ghz": (up or {}).get("ghz"), "channel": (up or {}).get("channel"),
+         "signal_dbm": (up or {}).get("signal_dbm"),
+         "signal_word": signal_word((up or {}).get("signal_dbm")),
+         "rtt_ms": None, "rtt_p90_ms": None, "loss_pct": None, "warn": []}
+    if rtts is not None and sent:
+        b["loss_pct"] = round(100.0 * (sent - len(rtts)) / sent, 1)
+        if rtts:
+            b["rtt_ms"] = round(_pctl(rtts, 0.5), 1)
+            b["rtt_p90_ms"] = round(_pctl(rtts, 0.9), 1)
+    lost_all = b["loss_pct"] is not None and b["loss_pct"] >= 100.0
+    if router is not None and up is None:
+        b["state"] = "down"
+    elif router is None and lost_all:
+        b["state"] = "down"
+    elif router is None and b["loss_pct"] is None:
+        b["state"] = "unknown"
+    else:
+        w = b["warn"]
+        if b["ghz"] is not None and b["ghz"] < 3.0:
+            w.append("on 2.4 GHz")
+        if b["signal_dbm"] is not None and b["signal_dbm"] < BRIDGE_WARN_DBM:
+            w.append("weak signal")
+        if lost_all:
+            w.append("house router not answering")
+        elif b["loss_pct"] is not None and b["loss_pct"] > BRIDGE_WARN_LOSS_PCT:
+            w.append("%g%% lost" % b["loss_pct"])
+        if b["rtt_p90_ms"] is not None and b["rtt_p90_ms"] > BRIDGE_WARN_P90_MS:
+            w.append("slow")
+        b["state"] = "weak" if w else "up"
+    return b
+
 
 def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
                    none_on_skip=False):
@@ -9455,6 +9628,12 @@ class SceneEngine:
         self._health_started = False   # guards start_health_monitor() (idempotent)
         self.signal_ema = {}           # mac_lower -> smoothed SNR (dB margin); see signal monitor
         self._cached_uplink = None     # read_uplink_signal(), refreshed by _signal_monitor
+        # The Health panel's BRIDGE tile: bridge_verdict() plus the bridged lights' count, set
+        # every BRIDGE_POLL_S by _bridge_monitor. None until the first poll, and forever in --sim.
+        self._bridge = None
+        self._bridge_down_since = None
+        self._bridge_warn_since = None
+        self._bridge_weak_t = None
         self._cached_bridge_prefixes = None   # ditto — keeps signal_levels off the disk
 
         # Calibration state (only valid while _mapping_active is True)
@@ -11461,6 +11640,46 @@ class SceneEngine:
             self._grid_label(i), (" after %s" % _fmt_dur(down)) if down is not None else ""),
             sev=1, gap=0)
 
+    def _bridge_poll(self, router, rtts, sent, now=None):
+        """Fold one bridge reading into self._bridge and the timeline. The I/O is the caller's
+        (see _bridge_monitor) so a test can drive the real thing with canned router text.
+
+        BRIDGE-DOWN fires once on the way down and BRIDGE-UP once on the way back, carrying how
+        long it was out. BRIDGE-WEAK fires when a warning has held for BRIDGE_WEAK_HOLD_S, then
+        not again for BRIDGE_WEAK_GAP_S."""
+        now = time.monotonic() if now is None else now
+        b = bridge_verdict(router, rtts, sent)
+        bp = self._cached_bridge_prefixes or ["192.168.68."]
+        idx = [i for i, ip in enumerate(self.light_map)
+               if ip is not None and any(ip.startswith(p) for p in bp)]
+        b["lights_total"] = len(idx)
+        b["lights_up"] = sum(1 for i in idx if i not in self.offline_indices)
+        name = b["ssid"] or "house wifi"
+        if b["state"] == "down":
+            if self._bridge_down_since is None:
+                self._bridge_down_since = now
+                _tm_event("BRIDGE-DOWN", "Bridge to %s down%s" % (
+                    name, (" — %d bridged light%s unreachable" % (
+                        len(idx), "" if len(idx) == 1 else "s")) if idx else ""), sev=3, gap=0)
+        elif b["state"] in ("up", "weak") and self._bridge_down_since is not None:
+            _tm_event("BRIDGE-UP", "Bridge to %s back after %s" % (
+                name, _fmt_dur(now - self._bridge_down_since)), sev=1, gap=0)
+            self._bridge_down_since = None
+        if b["state"] == "weak":
+            if self._bridge_warn_since is None:
+                self._bridge_warn_since = now
+            if (now - self._bridge_warn_since >= BRIDGE_WEAK_HOLD_S and
+                    (self._bridge_weak_t is None or now - self._bridge_weak_t >= BRIDGE_WEAK_GAP_S)):
+                self._bridge_weak_t = now
+                _tm_event("BRIDGE-WEAK", "Bridge to %s: %s" % (name, ", ".join(b["warn"])),
+                          sev=2, gap=0)
+        else:
+            self._bridge_warn_since = None
+        if b["state"] == "down" and self._bridge_down_since is not None:
+            b["down_s"] = round(now - self._bridge_down_since, 1)
+        self._bridge = b
+        return b
+
     def _grid_label(self, i):
         """_light_label for a grid index (0-based) rather than an address."""
         ip = self.light_map[i] if 0 <= i < len(self.light_map) else None
@@ -11514,6 +11733,9 @@ class SceneEngine:
             "strip_resyncs": counts.get("STRIP-RESYNC", 0),
             "strip_rearms": counts.get("STRIP-REARM", 0),
             "problem_lights": problems,
+            # bridge_verdict + the bridged lights' count, or None before the first poll / in
+            # --sim. Carries no addresses, so it is safe on this unauthenticated endpoint.
+            "bridge": getattr(self, "_bridge", None),
         }
 
     def _armed_strip_ips(self):
@@ -21519,6 +21741,27 @@ class SceneEngine:
                         del self.signal_ema[mac]
 
         threading.Thread(target=_signal_monitor, daemon=True).start()
+
+        def _bridge_monitor():
+            # Its own thread, not a branch of _signal_monitor: one poll can take ~6s (SSH
+            # timeout + 5 pings) and _signal_monitor carries the stall check, which must not
+            # wait on the router. Counted under "sigmon" for CPU attribution.
+            gw = None
+            while True:
+                _loop_cpu("sigmon")
+                time.sleep(BRIDGE_POLL_S)
+                if self._simulated or self._sim_devices:
+                    continue
+                try:
+                    router = read_router_bridge()
+                    gw = (router or {}).get("gateway") or gw or \
+                        load_settings().get('bridge_gateway')
+                    rtts = bridge_ping(gw) if gw else None
+                    self._bridge_poll(router, rtts, BRIDGE_PINGS)
+                except Exception as e:
+                    print("[Bridge] poll failed: %r" % (e,))
+
+        threading.Thread(target=_bridge_monitor, daemon=True).start()
 
         def _diag_sampler():
             """Every DIAG_SAMPLE_S, snapshot each mapped bulb: the packet rate WE sent

@@ -1509,7 +1509,8 @@
        and hil/, just not here. */
     .health-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
                     margin-bottom: 10px; }
-    @media (max-width: 820px) { .health-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .health-tiles.five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    @media (max-width: 820px) { .health-tiles, .health-tiles.five { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .health-tile { border: 1px solid #262626; background: #111; border-radius: 10px;
                    padding: 10px 12px; cursor: pointer; min-width: 0;
                    -webkit-tap-highlight-color: transparent; }
@@ -6419,6 +6420,11 @@
     // No TONIGHT group: a test is not a strip problem and must not be counted as one.
     'SIM':           ['info', null, null],
     'AIR-LOSS':      ['warn', null, null],
+    // The bridge to the house wifi (see bridge_verdict on the server). Counted with lights:
+    // when the bridge goes, every bridged light goes with it.
+    'BRIDGE-DOWN':   ['bad',  null, 'lights'],
+    'BRIDGE-UP':     ['ok',   null, 'lights'],
+    'BRIDGE-WEAK':   ['warn', null, 'lights'],
   };
 
   function openHealth() {
@@ -6699,11 +6705,37 @@
                 ' strip' + (n === 1 ? '' : 's'),
       series: ['flush_hz', 'strip updates per second', '/s'],
     });
+
+    // BRIDGE — the router's link to the house wifi, which every bridged light is reached
+    // through. Only shown once the server has a reading: no bridge, no tile.
+    const b = h.bridge;
+    if (b && b.state !== 'unknown') {
+      const band = b.ghz ? (b.ghz < 3 ? '2.4 GHz' : '5 GHz') : '';
+      const quiet = (b.lights_total || 0) - (b.lights_up || 0);
+      let sub;
+      // Most urgent first: down, then a warning, then lights not answering, then all-good.
+      if (b.state === 'down') sub = 'down' + (b.down_s ? ' ' + _fmtDur(b.down_s) : '') +
+                                    (b.lights_total ? ' · ' + b.lights_total + ' light' +
+                                     (b.lights_total === 1 ? '' : 's') + ' cut off' : '');
+      else if (b.warn && b.warn.length) sub = b.warn.join(' · ');
+      else if (quiet > 0) sub = b.lights_up + ' of ' + b.lights_total + ' bridged lights answering';
+      else sub = [band, b.signal_word ? b.signal_word + ' signal' : '',
+                  b.rtt_ms != null ? Math.round(b.rtt_ms) + ' ms' : ''].filter(Boolean).join(' · ');
+      tiles.push({
+        key: 'bridge', name: 'BRIDGE',
+        dot: b.state === 'down' ? 'bad' : (b.state === 'weak' || quiet > 0) ? 'warn' : 'ok',
+        main: b.ssid || 'house wifi',
+        sub: sub,
+        series: ['bridge_rtt_ms', 'round trip to the house wifi, ms', 'ms'],
+      });
+    }
     return tiles;
   }
 
   function _healthRenderTiles(h) {
-    document.getElementById('health-tiles').innerHTML = _healthTileData(h).map(t =>
+    const data = _healthTileData(h), host = document.getElementById('health-tiles');
+    host.classList.toggle('five', data.length === 5);
+    host.innerHTML = data.map(t =>
       '<div class="health-tile ' + (t.dot === 'ok' ? '' : t.dot) +
       (_healthTile === t.key ? ' open' : '') + '" data-tile="' + t.key + '">' +
       '<div class="t-name">' + t.name + '</div>' +
