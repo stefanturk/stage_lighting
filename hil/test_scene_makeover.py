@@ -66,8 +66,19 @@ def tables():
     check("Chase strip blobs are 2x at every speed",
           sl.SceneEngine.SPEED_CHASE_STRIP == [0.6, 1.0, 1.7, 2.8],
           repr(sl.SceneEngine.SPEED_CHASE_STRIP))
-    check("Subdivide is 4x at every speed", sl.SceneEngine.SPEED_SUBDIVIDE == [2.0, 1.6, 1.2, 0.8],
+    # 2026-09-15 made it 4x faster; 2026-09-23 halved that ("slowed down by a factor of 2").
+    check("Subdivide is 2x at every speed", sl.SceneEngine.SPEED_SUBDIVIDE == [4.0, 3.2, 2.4, 1.6],
           repr(sl.SceneEngine.SPEED_SUBDIVIDE))
+    # The outside-row accent recurs every EDGE_EVERY_NTH stripe steps, a step being
+    # SPEED_SUBDIVIDE beats — so its period in beats is the product. 2026-09-23: "the pulsing of
+    # a different color happens twice as often as I would like ... maybe even by a factor of 4".
+    import inspect, re
+    src = inspect.getsource(sl.SceneEngine._subdivide_loop)
+    nth = eval(re.search(r"EDGE_EVERY_NTH = (\{[^}]*\})", src).group(1))
+    old_period = [a * b for a, b in zip([6, 4, 3, 2], [2.0, 1.6, 1.2, 0.8])]
+    ratio = [nth[i] * sl.SceneEngine.SPEED_SUBDIVIDE[i] / old_period[i] for i in range(4)]
+    check("Subdivide's accent pulse is 4x rarer at every speed",
+          all(abs(r - 4.0) < 1e-9 for r in ratio), repr(ratio))
 
 
 def sparkle(eng):

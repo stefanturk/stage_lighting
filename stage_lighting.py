@@ -8580,8 +8580,9 @@ class SceneEngine:
     # [32.0, 25.6, 19.2, 12.8]. 2026-08-28: halved again (user request, "make subdivides speed
     # twice as fast") — was [16.0, 12.8, 9.6, 6.4]. 2026-09-15: quartered (user request, "all
     # speeds 4x faster", alongside the continuous glide) — was [8.0, 6.4, 4.8, 3.2]. Now beats per
-    # one diagonal cell of stripe travel.
-    SPEED_SUBDIVIDE = [2.0, 1.6, 1.2, 0.8]
+    # one diagonal cell of stripe travel. 2026-09-23: doubled (user request, "the moving lights
+    # ... could be slowed down by a factor of 2") — was [2.0, 1.6, 1.2, 0.8].
+    SPEED_SUBDIVIDE = [4.0, 3.2, 2.4, 1.6]
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
     # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
     # DRIFT_SPEED_MULT[speed] (ultra = 4x slow). Drift AMOUNT sets only how FAR the hue wanders
@@ -19796,7 +19797,11 @@ class SceneEngine:
 
         CENTER_DIM_FRAC, EDGE_DIM_FRAC = 0.55, 0.12    # dim-phase brightness by depth weight
         EDGE_HUE_OFS_MAX = 0.45                        # outside rows' occasional accent hue
-        EDGE_EVERY_NTH = {0: 6, 1: 4, 2: 3, 3: 2}       # outside accent cadence (steps), by speed
+        # Outside accent cadence (steps), by speed. 2026-09-23: doubled, was {0:6,1:4,2:3,3:2}
+        # (user: the different-colour pulse "happens twice as often as I would like ... maybe
+        # even by a factor of 4"). Counted in stripe steps, and SPEED_SUBDIVIDE doubled the step
+        # the same day, so in seconds the pulse is 4x rarer — and each one lasts twice as long.
+        EDGE_EVERY_NTH = {0: 12, 1: 8, 2: 6, 3: 4}
         DIM_HUE_OFS_MAX = 0.5                          # dim phase's own slow drift ceiling — halfway
                                                          # around the wheel (opposite hue) at max drift
         DIM_HUE_RATE = 0.15                             # rad/s of the dim phase's drift oscillation
