@@ -13246,7 +13246,11 @@ class SceneEngine:
         if held_or_fading:
             for i in held_or_fading:
                 if i < n:
-                    base = (r, g, b) if i in on_set else (rr, rg, rb)
+                    # (r, g, b, on): _highlight_blend takes the natural colour AND its on-state.
+                    # Passing only the colour raised TypeError here and killed the location scene
+                    # (and the drift thread painting it) whenever a light was held or fading —
+                    # a tap, a mic light, a release fade. Seen on the rig 2026-09-24 in Front.
+                    base = (r, g, b, on) if i in on_set else (rr, rg, rb, rest_on)
                     hr, hg, hb, hon = self._highlight_blend(i, *base, warm=i not in self._strip_indices)
                     new_frame[i] = {"r": hr, "g": hg, "b": hb, "on": hon}
         self.virtual.apply_frame(new_frame)
@@ -13267,7 +13271,7 @@ class SceneEngine:
                     continue   # per-segment anchor: its segments were painted above
                 held = i in held_or_fading
                 if held:
-                    base = (r, g, b) if i in on_set else (rr, rg, rb)
+                    base = (r, g, b, on) if i in on_set else (rr, rg, rb, rest_on)   # see above
                     cr, cg, cb, con = self._highlight_blend(i, *base, warm=i not in self._strip_indices)
                 elif _gap(i):
                     cr, cg, cb, con = 0, 0, 0, False
