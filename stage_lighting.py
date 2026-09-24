@@ -9094,6 +9094,12 @@ class SceneEngine:
     # nothing". Chase and Sparkle keep the 0.35s melt on purpose ("good as is").
     COLOR_FADE_S = 2.0
     FADE_COLOR_SCENES = frozenset({"pulse", "rainbow", "aurora", "heartbeat"})
+    # WASH scenes (2026-09-23, same request): a colour press sweeps across the stage in the
+    # scene's own rollout order while the scene keeps moving underneath, instead of the whole
+    # stage melting at once. These three take the order from their entry gate (bloom/converge);
+    # Checkers builds its from its own entry schedule at its next flip, Split carries the colour
+    # on its moving front, and the location scenes/All wash via _repaint_or_sweep.
+    GATE_WASH_SCENES = frozenset({"ocean", "mirror", "subdivide"})
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
     # Chase/Sparkle-only entry blend (2026-09): both scenes skip the generic ~2s
     # STRIP_ENTRY_FADE_S rollout (see _set_scene_locked) — a separate STRIP-only mechanism (never
@@ -9341,6 +9347,7 @@ class SceneEngine:
         self._prev_staged = None
         self._prev_live = None   # actual on-screen color (may be mid-drift) at the moment of change
         self._rollout_until = 0.0   # monotonic; colour drift paused until then (_rollout_end)
+        self._color_wash = None     # a running colour wash, see _start_color_wash
         self._color_changed_at = None
         # Set on a discrete user/auto color change; a scene's maintenance loop sees it and
         # flows the new color in via the scene's own sequence (instead of an all-at-once
@@ -9866,6 +9873,9 @@ class SceneEngine:
         # White is the one swatch that isn't a fixed RGB — it tracks the white_warmth knob live.
         # See _brightness_ease_loop, which re-stages _warm_white() every tick while this is set.
         self._live_color_is_white = is_white
+        if self.current in self.GATE_WASH_SCENES and self._n_slots() > 1:
+            gate = self._build_entry_gate(self.SCENE_ENTRY[self.current])
+            self._start_color_wash(gate["reveal"], gate["until"], self._prev_live)
 
     def _color_fade_s(self):
         """How long a colour press takes to melt in for the running scene: COLOR_FADE_S (~2s)
@@ -9873,6 +9883,55 @@ class SceneEngine:
         if self.current in self.FADE_COLOR_SCENES:
             return self.COLOR_FADE_S
         return self.COLOR_REAPPLY_FADE_S
+
+    def _start_color_wash(self, reveal, until, frm):
+        """Begin a colour wash: `reveal` maps slot -> monotonic time it turns to the new colour
+        (blending over BLEND_S); slots not in it change at once. `frm` is the colour it leaves.
+        Drift holds still until it has finished (see _rollout_until)."""
+        frm = tuple(int(c) for c in frm[:3])
+        self._color_wash = {"reveal": reveal, "until": until, "from": frm,
+                            "from_hsv": colorsys.rgb_to_hsv(*(c / 255.0 for c in frm))}
+        self._rollout_until = max(self._rollout_until, until + self.BLEND_S)
+
+    def _wash_frac(self, slot, now=None):
+        """How far `slot` is into the running colour wash: 0 = still the old colour, 1 = the new
+        one (also 1 when no wash is running)."""
+        w = self._color_wash
+        if w is None:
+            return 1.0
+        now = time.monotonic() if now is None else now
+        if now >= w["until"] + self.BLEND_S:
+            self._color_wash = None
+            return 1.0
+        t = w["reveal"].get(slot)
+        if t is None:
+            return 1.0
+        e = (now - t) / self.BLEND_S
+        return 0.0 if e <= 0.0 else (1.0 if e >= 1.0 else e)
+
+    def _wash_hsv(self, slot, h, s, v):
+        """The base colour `slot` should render from, as HSV: the frame's (h, s, v) once the
+        wash has reached it, the colour the wash left before, and a short-way blend between."""
+        w = self._color_wash
+        if w is None:
+            return h, s, v
+        f = self._wash_frac(slot)
+        if f >= 1.0:
+            return h, s, v
+        oh, os_, ov = w["from_hsv"]
+        if f <= 0.0:
+            return oh, os_, ov
+        dh = ((h - oh + 0.5) % 1.0) - 0.5
+        return (oh + dh * f) % 1.0, os_ + (s - os_) * f, ov + (v - ov) * f
+
+    def _wash_rgb(self, slot, old, new):
+        """`old` before the running wash reaches `slot`, `new` after, blended over BLEND_S."""
+        f = self._wash_frac(slot)
+        if f >= 1.0:
+            return new
+        if f <= 0.0:
+            return old
+        return tuple(int(o + (n - o) * f) for o, n in zip(old[:3], new[:3]))
 
     def _live_color_eased(self):
         """live_color, eased from the color that was showing at the moment of the last color
@@ -9884,6 +9943,8 @@ class SceneEngine:
         of the time."""
         if self._prev_live is None or self._color_changed_at is None:
             return self.live_color
+        if self._color_wash is not None:
+            return self.live_color     # a wash moves the colour slot by slot instead (_wash_hsv)
         e = (time.time() - self._color_changed_at) / self._color_fade_s()
         if e >= 1.0:
             return self.live_color
@@ -10262,7 +10323,7 @@ class SceneEngine:
             self._entry_wait(step_t)
         return True
 
-    def _repaint_or_sweep(self, zone, flat, step_mult=1.0):
+    def _repaint_or_sweep(self, zone, flat, step_mult=1.0, order=None, reverse_segments=False):
         """A location/all maintenance repaint. Normally just calls `flat` (a flat snap that also
         re-asserts non-zone lights off). But when a discrete color change is pending
         (self._color_dirty), wash the new color across the zone one light at a time so it flows
@@ -10271,7 +10332,11 @@ class SceneEngine:
         completes. Returns early (flag intact, reset on the next scene change) if interrupted.
         step_mult scales the reveal pace for this call only (e.g. the "all" scene runs its own
         wash 8x faster than the shared ROLLOUT_SPEED table used by front/back/left/right/etc,
-        without touching that table's speed for those other callers)."""
+        without touching that table's speed for those other callers).
+
+        `order` / `reverse_segments` are the scene's ENTRY order (what it passes _location_entry),
+        so a colour change washes across the zone the same way the scene rolled in (2026-09-23);
+        None keeps a random direction, which is what All wants."""
         if not self._color_dirty:
             flat()
             return
@@ -10280,7 +10345,7 @@ class SceneEngine:
         # waiting for the sweep to reach its device turn stalled a big strip's whole change behind
         # one step. A flood = 1 slot = unchanged. See _location_entry for the matching entry-time
         # fix and _strip_reveal_beats for the segment-count-aware pace.
-        zone = zone[::random.choice([1, -1])]
+        zone = list(order) if order is not None else zone[::random.choice([1, -1])]
         base_step_beats = self._rollout_step_beats() / 2 * step_mult
         bulb_devs = [d for d in zone if len(self._cell_slots(d)) <= 1]
         strip_devs = [d for d in zone if len(self._cell_slots(d)) > 1]
@@ -10288,11 +10353,17 @@ class SceneEngine:
         beat_s = self.tap.beat_seconds
         for dev in strip_devs:
             slots = self._cell_slots(dev)
-            strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
+            if reverse_segments:
+                slots = slots[::-1]
+            # The entry's fixed wipe, scaled like the bulbs are. It used to be the per-length
+            # bucket, which ignored step_mult: All's bulbs changed 8x faster than its strips.
+            strip_t = max(0.03, self._entry_strip_wipe_s(beat_s) * step_mult)
             for j, s in enumerate(slots):
                 sched.append((strip_t * j / len(slots), s))
         sched.sort(key=lambda e: e[0])
         t0 = time.monotonic()
+        if sched:     # drift holds still while the colour washes across (see _rollout_until)
+            self._rollout_until = max(self._rollout_until, t0 + sched[-1][0] + self.BLEND_S)
         for off, slot in sched:
             if self._tls.stop.is_set() or not self._is_current():
                 return
@@ -15151,6 +15222,7 @@ class SceneEngine:
         # clock, not a property of the scene. Resetting it on every switch used to
         # decouple the show from the tapped groove each time you changed scenes.
         self._color_dirty = False   # don't let a pending flow-in leak into the new scene
+        self._color_wash = None     # ...nor a colour wash the old scene was running
         self._active_indices = []   # cleared until a location thread publishes its zone
         r, g, b = self.staged_color
 
@@ -15219,7 +15291,8 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._tls.stop.is_set():
                         return
-                    self._repaint_or_sweep(front, lambda: self._set_indices(front, *self.live_color))
+                    self._repaint_or_sweep(front, lambda: self._set_indices(front, *self.live_color),
+                                           order=front[::-1], reverse_segments=True)
             self._start(_front_thread)
         elif name == "back":
             def _back_thread():
@@ -15241,7 +15314,8 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._tls.stop.is_set():
                         return
-                    self._repaint_or_sweep(back, lambda: self._set_indices(back, *self.live_color))
+                    self._repaint_or_sweep(back, lambda: self._set_indices(back, *self.live_color),
+                                           order=back)
             self._start(_back_thread)
         elif name == "left":
             def _left_thread():
@@ -15259,7 +15333,8 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._tls.stop.is_set():
                         return
-                    self._repaint_or_sweep(left, lambda: self._set_indices(left, *self.live_color))
+                    self._repaint_or_sweep(left, lambda: self._set_indices(left, *self.live_color),
+                                           order=list(left))
             self._start(_left_thread)
         elif name == "right":
             def _right_thread():
@@ -15278,7 +15353,8 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._tls.stop.is_set():
                         return
-                    self._repaint_or_sweep(right, lambda: self._set_indices(right, *self.live_color))
+                    self._repaint_or_sweep(right, lambda: self._set_indices(right, *self.live_color),
+                                           order=right[::-1], reverse_segments=True)
             self._start(_right_thread)
         elif name == "center":
             def _center_thread():
@@ -15305,7 +15381,8 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._tls.stop.is_set():
                         return
-                    self._repaint_or_sweep(center, lambda: self._set_indices(center, *self.live_color))
+                    self._repaint_or_sweep(center, lambda: self._set_indices(center, *self.live_color),
+                                           order=outside_in)
             self._start(_center_thread)
         elif name == "centerfront":
             def _mid_thread():
@@ -15330,7 +15407,8 @@ class SceneEngine:
                     self._next_beat_wait(self.tap.beat_seconds)
                     if self._tls.stop.is_set():
                         return
-                    self._repaint_or_sweep(mid, lambda: self._set_indices(mid, *self.live_color))
+                    self._repaint_or_sweep(mid, lambda: self._set_indices(mid, *self.live_color),
+                                           order=outside_in)
             self._start(_mid_thread)
         elif name == "everywhereallatonce":
             EVERYWHERE_FLASH_S = 0.1   # halved with SPEED_EVERYWHERE: Ultra now holds 0.125s at 120bpm, so 0.2 would outlast the hold. Each switch snaps to a full-bright highlight, then eases to the live color
@@ -15585,9 +15663,10 @@ class SceneEngine:
                                 # NOT its rank in the row — see ocean_hue_at for why rank broke
                                 # the strips. The two fields stay decoupled, which was always the
                                 # point; they are now decoupled in space as well as in time.
-                                hue = ocean_hue_at(h, umap[slot], ripple, hue_t)
-                                vv = v * _slot_v(slot, hh, dt) * (dark[slot] if dark else 1.0)
-                                r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, vv)
+                                wh, ws, wv = self._wash_hsv(slot, h, s, v)
+                                hue = ocean_hue_at(wh, umap[slot], ripple, hue_t)
+                                vv = wv * _slot_v(slot, hh, dt) * (dark[slot] if dark else 1.0)
+                                r2, g2, b2 = colorsys.hsv_to_rgb(hue, ws, vv)
                                 out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                         return out
 
@@ -15635,9 +15714,10 @@ class SceneEngine:
                         # it reads the slot's real position (umap), see the multi-row path above.
                         stagger = (si / n_r - 0.5) * 0.08
                         hh = _wave(x_row + stagger, t, chop)
-                        hue = ocean_hue_at(h, umap[slot], ripple, hue_t)
-                        vv = v * _slot_v(slot, hh, dt) * (dark[slot] if dark else 1.0)
-                        r2, g2, b2 = colorsys.hsv_to_rgb(hue, s, vv)
+                        wh, ws, wv = self._wash_hsv(slot, h, s, v)
+                        hue = ocean_hue_at(wh, umap[slot], ripple, hue_t)
+                        vv = wv * _slot_v(slot, hh, dt) * (dark[slot] if dark else 1.0)
+                        r2, g2, b2 = colorsys.hsv_to_rgb(hue, ws, vv)
                         out[slot] = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
                     return out
 
@@ -17582,6 +17662,34 @@ class SceneEngine:
         scale = (value * 255.0) / m   # rescale the soft tint down to the target value, hue preserved
         return tuple(int(c * scale) for c in mixed)
 
+    def _checkers_schedule(self, ordered_devs):
+        """[(seconds from now, slot)] for sweeping Checkers across the stage: bulbs one device
+        turn at a time in `ordered_devs` order, every strip wiping its own segments from t=0 over
+        AUTHORED_STRIP_WIPE_BEATS. Shared by the entry and by a colour wash."""
+        base_step_beats = self._rollout_step_beats()
+        bulb_devs = [d for d in ordered_devs if len(self._cell_slots(d)) <= 1]
+        strip_devs = [d for d in ordered_devs if len(self._cell_slots(d)) > 1]
+        sched, _ = self._flyby_slots(bulb_devs, base_step_beats)
+        beat_s = self.tap.beat_seconds
+        for dev in strip_devs:
+            slots = self._cell_slots(dev)
+            strip_t = self._entry_strip_wipe_s(beat_s)
+            for j, slot in enumerate(slots):
+                sched.append((strip_t * j / len(slots), slot))
+        sched.sort(key=lambda e: e[0])
+        return sched
+
+    def _checkers_wash(self, ordered_devs, old_rgb):
+        """Start a colour wash across Checkers in its entry order, in a fresh random direction
+        like the entry itself. Called on the flip after a colour press."""
+        order = list(ordered_devs)
+        if random.random() < 0.5:
+            order.reverse()
+        sched = self._checkers_schedule(order)
+        now = time.monotonic()
+        reveal = {slot: now + off for off, slot in sched}
+        self._start_color_wash(reveal, now + (sched[-1][0] if sched else 0.0), old_rgb)
+
     def _checkers_entry(self, ordered_devs, slot_parity, r, g, b, sec):
         """Entry for Checkers: reveal the board as a beat-synced device sweep. A STRIP starts its
         own reveal at t=0 (all strips together), segments fanning out down its own line, instead
@@ -17602,17 +17710,7 @@ class SceneEngine:
 
         The returned beat index is what stops the handover counting as a swap of its own: the
         caller seeds `phase` with it, so the next swap happens at the next real beat boundary."""
-        base_step_beats = self._rollout_step_beats()
-        bulb_devs = [d for d in ordered_devs if len(self._cell_slots(d)) <= 1]
-        strip_devs = [d for d in ordered_devs if len(self._cell_slots(d)) > 1]
-        sched, _ = self._flyby_slots(bulb_devs, base_step_beats)
-        beat_s = self.tap.beat_seconds
-        for dev in strip_devs:
-            slots = self._cell_slots(dev)
-            strip_t = self._entry_strip_wipe_s(beat_s)
-            for j, slot in enumerate(slots):
-                sched.append((strip_t * j / len(slots), slot))
-        sched.sort(key=lambda e: e[0])
+        sched = self._checkers_schedule(ordered_devs)
         # The scene's OWN swap period, which is what the parity below alternates on — not
         # `beat_s` above, which paces the reveal itself and is a plain beat.
         swap_s = self.tap.beat_seconds * self.SPEED_BEATS[self.scene_speeds.get('checkers', 1)]
@@ -17775,6 +17873,7 @@ class SceneEngine:
             # Hand over ON the beat the rollout ended on, not as a swap of its own: the board
             # already shows that beat's parity and envelope (see _checkers_entry).
             phase = entry_bi
+            wash_old = (r, g, b)      # the colour a colour wash leaves (see _checkers_wash)
             swap_t = ((self.phase_origin - self.beat_latency)
                       + entry_bi * self.tap.beat_seconds
                       * self.SPEED_BEATS[self.scene_speeds.get('checkers', 1)])
@@ -17794,9 +17893,19 @@ class SceneEngine:
                     # rig under Strobe). This is the same reference _beat_index itself uses, so
                     # the ramp is correct even on a frame the loop genuinely missed.
                     swap_t = (self.phase_origin - self.beat_latency) + bi * beat_s
-                    if phase % 2 == 0:
+                    if self._color_dirty:
+                        # A colour press lands on this flip (its next natural step) and washes
+                        # across the board in the entry's order, not on the next even swap.
+                        self._color_dirty = False
+                        wash_old = (r, g, b)
+                        r, g, b = self.live_color
+                        self._checkers_wash(ordered_devs, wash_old)
+                    elif phase % 2 == 0:
                         r, g, b = self.live_color
                 sec = self._faded_complement((r, g, b))
+                washing = self._color_wash is not None
+                if washing:
+                    sec_old = self._faded_complement(wash_old)
                 # Colored group holds a constant brightness; the complement (white) group flashes on
                 # the swap and decays to the floor over the beat — accentuating each beat. The flash
                 # peaks at 70%, not full: near-white drives all three RGB channels, so at 100% it
@@ -17816,7 +17925,9 @@ class SceneEngine:
                 # Bulbs in either group are NOT describable and keep being painted every frame,
                 # or their envelope would freeze mid-decay -- hence _desc_target rather than
                 # "did _desc_write succeed", since the steady state writes nothing at all.
-                desc = self._desc_active()
+                # Recipes carry ONE colour per group; a wash needs one per slot, so the frame
+                # array paints everything until it is over (restated from scratch after).
+                desc = self._desc_active() and not washing
                 # What the live recipes encode. swap_t and beat_s ARE the recipe's t0 and tau,
                 # so they belong here -- a tempo change moves tau and an _align_to_audio_beat
                 # re-align moves t0, neither of which advances `phase`, and the workers would
@@ -17869,6 +17980,12 @@ class SceneEngine:
                     for slot in comp:
                         if slot not in desc_slots:
                             self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)
+                elif washing:
+                    for slot in prim:
+                        self._set_slot(slot, *self._wash_rgb(slot, wash_old, (r, g, b)))
+                    for slot in comp:
+                        cs = self._wash_rgb(slot, sec_old, sec)
+                        self._set_slot_env(slot, cs[0], cs[1], cs[2], frac, peak=0.70)
                 else:
                     for slot in prim:
                         # The groups TRADE roles every swap, so a slot that was running the
@@ -17915,6 +18032,7 @@ class SceneEngine:
         if entry_bi is None:
             return
         phase = entry_bi                      # see the multi-row branch
+        wash_old = (r, g, b)
         swap_t = ((self.phase_origin - self.beat_latency)
                   + entry_bi * self.tap.beat_seconds
                   * self.SPEED_BEATS[self.scene_speeds.get('checkers', 1)])
@@ -17926,15 +18044,26 @@ class SceneEngine:
                 phase = bi
                 self._beat_edge(beat_s)
                 swap_t = (self.phase_origin - self.beat_latency) + bi * beat_s   # see multi-row
-                if phase % 2 == 0:
+                if self._color_dirty:     # see multi-row: the press washes in from this flip
+                    self._color_dirty = False
+                    wash_old = (r, g, b)
+                    r, g, b = self.live_color
+                    self._checkers_wash(ordered_devs, wash_old)
+                elif phase % 2 == 0:
                     r, g, b = self.live_color
             sec = self._faded_complement((r, g, b))
+            washing = self._color_wash is not None
+            sec_old = self._faded_complement(wash_old) if washing else sec
             prim, comp = (even_slots, odd_slots) if phase % 2 == 0 else (odd_slots, even_slots)
             for slot in prim:
-                self._set_slot(slot, r, g, b)
+                if washing:
+                    self._set_slot(slot, *self._wash_rgb(slot, wash_old, (r, g, b)))
+                else:
+                    self._set_slot(slot, r, g, b)
             frac = self._saw_frac(swap_t, beat_s, time.time())
             for slot in comp:
-                self._set_slot_env(slot, sec[0], sec[1], sec[2], frac, peak=0.70)   # white caps at 70% (see multi-row note)
+                cs = self._wash_rgb(slot, sec_old, sec) if washing else sec
+                self._set_slot_env(slot, cs[0], cs[1], cs[2], frac, peak=0.70)   # white caps at 70% (see multi-row note)
             self._tls.stop.wait(self._frame_wait_dt(beat_s))
 
     def _split_corner_track(self, prev=None):
@@ -18104,6 +18233,7 @@ class SceneEngine:
 
         pos_f = w_total    # continuous WEIGHTED position, starts at full-color (== old step=n)
         prev_cyc = pos_f % period
+        prim_of = {}   # slot -> the primary colour the wipe front laid on it (see the colour pickup)
         prev_t = time.time()
         # Lever B state. desc_prim holds the slots the workers are currently decaying for us;
         # desc_beat_s is the step time their tau was derived from, since tau scales with it.
@@ -18219,7 +18349,10 @@ class SceneEngine:
             # At each full-cycle boundary (all dim): pick up the new color AND re-pick the
             # starting corner, so every cycle the U-turn can begin at a different corner.
             if cyc < prev_cyc:
-                rv, gv, bv = self._live_color_eased()
+                # The target, not _live_color_eased: this is sampled once for a whole cycle, so
+                # a sample inside the 0.35s melt locked in a half-way colour for all of it.
+                rv, gv, bv = self.live_color
+                prim_of.clear()        # every slot is on its secondary at the wrap
                 all_lights = self._split_corner_track(prev=all_lights)
                 dev_track = _devs_of(all_lights)
                 spark_slots = {s for d in dev_track
@@ -18239,6 +18372,12 @@ class SceneEngine:
                     bulb_sec_base.setdefault(idx, (rv, gv, bv))
                 cyc = pos_f % period
             prev_cyc = cyc
+            if self._color_dirty:
+                # A colour press is picked up now, mid-cycle, not at the next wrap (a whole
+                # ping-pong away). It rides the moving front: a slot the front already covered
+                # keeps the colour it was given (prim_of) until the front comes back for it.
+                self._color_dirty = False
+                rv, gv, bv = self.live_color
 
             boundary = cyc if cyc <= w_total else period - cyc
             sec = self._faded_complement((rv, gv, bv))   # complement of the CURRENT primary
@@ -18310,9 +18449,14 @@ class SceneEngine:
                 is_secondary_now = j > b_int
                 if is_secondary_now and not was_secondary.get(light_idx, False):
                     bulb_dim_since[light_idx] = now   # just reverted — start the aging clock fresh
+                    # The retreating front leaves the pale partner of the CURRENT colour, so a
+                    # colour press shows on the way back as well as on the way out.
+                    bulb_sec_base[light_idx] = (rv, gv, bv)
                 was_secondary[light_idx] = is_secondary_now
 
                 if j < b_int:
+                    # This slot's primary: whatever colour the front carried when it got here.
+                    pr_, pg_, pb_ = prim_of.setdefault(light_idx, (rv, gv, bv))
                     remaining = w_total - w_cum[j]    # weighted steps until the front returns
                     if remaining > 0:
                         # Freshness = time since the wipe front passed this slot (cyc==j) over how long
@@ -18329,22 +18473,23 @@ class SceneEngine:
                                 self._desc_clear(light_idx)
                                 desc_prim.discard(light_idx)
                             env = _spark_env(wspark_lit[light_idx], now)
-                            base = _env_col(rv, gv, bv,
+                            base = _env_col(pr_, pg_, pb_,
                                             1.0 - (cyc - w_cum[j]) / (2.0 * remaining))
                             self._set_slot(light_idx, *_mix(base, (255, 255, 255), env))
                         elif light_idx in desc_prim:
                             pass                      # the worker is drawing this one
-                        elif desc and self._desc_write(light_idx, rv, gv, bv,
+                        elif desc and self._desc_write(light_idx, pr_, pg_, pb_,
                                                        now - (cyc - w_cum[j]) * beat_s,
                                                        2.0 * remaining * beat_s):
                             desc_prim.add(light_idx)  # stated once, as the front passes
                         else:
                             frac = 1.0 - (cyc - w_cum[j]) / (2.0 * remaining)
-                            self._set_slot_env(light_idx, rv, gv, bv, frac)
+                            self._set_slot_env(light_idx, pr_, pg_, pb_, frac)
                     else:
-                        self._set_slot(light_idx, rv, gv, bv)
-                    bulb_sec[light_idx] = sec   # overwritten by primary → adopt new complement
-                    bulb_sec_base[light_idx] = (rv, gv, bv)
+                        self._set_slot(light_idx, pr_, pg_, pb_)
+                    # overwritten by primary → adopt ITS complement
+                    bulb_sec[light_idx] = self._faded_complement((pr_, pg_, pb_))
+                    bulb_sec_base[light_idx] = (pr_, pg_, pb_)
                     sec_written.pop(light_idx, None)   # it will need repainting when it reverts
                     continue
                 if light_idx in desc_prim:
@@ -18356,11 +18501,16 @@ class SceneEngine:
                 if j == b_int:
                     # Anti-alias the wipe edge: blend primary/secondary by the fractional position
                     # instead of a hard per-segment snap — this is what makes the wipe glide.
+                    # Going out, the front carries the CURRENT colour onto this slot; coming
+                    # back, the slot keeps the colour it was given.
+                    if cyc <= w_total:
+                        prim_of[light_idx] = (rv, gv, bv)
+                    er, eg, eb = prim_of.get(light_idx, (rv, gv, bv))
                     s_r, s_g, s_b = bulb_sec.get(light_idx, sec)
                     self._set_slot(light_idx,
-                        int(s_r + (rv - s_r) * b_frac),
-                        int(s_g + (gv - s_g) * b_frac),
-                        int(s_b + (bv - s_b) * b_frac))
+                        int(s_r + (er - s_r) * b_frac),
+                        int(s_g + (eg - s_g) * b_frac),
+                        int(s_b + (eb - s_b) * b_frac))
                 else:
                     since = bulb_dim_since.get(light_idx)
                     if since is not None:
@@ -19878,11 +20028,17 @@ class SceneEngine:
             # Ring tint spread scales with Color Drift: near-invisible at drift 0 (whole stage
             # reads as one color), up to a full 0.5 (exact complementary hue) at drift 1.0.
             ring_hue_span = 0.02 + self.drift_amount * 0.48
+            washing = self._color_wash is not None
             for slot, d in cells:
                 ring = 0.5 + 0.5 * math.cos(2 * math.pi * (t - d * RING_SPAN_D))
-                hh = (h_anchor + ring_hue_span * (ring - 0.5)) % 1.0
-                vv = max(0.05, min(1.0, v * (1.0 - RING_VAL_SPAN * 0.5 + RING_VAL_SPAN * ring)))
-                rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
+                if washing:             # a colour press sweeping across (see _wash_hsv)
+                    wh, ws, wv = self._wash_hsv(slot, h, s, v)
+                    wa = (wh + t * ANCHOR_HUE_RATE) % 1.0
+                else:
+                    ws, wv, wa = s, v, h_anchor
+                hh = (wa + ring_hue_span * (ring - 0.5)) % 1.0
+                vv = max(0.05, min(1.0, wv * (1.0 - RING_VAL_SPAN * 0.5 + RING_VAL_SPAN * ring)))
+                rr, gg, bb = colorsys.hsv_to_rgb(hh, ws, vv)
                 R, G, B = int(rr * 255), int(gg * 255), int(bb * 255)
                 prev = strip_prev.get(slot)
                 if prev is not None:
@@ -20036,6 +20192,8 @@ class SceneEngine:
 
             rv, gv, bv = self._live_color_eased()
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+            base_h, base_s, base_v = h, s, v
+            washing = self._color_wash is not None
             edge_hue_ofs = 0.05 + self.drift_amount * (EDGE_HUE_OFS_MAX - 0.05)
             # The dim phase drifts its own hue slowly back and forth, scaled by Color Drift —
             # 0 at drift 0 (dim segments stay in the base hue), up to a full 0.5 swing (the
@@ -20088,6 +20246,10 @@ class SceneEngine:
                     if slot not in live:
                         continue
                     w = slot_weight[slot]
+                    if washing:
+                        # cell_rgb reads h, s, v from this scope when it is called, so setting
+                        # them per slot is what gives each slot its place in a colour wash.
+                        h, s, v = self._wash_hsv(slot, base_h, base_s, base_v)
                     # Mixed 3-5 cell runs along the diagonal (see the pattern built above), each
                     # with a soft spatial fade at its boundary toward the neighboring run's color.
                     # The diagonal is the slot's REAL position, so it advances by exactly one cell

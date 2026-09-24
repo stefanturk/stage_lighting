@@ -126,6 +126,9 @@ def engine(clock, frames, frame_dt=1.0 / 40.0):
     eng._instant = True          # skip the entry rollout's real-time scheduling
     eng._prev_live = None
     eng._color_changed_at = None
+    eng._color_dirty = False        # a pending colour press (none here)
+    eng._color_wash = None          # a running colour wash (_start_color_wash)
+    eng._rollout_until = 0.0        # the drift pause it would set
     eng._desc_live = False
     eng._desc_restates = 0
     eng._tls = types.SimpleNamespace(stop=Stop(clock, frames), gen=1)
