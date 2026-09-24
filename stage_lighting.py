@@ -10172,6 +10172,17 @@ class SceneEngine:
         total = (((len(ordered_devs) - 1) // k) + 1) * step_t
         return sched, total
 
+    # Every strip in a Checkers / Split / location entry wipes over this many beats, whatever its
+    # length (2026-09-23). They already all started together at t=0, but each took its own
+    # STRIP_REVEAL_BUCKETS time (4.2 beats for 45 segments, 2.0 for 12), so a rig's strips
+    # finished at different moments. One length for all makes the entry a fixed, predictable
+    # thing — the same 6 beats Ocean's capped bloom takes (CASCADE_BUDGET_MAX).
+    AUTHORED_STRIP_WIPE_BEATS = 6.0
+
+    def _entry_strip_wipe_s(self, beat_s):
+        """Seconds one strip's entry wipe takes, end to end: AUTHORED_STRIP_WIPE_BEATS."""
+        return max(0.03, self.AUTHORED_STRIP_WIPE_BEATS * beat_s)
+
     def _strip_reveal_beats(self, seg_count, base_step_beats):
         """Total beats for a strip's OWN immediate internal reveal (see _location_entry /
         _repaint_or_sweep) — bucketed by segment count via STRIP_REVEAL_BUCKETS rather than
@@ -13295,7 +13306,7 @@ class SceneEngine:
             slots = self._cell_slots(dev)
             if reverse_segments:
                 slots = slots[::-1]
-            strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
+            strip_t = self._entry_strip_wipe_s(beat_s)
             for j, s in enumerate(slots):
                 sched.append((strip_t * j / len(slots), s))
             total = max(total, strip_t)
@@ -15048,8 +15059,13 @@ class SceneEngine:
         # that survived the wipe landing. Note the wipe measured CLEAN in --sim while the rig
         # looked wrong, because /state's strip_colors publishes _strip_buf, which is upstream of
         # this ease; see the entry-window check in hil/test_entry_fades.py.
+        # The authored and location entries (Checkers, Split, Front/Back/...) joined them
+        # 2026-09-23 for exactly the Fireworks reason: each strip WIPES into the new scene, and a
+        # 2s ease smears the wipe's front into a crossfade ("they only roll out for a few seconds
+        # and then blend into the scene").
         self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off", "chase", "sparkle",
-                                                               "fireworks"))
+                                                               "fireworks")
+                                           or name in self.AUTHORED_REVEAL_SCENES)
                                     else time.monotonic() + self.STRIP_ENTRY_FADE_S)
         # Mirror/Subdivide ease in from a DIMMED version of the leftover color, not full black —
         # see STRIP_ENTRY_FROM_BLACK's comment for why a flat leftover color needed dimming down
@@ -17593,7 +17609,7 @@ class SceneEngine:
         beat_s = self.tap.beat_seconds
         for dev in strip_devs:
             slots = self._cell_slots(dev)
-            strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
+            strip_t = self._entry_strip_wipe_s(beat_s)
             for j, slot in enumerate(slots):
                 sched.append((strip_t * j / len(slots), slot))
         sched.sort(key=lambda e: e[0])
@@ -18067,7 +18083,7 @@ class SceneEngine:
         track_pos = {slot: i for i, slot in enumerate(all_lights)}
         for dev in strip_devs:
             slots = sorted(self._cell_slots(dev), key=lambda s: track_pos.get(s, 0))
-            strip_t = max(0.03, self._strip_reveal_beats(len(slots), base_step_beats) * beat_s)
+            strip_t = self._entry_strip_wipe_s(beat_s)
             for j, slot in enumerate(slots):
                 sched.append((strip_t * j / len(slots), slot))
         sched.sort(key=lambda e: e[0])
