@@ -9297,6 +9297,7 @@ class SceneEngine:
         self._gliding = False          # True while a drift→0 return-glide thread is running
         self._prev_staged = None
         self._prev_live = None   # actual on-screen color (may be mid-drift) at the moment of change
+        self._rollout_until = 0.0   # monotonic; colour drift paused until then (_rollout_end)
         self._color_changed_at = None
         # Set on a discrete user/auto color change; a scene's maintenance loop sees it and
         # flows the new color in via the scene's own sequence (instead of an all-at-once
@@ -9912,6 +9913,10 @@ class SceneEngine:
                 continue
             max_dev = self.drift_amount * 1.0
             if max_dev < 0.001:
+                continue
+            # Paused while a scene rolls out or a colour washes across (_rollout_until). Only the
+            # offset holds still, so the walk picks up from the same hue afterwards — no snap.
+            if time.monotonic() < self._rollout_until:
                 continue
             # Wall-clock hue velocity (independent of BPM) scaled by the slow→ultra speed slider
             # (ultra = 8x slow), NOT by the drift amount — the amount sets only how FAR the hue
@@ -15049,6 +15054,10 @@ class SceneEngine:
         self._gate_strips_flag = self.SCENE_ROLLOUT.get(name, {}).get("gate_strips", False)
         if gate_kind and not instant and self._n_slots() > 1:
             self._entry_gate = self._build_entry_gate(gate_kind)
+        # Colour drift holds still while the new scene rolls out (see _drift_loop). Otherwise the
+        # hue wanders ~40 degrees during a 6-beat entry: an authored entry paints the colour it
+        # started with, and the first step after it snapped every light to the drifted one.
+        self._rollout_until = self._rollout_end(name, instant)
         if handoff and name in self.SELF_REVEAL_SCENES:
             # No entry gate to read a deadline off — the scene's own reveal is the deadline.
             # Derived from the SAME expression the scene uses for its blast interval, so the two
@@ -17158,6 +17167,26 @@ class SceneEngine:
         self._outgoing_thread = None
         self._outgoing_stop = None
 
+    def _rollout_end(self, name, instant):
+        """Monotonic time until which colour drift is paused for `name`'s entry rollout.
+
+        Gate scenes: the gate's own end. Authored and location entries pick their track inside
+        the scene thread, so they get the AUTHORED_HANDOFF_BEATS ceiling and cut it short via
+        _end_outgoing_window() when they finish. Everything else fades in over about 2 beats
+        (min 2s). An instant switch has no rollout."""
+        if instant or name == "off":
+            return 0.0
+        now = time.monotonic()
+        beat_s = max(0.05, self.tap.beat_seconds)
+        if self._entry_gate is not None:
+            return self._entry_gate["until"]
+        if name in self.AUTHORED_REVEAL_SCENES:
+            return now + self.AUTHORED_HANDOFF_BEATS * beat_s
+        if name in self.SELF_REVEAL_SCENES:
+            return now + self.SELF_REVEAL_HANDOFF_MULT * beat_s * self.SPEED_EXPLODE[
+                self.scene_speeds.get(name, 1)]
+        return now + max(2.0, 2.0 * beat_s)
+
     def _end_outgoing_window(self):
         """Close the soft-handoff window NOW, without joining. Safe to call from a render loop.
 
@@ -17166,6 +17195,10 @@ class SceneEngine:
         _is_current() / _stale_writer() reject that generation immediately, and setting its stop
         Event wakes it out of its wait rather than leaving it to time out. The thread object is
         tidied by the next _retire_outgoing()."""
+        if getattr(self._tls, 'gen', -1) == self._gen:
+            # The entry is done: drift may move again (see _rollout_end). Only the CURRENT
+            # scene's entry may say so — an old one finishing late must not cut the new one short.
+            self._rollout_until = 0.0
         if self._outgoing_thread is not None:
             self._outgoing_deadline = 0.0
             if self._outgoing_stop is not None:
