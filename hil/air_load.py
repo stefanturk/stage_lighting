@@ -12,6 +12,7 @@ Run it from a laptop joined to travel router wifi on the 2.4 GHz band (the light
     python3 hil/air_load.py --strips 20
     python3 hil/air_load.py --ramp 5,10,20,40          # step up every 2 minutes
     python3 hil/air_load.py --strips 10 --minutes 3
+    python3 hil/air_load.py --strips 40 --sizes mixed  # 4 to 52 segments, like a real rig
 
 Ctrl-C ends it and puts the rig back. If this laptop sleeps or leaves, the Pi ends the test on
 its own about 30 seconds later.
@@ -32,7 +33,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT_S = 5.0
 HELLO = b"stage-air-hello"
-TROUBLE_KINDS = ("LIGHT-DROP", "STRIP-REARM", "STALL", "SCENE-CRASH", "STRIP-WORKER")
+TROUBLE_KINDS = ("LIGHT-DROP", "STRIP-REARM", "STALL", "SCENE-CRASH", "STRIP-WORKER", "BRIDGE-DOWN")
 
 
 class Pi(object):
@@ -127,6 +128,34 @@ def _trouble_counts(events, since_rel):
     return counts
 
 
+# A fixed, repeatable spread for --sizes mixed: 40 strips from 4 to 52 segments, even and odd,
+# with duplicates — closer to a real rig of mixed strips than forty identical 15s. 1,079 in all.
+MIXED_SIZES = [4, 5, 6, 7, 8, 9, 10, 12, 12, 13, 15, 15, 16, 18, 20, 21, 22, 24, 24, 25,
+               27, 28, 30, 31, 33, 35, 36, 36, 38, 40, 41, 42, 42, 44, 45, 45, 48, 49, 51, 52]
+
+
+def _sizes(arg):
+    """--sizes: "" (use --segments), "mixed", or a comma list like 4,15,52."""
+    if not arg:
+        return None
+    if arg == "mixed":
+        return list(MIXED_SIZES)
+    return [int(x) for x in arg.split(",") if x.strip()]
+
+
+def _bridge_word(health):
+    """The Health panel's BRIDGE tile in a few characters, for the running printout."""
+    b = (health or {}).get("bridge")
+    if not b or b.get("state") == "unknown":
+        return "-"
+    if b.get("state") == "down":
+        return "DOWN"
+    rtt, loss = b.get("rtt_ms"), b.get("loss_pct")
+    return "%s%s%s" % ("-" if rtt is None else "%.0fms" % rtt,
+                       "" if loss is None else " %.0f%%" % loss,
+                       " WEAK" if b.get("state") == "weak" else "")
+
+
 def _latest(series, name):
     vals = [v for v in (series.get(name) or []) if v is not None]
     return vals[-1] if vals else None
@@ -138,6 +167,8 @@ def main():
     ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--strips", type=int, default=20, help="fake strips to add (1-64)")
     ap.add_argument("--segments", type=int, default=15, help="segments per fake strip")
+    ap.add_argument("--sizes", default="",
+                    help='"mixed" (40 strips, 4-52 segments) or a list like 4,15,52 (repeats)')
     ap.add_argument("--minutes", type=float, default=10.0, help="stop after this long")
     ap.add_argument("--ramp", default="", help="e.g. 5,10,20,40: step up through these counts")
     ap.add_argument("--step-minutes", type=float, default=2.0, help="time per --ramp step")
@@ -183,11 +214,16 @@ def main():
         start_rel = pi.get("/metrics?events=1").get("now_rel", 0.0)
         for n in steps:
             st = pi.post("/air", {"strips": n, "segments": args.segments,
-                                  "catcher": [me, catcher.port]})
-            print("\n%d fake strips (%d segments) on top of the real rig"
-                  % (st["strips"], st["strips"] * st["segments"]))
-            print("  %-8s %-9s %-9s %-7s %-8s %s" % ("time", "sent/s", "lost", "Pi CPU",
-                                                   "strip Hz", "real-light trouble"))
+                                  "sizes": _sizes(args.sizes), "catcher": [me, catcher.port]})
+            if "error" in st:
+                sys.exit("the Pi refused: %s" % st["error"])
+            sz = st.get("sizes") or [st["segments"]] * st["strips"]
+            print("\n%d fake strips (%d segments%s) on top of the real rig"
+                  % (st["strips"], sum(sz),
+                     "" if len(set(sz)) == 1 else ", %d to %d each" % (min(sz), max(sz))))
+            print("  %-8s %-9s %-9s %-7s %-8s %-13s %s" % ("time", "sent/s", "lost", "Pi CPU",
+                                                         "strip Hz", "bridge",
+                                                         "real-light trouble"))
             step_t0 = time.time()
             step_rel0 = pi.get("/metrics?events=1").get("now_rel", 0.0)
             prev_sent, prev_t, nxt = None, time.time(), 0
@@ -211,12 +247,13 @@ def main():
                 trouble = _trouble_counts(m.get("events") or [], step_rel0)
                 cpu = _latest(series, "proc_cpu_pct")
                 hz = _latest(series, "flush_hz")
-                print("  %-8s %-9s %-9s %-7s %-8s %s" % (
+                print("  %-8s %-9s %-9s %-7s %-8s %-13s %s" % (
                     "%dm%02ds" % divmod(int(now - step_t0), 60),
                     "%.0f" % rate if rate else "-",
                     "-" if lost is None else "%.1f%%" % lost,
                     "-" if cpu is None else "%.0f%%" % cpu,
                     "-" if hz is None else "%.0f" % hz,
+                    _bridge_word(m.get("health")),
                     ", ".join("%s %d" % kv for kv in sorted(trouble.items())) or "none"))
             ev = pi.get("/metrics?events=1").get("events") or []
             d_sent = st["sent"] - sent0

@@ -210,6 +210,21 @@
     .map-4row .light { height: 24px; }
     .map-multi-row .light-num { font-size: 9px; }
     .light.front-dot { border-style: solid; }
+    /* The air load test's fake strips (hil/air_load.py): their own dashed block under the stage,
+       each drawn as a bar of its real segment count, so a 4 reads next to a 52. Touch them like
+       any light. Not real lights: nothing here is saved, and they vanish when the test ends. */
+    .air-map { margin-top: 8px; border: 1px dashed #3a3a3a; border-radius: 8px; padding: 6px 8px; }
+    .air-cap { font-size: 9px; font-weight: 700; letter-spacing: 1.5px; color: #777;
+               margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .air-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+    .light.air-strip { flex: 0 0 auto; aspect-ratio: unset; height: 22px; border-radius: 4px;
+                       border-style: dashed; padding: 2px; position: relative; overflow: hidden;
+                       transition: none; }
+    .air-strip .air-segs { display: flex; width: 100%; height: 100%; }
+    .air-strip .air-seg { flex: 1; min-width: 0; }
+    .air-strip .air-n { position: absolute; right: 3px; top: 50%; transform: translateY(-50%);
+                        font-size: 8px; color: #ddd; text-shadow: 0 0 2px #000, 0 0 2px #000;
+                        pointer-events: none; }
     .light.on { border-color: transparent; }
     /* Center zone (what the Center scene targets). A single subtle outline around the WHOLE middle
        group — not a ring per bulb, which read like the off-selector. Drawn on ::before so it survives
@@ -2293,6 +2308,10 @@
 
     <!-- Stage map: full width at top -->
     <div class="stage-map" id="stage-map"></div>
+    <div class="air-map" id="air-map" hidden>
+      <div class="air-cap" id="air-cap"></div>
+      <div class="air-grid" id="air-grid"></div>
+    </div>
     <div class="lights-status" id="lights-status">sim</div>
 
     <div class="divider"></div>
@@ -2953,6 +2972,62 @@
   // 16-13) so the strip's segment order reads like a boustrophedon instead of a hard 4-8/8-4 seam.
   const STRIP_GRID_ORDER = [0, 1, 2, 3, 7, 6, 5, 4, 8, 9, 10, 11, 15, 14, 13, 12];
 
+  // ── Air load test: the fake strips' TEST STRIPS block ────────────────────────────────
+  // /state "air_strips" = {start, sizes} while hil/air_load.py is running, else null. Each fake
+  // is a .light with id light-<device index>, so hold-to-highlight finds and sends it exactly as
+  // it would a real light; its colours come from strip_colors like any strip's.
+  let _airSig = null, _airEls = {}, _airLastPaint = 0;
+  function buildAirMap(air) {
+    const box = document.getElementById('air-map'), grid = document.getElementById('air-grid');
+    grid.innerHTML = '';
+    _airEls = {};
+    if (!air || !air.sizes || !air.sizes.length) { box.hidden = true; return; }
+    const total = air.sizes.reduce((a, b) => a + b, 0);
+    document.getElementById('air-cap').textContent = 'TEST STRIPS · not real lights · ' +
+      air.sizes.length + ' strips · ' + total.toLocaleString() + ' segments';
+    air.sizes.forEach((n, k) => {
+      const idx = air.start + k;
+      const el = document.createElement('div');
+      el.className = 'light air-strip';
+      el.id = 'light-' + idx;
+      el.style.width = Math.round(24 + 1.6 * n) + 'px';
+      const segs = document.createElement('div');
+      segs.className = 'air-segs';
+      const cells = [];
+      for (let j = 0; j < n; j++) {
+        const c = document.createElement('div');
+        c.className = 'air-seg';
+        segs.appendChild(c);
+        cells.push(c);
+      }
+      el.appendChild(segs);
+      const lbl = document.createElement('span');
+      lbl.className = 'air-n';
+      lbl.textContent = n;
+      el.appendChild(lbl);
+      grid.appendChild(el);
+      _airEls[idx] = { cells, last: [] };
+    });
+    box.hidden = false;
+    if (typeof highlightApplyClasses === 'function') highlightApplyClasses();
+  }
+  // Every segment of every fake is up to ~2,000 cells; 10 repaints a second is plenty to see a
+  // scene move and keeps the iPad's style work bounded. Per-cell diff on top.
+  function applyAirStrips() {
+    const now = Date.now();
+    if (now - _airLastPaint < 100) return;
+    _airLastPaint = now;
+    for (const idx in _airEls) {
+      const { cells, last } = _airEls[idx], segs = stripColors[idx] || [];
+      for (let j = 0; j < cells.length; j++) {
+        const c = segs[j], key = c ? c[0] + ',' + c[1] + ',' + c[2] : '';
+        if (last[j] === key) continue;
+        last[j] = key;
+        cells[j].style.background = c ? 'rgb(' + key + ')' : '';
+      }
+    }
+  }
+
   // Paint every strip square's 16 sub-cells from stripColors (server's per-segment data).
   function applyStripGrids() {
     for (const idx in stripGridEls) {
@@ -3537,6 +3612,11 @@
     }
     if (data.strip_colors !== undefined) {
       stripColors = data.strip_colors || {};
+    }
+    if (data.air_strips !== undefined) {
+      const sig = JSON.stringify(data.air_strips);
+      if (sig !== _airSig) { _airSig = sig; buildAirMap(data.air_strips); }
+      applyAirStrips();
     }
     if (data.lights) {
       applyLights(data.lights);
@@ -7082,6 +7162,8 @@
   (() => {
     const sm = document.getElementById('stage-map');
     sm.addEventListener('pointerdown', highlightDown);
+    // The air load test's fake strips sit in their own block under the stage; hold them the same way.
+    document.getElementById('air-map').addEventListener('pointerdown', highlightDown);
     // Track moves/releases anywhere — a finger sweeps across gaps and lifts off the edge.
     document.addEventListener('pointermove', highlightMove);
     document.addEventListener('pointerup', highlightUp);

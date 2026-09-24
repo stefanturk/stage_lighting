@@ -154,13 +154,14 @@ def part_server(workers):
               _real_devices(s1, n_real) == before)
         check("...and the grid the UI draws is the same size",
               s1["rig_map"]["grid"] == grid0, "%s vs %s" % (s1["rig_map"]["grid"], grid0))
-        check("the page's stage map still gets only the real lights",
+        check("the page's stage grid still gets only the real lights",
               len(s1["lights"]) == len(st0["lights"])
-              and all(int(k) < n_real for k in s1["strip_colors"])
               and all(int(k) < n_real for k in s1["strips"]),
-              "%d lights (was %d), strip_colors %s, strips %s" % (
-                  len(s1["lights"]), len(st0["lights"]), sorted(s1["strip_colors"]),
-                  sorted(s1["strips"])))
+              "%d lights (was %d), strips %s" % (
+                  len(s1["lights"]), len(st0["lights"]), sorted(s1["strips"])))
+        check("...and the fakes go to its TEST STRIPS block instead",
+              s1.get("air_strips") == {"start": n_real, "sizes": [15] * 20},
+              str(s1.get("air_strips")))
         fakes = [d for d in s1["rig_map"]["devices"] if d["idx"] >= n_real]
         check("20 fake strips are on the map after the real ones",
               len(fakes) == 20 and all(d["kind"] == "strip" and d["segments"] == 15
@@ -196,6 +197,8 @@ def part_server(workers):
         check("...and puts an 'air getting crowded' line on Health",
               any("air getting crowded" in t for t in _events("AIR-LOSS")))
         _req("/air/catch", {"received": 0})      # a restarted count re-opens the window
+
+        part_mixed(c, n_real, before, grid0)
 
         st = _req("/air", {"strips": 3, "catcher": ["127.0.0.1", c.port]})
         _settle()
@@ -241,6 +244,113 @@ def part_server(workers):
         _stop_server(proc)
     after = open(settings, "rb").read() if os.path.exists(settings) else None
     check("settings.json is byte-for-byte untouched", after == settings_before)
+
+
+# hil/air_load.py --sizes mixed: 40 strips, 4 to 52 segments, even and odd, with duplicates.
+sys.path.insert(0, os.path.join(ROOT, "hil"))
+from air_load import MIXED_SIZES                                   # noqa: E402
+
+
+def part_mixed(c, n_real, before, grid0):
+    """Mixed sizes, shown on the iPad map and touchable. Runs on the server part_server started."""
+    st = _req("/air", {"strips": 40, "sizes": MIXED_SIZES, "catcher": ["127.0.0.1", c.port]})
+    check("40 mixed strips: running, sizes as asked",
+          st.get("running") and st["strips"] == 40 and st["sizes"] == MIXED_SIZES
+          and st["total_segments"] == sum(MIXED_SIZES) and st["segments"] is None,
+          "%s strips, %s segments" % (st.get("strips"), st.get("total_segments")))
+    _settle()
+    s = _req("/state")
+    fakes = sorted((d for d in s["rig_map"]["devices"] if d["idx"] >= n_real),
+                   key=lambda d: d["idx"])
+    check("...each fake has its own segment count on the rig map",
+          [d["segments"] for d in fakes] == MIXED_SIZES,
+          [d["segments"] for d in fakes][:8])
+    check("...the real devices keep their exact cells and shapes",
+          _real_devices(s, n_real) == before)
+    check("...and the stage grid is the same size", s["rig_map"]["grid"] == grid0)
+    check('"N lights" on the status line counts only the real ones',
+          s.get("bulb_count") == n_real, "%s (real %d)" % (s.get("bulb_count"), n_real))
+    check("the TEST STRIPS block gets where they start and every size",
+          s.get("air_strips") == {"start": n_real, "sizes": MIXED_SIZES})
+    # Wait for a painted frame: the scene restarts on every re-size.
+    for _ in range(30):
+        cols = s.get("strip_colors") or {}
+        if all(len(cols.get(str(n_real + k)) or []) == n for k, n in enumerate(MIXED_SIZES)):
+            break
+        time.sleep(0.2)
+        s = _req("/state")
+    check("...and a colour for every segment of every fake, 4 up to 52",
+          all(len(cols.get(str(n_real + k)) or []) == n for k, n in enumerate(MIXED_SIZES)),
+          [len(cols.get(str(n_real + k)) or []) for k in range(5)])
+    rx0 = c.n
+    c.drain(2.0)
+    check("the catcher hears the mixed strips", c.n - rx0 > 200, "%d packets" % (c.n - rx0))
+
+    part_ui(n_real)
+
+    big = n_real + MIXED_SIZES.index(52)
+    r = _req("/highlight", {"indices": [big]})
+    check("touching a fake on the map holds it like a real light", big in r.get("highlight", []),
+          str(r))
+    _req("/highlight", {"indices": []})
+
+
+def part_ui(n_real):
+    """The TEST STRIPS block in WebKit at both iPad orientations, while the mixed test runs."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        check("playwright is installed", False, "pip install playwright && playwright install webkit")
+        return
+    small, big = n_real + MIXED_SIZES.index(4), n_real + MIXED_SIZES.index(52)
+    with sync_playwright() as p:
+        b = p.webkit.launch()
+        for w, hgt in ((1024, 768), (768, 1024)):
+            tag = "%dx%d" % (w, hgt)
+            pg = b.new_page(viewport={"width": w, "height": hgt}, has_touch=True)
+            sent = []
+            pg.on("request", lambda r: sent.append(r.post_data)
+                  if r.url.endswith("/highlight") and r.method == "POST" else None)
+            pg.goto("http://127.0.0.1:%d/" % PORT)
+            pg.wait_for_timeout(1500)
+            check("%s: TEST STRIPS block shown" % tag, pg.locator("#air-map").is_visible())
+            cap = pg.locator("#air-cap").inner_text()
+            check("%s: ...says they're not real, and how many" % tag,
+                  "not real lights" in cap and "40 strips" in cap and "1,079" in cap, cap)
+            check("%s: 40 fakes drawn" % tag, pg.locator(".air-strip").count() == 40)
+            check("%s: the stage grid is untouched" % tag,
+                  pg.locator("#stage-map .light:not(.light-spacer)").count() == n_real,
+                  pg.locator("#stage-map .light:not(.light-spacer)").count())
+            nseg = [pg.locator("#light-%d .air-seg" % (n_real + k)).count() for k in range(40)]
+            check("%s: each fake has its own number of segments" % tag, nseg == MIXED_SIZES,
+                  nseg[:6])
+            bs = pg.locator("#light-%d" % small).bounding_box()
+            bb = pg.locator("#light-%d" % big).bounding_box()
+            check("%s: a 52 is drawn longer than a 4" % tag, bb["width"] > 2.5 * bs["width"],
+                  "%.0f vs %.0f px" % (bb["width"], bs["width"]))
+            pg.wait_for_timeout(500)
+            lit = pg.evaluate("""() => [...document.querySelectorAll('.air-seg')]
+                                   .filter(e => e.style.background).length""")
+            check("%s: the fakes show live colours" % tag, lit > 900, "%d of 1079 segments" % lit)
+            over = pg.evaluate("() => document.documentElement.scrollWidth - innerWidth")
+            check("%s: nothing overflows sideways" % tag, over <= 0, over)
+            pg.locator("#light-%d" % big).scroll_into_view_if_needed()
+            bb = pg.locator("#light-%d" % big).bounding_box()
+            x, y = bb["x"] + bb["width"] / 2, bb["y"] + bb["height"] / 2
+            pg.mouse.move(x, y)
+            pg.mouse.down()
+            pg.wait_for_timeout(300)
+            held = pg.locator("#light-%d" % big).get_attribute("class")
+            pg.mouse.up()
+            pg.wait_for_timeout(300)
+            bodies = [json.loads(d) for d in sent if d]
+            check("%s: touching the 52 sends its index, like a real light" % tag,
+                  any(big in d.get("indices", []) for d in bodies), bodies[:2])
+            check("%s: ...and rings it while held" % tag, "held-highlight" in held, held)
+            check("%s: ...and lets go on release" % tag,
+                  bodies and bodies[-1].get("indices") == [], bodies[-1:])
+            pg.close()
+        b.close()
 
 
 def part_units():

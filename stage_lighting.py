@@ -10758,10 +10758,11 @@ class SceneEngine:
         desc_live = self._desc_live
         with self._strip_lock:
             bufs = {ip: list(buf) for ip, buf in self._strip_buf.items()}
-        n_real = self._n_geom()     # not the air load test's fakes — see /state "lights"
+        # The air load test's fakes are included: the UI draws them in their own TEST STRIPS
+        # block under the stage (see /state "air_strips"), not in the grid.
         for dev in self._strip_indices:
             ip = self.light_map[dev] if dev < len(self.light_map) else None
-            if ip is None or dev >= n_real or self._seg_counts.get(dev, 1) <= 1:
+            if ip is None or self._seg_counts.get(dev, 1) <= 1:
                 continue
             placement = self._seg_placements.get(ip)
             if placement and _last_scan_devices.get(ip, "") in self._per_segment_skus:
@@ -22108,16 +22109,25 @@ class SceneEngine:
                 total += st[wid * _STRIP_STAT_N + 6]
         return total
 
-    def air_test_start(self, strips, catcher, segments=15, deadman_s=30.0):
+    def air_test_start(self, strips, catcher, segments=15, deadman_s=30.0, sizes=None):
         """Add `strips` fake strips of `segments` each on top of the running rig, their traffic
         sent to `catcher` = (ip, port). Calling it again while running changes the count (the
-        laptop's --ramp) without ending the test. Session-only: nothing reaches settings.json."""
+        laptop's --ramp) without ending the test. Session-only: nothing reaches settings.json.
+
+        `sizes`, when given, is a list of segment counts used in place of `segments`, one per
+        strip in order and repeated if `strips` is longer — a real rig is 4s next to 52s, not
+        forty identical strips, and the per-strip cost is not linear in segments."""
         strips = int(strips)
-        segments = int(segments)
         if not 1 <= strips <= self.AIR_MAX_STRIPS:
             raise ValueError("strips must be 1..%d" % self.AIR_MAX_STRIPS)
-        if not 1 <= segments <= STRIP_MAX_SEGS:
+        if sizes:
+            sizes = [int(x) for x in sizes]
+            sizes = [sizes[k % len(sizes)] for k in range(strips)]
+        else:
+            sizes = [int(segments)] * strips
+        if not all(1 <= x <= STRIP_MAX_SEGS for x in sizes):
             raise ValueError("segments must be 1..%d" % STRIP_MAX_SEGS)
+        segments = sizes[0] if len(set(sizes)) == 1 else None
         try:
             catcher = (str(catcher[0]), int(catcher[1]))
             socket.inet_aton(catcher[0])
@@ -22133,18 +22143,20 @@ class SceneEngine:
                         else self.light_map)
             if not any(ip for ip in real_map):
                 raise ValueError("air test needs a mapped rig")
-            if segments == 15:
-                sku = "H618F"          # the rig's real 15-segment strip, already in SKU_SEGMENTS
-            else:
-                sku = "SIM%d" % segments
-                SKU_SEGMENTS[sku] = segments
+            skus = []
+            for n_seg in sizes:
+                if n_seg == 15:
+                    skus.append("H618F")   # the rig's real 15-segment strip, in SKU_SEGMENTS
+                else:
+                    skus.append("SIM%d" % n_seg)
+                    SKU_SEGMENTS[skus[-1]] = n_seg
             ips = [self.AIR_IP_FMT % (k + 1) for k in range(strips)]
 
             def _attach():
                 if prev is not None:
                     self._air_unmap()
                 base = len(self.light_map)
-                for ip in ips:
+                for ip, sku in zip(ips, skus):
                     _last_scan_devices[ip] = sku
                     _last_scan_ids[ip] = "air-" + ip
                 # Redirect first: from here nothing addressed to 10.98.0.x can leave for real.
@@ -22167,7 +22179,7 @@ class SceneEngine:
                 # Recorded BEFORE the map changes, so that if the change fails half way there is
                 # always a record of what to take back off — never fakes on the map with no
                 # test to stop.
-                self._air = {"ips": ips, "catcher": catcher, "segments": segments,
+                self._air = {"ips": ips, "catcher": catcher, "segments": segments, "sizes": sizes,
                              "t0": now, "t_report": now, "deadman_s": float(deadman_s),
                              "tx_base": 0.0, "rx_base": None, "tx_last": 0.0, "rx_last": 0,
                              "tx_sum": 0.0, "rx_sum": 0.0, "worst_pct": 0.0,
@@ -22196,14 +22208,15 @@ class SceneEngine:
             if prev is None:
                 self._air.update({"tx_base": tx0, "tx_last": tx0})
                 _tm_event("SIM", "air test started: %d fake strips (%d segments) → %s"
-                          % (strips, strips * segments, catcher[0]), sev=1, gap=0)
+                          % (strips, sum(sizes), catcher[0]), sev=1, gap=0)
             else:
-                prev.update({"ips": ips, "catcher": catcher, "segments": segments,
+                prev.update({"ips": ips, "catcher": catcher, "segments": segments, "sizes": sizes,
                              "t_report": now, "deadman_s": float(deadman_s)})
                 _tm_event("SIM", "air test: now %d fake strips (%d segments)"
-                          % (strips, strips * segments), sev=1, gap=0)
-            print("[Air] %d fake strip(s) x %d segments -> %s:%d"
-                  % (strips, segments, catcher[0], catcher[1]))
+                          % (strips, sum(sizes)), sev=1, gap=0)
+            print("[Air] %d fake strip(s), %d segments (%s) -> %s:%d"
+                  % (strips, sum(sizes), "x%d" % segments if segments else "mixed %d-%d"
+                     % (min(sizes), max(sizes)), catcher[0], catcher[1]))
             self._air_deadman_start()
             return self.air_status()
 
@@ -22314,12 +22327,19 @@ class SceneEngine:
                               % pct, sev=2, gap=0)
             return self.air_status()
 
+    def _air_strips_state(self):
+        a, base = self._air, self._air_tail_start
+        if a is None or base is None:
+            return None
+        return {"start": base, "sizes": list(a["sizes"])}
+
     def air_status(self):
         a = self._air
         if a is None:
             return {"running": False}
         lost = (100.0 * (1.0 - a["rx_sum"] / a["tx_sum"])) if a["tx_sum"] > 0 else None
         return {"running": True, "strips": len(a["ips"]), "segments": a["segments"],
+                "sizes": list(a["sizes"]), "total_segments": sum(a["sizes"]),
                 "catcher": list(a["catcher"]), "sent": int(self._air_tx_total() - a["tx_base"]),
                 "loss_pct": None if lost is None else round(max(0.0, lost), 2),
                 "last_loss_pct": None if a["last_pct"] is None else round(a["last_pct"], 2),
@@ -22866,7 +22886,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "drift": engine.drift_amount,
                     "phase_origin": engine.phase_origin,
                     "live_color": {"r": engine.live_color[0], "g": engine.live_color[1], "b": engine.live_color[2]},
-                    "bulb_count": len(engine.real.bulb_ips) if engine.real else 0,
+                    # Real lights only: the air load test's fakes are in bulb_ips too (they are
+                    # driven like real strips) but are not lights anyone can find.
+                    "bulb_count": len([ip for ip in engine.real.bulb_ips
+                                       if ip not in sw._AIR_IPS]) if engine.real else 0,
                     "offline": list(engine.offline_indices),
                     # faults is the whole picture, one entry per confirmed fault with the
                     # state we can defend and how long it has lasted. lan_off/dropped are
@@ -22916,6 +22939,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Grid-extension ("Strip" checked) devices: dev_idx -> every segment's live
                     # color, so the UI can paint the single square as a blur of N sub-squares.
                     "strip_colors": engine._strip_square_colors(),
+                    # The air load test's fake strips, for the map's TEST STRIPS block: where
+                    # they start in device space and each one's segment count. None when no test
+                    # is running. Their colours are in strip_colors like any strip's.
+                    "air_strips": engine._air_strips_state(),
                     # Seconds left on the generic scene-entry strip fade (_strip_entry_until /
                     # STRIP_ENTRY_FADE_S), 0.0 when it is not running. Published because
                     # strip_colors above is _strip_buf, i.e. what the scene WANTS -- the entry
@@ -23497,7 +23524,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     else:
                         self._json(engine.air_test_start(body.get("strips", 0), body.get("catcher"),
                                                          body.get("segments", 15),
-                                                         body.get("deadman_s", 30.0)))
+                                                         body.get("deadman_s", 30.0),
+                                                         body.get("sizes")))
                 except (ValueError, TypeError, KeyError, OSError) as e:
                     self._json({"error": str(e)})
             elif self.path == "/sim/mic":
