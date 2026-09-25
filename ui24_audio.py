@@ -466,7 +466,28 @@ class Ui24Source:
         import sounddevice as sd
         self._np = np
 
-        idx, info = _find_device(sd, self.device)
+        try:
+            idx, info, self._stream = self._open_stream(sd, fresh=False)
+        except Exception:
+            # A miss has already rescanned inside _find_device; doing it again only doubles the
+            # PortAudio restart every 5s while the desk is away.
+            if not (self.device and _scan_devices(sd, self.device.lower())):
+                raise
+            # The desk dropped off USB and came back (or is still away). PortAudio's device list
+            # is the one it took at init, and it STILL lists the old "Ui24" entry, so the name
+            # matches and _find_device never takes its rescan path -- the open then fails against
+            # a card that is gone ("Illegal combination of I/O devices", "Cannot get card index
+            # for 5"), every 5s, until someone power-cycles. Seen live 2026-09-25. One forced
+            # rescan here fixes it; a desk that really is away just fails again, as before.
+            idx, info, self._stream = self._open_stream(sd, fresh=True)
+        self._stream.start()
+        self._thread = threading.Thread(target=self._run, name="ui24", daemon=True)
+        self._thread.start()
+        return self
+
+    def _open_stream(self, sd, fresh):
+        np = self._np
+        idx, info = _find_device(sd, self.device, fresh=fresh)
         mic_channels = [s["channel"] for s in self.mic_slots if s["channel"] is not None]
         need = max(self.beat_channels + mic_channels) if mic_channels else max(self.beat_channels)
         if info["max_input_channels"] < need:
@@ -486,13 +507,10 @@ class Ui24Source:
         # Filter state per decimated feed, so block boundaries do not produce a click that the
         # onset detector would happily report as a drum hit.
         self._tail = {}
-        self._stream = sd.InputStream(device=idx, channels=info["max_input_channels"],
-                                      samplerate=CAPTURE_RATE, blocksize=BLOCK_FRAMES,
-                                      dtype="float32")
-        self._stream.start()
-        self._thread = threading.Thread(target=self._run, name="ui24", daemon=True)
-        self._thread.start()
-        return self
+        stream = sd.InputStream(device=idx, channels=info["max_input_channels"],
+                                samplerate=CAPTURE_RATE, blocksize=BLOCK_FRAMES,
+                                dtype="float32")
+        return idx, info, stream
 
     @property
     def feeds_closed(self):
@@ -715,7 +733,7 @@ def _scan_devices(sd, hint):
     return None
 
 
-def _find_device(sd, name_hint):
+def _find_device(sd, name_hint, fresh=False):
     """Input device whose name contains `name_hint`, else the default input.
 
     Rescans once through a PortAudio restart if the hint matches nothing. PortAudio enumerates
@@ -728,10 +746,12 @@ def _find_device(sd, name_hint):
     added in 602b98c was necessary but on its own could only rescan a stale list.
 
     Only on a miss, and only with a hint: terminating PortAudio is not free, and a rig that
-    found its desk on the first pass must never pay for it.
+    found its desk on the first pass must never pay for it. `fresh` forces the rescan anyway,
+    for the one case a miss cannot catch: the stale list still HAS the desk, at a card that is
+    gone (see Ui24Source.open).
     """
     hint = (name_hint or "").lower()
-    found = _scan_devices(sd, hint)
+    found = None if fresh else _scan_devices(sd, hint)
     if found is None and hint:
         try:
             sd._terminate()

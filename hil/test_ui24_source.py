@@ -274,8 +274,90 @@ def main():
     check("the beat feed is still produced, at the same size",
           flat_bytes == hot_bytes and hot_bytes > 0, "%d bytes" % hot_bytes)
 
+    replug()
+
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
+
+
+class _FakeSD(object):
+    """Just enough of sounddevice to model PortAudio's frozen device list (2026-09-25).
+
+    `listed` is what query_devices() returns until _initialize() re-reads `real` -- exactly the
+    snapshot PortAudio keeps. Opening an index that is not in `real` fails, as a gone card does."""
+
+    class _Stream(object):
+        def __init__(self):
+            import time as _t
+            self._t = _t
+
+        def start(self):
+            pass
+
+        def read(self, n):
+            import numpy as _np
+            self._t.sleep(0.01)
+            return _np.zeros((n, 32), dtype="float32"), False
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+    class default(object):
+        device = (-1, -1)
+
+    def __init__(self, listed, real):
+        self.listed, self.real, self.inits = listed, real, 0
+
+    def query_devices(self, idx=None):
+        if idx is None:
+            return list(self.listed)
+        if idx < 0 or idx >= len(self.listed):
+            raise RuntimeError("Error querying device %d" % idx)
+        return self.listed[idx]
+
+    def _terminate(self):
+        pass
+
+    def _initialize(self):
+        self.inits += 1
+        self.listed = list(self.real)
+
+    def InputStream(self, device=None, **kw):
+        if self.listed[device] not in self.real:
+            raise RuntimeError("Error opening InputStream: Illegal combination of I/O devices")
+        return self._Stream()
+
+
+def replug():
+    print("a desk that drops off USB and comes back is found again, without a restart")
+    hp = {"name": "bcm2835 Headphones", "max_input_channels": 0}
+    old_desk = {"name": "mixer Ui24: USB Audio (hw:3,0)", "max_input_channels": 32}
+    new_desk = {"name": "mixer Ui24: USB Audio (hw:5,0)", "max_input_channels": 32}
+    real_sd = sys.modules.get("sounddevice")
+    try:
+        # PortAudio still lists the desk at its OLD card; the kernel has it at a new one.
+        fake = _FakeSD([hp, old_desk], [hp, new_desk])
+        sys.modules["sounddevice"] = fake
+        src, err = u.open_source({"enabled": True})
+        check("the stale entry's failed open triggers one fresh device scan", src is not None,
+              err or "%d rescan" % fake.inits)
+        if src is not None:
+            src.close()
+        # Desk still away: the name misses, _find_device rescans once itself, and open() must
+        # not pay for a second PortAudio restart on top of it every 5s.
+        fake = _FakeSD([hp], [hp])
+        sys.modules["sounddevice"] = fake
+        src, err = u.open_source({"enabled": True})
+        check("a desk that is really away still fails, with one rescan not two",
+              src is None and fake.inits == 1, "%s, %d rescans" % (err, fake.inits))
+    finally:
+        if real_sd is not None:
+            sys.modules["sounddevice"] = real_sd
+        else:
+            sys.modules.pop("sounddevice", None)
 
 
 if __name__ == "__main__":
