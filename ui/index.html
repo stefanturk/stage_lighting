@@ -6783,7 +6783,8 @@
     const backlog = _last('audio_backlog_s'), shed = _last('audio_shed_rate');
     let s = { key: 'sound', name: 'SOUND', dot: 'ok', main: src, sub: 'hearing music',
               series: ['audio_backlog_s', 'how far behind the music, seconds', 's'] };
-    if (src === 'none') { s.dot = 'bad'; s.main = 'No input'; s.sub = 'nothing to listen to'; }
+    if (src === 'none' && h.audio_lost) { s.dot = 'bad'; s.main = h.audio_lost + ' lost'; s.sub = 'reconnecting…'; }
+    else if (src === 'none') { s.dot = 'bad'; s.main = 'No input'; s.sub = 'nothing to listen to'; }
     else if (shed > 0.001) { s.dot = 'bad'; s.sub = 'losing sound'; }
     else if (backlog > 1.0) { s.dot = 'warn'; s.sub = backlog.toFixed(1) + 's behind the music'; }
     else if (src === 'Aux' && h.audio_inputs === 1) { s.dot = 'warn'; s.sub = 'only 1 of 2 inputs'; }

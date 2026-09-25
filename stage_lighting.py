@@ -1111,6 +1111,21 @@ def _detect_usb_dongle_dsp_paths():
             continue
         paths.append("/dev/dsp%d" % idx)
     return paths
+
+
+def _dongle_dsp_path(i, fallback):
+    """The i'th aux dongle's /dev/dsp node, or None when it is not plugged in.
+
+    The hardcoded fallback (/dev/dsp, /dev/dsp1) is only for a box whose card list cannot be
+    read at all. Where it CAN be read, a missing dongle is missing: on the Pi /dev/dsp is the
+    headphone jack and /dev/dsp1 an HDMI output, and both always exist -- so falling back to them
+    made the rig announce "listening to Aux (2 inputs)" 35s after the desk dropped, when no aux
+    was plugged in at all. That hid the loss from Health and spun both capture loops on
+    OSError 22/12 from outputs that cannot record (seen live 2026-09-25)."""
+    if _asound_cards_text() is None:
+        return fallback
+    dongles = _detect_usb_dongle_dsp_paths()
+    return dongles[i] if len(dongles) > i else None
 AUDIO_MIC_GAIN = 23            # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
                                 # against a line-level aux source on the Sabrent adapter: the
                                 # OSS default (0, i.e. muted) hears nothing, and typical "loud mic"
@@ -2217,6 +2232,7 @@ class _AudioShared(ctypes.Structure):
         # boundary, and the parent only ever needs to turn it back into one of three words.
         ("source_kind", ctypes.c_int),   # AUDIO_SOURCE_NONE / _DESK / _AUX
         ("source_ch", ctypes.c_int),     # inputs that source is giving us (aux: 1 or 2 dongles)
+        ("lost_kind", ctypes.c_int),     # the input we had before source_kind went NONE
     ]
 
 
@@ -2375,6 +2391,14 @@ class AudioTempoDetector:
     def source_name(self):
         """"mixer" (the desk over USB), "Aux" (the dongles) or "none"."""
         return AUDIO_SOURCE_NAMES.get(self.shared.source_kind, "none")
+
+    @property
+    def lost_source_name(self):
+        """What we were listening to before the input went away, while it is still away: the
+        Health tile says "mixer lost", not just "No input". None while anything is live."""
+        if self.shared.source_kind != AUDIO_SOURCE_NONE:
+            return None
+        return AUDIO_SOURCE_NAMES.get(self.shared.lost_kind) if self.shared.lost_kind else None
 
     @property
     def source_inputs(self):
@@ -3171,9 +3195,8 @@ class _AudioCaptureWorker:
             return None
         if self.device:
             return self.device if os.path.exists(self.device) else None
-        dongles = _detect_usb_dongle_dsp_paths()
-        device = dongles[0] if dongles else AUDIO_DSP_DEVICE_KICK
-        return device if os.path.exists(device) else None
+        device = _dongle_dsp_path(0, AUDIO_DSP_DEVICE_KICK)
+        return device if device and os.path.exists(device) else None
 
     def _zero_desk_levels(self):
         """Blank the desk-only readouts the moment the desk goes away.
@@ -3330,9 +3353,8 @@ class _AudioCaptureWorker:
             return None
         if self.snare_device:
             return self.snare_device if os.path.exists(self.snare_device) else None
-        dongles = _detect_usb_dongle_dsp_paths()
-        device = dongles[1] if len(dongles) > 1 else AUDIO_DSP_DEVICE_SNARE
-        return device if os.path.exists(device) else None
+        device = _dongle_dsp_path(1, AUDIO_DSP_DEVICE_SNARE)
+        return device if device and os.path.exists(device) else None
 
     def _usb_desk_present(self):
         """Cheap "has the Ui24 been plugged in?" probe: one /proc/asound/cards read, no PortAudio.
@@ -3431,9 +3453,8 @@ class _AudioCaptureWorker:
             if self.snare_device:
                 snare = self.snare_device
             else:
-                dongles = _detect_usb_dongle_dsp_paths()
-                snare = dongles[1] if len(dongles) > 1 else AUDIO_DSP_DEVICE_SNARE
-            ch = 2 if os.path.exists(snare) else 1
+                snare = _dongle_dsp_path(1, AUDIO_DSP_DEVICE_SNARE)
+            ch = 2 if snare and os.path.exists(snare) else 1
         self.shared.source_ch = ch
         if kind == was:
             return
@@ -3443,6 +3464,7 @@ class _AudioCaptureWorker:
         gone_t = getattr(self, "_source_gone_t", None)
         if kind == AUDIO_SOURCE_NONE:
             self._source_gone_t = time.monotonic()
+            self.shared.lost_kind = was
             _diag_record("AUDIO-GONE", "lost the %s input" % AUDIO_SOURCE_NAMES[was])
         else:
             self._source_gone_t = None
@@ -11866,6 +11888,7 @@ class SceneEngine:
         return {
             "audio_source": at.source_name,
             "audio_inputs": at.source_inputs,
+            "audio_lost": at.lost_source_name,
             "audio_no_signal": at.no_signal,
             "lights_total": len(mapped),
             "lights_down": len(self.offline_indices),
