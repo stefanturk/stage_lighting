@@ -451,6 +451,18 @@ try:
     check("live count goes 1, 2", counts == [1, 2], "counts=%s" % counts)
     check("later rounds never re-arm every strip",
           all(r.get("rearm_on_new") is False for r in _rounds), "")
+    # The wide bridged sweep only runs every Nth round; the rest ask known lights by name.
+    _rounds[:] = []; _script = [[]] * 7
+    sl._last_scan_devices["192.168.68.77"] = "H7087"      # heard earlier, not yet this search
+    sl.discover_govee_until(sl.threading.Event(), round_s=0, quiet_s=60, max_s=0.2)
+    sweeps = [i for i, r in enumerate(_rounds) if r.get("bridge_sweep")]
+    check("the wide sweep runs only every %dth round" % sl.MAP_BRIDGE_SWEEP_EVERY,
+          len(_rounds) > sl.MAP_BRIDGE_SWEEP_EVERY
+          and all(i % sl.MAP_BRIDGE_SWEEP_EVERY == 0 for i in sweeps) and 0 in sweeps,
+          "rounds=%d sweeps=%s" % (len(_rounds), sweeps[:4]))
+    check("a light heard before is asked by name",
+          all("192.168.68.77" in r["hint_ips"] for r in _rounds), "")
+    sl._last_scan_devices.pop("192.168.68.77", None)
     # A reply read by another caller sharing port 4002 (strip watchdog, health monitor) counts.
     _rounds[:] = []; _script = [[], []]
     sl._last_heard_t["late"] = sl.time.monotonic() + 1     # heard after this search began

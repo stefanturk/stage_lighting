@@ -7304,7 +7304,7 @@ def bridge_verdict(router, rtts, sent):
 
 
 def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
-                   none_on_skip=False, rearm_on_new=True):
+                   none_on_skip=False, rearm_on_new=True, bridge_sweep=True):
     """Discover Govee bulbs on the travel router LAN via UDP scan. Returns list of IPs.
     hint_ips: previously known IPs to unicast in addition to the broadcast/ARP scan.
     on_found: optional callback(count) called each time a new bulb is found.
@@ -7320,6 +7320,8 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
         i.e. a lock timeout was being scored as the strip having gone off the air, and the
         re-arm visibly re-inits an H61D3. Default False so the callers that genuinely want
         "whatever answered" (Map, calibration, one-shot scans) are unchanged.
+    bridge_sweep: when False, a full scan skips the unicast sweep of every bridged address and
+        asks only hint_ips there. discover_govee_until turns it off on most of its rounds.
     Scoped to the LAN subnet (br-lan) when it can be identified, so it never finds,
     probes, or accepts WAN/house bulbs — EXCEPT subnets opted in via settings.bridge_prefixes
     (e.g. ["192.168.68."]), which are swept and accepted too (for lights reachable across a
@@ -7404,7 +7406,7 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
         # has been true since the app moved to the Pi (the Pi holds no address on that subnet at
         # all, so even the directed-broadcast branch above finds no interface to send from).
         # Full scans only: the strip watchdog passes broadcast=False and must stay cheap.
-        if broadcast and bridge_prefixes:
+        if broadcast and bridge_sweep and bridge_prefixes:
             tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             for ip in _bridge_sweep_targets(bridge_prefixes, skip=unicast_targets):
                 try:
@@ -7505,6 +7507,12 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
 MAP_SCAN_ROUND_S = 1.5
 MAP_SCAN_QUIET_S = 20.0
 MAP_SCAN_MAX_S = 90.0
+# Only every Nth round sweeps all of the bridged subnet; the rest ask just the lights the rig has
+# already heard of. Measured from the Pi on a venue's wifi 2026-09-25: six rounds of the full
+# 254-address sweep heard 12 of 20 known lights, six rounds asking only those 20 heard 17. Each
+# unused address makes the router ARP for it on the venue's wifi, and that storm is what the
+# lights were missing probes under.
+MAP_BRIDGE_SWEEP_EVERY = 5
 
 
 def _count_bridged(ips):
@@ -7521,9 +7529,16 @@ def discover_govee_until(stop, hint_ips=None, on_found=None, round_s=MAP_SCAN_RO
     _discovery_lock on its own, so the strip watchdog still gets its turns in between."""
     found = []
     t0 = last_new = time.monotonic()
+    rnd = 0
     while not stop.is_set():
-        got = discover_govee(timeout=round_s, hint_ips=hint_ips, none_on_skip=True,
-                             rearm_on_new=False)
+        # Ask by name every light this process has ever heard (a sweep or the health monitor
+        # put it in _last_scan_devices) that this search hasn't found yet.
+        hints = [ip for ip in dict.fromkeys(list(hint_ips or ()) + list(_last_scan_devices))
+                 if ip not in found]
+        got = discover_govee(timeout=round_s, hint_ips=hints, none_on_skip=True,
+                             rearm_on_new=False,
+                             bridge_sweep=(rnd % MAP_BRIDGE_SWEEP_EVERY == 0))
+        rnd += 1
         # Replies read by the other callers sharing port 4002 count too. Measured 2026-09-25 on a
         # venue's bridged wifi: replies took 0.5-2.5s, so most landed in the strip watchdog's or
         # health monitor's listen, and a 20s search found ~5 of 22 lights.
