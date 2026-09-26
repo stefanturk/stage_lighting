@@ -5132,6 +5132,10 @@ class GoveeDriver:
 _discovery_lock = threading.Lock()
 _last_scan_devices: dict = {}  # {ip: sku} populated by each discover_govee call
 _last_scan_ids: dict = {}      # {ip: govee_device_id} stable hardware ID, survives IP drift
+# {ip: monotonic time} of the last accepted reply, from ANY discover_govee call. All calls share
+# port 4002, so a slow light's reply to Map's probe is often read by the strip watchdog's or the
+# health monitor's call instead. discover_govee_until counts those too. See its comment.
+_last_heard_t: dict = {}
 _engine_ref = [None]           # set by main() once the engine exists; lets discover_govee reach it
 
 def _rearm_all_strips(reason):
@@ -7450,6 +7454,7 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
                         pass  # filtered out by whitelist
                     else:
                         found.append(ip)
+                        _last_heard_t[ip] = _probe_rx
                         if on_found:
                             on_found(len(found))
             except socket.timeout:
@@ -7502,6 +7507,12 @@ MAP_SCAN_QUIET_S = 20.0
 MAP_SCAN_MAX_S = 90.0
 
 
+def _count_bridged(ips):
+    """How many of `ips` sit under settings.bridge_prefixes (reached over the bridge)."""
+    prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+    return sum(1 for ip in ips if any(ip.startswith(p) for p in prefixes))
+
+
 def discover_govee_until(stop, hint_ips=None, on_found=None, round_s=MAP_SCAN_ROUND_S,
                          quiet_s=MAP_SCAN_QUIET_S, max_s=MAP_SCAN_MAX_S):
     """Repeat full discover_govee() rounds and keep the union, in first-heard order. Ends when
@@ -7513,12 +7524,16 @@ def discover_govee_until(stop, hint_ips=None, on_found=None, round_s=MAP_SCAN_RO
     while not stop.is_set():
         got = discover_govee(timeout=round_s, hint_ips=hint_ips, none_on_skip=True,
                              rearm_on_new=False)
-        for ip in got or ():
+        # Replies read by the other callers sharing port 4002 count too. Measured 2026-09-25 on a
+        # venue's bridged wifi: replies took 0.5-2.5s, so most landed in the strip watchdog's or
+        # health monitor's listen, and a 20s search found ~5 of 22 lights.
+        heard = sorted((t, ip) for ip, t in list(_last_heard_t.items()) if t >= t0)
+        for ip in list(got or ()) + [ip for _, ip in heard]:
             if ip not in found:
                 found.append(ip)
                 last_new = time.monotonic()
                 if on_found:
-                    on_found(len(found))
+                    on_found(found)
         now = time.monotonic()
         if now - t0 >= max_s or now - last_new >= quiet_s:
             break
@@ -9755,6 +9770,7 @@ class SceneEngine:
         self._mapping_scanning = False
         self._mapping_error = None     # "no_lights" or None
         self._mapping_found_count = 0  # live count during scan
+        self._mapping_found_bridge = 0  # how many of those came over the bridge
         # The scan runs until Done, quiet, or its cap (discover_govee_until). Cancel and Simulate
         # set the event too, and bump the gen so a scan they abandoned cannot publish its result.
         self._mapping_scan_stop = threading.Event()
@@ -20963,6 +20979,7 @@ class SceneEngine:
         self._mapping_seg_excluded_idx = {}
         self._mapping_current_seg = 1
         self._mapping_found_count = 0
+        self._mapping_found_bridge = 0
         self._mapping_lan_off_entries = []
         print("[Map] Starting calibration — scanning...")
 
@@ -20970,10 +20987,12 @@ class SceneEngine:
 
         def _do_start():
             self._mapping_found_count = 0
+            self._mapping_found_bridge = 0
             _ensure_bridge_prefixes_detected()
-            def _on_found(count):
+            def _on_found(found):
                 if gen == self._mapping_scan_gen:
-                    self._mapping_found_count = count
+                    self._mapping_found_count = len(found)
+                    self._mapping_found_bridge = _count_bridged(found)
             discovered = discover_govee_until(self._mapping_scan_stop,
                                               hint_ips=[ip for ip in self.light_map if ip is not None],
                                               on_found=_on_found)
@@ -21560,6 +21579,7 @@ class SceneEngine:
         self._mapping_awaiting_depopulate = False
         self._mapping_seg_depopulate = False
         self._mapping_found_count = 0
+        self._mapping_found_bridge = 0
         self._mapping_ips = []
         self._mapping_seg_cells = {}
         self._mapping_seg_holes = {}
@@ -21791,15 +21811,17 @@ class SceneEngine:
         self._mapping_seg_excluded_idx = {}
         self._mapping_current_seg = 1
         self._mapping_found_count = 0
+        self._mapping_found_bridge = 0
         self._mapping_lan_off_entries = []
 
         gen = self._new_mapping_scan()
 
         def _do_rescan():
             _ensure_bridge_prefixes_detected()
-            def _on_found(count):
+            def _on_found(found):
                 if gen == self._mapping_scan_gen:
-                    self._mapping_found_count = count
+                    self._mapping_found_count = len(found)
+                    self._mapping_found_bridge = _count_bridged(found)
             discovered = discover_govee_until(self._mapping_scan_stop,
                                               hint_ips=[ip for ip in self._mapping_old_map if ip is not None],
                                               on_found=_on_found)
@@ -22395,6 +22417,7 @@ class SceneEngine:
         self._mapping_active = False
         self._mapping_grid_configured = False
         self._mapping_found_count = 0
+        self._mapping_found_bridge = 0
         self._mapping_ips = []
         self._mapping_excluded_disc = set()
         self._mapping_awaiting_depopulate = False
@@ -22867,6 +22890,7 @@ class SceneEngine:
         self._mapping_grid_size = 0
         self._mapping_disabled_positions = set()
         self._mapping_found_count = 0
+        self._mapping_found_bridge = 0
         self._mapping_ips = []
 
         disabled = set(disabled_positions)
@@ -23433,6 +23457,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # shouldn't count as "missing" or need explaining (see
                         # _mapping_excluded_disc / dont_use_current_light).
                         "found_count": engine._mapping_found_count - len(engine._mapping_excluded_disc),
+                        "found_bridge": engine._mapping_found_bridge,
                         # Cells the found devices need (per-segment strips count each segment).
                         # The grid panel's minimum/default/auto-disable math runs on THIS.
                         "cells_needed": engine._mapping_cells_needed(),

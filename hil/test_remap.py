@@ -445,12 +445,20 @@ try:
     # A slow light turning up on round 3 is kept, in first-heard order, with a live count.
     _script = [["a"], None, ["b", "a"], []]
     counts = []
-    got = sl.discover_govee_until(sl.threading.Event(), on_found=counts.append,
+    got = sl.discover_govee_until(sl.threading.Event(), on_found=lambda f: counts.append(len(f)),
                                   round_s=0, quiet_s=0.05, max_s=5)
     check("keeps lights found on later rounds", got == ["a", "b"], "got=%s" % got)
     check("live count goes 1, 2", counts == [1, 2], "counts=%s" % counts)
     check("later rounds never re-arm every strip",
           all(r.get("rearm_on_new") is False for r in _rounds), "")
+    # A reply read by another caller sharing port 4002 (strip watchdog, health monitor) counts.
+    _rounds[:] = []; _script = [[], []]
+    sl._last_heard_t["late"] = sl.time.monotonic() + 1     # heard after this search began
+    sl._last_heard_t["stale"] = 0.0                         # heard long before it
+    got = sl.discover_govee_until(sl.threading.Event(), round_s=0, quiet_s=0.05, max_s=5)
+    check("a reply another caller read still counts", "late" in got and "stale" not in got,
+          "got=%s" % got)
+    sl._last_heard_t.clear()
     # Done: a set stop event ends it before another round.
     _rounds[:] = []; _script = []
     ev = sl.threading.Event(); ev.set()
