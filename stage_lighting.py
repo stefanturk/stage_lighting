@@ -7300,7 +7300,7 @@ def bridge_verdict(router, rtts, sent):
 
 
 def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
-                   none_on_skip=False):
+                   none_on_skip=False, rearm_on_new=True):
     """Discover Govee bulbs on the travel router LAN via UDP scan. Returns list of IPs.
     hint_ips: previously known IPs to unicast in addition to the broadcast/ARP scan.
     on_found: optional callback(count) called each time a new bulb is found.
@@ -7479,7 +7479,9 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
     # just paired via the Govee app", the event that appears to silently knock every OTHER strip
     # out of streaming mode. Skip the very first scan of a fresh process (ips_before_scan empty)
     # so a normal startup never triggers a pointless rearm of not-yet-armed strips.
-    if broadcast and ips_before_scan:
+    # rearm_on_new=False from discover_govee_until: its later rounds keep turning up slow lights
+    # for the first time, and each one would otherwise re-arm every strip mid-show.
+    if broadcast and ips_before_scan and rearm_on_new:
         new_ips = [ip for ip in found if ip not in ips_before_scan]
         if new_ips:
             try:
@@ -7488,6 +7490,39 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
                 pass
     return found
 
+
+
+# Map's search keeps asking until the operator taps Done, or until nothing new has answered for
+# MAP_SCAN_QUIET_S. It used to be one 3s listen. Measured on a venue's wifi 2026-09-25 (22 Govee
+# lights, reached over the bridge): replies took 100-550ms, and six of the lights answered only
+# 27-45% of direct probes, so one 3s listen caught a different 11-24 of them every time. Asking
+# every round for 20s leaves a light that answers 27% of the time about a 1% chance of being missed.
+MAP_SCAN_ROUND_S = 1.5
+MAP_SCAN_QUIET_S = 20.0
+MAP_SCAN_MAX_S = 90.0
+
+
+def discover_govee_until(stop, hint_ips=None, on_found=None, round_s=MAP_SCAN_ROUND_S,
+                         quiet_s=MAP_SCAN_QUIET_S, max_s=MAP_SCAN_MAX_S):
+    """Repeat full discover_govee() rounds and keep the union, in first-heard order. Ends when
+    `stop` (a threading.Event) is set, when quiet_s passes with no new light (counted from the
+    start too, so an empty network gives up), or at max_s. Each round takes and releases
+    _discovery_lock on its own, so the strip watchdog still gets its turns in between."""
+    found = []
+    t0 = last_new = time.monotonic()
+    while not stop.is_set():
+        got = discover_govee(timeout=round_s, hint_ips=hint_ips, none_on_skip=True,
+                             rearm_on_new=False)
+        for ip in got or ():
+            if ip not in found:
+                found.append(ip)
+                last_new = time.monotonic()
+                if on_found:
+                    on_found(len(found))
+        now = time.monotonic()
+        if now - t0 >= max_s or now - last_new >= quiet_s:
+            break
+    return found
 
 # ── Self-supervision & crash instrumentation ───────────────────────────────────
 # A dead lighting server means host.local returns 502 mid-show. Two safeguards:
@@ -9720,6 +9755,10 @@ class SceneEngine:
         self._mapping_scanning = False
         self._mapping_error = None     # "no_lights" or None
         self._mapping_found_count = 0  # live count during scan
+        # The scan runs until Done, quiet, or its cap (discover_govee_until). Cancel and Simulate
+        # set the event too, and bump the gen so a scan they abandoned cannot publish its result.
+        self._mapping_scan_stop = threading.Event()
+        self._mapping_scan_gen = 0
         self._mapping_lan_off_entries = []  # [{"ip","mac"}] on Wi-Fi w/ LAN Control off (last scan)
         self._mapping_ips = []         # IPs discovered at mapping start
         self._mapping_current = 0      # discovery index currently being assigned
@@ -20927,14 +20966,19 @@ class SceneEngine:
         self._mapping_lan_off_entries = []
         print("[Map] Starting calibration — scanning...")
 
+        gen = self._new_mapping_scan()
+
         def _do_start():
             self._mapping_found_count = 0
             _ensure_bridge_prefixes_detected()
             def _on_found(count):
-                self._mapping_found_count = count
-            discovered = discover_govee(timeout=3.0,
-                                        hint_ips=[ip for ip in self.light_map if ip is not None],
-                                        on_found=_on_found)
+                if gen == self._mapping_scan_gen:
+                    self._mapping_found_count = count
+            discovered = discover_govee_until(self._mapping_scan_stop,
+                                              hint_ips=[ip for ip in self.light_map if ip is not None],
+                                              on_found=_on_found)
+            if gen != self._mapping_scan_gen:
+                return      # cancelled mid-scan; this result belongs to nobody
             self._mapping_scanning = False
             self._mapping_lan_off_entries = govee_lan_off(discovered)
             if not discovered:
@@ -21504,6 +21548,7 @@ class SceneEngine:
         was_remapping = self._remap_active
         self._clear_remap()
         touched = self._mapping_touched_lights or was_remapping
+        self._abandon_mapping_scan()
         self._stop_mapping_loop()
         self._mapping_active = False
         self._mapping_scanning = False
@@ -21582,7 +21627,12 @@ class SceneEngine:
         lights plus any newly-found ones. Everything after this method returns is shipping mapping
         code: set_scene("off"), the identify chase/comet, the overlay, assign/Retry/Flip/Skip/Undo,
         _finish_mapping, and the Pulse-on-red ending."""
-        if not self._remap_active or self._remap_phase != "pick" or self._mapping_scanning:
+        if not self._remap_active or self._remap_phase != "pick":
+            return
+        if self._mapping_scanning:
+            # While the search runs this button reads "Done searching" (ui/index.html): end the
+            # search, keep its lights, and let the next tap place them.
+            self.finish_mapping_scan()
             return
         pulled = sorted(self._remap_selected)
         queue = [self.light_map[i] for i in pulled] + self._remap_new_ips()
@@ -21702,6 +21752,22 @@ class SceneEngine:
         self._remap_prev_scene = None
         self._remap_prev_color = None
 
+    def _new_mapping_scan(self):
+        """Start a fresh scan generation. Returns its gen for the scan thread to check."""
+        self._mapping_scan_stop.set()           # any older scan: stop at its next round
+        self._mapping_scan_gen += 1
+        self._mapping_scan_stop = threading.Event()
+        return self._mapping_scan_gen
+
+    def _abandon_mapping_scan(self):
+        """Stop a running scan AND discard what it finds (Cancel, Simulate)."""
+        self._mapping_scan_stop.set()
+        self._mapping_scan_gen += 1
+
+    def finish_mapping_scan(self):
+        """The Done button: stop searching and keep every light found so far."""
+        self._mapping_scan_stop.set()
+
     def rescan_mapping(self):
         """Re-run light discovery while staying in mapping mode."""
         if self._mapping_scanning:
@@ -21727,13 +21793,18 @@ class SceneEngine:
         self._mapping_found_count = 0
         self._mapping_lan_off_entries = []
 
+        gen = self._new_mapping_scan()
+
         def _do_rescan():
             _ensure_bridge_prefixes_detected()
             def _on_found(count):
-                self._mapping_found_count = count
-            discovered = discover_govee(timeout=3.0,
-                                        hint_ips=[ip for ip in self._mapping_old_map if ip is not None],
-                                        on_found=_on_found)
+                if gen == self._mapping_scan_gen:
+                    self._mapping_found_count = count
+            discovered = discover_govee_until(self._mapping_scan_stop,
+                                              hint_ips=[ip for ip in self._mapping_old_map if ip is not None],
+                                              on_found=_on_found)
+            if gen != self._mapping_scan_gen:
+                return      # cancelled mid-scan; this result belongs to nobody
             self._mapping_scanning = False
             self._mapping_lan_off_entries = govee_lan_off(discovered)
             if not discovered:
@@ -22787,6 +22858,7 @@ class SceneEngine:
 
     def simulate_mapping(self, grid_size, disabled_positions):
         """Set up a virtual stage grid with no real lights — session only, not saved."""
+        self._abandon_mapping_scan()
         self._stop_mapping_loop()
         self._mapping_scanning = False
         self._mapping_active = False
@@ -24021,6 +24093,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({"ok": True})
             elif self.path == "/mapping/rescan":
                 engine.rescan_mapping()
+                self._json({"ok": True})
+            elif self.path == "/mapping/scan_done":
+                engine.finish_mapping_scan()
                 self._json({"ok": True})
             elif self.path == "/mapping/grid":
                 length = int(self.headers.get("Content-Length", 0))

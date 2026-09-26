@@ -2250,6 +2250,9 @@
          BPM Detect and Mic Light left this row 2026-09-19 for their own Audio page -- neither
          has anything to do with mapping lights, and this row had grown to ten buttons. -->
     <div class="mapping-footer">
+      <!-- The search keeps going until Done, or until nothing new has turned up for 20s (the
+           server's MAP_SCAN_QUIET_S). Slow venue wifi can take that long to answer at all. -->
+      <button id="mapping-scan-done-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingScanDone()">Done</button>
       <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
       <!-- Remap hands this session's scan straight to the pick screen, so there is no second
            wait. Hidden once the identify chase has started: the server refuses to cut into a Map
@@ -4943,15 +4946,18 @@
     // Strip controls only make sense on the assign step for a multi-zone device; hide by default.
     document.getElementById('strip-controls').classList.add('hidden');
 
+    document.getElementById('mapping-scan-done-btn').classList.add('hidden');
     if (mapping.scanning) {
       const fc = mapping.found_count || 0;
       document.getElementById('mapping-instruction').textContent = 'Scanning for lights…';
       document.getElementById('mapping-stage-area').innerHTML = '';
       document.getElementById('grid-config-panel').classList.add('hidden');
       document.getElementById('mapping-progress').textContent =
-        fc === 0 ? 'looking…' : `${fc} light${fc === 1 ? '' : 's'} found so far`;
+        (fc === 0 ? 'looking…' : `${fc} light${fc === 1 ? '' : 's'} found so far`)
+        + ' · still looking, tap Done when they are all in';
       document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.add('hidden');
+      document.getElementById('mapping-scan-done-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
       return;
     }
@@ -5186,8 +5192,14 @@
       : '';
 
     const btn = document.getElementById('remap-place-btn');
-    btn.textContent = queued ? `Place ${queued} light${queued === 1 ? '' : 's'}` : 'Place';
-    btn.disabled = queued === 0;
+    if (remap.scanning) {
+      // The server refuses Place until the search ends, which can now take 20s+ on slow wifi.
+      btn.textContent = 'Done searching';
+      btn.disabled = false;
+    } else {
+      btn.textContent = queued ? `Place ${queued} light${queued === 1 ? '' : 's'}` : 'Place';
+      btn.disabled = queued === 0;
+    }
 
     const key = `${sel.join(',')}/${map.map((x) => (x ? 1 : 0)).join('')}`;
     if (key === _lastRemapRenderKey) return;
@@ -5269,6 +5281,12 @@
   // Reverse the strip's traveling-light direction (which physical end is segment 1).
   function mappingFlip() {
     fetch('/mapping/flip', { method: 'POST' }).catch(() => {});
+  }
+
+  function mappingScanDone() {
+    // Stops the search and keeps what it found; the server ends within one 1.5s round.
+    document.getElementById('mapping-scan-done-btn').classList.add('hidden');
+    fetch('/mapping/scan_done', { method: 'POST' }).catch(() => {});
   }
 
   function mappingRescan() {

@@ -82,6 +82,8 @@ class _Eng(object):
     skip_current_light = sl.SceneEngine.skip_current_light
     undo_mapping = sl.SceneEngine.undo_mapping
     cancel_mapping = sl.SceneEngine.cancel_mapping
+    finish_mapping_scan = sl.SceneEngine.finish_mapping_scan
+    _abandon_mapping_scan = sl.SceneEngine._abandon_mapping_scan
     _finish_mapping = sl.SceneEngine._finish_mapping
 
     def __init__(self, light_map, scan=None, strips=(), strip_dir=None, strip_ips=("s1", "s4")):
@@ -92,6 +94,8 @@ class _Eng(object):
         self._mapping_scanning = False
         self._mapping_error = None
         self._mapping_found_count = 0
+        self._mapping_scan_stop = sl.threading.Event()
+        self._mapping_scan_gen = 0
         self._mapping_lan_off_entries = []
         self._mapping_touched_lights = False
         self._mapping_awaiting_depopulate = False
@@ -417,6 +421,48 @@ check("a second remap opens normally", e._remap_active and e._remap_phase == "pi
 e.toggle_remap_position(0)
 check("and its picks register", e._remap_selected == {0},
       "selected=%s" % sorted(e._remap_selected))
+
+print("\n=== Place while the search is still running ===")
+# The search now runs until Done (20s+ on slow venue wifi). Place used to be silently refused
+# mid-search; it now reads "Done searching" and ends the search, keeping what it found.
+e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
+e.start_remap()
+e.toggle_remap_position(1)
+e._mapping_scanning = True
+e.place_remap()
+check("Place mid-search ends the search", e._mapping_scan_stop.is_set(), "")
+check("and places nothing yet", e._remap_phase == "pick" and e.frames_sent == 0,
+      "phase=%s frames=%d" % (e._remap_phase, e.frames_sent))
+
+print("\n=== discover_govee_until: when the search ends ===")
+_real_dg = sl.discover_govee
+_rounds = []
+def _fake_dg(**kw):
+    _rounds.append(kw)
+    return _script[len(_rounds) - 1] if len(_rounds) <= len(_script) else []
+sl.discover_govee = lambda timeout=3.0, **kw: _fake_dg(**kw)
+try:
+    # A slow light turning up on round 3 is kept, in first-heard order, with a live count.
+    _script = [["a"], None, ["b", "a"], []]
+    counts = []
+    got = sl.discover_govee_until(sl.threading.Event(), on_found=counts.append,
+                                  round_s=0, quiet_s=0.05, max_s=5)
+    check("keeps lights found on later rounds", got == ["a", "b"], "got=%s" % got)
+    check("live count goes 1, 2", counts == [1, 2], "counts=%s" % counts)
+    check("later rounds never re-arm every strip",
+          all(r.get("rearm_on_new") is False for r in _rounds), "")
+    # Done: a set stop event ends it before another round.
+    _rounds[:] = []; _script = []
+    ev = sl.threading.Event(); ev.set()
+    got = sl.discover_govee_until(ev, round_s=0, quiet_s=60, max_s=60)
+    check("Done stops it at once", got == [] and _rounds == [], "rounds=%d" % len(_rounds))
+    # An empty network gives up after quiet_s instead of running to the cap.
+    _rounds[:] = []
+    t = sl.time.monotonic()
+    sl.discover_govee_until(sl.threading.Event(), round_s=0, quiet_s=0.1, max_s=30)
+    check("an empty network gives up after the quiet time", sl.time.monotonic() - t < 2, "")
+finally:
+    sl.discover_govee = _real_dg
 
 print("\n=== the real settings.json was never touched ===")
 _after = _REAL_SETTINGS.read_bytes() if _REAL_SETTINGS.exists() else None
