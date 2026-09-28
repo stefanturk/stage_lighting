@@ -6530,6 +6530,11 @@
   // What the viewer has opened: one tile's history, one TONIGHT filter, one moment on the
   // timeline (seconds since server start). All three survive the 2s re-render.
   let _healthTile = null, _healthFilter = null, _healthSel = null, _healthWired = false;
+  // Earlier power-ons, from /metrics?past=1 (the server keeps 48h of on-time on its SD card),
+  // fetched once per open. The charts join them edge to edge with this power-on: time along
+  // the bottom is ON-time, and the off periods are squeezed out. _healthView holds the joined
+  // times/events/taps; every chart time below is in that on-time, not server seconds.
+  let _healthPast = [], _healthView = null, _healthSeriesCache = {};
 
   const HEALTH_RANGES = [[600, '10m'], [3600, '1h'], [0, 'all']];
   const HEALTH_SEL_S = 60;          // the detail window is this far either side of the tap
@@ -6570,7 +6575,8 @@
     document.getElementById('health-modal').classList.remove('hidden');
     if (!document.getElementById('health-range').childNodes.length) _healthBuildRange();
     if (!_healthWired) _healthWire();
-    _healthSince = 0; _healthData = null;
+    _healthSince = 0; _healthData = null; _healthPast = [];
+    _healthLoadPast();
     // The stage map is behind a full-screen overlay, so its 30Hz refresh is buying nothing.
     // Backing off while the panel is open keeps the observer from dominating what it observes.
     // The panel's own numbers are unaffected either way — they come from the server's 1Hz
@@ -6690,6 +6696,7 @@
       // stitching it onto the old one would draw the new night on the old clock. Start clean.
       if (_healthData && d.uptime_s + 5 < _healthData.uptime_s) {
         _healthSince = 0; _healthData = null;
+        _healthLoadPast();             // the night that just ended is a past power-on now
         return _healthFetch();
       }
       if (!_healthData || _healthSince === 0) {
@@ -6715,24 +6722,74 @@
         _healthData.now_rel = d.now_rel; _healthData.uptime_s = d.uptime_s;
       }
       _healthSince = d.next;
+      _healthBuildView();
       _healthRender();
     } catch (e) { /* transient — the poll loop retries in 2s */ }
   }
 
-  function _healthSeries(key) { return (_healthData && _healthData.series[key]) || []; }
-
-  // Absolute time (seconds since server start) of sample i — read from the parallel time
-  // array, never derived from the index (see _healthFetch: spacing isn't uniform once a
-  // decimated first payload has deltas appended to it).
-  function _healthT(i) {
-    return (_healthTimes && i < _healthTimes.length) ? _healthTimes[i] : _healthData.now_rel;
+  async function _healthLoadPast() {
+    try {
+      const r = await fetch('/metrics?past=1');
+      _healthPast = (await r.json()).sessions || [];
+    } catch (e) { _healthPast = []; }
+    if (_healthData) { _healthBuildView(); _healthRender(); }
   }
 
-  // "all" means since the program started, not since the oldest sample the ring still holds:
-  // events (BOOT among them) are stamped from 0, and a window that began at the first sample
-  // pushed them off the left edge.
+  // Join the past power-ons and this one on one on-time axis. Each segment keeps where it
+  // starts on that axis (off) and the real clock time it started (t0), so a chart time can be
+  // turned back into a clock time. Series are joined lazily, per key (see _healthSeries).
+  function _healthBuildView() {
+    const v = { t: [], events: [], taps: [], segs: [], starts: new Set() };
+    let off = 0;
+    const shift = (list, from, o) => (list || []).map(e => [o + e[0] - from].concat(e.slice(1)));
+    _healthPast.forEach(p => {
+      const first = p.series[Object.keys(p.series)[0]] || [], step = p.sample_s * p.stride;
+      v.starts.add(v.t.length);
+      v.segs.push({ off: off, t0: p.t0_wall + p.start_s, n: first.length, past: p });
+      for (let i = 0; i < first.length; i++) v.t.push(off + i * step);
+      v.events = v.events.concat(shift(p.events, p.start_s, off));
+      v.taps = v.taps.concat(shift(p.taps, p.start_s, off));
+      off += p.dur_s - p.start_s;
+    });
+    v.starts.add(v.t.length);
+    v.segs.push({ off: off, t0: _healthData.t0_wall, n: _healthTimes.length, past: null });
+    for (let i = 0; i < _healthTimes.length; i++) v.t.push(off + _healthTimes[i]);
+    v.events = v.events.concat(shift(_healthData.events, 0, off));
+    v.taps = v.taps.concat(shift(_healthData.taps, 0, off));
+    v.cur = off;
+    v.now = off + _healthData.now_rel;
+    _healthView = v;
+    _healthSeriesCache = {};
+  }
+
+  function _healthSeries(key) {
+    if (!_healthView) return [];
+    if (_healthSeriesCache[key]) return _healthSeriesCache[key];
+    let out = [];
+    _healthView.segs.forEach(g => {
+      const a = g.past ? (g.past.series[key] || []) : ((_healthData.series || {})[key] || []);
+      // A past power-on that never recorded this series pads with "not available" (-1), so
+      // indices keep lining up with _healthView.t.
+      out = out.concat(a.length === g.n ? a : a.slice(0, g.n).concat(new Array(Math.max(0, g.n - a.length)).fill(-1)));
+    });
+    return (_healthSeriesCache[key] = out);
+  }
+
+  // Chart time (on-time) of sample i — read from the joined time array, never derived from
+  // the index (see _healthFetch: spacing isn't uniform once a decimated first payload has
+  // deltas appended to it, and it changes again at every join).
+  function _healthT(i) {
+    return (_healthView && i < _healthView.t.length) ? _healthView.t[i] : _healthView.now;
+  }
+
+  // The on-time where each earlier power-on ended and the next began: drawn as dividers.
+  function _healthJoins() {
+    return _healthView ? _healthView.segs.slice(1).map(g => g.off) : [];
+  }
+
+  // "all" means everything kept (48h of on-time), from the first kept power-on's start.
   function _healthWindow() {
-    const t1 = _healthData.now_rel;
+    const t1 = _healthView.now;
     return [_healthRange ? Math.max(0, t1 - _healthRange) : 0, t1];
   }
 
@@ -6742,8 +6799,12 @@
     if (s < 3600) return Math.floor(s / 60) + 'm' + (s < 600 && s % 60 ? ' ' + (s % 60) + 's' : '');
     return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
   }
-  function _fmtClock(tRel) {
-    const d = new Date((_healthData.t0_wall + tRel) * 1000);
+  // Chart time (on-time) to a real clock time, through the power-on it falls in.
+  function _fmtClock(u) {
+    const segs = (_healthView && _healthView.segs) || [];
+    let g = segs.length ? segs[0] : { off: 0, t0: _healthData.t0_wall };
+    segs.forEach(x => { if (x.off <= u) g = x; });
+    const d = new Date((g.t0 + u - g.off) * 1000);
     return d.toTimeString().slice(0, 8);
   }
   function _hEsc(t) {
@@ -6791,7 +6852,7 @@
   }
 
   function _last(key, dflt) {
-    const a = _healthSeries(key);
+    const a = (_healthData && _healthData.series[key]) || [];
     return a.length ? a[a.length - 1] : (dflt === undefined ? 0 : dflt);
   }
 
@@ -6896,6 +6957,19 @@
       '<div class="t-sub">' + _hEsc(t.sub || ' ') + '</div></div>').join('');
   }
 
+  // A dashed grey line where one power-on ends and the next begins (the off time between them
+  // is squeezed out of the chart).
+  function _healthJoinLines(t0, span, L, W, top, bot) {
+    let s = '';
+    _healthJoins().forEach(u => {
+      if (u <= t0) return;
+      const px = (L + ((u - t0) / span) * (W - L)).toFixed(1);
+      s += '<line x1="' + px + '" y1="' + top + '" x2="' + px + '" y2="' + bot +
+           '" stroke="#555" stroke-width="1" stroke-dasharray="3 3"/>';
+    });
+    return s;
+  }
+
   // Axis text: small and grey on purpose — context for the marks, never competing with them.
   const HEALTH_AXIS = 'font-size="9" fill="#666"';
 
@@ -6938,7 +7012,7 @@
       if (a[i] > 0) min = Math.min(min, a[i]);
     }
     // Tap dots, in the window. They count toward the axis range so none land off the chart.
-    const dots = t.dots ? ((_healthData && _healthData[t.dots]) || []).filter(p => p[0] >= t0) : [];
+    const dots = t.dots ? ((_healthView && _healthView[t.dots]) || []).filter(p => p[0] >= t0) : [];
     const hi = max;   // the caption's "highest" is the line's, not a tap's
     dots.forEach(p => { max = Math.max(max, p[1]); min = Math.min(min, p[1]); });
     // `fit`: the axis hugs the data instead of starting at 0. A tempo drifting from 124 to 128
@@ -6960,14 +7034,21 @@
       s += '<text x="' + (L - 4) + '" y="' + (+yy + 3) + '" ' + HEALTH_AXIS +
            ' text-anchor="end">' + _healthAxisNum(v) + unit + '</text>';
     });
+    s += _healthJoinLines(t0, span, L, W, TOP, BOT);
+    // One polyline per power-on: a line must never join across a time the rig was off.
     let pts = '';
+    const line = () => {
+      if (pts) s += '<polyline points="' + pts + '" fill="none" stroke="' +
+                    (HEALTH_COLOR[t.dot] || '#888') + '" stroke-width="1.5"/>';
+      pts = '';
+    };
     for (let i = 0; i < a.length; i++) {
+      if (_healthView.starts.has(i)) line();
       const tt = _healthT(i);
       if (tt < t0) continue;
       pts += (L + ((tt - t0) / span) * (W - L)).toFixed(1) + ',' + y(a[i]).toFixed(1) + ' ';
     }
-    if (pts) s += '<polyline points="' + pts + '" fill="none" stroke="' +
-                  (HEALTH_COLOR[t.dot] || '#888') + '" stroke-width="1.5"/>';
+    line();
     dots.forEach(p => {
       s += '<circle cx="' + (L + ((p[0] - t0) / span) * (W - L)).toFixed(1) + '" cy="' +
            y(p[1]).toFixed(1) + '" r="2.5" fill="' + HEALTH_COLOR.info + '"/>';
@@ -7000,7 +7081,7 @@
 
   // The events this panel shows, oldest first, narrowed by the TONIGHT filter if one is on.
   function _healthEvents() {
-    return (_healthData.events || []).filter(e => {
+    return ((_healthView && _healthView.events) || []).filter(e => {
       const k = HEALTH_KINDS[e[1]];
       // AUDIO-LAG carries two different lines: "behind the room, dropped …" is real lag; the
       // "granule …" one is the capture loop calibrating itself on EVERY open, i.e. every boot.
@@ -7054,6 +7135,8 @@
       s += '<rect x="' + bx.toFixed(1) + '" y="0" width="' + w.toFixed(1) + '" height="' + MARKS +
            '" fill="#fff" fill-opacity="0.10" stroke="#888" stroke-width="1"/>';
     }
+
+    s += _healthJoinLines(t0, span, L, W, 0, MARKS);
 
     // Marks. Anything within 3px of another collapses to one mark with a count, so a burst
     // reads as a burst instead of a picket fence; the worst colour in the bucket wins.
@@ -7143,7 +7226,7 @@
       (p.name ? _hEsc(p.name) + ' (Light ' + p.light + ')' : 'Light ' + p.light) + '</span>' +
       '<span class="p-ip">' + _hEsc(p.ip) + '</span><span>' +
       p.drops + ' drop' + (p.drops === 1 ? '' : 's') + ' · ' + _fmtDur(p.down_s) + ' down' +
-      ' · last ' + _fmtClock(p.last_t).slice(0, 5) + ' · ' + _hEsc(p.cause) +
+      ' · last ' + _fmtClock(_healthView.cur + p.last_t).slice(0, 5) + ' · ' + _hEsc(p.cause) +
       (p.down_now ? ' · <span class="p-now">DOWN NOW</span>' : '') + '</span></div>').join('');
   }
 

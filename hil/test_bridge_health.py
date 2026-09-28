@@ -317,7 +317,8 @@ def part_layout():
     def doctor(route):
         r = route.fetch()
         d = r.json()
-        d["health"]["bridge"] = BRIDGES[cur[0]]
+        if "health" in d:                  # not /metrics?past=1, which has no health block
+            d["health"]["bridge"] = BRIDGES[cur[0]]
         route.fulfill(status=200, content_type="application/json", body=json.dumps(d))
 
     with sync_playwright() as p:

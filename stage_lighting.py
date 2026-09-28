@@ -6618,6 +6618,249 @@ def _metrics_sampler(engine):
             pass
 
 
+# ── History that survives a power-off (2026-09-28) ─────────────────────────────────────────
+# The ring above lives in RAM, so a power cut used to wipe the Health panel. This keeps what the
+# panel SHOWS -- its tile series, the timeline events and the TAP dots -- on the SD card, for the
+# last HIST_KEEP_S of ON-time across however many power-ons that took.
+#
+# One folder per power-on under telemetry/, named by its start (ms since the epoch):
+#   meta.json    t0_wall, sample_s, the series names in record order
+#   samples.f32  append-only; one record per ring sample, len(series) native float32s. The grid
+#                is the ring's (t = i * sample_s), so a record needs no timestamp.
+#   events.jsonl, taps.jsonl   append-only, the ring entries as written
+# A thread appends what is new every HIST_FLUSH_S and fsyncs, so a power cut loses at most that
+# much; a restart (deploy, Restart button, systemd stop) flushes first and loses nothing.
+# _tm_event still never touches the disk -- the writer copies from the rings on its own thread.
+HIST_SERIES = ("audio_backlog_s", "probe_miss_pct", "proc_cpu_pct", "flush_hz",
+               "bridge_rtt_ms", "bpm")
+HIST_KEEP_S = 48 * 3600
+HIST_FLUSH_S = 60.0
+HIST_DIR = Path(__file__).parent / "telemetry"
+_HIST = {"root": None, "dir": None, "seq": 0, "ev_last": None, "tap_last": None,
+         "err": None, "past_key": None, "past": None}
+_HIST_LOCK = threading.Lock()
+
+
+def _hist_sessions(root):
+    """[(start_ms, path)] of every saved power-on under root, oldest first."""
+    out = []
+    try:
+        for d in root.iterdir():
+            if d.is_dir() and d.name.isdigit():
+                out.append((int(d.name), d))
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def _hist_meta(d):
+    try:
+        m = json.loads((d / "meta.json").read_text())
+        if m.get("series") and m.get("sample_s"):
+            return m
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _hist_len(d, meta):
+    """Whole records in samples.f32. A power cut can leave a torn last record; it is ignored."""
+    try:
+        return (d / "samples.f32").stat().st_size // (4 * len(meta["series"]))
+    except OSError:
+        return 0
+
+
+def _hist_prune(root, keep_s=HIST_KEEP_S):
+    """Delete whole power-ons that lie entirely beyond keep_s of on-time, newest counted first.
+    A folder with no readable meta.json (a power cut in its first instant) goes too."""
+    on = 0.0
+    for _ms, d in reversed(_hist_sessions(root)):
+        m = _hist_meta(d)
+        if m is None or on >= keep_s:
+            shutil.rmtree(d, ignore_errors=True)
+            continue
+        on += _hist_len(d, m) * float(m["sample_s"])
+
+
+def _hist_new_entries(ring, key):
+    """Entries of `ring` (a deque of lists, time-ordered) not yet written, found by identity.
+    If the last written one has been evicted, anything newer than its time."""
+    items = list(ring)
+    last = _HIST[key]
+    if last is None:
+        return items
+    for i in range(len(items) - 1, -1, -1):
+        if items[i] is last:
+            return items[i + 1:]
+    return [e for e in items if e[0] > last[0]]
+
+
+def _history_flush():
+    """Append everything new to the current power-on's files. Never raises."""
+    d = _HIST["dir"]
+    if d is None or _TM is None:
+        return
+    with _HIST_LOCK:
+        try:
+            with _TM._lock:
+                seq, n = _TM.seq, _TM.n
+                first = max(_HIST["seq"], seq - n)
+                count = seq - first
+                start = first % n
+                cols = []
+                for name in HIST_SERIES:
+                    buf = _TM._buf[name]
+                    cols.append(buf[start:start + count] if start + count <= n
+                                else buf[start:] + buf[:start + count - n])
+            rec = array.array('f')
+            # Samples the ring overwrote before they were saved (only possible if this thread
+            # stalled for the whole ring depth) are kept as "not available", so the grid holds.
+            rec.extend([-1.0] * (len(HIST_SERIES) * (first - _HIST["seq"])))
+            for k in range(count):
+                for c in cols:
+                    rec.append(c[k])
+            with _TM_LOCK:
+                ev_src = _hist_new_entries(_TM_EVENTS, "ev_last")
+                tap_src = _hist_new_entries(_TM_TAPS, "tap_last")
+                evs = [list(e) for e in ev_src]
+                taps = [list(t) for t in tap_src]
+            # Each file's marker moves only once ITS write landed, so a failed write is retried
+            # next time and never repeated for a file that did make it.
+            def _mark_samples():
+                _HIST["seq"] = seq
+
+            def _mark_events():
+                if ev_src:
+                    _HIST["ev_last"] = ev_src[-1]
+
+            def _mark_taps():
+                if tap_src:
+                    _HIST["tap_last"] = tap_src[-1]
+            for fname, data, mark in (
+                    ("samples.f32", rec.tobytes(), _mark_samples),
+                    ("events.jsonl", "".join(json.dumps(e) + "\n" for e in evs).encode(),
+                     _mark_events),
+                    ("taps.jsonl", "".join(json.dumps(t) + "\n" for t in taps).encode(),
+                     _mark_taps)):
+                if data:
+                    with open(d / fname, "ab") as f:
+                        f.write(data)
+                        f.flush()
+                        os.fsync(f.fileno())
+                mark()
+        except Exception as e:
+            if _HIST["err"] != repr(e):
+                _HIST["err"] = repr(e)
+                print("[history] could not save: %r" % (e,))
+
+
+def _history_loop():
+    while True:
+        time.sleep(HIST_FLUSH_S)
+        _history_flush()
+
+
+def _history_start(root):
+    """Open this power-on's folder and start the writer. root=None leaves history off."""
+    if root is None:
+        return
+    try:
+        root = Path(root)
+        root.mkdir(parents=True, exist_ok=True)
+        _hist_prune(root)
+        d = root / str(int(_TM_T0_WALL * 1000))
+        d.mkdir(exist_ok=True)
+        (d / "meta.json").write_text(json.dumps({
+            "t0_wall": round(_TM_T0_WALL, 3), "sample_s": _TM.sample_s if _TM else TM_SAMPLE_S,
+            "series": list(HIST_SERIES)}))
+    except OSError as e:
+        print("[history] off: %r" % (e,))
+        return
+    _HIST["root"], _HIST["dir"] = root, d
+    threading.Thread(target=_history_loop, daemon=True, name="history").start()
+    print("[history] saving to %s (keeps %.0fh of on-time)" % (d, HIST_KEEP_S / 3600.0))
+
+
+def _hist_decimate(flat, stride, use_max):
+    if stride <= 1:
+        return list(flat)
+    if use_max:
+        return [max(flat[k:k + stride]) for k in range(0, len(flat), stride)]
+    return [sum(flat[k:k + stride]) / len(flat[k:k + stride]) for k in range(0, len(flat), stride)]
+
+
+def _hist_jsonl(path, t_from):
+    out = []
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue            # the torn last line of a power cut
+                if isinstance(e, list) and e and e[0] >= t_from:
+                    out.append(e)
+    except OSError:
+        pass
+    return out
+
+
+def _history_past(max_points=TM_MAX_POINTS):
+    """GET /metrics?past=1: every earlier power-on still inside HIST_KEEP_S of on-time (this one
+    counted first), oldest first, decimated together to about max_points samples. The oldest may
+    be trimmed to its last part; start_s says where its kept part begins, in its own seconds.
+
+    Past power-ons never change, so the answer is cached until the file list changes or ten
+    minutes pass (the trim moves as this power-on grows)."""
+    root, cur = _HIST["root"], _HIST["dir"]
+    if root is None:
+        return []
+    past = [(ms, d) for ms, d in _hist_sessions(root) if d != cur]
+    key = (tuple(ms for ms, _d in past), int(_tm_rel() // 600))
+    if _HIST["past_key"] == key and _HIST["past"] is not None:
+        return _HIST["past"]
+    budget = HIST_KEEP_S - _tm_rel()
+    keep = []
+    for _ms, d in reversed(past):
+        if budget <= 0:
+            break
+        m = _hist_meta(d)
+        if m is None:
+            continue
+        n = _hist_len(d, m)
+        ss = float(m["sample_s"])
+        skip = max(0, n - int(budget / ss))
+        budget -= n * ss
+        if n > skip:
+            keep.append((d, m, n, skip))
+    keep.reverse()
+    total = sum(n - skip for _d, _m, n, skip in keep)
+    stride = max(1, int(math.ceil(total / float(max_points)))) if total else 1
+    out = []
+    for d, m, n, skip in keep:
+        names, ss = m["series"], float(m["sample_s"])
+        try:
+            with open(d / "samples.f32", "rb") as f:
+                raw = f.read(n * 4 * len(names))
+        except OSError:
+            continue
+        arr = array.array('f')
+        arr.frombytes(raw)
+        series = {}
+        for j, name in enumerate(names):
+            col = arr[j::len(names)][skip:]
+            series[name] = [round(x, 4) for x in
+                            _hist_decimate(col, stride, name in TM_SERIES_MAX)]
+        start_s = skip * ss
+        out.append({"t0_wall": m.get("t0_wall"), "sample_s": ss, "stride": stride,
+                    "start_s": start_s, "dur_s": n * ss, "series": series,
+                    "events": _hist_jsonl(d / "events.jsonl", start_s),
+                    "taps": _hist_jsonl(d / "taps.jsonl", start_s)})
+    _HIST["past_key"], _HIST["past"] = key, out
+    return out
+
+
 def _metrics_payload(since=0, events_only=False, engine=None):
     """The GET /metrics body. Incremental by default — at 1Hz sampling and a 2s poll this is
     two samples of 17 floats, regardless of how deep the ring is. With an engine it also
@@ -23830,6 +24073,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # The `health` block names light NUMBERS and carries only each problem light's
                 # last address octet — see SceneEngine.health_summary.
                 _qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                if _qs.get("past", ["0"])[0] == "1":
+                    # Earlier power-ons, read once when the panel opens (see _history_past).
+                    self._json({"sessions": _history_past()})
+                    return
                 try:
                     _since = int(_qs.get("since", ["0"])[0])
                 except ValueError:
@@ -25091,6 +25338,7 @@ def _restart_for_supervisor(reason, delay=1.5):
         # It used to stay the same (execv preserves it), and "STARTED pid == the
         # restarting pid" was the test for whether a deploy survived. That test is
         # inverted now — see scratchpad/zram_trial.sh.
+        _history_flush()          # the last minute of Health history, before we go
         _crash_log("%s: exiting for supervisor restart (pid=%d) %s"
                    % (reason, os.getpid(), _mem))
         os._exit(0)
@@ -25102,6 +25350,11 @@ def _install_child_reaping_signal_handlers():
     gracefully — reap, then re-raise the default disposition so the exit code stays honest."""
     def _handler(signum, _frame):
         _terminate_own_children("received signal %d" % signum)
+        # On its own thread with a short wait: this handler runs on the main thread, which may
+        # be interrupted while holding a lock the flush needs. A lost minute beats a hung stop.
+        _hf = threading.Thread(target=_history_flush, daemon=True)
+        _hf.start()
+        _hf.join(2.0)
         try:
             signal.signal(signum, signal.SIG_DFL)
             os.kill(os.getpid(), signum)
@@ -25214,6 +25467,9 @@ def main():
     # exactly the configurations you'd want to stress-test is worse than none.
     _metrics_init()
     threading.Thread(target=_metrics_sampler, args=(engine,), daemon=True).start()
+    # Health history on disk. Off under --sim, so a Mac test run doesn't leave a trail of fake
+    # nights; STAGE_TELEMETRY_DIR turns it on anywhere (the hil/ tests use it).
+    _history_start(os.environ.get("STAGE_TELEMETRY_DIR") or (None if args.sim else HIST_DIR))
     try:
         _pruned = prune_dead_settings()
         if _pruned:
