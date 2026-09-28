@@ -8593,7 +8593,7 @@ def _resolve_unknown_segments(skus):
                     # not-yet-resolved default, and nothing else ever revisits that — previously
                     # only opening mapping (which reruns its own scan+resolve) fixed it. Re-run
                     # it now so the strip is correctly classified without a manual mapping trip.
-                    engine._resolve_seg_counts()
+                    engine._resolve_seg_counts_live()
             except Exception:
                 pass
     threading.Thread(target=_go, daemon=True).start()
@@ -10878,7 +10878,6 @@ class SceneEngine:
 
         Every strip is always driven per-segment now (Single Light mode — forcing a strip's SKU
         to report 1 segment and be driven as one whole-device color — was removed 2026-09)."""
-        counts, strips = {}, set()
         s = load_settings()
         # PER-SEGMENT PLACEMENT IS RETIRED (2026-09-10, user request: "get rid of the strip
         # checkbox... make it always a strip"). It let a strip's segments be placed individually
@@ -10900,7 +10899,6 @@ class SceneEngine:
         self._seg_disabled = {ip: set(idxs)
                               for ip, idxs in (s.get("seg_disabled", {}) or {}).items()}
         self._bulb_string_skus = set(s.get("sku_bulb_string", []))
-        bulb_string_idx = set()
         # A light that misses a scan is still the same device. Without this, a strip that was
         # off the air for the boot scan came up with SKU "" and was driven as a bulb (colorwc),
         # which freezes it — rope #19, 2026-09-15.
@@ -10918,28 +10916,8 @@ class SceneEngine:
         saved_skus = dict(s.get("ip_skus", {}) or {})
         saved_id_skus = dict(s.get("id_skus", {}) or {})
         dev_ids = s.get("device_id_map", {}) or {}
-        known_skus, known_id_skus = {}, dict(saved_id_skus)
-        for idx, ip in enumerate(self.light_map):
-            if ip is None:
-                continue
-            # This session's scan is the freshest truth; the id saved at mapping time survives a
-            # scan the light slept through, which is exactly when this cache has to work.
-            dev_id = _last_scan_ids.get(ip) or dev_ids.get(str(idx)) or ""
-            sku = _last_scan_devices.get(ip, "")
-            if not sku:
-                # No ip fallback once we know the serial — that is what let a retired address
-                # speak for a device that no longer holds it.
-                sku = known_id_skus.get(dev_id, "") if dev_id else saved_skus.get(ip, "")
-            if sku:
-                known_skus[ip] = sku
-                if dev_id:
-                    known_id_skus[dev_id] = sku
-            n = device_segments(sku)
-            counts[idx] = n
-            if n > 1:
-                strips.add(idx)
-                if sku in self._bulb_string_skus:
-                    bulb_string_idx.add(idx)
+        counts, strips, bulb_string_idx, known_skus, known_id_skus = \
+            self._compute_seg_counts(s)
         # Forget every serial that is no longer mapped: a device that leaves the rig takes its
         # remembered type with it rather than lying in wait for a future address collision.
         live_ids = {(_last_scan_ids.get(ip) or dev_ids.get(str(idx)) or "")
@@ -11012,6 +10990,63 @@ class SceneEngine:
         self._resolve_device_delays()
         self._resolve_disabled_rows()   # light_map/row_layout may have just changed underneath it
         self._resolve_disabled_skus()   # ditto for SKU whitelist vs. light_map contents
+
+    def _compute_seg_counts(self, s):
+        """The segment count and strip/bulb split _resolve_seg_counts would apply, WITHOUT
+        applying it -- so a thread other than the scene's can tell whether the slot table is
+        about to change shape before it touches it. See _resolve_seg_counts_live.
+        Returns (counts, strips, bulb_string_idx, known_skus, known_id_skus)."""
+        counts, strips, bulb_string_idx = {}, set(), set()
+        bulb_string_skus = set(s.get("sku_bulb_string", []))
+        saved_skus = dict(s.get("ip_skus", {}) or {})
+        saved_id_skus = dict(s.get("id_skus", {}) or {})
+        dev_ids = s.get("device_id_map", {}) or {}
+        known_skus, known_id_skus = {}, dict(saved_id_skus)
+        for idx, ip in enumerate(self.light_map):
+            if ip is None:
+                continue
+            # This session's scan is the freshest truth; the id saved at mapping time survives a
+            # scan the light slept through, which is exactly when this cache has to work.
+            dev_id = _last_scan_ids.get(ip) or dev_ids.get(str(idx)) or ""
+            sku = _last_scan_devices.get(ip, "")
+            if not sku:
+                # No ip fallback once we know the serial — that is what let a retired address
+                # speak for a device that no longer holds it.
+                sku = known_id_skus.get(dev_id, "") if dev_id else saved_skus.get(ip, "")
+            if sku:
+                known_skus[ip] = sku
+                if dev_id:
+                    known_id_skus[dev_id] = sku
+            n = device_segments(sku)
+            counts[idx] = n
+            if n > 1:
+                strips.add(idx)
+                if sku in bulb_string_skus:
+                    bulb_string_idx.add(idx)
+        return counts, strips, bulb_string_idx, known_skus, known_id_skus
+
+    def _resolve_seg_counts_live(self):
+        """_resolve_seg_counts for callers that are NOT the scene's own thread (the health
+        monitor, the cloud SKU lookup, an HTTP settings edit, a light moving address).
+
+        A running scene reads the slot table it started with; rebuilding it to a different
+        shape underneath indexes past the end (the 2026-09-25 IndexError class). When the
+        layout would change, stop the scene first and start it again after -- the air test's
+        pattern (_air_relayout). When it would not (the usual case: a routine re-resolve after a
+        scan), just resolve: nothing a scene holds goes stale."""
+        with self._scene_lock:
+            counts = self._compute_seg_counts(load_settings())[0]
+            same = (counts == (getattr(self, "_seg_counts", None) or {}))
+            if same or not getattr(self, "current", None):
+                self._resolve_seg_counts()
+                return
+            self._kill()
+            self._gen += 1        # anything the stopped thread still writes is now stale
+            try:
+                self._resolve_seg_counts()
+            finally:
+                if self.current:
+                    self._set_scene_locked(self.current, instant=True, reason="relayout")
 
     DEVICE_DELAY_DEFAULT_STRIP_S = 0.1   # multi-segment strips react faster than bulbs by default
     _pulse_strip_lag = 0.0   # class default so a pulse can never precede _resolve_device_delays
@@ -12052,7 +12087,7 @@ class SceneEngine:
         for pos, c in carry.items():
             print(f"[Reconnect] L{pos} {c['old']} → {moves[pos]} ({why})")
             _diag_record("RECONNECT", f"L{pos} {c['old']}→{moves[pos]} ({why})")
-        self._resolve_seg_counts()
+        self._resolve_seg_counts_live()
         for ip in rearm:
             try:
                 self.strips.rearm(ip)
@@ -22546,7 +22581,7 @@ class SceneEngine:
                     # 1-segment flood (unrecognized-SKU fallback) — now that it's answered and
                     # _last_scan_devices has its real SKU, recompute so it picks up its
                     # true segment count without needing a manual Map.
-                    self._resolve_seg_counts()
+                    self._resolve_seg_counts_live()
                 self.offline_indices = confirmed
             self.faults = faults
             # Stop streaming at the ones we have PROVED are not listening. Rebuilt whole
@@ -24193,7 +24228,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             data["sku_segments"] = seg
                     mutate_settings(_merge_skus)
                     # Re-resolve so a changed count takes effect on the live rig immediately.
-                    engine._resolve_seg_counts()
+                    engine._resolve_seg_counts_live()
                 if any(k in body for k in
                        ("sku_whitelist", "sku_names", "bridge_prefixes")):
                     def _merge_devices(data):

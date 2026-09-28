@@ -85,6 +85,7 @@ def _engine(light_map, strip_ips=()):
     eng.worker_rearmed = []
     eng._strip_worker_rearm = eng.worker_rearmed.append
     eng._resolve_seg_counts = lambda: None
+    eng._resolve_seg_counts_live = lambda: None
     return eng
 
 
@@ -144,9 +145,37 @@ def carrying():
           'self._move_lights({pos: new_ip}, why="auto")' in src)
 
 
+def relayout():
+    print("a slot table rebuilt from another thread")
+    real_load = sl.load_settings
+    sl.load_settings = lambda: {}
+    try:
+        for new_counts, want_restart in (({0: 1, 1: 12}, False), ({0: 1}, True)):
+            eng = sl.SceneEngine.__new__(sl.SceneEngine)
+            eng._scene_lock = threading.Lock()
+            eng._seg_counts, eng.current, eng._gen = {0: 1, 1: 12}, "disco", 0
+            log = []
+            eng._compute_seg_counts = lambda s, c=new_counts: (c, set(), set(), {}, {})
+            eng._resolve_seg_counts = lambda: log.append("resolve")
+            eng._kill = lambda: log.append("kill")
+            eng._set_scene_locked = lambda name, **k: log.append("start " + name)
+            eng._resolve_seg_counts_live()
+            want = ["kill", "resolve", "start disco"] if want_restart else ["resolve"]
+            check("shape %s: %s" % ("changes" if want_restart else "unchanged",
+                                    "scene stopped, rebuilt, restarted" if want_restart
+                                    else "rebuilt in place, no visible restart"),
+                  log == want, "%r" % log)
+    finally:
+        sl.load_settings = real_load
+    src = inspect.getsource(sl.SceneEngine._move_lights)
+    check("a light moving address rebuilds through the safe path",
+          "self._resolve_seg_counts_live()" in src)
+
+
 def main():
     decisions()
     carrying()
+    relayout()
     print("PASS" if all(results) else "FAIL")
     return 0 if all(results) else 1
 
