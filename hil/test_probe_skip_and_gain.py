@@ -215,7 +215,7 @@ def main():
     mon = SRC.split("def start_health_monitor", 1)[1].split("\n        def _signal_monitor", 1)[0]
     check("its targeted probe asks for the skip signal", "none_on_skip=True" in mon)
     check("...and bails out instead of aging the miss counters",
-          re.search(r"if found_set is None:\s*\n\s*continue", mon) is not None)
+          re.search(r"if found_set is None:\s*\n\s*(?:continue|return)", mon) is not None)
     # Pinned as the CONDITION, not just the presence of the bookkeeping: leaving the clock
     # updated but the gate open reads identically to a grep and throttles nothing.
     check("the full rediscovery scan is gated on the backoff clock, not run every cycle",

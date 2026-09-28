@@ -21966,244 +21966,264 @@ class SceneEngine:
             while True:
                 _loop_cpu("monitor")
                 time.sleep(30)
-                # _sim_devices: probing 10.99.0.x would just mark every simulated light offline.
-                if (not self.light_map or self._simulated or self._mapping_active
-                        or self._sim_devices):
+                # One bad pass must not end health checks and auto-reconnect for the rest of
+                # the night. 2026-09-25 an IndexError on light_map killed this thread silently
+                # (crash.log THREAD-DEATH) and nothing re-found a moved light after that.
+                try:
+                    _monitor_pass()
+                except Exception as exc:
+                    _crash_log(f"MONITOR-PASS {type(exc).__name__}: {exc}\n"
+                               + traceback.format_exc())
+                    _tm_event("MONITOR", f"health pass failed: {type(exc).__name__}", sev=2)
+
+        def _monitor_pass():
+            # _sim_devices: probing 10.99.0.x would just mark every simulated light offline.
+            if (not self.light_map or self._simulated or self._mapping_active
+                    or self._sim_devices):
+                return
+            # Map can replace light_map while this pass sleeps inside a probe. Read one snapshot
+            # the whole way through, so an index taken on one line is valid on the next.
+            lm = list(self.light_map)
+            mapped = [ip for ip in lm
+                      if ip is not None and ip not in sw._AIR_IPS]
+            found_set = discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False,
+                                       none_on_skip=True)
+            if found_set is None:
+                return      # never asked — don't age anyone's miss counter. See none_on_skip.
+            found_set = set(found_set)
+            # Everything that answered has now proved it is there, which is all the
+            # unheard-gate ever wanted to know. Feeding it from here as well as from
+            # _startup_listen means a bulb that joins late is un-gated by the next sweep
+            # even if the startup prober has already given up and gone away.
+            if self.real is not None and getattr(self.real, "unheard_gate", False):
+                self.real.heard_ips = frozenset(self.real.heard_ips | found_set)
+
+            # Auto-reconnect: if any device didn't respond, check whether it moved to
+            # a new DHCP IP (common for bridged 192.168.68.x devices). We match by the
+            # stable Govee hardware device ID captured at mapping time.
+            missing_ips = {ip for ip in mapped if ip not in found_set}
+            if missing_ips:
+                dev_id_map = load_settings().get('device_id_map', {})
+                missing_with_id = [i for i, ip in enumerate(lm)
+                                   if ip in missing_ips and dev_id_map.get(str(i))]
+                # Backoff. A full scan is not the cheap targeted probe above: it broadcasts,
+                # ARP-sweeps br-lan AND unicasts up to BRIDGE_SWEEP_MAX addresses of the
+                # bridged subnet, holding _discovery_lock for seconds. A device that is
+                # missing for a REASON that rediscovery cannot fix — the usual one being a
+                # bulb that came back from an abrupt power cut with LAN Control switched off,
+                # which answers ping but no Govee probe, ever — otherwise re-ran that whole
+                # flood every 30s forever, starving the 1.5s strip watchdog behind the same
+                # lock. Measured on the rig 2026-09-20: that starvation was the dominant
+                # source of bridged-rope re-arms. So back off 60s -> 900s while it keeps
+                # failing, and drop straight back to eager on any success.
+                if missing_with_id and time.time() >= self._reconnect_next_t:
+                    fresh = set(discover_govee(timeout=3.0, broadcast=True) or ())
+                    self._reconnect_next_t = time.time() + self._reconnect_backoff_s
+                    self._reconnect_backoff_s = min(900.0, self._reconnect_backoff_s * 2)
+                    mapped_set = set(mapped)
+                    for pos in missing_with_id:
+                        old_ip = lm[pos]
+                        # Only move a slot that still holds what we measured; a remap in the
+                        # meantime owns it now.
+                        if pos >= len(self.light_map) or self.light_map[pos] != old_ip:
+                            continue
+                        expected_id = dev_id_map[str(pos)]
+                        for new_ip in fresh - mapped_set:
+                            if _last_scan_ids.get(new_ip) == expected_id:
+                                self.light_map[pos] = new_ip
+                                lm[pos] = new_ip
+                                if self.real and pos < len(self.real._ips):
+                                    with self.real._lock:
+                                        for d in (self.real._last, self.real._last_t,
+                                                  self.real._last_true, self.real._resting):
+                                            if old_ip in d:
+                                                d[new_ip] = d.pop(old_ip)
+                                    self.real._ips[pos] = new_ip
+                                    # Carry the strip flag to the new address before any
+                                    # write can reach it; the re-resolve below confirms it.
+                                    if old_ip in self.real.strip_ips:
+                                        self.real.strip_ips = frozenset(
+                                            (self.real.strip_ips - {old_ip}) | {new_ip})
+                                with self._strip_lock:
+                                    if old_ip in self._strip_buf:
+                                        self._strip_buf[new_ip] = self._strip_buf.pop(old_ip)
+                                    if old_ip in self._strip_n:
+                                        self._strip_n[new_ip] = self._strip_n.pop(old_ip)
+                                # Re-key the output bus too, or the workers keep streaming to
+                                # the dead address and the strip that just came back sits dark.
+                                if self._strip_bus is not None and old_ip in self._strip_bus.slot_of:
+                                    self._bus_detach(old_ip)
+                                    self._bus_attach(new_ip, self._strip_n.get(new_ip, 1))
+                                found_set.add(new_ip)
+                                mapped_set.add(new_ip)
+                                missing_ips.discard(old_ip)
+                                save_settings(list(self.light_map))
+                                print(f"[Reconnect] L{pos} {old_ip} → {new_ip} (auto)")
+                                _diag_record("RECONNECT", f"L{pos} {old_ip}→{new_ip} id={expected_id}")
+                                # It worked, so the next device to go missing deserves an
+                                # immediate look rather than inheriting this one's backoff.
+                                self._reconnect_next_t = 0.0
+                                self._reconnect_backoff_s = 60.0
+                                # Re-key the strip/bulb split to the new address.
+                                self._resolve_seg_counts()
+                                break
+
+            ip2mac = _ip_to_mac()          # leases + ARP — covers bulbs holding no lease
+            assoc = read_wifi_signal()     # MACs currently ASSOCIATED to the AP (truth)
+
+            # Hysteresis: a mapped bulb must miss TWO consecutive probe cycles
+            # (~60s) before we alarm — a single dropped UDP packet no longer trips
+            # the warning. A successful probe clears it immediately.
+            confirmed = set()
+            for i, ip in enumerate(lm):
+                if ip is None or ip in sw._AIR_IPS:
                     continue
-                mapped = [ip for ip in self.light_map
-                          if ip is not None and ip not in sw._AIR_IPS]
-                found_set = discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False,
-                                           none_on_skip=True)
-                if found_set is None:
-                    continue      # never asked — don't age anyone's miss counter. See none_on_skip.
-                found_set = set(found_set)
-                # Everything that answered has now proved it is there, which is all the
-                # unheard-gate ever wanted to know. Feeding it from here as well as from
-                # _startup_listen means a bulb that joins late is un-gated by the next sweep
-                # even if the startup prober has already given up and gone away.
-                if self.real is not None and getattr(self.real, "unheard_gate", False):
-                    self.real.heard_ips = frozenset(self.real.heard_ips | found_set)
+                # A strip the 1.5s watchdog heard from seconds ago is answering, whatever
+                # this 30s sweep just failed to hear. Same probe, same device, 20x the
+                # sampling — so the watchdog wins. Without this, ordinary bursty probe loss
+                # was being reported as "on Wi-Fi but LAN Control is off": 7 times in 17
+                # minutes on 2026-09-21, on strips that were visibly running scenes, every
+                # one clearing after exactly one tick. See _strip_answering_now.
+                if ip in found_set or self._strip_answering_now(ip):
+                    self._miss_counts[ip] = 0
+                    self._light_heard_t[ip] = time.monotonic()
+                else:
+                    self._miss_counts[ip] = self._miss_counts.get(ip, 0) + 1
+                if self._miss_counts[ip] >= self.HEALTH_MISS_CONFIRM:
+                    confirmed.add(i)
 
-                # Auto-reconnect: if any device didn't respond, check whether it moved to
-                # a new DHCP IP (common for bridged 192.168.68.x devices). We match by the
-                # stable Govee hardware device ID captured at mapping time.
-                missing_ips = {ip for ip in mapped if ip not in found_set}
-                if missing_ips:
-                    dev_id_map = load_settings().get('device_id_map', {})
-                    missing_with_id = [i for i, ip in enumerate(self.light_map)
-                                       if ip in missing_ips and dev_id_map.get(str(i))]
-                    # Backoff. A full scan is not the cheap targeted probe above: it broadcasts,
-                    # ARP-sweeps br-lan AND unicasts up to BRIDGE_SWEEP_MAX addresses of the
-                    # bridged subnet, holding _discovery_lock for seconds. A device that is
-                    # missing for a REASON that rediscovery cannot fix — the usual one being a
-                    # bulb that came back from an abrupt power cut with LAN Control switched off,
-                    # which answers ping but no Govee probe, ever — otherwise re-ran that whole
-                    # flood every 30s forever, starving the 1.5s strip watchdog behind the same
-                    # lock. Measured on the rig 2026-09-20: that starvation was the dominant
-                    # source of bridged-rope re-arms. So back off 60s -> 900s while it keeps
-                    # failing, and drop straight back to eager on any success.
-                    if missing_with_id and time.time() >= self._reconnect_next_t:
-                        fresh = set(discover_govee(timeout=3.0, broadcast=True) or ())
-                        self._reconnect_next_t = time.time() + self._reconnect_backoff_s
-                        self._reconnect_backoff_s = min(900.0, self._reconnect_backoff_s * 2)
-                        mapped_set = set(mapped)
-                        for pos in missing_with_id:
-                            old_ip = self.light_map[pos]
-                            expected_id = dev_id_map[str(pos)]
-                            for new_ip in fresh - mapped_set:
-                                if _last_scan_ids.get(new_ip) == expected_id:
-                                    self.light_map[pos] = new_ip
-                                    if self.real and pos < len(self.real._ips):
-                                        with self.real._lock:
-                                            for d in (self.real._last, self.real._last_t,
-                                                      self.real._last_true, self.real._resting):
-                                                if old_ip in d:
-                                                    d[new_ip] = d.pop(old_ip)
-                                        self.real._ips[pos] = new_ip
-                                        # Carry the strip flag to the new address before any
-                                        # write can reach it; the re-resolve below confirms it.
-                                        if old_ip in self.real.strip_ips:
-                                            self.real.strip_ips = frozenset(
-                                                (self.real.strip_ips - {old_ip}) | {new_ip})
-                                    with self._strip_lock:
-                                        if old_ip in self._strip_buf:
-                                            self._strip_buf[new_ip] = self._strip_buf.pop(old_ip)
-                                        if old_ip in self._strip_n:
-                                            self._strip_n[new_ip] = self._strip_n.pop(old_ip)
-                                    # Re-key the output bus too, or the workers keep streaming to
-                                    # the dead address and the strip that just came back sits dark.
-                                    if self._strip_bus is not None and old_ip in self._strip_bus.slot_of:
-                                        self._bus_detach(old_ip)
-                                        self._bus_attach(new_ip, self._strip_n.get(new_ip, 1))
-                                    found_set.add(new_ip)
-                                    mapped_set.add(new_ip)
-                                    missing_ips.discard(old_ip)
-                                    save_settings(list(self.light_map))
-                                    print(f"[Reconnect] L{pos} {old_ip} → {new_ip} (auto)")
-                                    _diag_record("RECONNECT", f"L{pos} {old_ip}→{new_ip} id={expected_id}")
-                                    # It worked, so the next device to go missing deserves an
-                                    # immediate look rather than inheriting this one's backoff.
-                                    self._reconnect_next_t = 0.0
-                                    self._reconnect_backoff_s = 60.0
-                                    # Re-key the strip/bulb split to the new address.
-                                    self._resolve_seg_counts()
-                                    break
+            # Split confirmed faults by LIVE AP ASSOCIATION (authoritative), not the
+            # DHCP lease file — some bulbs hold an IP with no current lease, so a
+            # lease check under-reports Wi-Fi membership. Still associated → on Wi-Fi
+            # but not answering LAN (LAN Control off / firmware wedge); not associated
+            # → genuinely left Wi-Fi.
+            # No AP table at all (we are not the AP — the normal case since the app moved to
+            # the Pi) means the association test above can only ever say "not associated",
+            # which would file every fault as GONE and hide the LAN-Control-off case
+            # completely. Fall back to ICMP: answers ping but not the Govee probe ⇒ it is on
+            # the network and simply not talking to us. See _icmp_alive.
+            # Then by DURATION. Evidence says WHERE the light is; only persistence says
+            # what is wrong with it. Three states, in rising order of how much we claim:
+            #   not_replying — confirmed missing, but younger than LAN_OFF_CERTAIN_S. No
+            #                  cause named, no advice offered. Most real drops clear here.
+            #   lan_off      — on the network, and silent to every Govee probe for the whole
+            #                  window. Now worth telling the operator to check the app.
+            #   off_network  — not on the network, sustained. Powered off, or off Wi-Fi.
+            now_m = time.monotonic()
+            was_down = {i: now_m - t0 for i, t0 in self._fault_since.items()
+                        if i not in confirmed}     # for the RECOVER line, read before pruning
+            for i in list(self._fault_since):
+                if i not in confirmed:
+                    del self._fault_since[i]        # recovered — do not age a stale fault
+            # One burst covering every confirmed fault at once — five back-to-back unicast
+            # probes each (see _govee_probe_burst). Silence across all five is the positive
+            # evidence that replaces the old five-minute wait; a single reply disproves the
+            # fault outright, which is the cheapest false alarm we can possibly kill.
+            burst_silent, burst_asked = _govee_probe_burst(
+                [lm[i] for i in sorted(confirmed)])
+            disproved = set()
+            lan_off, dropped, faults, on_net_by_idx = [], [], [], {}
+            for i in sorted(confirmed):
+                ip = lm[i]
+                if burst_asked and ip not in burst_silent:
+                    # It answered five probes in a row. Whatever the 30s sweep failed to
+                    # hear, this device is talking to us — clear it rather than carry a
+                    # fault we have just disproved, and let the miss counter start over.
+                    self._miss_counts[ip] = 0
+                    self._fault_since.pop(i, None)
+                    disproved.add(i)
+                    continue
+                entry = {"ip": ip, "mac": ip2mac.get(ip), "index": i}
+                on_net = (ip2mac.get(ip) in assoc) if assoc else _icmp_alive(ip)
+                on_net_by_idx[i] = on_net
+                since = self._fault_since.setdefault(i, now_m)
+                age = now_m - since
+                # Both tests must pass. The floor stops us accusing a bulb that is merely
+                # mid-reboot; the burst is what actually proves the listener is gone. With
+                # no burst on the wire (lock busy) we claim nothing at all.
+                if age < self.LAN_OFF_CERTAIN_S or not burst_asked:
+                    state = "not_replying"
+                else:
+                    state = "lan_off" if on_net else "off_network"
+                entry = dict(entry, state=state, since_s=round(age, 1))
+                faults.append(entry)
+                # lan_off/dropped stay DERIVED rather than separately computed, so the two
+                # cannot disagree and nothing that already reads them breaks.
+                if state == "lan_off":
+                    lan_off.append(entry)
+                elif state == "off_network":
+                    dropped.append(entry)
 
-                ip2mac = _ip_to_mac()          # leases + ARP — covers bulbs holding no lease
-                assoc = read_wifi_signal()     # MACs currently ASSOCIATED to the AP (truth)
-
-                # Hysteresis: a mapped bulb must miss TWO consecutive probe cycles
-                # (~60s) before we alarm — a single dropped UDP packet no longer trips
-                # the warning. A successful probe clears it immediately.
-                confirmed = set()
-                for i, ip in enumerate(self.light_map):
-                    if ip is None or ip in sw._AIR_IPS:
-                        continue
-                    # A strip the 1.5s watchdog heard from seconds ago is answering, whatever
-                    # this 30s sweep just failed to hear. Same probe, same device, 20x the
-                    # sampling — so the watchdog wins. Without this, ordinary bursty probe loss
-                    # was being reported as "on Wi-Fi but LAN Control is off": 7 times in 17
-                    # minutes on 2026-09-21, on strips that were visibly running scenes, every
-                    # one clearing after exactly one tick. See _strip_answering_now.
-                    if ip in found_set or self._strip_answering_now(ip):
-                        self._miss_counts[ip] = 0
-                        self._light_heard_t[ip] = time.monotonic()
-                    else:
-                        self._miss_counts[ip] = self._miss_counts.get(ip, 0) + 1
-                    if self._miss_counts[ip] >= self.HEALTH_MISS_CONFIRM:
-                        confirmed.add(i)
-
-                # Split confirmed faults by LIVE AP ASSOCIATION (authoritative), not the
-                # DHCP lease file — some bulbs hold an IP with no current lease, so a
-                # lease check under-reports Wi-Fi membership. Still associated → on Wi-Fi
-                # but not answering LAN (LAN Control off / firmware wedge); not associated
-                # → genuinely left Wi-Fi.
-                # No AP table at all (we are not the AP — the normal case since the app moved to
-                # the Pi) means the association test above can only ever say "not associated",
-                # which would file every fault as GONE and hide the LAN-Control-off case
-                # completely. Fall back to ICMP: answers ping but not the Govee probe ⇒ it is on
-                # the network and simply not talking to us. See _icmp_alive.
-                # Then by DURATION. Evidence says WHERE the light is; only persistence says
-                # what is wrong with it. Three states, in rising order of how much we claim:
-                #   not_replying — confirmed missing, but younger than LAN_OFF_CERTAIN_S. No
-                #                  cause named, no advice offered. Most real drops clear here.
-                #   lan_off      — on the network, and silent to every Govee probe for the whole
-                #                  window. Now worth telling the operator to check the app.
-                #   off_network  — not on the network, sustained. Powered off, or off Wi-Fi.
-                now_m = time.monotonic()
-                was_down = {i: now_m - t0 for i, t0 in self._fault_since.items()
-                            if i not in confirmed}     # for the RECOVER line, read before pruning
-                for i in list(self._fault_since):
-                    if i not in confirmed:
-                        del self._fault_since[i]        # recovered — do not age a stale fault
-                # One burst covering every confirmed fault at once — five back-to-back unicast
-                # probes each (see _govee_probe_burst). Silence across all five is the positive
-                # evidence that replaces the old five-minute wait; a single reply disproves the
-                # fault outright, which is the cheapest false alarm we can possibly kill.
-                burst_silent, burst_asked = _govee_probe_burst(
-                    [self.light_map[i] for i in sorted(confirmed)])
-                disproved = set()
-                lan_off, dropped, faults, on_net_by_idx = [], [], [], {}
-                for i in sorted(confirmed):
-                    ip = self.light_map[i]
-                    if burst_asked and ip not in burst_silent:
-                        # It answered five probes in a row. Whatever the 30s sweep failed to
-                        # hear, this device is talking to us — clear it rather than carry a
-                        # fault we have just disproved, and let the miss counter start over.
-                        self._miss_counts[ip] = 0
-                        self._fault_since.pop(i, None)
-                        disproved.add(i)
-                        continue
-                    entry = {"ip": ip, "mac": ip2mac.get(ip), "index": i}
-                    on_net = (ip2mac.get(ip) in assoc) if assoc else _icmp_alive(ip)
-                    on_net_by_idx[i] = on_net
-                    since = self._fault_since.setdefault(i, now_m)
-                    age = now_m - since
-                    # Both tests must pass. The floor stops us accusing a bulb that is merely
-                    # mid-reboot; the burst is what actually proves the listener is gone. With
-                    # no burst on the wire (lock busy) we claim nothing at all.
-                    if age < self.LAN_OFF_CERTAIN_S or not burst_asked:
-                        state = "not_replying"
-                    else:
-                        state = "lan_off" if on_net else "off_network"
-                    entry = dict(entry, state=state, since_s=round(age, 1))
-                    faults.append(entry)
-                    # lan_off/dropped stay DERIVED rather than separately computed, so the two
-                    # cannot disagree and nothing that already reads them breaks.
-                    if state == "lan_off":
-                        lan_off.append(entry)
-                    elif state == "off_network":
-                        dropped.append(entry)
-
-                confirmed -= disproved     # before the DROP/RECOVER bookkeeping reads it
-                if confirmed != self.offline_indices:
-                    for i in confirmed - self.offline_indices:
-                        ip = self.light_map[i]
-                        mac = ip2mac.get(ip)
-                        # Still associated at drop time ⇒ the link was up but the bulb
-                        # stopped answering us (firmware/LAN wedge — points at something
-                        # WE sent). Gone from the AP ⇒ it left Wi-Fi (RF/deauth).
-                        # Same evidence the lan_off/dropped split just used, so the log and the
-                        # UI can never disagree about which of the two faults this was.
-                        cause = (("ASSOCIATED (link up, stopped answering — LAN Control off "
-                                  "in the Govee app, or firmware wedge?)"
-                                  if assoc else
-                                  "PINGS-BUT-SILENT (on the network, ignoring Govee probes — "
-                                  "LAN Control off in the Govee app?)")
-                                 if on_net_by_idx.get(i) else
-                                 ("GONE-FROM-AP (left Wi-Fi — RF/deauth?)" if assoc else
-                                  "UNREACHABLE (no ping either — off, or off Wi-Fi)"))
-                        # state/age are what the UI is showing right now; cause is the raw
-                        # evidence at drop time. Both on the line so the log and the panel can
-                        # be read against each other -- a DROP that says state=not_replying and
-                        # never reappears with state=lan_off is a false alarm, visibly.
-                        st = next((f["state"] for f in faults if f["index"] == i), "?")
-                        try:        # telemetry must never cost the fault bookkeeping below
-                            heard = self._light_heard_t.get(ip)
-                            self._note_light_drop(
-                                i, cause,
-                                silent_s=(time.monotonic() - heard) if heard else None)
-                        except Exception:
-                            pass
-                        _diag_record("DROP",
-                            f"L{i} {ip} mac={mac} snr={assoc.get(mac, '?')} "
-                            f"state={st} age=0.0s — {cause} | "
-                            f"{_diag_bulb_trend(ip, worker_driven=self._worker_driven(ip))}")
-                        for ln in _ap_log_for_mac(mac):
-                            _diag_record("APLOG", f"L{i} {ln}")
-                        print(f"[Health] Light {i} ({ip}) went offline.")
-                    recovered = self.offline_indices - confirmed
-                    for i in recovered:
-                        ip = self.light_map[i]
-                        try:
-                            self._note_light_back(i)
-                        except Exception:
-                            pass
-                        _diag_record("RECOVER",
-                            f"L{i} {ip} back online after "
-                            f"{('%.0fs' % was_down[i]) if i in was_down else '?'} | "
-                            f"{_diag_bulb_trend(ip, worker_driven=self._worker_driven(ip))}")
-                        print(f"[Health] Light {i} ({ip}) back online.")
-                    if recovered:
-                        # A device that missed the initial connect scan (e.g. a strip slower
-                        # to rejoin Wi-Fi than the bulbs after a reboot) got resolved with no
-                        # known SKU at that point, so _resolve_seg_counts() defaulted it to a
-                        # 1-segment flood (unrecognized-SKU fallback) — now that it's answered and
-                        # _last_scan_devices has its real SKU, recompute so it picks up its
-                        # true segment count without needing a manual Map.
-                        self._resolve_seg_counts()
-                    self.offline_indices = confirmed
-                self.faults = faults
-                # Stop streaming at the ones we have PROVED are not listening. Rebuilt whole
-                # every sweep, so a light that recovers is un-quieted by the same assignment.
-                # not_replying is deliberately excluded — it is not proven, and a bulb that is
-                # merely having a bad 90 seconds should keep getting the show.
-                if self.real is not None:
-                    self.real.quiet_ips = frozenset(
-                        f["ip"] for f in faults
-                        if f["ip"] and f["state"] in ("lan_off", "off_network"))
-                self.lan_off = lan_off
-                self.dropped = dropped
+            confirmed -= disproved     # before the DROP/RECOVER bookkeeping reads it
+            if confirmed != self.offline_indices:
+                for i in confirmed - self.offline_indices:
+                    ip = lm[i]
+                    mac = ip2mac.get(ip)
+                    # Still associated at drop time ⇒ the link was up but the bulb
+                    # stopped answering us (firmware/LAN wedge — points at something
+                    # WE sent). Gone from the AP ⇒ it left Wi-Fi (RF/deauth).
+                    # Same evidence the lan_off/dropped split just used, so the log and the
+                    # UI can never disagree about which of the two faults this was.
+                    cause = (("ASSOCIATED (link up, stopped answering — LAN Control off "
+                              "in the Govee app, or firmware wedge?)"
+                              if assoc else
+                              "PINGS-BUT-SILENT (on the network, ignoring Govee probes — "
+                              "LAN Control off in the Govee app?)")
+                             if on_net_by_idx.get(i) else
+                             ("GONE-FROM-AP (left Wi-Fi — RF/deauth?)" if assoc else
+                              "UNREACHABLE (no ping either — off, or off Wi-Fi)"))
+                    # state/age are what the UI is showing right now; cause is the raw
+                    # evidence at drop time. Both on the line so the log and the panel can
+                    # be read against each other -- a DROP that says state=not_replying and
+                    # never reappears with state=lan_off is a false alarm, visibly.
+                    st = next((f["state"] for f in faults if f["index"] == i), "?")
+                    try:        # telemetry must never cost the fault bookkeeping below
+                        heard = self._light_heard_t.get(ip)
+                        self._note_light_drop(
+                            i, cause,
+                            silent_s=(time.monotonic() - heard) if heard else None)
+                    except Exception:
+                        pass
+                    _diag_record("DROP",
+                        f"L{i} {ip} mac={mac} snr={assoc.get(mac, '?')} "
+                        f"state={st} age=0.0s — {cause} | "
+                        f"{_diag_bulb_trend(ip, worker_driven=self._worker_driven(ip))}")
+                    for ln in _ap_log_for_mac(mac):
+                        _diag_record("APLOG", f"L{i} {ln}")
+                    print(f"[Health] Light {i} ({ip}) went offline.")
+                recovered = self.offline_indices - confirmed
+                for i in recovered:
+                    # offline_indices came from last pass's map, which may have been longer.
+                    ip = lm[i] if i < len(lm) else None
+                    try:
+                        self._note_light_back(i)
+                    except Exception:
+                        pass
+                    _diag_record("RECOVER",
+                        f"L{i} {ip} back online after "
+                        f"{('%.0fs' % was_down[i]) if i in was_down else '?'} | "
+                        f"{_diag_bulb_trend(ip, worker_driven=self._worker_driven(ip))}")
+                    print(f"[Health] Light {i} ({ip}) back online.")
+                if recovered:
+                    # A device that missed the initial connect scan (e.g. a strip slower
+                    # to rejoin Wi-Fi than the bulbs after a reboot) got resolved with no
+                    # known SKU at that point, so _resolve_seg_counts() defaulted it to a
+                    # 1-segment flood (unrecognized-SKU fallback) — now that it's answered and
+                    # _last_scan_devices has its real SKU, recompute so it picks up its
+                    # true segment count without needing a manual Map.
+                    self._resolve_seg_counts()
+                self.offline_indices = confirmed
+            self.faults = faults
+            # Stop streaming at the ones we have PROVED are not listening. Rebuilt whole
+            # every sweep, so a light that recovers is un-quieted by the same assignment.
+            # not_replying is deliberately excluded — it is not proven, and a bulb that is
+            # merely having a bad 90 seconds should keep getting the show.
+            if self.real is not None:
+                self.real.quiet_ips = frozenset(
+                    f["ip"] for f in faults
+                    if f["ip"] and f["state"] in ("lan_off", "off_network"))
+            self.lan_off = lan_off
+            self.dropped = dropped
 
         threading.Thread(target=_monitor, daemon=True).start()
 
