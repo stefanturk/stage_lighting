@@ -10,8 +10,11 @@ WorkingDirectory=/home/stefan/stage_lighting
 ExecStart=/usr/bin/python3 -u /home/stefan/stage_lighting/run.py --strip-workers auto
 Restart=always
 RestartSec=5
-StandardOutput=append:/home/stefan/stage_lighting/service.log
-StandardError=append:/home/stefan/stage_lighting/service.log
+# The journal, not a file: every line gets a timestamp, it rotates, and with
+# journald-persistent.conf it survives a power-off. Read it with
+#   journalctl -u stage_lighting --since "yesterday 18:00"
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
