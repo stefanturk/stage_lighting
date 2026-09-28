@@ -224,7 +224,7 @@ def main():
     check("...and the clock is pushed forward each time it does run",
           re.search(r"self\._reconnect_next_t = time\.time\(\) \+ self\._reconnect_backoff_s",
                     mon) is not None)
-    check("...with the backoff growing to a cap", "min(900.0" in mon)
+    check("...with the backoff growing to a cap", "min(120.0" in mon)
     check("...and the throttle resets after a reconnect actually works",
           mon.count("_reconnect_next_t = 0.0") == 1)
     # The whole constructor, not a fixed-size window after a neighbouring line — that window

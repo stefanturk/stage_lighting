@@ -22014,12 +22014,16 @@ class SceneEngine:
                 # which answers ping but no Govee probe, ever — otherwise re-ran that whole
                 # flood every 30s forever, starving the 1.5s strip watchdog behind the same
                 # lock. Measured on the rig 2026-09-20: that starvation was the dominant
-                # source of bridged-rope re-arms. So back off 60s -> 900s while it keeps
-                # failing, and drop straight back to eager on any success.
+                # source of bridged-rope re-arms. So back off 60s -> 120s while it keeps
+                # failing, and drop straight back to eager on any success. The cap was 900s
+                # until 2026-09-26: at a venue full of lossy lights the backoff sat at the cap
+                # all night, so a light that genuinely moved address waited up to 15 minutes.
+                # Two minutes still keeps the flood rare (the lock starvation above was a
+                # 30s cadence, four times this).
                 if missing_with_id and time.time() >= self._reconnect_next_t:
                     fresh = set(discover_govee(timeout=3.0, broadcast=True) or ())
                     self._reconnect_next_t = time.time() + self._reconnect_backoff_s
-                    self._reconnect_backoff_s = min(900.0, self._reconnect_backoff_s * 2)
+                    self._reconnect_backoff_s = min(120.0, self._reconnect_backoff_s * 2)
                     mapped_set = set(mapped)
                     for pos in missing_with_id:
                         old_ip = lm[pos]
