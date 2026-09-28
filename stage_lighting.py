@@ -7648,6 +7648,55 @@ def _neighbour_ips(ips, spread):
     return out
 
 
+# The router tells the Pi when a device joins its wifi: its syslog is forwarded to the Pi
+# (scripts/router_syslog.py) and that relay passes hostapd's AP-STA-CONNECTED and dnsmasq's DHCPACK
+# lines on to SceneEngine._net_event_loop here. A DHCPACK counts as a JOIN only when the same MAC
+# associated within NET_JOIN_WINDOW_S before it: a lease renewal has no fresh association, and
+# reacting to one would re-arm (blink) a strip every few hours for nothing.
+NET_EVENT_PORT = 5515
+NET_JOIN_WINDOW_S = 60.0
+_NET_STA_RE = re.compile(r"AP-STA-CONNECTED ([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
+_NET_ACK_RE = re.compile(
+    r"DHCPACK\([^)]*\) (\d+\.\d+\.\d+\.\d+) ([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
+
+
+def _parse_net_event(line):
+    """One relayed router log line -> ("sta", mac) | ("ack", ip, mac) | None. MACs lower-case."""
+    m = _NET_ACK_RE.search(line)
+    if m:
+        return ("ack", m.group(1), m.group(2).lower())
+    m = _NET_STA_RE.search(line)
+    if m:
+        return ("sta", m.group(1).lower())
+    return None
+
+
+class _JoinTracker:
+    """Pairs each DHCPACK with the association before it. feed() returns (ip, mac) for a real
+    join, else None. The association is used up by its first DHCPACK: dnsmasq can ACK twice
+    for one join, and that must not be two joins."""
+
+    def __init__(self, window_s=NET_JOIN_WINDOW_S):
+        self.window_s = window_s
+        self._sta = {}
+
+    def feed(self, line, now):
+        ev = _parse_net_event(line)
+        if ev is None:
+            return None
+        if ev[0] == "sta":
+            self._sta[ev[1]] = now
+            if len(self._sta) > 256:        # a busy venue AP; keep only the recent ones
+                self._sta = {m: t for m, t in self._sta.items()
+                             if now - t <= self.window_s}
+            return None
+        _, ip, mac = ev
+        t = self._sta.pop(mac, None)
+        if t is None or now - t > self.window_s:
+            return None                     # a lease renewal, not a join
+        return (ip, mac)
+
+
 def _count_bridged(ips):
     """How many of `ips` sit under settings.bridge_prefixes (reached over the bridge)."""
     prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
@@ -12126,6 +12175,33 @@ class SceneEngine:
                 self._strip_worker_rearm(ip)
             except Exception:
                 pass
+
+    def _net_event_loop(self):
+        """Listen for the router's "a device joined" lines (relayed by scripts/router_syslog.py)
+        and hand each real join to _on_light_joined on its own thread. See _JoinTracker."""
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", NET_EVENT_PORT))
+        except OSError as e:
+            _diag_record("JOIN", "join listener not started — %s" % e)
+            return
+        print(f"[Join] listening for wifi joins on 127.0.0.1:{NET_EVENT_PORT}")
+        tracker, last_err = _JoinTracker(), None
+        while True:
+            try:
+                data, _ = sock.recvfrom(2048)
+                hit = tracker.feed(data.decode("utf-8", "replace"), time.monotonic())
+                if hit:
+                    threading.Thread(target=self._on_light_joined, args=hit,
+                                     daemon=True).start()
+            except Exception as e:
+                msg = "%s: %s" % (type(e).__name__, e)
+                if msg != last_err:
+                    last_err = msg
+                    _diag_record("JOIN", "join listener error — " + msg)
+
+    def _on_light_joined(self, ip, mac):
+        _diag_record("JOIN", f"{ip} ({mac}) joined the wifi")
 
     def resync_strips(self):
         """Force every armed strip to re-enter streaming mode. The manual recovery for a freeze.
@@ -22642,6 +22718,10 @@ class SceneEngine:
             self.dropped = dropped
 
         threading.Thread(target=_monitor, daemon=True).start()
+        # React to a light joining the rig's own wifi within seconds rather than at the next
+        # 30s pass. Only the real rig: the simulator has no router telling it anything.
+        if self.real is not None and not (self._simulated or self._sim_devices):
+            threading.Thread(target=self._net_event_loop, daemon=True).start()
 
         def _signal_monitor():
             # Samples the AP station table every SIGNAL_SAMPLE_S and keeps a
