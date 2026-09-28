@@ -7591,6 +7591,31 @@ MAP_SCAN_MAX_S = 90.0
 MAP_BRIDGE_SWEEP_EVERY = 5
 
 
+# The health monitor's reconnect scan asks each missing light's old address and this many
+# either side of it (see the reconnect block in start_health_monitor). The full bridged sweep
+# runs only every RECONNECT_FULL_SWEEP_EVERY-th scan: ~10 minutes apart at the 120s backoff cap.
+RECONNECT_NEIGHBOURS = 3
+RECONNECT_FULL_SWEEP_EVERY = 5
+
+
+def _neighbour_ips(ips, spread):
+    """Each ip plus `spread` addresses either side of it on the same /24, host part 1-254."""
+    out = []
+    for ip in ips:
+        if not ip:
+            continue
+        head, _, last = ip.rpartition('.')
+        try:
+            n = int(last)
+        except ValueError:
+            continue
+        for h in range(max(1, n - spread), min(254, n + spread) + 1):
+            cand = f"{head}.{h}"
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
 def _count_bridged(ips):
     """How many of `ips` sit under settings.bridge_prefixes (reached over the bridge)."""
     prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
@@ -9818,6 +9843,7 @@ class SceneEngine:
         # reason a rescan can never fix must not buy a full broadcast+bridge sweep every 30s.
         self._reconnect_next_t = 0.0
         self._reconnect_backoff_s = 60.0
+        self._reconnect_runs = 0          # full bridged sweep every RECONNECT_FULL_SWEEP_EVERY
         self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
         self._light_heard_t = {}       # ip -> monotonic time the health sweep last heard it; the
                                        # LIGHT-DROP line says how long it had been silent
@@ -22154,8 +22180,25 @@ class SceneEngine:
                 # all night, so a light that genuinely moved address waited up to 15 minutes.
                 # Two minutes still keeps the flood rare (the lock starvation above was a
                 # 30s cadence, four times this).
+                #
+                # 2026-09-28: the scan itself is quiet now. It used every default, so each run
+                # unicast all 254 bridged addresses (the router ARP-storms the venue's wifi for
+                # every unused one -- the thing adcaf66 fixed for Map) and any light it had not
+                # met before re-armed EVERY strip, a visible blink. At a 120s cadence both ran
+                # all night. Now: local broadcast as before, the bridged side asks only the
+                # missing lights' own addresses and their neighbours (a cold start shifts
+                # addresses by one or two -- dnsmasq steps up from a MAC's "home" address when
+                # it is taken), with the full sweep on every RECONNECT_FULL_SWEEP_EVERY-th run
+                # for a light that moved further. A moved strip is armed fresh by _bus_attach,
+                # so there is nothing for a fleet re-arm to add.
                 if missing_with_id and time.time() >= self._reconnect_next_t:
-                    fresh = set(discover_govee(timeout=3.0, broadcast=True) or ())
+                    self._reconnect_runs += 1
+                    near = _neighbour_ips([lm[i] for i in missing_with_id],
+                                          RECONNECT_NEIGHBOURS)
+                    fresh = set(discover_govee(
+                        timeout=3.0, broadcast=True, hint_ips=near, rearm_on_new=False,
+                        bridge_sweep=(self._reconnect_runs % RECONNECT_FULL_SWEEP_EVERY == 0))
+                        or ())
                     self._reconnect_next_t = time.time() + self._reconnect_backoff_s
                     self._reconnect_backoff_s = min(120.0, self._reconnect_backoff_s * 2)
                     mapped_set = set(mapped)

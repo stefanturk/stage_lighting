@@ -116,16 +116,19 @@ def _run_watchdog(armed, answers):
         # The real function only ever returns None when the caller asked for the distinction.
         return (out if out is not None else ([] if not none_on_skip else None))
 
-    real_disc, real_load = sl.discover_govee, sl.load_settings
+    real_disc, real_load, real_ping = sl.discover_govee, sl.load_settings, sl._icmp_alive
     sl.discover_govee = _fake_discover
     sl.load_settings = lambda *a, **k: {"bridge_prefixes": ["192.168.68."]}
+    # These strips really are gone when they miss. Without this the bridged-strip ping check
+    # would ask the real network, and 192.168.68.60 may well be a live host on the house wifi.
+    sl._icmp_alive = lambda *a, **k: False
     try:
         try:
             eng._strip_watchdog_loop()
         except _Stop:
             pass
     finally:
-        sl.discover_govee, sl.load_settings = real_disc, real_load
+        sl.discover_govee, sl.load_settings, sl._icmp_alive = real_disc, real_load, real_ping
     return eng, calls
 
 
@@ -227,6 +230,18 @@ def main():
     check("...with the backoff growing to a cap", "min(120.0" in mon)
     check("...and the throttle resets after a reconnect actually works",
           mon.count("_reconnect_next_t = 0.0") == 1)
+    # Bryan's, 2026-09-26: the reconnect scan ran on every default -- a 254-address bridged sweep
+    # (a router ARP storm on the venue's wifi) and a fleet-wide strip re-arm for any light it had
+    # not met -- every 120s, all night.
+    check("the reconnect scan never re-arms the whole fleet",
+          re.search(r"fresh = set\(discover_govee\([^)]*rearm_on_new=False", mon, re.S) is not None)
+    check("...and sweeps the bridged subnet only every Nth run",
+          "bridge_sweep=(self._reconnect_runs % RECONNECT_FULL_SWEEP_EVERY == 0)" in mon)
+    check("...asking the missing lights' neighbours in between", "_neighbour_ips(" in mon)
+    nb = sl._neighbour_ips(["192.168.68.200", "192.168.8.1", None], 2)
+    check("neighbours stay on the /24 and inside 1-254",
+          nb == ["192.168.68.198", "192.168.68.199", "192.168.68.200", "192.168.68.201",
+                 "192.168.68.202", "192.168.8.1", "192.168.8.2", "192.168.8.3"], "%r" % (nb,))
     # The whole constructor, not a fixed-size window after a neighbouring line — that window
     # broke on 2026-09-21 the moment a comment was added above these fields, reporting a
     # regression that wasn't one.
