@@ -56,6 +56,12 @@ class _Audio(object):
     source_name = "Aux"
     source_inputs = 2
     no_signal = False
+    lost_source_name = None
+    locked = True
+
+
+class _Tap(object):
+    bpm = 124.0
 
 
 class _Eng(object):
@@ -71,6 +77,8 @@ class _Eng(object):
         self._drop_tally = {}
         self.offline_indices = set()
         self.audio_tempo = _Audio()
+        self.tap = _Tap()
+        self.tempo_source = "audio"
 
     def _armed_strip_ips(self):
         return ["192.168.68.54"]
@@ -540,8 +548,8 @@ def part_layout():
             pg.wait_for_timeout(1200)
             tiles = pg.locator(".health-tile")
             boxes = [tiles.nth(i).bounding_box() for i in range(tiles.count())]
-            check("%s: four tiles" % tag, len(boxes) == 4, len(boxes))
-            check("%s: all four on screen without scrolling" % tag,
+            check("%s: five tiles (BPM added)" % tag, len(boxes) == 5, len(boxes))
+            check("%s: all five on screen without scrolling" % tag,
                   boxes and all(bx and bx["y"] + bx["height"] <= hgt and bx["x"] + bx["width"] <= w
                                 for bx in boxes), boxes)
             over = pg.evaluate("""() => {

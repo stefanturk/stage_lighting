@@ -5641,6 +5641,9 @@ TM_SERIES = (
     # The bridge to the house wifi (see bridge_verdict). HELD between 30s polls; -1 before the
     # first one, and when that poll had no answer to time.
     "bridge_rtt_ms", "bridge_loss_pct",
+    # The tempo the lights followed (TapTempo.bpm: the ear's estimate under Auto Tap, the tapped
+    # tempo otherwise). The Health panel's BPM tile draws it to show how steady a night was.
+    "bpm",
 )
 # Series where a decimation bucket must report its MAX, not its mean: these are spike
 # detectors, and averaging a 400ms stall across a 20-sample bucket erases the thing we
@@ -5684,6 +5687,10 @@ _TM_EVENT_LAST: dict = {}         # kind -> (t_rel, entry) for storm collapsing
 # ring evicts after TM_EVENTS_MAX and collapses storms into one row, and the Health panel's
 # TONIGHT line has to count every occurrence for the whole night regardless.
 _TM_KIND_COUNT: dict = {}
+# Every TAP press that produced a tempo: [t_rel, tapped bpm]. Its own ring, not _TM_EVENTS: a
+# night of tapping must not push the problem events that ring exists for off its end.
+TM_TAPS_MAX = 5000
+_TM_TAPS: deque = deque(maxlen=TM_TAPS_MAX)
 _TM = None                        # the _SessionMetrics ring; None until _metrics_init()
 
 # Lock-free counters written from hot paths. Plain int/float updates on a plain dict: a lost
@@ -6594,6 +6601,7 @@ def _metrics_sampler(engine):
                 "probe_n": float(probe["n"]),
                 "bridge_rtt_ms": (getattr(engine, "_bridge", None) or {}).get("rtt_ms"),
                 "bridge_loss_pct": (getattr(engine, "_bridge", None) or {}).get("loss_pct"),
+                "bpm": engine.tap.bpm,
                 "cpu_unattributed": max(0.0, proc_pct
                     - sum(_loop_pct(b) for b in _CPU_BUCKETS_IN_PROC)
                     - (0.0 if wk_now is not None else _loop_pct("flush"))),
@@ -6633,6 +6641,9 @@ def _metrics_payload(since=0, events_only=False, engine=None):
                 events.append(e[:4] + [round(max(0.0, _tm_rel(now) - e[0]), 3), e[5], 1])
             else:
                 events.append(list(e))
+        # All of them, every poll: at most TM_TAPS_MAX pairs, and usually a handful. Cheaper
+        # than teaching the incremental `since` a second clock.
+        out["taps"] = [list(x) for x in _TM_TAPS]
     out["events"] = events
     if engine is not None:
         try:
@@ -12526,6 +12537,10 @@ class SceneEngine:
             # bridge_verdict + the bridged lights' count, or None before the first poll / in
             # --sim. Carries no addresses, so it is safe on this unauthenticated endpoint.
             "bridge": getattr(self, "_bridge", None),
+            # The BPM tile: the tempo the lights follow, and who is setting it.
+            "bpm": round(self.tap.bpm, 1),
+            "tempo_source": self.tempo_source,
+            "audio_lock": bool(at.locked),
         }
 
     def _armed_strip_ips(self):
@@ -24317,6 +24332,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # and the tap would do nothing at all.
                 tapped = tap.tap_bpm
                 if tapped is not None:
+                    with _TM_LOCK:
+                        _TM_TAPS.append([round(_tm_rel(), 3), round(tapped, 1)])
                     # Hand the tap to the audio PLL as an authoritative setpoint — a tap is the
                     # operator overruling the kick detector, including deliberately halving or
                     # doubling the tempo (see _BeatPLL.seed_from_tap).

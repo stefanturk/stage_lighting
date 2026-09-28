@@ -327,8 +327,8 @@ def part_layout():
         pg.wait_for_timeout(600)
         pg.evaluate("openHealth()")
         pg.wait_for_timeout(1200)
-        check("no bridge reading: four tiles, no BRIDGE",
-              pg.locator(".health-tile").count() == 4 and
+        check("no bridge reading: five tiles (BPM included), no BRIDGE",
+              pg.locator(".health-tile").count() == 5 and
               pg.locator('[data-tile="bridge"]').count() == 0)
         pg.close()
         for w, hgt in ((1024, 768), (768, 1024)):
@@ -358,7 +358,7 @@ def part_layout():
                 check("%s %s: says why" % (tag, state), got == sub, got)
                 boxes = [pg.locator(".health-tile").nth(i).bounding_box()
                          for i in range(pg.locator(".health-tile").count())]
-                check("%s %s: five tiles on screen" % (tag, state), len(boxes) == 5 and all(
+                check("%s %s: six tiles on screen" % (tag, state), len(boxes) == 6 and all(
                     bx["y"] + bx["height"] <= hgt and bx["x"] + bx["width"] <= w for bx in boxes),
                     len(boxes))
                 if w == 1024:
