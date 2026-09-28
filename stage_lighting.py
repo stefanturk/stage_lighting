@@ -7697,6 +7697,16 @@ class _JoinTracker:
         return (ip, mac)
 
 
+# How _on_light_joined asks a newly joined address: waits between tries, ~8s in all. A Govee
+# light's LAN listener comes up a moment after it has its address.
+NET_JOIN_PROBE_WAITS = (1.0, 1.0, 1.0, 2.0, 3.0)
+# One rejoin is one re-arm. The join handler and the strip watchdog both see a strip come back;
+# whichever re-arms first stamps it, and the other stays out for this long.
+REARM_DEDUPE_S = 30.0
+# The health pass and a join can both decide to move lights; one at a time.
+_move_lights_lock = threading.RLock()
+
+
 def _count_bridged(ips):
     """How many of `ips` sit under settings.bridge_prefixes (reached over the bridge)."""
     prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
@@ -9925,6 +9935,9 @@ class SceneEngine:
         self._reconnect_next_t = 0.0
         self._reconnect_backoff_s = 60.0
         self._reconnect_runs = 0          # full bridged sweep every RECONNECT_FULL_SWEEP_EVERY
+        self._joining = set()              # ips _on_light_joined is already handling
+        self._joining_lock = threading.Lock()
+        self._rearm_t = {}                 # ip -> monotonic time of its last re-arm; see REARM_DEDUPE_S
         self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
         self._light_heard_t = {}       # ip -> monotonic time the health sweep last heard it; the
                                        # LIGHT-DROP line says how long it had been silent
@@ -12086,95 +12099,106 @@ class SceneEngine:
         (seg_disabled / seg_placements). A strip that lands on a new address is re-armed ONCE,
         in the main process and in the workers -- the worker may still think the new address is
         armed from whoever had it before, and an unarmed strip ignores every frame."""
-        if not moves:
-            return
-        carry = {}
-        drv = self.real
-        # Phase 1: release every old address.
-        for pos, new_ip in moves.items():
-            if pos >= len(self.light_map):
-                continue
-            old = self.light_map[pos]
-            c = {"old": old, "strip": False, "n": None, "buf": None, "rest": None, "drv": {}}
-            if old:
+        with _move_lights_lock:
+            if not moves:
+                return
+            carry = {}
+            drv = self.real
+            # Phase 1: release every old address.
+            for pos, new_ip in moves.items():
+                if pos >= len(self.light_map):
+                    continue
+                old = self.light_map[pos]
+                c = {"old": old, "strip": False, "n": None, "buf": None, "rest": None, "drv": {}}
+                if old:
+                    if drv is not None:
+                        with drv._lock:
+                            for name in ("_last", "_last_t", "_last_true", "_resting"):
+                                d = getattr(drv, name, None)
+                                if d is not None and old in d:
+                                    c["drv"][name] = d.pop(old)
+                        c["strip"] = old in drv.strip_ips
+                        if c["strip"]:
+                            drv.strip_ips = frozenset(drv.strip_ips - {old})
+                    if self._strip_bus is not None and old in self._strip_bus.slot_of:
+                        self._bus_detach(old)
+                    with self._strip_lock:
+                        c["buf"] = self._strip_buf.pop(old, None)
+                        c["n"] = self._strip_n.pop(old, None)
+                        c["rest"] = self._strip_rest_buf.pop(old, None)
+                    for d in (self._miss_counts, self._strip_probe_ok_t, self._light_heard_t):
+                        d.pop(old, None)
+                    c["strip"] = c["strip"] or c["n"] is not None
+                carry[pos] = c
+            # Phase 2: claim every new address.
+            rearm = []
+            for pos, c in carry.items():
+                new_ip = moves[pos]
+                self.light_map[pos] = new_ip
+                if drv is not None and pos < len(drv._ips):
+                    drv._ips[pos] = new_ip
+                if not new_ip:
+                    continue
                 if drv is not None:
                     with drv._lock:
-                        for name in ("_last", "_last_t", "_last_true", "_resting"):
-                            d = getattr(drv, name, None)
-                            if d is not None and old in d:
-                                c["drv"][name] = d.pop(old)
-                    c["strip"] = old in drv.strip_ips
+                        for name, v in c["drv"].items():
+                            getattr(drv, name)[new_ip] = v
                     if c["strip"]:
-                        drv.strip_ips = frozenset(drv.strip_ips - {old})
-                if self._strip_bus is not None and old in self._strip_bus.slot_of:
-                    self._bus_detach(old)
+                        drv.strip_ips = frozenset(drv.strip_ips | {new_ip})
+                    if getattr(drv, "unheard_gate", False):
+                        drv.heard_ips = frozenset(drv.heard_ips | {new_ip})
                 with self._strip_lock:
-                    c["buf"] = self._strip_buf.pop(old, None)
-                    c["n"] = self._strip_n.pop(old, None)
-                    c["rest"] = self._strip_rest_buf.pop(old, None)
-                for d in (self._miss_counts, self._strip_probe_ok_t, self._light_heard_t):
-                    d.pop(old, None)
-                c["strip"] = c["strip"] or c["n"] is not None
-            carry[pos] = c
-        # Phase 2: claim every new address.
-        rearm = []
-        for pos, c in carry.items():
-            new_ip = moves[pos]
-            self.light_map[pos] = new_ip
-            if drv is not None and pos < len(drv._ips):
-                drv._ips[pos] = new_ip
-            if not new_ip:
-                continue
-            if drv is not None:
-                with drv._lock:
-                    for name, v in c["drv"].items():
-                        getattr(drv, name)[new_ip] = v
+                    if c["buf"] is not None:
+                        self._strip_buf[new_ip] = c["buf"]
+                    if c["n"] is not None:
+                        self._strip_n[new_ip] = c["n"]
+                    if c["rest"] is not None:
+                        self._strip_rest_buf[new_ip] = c["rest"]
                 if c["strip"]:
-                    drv.strip_ips = frozenset(drv.strip_ips | {new_ip})
-                if getattr(drv, "unheard_gate", False):
-                    drv.heard_ips = frozenset(drv.heard_ips | {new_ip})
-            with self._strip_lock:
-                if c["buf"] is not None:
-                    self._strip_buf[new_ip] = c["buf"]
-                if c["n"] is not None:
-                    self._strip_n[new_ip] = c["n"]
-                if c["rest"] is not None:
-                    self._strip_rest_buf[new_ip] = c["rest"]
-            if c["strip"]:
-                if self._strip_bus is not None and c["n"] is not None:
-                    self._bus_attach(new_ip, c["n"])
-                rearm.append(new_ip)
-        # Settings keyed by address, re-keyed by slot -- synchronously, because
-        # _resolve_seg_counts below re-reads them from disk.
-        try:
-            with _settings_write_lock:
-                try:
-                    data = json.loads(SETTINGS_PATH.read_text())
-                except (FileNotFoundError, json.JSONDecodeError):
-                    data = {}
-                data['light_map'] = [ip for ip in self.light_map
-                                     if ip is None or ip not in sw._AIR_IPS]
-                for key in ("seg_disabled", "seg_placements"):
-                    m = dict(data.get(key) or {})
-                    held = {c["old"]: m.pop(c["old"]) for c in carry.values()
-                            if c["old"] and c["old"] in m}
-                    for pos, c in carry.items():
-                        if moves[pos] and c["old"] in held:
-                            m[moves[pos]] = held[c["old"]]
-                    data[key] = m
-                _write_settings_durably(data)
-        except OSError as e:
-            print(f"[settings] Save failed: {e}")
-        for pos, c in carry.items():
-            print(f"[Reconnect] L{pos} {c['old']} → {moves[pos]} ({why})")
-            _diag_record("RECONNECT", f"L{pos} {c['old']}→{moves[pos]} ({why})")
-        self._resolve_seg_counts_live()
-        for ip in rearm:
+                    if self._strip_bus is not None and c["n"] is not None:
+                        self._bus_attach(new_ip, c["n"])
+                    rearm.append(new_ip)
+            # Settings keyed by address, re-keyed by slot -- synchronously, because
+            # _resolve_seg_counts below re-reads them from disk.
             try:
-                self.strips.rearm(ip)
-                self._strip_worker_rearm(ip)
-            except Exception:
-                pass
+                with _settings_write_lock:
+                    try:
+                        data = json.loads(SETTINGS_PATH.read_text())
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        data = {}
+                    data['light_map'] = [ip for ip in self.light_map
+                                         if ip is None or ip not in sw._AIR_IPS]
+                    for key in ("seg_disabled", "seg_placements"):
+                        m = dict(data.get(key) or {})
+                        held = {c["old"]: m.pop(c["old"]) for c in carry.values()
+                                if c["old"] and c["old"] in m}
+                        for pos, c in carry.items():
+                            if moves[pos] and c["old"] in held:
+                                m[moves[pos]] = held[c["old"]]
+                        data[key] = m
+                    _write_settings_durably(data)
+            except OSError as e:
+                print(f"[settings] Save failed: {e}")
+            for pos, c in carry.items():
+                print(f"[Reconnect] L{pos} {c['old']} → {moves[pos]} ({why})")
+                _diag_record("RECONNECT", f"L{pos} {c['old']}→{moves[pos]} ({why})")
+            self._resolve_seg_counts_live()
+            for ip in rearm:
+                try:
+                    self.strips.rearm(ip)
+                    self._strip_worker_rearm(ip)
+                    self._stamp_rearm(ip)
+                except Exception:
+                    pass
+
+    def _stamp_rearm(self, ip):
+        rt = getattr(self, "_rearm_t", None)
+        if rt is not None:
+            rt[ip] = time.monotonic()
+
+    def _rearmed_recently(self, ip, within=REARM_DEDUPE_S):
+        t = getattr(self, "_rearm_t", {}).get(ip)
+        return t is not None and time.monotonic() - t < within
 
     def _net_event_loop(self):
         """Listen for the router's "a device joined" lines (relayed by scripts/router_syslog.py)
@@ -12201,7 +12225,89 @@ class SceneEngine:
                     _diag_record("JOIN", "join listener error — " + msg)
 
     def _on_light_joined(self, ip, mac):
-        _diag_record("JOIN", f"{ip} ({mac}) joined the wifi")
+        """A device just joined the rig's own wifi (see _net_event_loop). If it is one of our
+        lights, pick it up now instead of at the next 30s health pass: ask it who it is, then
+        point its slot at it (_adopt_joined). Measured 2026-09-28 before this existed: the Stage
+        Rope sat on its remembered purple for 36s after getting its address.
+
+        Lights on a bridged wifi never get here -- their address comes from the venue's router,
+        which tells us nothing -- and keep the health pass's reconnect scan."""
+        t0 = time.monotonic()
+        if (self.real is None or self._simulated or self._sim_devices or not self.light_map
+                or ip in sw._AIR_IPS or _device_net(ip) != "local"):
+            return
+        with self._joining_lock:
+            if ip in self._joining:
+                return
+            self._joining.add(ip)
+        try:
+            sid = None
+            for wait in NET_JOIN_PROBE_WAITS:
+                time.sleep(wait)
+                if self._mapping_active:
+                    return          # Map owns discovery and the light map
+                found = discover_govee(timeout=1.0, hint_ips=[ip], broadcast=False,
+                                       none_on_skip=True, rearm_on_new=False)
+                if found and ip in found:
+                    sid = _last_scan_ids.get(ip, "")
+                    break
+            took = time.monotonic() - t0
+            if sid is None:
+                _diag_record("JOIN", f"{ip} ({mac}) joined; no Govee answer in {took:.0f}s")
+                return
+            self._adopt_joined(ip, sid, "%s, answered %.1fs after its address" % (mac, took))
+        finally:
+            with self._joining_lock:
+                self._joining.discard(ip)
+
+    def _adopt_joined(self, ip, sid, note=""):
+        """A light answered at `ip` with serial `sid` just after joining the wifi.
+
+        Its slot is found by serial (settings.device_id_map). A slot with no saved serial that
+        already holds this address is trusted, like _serial_moves does. Then:
+        - slot elsewhere: move it here through _move_lights (carries its state, vacates a slot
+          whose light this address used to be, re-arms a strip);
+        - slot already here, i.e. it rebooted on the same address: a strip lost its streaming
+          mode and is re-armed once; a bulb has its sent-colour memory dropped so the next frame
+          repaints it instead of being skipped as a duplicate.
+        Either way it is marked heard, so the unheard-gate never holds it dark."""
+        lm = list(self.light_map)
+        dev_ids = load_settings().get('device_id_map', {}) or {}
+        want_ids = {int(k): v for k, v in dev_ids.items() if str(k).isdigit() and v}
+        pos = next((p for p, w in sorted(want_ids.items()) if sid and w == sid), None)
+        if pos is None and ip in lm and not want_ids.get(lm.index(ip)):
+            pos = lm.index(ip)
+        if pos is None or pos >= len(lm):
+            _diag_record("JOIN", f"{ip} ({note}) is not on the stage map — left alone")
+            return
+        drv = self.real
+        if lm[pos] != ip:
+            with _move_lights_lock:
+                if self._mapping_active or list(self.light_map) != lm:
+                    return          # the map changed under us; the health pass will catch up
+                moves = self._serial_moves(lm, want_ids, {ip: sid})
+                if moves.get(pos) != ip:
+                    _diag_record("JOIN", f"L{pos} at {ip} ({note}) — address is held, not moved")
+                    return
+                self._move_lights(moves, why="joined")
+            if ip not in drv.strip_ips:
+                drv.forget(ip)
+            _diag_record("JOIN", f"L{pos} {lm[pos]} → {ip} ({note})")
+            return
+        self._miss_counts.pop(ip, None)
+        if getattr(drv, "unheard_gate", False):
+            drv.heard_ips = frozenset(drv.heard_ips | {ip})
+        if ip in drv.strip_ips or ip in self._strip_n:
+            if self._rearmed_recently(ip):
+                _diag_record("JOIN", f"L{pos} {ip} ({note}) — strip already re-armed")
+                return
+            self.strips.rearm(ip)
+            self._strip_worker_rearm(ip)
+            self._stamp_rearm(ip)
+            _diag_record("JOIN", f"L{pos} {ip} ({note}) — strip re-armed")
+        else:
+            drv.forget(ip)
+            _diag_record("JOIN", f"L{pos} {ip} ({note}) — bulb repainted")
 
     def resync_strips(self):
         """Force every armed strip to re-enter streaming mode. The manual recovery for a freeze.
@@ -12893,11 +12999,17 @@ class SceneEngine:
                         now_ok = time.monotonic()
                         last_ok = self._strip_probe_ok_t.get(ip)
                         self._strip_probe_ok_t[ip] = now_ok
-                        if misses.get(ip, 0) >= threshold:
+                        # _on_light_joined may already have re-armed it on its way back onto
+                        # the wifi; a second re-arm would be a second blink.
+                        if misses.get(ip, 0) >= threshold and self._rearmed_recently(ip):
+                            _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes"
+                                                  " — already re-armed on joining")
+                        elif misses.get(ip, 0) >= threshold:
                             print(f"[Strips] {ip} back after {misses[ip]} missed probes — razer re-armed")
                             _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes")
                             self.strips.rearm(ip)
                             self._strip_worker_rearm(ip)
+                            self._stamp_rearm(ip)
                             # After the re-arm, and fenced off from it: this loop is the only
                             # thing that re-arms a strip, and a line for the Health panel must
                             # never be the reason one did not happen.

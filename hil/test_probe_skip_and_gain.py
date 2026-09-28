@@ -79,6 +79,8 @@ class _Eng(object):
     STRIP_WATCH_MISSES = sl.SceneEngine.STRIP_WATCH_MISSES
     STRIP_WATCH_MISSES_BRIDGE = sl.SceneEngine.STRIP_WATCH_MISSES_BRIDGE
     _strip_watchdog_loop = sl.SceneEngine._strip_watchdog_loop
+    _stamp_rearm = sl.SceneEngine._stamp_rearm
+    _rearmed_recently = sl.SceneEngine._rearmed_recently
 
     def __init__(self, armed, ticks):
         self._strip_watch_stop = _Ev(ticks)
