@@ -83,7 +83,10 @@ def main():
     print("the loop, with workers driving")
     real_discover, real_settings, real_diag = (sl.discover_govee, sl.load_settings,
                                                sl._diag_record)
+    real_ping = sl._icmp_alive
     reachable = {LOCAL, BRIDGE}                       # both strips are on the LAN
+    pings = set()                                     # who answers ICMP right now
+    sl._icmp_alive = lambda ip, timeout_s=1.0: ip in pings
     sl.discover_govee = lambda **kw: list(reachable)
     sl.load_settings = lambda: {"bridge_prefixes": ["192.168.68."]}
     sl._diag_record = lambda *a, **k: None
@@ -121,8 +124,23 @@ def main():
         check("...and re-arms only on a real absence, never for being bridged",
               sorted(set(eng.rearmed)) == sorted([LOCAL, BRIDGE]),
               "both went absent and returned; %r" % (sorted(set(eng.rearmed)),))
+
+        # Bryan's, 2026-09-26: a bridged strip that never left the venue wifi, whose probe
+        # replies were lost (27-45% reply rate), was re-armed -- a visible blink -- 1,305 times
+        # in 75 minutes. It still answered ping, so it never went anywhere.
+        eng.rearmed.clear()
+        pings.update([LOCAL, BRIDGE])
+        reachable.clear()                             # replies lost, both still ping
+        time.sleep(0.2)
+        reachable.update([LOCAL, BRIDGE])
+        time.sleep(0.2)
+        check("a bridged strip that still pings is NOT re-armed after lost replies",
+              BRIDGE not in eng.rearmed, "%r" % (sorted(set(eng.rearmed)),))
+        check("...but a local strip keeps the old rule (its misses are real on our own AP)",
+              LOCAL in eng.rearmed, "%r" % (sorted(set(eng.rearmed)),))
     finally:
         eng._strip_watch_stop.set()
+        sl._icmp_alive = real_ping
         sl.discover_govee, sl.load_settings, sl._diag_record = (real_discover, real_settings,
                                                                real_diag)
 

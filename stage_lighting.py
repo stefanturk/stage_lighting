@@ -7050,7 +7050,14 @@ LAN_OFF_BURST_ROUNDS = 5   # how many back-to-back probes a "LAN Control is off"
 # fault in seconds instead of waiting out a five-minute timer that proved nothing either way.
 
 
-def _govee_probe_burst(ips, rounds=LAN_OFF_BURST_ROUNDS, wait_s=0.3):
+# Extra listening time after a burst when any address sits on the bridge. The burst's own
+# windows were tuned on the rig's AP, where replies land in ~28ms. At a venue (2026-09-25,
+# Bryan's) bridged lights answered in 0.5-2.5s, so a healthy one routinely replied AFTER the
+# last 0.3s window closed -- and "never answered a burst" is what quiets a bulb and names a fault.
+BRIDGE_REPLY_TAIL_S = 2.5
+
+
+def _govee_probe_burst(ips, rounds=LAN_OFF_BURST_ROUNDS, wait_s=0.3, tail_s=None):
     """Fire `rounds` back-to-back unicast Govee scans at every ip and report who NEVER answered.
 
     Returns (silent_set, asked). `asked` is False when the discovery lock was busy or port 4002
@@ -7065,6 +7072,8 @@ def _govee_probe_burst(ips, rounds=LAN_OFF_BURST_ROUNDS, wait_s=0.3):
     ips = [ip for ip in ips if ip]
     if not ips:
         return set(), True
+    if tail_s is None:
+        tail_s = BRIDGE_REPLY_TAIL_S if _count_bridged(ips) else 0.0
     if not _discovery_lock.acquire(timeout=2.0):
         return set(), False
     try:
@@ -7097,6 +7106,15 @@ def _govee_probe_burst(ips, rounds=LAN_OFF_BURST_ROUNDS, wait_s=0.3):
                     except OSError:
                         continue    # includes the per-recv timeout
                     heard.add(addr[0])
+            # Late replies from slow bridged lights -- see BRIDGE_REPLY_TAIL_S. Ends early the
+            # moment everyone has answered, so a healthy rig pays nothing for it.
+            deadline = time.time() + tail_s
+            while time.time() < deadline and any(ip not in heard for ip in ips):
+                try:
+                    _data, addr = sock.recvfrom(4096)
+                except OSError:
+                    continue
+                heard.add(addr[0])
         finally:
             sock.close()
         return {ip for ip in ips if ip not in heard}, True
@@ -12562,6 +12580,16 @@ class SceneEngine:
                         misses[ip] = 0
                     else:
                         misses[ip] = misses.get(ip, 0) + 1
+                        # A bridged strip that has missed enough probes to count as "was down"
+                        # is pinged once. If it still answers ping it never went anywhere -- the
+                        # venue's wifi lost our probe replies (Bryan's, 2026-09-26: 27-45% reply
+                        # rate, 1,305 re-arms in 75 minutes, each a visible blink on an H61D3).
+                        # A strip that really power-cycled is off the wifi for ~10s and fails
+                        # the ping, so it still gets its re-arm when it comes back.
+                        if (misses[ip] == threshold
+                                and any(ip.startswith(p) for p in bridge_prefixes)
+                                and _icmp_alive(ip, timeout_s=2.0)):
+                            misses[ip] = 0
             except Exception as e:
                 # Was a bare `pass`. This loop is the only thing that re-arms a strip, so an
                 # exception in it does not degrade gracefully -- it silently stops recovery for
@@ -22328,10 +22356,20 @@ class SceneEngine:
             # every sweep, so a light that recovers is un-quieted by the same assignment.
             # not_replying is deliberately excluded — it is not proven, and a bulb that is
             # merely having a bad 90 seconds should keep getting the show.
+            # 2026-09-28: a lan_off verdict on a BRIDGED light no longer quiets it. The burst
+            # that proves "deaf" was measured on the rig's own AP (0 of 114 healthy bursts
+            # missed); over a venue's wifi a healthy light answers 27-45% of probes, 0.5-2.5s
+            # late, and at Bryan's (2026-09-26) the trickle is what took healthy lights off the
+            # show ~50 times in 75 minutes. Sending to a bulb does not harm it
+            # (bulb-send-rate-does-not-stress-the-bulbs), and the airtime a bridged bulb uses is
+            # the venue's, not our AP's. Local lan_off and every off_network stay quiet.
             if self.real is not None:
+                _bp = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
                 self.real.quiet_ips = frozenset(
                     f["ip"] for f in faults
-                    if f["ip"] and f["state"] in ("lan_off", "off_network"))
+                    if f["ip"] and (f["state"] == "off_network"
+                                    or (f["state"] == "lan_off"
+                                        and _device_net(f["ip"], _bp) == "local")))
             self.lan_off = lan_off
             self.dropped = dropped
 

@@ -42,6 +42,7 @@ Nothing here needs lights, a desk, or the router.
 import inspect
 import os
 import sys
+import socket
 import threading
 import time
 
@@ -307,6 +308,28 @@ def main():
     check("24 faulted lights cost about the same as 1",
           many < one + 0.35, "1 ip %.3fs vs 24 ips %.3fs" % (one, many))
 
+    # A slow bridged light answers after the burst's own windows have closed (0.5-2.5s at
+    # Bryan's, 2026-09-25). The tail must hear it; without the tail it would read deaf.
+    def late_reply(delay):
+        def run():
+            time.sleep(delay)
+            u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            u.sendto(b'{"msg":{"cmd":"scan"}}', ("127.0.0.1", 4002))
+            u.close()
+        threading.Thread(target=run, daemon=True).start()
+    late_reply(0.5)
+    s_tail, a_tail = sl._govee_probe_burst(["127.0.0.1"], rounds=1, wait_s=0.05, tail_s=1.5)
+    late_reply(0.5)
+    s_none, a_none = sl._govee_probe_burst(["127.0.0.1"], rounds=1, wait_s=0.05, tail_s=0.0)
+    time.sleep(0.6)
+    check("the bridge tail hears a reply that lands after the burst",
+          (not a_tail) or s_tail == set(), "silent=%r" % (s_tail,))
+    check("without the tail the same late reply is missed",
+          (not a_none) or s_none == {"127.0.0.1"}, "silent=%r" % (s_none,))
+    check("the tail is on by default only for bridged addresses",
+          "BRIDGE_REPLY_TAIL_S if _count_bridged(ips) else 0.0"
+          in inspect.getsource(sl._govee_probe_burst))
+
     print("a proven-deaf bulb stops being streamed at")
     drv = sl.GoveeDriver.__new__(sl.GoveeDriver)
     drv._ips, drv._lock = ["10.99.0.1"], threading.Lock()
@@ -344,8 +367,11 @@ def main():
 
     msrc2 = inspect.getsource(sl.SceneEngine.start_health_monitor)
     check("only PROVEN faults are quieted — never the unproven not_replying",
-          'f["state"] in ("lan_off", "off_network")' in msrc2
+          'f["state"] == "off_network"' in msrc2 and 'f["state"] == "lan_off"' in msrc2
+          and "not_replying" not in msrc2.split("self.real.quiet_ips = frozenset(")[1][:400]
           and "self.real.quiet_ips = frozenset(" in msrc2)
+    check("a bridged lan_off light keeps getting the show (its 'deaf' proof is unreliable)",
+          '_device_net(f["ip"], _bp) == "local"' in msrc2)
     dsrc = inspect.getsource(sl.GoveeDriver._send_ip)
     check("and the driver applies it ahead of the force bypass",
           dsrc.index("self.quiet_ips") < dsrc.index("if not force:"))
