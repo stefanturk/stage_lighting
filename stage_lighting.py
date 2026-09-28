@@ -24,6 +24,7 @@ import queue
 import random
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -4395,13 +4396,16 @@ class _AudioCaptureWorker:
                 # SCENE-T to see where the gap between "mic heard it" and "light changed" is.
                 had_hit = last_hit_end is not None
                 if had_hit and not trace_had_hit:
+                    # Ring only (to_disk=False), like the other per-edge traces: it fires on
+                    # every onset after a gap, and on disk it crowded the 48h history.
                     _diag_record("AUDIO-DIM-TRACE",
-                                 f"sound onset peak={peak:.0f} gate={gate:.0f}")
+                                 f"sound onset peak={peak:.0f} gate={gate:.0f}", to_disk=False)
                     trace_quiet_logged = False
                 elif (not had_hit and not trace_quiet_logged
                         and self.shared.silent_for >= AUDIO_DIM_QUIET_S):
                     _diag_record("AUDIO-DIM-TRACE",
-                                 f"silence proven silent_for={self.shared.silent_for:.3f}s")
+                                 f"silence proven silent_for={self.shared.silent_for:.3f}s",
+                                 to_disk=False)
                     trace_quiet_logged = True
                 trace_had_hit = had_hit
 
@@ -5401,7 +5405,12 @@ def _strip_workers_spawn(n):
 # Pure instrumentation: never affects the show, and never raises — a diagnostic must
 # not be able to crash the server. Exposed via GET /diag (JSON) and /diag?file=1 (raw).
 DIAG_LOG = Path(__file__).parent / "bulb_diag.log"
-DIAG_MAX_BYTES = 2_000_000           # rolling cap; keep the most-recent tail past this
+DIAG_MAX_BYTES = 2_000_000           # small-disk cap; keep the most-recent tail past this
+# Numbered rotation where there is room for it (the Pi): bulb_diag.log.1 .. .N, DIAG_FILE_BYTES
+# each, all of them together under min(DIAG_TOTAL_MAX, 10% of free disk). A gig is 24-48h; the
+# old 2MB halve-in-place kept about 75 minutes, so 2026-09-26's clash was mostly gone by morning.
+DIAG_FILE_BYTES = 20_000_000
+DIAG_TOTAL_MAX = 200_000_000
 DIAG_SAMPLE_S = 5.0                  # how often the sampler snapshots every bulb
 _DIAG_LOCK = threading.Lock()
 _TX_PKTS: dict = {}                  # ip -> cumulative UDP color packets we've sent it
@@ -5467,6 +5476,42 @@ def _diag_write(line):
         threading.Thread(target=_diag_writer_loop, daemon=True).start()
 
 
+def _diag_keep():
+    """How many rotated generations of DIAG_LOG to keep: 0 means the small-disk behaviour
+    (halve in place at DIAG_MAX_BYTES). Asked at each rotation, so a disk that fills up
+    shrinks the history rather than the other way round."""
+    try:
+        free = shutil.disk_usage(str(DIAG_LOG.parent)).free
+    except OSError:
+        return 0
+    return max(0, min(DIAG_TOTAL_MAX, free // 10) // DIAG_FILE_BYTES - 1)
+
+def _diag_rotate():
+    """Rotate DIAG_LOG if it is over its cap. Never raises."""
+    try:
+        size = DIAG_LOG.stat().st_size
+    except OSError:
+        return
+    keep = _diag_keep()
+    try:
+        if keep == 0:
+            if size > DIAG_MAX_BYTES:
+                DIAG_LOG.write_bytes(DIAG_LOG.read_bytes()[-(DIAG_MAX_BYTES // 2):])
+            return
+        if size <= DIAG_FILE_BYTES:
+            return
+        base = str(DIAG_LOG)
+        n = keep
+        while os.path.exists("%s.%d" % (base, n + 1)):   # generations a fuller disk can't keep
+            os.remove("%s.%d" % (base, n + 1))
+            n += 1
+        for g in range(keep - 1, 0, -1):
+            if os.path.exists("%s.%d" % (base, g)):
+                os.replace("%s.%d" % (base, g), "%s.%d" % (base, g + 1))
+        os.replace(base, base + ".1")
+    except OSError:
+        pass
+
 def _diag_writer_loop():
     """Drain _DIAG_Q to disk in batches; rotate at the cap; never raises."""
     while True:
@@ -5478,10 +5523,8 @@ def _diag_writer_loop():
             batch.append(_DIAG_Q.popleft())
         if not batch:
             continue
+        _diag_rotate()
         try:
-            if DIAG_LOG.exists() and DIAG_LOG.stat().st_size > DIAG_MAX_BYTES:
-                tail = DIAG_LOG.read_bytes()[-(DIAG_MAX_BYTES // 2):]
-                DIAG_LOG.write_bytes(tail)
             with open(DIAG_LOG, "a") as f:
                 f.write("\n".join(batch) + "\n")
         except OSError:
@@ -22381,6 +22424,10 @@ class SceneEngine:
                     elapsed = max(0.001, now - prev_t)
                     prev_t = now
                     lease_ips = {ip for _, ip in _dhcp_leases()}
+                    # Off the router (the Pi) there is no lease file and no AP table, so every
+                    # bulb read "snr=? lease=N" forever -- most of the bytes in the log. Print
+                    # each field only where it can carry an answer.
+                    have_leases = os.path.exists(DHCP_LEASES)
                     ip_to_mac = _ip_to_mac()
                     with _DIAG_LOCK:
                         tx_snapshot = dict(_TX_PKTS)
@@ -22402,8 +22449,10 @@ class SceneEngine:
                         # snr present ⇒ associated to the AP; lease shows DHCP state;
                         # lan shows whether it's answering our commands.
                         parts.append(
-                            f"L{i}({ip}) tx={pps:.1f}/s snr={snr if snr is not None else '?'} "
-                            f"lease={'Y' if lease else 'N'} lan={'Y' if online else 'N'}")
+                            f"L{i}({ip}) tx={pps:.1f}/s"
+                            + (f" snr={snr}" if snr is not None else "")
+                            + ((" lease=" + ("Y" if lease else "N")) if have_leases else "")
+                            + f" lan={'Y' if online else 'N'}")
                     line = (f"SAMPLE scene={self.current} "
                             f"bps={self.tap.beat_seconds:.2f} | " + " | ".join(parts))
                     with _DIAG_LOCK:
