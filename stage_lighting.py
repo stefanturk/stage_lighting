@@ -6871,7 +6871,16 @@ def _bridge_iface_prefixes_one(name):
     try:
         out = subprocess.check_output(['ip', '-4', 'addr', 'show', name],
                                       universal_newlines=True, stderr=subprocess.DEVNULL)
-        m = re.search(r'inet (\d+\.\d+\.\d+\.\d+)/(\d+)', out)
+    except Exception:
+        return []
+    return _prefixes_from_ip_addr(out)
+
+
+def _prefixes_from_ip_addr(out):
+    """`ip -4 addr show <iface>` output -> dotted-octet prefixes covering its subnet. [] for no
+    address, or anything wider than a /16. See _bridge_iface_prefixes."""
+    try:
+        m = re.search(r'inet (\d+\.\d+\.\d+\.\d+)/(\d+)', out or "")
         if not m:
             return []
         ip_str, bits = m.group(1), int(m.group(2))
@@ -6895,8 +6904,13 @@ def _ensure_bridge_prefixes_detected():
     settings.bridge_prefixes so a router freshly bridged to a different wifi — a new venue, a
     friend's network — gets its bulbs found on the next Map session without anyone typing a
     subnet in by hand. Call at the start of a mapping session. No-op (no extra write) if nothing
-    new was detected."""
-    detected = _bridge_iface_prefixes()
+    new was detected.
+
+    On the Pi there is no uplink interface to read (the router holds it), so this asks the
+    router instead -- see _router_uplink_prefixes. Until 2026-09-28 it silently did nothing on
+    the Pi, and at Bryan's (a /22, 192.168.68-71.x) any light handed a 69-71 address was
+    invisible to the rig."""
+    detected = _bridge_iface_prefixes() or _router_uplink_prefixes()
     if not detected:
         return
     existing = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
@@ -7282,10 +7296,11 @@ def _router_ssh_key():
     return os.path.expanduser(load_settings().get('router_ssh_key', '~/.ssh/router_key'))
 
 
-def read_router_bridge():
-    """Ask the router about its bridge. Returns parse_router_bridge's dict, or None when the
-    router can't be asked (no key, SSH refused, timeout). Never raises; never blocks longer
-    than BRIDGE_SSH_TIMEOUT_S. The router's dropbear only speaks the legacy algorithms."""
+def _router_run(remote_cmd):
+    """Run one command on the router over the Pi's SSH key. Returns its stdout as text, or None
+    when the router can't be asked (no key, SSH refused, timeout, non-zero exit). Never raises;
+    never blocks longer than BRIDGE_SSH_TIMEOUT_S. The router's dropbear only speaks the legacy
+    algorithms."""
     key = _router_ssh_key()
     if not os.path.exists(key):
         return None
@@ -7295,7 +7310,7 @@ def read_router_bridge():
            "-o", "LogLevel=ERROR",
            "-o", "HostKeyAlgorithms=+ssh-rsa", "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
            "-o", "KexAlgorithms=+diffie-hellman-group14-sha1",
-           "root@" + host, _BRIDGE_ROUTER_CMD.format(sta=_sta_iface())]
+           "root@" + host, remote_cmd]
     try:
         out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              stdin=subprocess.DEVNULL, timeout=BRIDGE_SSH_TIMEOUT_S)
@@ -7303,7 +7318,24 @@ def read_router_bridge():
         return None
     if out.returncode != 0:
         return None
-    return parse_router_bridge(out.stdout.decode("utf-8", "replace"))
+    return out.stdout.decode("utf-8", "replace")
+
+
+def read_router_bridge():
+    """Ask the router about its bridge. Returns parse_router_bridge's dict, or None when the
+    router can't be asked. See _router_run."""
+    out = _router_run(_BRIDGE_ROUTER_CMD.format(sta=_sta_iface()))
+    return None if out is None else parse_router_bridge(out)
+
+
+def _router_uplink_prefixes():
+    """The bridged wifi's subnet as prefixes, read from the ROUTER's uplink interface -- the
+    Pi's own fallback for _bridge_iface_prefixes, which can only read interfaces on this box.
+    [] when the router can't be asked or the uplink has no address."""
+    if _on_router():
+        return []
+    out = _router_run("ip -4 addr show " + _sta_iface())
+    return _prefixes_from_ip_addr(out) if out else []
 
 
 def bridge_ping(ip, count=BRIDGE_PINGS):
@@ -22260,6 +22292,10 @@ class SceneEngine:
         if gated:
             self.real.heard_ips = frozenset()
             self.real.unheard_gate = True
+            # Learn the bridged wifi's whole subnet now, not only when Map opens: the reconnect
+            # scan and every reply filter use bridge_prefixes, and a /22 venue (Bryan's, and
+            # HomeNet itself: 192.168.68.61/22) hands out 69-71.x too. One SSH, backgrounded.
+            threading.Thread(target=_ensure_bridge_prefixes_detected, daemon=True).start()
 
         def _startup_listen():
             """Hold the scene off every mapped bulb until that bulb has answered us once.

@@ -124,6 +124,38 @@ def main():
     check("a targeted health check sweeps nothing", quiet["sweeps"] == [],
           "%d sweeps — the watchdog must stay cheap" % len(quiet["sweeps"]))
 
+    print("on the Pi, the bridged subnet is read from the router")
+    # HomeNet itself is a /22 (router uplink 192.168.68.61/22, 2026-09-28), and so was
+    # Bryan's venue. On the Pi there is no uplink interface to read locally, so detection used
+    # to return nothing and 69-71.x lights were never accepted.
+    saved = (sl._bridge_iface_prefixes, sl._router_run, sl._on_router, sl.load_settings,
+             sl.mutate_settings)
+    written = {}
+    try:
+        sl._bridge_iface_prefixes = lambda name=None: []
+        sl._on_router = lambda: False
+        sl._router_run = lambda cmd: ("    inet 192.168.68.61/22 brd 192.168.71.255 scope "
+                                      "global sta1\n") if cmd.startswith("ip -4 addr show") else None
+        sl.load_settings = lambda: {"bridge_prefixes": ["192.168.68."]}
+
+        def _mut(fn):
+            d = {}
+            fn(d)
+            written.update(d)
+        sl.mutate_settings = _mut
+        check("the router's uplink subnet becomes prefixes",
+              sl._router_uplink_prefixes() == ["192.168.68.", "192.168.69.", "192.168.70.",
+                                               "192.168.71."], repr(sl._router_uplink_prefixes()))
+        sl._ensure_bridge_prefixes_detected()
+        check("...and the missing /24s are added to bridge_prefixes",
+              written.get("bridge_prefixes") == ["192.168.68.", "192.168.69.", "192.168.70.",
+                                                 "192.168.71."], repr(written))
+        sl._router_run = lambda cmd: None
+        check("a router that can't be asked adds nothing", sl._router_uplink_prefixes() == [])
+    finally:
+        (sl._bridge_iface_prefixes, sl._router_run, sl._on_router, sl.load_settings,
+         sl.mutate_settings) = saved
+
     print("PASS" if all(results) else "FAIL")
     return 0 if all(results) else 1
 
