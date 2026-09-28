@@ -12694,6 +12694,9 @@ class SceneEngine:
         button in the Health panel). Do not put a timer back without solving the blink first —
         see StripDriver's comment block for the full history and the constraint."""
         misses = {}
+        heard_once = set()      # strips that have answered this loop at least once this run
+        boot_checked = set()    # unheard strips we have already pinged once
+        boot_absent = set()     # ...and found not even on the network: re-arm on first answer
         while not self._strip_watch_stop.is_set():
             _loop_cpu("stripwatch")
             self._strip_watch_stop.wait(self.STRIP_WATCH_S)
@@ -12729,7 +12732,17 @@ class SceneEngine:
                     threshold = (self.STRIP_WATCH_MISSES_BRIDGE
                                  if any(ip.startswith(p) for p in bridge_prefixes)
                                  else self.STRIP_WATCH_MISSES)
+                    # A strip never heard in this run was armed (its one razer-ON sent) while
+                    # it may still have been booting -- after a whole-rig power-on the strips,
+                    # the AP and the Pi all come back together. If it was not even on the
+                    # network then (no ping), one miss is enough: it is re-armed the moment it
+                    # first answers, instead of sitting dark until someone presses Re-sync.
+                    # A lost reply from a strip that pings is not that, and gets no re-arm.
+                    if ip in boot_absent:
+                        threshold = 1
                     if ip in found:
+                        heard_once.add(ip)
+                        boot_absent.discard(ip)     # threshold above already used it
                         # Stamped for the health monitor, which asks the same question of the
                         # same device with the same packet every 30s instead of every 1.5s and
                         # would otherwise out-vote this loop on worse evidence. See
@@ -12755,6 +12768,10 @@ class SceneEngine:
                         misses[ip] = 0
                     else:
                         misses[ip] = misses.get(ip, 0) + 1
+                        if (ip not in heard_once and ip not in boot_checked):
+                            boot_checked.add(ip)
+                            if not _icmp_alive(ip, timeout_s=1.0):
+                                boot_absent.add(ip)
                         # A bridged strip that has missed enough probes to count as "was down"
                         # is pinged once. If it still answers ping it never went anywhere -- the
                         # venue's wifi lost our probe replies (Bryan's, 2026-09-26: 27-45% reply

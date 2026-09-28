@@ -102,9 +102,15 @@ class _Eng(object):
         self.worker_rearmed.append(ip)
 
 
-def _run_watchdog(armed, answers):
+def _run_watchdog(armed, answers, prime=True, pings=False):
     """Run the real watchdog for len(answers) passes. Each entry is what discover_govee
-    returns that pass: None = lock skip, or a list of ips that answered."""
+    returns that pass: None = lock skip, or a list of ips that answered.
+
+    Every strip answers one extra pass first: these cases are about a strip that was already
+    streaming. A strip missing from the very start of a run is a different rule (it is re-armed
+    on its first answer if it was not even on the network) -- see _strip_watchdog_loop."""
+    if prime:
+        answers = [list(armed)] + list(answers)
     eng = _Eng(armed, len(answers))
     seq = list(answers)
     calls = []
@@ -121,7 +127,7 @@ def _run_watchdog(armed, answers):
     sl.load_settings = lambda *a, **k: {"bridge_prefixes": ["192.168.68."]}
     # These strips really are gone when they miss. Without this the bridged-strip ping check
     # would ask the real network, and 192.168.68.60 may well be a live host on the house wifi.
-    sl._icmp_alive = lambda *a, **k: False
+    sl._icmp_alive = lambda *a, **k: pings
     try:
         try:
             eng._strip_watchdog_loop()
@@ -213,6 +219,14 @@ def main():
           "%r" % (got.get("skip"),))
     check("...and still returns [] for every caller that did not ask",
           got.get("legacy") == [], "%r" % (got.get("legacy"),))
+
+    print("a strip that was still booting when the show started")
+    eng, _ = _run_watchdog([ROPE], [[], [ROPE]], prime=False, pings=False)
+    check("off the network at start (no ping): re-armed the moment it first answers",
+          eng.strips.rearmed == [ROPE], "re-armed %s" % (eng.strips.rearmed,))
+    eng, _ = _run_watchdog([LOCAL], [[], [LOCAL]], prime=False, pings=True)
+    check("...but a lost first reply from a strip that pings re-arms nothing",
+          eng.strips.rearmed == [], "re-armed %s" % (eng.strips.rearmed,))
 
     print("the health monitor makes the same distinction")
     mon = SRC.split("def start_health_monitor", 1)[1].split("\n        def _signal_monitor", 1)[0]
