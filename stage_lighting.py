@@ -11911,6 +11911,155 @@ class SceneEngine:
     def _strip_worker_rearm(self, ip):
         self._worker_send_all({"rearm": [ip]})
 
+    @staticmethod
+    def _serial_moves(lm, want_ids, ids_at):
+        """Which slots should follow their light to another address, from one probe pass.
+
+        lm       -- the light_map snapshot (index -> ip or None)
+        want_ids -- index -> the Govee serial that slot was mapped to (settings.device_id_map)
+        ids_at   -- ip -> serial ("" if the reply carried none), for addresses that ANSWERED
+                    this pass only
+
+        Returns {index: new_ip or None}. None means "this address now belongs to a different
+        light and the slot's own light was not heard anywhere" -- the slot is vacated so no two
+        slots ever share an address, and the reconnect scan goes looking for it by serial.
+
+        Why: a cold start loses the router's lease table and addresses shift by one or two, so
+        light A can land on light B's old address. Judged by address, B's slot "answers" (it is
+        A playing B's position), A's slot is missing, and A can never be found because its new
+        address is already mapped. Judged by serial, both follow their own light. A slot whose
+        reply carried no serial is trusted as-is -- no evidence, no move."""
+        where = {}
+        for ip, sid in ids_at.items():
+            if sid:
+                where.setdefault(sid, ip)
+        moves, taken = {}, set()
+        for pos, ip in enumerate(lm):
+            want = want_ids.get(pos)
+            if not want:
+                continue
+            answered = bool(ip) and ip in ids_at
+            here = ids_at.get(ip) if answered else None
+            if answered and (not here or here == want):
+                continue                      # right light, or it answered with no serial
+            new = where.get(want)
+            if new and new != ip and new not in taken:
+                moves[pos] = new
+                taken.add(new)
+            elif answered:
+                moves[pos] = None             # someone else is on this address now
+            # else: silent here and not heard elsewhere -- the reconnect scan's job
+        # A slot that is correct where it stands keeps its address even if another wanted it,
+        # and so does a slot with no saved serial: we cannot prove it wrong, and taking its
+        # address would leave two slots on one light.
+        keep = {lm[p] for p in range(len(lm))
+                if p not in moves and lm[p]
+                and (not want_ids.get(p)
+                     or (lm[p] in ids_at and ids_at[lm[p]] in ("", None, want_ids.get(p))))}
+        return {p: (n if n not in keep else None) for p, n in moves.items()
+                if not (n is None and lm[p] is None)}
+
+    def _move_lights(self, moves, why="serial"):
+        """Point each slot in `moves` ({index: new_ip or None}) at its new address, carrying
+        EVERYTHING the rig keeps per address with it. Two phases, so a swap (A takes B's address
+        while B moves on) cannot hand one light's state to the other: every old address is fully
+        released first, then every new one is claimed.
+
+        Carried: driver colour/dedupe state and the strip flag, strip buffers and segment count,
+        the output-bus slot, the unheard-gate, miss counters, and the settings keyed by address
+        (seg_disabled / seg_placements). A strip that lands on a new address is re-armed ONCE,
+        in the main process and in the workers -- the worker may still think the new address is
+        armed from whoever had it before, and an unarmed strip ignores every frame."""
+        if not moves:
+            return
+        carry = {}
+        drv = self.real
+        # Phase 1: release every old address.
+        for pos, new_ip in moves.items():
+            if pos >= len(self.light_map):
+                continue
+            old = self.light_map[pos]
+            c = {"old": old, "strip": False, "n": None, "buf": None, "rest": None, "drv": {}}
+            if old:
+                if drv is not None:
+                    with drv._lock:
+                        for name in ("_last", "_last_t", "_last_true", "_resting"):
+                            d = getattr(drv, name, None)
+                            if d is not None and old in d:
+                                c["drv"][name] = d.pop(old)
+                    c["strip"] = old in drv.strip_ips
+                    if c["strip"]:
+                        drv.strip_ips = frozenset(drv.strip_ips - {old})
+                if self._strip_bus is not None and old in self._strip_bus.slot_of:
+                    self._bus_detach(old)
+                with self._strip_lock:
+                    c["buf"] = self._strip_buf.pop(old, None)
+                    c["n"] = self._strip_n.pop(old, None)
+                    c["rest"] = self._strip_rest_buf.pop(old, None)
+                for d in (self._miss_counts, self._strip_probe_ok_t, self._light_heard_t):
+                    d.pop(old, None)
+                c["strip"] = c["strip"] or c["n"] is not None
+            carry[pos] = c
+        # Phase 2: claim every new address.
+        rearm = []
+        for pos, c in carry.items():
+            new_ip = moves[pos]
+            self.light_map[pos] = new_ip
+            if drv is not None and pos < len(drv._ips):
+                drv._ips[pos] = new_ip
+            if not new_ip:
+                continue
+            if drv is not None:
+                with drv._lock:
+                    for name, v in c["drv"].items():
+                        getattr(drv, name)[new_ip] = v
+                if c["strip"]:
+                    drv.strip_ips = frozenset(drv.strip_ips | {new_ip})
+                if getattr(drv, "unheard_gate", False):
+                    drv.heard_ips = frozenset(drv.heard_ips | {new_ip})
+            with self._strip_lock:
+                if c["buf"] is not None:
+                    self._strip_buf[new_ip] = c["buf"]
+                if c["n"] is not None:
+                    self._strip_n[new_ip] = c["n"]
+                if c["rest"] is not None:
+                    self._strip_rest_buf[new_ip] = c["rest"]
+            if c["strip"]:
+                if self._strip_bus is not None and c["n"] is not None:
+                    self._bus_attach(new_ip, c["n"])
+                rearm.append(new_ip)
+        # Settings keyed by address, re-keyed by slot -- synchronously, because
+        # _resolve_seg_counts below re-reads them from disk.
+        try:
+            with _settings_write_lock:
+                try:
+                    data = json.loads(SETTINGS_PATH.read_text())
+                except (FileNotFoundError, json.JSONDecodeError):
+                    data = {}
+                data['light_map'] = [ip for ip in self.light_map
+                                     if ip is None or ip not in sw._AIR_IPS]
+                for key in ("seg_disabled", "seg_placements"):
+                    m = dict(data.get(key) or {})
+                    held = {c["old"]: m.pop(c["old"]) for c in carry.values()
+                            if c["old"] and c["old"] in m}
+                    for pos, c in carry.items():
+                        if moves[pos] and c["old"] in held:
+                            m[moves[pos]] = held[c["old"]]
+                    data[key] = m
+                _write_settings_durably(data)
+        except OSError as e:
+            print(f"[settings] Save failed: {e}")
+        for pos, c in carry.items():
+            print(f"[Reconnect] L{pos} {c['old']} → {moves[pos]} ({why})")
+            _diag_record("RECONNECT", f"L{pos} {c['old']}→{moves[pos]} ({why})")
+        self._resolve_seg_counts()
+        for ip in rearm:
+            try:
+                self.strips.rearm(ip)
+                self._strip_worker_rearm(ip)
+            except Exception:
+                pass
+
     def resync_strips(self):
         """Force every armed strip to re-enter streaming mode. The manual recovery for a freeze.
 
@@ -22158,14 +22307,28 @@ class SceneEngine:
             if self.real is not None and getattr(self.real, "unheard_gate", False):
                 self.real.heard_ips = frozenset(self.real.heard_ips | found_set)
 
+            # Identity is the serial, not the address. Every answer names the device that sent
+            # it, so check each slot is still talking to ITS light: after a cold start two
+            # lights can trade addresses, and judged by address alone both slots look fine.
+            # See _serial_moves.
+            dev_id_map = load_settings().get('device_id_map', {}) or {}
+            want_ids = {int(k): v for k, v in dev_id_map.items() if str(k).isdigit() and v}
+            moves = self._serial_moves(
+                lm, want_ids, {ip: _last_scan_ids.get(ip, "") for ip in found_set})
+            if moves and not self._mapping_active and list(self.light_map) == lm:
+                self._move_lights(moves, why="serial")
+                lm = list(self.light_map)
+                mapped = [ip for ip in lm if ip is not None and ip not in sw._AIR_IPS]
+
             # Auto-reconnect: if any device didn't respond, check whether it moved to
             # a new DHCP IP (common for bridged 192.168.68.x devices). We match by the
-            # stable Govee hardware device ID captured at mapping time.
+            # stable Govee hardware device ID captured at mapping time. A slot left with no
+            # address by _serial_moves (its address went to another light) is looked for too.
             missing_ips = {ip for ip in mapped if ip not in found_set}
-            if missing_ips:
-                dev_id_map = load_settings().get('device_id_map', {})
+            vacated = [i for i, ip in enumerate(lm) if ip is None and want_ids.get(i)]
+            if missing_ips or vacated:
                 missing_with_id = [i for i, ip in enumerate(lm)
-                                   if ip in missing_ips and dev_id_map.get(str(i))]
+                                   if want_ids.get(i) and (ip is None or ip in missing_ips)]
                 # Backoff. A full scan is not the cheap targeted probe above: it broadcasts,
                 # ARP-sweeps br-lan AND unicasts up to BRIDGE_SWEEP_MAX addresses of the
                 # bridged subnet, holding _discovery_lock for seconds. A device that is
@@ -22206,47 +22369,21 @@ class SceneEngine:
                         old_ip = lm[pos]
                         # Only move a slot that still holds what we measured; a remap in the
                         # meantime owns it now.
-                        if pos >= len(self.light_map) or self.light_map[pos] != old_ip:
+                        if (self._mapping_active or pos >= len(self.light_map)
+                                or self.light_map[pos] != old_ip):
                             continue
-                        expected_id = dev_id_map[str(pos)]
+                        expected_id = want_ids[pos]
                         for new_ip in fresh - mapped_set:
                             if _last_scan_ids.get(new_ip) == expected_id:
-                                self.light_map[pos] = new_ip
+                                self._move_lights({pos: new_ip}, why="auto")
                                 lm[pos] = new_ip
-                                if self.real and pos < len(self.real._ips):
-                                    with self.real._lock:
-                                        for d in (self.real._last, self.real._last_t,
-                                                  self.real._last_true, self.real._resting):
-                                            if old_ip in d:
-                                                d[new_ip] = d.pop(old_ip)
-                                    self.real._ips[pos] = new_ip
-                                    # Carry the strip flag to the new address before any
-                                    # write can reach it; the re-resolve below confirms it.
-                                    if old_ip in self.real.strip_ips:
-                                        self.real.strip_ips = frozenset(
-                                            (self.real.strip_ips - {old_ip}) | {new_ip})
-                                with self._strip_lock:
-                                    if old_ip in self._strip_buf:
-                                        self._strip_buf[new_ip] = self._strip_buf.pop(old_ip)
-                                    if old_ip in self._strip_n:
-                                        self._strip_n[new_ip] = self._strip_n.pop(old_ip)
-                                # Re-key the output bus too, or the workers keep streaming to
-                                # the dead address and the strip that just came back sits dark.
-                                if self._strip_bus is not None and old_ip in self._strip_bus.slot_of:
-                                    self._bus_detach(old_ip)
-                                    self._bus_attach(new_ip, self._strip_n.get(new_ip, 1))
                                 found_set.add(new_ip)
                                 mapped_set.add(new_ip)
                                 missing_ips.discard(old_ip)
-                                save_settings(list(self.light_map))
-                                print(f"[Reconnect] L{pos} {old_ip} → {new_ip} (auto)")
-                                _diag_record("RECONNECT", f"L{pos} {old_ip}→{new_ip} id={expected_id}")
                                 # It worked, so the next device to go missing deserves an
                                 # immediate look rather than inheriting this one's backoff.
                                 self._reconnect_next_t = 0.0
                                 self._reconnect_backoff_s = 60.0
-                                # Re-key the strip/bulb split to the new address.
-                                self._resolve_seg_counts()
                                 break
 
             ip2mac = _ip_to_mac()          # leases + ARP — covers bulbs holding no lease
