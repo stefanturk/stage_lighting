@@ -6561,6 +6561,9 @@
     'BRIDGE-DOWN':   ['bad',  null, 'lights'],
     'BRIDGE-UP':     ['ok',   null, 'lights'],
     'BRIDGE-WEAK':   ['warn', null, 'lights'],
+    // Two devices answering for one light's address (see _clash_check). The server's text
+    // already says what to do about it.
+    'ADDR-CLASH':    ['bad',  null, 'lights'],
   };
 
   function openHealth() {

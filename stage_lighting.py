@@ -6948,6 +6948,21 @@ def _arp_ips():
         pass
     return ips
 
+def _arp_macs():
+    """ip -> mac from this machine's own ARP table, complete entries only. Unlike _ip_to_mac
+    it never consults DHCP leases: the clash watch needs the MAC that is ANSWERING for an
+    address right now, not the one the router last handed it to."""
+    m = {}
+    try:
+        with open('/proc/net/arp') as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 4 and p[2] == '0x2' and not p[0].startswith('127.'):
+                    m[p[0]] = p[3].lower()
+    except OSError:
+        pass
+    return m
+
 DHCP_LEASES = "/tmp/dhcp.leases"
 
 def _dhcp_leases():
@@ -9752,6 +9767,10 @@ class SceneEngine:
         # time of the CURRENT drop, None while the light is up. Memory only, like every other
         # telemetry store (see the _TM module comment).
         self._drop_tally = {}
+        # Address-clash watch (see _clash_check): ip -> [(monotonic t, mac), ...] MAC changes
+        # seen in the last CLASH_WINDOW_S, and ip -> monotonic time we last warned about it.
+        self._arp_seen = {}
+        self._clash_warned = {}
         # ip -> monotonic time a razer-armed strip last ANSWERED the watchdog's probe. Stamped by
         # _strip_watchdog_loop (every STRIP_WATCH_S) and read by the health monitor, which probes
         # the same devices with the same packet 20x less often — see _strip_answering_now.
@@ -11880,6 +11899,50 @@ class SceneEngine:
         _tm_event("LIGHT-BACK", "%s back%s" % (
             self._grid_label(i), (" after %s" % _fmt_dur(down)) if down is not None else ""),
             sev=1, gap=0)
+
+    # A MAC that comes BACK to an address within this window means two devices are taking
+    # turns answering for it. One change is just a light that got a new lease.
+    CLASH_WINDOW_S = 600.0
+
+    def _clash_check(self, arp, now=None):
+        """Warn when two devices are sharing one mapped light's address.
+
+        2026-09-26 at Bryan's: after a cold start the router leased 192.168.8.200 to Stage Rope
+        L21 while the mixer sat on the same address as a hand-set static. Each device
+        answered for .200 in turn — the rope froze purple and the iPad's mixer page died — and
+        nothing on the Health panel said why. On a shared address the ARP table flips back and
+        forth between the two MACs, A -> B -> A; a light that merely moved shows A -> B once.
+
+        `arp` is ip -> mac (see _arp_macs). Only LAN-side addresses: a bridged light always
+        shows the router's MAC, so it could never flip. Returns the ips warned about this call,
+        for a test; the I/O is the caller's."""
+        now = time.monotonic() if now is None else now
+        bp = self._cached_bridge_prefixes or ["192.168.68."]
+        warned = []
+        for i, ip in enumerate(list(self.light_map)):
+            if ip is None or ip in sw._AIR_IPS or any(ip.startswith(p) for p in bp):
+                continue
+            mac = arp.get(ip)
+            if not mac:
+                continue
+            seen = [s for s in self._arp_seen.get(ip, ()) if now - s[0] <= self.CLASH_WINDOW_S]
+            if not seen or seen[-1][1] != mac:
+                seen.append((now, mac))
+            self._arp_seen[ip] = seen
+            macs = [m for _, m in seen]
+            if mac not in macs[:-1]:
+                continue           # first sighting of this MAC in the window — not a flip back
+            if now - self._clash_warned.get(ip, -1e9) < self.CLASH_WINDOW_S:
+                continue
+            self._clash_warned[ip] = now
+            other = next(m for m in reversed(macs) if m != mac)
+            _diag_record("CLASH", "L%d %s answered by %s AND %s within %.0fs" % (
+                i, ip, mac, other, now - seen[0][0]))
+            _tm_event("ADDR-CLASH", "%s is sharing %s with another device. Unplug it for 10 "
+                      "seconds and plug it back in, so it asks the router for a new address."
+                      % (self._grid_label(i), ip), sev=3, gap=0)
+            warned.append(ip)
+        return warned
 
     def _bridge_poll(self, router, rtts, sent, now=None):
         """Fold one bridge reading into self._bridge and the timeline. The I/O is the caller's
@@ -22251,6 +22314,10 @@ class SceneEngine:
                     p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
                 if self._simulated:
                     continue
+                try:          # a telemetry fault must not stop the signal sampling below
+                    self._clash_check(_arp_macs())
+                except Exception:
+                    pass
                 # Uplink to the bridged wifi. Sampled HERE rather than in signal_levels() for the
                 # same reason the station table is: iwinfo's fork cost scales with this process's
                 # RSS (~30-40ms/call) and /state rebuilds far more often than every 4s.
