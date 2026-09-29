@@ -10999,6 +10999,15 @@ class SceneEngine:
         # but only one is live at once, so a single "scene" bucket is the right granularity.
         _loop_cpu("scene")
         _PACE["scene_ticks"] += 1       # see _PACE — one increment per rendered scene frame
+        # With strip recipes live the workers draw the stage on their own ticks, and a steady
+        # recipe scene can legitimately send nothing for many seconds (a quiet Sparkle, Disco
+        # between recolours, Fireworks between blasts). A loop still reaching this call is
+        # alive, so that silence is not a freeze: stamp it here, or _stall_check restarts a
+        # healthy scene every 10s. Live 2026-09-28: 37 false STALLs across sparkle, fireworks
+        # and disco, each a visible re-rollout. A wedged loop never gets here, so it is still
+        # caught.
+        if self._desc_live or getattr(self, '_fw_desc_live', False):
+            self._last_frame_t = time.monotonic()
         period = self._frame_dt()
         now = time.monotonic()
         # Frame BODY wall time: from the moment the previous call handed back a sleep duration
@@ -22715,7 +22724,10 @@ class SceneEngine:
         self._stall_count += 1
         self._last_stall = time.strftime("%Y-%m-%d %H:%M:%S")
         _crash_log(f"SCENE-STALL scene={self.current} no frame for {age:.1f}s — auto-restarting")
-        _tm_event("STALL", f"{self.current}: no frame for {age:.1f}s — auto-restarted", sev=3, gap=0)
+        # Scene-wide, not one light: it is the scene's own drawing that stopped. The text says
+        # which scene and how long, and the Health panel shows it as written.
+        _tm_event("STALL", f"{self.current.capitalize()} stopped drawing for {age:.0f}s — "
+                  f"restarted it (whole stage, not one light)", sev=3, gap=0)
         threading.Thread(target=lambda: self.set_scene(self.current, reason="stall-restart"), daemon=True).start()
 
     def start_health_monitor(self):
