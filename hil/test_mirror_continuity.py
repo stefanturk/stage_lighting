@@ -54,12 +54,17 @@ def main():
     eng = rig_engine()
     strips = {d: eng._dev_slot_lists[d] for d in sorted(SEG_COUNTS)}
 
-    print("the geometry really is the awkward one (guards every check below)")
+    # Until 2026-10-01 this map was the awkward case: interior strips ran VERTICALLY, so
+    # _rows_slots split it into ~89 pseudo-rows and rank-within-row jumped mid-strip. Strips now
+    # lie flat along their real row (_strip_coords / _row_x_layout), so the pseudo-rows and the
+    # old formula's failure on them are gone; the continuity checks below still hold the line.
+    print("the strips lie flat along the rig's 4 real rows")
     rows = sl.SceneEngine._rows_slots(eng)
-    check("the rig has far more pseudo-rows than its 4 real rows", len(rows) > 40,
+    check("the rig has exactly its 4 real rows", len(rows) == 4,
           "%d rows, lengths %d..%d" % (len(rows), min(map(len, rows)), max(map(len, rows))))
-    check("and they are of unequal length — which is what flips rank mid-strip",
-          len(set(map(len, rows))) > 1, "%d distinct row lengths" % len(set(map(len, rows))))
+    check("and every strip sits in one of them",
+          all(len({eng._slot_xy[s][1] for s in seq}) == 1 for seq in strips.values()),
+          "each strip's segments share one y")
 
     print("distance from the stage centre is continuous along every strip")
     rad = sl.SceneEngine._radial_map(eng)
@@ -104,7 +109,9 @@ def main():
     for dev, seq in strips.items():
         span = max(rad[s] for s in seq) - min(rad[s] for s in seq)
         cycles = span * RING_SPAN_D
-        want = 0.25 if len(seq) < 20 else 1.0
+        # 0.9, not 1.0: a strip now lies flat from the middle outward (2026-10-01), so the long
+        # front ropes cover a little less radius than the old vertical columns did (0.99 cycles).
+        want = 0.25 if len(seq) < 20 else 0.9
         check("strip %d shows %.2f ring cycles end to end" % (dev, cycles), cycles >= want,
               "distance spans %.3f over %d segments" % (span, len(seq)))
 
@@ -122,27 +129,6 @@ def main():
           src.count("math.cos(2 * math.pi * (t - d * RING_SPAN_D))") == 1)
 
     print("and the OLD rank formula really did break on this exact rig")
-    # Without this the tests above could pass on a geometry that never had the bug. This is the
-    # pre-2026-09-21 expression, reproduced here only to prove the fixture is the hard case.
-    n_rows = max(1, len(rows))
-    old = {}
-    for ri, row in enumerate(rows):
-        n = len(row)
-        for si, slot in enumerate(row):
-            old[slot] = (sl.SceneEngine._row_edge_weight(eng, si, n), ri / n_rows)
-    old_worst, old_at = 0.0, None
-    for ti in range(48):
-        t = ti / 48.0
-        for dev, seq in strips.items():
-            vals = [0.5 + 0.5 * math.cos(2 * math.pi * (t - old[s][0] * RING_SPAN_D - old[s][1]))
-                    for s in seq]
-            gaps = [abs(a - b) for a, b in zip(vals, vals[1:])]
-            if max(gaps) > old_worst:
-                old_worst, old_at = max(gaps), (dev, gaps.index(max(gaps)) + 1)
-    check("the old formula jumped hard between neighbouring segments", old_worst > 0.8,
-          "worst %.2f of the 0..1 range, strip %d at segment %s"
-          % (old_worst, old_at[0], old_at[1]))
-
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
 

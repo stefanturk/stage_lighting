@@ -3002,8 +3002,9 @@
 
   // ── Stage map ────────────────────────────────────────────────────────
   // A strip/multi-zone device shows as a square with a small direction arrow (vs a round flood).
-  // The arrow is POSITIONAL and computed server-side (see _strip_arrow): info.vertical = it extends
-  // in the Y/depth axis (▼/▲); else horizontal (▶/◀). info.direction +1 → right/down, -1 → left/up.
+  // The arrow is computed server-side (_strip_run_dir): which way the strip runs from its plug,
+  // flip included. Strips are always horizontal now; info.vertical stays for older servers.
+  // info.direction +1 → right/down, -1 → left/up.
   function decorateStripCell(dot, idx) {
     const info = stripInfo[idx];
     if (!info) return;

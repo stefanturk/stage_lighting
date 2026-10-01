@@ -48,16 +48,19 @@ def _engine(spec="4x15,8x1", rows=None):
     return eng
 
 
-def _kind(rgb):
+def _kind(rgb, complements=True):
     """'old' (red family), 'new' (blue family), or None (dark / pale / in between)."""
     r, g, b = (x / 255.0 for x in rgb[:3])
     h, s, v = colorsys.rgb_to_hsv(r, g, b)
     if v < 0.08 or s < 0.3:
         return None
     # Checkers and Split also paint the colour's pale complement: cyan for red, yellow for blue.
-    if abs(h - 0.5) < 0.08:
+    # Off for the field scenes: Ocean tilts the hue along the stage, and since strips lie flat at
+    # their full length (2026-10-01) the far end of a blue rope reaches toward cyan. That is the
+    # NEW colour's tilt, not red's complement.
+    if complements and abs(h - 0.5) < 0.08:
         return "old"
-    if abs(h - 0.167) < 0.08:
+    if complements and abs(h - 0.167) < 0.08:
         return "new"
     if s < 0.45:
         return None
@@ -68,7 +71,7 @@ def _kind(rgb):
     return None
 
 
-def _run(eng, scene, secs, press_after=1.5, drift=0.0):
+def _run(eng, scene, secs, press_after=1.5, drift=0.0, complements=True):
     """Start `scene` in OLD, press NEW, and record every write for `secs` after the press.
     Returns (t_press, {slot: first time it was painted NEW and stayed NEW}, writes)."""
     eng.scene_drifts[scene] = drift
@@ -79,7 +82,7 @@ def _run(eng, scene, secs, press_after=1.5, drift=0.0):
     orig = eng._set_slot
 
     def spy(slot, r, g, b, on=True, force=False, raw=False):
-        writes.append((time.monotonic(), slot, _kind((r, g, b))))
+        writes.append((time.monotonic(), slot, _kind((r, g, b), complements)))
         return orig(slot, r, g, b, on=on, force=force, raw=raw)
 
     eng._set_slot = spy
@@ -120,7 +123,7 @@ def gate_scenes():
                                ("subdivide", "Subdivide sides-in", None)):
         print(label)
         eng = _engine(rows=rows)
-        _t, sw, _w = _run(eng, scene, 6.0)
+        _t, sw, _w = _run(eng, scene, 6.0, complements=False)
         n = eng._n_slots()
         check("%s: every light took the new colour" % scene, len(sw) >= n - 2, "%d of %d" % (len(sw), n))
         spread = (max(sw.values()) - min(sw.values())) if sw else 0

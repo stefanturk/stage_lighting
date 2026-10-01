@@ -242,7 +242,12 @@ def main():
                         run = 0
                 return None
 
-            probes = (0, n // 2, n - 1)
+            # strip_colors runs LEFT TO RIGHT on stage, and a comet launches from the strip's INNER
+            # end (the side facing the middle of the stage, 2026-10-01). On a strip that runs
+            # left, the inner end is the last entry.
+            runs = {str(d["idx"]): d.get("direction", 1)
+                    for d in (st.get("rig_map") or {}).get("devices", [])}
+            probes = (0, n // 2, n - 1) if runs.get(key, 1) > 0 else (n - 1, n // 2, 0)
             series = {k: [] for k in probes}
             seen = 0
             for el, _lights, strips in samples:

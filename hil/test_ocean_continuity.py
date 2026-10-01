@@ -83,12 +83,17 @@ def main():
     eng = rig_engine()
     strips = {d: eng._dev_slot_lists[d] for d in sorted(SEG_COUNTS)}
 
-    print("the geometry really is the awkward one (guards every check below)")
+    # Until 2026-10-01 this map was the awkward case: interior strips ran VERTICALLY, so
+    # _rows_slots split it into ~89 pseudo-rows and rank-within-row jumped mid-strip. Strips now
+    # lie flat along their real row (_strip_coords / _row_x_layout), so the pseudo-rows and the
+    # old formula's failure on them are gone; the continuity checks below still hold the line.
+    print("the strips lie flat along the rig's 4 real rows")
     rows = sl.SceneEngine._rows_slots(eng)
-    check("the rig has far more pseudo-rows than its 4 real rows", len(rows) > 40,
+    check("the rig has exactly its 4 real rows", len(rows) == 4,
           "%d rows, lengths %d..%d" % (len(rows), min(map(len, rows)), max(map(len, rows))))
-    check("and they are of unequal length — which is what shifts rank mid-strip",
-          len(set(map(len, rows))) > 1, "%d distinct row lengths" % len(set(map(len, rows))))
+    check("and every strip sits in one of them",
+          all(len({eng._slot_xy[s][1] for s in seq}) == 1 for seq in strips.values()),
+          "each strip's segments share one y")
 
     print("position is continuous along every strip")
     umap = sl.SceneEngine._field_u_map(eng)
@@ -165,20 +170,6 @@ def main():
     check("each path takes its positions from the shared field map",
           src.count("self._field_u_map()") == 2, "found %d" % src.count("self._field_u_map()"))
 
-    print("and the OLD rank formula really did break on this exact rig")
-    # Without this the tests above could pass on a geometry that never had the bug. This is the
-    # pre-2026-09-20 expression, reproduced here only to prove the fixture is the hard case.
-    old_hues = {}
-    for ri, row in enumerate(rows):
-        x = ri / max(len(rows) - 1, 1)
-        n_r = max(len(row) - 1, 1)
-        for ci, slot in enumerate(row):
-            old_hues[slot] = (0.61 + (ci / n_r - 0.5) * 0.125
-                              + ripple * sl.ocean_hue_ripple(x + 0.6 * ci / n_r, 0.0)) % 1.0
-    old_worst = max(hue_gap(old_hues[a], old_hues[b])
-                    for seq in strips.values() for a, b in zip(seq, seq[1:]))
-    check("the old formula jumped hard between neighbouring segments", old_worst > 20.0,
-          "worst neighbour jump was %.0f deg" % old_worst)
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0

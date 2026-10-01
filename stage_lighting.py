@@ -10038,6 +10038,7 @@ class SceneEngine:
         # Slot space (see _build_slots): the expanded render array. Empty until a map resolves.
         self._slots = []               # list of (device_idx, seg)  seg=0 flood, 1..N strip segment
         self._slot_xy = []             # parallel (x, y) per slot
+        self._row_x = {}               # dev -> (left_x, width) along its row (see _row_x_layout)
         self._dev_anchor = {}          # device_idx -> its representative slot (for the UI square)
         self._slot_seg_pos = {}        # strip slot_idx -> spatial index within its device
         self._dev_slot_lists = {}      # device_idx -> [slot_idx, ...] (filled by _build_slots; empty
@@ -11608,6 +11609,15 @@ class SceneEngine:
         device's anchor slot (the seg-1 slot whose color mirrors to the UI square)."""
         slots, xy, anchor, strip_n = [], [], {}, {}
         per_seg_cell_slot, per_seg_dev_cells, seg_pos = {}, {}, {}
+        # Where every cell sits along its row (see _row_x_layout): grid-extension strips take one
+        # step per segment, so the layout needs their counts before anything is placed.
+        ext = {}
+        for dev, ip in enumerate(self.light_map):
+            n = self._seg_counts.get(dev, 1)
+            if (dev in self._strip_indices and n > 1 and ip is not None
+                    and self._dev_seg_placement(dev, ip, n) is None):
+                ext[dev] = n
+        self._row_x = self._row_x_layout(ext)
         for dev, ip in enumerate(self.light_map):
             n = self._seg_counts.get(dev, 1)
             if dev in self._strip_indices and n > 1 and ip is not None:
@@ -11622,9 +11632,11 @@ class SceneEngine:
                 seg_nums = (list(range(1, n + 1)) if placed is not None
                             else self._strip_seg_order(dev, n))
                 strip_n[ip] = n
-                mapped = self._cell(dev)   # the UI square mirrors whichever segment sits on the cell
-                anchor_k = 0 if placed is not None else next(
-                    (k for k in range(n) if coords[k] == mapped), 0)
+                # The INNER end (the side facing the middle of the stage): a grid-extension strip's
+                # anchor (the segment the UI square mirrors) and where its outward distance below
+                # counts from. Positional, like _strip_arrow: a flip does not move it.
+                inner_right = placed is None and self._strip_arrow(dev)[1] < 0
+                anchor_k = n - 1 if inner_right else 0
                 if placed is not None:
                     cells = self._seg_placements[ip]   # valid: _dev_seg_placement checked len == n
                     per_seg_dev_cells[dev] = list(cells)
@@ -11633,16 +11645,20 @@ class SceneEngine:
                 for k in range(n):
                     if k == anchor_k:
                         anchor[dev] = len(slots)
-                    # k is the SPATIAL index along the strip (0 = nearest the mapped cell). Kept
-                    # separately from the segment number because a flip makes them differ, and the
-                    # hold/rollout wave below wants to travel across the STAGE, not along the wire.
-                    seg_pos[len(slots)] = k
+                    # Distance from the strip's INNER end (0 = the end facing the middle of the
+                    # stage; k itself runs left to right). Kept separately from the segment number
+                    # because a flip makes them differ, and the hold rollout and Fireworks' comets
+                    # want to travel outward across the STAGE, not along the wire.
+                    seg_pos[len(slots)] = (n - 1 - k) if inner_right else k
                     slots.append((dev, seg_nums[k]))
                     xy.append(coords[k])
             else:
                 anchor[dev] = len(slots)
                 slots.append((dev, 0))
-                xy.append(self._cell(dev))
+                cx, cy = self._cell(dev)
+                lay = self._row_x.get(dev)
+                # The middle of its place in the row: its own column on a row with no strip.
+                xy.append((int(round(lay[0] + lay[1] / 2.0)), cy) if lay is not None else (cx, cy))
         dev_lists = {}
         for s, (dev, _) in enumerate(slots):
             dev_lists.setdefault(dev, []).append(s)
@@ -11650,8 +11666,8 @@ class SceneEngine:
         self._slot_xy = xy
         self._dev_anchor = anchor
         self._strip_n = strip_n
-        # device_idx -> [slot_idx, ...] in SPATIAL order along the strip (nearest the mapped cell
-        # first). Equals physical segment order only on an unflipped strip — see _strip_seg_order.
+        # device_idx -> [slot_idx, ...] in SPATIAL order along the strip, left to right for a
+        # grid-extension strip. Equals physical segment order only when it runs right.
         self._dev_slot_lists = dev_lists
         self._slot_seg_pos = seg_pos       # strip slot_idx -> its spatial index within the device
         self._per_seg_cell_slot = per_seg_cell_slot
@@ -13968,51 +13984,126 @@ class SceneEngine:
         return min(1.0, abs(ri - center) / center)
 
     def _strip_arrow(self, idx):
-        """A strip's extension axis + direction — PURELY positional, independent of the flip toggle.
-        Edge column → horizontal outward (col 0 → -1 left, last col → +1 right); interior column →
-        vertical by row half (upper half → -1 up, lower half & exact-center row → +1 down). A single-
-        column grid (C<2) has no sideways room → vertical. Returns ('h'|'v', +1|-1) where +1 = right
-        for 'h' / down for 'v'."""
+        """Which way a grid-extension strip RUNS from its plug: ('h', +1) runs right (plugged at
+        its left end), ('h', -1) runs left (plugged at its right end). Every strip lies flat
+        along its row; there are no vertical strips any more.
+
+        CENTRE-OUT (2026-10-01). A strip is assumed plugged in on the side facing the middle of
+        the stage and to run outward: left of centre runs left, right of centre runs right. That
+        is how the ropes are rigged ("plugged in in the center, exploding outward"). The old
+        model gave every strip its plug on the left as far as the line scenes were concerned
+        (Rainbow, Split, the left/right rollouts walk slots in build order), so the left one of
+        a centre pair ran backwards and left a seam where the two plugs meet. The field scenes
+        meanwhile saw interior strips as VERTICAL columns of depth that do not exist.
+
+        A strip in the exact middle column (odd column count) runs right, unless the cell to
+        its right also holds a strip: then it runs left, so a plugged-together pair meets.
+
+        Purely positional. The Flip toggle (_strip_flipped) says "plugged at the other end"
+        and is applied on top in _strip_seg_order / _strip_run_dir, never here."""
         col, row, C, R = self._grid_pos(idx)
-        if C >= 2 and col == 0:
+        center = (C - 1) / 2.0
+        if col < center:
             return 'h', -1
-        if C >= 2 and col == C - 1:
+        if col > center:
             return 'h', 1
-        center = (R - 1) / 2.0
-        return 'v', (-1 if row < center else 1)
+        nb = idx + 1
+        if (col + 1 < C and nb in self._strip_indices
+                and self._grid_pos(nb)[1] == row):
+            return 'h', -1
+        return 'h', 1
 
     def _strip_flipped(self, idx):
-        """Whether the flip toggle is set — swaps which physical end is segment 1 WITHOUT moving the
-        positional arrow. Persisted in settings['strip_dir'] reinterpreted as a flip flag: -1 =
-        flipped, +1/absent = default (segment 1 on the mapped cell)."""
+        """Whether the flip toggle is set: the strip is plugged in at its OUTER end, not the end
+        facing the middle of the stage. Persisted in settings['strip_dir'] as a flip flag: -1 =
+        flipped, +1/absent = default."""
         return self._strip_dir.get(idx, 1) < 0
 
+    def _strip_run_dir(self, idx):
+        """+1 if the strip's segment 1 is at its LEFT end (it runs right), -1 if at its right
+        end. _strip_arrow's direction with the flip applied."""
+        d = self._strip_arrow(idx)[1]
+        return -d if self._strip_flipped(idx) else d
+
+    def _row_x_layout(self, ext):
+        """{dev: (left_x, width)} for every device cell on the stage, laid out row by row from the
+        MIDDLE OF THE STAGE OUTWARD. `ext` maps each grid-extension strip to its segment count.
+
+        A bulb (or an empty cell) is one step wide; a strip is one step per segment. Left of the
+        middle, cells are laid leftward from it; right of the middle, rightward. So a row of bulbs
+        keeps exactly the integer columns it always had, and a strip pushes everything beyond it
+        outward instead of overlapping it. A strip in the exact middle column goes to whichever
+        side _strip_arrow sends it; a bulb there straddles the middle.
+
+        This is what lets a strip lie flat along its row at its real length (one step per
+        segment, the same colour variation along it the old vertical extension gave) without
+        landing on top of its neighbours."""
+        n = self._n_geom()
+        rows = {}
+        for dev in range(n):
+            col, row, C, _R = self._grid_pos(dev)
+            rows.setdefault(row, (C, {}))[1][col] = dev
+        out = {}
+        for row, (C, by_col) in rows.items():
+            w = {c: ext.get(by_col.get(c), 1) for c in range(C)}
+            if C % 2 == 0:
+                left, right, pl = list(range(C // 2 - 1, -1, -1)), list(range(C // 2, C)), C / 2.0 - 0.5
+                pr = pl
+            else:
+                m = (C - 1) // 2
+                dm = by_col.get(m)
+                if dm in ext:
+                    if self._strip_arrow(dm)[1] < 0:
+                        left, right, pl = list(range(m, -1, -1)), list(range(m + 1, C)), m + 0.5
+                    else:
+                        left, right, pl = list(range(m - 1, -1, -1)), list(range(m, C)), m - 0.5
+                    pr = pl
+                else:
+                    if dm is not None:
+                        out[dm] = (m - 0.5, 1)
+                    left, right, pl, pr = list(range(m - 1, -1, -1)), list(range(m + 1, C)), m - 0.5, m + 0.5
+            x = pl
+            for c in left:
+                x -= w[c]
+                if c in by_col:
+                    out[by_col[c]] = (x, w[c])
+            x = pr
+            for c in right:
+                if c in by_col:
+                    out[by_col[c]] = (x, w[c])
+                x += w[c]
+        return out
+
     def _strip_coords(self, idx, n_seg=None):
-        """The N (x, y) render points of a grid-extension strip in SPATIAL order: the mapped cell
-        plus (n-1) cells marching OUTWARD in its positional arrow direction (see _strip_arrow).
-        Purely positional — the arrow never moves, and this list is never reversed. Which physical
-        segment each of these points drives is _strip_seg_order's job."""
+        """The N (x, y) render points of a grid-extension strip, LEFT TO RIGHT, one step apart,
+        lying flat along its row at the place _row_x_layout gave it.
+
+        Left to right because slot BUILD ORDER is what the line scenes walk (Rainbow on 1-2 rows,
+        Split's track, the left/right rollouts). Which physical segment each point drives is
+        _strip_seg_order's job.
+
+        2026-10-01: these used to march n cells outward from the mapped cell, and an interior
+        column marched VERTICALLY (horizontal ones would have overlapped their neighbours). So
+        on stage a front-row rope was a column of depth that does not exist, and a plugged-
+        together centre pair could never meet in any field scene."""
+        n = max(n_seg if n_seg is not None else self._seg_counts.get(idx, 1), 1)
         col, row = self._cell(idx)
-        n = n_seg if n_seg is not None else self._seg_counts.get(idx, 1)
-        axis, d = self._strip_arrow(idx)
-        return [((col + j * d, row) if axis == 'h' else (col, row + j * d)) for j in range(n)]
+        lay = getattr(self, '_row_x', {}).get(idx)
+        x0 = lay[0] if lay is not None else col - 0.5
+        # Always whole numbers (every left edge is a half-step), kept as ints: Subdivide indexes
+        # by these and Checkers takes their parity.
+        return [(int(round(x0 + j + 0.5)), row) for j in range(n)]
 
     def _strip_seg_order(self, idx, n):
-        """The physical segment number (1..N) driven by each of _strip_coords' spatial points, i.e.
-        which end of the real strip is nearest the mapped cell. Default 1..N; flipped N..1.
+        """The physical segment number (1..N) driven by each of _strip_coords' points (left to
+        right). Segment 1 is the plug end: 1..N when it runs right, N..1 when it runs left.
 
         This is where the FLIP lives, and it is deliberately NOT a reversal of _strip_coords.
-        Root cause of "Flip ⇄ doesn't change the strip's segment order" (2026-09-07, found after an
-        earlier ordering fix in _finish_mapping turned out not to be the whole story): the flip used
-        to reverse the COORDINATE list while _build_slots kept appending slots in physical segment
-        order, so the flip was only ever visible to scenes that read _slot_xy. Scenes that walk
-        _slot_rows() never saw it at all — and on a ONE-ROW rig _slot_rows() returns
-        `list(range(len(self._slots)))`, raw slot build order, ignoring _slot_xy completely. This
-        rig is one row of 5, so on it the flip was a total no-op for every row-ordered scene (chase,
-        sparkle, split, shift, mirror, subdivide...). Reversing the segment NUMBERS instead keeps
-        slot build order equal to spatial order for everyone, and reverses the thing the operator
-        actually asked to reverse: which physical LED the point nearest the mapped cell lights."""
-        return list(range(n, 0, -1)) if self._strip_flipped(idx) else list(range(1, n + 1))
+        Root cause of "Flip ⇄ doesn't change the strip's segment order" (2026-09-07): the flip
+        used to reverse the COORDINATE list while _build_slots kept appending slots in physical
+        segment order, so it was invisible to every scene that walks slot order. Reversing the
+        segment NUMBERS keeps slot build order equal to spatial order for everyone."""
+        return list(range(1, n + 1)) if self._strip_run_dir(idx) > 0 else list(range(n, 0, -1))
 
     def _rows_for(self, slots):
         """Row index-lists whose named slot is in `slots`, back → front order."""
@@ -18764,9 +18855,9 @@ class SceneEngine:
         that boundary — this rig showed two adjacent segments the same color on all four strips
         ("the 15th segment is the same as the 14th", 2026-09-08).
 
-        Stage coordinates are immune to row membership: a vertical strip has one x and
-        consecutive y, so it alternates cleanly down its whole length no matter what shares its
-        rows, and neighbouring strips stay in counter-phase because their x differs.
+        Stage coordinates are immune to row membership: a strip's segments are one whole step
+        apart along its row (_strip_coords), so it alternates cleanly along its whole length no
+        matter what shares its row.
 
         `block` above 1 chunks each strip (see _seg_blocks), and a chunked strip takes its parity
         from the BLOCK INDEX instead of from coordinates. It cannot use the block leader's own
@@ -20182,6 +20273,11 @@ class SceneEngine:
             strips.setdefault(dev, []).append((si, seg))
         if not strips:
             return
+        # Comets fly OUTWARD from the strip's inner end (the side facing the middle of the stage),
+        # so order each strip's cells by that distance. Slot order alone is left to right, which
+        # would send a left-of-centre strip's comets in toward the middle.
+        for cells_ in strips.values():
+            cells_.sort(key=lambda c: self._slot_seg_pos.get(c[0], 0))
         speed_idx = self.scene_speeds.get('fireworks', 1)
         tail_frac = self.STRIP_COMET_TAIL_FRAC[speed_idx]
         spread_s = max(0.05, self.tap.beat_seconds * self.SPEED_EXPLODE[speed_idx])
@@ -20425,8 +20521,8 @@ class SceneEngine:
                 for si, _seg in cells:
                     self._desc_clear(si)
                 pool["desc_key"] = None
-            # `cells` is in SPATIAL order (it was built by walking self._slots, and _build_slots
-            # appends a strip's slots nearest-the-mapped-cell first). seg_val/seg_rgb are authored
+            # `cells` is in SPATIAL order, inner end first (sorted by _slot_seg_pos where `strips`
+            # is built). seg_val/seg_rgb are authored
             # in that same spatial space by the comet above — c["pos"] 0 is "the near end of the
             # strip on stage", not "physical segment 1". So index them by position k, NOT by
             # seg - 1. Indexing by seg - 1 is what made Flip ⇄ do nothing on Fireworks even after
@@ -22000,7 +22096,7 @@ class SceneEngine:
                         last_hit = [None] * seg
                     # The dot runs along the physical segments; flip (_mapping_dir<0) reverses the
                     # travel so the operator can match it to how the strip is physically laid out.
-                    # This does NOT move the on-screen arrow (that's positional — see _strip_arrow).
+                    # The on-screen arrow follows the saved flip (_strip_run_dir), not this preview.
                     order = list(range(seg)) if self._mapping_dir > 0 else list(range(seg - 1, -1, -1))
                     now = time.monotonic()
                     last_hit[order[pos % seg]] = now
@@ -24348,8 +24444,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # square + direction arrow for it (the user-facing grid never renumbers/grows).
                     # per_segment strips are drawn as N individual circles instead (see segment_lights).
                     "strips": {str(i): {"segments": engine._seg_counts.get(i, 1),
-                                        "direction": engine._strip_arrow(i)[1],
-                                        "vertical": engine._strip_arrow(i)[0] == 'v',
+                                        # Which way it RUNS from its plug, flip included:
+                                        # the arrow is the operator's check that it is right.
+                                        "direction": engine._strip_run_dir(i),
+                                        "vertical": False,
                                         "per_segment": engine.light_map[i] in engine._seg_placements
                                             and _last_scan_devices.get(engine.light_map[i], "")
                                                 in engine._per_segment_skus}
