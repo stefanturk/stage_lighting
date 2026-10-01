@@ -1311,6 +1311,16 @@
        columns at all. Wide gives the meters one row per ten channels and the picker room to
        be an actual map. Collapses back to one column on a phone/portrait iPad. */
     .device-filter-inner.wide-panel { width: min(1100px, 94vw); }
+    /* Favorites and Audio as full windows, the same shape as Health and Map (2026-10-01): they
+       open from Admin, and a centred dialog floating over a half-visible page read as a
+       different kind of thing from its two siblings. Same backdrop, panel and pinned footer
+       (.page-actions, shared with .health-actions) as .health-modal. */
+    .device-filter-modal.page-modal { background: rgba(0,0,0,0.88); align-items: stretch; }
+    .device-filter-inner.page-inner { background: #0b0b0b; border-color: #262626;
+                                      margin: 14px; padding: 14px 16px; width: 100%; max-width: 1100px;
+                                      max-height: none; -webkit-overflow-scrolling: touch;
+                                      display: flex; flex-direction: column; }
+    .device-filter-inner.page-inner > * { flex-shrink: 0; }
     /* The Audio page's two view buttons. Same box as the rest of .device-filter-actions;
        .on is the lit state, and it is the only thing besides the heading that says which of the
        two channel grids you are looking at. */
@@ -1518,7 +1528,7 @@
        for the same reason .device-filter-save needs it: the generic rule's border is more
        specific. Sticky, because this panel can be taller than the iPad, and Close must never
        be something you scroll to find. */
-    .health-actions { position: sticky; bottom: -14px; background: #0b0b0b;
+    .health-actions, .page-actions { position: sticky; bottom: -14px; background: #0b0b0b;
                       margin: auto -16px -14px; padding: 10px 16px 14px;
                       border-top: 1px solid #1c1c1c; }
     .health-restart { position: relative; overflow: hidden; color: #c55; background: #111;
@@ -2281,6 +2291,7 @@
       <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
       <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
       <button class="map-footer-btn map-footer-cancel" onclick="mappingCancel()">Cancel</button>
+      <button class="map-footer-btn map-footer-cancel" onclick="exitAdmin(mappingCancel)">Exit</button>
     </div>
   </div>
 
@@ -2527,13 +2538,14 @@
        The tiles are the same render as the main board (buildSceneBtn), but a tap toggles
        favorite status instead of switching scenes, and the white ring means "favorited" rather
        than "playing". Nothing here can change what is on stage. -->
-  <div id="favorites-modal" class="device-filter-modal hidden">
-    <div class="device-filter-inner">
+  <div id="favorites-modal" class="device-filter-modal page-modal hidden">
+    <div class="device-filter-inner page-inner">
       <h3>Favorites</h3>
       <p class="device-filter-hint">The scenes Auto Scene is allowed to pick from. Tap to include or drop one. Each row keeps at least one — the rig needs something to play at every energy level.</p>
       <div class="scenes favorites-grid" id="favorites-grid"></div>
-      <div class="device-filter-actions">
-        <button class="device-filter-cancel" onclick="closeFavorites()" style="flex: 1;">Close</button>
+      <div class="device-filter-actions page-actions">
+        <button class="device-filter-cancel" onclick="closeFavorites()" style="flex: 1;">Cancel</button>
+        <button class="device-filter-cancel" onclick="exitAdmin(closeFavorites)" style="flex: 1;">Exit</button>
       </div>
     </div>
   </div>
@@ -2551,8 +2563,8 @@
        NOT throttle it the way openHealth does.
        Mic Light was renamed from "Inputs" 2026-09-13; the function names behind it still say
        inputs. BPM Detect was split out of it the same day. -->
-  <div id="audio-modal" class="device-filter-modal hidden">
-    <div class="device-filter-inner wide-panel">
+  <div id="audio-modal" class="device-filter-modal page-modal hidden">
+    <div class="device-filter-inner wide-panel page-inner">
       <!-- One section on screen at a time, chosen by the footer below. They are siblings rather
            than two overlays because they are two views of the SAME thing (the desk's channels),
            and because a panel over a panel is how you end up unable to see what you are tuning. -->
@@ -2637,10 +2649,11 @@
       <!-- Two views and a way out, in the shape the Map footer already taught: the buttons that
            SWITCH what you are looking at lead, the one that backs out trails. The lit button is
            the only thing that says which view you are in besides its heading. -->
-      <div class="device-filter-actions">
+      <div class="device-filter-actions page-actions">
         <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light</button>
         <button id="audio-tab-bpm" class="audio-tab" onclick="setAudioTab('bpm')">BPM Detect</button>
-        <button class="device-filter-cancel" onclick="closeAudioPanel()">Close</button>
+        <button class="device-filter-cancel" onclick="closeAudioPanel()">Cancel</button>
+        <button class="device-filter-cancel" onclick="exitAdmin(closeAudioPanel)">Exit</button>
       </div>
     </div>
   </div>
@@ -2688,7 +2701,8 @@
                 title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart (hold)</span></button>
         <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
                 title="Force every strip back into streaming mode. Use when a strip is stuck on one colour.">Re-sync Strips</button>
-        <button class="device-filter-cancel" onclick="closeHealth()">Close</button>
+        <button class="device-filter-cancel" onclick="closeHealth()">Cancel</button>
+        <button class="device-filter-cancel" onclick="exitAdmin(closeHealth)">Exit</button>
       </div>
     </div>
   </div>
@@ -3487,6 +3501,8 @@
   // The /state poll keeps its normal rate here -- the meters and the stage are both live.
   function openAdmin()  { document.body.classList.add('admin-mode'); }
   function closeAdmin() { document.body.classList.remove('admin-mode'); }
+  // Exit: close the window you are in AND Admin under it, straight back to the main screen.
+  function exitAdmin(closeWindow) { closeWindow(); closeAdmin(); }
 
   function openFavorites() {
     showingFavorites = true;
