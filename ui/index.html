@@ -66,13 +66,24 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 2px;
+      gap: 3px;
       flex: 1;
       min-width: 0;
-      padding: 4px 8px;
+      padding: 3px 8px;
       border: 1px solid #262626;
       border-radius: 8px;
       background: #111;
+    }
+    /* Second line of the box: personality and Auto Scene side by side (they were two more
+       stacked lines until 2026-10-01, which made the row twice as tall as it needed to be). */
+    .tempo-status-line {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      min-width: 0;
+      max-width: 100%;
+      overflow: hidden;
     }
     /* ── Mode switches: Auto Tap / Auto Scene / Auto Dim / Beat Light, evenly spaced, same
        toggle/label footprint each (moving the meters/status text out of these blocks and into
@@ -102,6 +113,29 @@
          1194x834, the iPad the rig is driven from. */
       padding-left: 8px;
       padding-right: 8px;
+    }
+
+    /* ── Admin: a mode of this page (body.admin-mode), not a separate window ──
+       The stage stays exactly where it is. The scene grid goes invisible but keeps its width, so
+       the right column cannot slide sideways; the show controls under the stage are swapped for
+       the setup ones (#admin-block), and the meters appear in a third column right of the stage. */
+    .admin-block, .admin-side, .admin-title { display: none; }
+    body.admin-mode .admin-block { display: flex; flex-direction: column; gap: 6px; }
+    body.admin-mode .admin-side { display: flex; flex-direction: column; width: 320px;
+                                  flex-shrink: 1; min-width: 0; padding-top: 4px; }
+    body.admin-mode .right-col > :not(.stage-map):not(.air-map):not(.lights-status):not(.admin-block) {
+      display: none;
+    }
+    body.admin-mode .left-col .scenes { visibility: hidden; }
+    body.admin-mode .left-col { position: relative; }
+    body.admin-mode .admin-title {
+      display: block; position: absolute; top: 0; left: 0;
+      font-size: 12px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; color: #aaa;
+    }
+    .admin-cancel {
+      background: #111; border: 1px solid #633; border-radius: 8px; color: #c66;
+      padding: 10px; font-size: 11px; font-weight: 800; letter-spacing: 3px; text-transform: uppercase;
+      cursor: pointer; -webkit-tap-highlight-color: transparent;
     }
 
     .stage-map {
@@ -287,14 +321,16 @@
       user-select: none;
     }
 
-    #tap-btn {
+    /* ADMIN and TAP: the two buttons either side of the BPM box, one shared box. */
+    .status-side-btn {
       display: flex;
       align-items: center;
       justify-content: center;
+      flex: 0 0 90px;   /* same width both sides, whatever the label */
       background: #111;
       border: 1px solid #222;
       border-radius: 8px;
-      padding: 0 20px;
+      padding: 0;
       font-size: 11px;
       font-weight: 800;
       letter-spacing: 3px;
@@ -321,8 +357,8 @@
     }
     .bpm-row {
       display: flex;
-      align-items: center;
-      gap: 5px;
+      align-items: baseline;
+      gap: 10px;
     }
     /* "Personality" line: plain-language read on confidence + how long the lock has held, sitting
        between the raw confidence % and Auto Scene's state — same color tiers as everything else
@@ -671,41 +707,20 @@
       flex: 1;
       min-width: 0;
     }
-    /* ── The bottom rack: left meters and the right Health/Map/Audio/Favorites row, on one line ──
-       Both start at --rack-top. They sit in different flex columns so nothing can align them
-       automatically; this variable is the single place to move the line, and the two offsets
-       below are each measured from that column's own fixed content above (the scene grid on the
-       left, everything down to the toggles on the right). Verified in a headless 1194x834
-       browser when it landed -- if either column's content above changes height, re-measure.
-
-       The meters are TOP-anchored here, not bottom-anchored: kick and snare must never move, so
-       configuring another mic slot adds a row BELOW them and grows downward into space that is
-       empty anyway. (An earlier pass anchored the bottom instead, which held the bottom edge
-       still but slid kick and snare up every time a slot was added.) The grid above has a fixed
-       height, so a fixed top margin is genuinely fixed.
-
-       These lower rows fall off the bottom on a short iPad-landscape screen by design -- they
-       are the "secret menu", reached by turning the iPad upright to change the aspect ratio. On
-       a Mac there is always room and they are simply always visible. */
-    :root { --rack-top: 610px; }
-    .left-col > .level-meter-block {
-      /* 516 = scene grid bottom (12px body padding + 504px grid), 8 = this block's padding-top */
-      margin-top: calc(var(--rack-top) - 524px);
+    /* In Admin the meters get their own column right of the stage, with the room to be read from
+       across the room rather than at 6px. Kick and Snare are TOP-anchored: configuring another
+       mic slot adds a row BELOW them, so they never move. Scoped to this column so the component
+       is unchanged anywhere else it gets used. */
+    .admin-side > .level-meter-block {
       flex: 0 0 auto;
       justify-content: flex-start;
       gap: 4px;
-      padding-top: 8px;
     }
-    /* 547 = where the row lands on its own, under the toggles and the BPM/TAP status row. */
-    .right-col > .view-row { margin-top: calc(var(--rack-top) - 547px); }
-    /* It has the full width of the scene grid here instead of a third of the right column, so
-       the labels can be legible from across the room rather than 6px. Scoped to this column so
-       the component is unchanged anywhere else it gets used. */
-    .left-col > .level-meter-block .level-meter-row-label {
+    .admin-side > .level-meter-block .level-meter-row-label {
       font-size: 9px;
       width: 38px;
     }
-    .left-col > .level-meter-block .level-meter { height: 14px; }
+    .admin-side > .level-meter-block .level-meter { height: 14px; }
     .level-meter-row {
       display: flex;
       align-items: center;
@@ -2272,38 +2287,9 @@
   <!-- Left column: scene grid -->
   <div class="left-col">
     <div class="scenes" id="scenes"></div>
-    <!-- Audio meters, moved here from .status-row 2026-09-13. They used to be squeezed into a
-         third of the right column beside BPM and TAP, and they GREW downward as mic slots were
-         configured (the four mic rows below start hidden), shoving the Map row and the sliders
-         down with them. Here they get the full width of the scene grid, and margin-top:auto pins
-         them to the BOTTOM of the column: when a mic row appears the block grows UPWARD into
-         space that was dead anyway, so the bottom edge never moves. Same intent as .stage-map's
-         min-height reservation in the right column -- whatever is above must not be able to move
-         what is below -- but bottom-anchoring absorbs the growth instead of reserving for it. -->
-    <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel desk feed is attached.">
-      <div class="level-meter-row">
-        <span class="level-meter-row-label">Kick</span>
-        <div class="level-meter" id="kick-level-meter">
-          <div class="level-meter-tick" id="kick-level-tick"></div>
-          <div class="level-meter-fill" id="kick-level-fill"></div>
-          <div class="level-meter-live" id="kick-level-live"></div>
-        </div>
-      </div>
-      <div class="level-meter-row">
-        <span class="level-meter-row-label">Snare</span>
-        <div class="level-meter" id="snare-level-meter">
-          <div class="level-meter-tick" id="snare-level-tick"></div>
-          <div class="level-meter-fill" id="snare-level-fill"></div>
-          <div class="level-meter-live" id="snare-level-live"></div>
-        </div>
-      </div>
-      <!-- Mic light slots. Same component, same scale, same kind of threshold tick as Kick
-           and Snare above -- a meter you cannot compare against the others is a meter you
-           cannot read. Each slot's tick is its OWN threshold now, not one shared number.
-           Hidden entirely unless a slot is configured, so a rig on the two-dongle path looks
-           exactly as it did. -->
-      <div id="mic-meter-rows"></div>
-    </div>
+    <!-- Shown only in Admin, where the scene grid is hidden but keeps its width so the stage
+         does not slide sideways. -->
+    <div class="admin-title">Admin</div>
   </div>
 
   <!-- Right column: controls -->
@@ -2398,37 +2384,33 @@
 
     <div class="divider"></div>
 
-    <!-- Diagnostics + tempo/auto-scene status + tap tempo, all one row -->
+    <!-- Admin + tempo/auto-scene status + tap tempo, all one row. Admin mirrors TAP on the left
+         (same box) since 2026-10-01, when everything that is setup rather than show moved behind
+         it. The status box shrank to fit: its readouts sit side by side, not stacked. -->
     <div class="status-row">
+      <button id="admin-btn" class="status-side-btn" onclick="openAdmin()"
+              title="Setup: Health, Favorites, Map, Audio, meters and brightness">ADMIN</button>
       <div class="tempo-status-box" id="tempo-status-box" title="Auto Tap lock + Auto Scene's current group and position in its 16-bar window">
         <div class="bpm-row">
           <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
+          <div class="audio-tempo-conf" id="audio-tempo-conf">--</div>
         </div>
-        <div class="audio-tempo-conf" id="audio-tempo-conf">--</div>
-        <div class="audio-personality" id="audio-personality">--</div>
-        <div class="auto-scene-state" id="auto-scene-state">--</div>
+        <div class="tempo-status-line">
+          <div class="audio-personality" id="audio-personality">--</div>
+          <div class="auto-scene-state" id="auto-scene-state">--</div>
+        </div>
       </div>
-      <button id="tap-btn" onclick="tap()">TAP</button>
+      <button id="tap-btn" class="status-side-btn" onclick="tap()">TAP</button>
     </div>
 
-    <div class="divider"></div>
+    <!-- Admin: the setup half of the page, shown in place of the show controls while
+         body.admin-mode is on (openAdmin). The stage above stays exactly where it is -- Admin is
+         a mode of this page, not a copy of it, because #stage-map is one live element that a lot
+         of cached references repaint. Each button opens its own full window over this; that
+         window's Cancel comes back here, its Exit goes all the way to the main screen. -->
+    <div id="admin-block" class="admin-block">
 
-    <!-- Views: Health / Map / Audio / Favorites — each opens a different view, same size -->
-    <div class="view-row">
-      <!-- Order is the owner's, set 2026-09-19: the two you reach for mid-set (Health, Favorites)
-           lead, and the two you open between songs (Map, Audio) trail. .view-row is flex with
-           .map-btn{flex:1}, so the four just split the row. -->
-      <button class="map-btn" id="health-btn" onclick="openHealth()"
-              title="Session performance: what broke, when, and what you were doing">Health</button>
-      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which dark/normal/crazy scenes Auto Scene is allowed to use">Favorites</button>
-      <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
-      <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
-              title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
-    </div>
-
-    <div class="divider"></div>
-
-    <!-- Strip / bulb brightness min/max — split from one shared control 2026-09, moved down here -->
+    <!-- Strip / bulb brightness min/max — split from one shared control 2026-09, in Admin since 2026-10-01 -->
     <div class="brightness-row">
       <span class="drift-label">strip<br>bright</span>
       <div class="range-rail" id="bri-strip-rail">
@@ -2458,7 +2440,55 @@
       </div>
     </div>
 
+    <div class="divider"></div>
 
+    <!-- Views: Health / Map / Audio / Favorites — each opens a different view, same size -->
+    <div class="view-row">
+      <!-- Order is the owner's, set 2026-09-19: the two you reach for mid-set (Health, Favorites)
+           lead, and the two you open between songs (Map, Audio) trail. .view-row is flex with
+           .map-btn{flex:1}, so the four just split the row. -->
+      <button class="map-btn" id="health-btn" onclick="openHealth()"
+              title="Session performance: what broke, when, and what you were doing">Health</button>
+      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which dark/normal/crazy scenes Auto Scene is allowed to use">Favorites</button>
+      <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
+      <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
+              title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
+    </div>
+
+    <button class="admin-cancel" onclick="closeAdmin()">Cancel</button>
+    </div>
+
+
+  </div>
+
+  <!-- Third column, Admin only: the audio meters, to the right of the stage. They lived under
+       the scene grid until 2026-10-01; they are a setup diagnostic, not a show control. Kick and
+       Snare are on top and never move: a configured mic slot adds a row BELOW them. -->
+  <div class="admin-side">
+    <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel desk feed is attached.">
+      <div class="level-meter-row">
+        <span class="level-meter-row-label">Kick</span>
+        <div class="level-meter" id="kick-level-meter">
+          <div class="level-meter-tick" id="kick-level-tick"></div>
+          <div class="level-meter-fill" id="kick-level-fill"></div>
+          <div class="level-meter-live" id="kick-level-live"></div>
+        </div>
+      </div>
+      <div class="level-meter-row">
+        <span class="level-meter-row-label">Snare</span>
+        <div class="level-meter" id="snare-level-meter">
+          <div class="level-meter-tick" id="snare-level-tick"></div>
+          <div class="level-meter-fill" id="snare-level-fill"></div>
+          <div class="level-meter-live" id="snare-level-live"></div>
+        </div>
+      </div>
+      <!-- Mic light slots. Same component, same scale, same kind of threshold tick as Kick
+           and Snare above -- a meter you cannot compare against the others is a meter you
+           cannot read. Each slot's tick is its OWN threshold now, not one shared number.
+           Hidden entirely unless a slot is configured, so a rig on the two-dongle path looks
+           exactly as it did. -->
+      <div id="mic-meter-rows"></div>
+      </div>
   </div>
 
   <!-- Device filter modal -->
@@ -3450,6 +3480,13 @@
       el.classList.toggle('active', favoriteScenes.has(sceneId));
     });
   }
+
+  // Admin is a mode of the main page, not an overlay: the live stage stays where it is and the
+  // setup controls take the show controls' place under it. The four windows it opens sit over
+  // it, so closing one of them lands back here; exitAdmin() is their way all the way out.
+  // The /state poll keeps its normal rate here -- the meters and the stage are both live.
+  function openAdmin()  { document.body.classList.add('admin-mode'); }
+  function closeAdmin() { document.body.classList.remove('admin-mode'); }
 
   function openFavorites() {
     showingFavorites = true;
