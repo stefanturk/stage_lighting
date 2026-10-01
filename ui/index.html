@@ -1750,8 +1750,6 @@
       touch-action: pan-x pan-y;
     }
     .mapping-overlay.hidden { display: none; }
-    /* The footer wraps to two lines on an upright iPad (.mapping-footer); keep the stage clear of it. */
-    @media (max-width: 1000px) { .mapping-overlay { padding-bottom: 130px; } }
     .mapping-instruction {
       color: #ddd;
       font-size: 15px;
@@ -1787,7 +1785,7 @@
       position: absolute;
       bottom: 0; left: 0; right: 0;
       display: flex;
-      flex-wrap: wrap;   /* ten buttons do not fit one line on an upright iPad; wrap, never clip */
+      flex-wrap: nowrap;   /* one row: the buttons shrink to fit instead (.map-footer-btn) */
       gap: 8px;
       justify-content: center;
       padding: 14px 20px;
@@ -1796,7 +1794,7 @@
       border-top: 1px solid #1a1a1a;
     }
     .map-footer-btn {
-      padding: 9px 18px;
+      padding: 8px 12px;
       border-radius: 8px;
       border: 1px solid #444;
       background: #1a1a1a;
@@ -1805,7 +1803,14 @@
       font-weight: 600;
       cursor: pointer;
       -webkit-tap-highlight-color: transparent;
-      flex-shrink: 0;
+      flex-shrink: 1;
+      min-width: 0;
+      white-space: nowrap;
+    }
+    /* Upright iPad: tighter still, so the whole toolbar stays on one row. */
+    @media (max-width: 1000px) {
+      .mapping-footer { gap: 5px; padding-left: 8px; padding-right: 8px; }
+      .map-footer-btn { padding: 8px 7px; font-size: 11px; }
     }
     .map-footer-btn:active { background: #2a2a2a; }
     .map-footer-cancel { border-color: #633; color: #c66; }
