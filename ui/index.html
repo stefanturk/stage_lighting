@@ -118,11 +118,13 @@
     /* ── Admin: a mode of this page (body.admin-mode), not a separate window ──
        The stage stays exactly where it is. The scene grid goes invisible but keeps its width, so
        the right column cannot slide sideways; the show controls under the stage are swapped for
-       the setup ones (#admin-block), and the meters appear in a third column right of the stage. */
+       the setup ones (#admin-block), and the meters sit in the scene grid's empty space. */
     .admin-block, .admin-side, .admin-title { display: none; }
     body.admin-mode .admin-block { display: flex; flex-direction: column; gap: 6px; }
-    body.admin-mode .admin-side { display: flex; flex-direction: column; width: 320px;
-                                  flex-shrink: 1; min-width: 0; padding-top: 4px; }
+    /* Over the scene grid's empty space, not a third column: a column right of the stage had
+       to shrink to fit and on the iPad it shrank to nothing. */
+    body.admin-mode .admin-side { display: flex; flex-direction: column;
+                                  position: absolute; top: 28px; left: 0; right: 0; }
     body.admin-mode .right-col > :not(.stage-map):not(.air-map):not(.lights-status):not(.admin-block) {
       display: none;
     }
@@ -707,7 +709,7 @@
       flex: 1;
       min-width: 0;
     }
-    /* In Admin the meters get their own column right of the stage, with the room to be read from
+    /* In Admin the meters get the scene grid's space left of the stage, with the room to be read from
        across the room rather than at 6px. Kick and Snare are TOP-anchored: configuring another
        mic slot adds a row BELOW them, so they never move. Scoped to this column so the component
        is unchanged anywhere else it gets used. */
@@ -2326,6 +2328,36 @@
     <!-- Shown only in Admin, where the scene grid is hidden but keeps its width so the stage
          does not slide sideways. -->
     <div class="admin-title">Admin</div>
+    <!-- Admin only: the audio meters, laid over the hidden scene grid left of the stage. They
+         lived under the scene grid until 2026-10-01; they are a setup diagnostic, not a show
+         control. Kick and Snare are on top and never move: a configured mic slot adds a row
+         BELOW them. -->
+  <div class="admin-side">
+    <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel desk feed is attached.">
+      <div class="level-meter-row">
+        <span class="level-meter-row-label">Kick</span>
+        <div class="level-meter" id="kick-level-meter">
+          <div class="level-meter-tick" id="kick-level-tick"></div>
+          <div class="level-meter-fill" id="kick-level-fill"></div>
+          <div class="level-meter-live" id="kick-level-live"></div>
+        </div>
+      </div>
+      <div class="level-meter-row">
+        <span class="level-meter-row-label">Snare</span>
+        <div class="level-meter" id="snare-level-meter">
+          <div class="level-meter-tick" id="snare-level-tick"></div>
+          <div class="level-meter-fill" id="snare-level-fill"></div>
+          <div class="level-meter-live" id="snare-level-live"></div>
+        </div>
+      </div>
+      <!-- Mic light slots. Same component, same scale, same kind of threshold tick as Kick
+           and Snare above -- a meter you cannot compare against the others is a meter you
+           cannot read. Each slot's tick is its OWN threshold now, not one shared number.
+           Hidden entirely unless a slot is configured, so a rig on the two-dongle path looks
+           exactly as it did. -->
+      <div id="mic-meter-rows"></div>
+      </div>
+  </div>
   </div>
 
   <!-- Right column: controls -->
@@ -2495,36 +2527,6 @@
     </div>
 
 
-  </div>
-
-  <!-- Third column, Admin only: the audio meters, to the right of the stage. They lived under
-       the scene grid until 2026-10-01; they are a setup diagnostic, not a show control. Kick and
-       Snare are on top and never move: a configured mic slot adds a row BELOW them. -->
-  <div class="admin-side">
-    <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel desk feed is attached.">
-      <div class="level-meter-row">
-        <span class="level-meter-row-label">Kick</span>
-        <div class="level-meter" id="kick-level-meter">
-          <div class="level-meter-tick" id="kick-level-tick"></div>
-          <div class="level-meter-fill" id="kick-level-fill"></div>
-          <div class="level-meter-live" id="kick-level-live"></div>
-        </div>
-      </div>
-      <div class="level-meter-row">
-        <span class="level-meter-row-label">Snare</span>
-        <div class="level-meter" id="snare-level-meter">
-          <div class="level-meter-tick" id="snare-level-tick"></div>
-          <div class="level-meter-fill" id="snare-level-fill"></div>
-          <div class="level-meter-live" id="snare-level-live"></div>
-        </div>
-      </div>
-      <!-- Mic light slots. Same component, same scale, same kind of threshold tick as Kick
-           and Snare above -- a meter you cannot compare against the others is a meter you
-           cannot read. Each slot's tick is its OWN threshold now, not one shared number.
-           Hidden entirely unless a slot is configured, so a rig on the two-dongle path looks
-           exactly as it did. -->
-      <div id="mic-meter-rows"></div>
-      </div>
   </div>
 
   <!-- Device filter modal -->
