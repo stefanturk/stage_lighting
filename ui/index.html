@@ -134,6 +134,17 @@
       display: block; position: absolute; top: 0; left: 0;
       font-size: 12px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; color: #aaa;
     }
+    /* The buttons sit in a bar fixed to the bottom edge, the same bar Map uses (.mapping-footer),
+       not in the flow under the sliders: every Admin screen keeps its buttons in one place. */
+    .admin-footer {
+      position: fixed; bottom: 0; left: 0; right: 0; z-index: 5;
+      display: flex; gap: 8px; justify-content: center;
+      padding: 14px 20px; padding-bottom: max(14px, env(safe-area-inset-bottom));
+      background: rgba(14, 14, 14, 0.92); border-top: 1px solid #1a1a1a;
+    }
+    .admin-footer .view-row { width: auto; }
+    .admin-footer .view-row .map-btn { flex: 0 0 auto; padding-left: 22px; padding-right: 22px; }
+    .admin-footer .admin-cancel { padding: 10px 22px; }
     .admin-cancel {
       background: #111; border: 1px solid #633; border-radius: 8px; color: #c66;
       padding: 10px; font-size: 11px; font-weight: 800; letter-spacing: 3px; text-transform: uppercase;
@@ -2508,8 +2519,8 @@
       </div>
     </div>
 
-    <div class="divider"></div>
-
+    <!-- Admin's buttons, pinned to the bottom edge of the screen like Map's toolbar. -->
+    <div class="admin-footer">
     <!-- Views: Health / Map / Audio / Favorites — each opens a different view, same size -->
     <div class="view-row">
       <!-- Order is the owner's, set 2026-09-19: the two you reach for mid-set (Health, Favorites)
@@ -2524,6 +2535,7 @@
     </div>
 
     <button class="admin-cancel" onclick="closeAdmin()">Cancel</button>
+    </div>
     </div>
 
 
