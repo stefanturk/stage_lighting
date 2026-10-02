@@ -24425,6 +24425,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Every input channel's live peak, assigned or not, so the config panels can
                     # show which one is actually carrying signal. Empty list with no desk.
                     "channel_levels": [int(v) for v in engine.audio_tempo.channel_levels],
+                    # Which input is live ("mixer" / "Aux" / "none") and, for Aux, how many
+                    # of its two sides are plugged in. The Audio page says where Kick and Snare
+                    # are coming from when there is no desk to meter.
+                    "audio_source": engine.audio_tempo.source_name,
+                    "audio_inputs": engine.audio_tempo.source_inputs,
                     "beat_channels": engine._beat_channels,
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.

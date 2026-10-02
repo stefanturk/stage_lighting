@@ -3887,6 +3887,8 @@
       micHeld = data.mic_held ?? micHeld;
       micLightEnabled = data.mic_light_enabled ?? micLightEnabled;
       channelLevels = data.channel_levels ?? channelLevels;
+      audioSource = data.audio_source ?? audioSource;
+      audioInputs = data.audio_inputs ?? audioInputs;
       beatChannels = data.beat_channels ?? beatChannels;
       // Only adopt the server's slot list while the panel is CLOSED. With it open the local
       // copy is the one being edited, and a 30Hz poll would fight every drag of the slider.
@@ -4532,7 +4534,8 @@
   let soundFloor = 5000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
   let micLevelRaw = [], micThreshold = [], micEnv = [], micSlots = [], micHeld = [];
-  let micThresholdScale = 1;   // 0.5 while the Dim scene is on (server: MIC_DIM_THRESH_SCALE)
+  let micThresholdScale = 1;
+  let audioSource = 'none', audioInputs = 0;   // /state: "mixer" | "Aux" | "none"   // 0.5 while the Dim scene is on (server: MIC_DIM_THRESH_SCALE)
   // Post-filter, short peak-held — the number the gate actually decides on. Separate from
   // micLevelRaw on purpose; see the mic_live_raw comment in stage_lighting.py.
   let micLiveRaw = [];
@@ -4827,8 +4830,12 @@
       // meter you cannot act on, and four of them were showing on a rig with one mic light
       // configured. With nothing configured this hides every one, so the two-dongle rig looks
       // exactly as it did.
+      // ...and only while the desk is here. On the USB stereo input there are no desk channels,
+      // so a "Ch 21" bar would sit at zero under a threshold of 0 and look broken. The slot's
+      // settings are untouched; the row comes back as it was when the mixer does.
       if (!slot || slot.channel === null || slot.channel === undefined
-          || !(slot.lights || []).length || slot.enabled === false) {
+          || !(slot.lights || []).length || slot.enabled === false
+          || slot.channel > channelLevels.length) {
         row.hidden = true;
         continue;
       }
@@ -5694,8 +5701,12 @@
     const grid = document.getElementById(gridId);
     if (!grid) return;
     const n = channelLevels.length;
+    // "Watch which bar moves" means nothing with no bars.
+    const hint = grid.parentElement && grid.parentElement.querySelector('.device-filter-hint');
+    if (hint) hint.hidden = !n;
     if (!n) {
-      grid.innerHTML = '<div class="mic-panel-empty" style="grid-column: 1 / -1;">No multichannel desk feed attached — nothing to meter.</div>';
+      grid._msg = _noDeskMessage();
+      grid.innerHTML = '<div class="mic-panel-empty" style="grid-column: 1 / -1;">' + grid._msg + '</div>';
       grid._n = 0;
       return;
     }
@@ -5719,7 +5730,8 @@
     const grid = document.getElementById(gridId);
     if (!grid) return;
     // The desk can appear (or change channel count) while the panel is open.
-    if (grid._n !== channelLevels.length) _buildMeterGrid(gridId, prefix, tappable);
+    if (grid._n !== channelLevels.length
+        || (!channelLevels.length && grid._msg !== _noDeskMessage())) _buildMeterGrid(gridId, prefix, tappable);
     for (let ch = 1; ch <= channelLevels.length; ch++) {
       const raw = channelLevels[ch - 1] || 0;
       const bar = document.getElementById(`${prefix}-bar-${ch}`);
@@ -5749,6 +5761,22 @@
           `${Math.max(0, Math.min(100, (soundFloor / LEVEL_METER_MAX) * 100))}%`;
       }
     }
+  }
+
+  // What the Audio page says in place of the channel grid when there is no desk. On the USB
+  // stereo input Kick and Snare come from its two sides (_detect_usb_dongle_dsp_paths: L/kick
+  // first, R/snare second), and there is nothing to pick, so say that instead of looking empty.
+  function _noDeskMessage() {
+    if (audioSource === 'Aux' && audioInputs >= 2)
+      return 'No mixer plugged in. The USB stereo input is, so Kick and Snare come from it:'
+           + ' <b>Kick on the left</b>, <b>Snare on the right</b>.'
+           + '<br>Mic lights need the mixer. Their settings are kept for when it is back.';
+    if (audioSource === 'Aux')
+      return 'No mixer plugged in. Only one side of the USB stereo input is, so the beat'
+           + ' comes from <b>Kick (left)</b> alone.'
+           + '<br>Mic lights need the mixer. Their settings are kept for when it is back.';
+    return 'Nothing plugged in to listen to. Plug in the mixer, or the USB stereo input'
+         + ' (Kick on the left, Snare on the right).';
   }
 
   function _buildInputsPanel() { _buildMeterGrid('inputs-grid', 'input', true); }
@@ -6183,6 +6211,10 @@
   // Rebuilt with the grid, not per frame: an option list that re-renders 30 times a second
   // closes itself the instant you try to use it.
   function _buildBeatSelects(n) {
+    // Desk channels only. On the USB stereo input the sides are fixed (left kick, right snare)
+    // and the grid's message says so, so two empty pickers would only look broken.
+    const assign = document.getElementById('kick-ch-select')?.closest('.inputs-assign');
+    if (assign) assign.hidden = !n;
     for (const [id, idx] of [['kick-ch-select', 0], ['snare-ch-select', 1]]) {
       const sel = document.getElementById(id);
       const want = String(beatChannels[idx] ?? '');
