@@ -352,7 +352,7 @@ MIC_SLOTS = 8     # Was 4 ("up to 4 instruments could have this light configured
                   # ctypes arrays, and the struct layout has to be identical in both
                   # processes, so that is a deliberate change on both sides, not a constant.
 
-DEFAULT_MIC_THRESHOLD = 1000.0  # Raw int16, and only ever used where the file has no value --
+DEFAULT_MIC_THRESHOLD = 5000.0  # Raw int16, and only ever used where the file has no value --
                                 # every channel already tuned keeps its own number.
                                 #
                                 # History, because this has moved twice for opposite reasons. It
@@ -367,6 +367,11 @@ DEFAULT_MIC_THRESHOLD = 1000.0  # Raw int16, and only ever used where the file h
                                 # 1000 sits under every one of those four and well over idle, so
                                 # a fresh channel does something visible and is still worth
                                 # tuning. Set on request 2026-09-14.
+                                #
+                                # 1000 -> 5000 on request 2026-10-01 ("Default Singing threshold
+                                # needs to be increased to like 5000"). Since then the band filter
+                                # and the +15dB input trim have both landed, and 1000 fired on the
+                                # band. Like the last change, a slot already saved keeps its number.
 
 
 def _parse_mic_slots(cfg):

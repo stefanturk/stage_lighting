@@ -5890,7 +5890,7 @@
   // The default a channel starts at when it has never been tuned. Read from /state so it is the
   // SAME number the server would have applied (ui24_audio.DEFAULT_MIC_THRESHOLD); the literal is
   // only the pre-first-poll fallback.
-  let micDefaultThreshold = 1000;
+  let micDefaultThreshold = 5000;   // ui24_audio.DEFAULT_MIC_THRESHOLD; /state overwrites it
   function _micDefaultThreshold() { return micDefaultThreshold; }
 
   // A slot exists as soon as you TOUCH a channel's settings — not once you have picked a light
