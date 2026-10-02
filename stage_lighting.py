@@ -2234,6 +2234,12 @@ class _AudioShared(ctypes.Structure):
         ("source_kind", ctypes.c_int),   # AUDIO_SOURCE_NONE / _DESK / _AUX
         ("source_ch", ctypes.c_int),     # inputs that source is giving us (aux: 1 or 2 dongles)
         ("lost_kind", ctypes.c_int),     # the input we had before source_kind went NONE
+        # Every mic light's threshold is multiplied by this before the gate compares against
+        # it. Written by the MAIN process when the scene changes (0.5 on Dim, else 1.0) and read
+        # by the gate on every block, for the same no-restart reason as sound_floor above. The
+        # thresholds published in mic_threshold stay the operator's own numbers, so the meter
+        # can draw both lines. 0.0 (zero-init) is read as 1.0.
+        ("mic_thresh_scale", ctypes.c_double),
     ]
 
 
@@ -2356,6 +2362,7 @@ class AudioTempoDetector:
         self.shared.sound_floor = AUDIO_SOUND_FLOOR
         self.shared.snare_period = 1
         self.shared.snare_contrast = 1.0
+        self.shared.mic_thresh_scale = 1.0
         # Queues come from the SPAWN context the child is launched with (see _AUDIO_MP): a
         # fork-context SemLock handed to a spawned child raises at start().
         self.cmd_q = _AUDIO_MP.Queue()
@@ -2437,6 +2444,14 @@ class AudioTempoDetector:
     def mic_threshold(self):
         """Each slot's OWN open threshold, in those same raw units. 0 with no source."""
         return [float(v) for v in self.shared.mic_threshold]
+
+    @property
+    def mic_threshold_scale(self):
+        """What every mic threshold is multiplied by right now: 0.5 on Dim, else 1.0."""
+        return float(self.shared.mic_thresh_scale or 1.0)
+
+    def set_mic_threshold_scale(self, k):
+        self.shared.mic_thresh_scale = float(k)
 
     @property
     def mic_live_raw(self):
@@ -2573,7 +2588,7 @@ class AudioTempoDetector:
             peak = (float(levels[ch - 1])
                     if ch is not None and 1 <= int(ch) <= len(levels) else 0.0)
             g = d["gates"][slot]
-            g.update(peak, now, thresh)
+            g.update(peak, now, thresh * self.mic_threshold_scale)
             self.shared.mic_env[slot] = g.value
             self.shared.mic_level_raw[slot] = g.level_raw
             self.shared.mic_threshold[slot] = thresh
@@ -3305,6 +3320,7 @@ class _AudioCaptureWorker:
 
         src.on_mic = _publish
         src.on_levels = _publish_levels
+        src.thresh_scale = lambda: shared.mic_thresh_scale or 1.0
         self._ui24 = src
         _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s mics=%s"
                      % (src.beat_channels, src.beat_mode,
@@ -9334,6 +9350,7 @@ class SceneEngine:
     # behind the word. It then has to stay on across the gaps between words, and let go slowly
     # enough that the release does not read as a cut.
     MIC_ATTACK_S = 0.0       # instant, on purpose — "no ramp"
+    MIC_DIM_THRESH_SCALE = 0.5   # mic thresholds are halved on the Dim scene (id "pulse")
     MIC_HOLD_S = 0.5         # stays fully lit this long after the input drops back under its gate
     MIC_FADE_S = 0.5         # then eases out over this
     # Hold-to-highlight on a single BULB (not a strip/segment) shows this fixed warm white instead
@@ -16121,6 +16138,14 @@ class SceneEngine:
         if self.current == "strobe" and name != "strobe":
             self.real.clear_rate_cap()
         self.current = name
+        # A singer is quieter in a Dim moment, and the band usually is too, so every mic light
+        # opens at half its threshold there (2026-10-01 request). Set here, the one place the
+        # scene changes, so a manual Dim and Auto Dim's park behave the same.
+        try:
+            self.audio_tempo.set_mic_threshold_scale(
+                self.MIC_DIM_THRESH_SCALE if name == "pulse" else 1.0)
+        except AttributeError:
+            pass        # bare test engines without a detector
         # Mic Light is gated on the Off scene, and its loop parks at MIC_IDLE_POLL_S (0.5s) when
         # it has nothing to watch. Waking it here is what makes leaving Off re-arm instantly
         # instead of half a second later — half a second is a whole sung word.
@@ -24374,6 +24399,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "mic_env": [round(v, 3) for v in engine.audio_tempo.mic_env],
                     "mic_level_raw": [int(v) for v in engine.audio_tempo.mic_level_raw],
                     "mic_threshold": [int(v) for v in engine.audio_tempo.mic_threshold],
+                    # 0.5 on Dim: the gate is opening at half of each mic_threshold, and the
+                    # meters draw a second line there.
+                    "mic_threshold_scale": engine.audio_tempo.mic_threshold_scale,
                     # Post-filter, short-held: what the threshold slider draws against. The
                     # unfiltered channel_levels below is still right for a channel with no slot.
                     "mic_live_raw": [int(v) for v in engine.audio_tempo.mic_live_raw],

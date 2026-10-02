@@ -420,6 +420,9 @@ class Ui24Source:
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
         self._gates = [_MicGate() for _ in range(MIC_SLOTS)]
+        # Optional callable -> float multiplying every slot's threshold (0.5 on the Dim scene).
+        # The capture child points it at shared memory; None means 1.0.
+        self.thresh_scale = None
         self.mic = [0.0] * MIC_SLOTS
         self.mic_raw = [0.0] * MIC_SLOTS
         # The FILTERED live level per slot, peak-held over LEVEL_HOLD_S like channel_levels --
@@ -671,6 +674,7 @@ class Ui24Source:
         k_live = 0.0 if dt_live >= LEVEL_HOLD_S else (1.0 - max(0.0, dt_live) / LEVEL_HOLD_S)
         self._mic_live_t = now
         dec16, dec4 = {}, {}
+        k_thresh = self.thresh_scale() if self.thresh_scale is not None else 1.0
         for i, slot in enumerate(slots):
             ch = slot["channel"]
             allow = True
@@ -703,7 +707,8 @@ class Ui24Source:
                             lo = self._fir("mic_low%d" % ch, d4, self._vox_low_taps)
                             low_raw = float(np.abs(lo).max()) * 32767.0
                             allow = peak_raw >= VOX_LOW_LEAK_RATIO * low_raw
-            self.mic[i] = self._gates[i].update(peak_raw, now, slot["threshold"], allow)
+            self.mic[i] = self._gates[i].update(peak_raw, now, slot["threshold"] * k_thresh,
+                                                allow)
             self.mic_raw[i] = self._gates[i].level_raw
             # Bleed-off peak hold, the same shape channel_levels uses, so the tune bar behaves
             # exactly as it does today -- just on the filtered number the gate actually saw.

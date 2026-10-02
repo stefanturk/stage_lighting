@@ -90,6 +90,22 @@ def main():
               str(d.mic_env[0]))
         check("...but the meter still shows the level", d.channel_levels[20] == 399.0)
 
+        print("on Dim the gate opens at half the threshold")
+        d.sim_desk_off()
+        d.sim_desk_enable(30)
+        d.set_mic_threshold_scale(0.5)
+        d.sim_desk_set(21, 250)
+        check("250 against 400 opens while the scale is 0.5", d.mic_env[0] == 1.0,
+              str(d.mic_env[0]))
+        check("...and the published threshold is still the operator's own 400",
+              d.mic_threshold[0] == 400.0, str(d.mic_threshold[0]))
+        d.set_mic_threshold_scale(1.0)
+        d.sim_desk_off()
+        d.sim_desk_enable(30)
+        d.sim_desk_set(21, 250)
+        check("...and stays shut once the scale is back to 1", d.mic_env[0] == 0.0,
+              str(d.mic_env[0]))
+
         print("the gate is the REAL ui24_audio._MicGate, not a copy")
         # Run the shipping gate by hand on the same inputs and demand the same answer. If the sim
         # desk ever grows its own arithmetic, these diverge and this check is what says so.

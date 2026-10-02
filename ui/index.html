@@ -798,6 +798,13 @@
       background: #e0444a;
       z-index: 1;
     }
+    /* The temporary line on Dim: each mic light opens at half its threshold there, and this is
+       where. Dashed so it never reads as a second permanent threshold. */
+    .level-meter-tick.dim-tick {
+      background: none;
+      border-left: 1px dashed #e0444a;
+      opacity: 0.8;
+    }
 
 
     /* ── Divider ── */
@@ -3871,6 +3878,7 @@
       micLevelRaw = data.mic_level_raw ?? micLevelRaw;
       micLiveRaw = data.mic_live_raw ?? micLiveRaw;
       micThreshold = data.mic_threshold ?? micThreshold;
+      micThresholdScale = data.mic_threshold_scale ?? 1;
       micEnv = data.mic_env ?? micEnv;
       micArmed = data.mic_armed ?? micArmed;
       micLit = data.mic_lit ?? micLit;
@@ -4524,6 +4532,7 @@
   let soundFloor = 5000;
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
   let micLevelRaw = [], micThreshold = [], micEnv = [], micSlots = [], micHeld = [];
+  let micThresholdScale = 1;   // 0.5 while the Dim scene is on (server: MIC_DIM_THRESH_SCALE)
   // Post-filter, short peak-held — the number the gate actually decides on. Separate from
   // micLevelRaw on purpose; see the mic_live_raw comment in stage_lighting.py.
   let micLiveRaw = [];
@@ -4765,8 +4774,16 @@
     // Dim's silence gate, while each mic slot has its OWN open threshold. Hard-coding
     // audioGate here would have drawn a mic tick in a place that means nothing for that mic.
     const g = (gate === undefined) ? audioGate : gate;
-    fill.classList.toggle('above', shown >= g);
     tick.style.left = `${Math.max(0, Math.min(100, (g / LEVEL_METER_MAX) * 100))}%`;
+    // Mic rows only: on Dim the gate opens at g * micThresholdScale, drawn as a dashed second
+    // line, and "above" is judged against that line because it is the one deciding.
+    const tick2 = document.getElementById(prefix + '-level-tick2');
+    const k = (tick2 && micThresholdScale < 1) ? micThresholdScale : 1;
+    if (tick2) {
+      tick2.hidden = k >= 1;
+      tick2.style.left = `${Math.max(0, Math.min(100, (g * k / LEVEL_METER_MAX) * 100))}%`;
+    }
+    fill.classList.toggle('above', shown >= g * k);
   }
   function _updateAudioLevelGate() {
     _updateLevelMeterBar('kick', audioKickLevelRaw);
@@ -4790,6 +4807,7 @@
            +  `<span class="level-meter-row-label" id="mic${i}-level-label">Mic ${i + 1}</span>`
            +  `<div class="level-meter" id="mic${i}-level-meter">`
            +  `<div class="level-meter-tick" id="mic${i}-level-tick"></div>`
+           +  `<div class="level-meter-tick dim-tick" id="mic${i}-level-tick2" hidden></div>`
            +  `<div class="level-meter-fill" id="mic${i}-level-fill"></div>`
            +  `<div class="level-meter-live" id="mic${i}-level-live"></div>`
            +  `</div></div>`;
