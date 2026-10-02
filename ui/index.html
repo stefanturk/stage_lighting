@@ -1932,6 +1932,19 @@
     .mic-filter button.on { background: #2a2312; color: #e0a944; }
     .mic-filter button:disabled { opacity: 0.45; cursor: default; }
     .mic-filter-hint { font-size: 10px; color: #666; margin: -4px 0 10px; }
+    /* Learn: two presses (singing / band only) set the threshold halfway between them. Same
+       button look as the filter picker, but two separate buttons: either can be pressed again
+       on its own. */
+    .mic-learn-row { display: flex; gap: 8px; align-items: center; margin: 0 0 4px; flex-wrap: wrap; }
+    .mic-learn-row > span { font-size: 11px; color: #888; }
+    .mic-learn-row button {
+      background: #1a1a1a; border: 1px solid #333; color: #ccc; border-radius: 6px;
+      padding: 6px 12px; font-size: 11px; cursor: pointer;
+    }
+    .mic-learn-row button:disabled { opacity: 0.45; cursor: default; }
+    .mic-learn-row button.has { border-color: #e0a944; color: #e0a944; }
+    .mic-learn-note { font-size: 10px; color: #888; margin: 0 0 12px; min-height: 12px;
+                      font-variant-numeric: tabular-nums; }
     .inputs-assign { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
     .inputs-assign label { font-size: 11px; color: #888; display: flex; gap: 5px; align-items: center; }
     .inputs-assign select {
@@ -2663,6 +2676,18 @@
               </div>
             </div>
             <p class="mic-filter-hint" id="mic-filter-hint"></p>
+            <!-- Learn the threshold instead of dragging it: press one while someone is singing
+                 and the other while the band plays without singing. The line goes halfway
+                 between. If the band gets louder later, press "Band only" again; the singing
+                 sample is kept. -->
+            <div class="mic-learn-row">
+              <span>Learn</span>
+              <button id="mic-learn-vox" onclick="learnMic('vox')"
+                      title="Press while someone is singing into this mic">Singing now</button>
+              <button id="mic-learn-band" onclick="learnMic('band')"
+                      title="Press while the band plays and nobody is singing">Band only now</button>
+            </div>
+            <p class="mic-learn-note" id="mic-learn-note"></p>
             <div class="mic-detail-actions">
               <!-- Switching a slot OFF keeps its mapping and its threshold exactly as they are;
                    it just stops owning any lights. That is the "this band has no second singer
@@ -5881,6 +5906,7 @@
 
   function selectInputChannel(ch) {
     _micSel = (_micSel === ch) ? null : ch;      // tapping the same cell again closes it
+    _micLearnNote = '';
     _buildInputsPanel();
     _updateInputsPanel();
     _renderMicDetail();
@@ -6014,6 +6040,7 @@
     en.classList.toggle('off', !armed);
     en.disabled = !_micCanEdit();
     _renderMicFilter(slot >= 0 ? (micSlots[slot].filter || 'vox') : 'vox');
+    _renderMicLearn(slot);
     _renderMicStage();
     _updateMicTune();
   }
@@ -6038,6 +6065,12 @@
   async function setMicFilter(f) {
     const slot = _ensureMicSlot();
     if (slot < 0) return;
+    if ((micSlots[slot].filter || 'vox') !== f) {
+      // Both samples were measured through the old filter, so they no longer mean anything.
+      micSlots[slot].vox_level = null;
+      micSlots[slot].band_level = null;
+      _micLearnNote = '';
+    }
     micSlots[slot].filter = f;
     _renderMicDetail();                        // optimistic: the tap must feel instant
     await applyMicSlots();
@@ -6065,6 +6098,7 @@
     // With no slot yet there is nothing filtering this channel, so the raw meter IS the honest
     // number, and it is what the "sing and watch which bar moves" step is looking at anyway.
     const raw = (slot >= 0 ? micLiveRaw[slot] : channelLevels[_micSel - 1]) || 0;
+    _micLearnRecord(slot, raw);
     const thresh = slot >= 0 ? micSlots[slot].threshold : _micDefaultThreshold();
     const fill = document.getElementById('mic-tune-fill');
     const tick = document.getElementById('mic-tune-tick');
@@ -6076,6 +6110,80 @@
     tick.style.left = `${Math.min(100, _rawToPct(thresh))}%`;
     tick.hidden = !_micCanEdit();       // shown at the default before the first drag
     document.getElementById('mic-tune-now').textContent = `now ${Math.round(raw)}`;
+  }
+
+  // ── Learn ──────────────────────────────────────────────────
+  // The last few seconds of what the tuning bar showed, so a press means "what was just
+  // playing" with no waiting. Recorded off the poll in _updateMicTune, and keyed by
+  // slot+channel+filter: a sample taken through a different filter (or before the slot existed,
+  // when the bar is the unfiltered channel) is a different number and must not be mixed in.
+  const MIC_LEARN_WINDOW_MS = 3000;
+  const MIC_LEARN_MIN_MS = 1000;      // less than this and one loud word could be the whole sample
+  let _micLearnHist = [], _micLearnKey = null, _micLearnNote = '';
+
+  function _micLearnRecord(slot, raw) {
+    const key = slot < 0 ? `ch${_micSel}` : `${slot}/${micSlots[slot].channel}/${micSlots[slot].filter || 'vox'}`;
+    if (key !== _micLearnKey) { _micLearnHist = []; _micLearnKey = key; }
+    const now = Date.now();
+    _micLearnHist.push([now, raw]);
+    while (_micLearnHist.length && now - _micLearnHist[0][0] > MIC_LEARN_WINDOW_MS) _micLearnHist.shift();
+  }
+
+  // "The loud end of what it heard": the 90th percentile, so the peaks of singing count but one
+  // stray hit does not. The bar is already a short peak-hold, so this reads the phrases, not the
+  // gaps between words.
+  function _micLearnSample() {
+    if (!_micLearnHist.length) return null;
+    if (Date.now() - _micLearnHist[0][0] < MIC_LEARN_MIN_MS) return null;
+    const v = _micLearnHist.map(e => e[1]).sort((a, b) => a - b);
+    return v[Math.min(v.length - 1, Math.floor(v.length * 0.9))];
+  }
+
+  function _renderMicLearn(slot) {
+    const sl = slot >= 0 ? micSlots[slot] : null;
+    const vb = document.getElementById('mic-learn-vox'), bb = document.getElementById('mic-learn-band');
+    if (!vb || !bb) return;
+    vb.disabled = bb.disabled = !_micCanEdit();
+    vb.classList.toggle('has', !!(sl && sl.vox_level));
+    bb.classList.toggle('has', !!(sl && sl.band_level));
+    vb.textContent = sl && sl.vox_level ? `Singing now (${Math.round(sl.vox_level)})` : 'Singing now';
+    bb.textContent = sl && sl.band_level ? `Band only now (${Math.round(sl.band_level)})` : 'Band only now';
+    document.getElementById('mic-learn-note').textContent = _micLearnNote;
+  }
+
+  async function learnMic(kind) {
+    const had = _micSlotForChannel(_micSel) >= 0;
+    const slot = _ensureMicSlot();
+    if (slot < 0) return;
+    const sl = micSlots[slot];
+    // A slot made just now: the bar was the unfiltered channel until this press, so there is
+    // nothing usable yet. Say so rather than learning the wrong number.
+    const v = had ? _micLearnSample() : null;
+    if (v === null || v <= 0) {
+      _micLearnNote = 'Listening… press again in a couple of seconds.';
+      _renderMicDetail();
+      if (!had) await applyMicSlots();
+      return;
+    }
+    sl[kind === 'vox' ? 'vox_level' : 'band_level'] = v;
+    const vox = sl.vox_level, band = sl.band_level;
+    if (vox && band) {
+      if (vox <= band * 1.25) {
+        // Halfway between two numbers this close would fire on the band anyway.
+        _micLearnNote = `Singing (${Math.round(vox)}) is not clearly louder than the band (${Math.round(band)}) on this channel, so the threshold was left alone.`;
+      } else {
+        // Halfway in loudness (the geometric mean), not in raw numbers: 1000 and 9000 meet at
+        // 3000, the point that is the same number of dB from each.
+        const t = Math.max(MIC_THRESH_STEP, Math.round(Math.sqrt(vox * band) / MIC_THRESH_STEP) * MIC_THRESH_STEP);
+        sl.threshold = t;
+        _micLearnNote = `Threshold set to ${t}, halfway between the band (${Math.round(band)}) and singing (${Math.round(vox)}).`;
+      }
+    } else {
+      _micLearnNote = kind === 'vox' ? 'Got singing. Now press “Band only now” while nobody sings.'
+                                     : 'Got the band. Now press “Singing now” while someone sings.';
+    }
+    _renderMicDetail();
+    await applyMicSlots();
   }
 
   function onMicThreshInput() {
@@ -6184,6 +6292,7 @@
     // Clear is now only a shortcut: unpicking the last light frees the slot just as well. What
     // it adds is dropping the channel and the tuning too, which is what "clear" means.
     micSlots[slot] = { channel: null, threshold: _micDefaultThreshold(), lights: [], enabled: true };
+    _micLearnNote = '';
     _renderMicDetail();
     _buildInputsPanel();
     applyMicSlots();

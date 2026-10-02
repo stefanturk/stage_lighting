@@ -9041,6 +9041,25 @@ def _mic_filter(value):
     return ui24_audio.DEFAULT_MIC_FILTER
 
 
+def _mic_learned(sl):
+    """A slot's two learned samples, carried through every place a slot is rebuilt.
+
+    "vox_level" is what the channel read with someone singing, "band_level" what it read with
+    the band alone; the Mic Light panel's two "learn" buttons set them, and the threshold goes
+    halfway between (see learnMic in ui/index.html). Kept so pressing one later re-uses the
+    other: "the band got louder" is one press, without asking the singer to sing again. None
+    when never pressed. Lost by a whitelist in any of the three slot rebuilds, they would
+    silently vanish the next time anything else about the slot was saved."""
+    out = {}
+    for k in ("vox_level", "band_level"):
+        try:
+            v = sl.get(k)
+            out[k] = float(v) if v is not None and float(v) > 0 else None
+        except (TypeError, ValueError):
+            out[k] = None
+    return out
+
+
 def _migrate_mic_lights(ui24):
     """settings.ui24 -> the mic_lights slot list, converting an older file on the way.
 
@@ -9070,7 +9089,8 @@ def _migrate_mic_lights(ui24):
                  # read lower once a band is applied, so they need one pass of re-tuning by ear
                  # -- accepted deliberately when this was chosen, because the alternative is a
                  # feature that is off everywhere nobody thought to switch it on.
-                 "filter": _mic_filter(sl.get("filter"))}
+                 "filter": _mic_filter(sl.get("filter")),
+                 **_mic_learned(sl)}
                 for sl in slots][:ui24_audio.MIC_SLOTS]
     out = []
     vox_lights = ui24.get("vox_lights") or {}
@@ -17509,7 +17529,7 @@ class SceneEngine:
             enabled = bool(sl.get("enabled", True))
             cfg.append({"channel": int(ch) if ch is not None else None,
                         "threshold": thresh, "lights": lights, "enabled": enabled,
-                        "filter": _mic_filter(sl.get("filter"))})
+                        "filter": _mic_filter(sl.get("filter")), **_mic_learned(sl)})
             if not enabled:
                 continue
             for d in lights:
@@ -25003,7 +25023,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                                         ui24_audio.DEFAULT_MIC_THRESHOLD)),
                               "lights": [int(d) for d in (sl.get("lights") or [])],
                               "enabled": bool(sl.get("enabled", True)),
-                              "filter": _mic_filter(sl.get("filter"))}
+                              "filter": _mic_filter(sl.get("filter")),
+                              **_mic_learned(sl)}
                              for sl in (body.get("slots") or [])][:ui24_audio.MIC_SLOTS]
                     _cfg["mic_lights"] = slots
                     engine.set_mic_lights(slots)
