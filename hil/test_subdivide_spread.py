@@ -151,27 +151,9 @@ def main():
     check("the maps are built once at entry, not per frame",
           src.count("self._depth_weight_map()") == 1 and src.count("self._field_extents()") == 1)
 
-    print("and the OLD row-indexed versions really did break on this exact rig")
-    # Guards the fixture: without this, the checks above could pass on geometry that never had
-    # the bug. These are the pre-2026-09-20 expressions, reproduced only as evidence.
-    rows = sl.SceneEngine._rows_slots(eng)
-    slot_row = {s: (ri, ci) for ri, row in enumerate(rows) for ci, s in enumerate(row)}
-    old_w = {s: sl.SceneEngine._row_depth_weight(eng, ri, len(rows))
-             for s, (ri, _ci) in slot_row.items()}
-    one_sided = []
-    for dev, seq in strips.items():
-        elig = [i for i, s in enumerate(seq) if old_w[s] > 0.5]
-        if len(elig) != len(seq):
-            one_sided.append((dev, len(elig), len(seq)))
-    check("the old weight split every strip into an accent half and a dead half",
-          len(one_sided) == len(strips),
-          ", ".join("strip %d %d/%d" % t for t in one_sided))
-    old_steps = set()
-    for dev, seq in strips.items():
-        for a, b in zip(seq, seq[1:]):
-            old_steps.add((slot_row[b][0] + slot_row[b][1]) - (slot_row[a][0] + slot_row[a][1]))
-    check("the old diagonal stalled or jumped backwards mid-strip",
-          any(st != 1 and st != -1 for st in old_steps), "steps seen %s" % sorted(old_steps))
+    # The "and the OLD row-indexed versions really did break" block lived here. It proved the
+    # fixture had the 89 pseudo-rows; since 8128a8b (ropes laid flat, real rows) the old
+    # expressions are correct on this rig too, so that evidence cannot exist any more.
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
