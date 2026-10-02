@@ -16158,6 +16158,10 @@ class SceneEngine:
         if self.current == "strobe" and name != "strobe":
             self.real.clear_rate_cap()
         self.current = name
+        # Mic Light is gated on the Off scene, and its loop parks at MIC_IDLE_POLL_S (0.5s) when
+        # it has nothing to watch. Waking it here is what makes leaving Off re-arm instantly
+        # instead of half a second later — half a second is a whole sung word.
+        self._mic_wake.set()
         # A singer is quieter in a Dim moment, and the band usually is too, so every mic light
         # opens at half its threshold there (2026-10-01 request). Set here, the one place the
         # scene changes, so a manual Dim and Auto Dim's park behave the same.
@@ -16166,10 +16170,6 @@ class SceneEngine:
                 self.MIC_DIM_THRESH_SCALE if name == "pulse" else 1.0)
         except AttributeError:
             pass        # bare test engines without a detector
-        # Mic Light is gated on the Off scene, and its loop parks at MIC_IDLE_POLL_S (0.5s) when
-        # it has nothing to watch. Waking it here is what makes leaving Off re-arm instantly
-        # instead of half a second later — half a second is a whole sung word.
-        self._mic_wake.set()
         # Off used to force pulse_enabled off (and persist that) here, on the theory that Beat
         # Light flashing on a dark stage makes no sense. Removed 2026-09 (user request): the ONLY
         # way to disable Beat Light is now the explicit toggle — picking Off no longer touches
