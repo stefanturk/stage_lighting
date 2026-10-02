@@ -20911,11 +20911,14 @@ class SceneEngine:
         live = self._live_slot_list()
         if not live:
             return
-        AURORA_HUE_SPAN = 0.36     # ceiling on how far a resting hue can wander from live_color's hue
+        AURORA_HUE_SPAN = 0.72     # ceiling on how far a resting hue can wander from live_color's hue
                                     # — 2x'd from 0.18: at max Color Drift this used to top out at
                                     # roughly a third of Mirror/Subdivide's spread (~0.45-0.5), so
                                     # Aurora's variance visibly flattened out well before max drift
-                                    # actually looked "maxed" the way it does on those two scenes
+                                    # actually looked "maxed" the way it does on those two scenes.
+                                    # 2x'd again from 0.36 on 2026-10-01 (user: "Subdivide and aurora
+                                    # need their color knobs cranked up"), so every knob position
+                                    # now spreads twice as far round the wheel.
         AURORA_VAL_SPAN = 0.12
         GLIDE_S = (0.75, 1.5)      # time spent easing between two resting hues (4x the old pace)
         DWELL_S = (2.0, 4.5)       # time held at a resting hue before picking the next (4x the old pace)
@@ -21238,12 +21241,17 @@ class SceneEngine:
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
             base_h, base_s, base_v = h, s, v
             washing = self._color_wash is not None
-            edge_hue_ofs = 0.05 + self.drift_amount * (EDGE_HUE_OFS_MAX - 0.05)
+            # The colour side of the knob runs at double strength (2026-10-01, user: "Subdivide
+            # and aurora need their color knobs cranked up"): the halfway knob now gives what the
+            # top of the knob used to. Brightness below still reads the plain knob.
+            hue_drift = min(1.0, 2.0 * self.drift_amount)
+            edge_hue_ofs = 0.05 + hue_drift * (EDGE_HUE_OFS_MAX - 0.05)
             # The dim phase drifts its own hue slowly back and forth, scaled by Color Drift —
             # 0 at drift 0 (dim segments stay in the base hue), up to a full 0.5 swing (the
-            # exact opposite hue) at drift 1.0.
-            dim_hue_ofs = (self.drift_amount * DIM_HUE_OFS_MAX
-                           * (0.5 + 0.5 * math.sin(time.time() * DIM_HUE_RATE)))
+            # exact opposite hue) at full strength. The swing bottoms out at half its reach
+            # rather than at the base hue, so the dim runs never spend a stretch looking plain.
+            dim_hue_ofs = (hue_drift * DIM_HUE_OFS_MAX
+                           * (0.75 + 0.25 * math.sin(time.time() * DIM_HUE_RATE)))
 
             now_t = time.monotonic()
             pos += min(0.25, now_t - prev_t) / period   # cap: a stalled frame must not leap
