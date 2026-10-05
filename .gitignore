@@ -25,3 +25,4 @@ scratchpad/plots/*
 !scratchpad/plots/before_after.png
 report.html
 telemetry/
+.pi_hop
