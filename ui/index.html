@@ -2298,9 +2298,15 @@
     <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
     <!-- Strip controls: shown only while placing a multi-zone device. Flip ⇄ reverses which
          physical end is segment 1. Segment count is auto-detected and shown in the Devices menu. -->
-    <div id="strip-controls" class="strip-controls hidden">
-      <span class="strip-controls-label">light strip:</span>
-      <button type="button" onclick="mappingFlip()">Flip ⇄</button>
+    <!-- Later: send the lit light to the back of the line and show the next one. Two ways to map
+         from the same screen: tap where the lit light goes, or flick Later until the light you
+         want for a particular spot lights up. Undo brings a Later'd light straight back. -->
+    <div id="mapping-light-controls" class="strip-controls hidden">
+      <button type="button" id="mapping-later-btn" onclick="mappingLater()">Later ↻</button>
+      <span id="strip-controls" class="strip-controls hidden">
+        <span class="strip-controls-label">light strip:</span>
+        <button type="button" onclick="mappingFlip()">Flip ⇄</button>
+      </span>
     </div>
     <!-- Grid config step: shown between scan and assign -->
     <div id="grid-config-panel" class="grid-config-panel hidden">
@@ -2326,7 +2332,7 @@
     <div id="mapping-not-responding" class="mapping-not-responding hidden">
       <span>Is this light not working?</span>
       <button onclick="mappingRetry()">Retry</button>
-      <button onclick="mappingSkip()">Skip this light</button>
+      <button onclick="mappingSkip()">Leave it out</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
     <!-- All controls in one bottom toolbar. Order is the owner's, set 2026-09-13: the two buttons
@@ -5100,6 +5106,7 @@
     mapBtn.classList.add('mapping-active');
     // Strip controls only make sense on the assign step for a multi-zone device; hide by default.
     document.getElementById('strip-controls').classList.add('hidden');
+    document.getElementById('mapping-light-controls').classList.add('hidden');
 
     document.getElementById('mapping-scan-done-btn').classList.add('hidden');
     if (mapping.scanning) {
@@ -5170,6 +5177,8 @@
     // Strip controls (Flip ⇄): only for a grid-extension strip. Per-segment placement has no flip —
     // each segment is placed individually. Neither applies while waiting for a depopulate tap —
     // there's no active device being chased, just a slot to pick.
+    document.getElementById('mapping-light-controls').classList.toggle('hidden',
+      mapping.awaiting_depopulate || !(mapping.left > 0));
     const stripCtl = document.getElementById('strip-controls');
     stripCtl.classList.toggle('hidden', mapping.awaiting_depopulate || !(mapping.is_strip && !mapping.per_segment));
     // Instruction: per-segment placement walks the segments one at a time; "don't use this light"
@@ -5218,8 +5227,10 @@
 
     const foundNote = mapping.found_count > 0 ? `  ·  ${mapping.found_count} found` : '';
     const segNote = mapping.per_segment ? `  ·  segment ${mapping.seg_index}/${mapping.segments}` : '';
-    document.getElementById('mapping-progress').textContent =
-      current < total ? `Light ${current + 1} of ${total}${segNote}${foundNote}` : 'Done!';
+    const laterNote = mapping.later_count > 0 ? `  ·  ${mapping.later_count} set aside` : '';
+    document.getElementById('mapping-progress').textContent = mapping.left > 0
+      ? `Light ${mapping.placed + 1} of ${mapping.placed + mapping.left}${segNote}${laterNote}${foundNote}`
+      : 'Done!';
     document.getElementById('mapping-rescan-btn').classList.remove('hidden');
 
     // Only rebuild dot grid when state actually changes. Arrows are positional (independent of the
@@ -5414,11 +5425,18 @@
     }, 6000);
   }
 
-  // "Skip this light": leave the current device off the map entirely — never re-offered, and
+  // "Leave it out" (was "Skip this light"): leave the current device off the map entirely — never re-offered, and
   // never quietly backfilled into a spare slot either. It advances straight to the next light.
   // It used to be "Don't use this light" and used to then demand a tap naming which cell should
   // become the resulting hole; it doesn't any more, because the cells you never tap while placing
   // the REST of the lights are the holes. The grid size doesn't shrink, one slot just stays empty.
+  function mappingLater() {
+    clearTimeout(_mappingNoResponseTimer);
+    _mappingNoResponseTimer = null;
+    document.getElementById('mapping-not-responding').classList.add('hidden');
+    fetch('/mapping/later', { method: 'POST' }).catch(() => {});
+  }
+
   function mappingSkip() {
     clearTimeout(_mappingNoResponseTimer);
     _mappingNoResponseTimer = null;

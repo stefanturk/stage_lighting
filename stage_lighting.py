@@ -10299,7 +10299,12 @@ class SceneEngine:
         self._mapping_scan_gen = 0
         self._mapping_lan_off_entries = []  # [{"ip","mac"}] on Wi-Fi w/ LAN Control off (last scan)
         self._mapping_ips = []         # IPs discovered at mapping start
-        self._mapping_current = 0      # discovery index currently being assigned
+        self._mapping_current = 0      # discovery index currently being assigned (== queue head)
+        # The line of lights still to place, as discovery indices; the head is the one lit now.
+        # "Later" rotates the head to the back, so placement order is no longer discovery order —
+        # which is also why Undo works off _mapping_history instead of "current - 1".
+        self._mapping_queue = []
+        self._mapping_history = []     # ("place", disc, stage) | ("later", disc) | ("drop", disc)
         self._mapping_assignments = [] # list of (disc_idx, stage_idx) tuples
         self._mapping_assigned_positions = set()
         self._mapping_old_map = []     # backup for cancel
@@ -21998,6 +22003,8 @@ class SceneEngine:
         self._mapping_ips = []
         self._mapping_current = 0
         self._mapping_assignments = []
+        self._mapping_queue = []
+        self._mapping_history = []
         self._mapping_assigned_positions = set()
         self._mapping_dirs = {}
         self._mapping_segs = {}
@@ -22035,6 +22042,8 @@ class SceneEngine:
             self._mapping_ips = discovered
             self._mapping_current = 0
             self._mapping_assignments = []
+            self._mapping_queue = []
+            self._mapping_history = []
             self._mapping_assigned_positions = set()
             # _mapping_active stays False until /mapping/grid is called
             print(f"[Map] Found {len(discovered)} light(s) — waiting for grid config")
@@ -22180,6 +22189,50 @@ class SceneEngine:
         self._mapping_thread = threading.Thread(target=_loop, daemon=True)
         self._mapping_thread.start()
 
+    def _mapping_seed_queue(self):
+        """Start the line of lights to place: every discovered light the operator hasn't already
+        ruled out, in order. Called where placement begins (grid confirmed, or Remap's Place)."""
+        self._mapping_queue = [i for i in range(len(self._mapping_ips))
+                               if i not in self._mapping_excluded_disc]
+        self._mapping_history = []
+        self._mapping_current = self._mapping_queue[0] if self._mapping_queue else len(self._mapping_ips)
+        self._mapping_current_seg = 1
+
+    def _mapping_next(self, rotate=False):
+        """The head of the line has been dealt with: drop it (placed / left out), or with `rotate`
+        send it to the back ("Later"). Then light the new head, or finish when the line is empty.
+        Lights excluded meanwhile (the Devices whitelist) fall out of the line here."""
+        q = self._mapping_queue
+        if q:
+            head = q.pop(0)
+            if rotate:
+                q.append(head)
+        q[:] = [d for d in q if d not in self._mapping_excluded_disc]
+        self._mapping_current_seg = 1
+        if not q:
+            # len(ips) keeps the older "current >= total means done" reading true for anything
+            # (UI included) that still looks at it that way.
+            self._mapping_current = len(self._mapping_ips)
+            self._finish_mapping()
+            return
+        self._mapping_current = q[0]
+        self._light_mapping_bulb(q[0])
+
+    def later_current_light(self):
+        """"Later": send the light being shown to the back of the line and show the next one. Lets
+        the operator flick through lights until the one for a particular spot lights up. Nothing is
+        decided about the light; Undo brings it straight back. With one light left there is nothing
+        to flick to, so it is just re-shown."""
+        if not self._mapping_active or self._mapping_awaiting_depopulate or not self._mapping_queue:
+            return
+        if self._mapping_seg_cells.get(self._mapping_current):
+            return      # half-placed per-segment device: finish or undo it first
+        if len(self._mapping_queue) == 1:
+            self._light_mapping_bulb(self._mapping_queue[0])
+            return
+        self._mapping_history.append(("later", self._mapping_queue[0]))
+        self._mapping_next(rotate=True)
+
     def assign_mapping_position(self, stage_idx):
         if not self._mapping_active or self._mapping_awaiting_depopulate:
             return
@@ -22206,11 +22259,8 @@ class SceneEngine:
             self._mapping_assignments.append((disc_idx, stage_idx))
             self._mapping_assigned_positions.add(stage_idx)
             self._mapping_dirs[disc_idx] = self._mapping_dir   # remember this strip's chase direction
-            self._mapping_current += 1
-        if self._mapping_current >= len(self._mapping_ips):
-            self._finish_mapping()
-        else:
-            self._light_mapping_bulb(self._mapping_current)
+            self._mapping_history.append(("place", disc_idx, stage_idx))
+            self._mapping_next()
 
     def _apply_sku_whitelist_to_mapping(self):
         """SKU whitelist changed (Devices panel) while a mapping session already scanned.
@@ -22237,11 +22287,7 @@ class SceneEngine:
                 and self._mapping_current < len(self._mapping_ips)
                 and self._mapping_current in self._mapping_excluded_disc):
             self._stop_mapping_loop()
-            self._mapping_current += 1
-            if self._mapping_current >= len(self._mapping_ips):
-                self._finish_mapping()
-            else:
-                self._light_mapping_bulb(self._mapping_current)
+            self._mapping_next()
 
     def _apply_per_segment_toggle_to_mapping(self):
         """RETIRED 2026-09-10 and no longer called from anywhere — the "Strip" checkbox that drove
@@ -22298,6 +22344,7 @@ class SceneEngine:
             # to place it.
             self._mapping_seg_cells.pop(disc_idx, None)
             self._mapping_excluded_disc.add(disc_idx)
+            self._mapping_history.append(("drop", disc_idx))
         else:
             last = next(c for c in entries if c is not None)
             final = []
@@ -22308,15 +22355,11 @@ class SceneEngine:
             self._mapping_seg_cells[disc_idx] = final
             self._mapping_assignments.append((disc_idx, final[0]))
             self._mapping_dirs[disc_idx] = self._mapping_dir
-        self._mapping_current_seg = 1
-        self._mapping_current += 1
-        if self._mapping_current >= len(self._mapping_ips):
-            self._finish_mapping()
-        else:
-            self._light_mapping_bulb(self._mapping_current)
+            self._mapping_history.append(("place", disc_idx, final[0]))
+        self._mapping_next()
 
     def skip_current_light(self):
-        """"Skip this light" (3rd retry-popup option). Mid-strip on a per-segment device this
+        """"Leave it out" (was "Skip this light"; the retry popup). Mid-strip on a per-segment device this
         excludes just the CURRENT segment (see dont_use_current_segment) — otherwise (whole
         device, or a device with only 1 segment) the device being placed is left off the map
         entirely: never re-offered, and never quietly filled into a leftover slot either (the
@@ -22356,13 +22399,9 @@ class SceneEngine:
         self._mapping_seg_excluded_idx.pop(self._mapping_current, None)
         self._mapping_seg_depopulate = False
         self._mapping_excluded_disc.add(self._mapping_current)
+        self._mapping_history.append(("drop", self._mapping_current))
         # Advance immediately — no depopulate tap. See the docstring.
-        self._mapping_current += 1
-        self._mapping_current_seg = 1
-        if self._mapping_current >= len(self._mapping_ips):
-            self._finish_mapping()
-        else:
-            self._light_mapping_bulb(self._mapping_current)
+        self._mapping_next()
 
     def dont_use_current_segment(self):
         """Exclude just the segment currently blinking on a per-segment device (not the whole
@@ -22412,11 +22451,8 @@ class SceneEngine:
                 return
             self._finish_per_seg_device(disc_idx)
             return
-        self._mapping_current += 1
-        if self._mapping_current >= len(self._mapping_ips):
-            self._finish_mapping()
-        else:
-            self._light_mapping_bulb(self._mapping_current)
+        self._mapping_history.append(("drop", self._mapping_current))
+        self._mapping_next()
 
     def retry_mapping_bulb(self):
         if not self._mapping_active or self._mapping_awaiting_depopulate:
@@ -22527,34 +22563,23 @@ class SceneEngine:
             self._mapping_current_seg = len(partial) + 1
             self._light_mapping_bulb(self._mapping_current)
             return
-        # A Skip leaves NO entry in _mapping_assignments, it just bumps _mapping_current and
-        # adds the device to _mapping_excluded_disc. Decisions are made strictly in discovery-index
-        # order, so the last decision made is always about _mapping_current - 1 — if that device
-        # was skipped, un-skip it and re-light it, rather than falling through and popping an
-        # unrelated EARLIER device off the assignment stack. (A device auto-excluded by the SKU
-        # whitelist rather than by the operator un-excludes here too; the next whitelist apply
-        # simply re-excludes it, so that path self-corrects.)
-        if (self._mapping_current > 0
-                and (self._mapping_current - 1) in self._mapping_excluded_disc):
-            self._stop_mapping_loop()
-            self._mapping_current -= 1
-            self._mapping_excluded_disc.discard(self._mapping_current)
-            self._mapping_current_seg = 1
-            self._light_mapping_bulb(self._mapping_current)
-            return
-        if not self._mapping_assignments:
+        # Every finished decision (place, Later, leave out) is on _mapping_history, newest last.
+        # Placement order is not discovery order once Later exists, so "the last decision was about
+        # _mapping_current - 1" (what this used to assume) no longer holds.
+        if not self._mapping_history:
             # During a remap there is no grid-config step to fall back to — the screen behind this
             # one is the pick grid, and the selection is KEPT (unlike Cancel) so the operator can
             # add or drop a light and place again.
             if self._remap_active:
                 self._remap_back_to_pick(keep_selection=True)
                 return
-            # No assignments left — go back to grid config instead of full cancel
+            # No decisions left — go back to grid config instead of full cancel
             # Keep _mapping_grid_size and _mapping_disabled_positions so UI restores them
             self._stop_mapping_loop()
             self._mapping_active = False
             self._mapping_grid_configured = False
             self._mapping_current = 0
+            self._mapping_queue = []
             self._mapping_assigned_positions = set()
             # Restore real driver; keep _mapping_ips/_mapping_found_count for inGridConfig
             self.light_map = list(self._mapping_old_map)
@@ -22564,18 +22589,32 @@ class SceneEngine:
             self._resolve_seg_counts()
             self.set_scene("off", reason="map-undo")
             return
-        disc_idx, stage_idx = self._mapping_assignments.pop()
-        # If the undone device was placed per-segment, clear ALL its segment cells and re-place it
-        # from segment 1 (undo of a completed per-segment device = redo the whole device).
-        prev_cells = self._mapping_seg_cells.pop(disc_idx, None)
-        if prev_cells:
-            self._mapping_assigned_positions.difference_update(prev_cells)
-        else:
-            self._mapping_assigned_positions.discard(stage_idx)
-        prev_holes = self._mapping_seg_holes.pop(disc_idx, None)
-        if prev_holes:
-            self._mapping_disabled_positions.difference_update(prev_holes)
-        self._mapping_seg_excluded_idx.pop(disc_idx, None)
+        self._stop_mapping_loop()
+        entry = self._mapping_history.pop()
+        kind, disc_idx = entry[0], entry[1]
+        q = self._mapping_queue
+        if disc_idx in q:
+            q.remove(disc_idx)       # a Later'd light sits at the back; bring it to the front
+        q.insert(0, disc_idx)
+        if kind == "drop":
+            # Un-leave-out. (A device auto-excluded by the SKU whitelist rather than by the
+            # operator is never on the history, so it stays out.)
+            self._mapping_excluded_disc.discard(disc_idx)
+        elif kind == "place":
+            stage_idx = entry[2]
+            if (disc_idx, stage_idx) in self._mapping_assignments:
+                self._mapping_assignments.remove((disc_idx, stage_idx))
+            # If the undone device was placed per-segment, clear ALL its segment cells and re-place
+            # it from segment 1 (undo of a completed per-segment device = redo the whole device).
+            prev_cells = self._mapping_seg_cells.pop(disc_idx, None)
+            if prev_cells:
+                self._mapping_assigned_positions.difference_update(prev_cells)
+            else:
+                self._mapping_assigned_positions.discard(stage_idx)
+            prev_holes = self._mapping_seg_holes.pop(disc_idx, None)
+            if prev_holes:
+                self._mapping_disabled_positions.difference_update(prev_holes)
+            self._mapping_seg_excluded_idx.pop(disc_idx, None)
         self._mapping_current = disc_idx
         self._mapping_current_seg = 1
         self._light_mapping_bulb(disc_idx)
@@ -22709,6 +22748,8 @@ class SceneEngine:
         self._mapping_disabled_positions = set()
         self._mapping_grid_size = len(self.light_map)   # the grid never grows during a remap
         self._mapping_assignments = []
+        self._mapping_queue = []
+        self._mapping_history = []
         self._mapping_excluded_disc = set()
         self._mapping_awaiting_depopulate = False
         self._mapping_seg_depopulate = False
@@ -22732,11 +22773,13 @@ class SceneEngine:
         self._mapping_grid_configured = True
         self._mapping_active = True
         self._mapping_touched_lights = True
+        self._mapping_seed_queue()
 
         def _start_assign():
             self.set_scene("off", reason="remap-identify")
             time.sleep(0.1)
-            self._light_mapping_bulb(0)
+            if self._mapping_queue:
+                self._light_mapping_bulb(self._mapping_current)
         threading.Thread(target=_start_assign, daemon=True).start()
 
     def cancel_remap(self):
@@ -22763,6 +22806,8 @@ class SceneEngine:
         self._mapping_awaiting_depopulate = False
         self._mapping_seg_depopulate = False
         self._mapping_assignments = []
+        self._mapping_queue = []
+        self._mapping_history = []
         self._mapping_assigned_positions = set()
         self._mapping_disabled_positions = set()
         self._mapping_excluded_disc = set()
@@ -22832,6 +22877,8 @@ class SceneEngine:
         self._mapping_ips = []
         self._mapping_current = 0
         self._mapping_assignments = []
+        self._mapping_queue = []
+        self._mapping_history = []
         self._mapping_assigned_positions = set()
         self._mapping_seg_cells = {}
         self._mapping_seg_holes = {}
@@ -22862,6 +22909,8 @@ class SceneEngine:
             self._mapping_ips = discovered
             self._mapping_current = 0
             self._mapping_assignments = []
+            self._mapping_queue = []
+            self._mapping_history = []
             self._mapping_assigned_positions = set()
             # _mapping_active stays False until /mapping/grid is called
             print(f"[Map] Rescan found {len(discovered)} light(s) — waiting for grid config")
@@ -24567,6 +24616,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "error": engine._mapping_error,
                         "current": engine._mapping_current,
                         "total": len(engine._mapping_ips),
+                        # Placement runs off a line of lights ("Later" sends one to the back), so
+                        # progress is placed-so-far out of placed + still in the line.
+                        "placed": len(engine._mapping_assignments),
+                        "left": len(engine._mapping_queue),
+                        "later_count": len({e[1] for e in engine._mapping_history if e[0] == "later"}
+                                           & set(engine._mapping_queue[1:])),
                         "assigned_positions": list(engine._mapping_assigned_positions),
                         "requires_remap": engine.requires_remap,
                         "grid_configured": engine._mapping_grid_configured,
@@ -25201,6 +25256,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/mapping/skip":
                 engine.skip_current_light()
                 self._json({"ok": True})
+            elif self.path == "/mapping/later":
+                engine.later_current_light()
+                self._json({"ok": True})
             elif self.path == "/mapping/depopulate":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -25241,10 +25299,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 engine._mapping_grid_configured = True
                 engine._mapping_active = True
                 engine._mapping_touched_lights = True   # the identify chase is about to start for real
+                engine._mapping_seed_queue()
                 def _start_assign():
                     engine.set_scene("off", reason="map-identify")
                     time.sleep(0.1)
-                    engine._light_mapping_bulb(0)
+                    if engine._mapping_queue:
+                        engine._light_mapping_bulb(engine._mapping_current)
                 threading.Thread(target=_start_assign, daemon=True).start()
                 self._json({"ok": True})
             elif self.path == "/mapping/simulate":

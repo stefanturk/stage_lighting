@@ -85,6 +85,9 @@ class _Eng(object):
     finish_mapping_scan = sl.SceneEngine.finish_mapping_scan
     _abandon_mapping_scan = sl.SceneEngine._abandon_mapping_scan
     _finish_mapping = sl.SceneEngine._finish_mapping
+    _mapping_next = sl.SceneEngine._mapping_next
+    _mapping_seed_queue = sl.SceneEngine._mapping_seed_queue
+    later_current_light = sl.SceneEngine.later_current_light
 
     def __init__(self, light_map, scan=None, strips=(), strip_dir=None, strip_ips=("s1", "s4")):
         self._per_segment_skus = set()

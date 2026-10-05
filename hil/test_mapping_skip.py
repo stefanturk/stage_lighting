@@ -58,6 +58,9 @@ class _Eng(object):
     assign_mapping_position = sl.SceneEngine.assign_mapping_position
     _finish_mapping = sl.SceneEngine._finish_mapping
     _clear_remap = sl.SceneEngine._clear_remap      # _finish_mapping calls it; see test_remap.py
+    later_current_light = sl.SceneEngine.later_current_light
+    _mapping_next = sl.SceneEngine._mapping_next
+    _mapping_seed_queue = sl.SceneEngine._mapping_seed_queue
 
     def __init__(self, ips, grid_size):
         self._per_segment_skus = set()
@@ -102,6 +105,7 @@ class _Eng(object):
         # what the chase was asked to light, in order — the visible proof of where Undo landed
         self.lit = []
         self.finished = False
+        self._mapping_seed_queue()      # what /mapping/grid does before the chase starts
 
     # --- collaborators, all stubbed ------------------------------------------------
     def _stop_mapping_loop(self):
@@ -213,6 +217,39 @@ e.skip_current_light()                # d skipped, last light, finishes
 check("the extra light never reached the map", "d" not in (e.light_map or []),
       "map=%s" % (e.light_map,))
 check("the spare cell stayed empty", e.light_map == ["a", "b", "c", None],
+      "map=%s" % (e.light_map,))
+
+print("\n=== Later: flick to the light you want, then place it ===")
+e = _Eng(["a", "b", "c", "d"], 4)
+e.later_current_light()               # a to the back
+e.later_current_light()               # b to the back
+check("Later showed the next light each time", e.lit[-2:] == [1, 2], "lit=%s" % e.lit)
+e.assign_mapping_position(3)          # c -> slot 3
+check("after placing, the line is d, a, b", e._mapping_queue == [3, 0, 1],
+      "queue=%s" % e._mapping_queue)
+e.undo_mapping()                      # un-place c
+check("undo #1 brings back c, unplaced", e._mapping_current == 2 and not e._mapping_assignments
+      and e._mapping_assigned_positions == set(), "current=%d" % e._mapping_current)
+e.undo_mapping()                      # un-Later b
+e.undo_mapping()                      # un-Later a
+check("three undos return to the start", e._mapping_queue[:1] == [0] and e.lit[-1] == 0
+      and sorted(e._mapping_queue) == [0, 1, 2, 3], "queue=%s" % e._mapping_queue)
+
+print("\n=== Later on the last light re-shows it ===")
+e = _Eng(["a", "b"], 2)
+e.assign_mapping_position(0)
+e.later_current_light()
+check("still on the last light, nothing recorded", e._mapping_current == 1 and e.lit[-1] == 1
+      and e._mapping_history[-1][0] == "place", "hist=%s" % e._mapping_history)
+
+print("\n=== Later'd lights come back round, and the line ends the session ===")
+e = _Eng(["a", "b", "c"], 3)
+e.later_current_light()               # a back
+e.assign_mapping_position(1)          # b -> 1
+e.assign_mapping_position(2)          # c -> 2
+check("a came back round", e._mapping_current == 0, "current=%d" % e._mapping_current)
+e.assign_mapping_position(0)          # a -> 0, line empty
+check("an empty line finishes the Map", e.light_map == ["a", "b", "c"],
       "map=%s" % (e.light_map,))
 
 print("\n=== the real settings.json was never touched ===")
