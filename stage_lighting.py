@@ -8798,8 +8798,11 @@ SKU_SEGMENTS = {
     "H6056": 12,   # Flow Plus/Pro light bars (2-bar set) — real usable range is 0..11 (6 segs/bar);
                    # the API's elementRange advertises up to 15 but segments 12-14 are "phantom"
                    # (200 OK, nothing lights) — confirmed via a dedicated reverse-engineering repo
-                   # for this exact SKU (jbaruch/govee-h6056). H61A8/H7087 stay unresolved (guessed)
-                   # — no source found trustworthy enough to hardcode.
+                   # for this exact SKU (jbaruch/govee-h6056).
+    # Seen at Bryan's, 2026-09; researched 2026-10-04. Estimates, not measured on the rig.
+    "H61A8": 42,   # Outdoor neon rope, 10m — no published count; assumed like the H61A9/H61D3 ropes
+    "H7087": 3,    # Outdoor Tree Lights, 3 spotlights on one string — one zone per head
+    "H802A": 10,   # RGBIC LED strip, 16.4ft — Govee's other 16.4ft strips here are 10; cloud said 15
     # These three do NOT expose Govee's segmentedColorRgb capability at all (confirmed via two
     # independent reverse-engineered LAN libraries — govee-local-api and hypercolor — which both
     # register them with 0 segments, plus LedFx's own hands-on test notes for H6811 explicitly
