@@ -8773,10 +8773,17 @@ def save_settings_keys(**kwargs):
 # committed) — see SECRETS_PATH above. Empty means Govee cloud lookup is silently skipped.
 GOVEE_API_KEY = _SECRETS.get("govee_api_key", "")
 SKU_SEGMENTS = {
-    "H618F": 15, "H7057": 4, "H14A1": 1,
-    "H61D3": 15, "H619Z": 15, "H3511": 42,   # this rig's own hardware — real, resolved via cloud
-                                              # since day one; hardcoded here too as a safety net
-                                              # in case settings.json's learned cache is ever reset
+    # This rig's own hardware. H61D3/H618F/H619Z were counted by eye on the live rig 2026-09-16
+    # (the Govee cloud says 15 for all three, but that is the app's segment-editor granularity,
+    # not the hardware). They lived only in the Pi's settings.json until 2026-10-04, when that
+    # copy was lost and all three ropes fell back to this table's old 15s. Keep them here so a
+    # reset settings file can't undo them. Too HIGH makes a strip unresponsive; too low only
+    # makes its segments uneven, so lower a count here if a rope ever goes dead.
+    "H61D3": 42,   # Stage Ropes
+    "H618F": 45,   # Venue A Overhead
+    "H619Z": 12,   # Pedalboard
+    "H7057": 4, "H14A1": 1,
+    "H3511": 42,
     # Confirmed real specs (not the GUESS_SEGMENTS fallback) for guest-owned SKUs seen bridged in
     # at the 2026-07 event, sourced from Govee/retail listings since the cloud API can never see
     # another account's devices (see GUESS_SEGMENTS below). Every one of these was previously
@@ -8907,9 +8914,10 @@ GUESS_SEGMENTS = 15  # auto-guess for a SKU the cloud can't resolve. The Govee D
                       # ever returns devices registered to the baked-in key's OWN account — a
                       # bridged guest's bulbs (a different house's own Govee account) can never
                       # appear there no matter how long we wait, so there's no amount of retrying
-                      # that turns them into a real answer. 15 matches this rig's own known strips
-                      # (H618F/H61D3/H619Z are all exactly 15), a reasonable default for "probably
-                      # a strip" rather than silently mis-driving it as a single flood forever.
+                      # that turns them into a real answer. 15 is Govee's usual cloud answer, kept
+                      # LOW on purpose: an over-long frame makes a strip unresponsive, while too
+                      # few segments only makes them uneven. Better "probably a strip" than
+                      # silently mis-driving it as a single flood forever.
 
 def _resolve_unknown_segments(skus):
     """If any SKU isn't yet resolved (cache ∪ seed table), fetch counts for ALL of them in one
