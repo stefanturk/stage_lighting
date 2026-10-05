@@ -252,6 +252,18 @@ e.assign_mapping_position(0)          # a -> 0, line empty
 check("an empty line finishes the Map", e.light_map == ["a", "b", "c"],
       "map=%s" % (e.light_map,))
 
+print("\n=== Local lights are placed before bridge lights ===")
+_real_load = sl.load_settings
+sl.load_settings = lambda: {"bridge_prefixes": ["192.168.68."]}
+try:
+    e = _Eng(["192.168.68.5", "192.168.8.20", "192.168.68.7", "192.168.8.21"], 4)
+finally:
+    sl.load_settings = _real_load
+check("local first, bridge after, each in found order", e._mapping_queue == [1, 3, 0, 2],
+      "queue=%s" % e._mapping_queue)
+check("the first light shown is a local one", e._mapping_current == 1,
+      "current=%d" % e._mapping_current)
+
 print("\n=== the real settings.json was never touched ===")
 _after = _REAL_SETTINGS.read_bytes() if _REAL_SETTINGS.exists() else None
 check("the live rig's settings.json is byte-identical", _after == _SETTINGS_BEFORE,

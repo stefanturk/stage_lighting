@@ -7977,10 +7977,15 @@ REARM_DEDUPE_S = 30.0
 _move_lights_lock = threading.RLock()
 
 
+def _bridged_set(ips):
+    """Which of `ips` sit under settings.bridge_prefixes (reached over the bridge)."""
+    prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+    return {ip for ip in ips if ip and any(ip.startswith(p) for p in prefixes)}
+
+
 def _count_bridged(ips):
     """How many of `ips` sit under settings.bridge_prefixes (reached over the bridge)."""
-    prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
-    return sum(1 for ip in ips if any(ip.startswith(p) for p in prefixes))
+    return len(_bridged_set(ips))
 
 
 def discover_govee_until(stop, hint_ips=None, on_found=None, round_s=MAP_SCAN_ROUND_S,
@@ -22191,9 +22196,15 @@ class SceneEngine:
 
     def _mapping_seed_queue(self):
         """Start the line of lights to place: every discovered light the operator hasn't already
-        ruled out, in order. Called where placement begins (grid confirmed, or Remap's Place)."""
-        self._mapping_queue = [i for i in range(len(self._mapping_ips))
-                               if i not in self._mapping_excluded_disc]
+        ruled out. Lights on the rig's own network come first and bridged lights after, each group
+        in discovery order — the operator asked to place all the local ones before any bridge
+        ones. Called where placement begins (grid confirmed, or Remap's Place).
+
+        Only the line is reordered, never _mapping_ips: place_remap keys _mapping_dirs by index
+        into it."""
+        bridged = _bridged_set(self._mapping_ips)
+        pending = [i for i in range(len(self._mapping_ips)) if i not in self._mapping_excluded_disc]
+        self._mapping_queue = sorted(pending, key=lambda i: self._mapping_ips[i] in bridged)
         self._mapping_history = []
         self._mapping_current = self._mapping_queue[0] if self._mapping_queue else len(self._mapping_ips)
         self._mapping_current_seg = 1
@@ -24637,6 +24648,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "direction": engine._mapping_dir,
                         "segments": engine._mapping_seg,
                         "sku": engine._mapping_current_sku(),
+                        "bridged": bool(engine._mapping_active and engine._mapping_queue
+                                        and _bridged_set([engine._mapping_ips[engine._mapping_current]])),
                         # Per-segment ("Strip" unchecked) placement: the operator maps each segment
                         # individually. The overlay shows "Segment k of N" instead of Flip/segment
                         # controls (which only apply to grid-extension strips).

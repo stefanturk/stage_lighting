@@ -5190,7 +5190,8 @@
     const skuLabel = mapping.sku
       ? ((_skuNameCache && _skuNameCache[mapping.sku]) || mapping.sku)
       : '';
-    const skuNote = skuLabel && !mapping.awaiting_depopulate ? ` (${skuLabel})` : '';
+    const skuLabelFull = [skuLabel, mapping.bridged ? 'bridge' : ''].filter(Boolean).join(', ');
+    const skuNote = skuLabelFull && !mapping.awaiting_depopulate ? ` (${skuLabelFull})` : '';
     document.getElementById('mapping-instruction').textContent = mapping.awaiting_depopulate
       ? 'Tap the position you want to leave empty'
       : mapping.per_segment
