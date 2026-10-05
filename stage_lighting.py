@@ -8933,7 +8933,11 @@ def _resolve_unknown_segments(skus):
         return
 
     def _go():
-        counts = _segments_from_cloud(key, unknown)
+        # The cloud answers for EVERY device on the account, not just the SKUs we asked about.
+        # Merging all of it overwrote hand-set counts: each new guest SKU (Bryan's H802A,
+        # 2026-09) re-saved the rig's own ropes at the cloud's 15 over the by-eye 42/45/12.
+        # Only ever fill in what was unknown.
+        counts = {k: v for k, v in _segments_from_cloud(key, unknown).items() if k in unknown}
         for k in unknown:
             counts.setdefault(k, GUESS_SEGMENTS)
         merged = dict(load_settings().get("sku_segments", {}))
