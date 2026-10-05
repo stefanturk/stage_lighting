@@ -1764,29 +1764,28 @@
       max-width: 600px;
       width: 100%;
     }
-    /* ── Strip mapping controls (Flip ⇄), shown only while placing a strip ── */
-    .strip-controls {
+    /* ── Light controls under the stage: Retry / Flip / Later / Leave it out ── */
+    .map-light-controls {
       display: flex;
       align-items: center;
-      gap: 10px;
-      margin-top: 4px;
+      gap: 12px;
       flex-wrap: wrap;
       justify-content: center;
     }
-    .strip-controls.hidden { display: none; }
-    .strip-controls-label { color: #8cf; font-size: 12px; font-weight: 600; }
-    .strip-controls button {
-      padding: 7px 14px;
-      border-radius: 8px;
+    .map-light-controls.hidden, .map-light-controls button.hidden { display: none; }
+    .map-light-controls button {
+      padding: 12px 22px;
+      border-radius: 10px;
       border: 1px solid #2a4a6a;
       background: #16202c;
       color: #bcd;
-      font-size: 13px;
+      font-size: 15px;
+      line-height: 20px;   /* the ⇄ and ↻ glyphs are taller than text; keep all four the same height */
       font-weight: 600;
       cursor: pointer;
       -webkit-tap-highlight-color: transparent;
     }
-    .strip-controls button:active { background: #1f2e40; }
+    .map-light-controls button:active { background: #1f2e40; }
     /* ── Mapping footer toolbar ── */
     .mapping-footer {
       position: absolute;
@@ -1801,12 +1800,12 @@
       border-top: 1px solid #1a1a1a;
     }
     .map-footer-btn {
-      padding: 8px 12px;
+      padding: 11px 16px;
       border-radius: 8px;
       border: 1px solid #444;
       background: #1a1a1a;
       color: #aaa;
-      font-size: 12px;
+      font-size: 14px;
       font-weight: 600;
       cursor: pointer;
       -webkit-tap-highlight-color: transparent;
@@ -1817,7 +1816,7 @@
     /* Upright iPad: tighter still, so the whole toolbar stays on one row. */
     @media (max-width: 1000px) {
       .mapping-footer { gap: 5px; padding-left: 8px; padding-right: 8px; }
-      .map-footer-btn { padding: 8px 7px; font-size: 11px; }
+      .map-footer-btn { padding: 10px 9px; font-size: 13px; }
     }
     .map-footer-btn:active { background: #2a2a2a; }
     .map-footer-cancel { border-color: #633; color: #c66; }
@@ -2197,29 +2196,6 @@
       font-size: 13px;
       letter-spacing: 1px;
     }
-    .mapping-not-responding {
-      background: #2a1a00;
-      border: 1px solid #a80;
-      border-radius: 10px;
-      padding: 12px 20px;
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      color: #fa0;
-      font-size: 13px;
-    }
-    .mapping-not-responding.hidden { display: none; }
-    .mapping-not-responding button {
-      padding: 7px 16px;
-      border-radius: 7px;
-      border: 1px solid #a80;
-      background: #3a2a00;
-      color: #fa0;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      -webkit-tap-highlight-color: transparent;
-    }
 
     /* ── Phone landscape: compact layout for short screens ─────────────────
        With viewport=838, an iPhone in landscape renders at ~386px CSS height.
@@ -2296,18 +2272,6 @@
   <!-- Mapping calibration overlay (full-screen) -->
   <div id="mapping-overlay" class="mapping-overlay hidden">
     <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
-    <!-- Strip controls: shown only while placing a multi-zone device. Flip ⇄ reverses which
-         physical end is segment 1. Segment count is auto-detected and shown in the Devices menu. -->
-    <!-- Later: send the lit light to the back of the line and show the next one. Two ways to map
-         from the same screen: tap where the lit light goes, or flick Later until the light you
-         want for a particular spot lights up. Undo brings a Later'd light straight back. -->
-    <div id="mapping-light-controls" class="strip-controls hidden">
-      <button type="button" id="mapping-later-btn" onclick="mappingLater()">Later ↻</button>
-      <span id="strip-controls" class="strip-controls hidden">
-        <span class="strip-controls-label">light strip:</span>
-        <button type="button" onclick="mappingFlip()">Flip ⇄</button>
-      </span>
-    </div>
     <!-- Grid config step: shown between scan and assign -->
     <div id="grid-config-panel" class="grid-config-panel hidden">
       <div class="grid-config-label">Stage positions</div>
@@ -2329,10 +2293,17 @@
       <button class="grid-config-confirm" id="grid-config-confirm" onclick="confirmGridConfig()">Set Grid</button>
     </div>
     <div class="mapping-stage-area" id="mapping-stage-area"></div>
-    <div id="mapping-not-responding" class="mapping-not-responding hidden">
-      <span>Is this light not working?</span>
-      <button onclick="mappingRetry()">Retry</button>
-      <button onclick="mappingSkip()">Leave it out</button>
+    <!-- What to do with the lit light, right under the stage. Order is the owner's, set 2026-10-04.
+         Retry: blink it again. Flip ⇄ (light strips only): swap which end is segment 1.
+         Later: send it to the back of the line and light the next one -- flick Later until the
+         light you want for a spot lights up, then tap the spot. Leave it out: off the map for
+         good. Undo reverses any of them. These replaced the "Is this light not working?" popup
+         that used to appear after 6s. -->
+    <div id="mapping-light-controls" class="map-light-controls hidden">
+      <button type="button" onclick="mappingRetry()">Retry</button>
+      <button type="button" id="strip-controls" class="hidden" onclick="mappingFlip()">Flip ⇄</button>
+      <button type="button" id="mapping-later-btn" onclick="mappingLater()">Later ↻</button>
+      <button type="button" onclick="mappingSkip()">Leave it out</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
     <!-- All controls in one bottom toolbar. Order is the owner's, set 2026-09-13: the two buttons
@@ -5052,9 +5023,6 @@
   }
 
   // ── Mapping overlay ───────────────────────────────────────────────────
-  let _mappingNoResponseTimer = null;
-  let _lastMappingCurrent = -1;
-  let _lastMappingSeg = -1;
   let _lastMappingRenderKey = null;
   let simulateMode = false;
 
@@ -5093,10 +5061,6 @@
     if (!mapping || (!mapping.active && !mapping.scanning && !mapping.error && !inGridConfig)) {
       overlay.classList.add('hidden');
       mapBtn.classList.remove('mapping-active');
-      clearTimeout(_mappingNoResponseTimer);
-      _mappingNoResponseTimer = null;
-      _lastMappingCurrent = -1;
-      _lastMappingSeg = -1;
       _lastMappingRenderKey = null;
       closeGridConfig();
       return;
@@ -5118,7 +5082,6 @@
         (fc === 0 ? 'looking…' : `${fc} light${fc === 1 ? '' : 's'} found so far`
           + ` (${Math.max(0, fc - (mapping.found_bridge || 0))} local, ${mapping.found_bridge || 0} bridge)`)
         + ' · still looking, tap Done when they are all in';
-      document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.add('hidden');
       document.getElementById('mapping-scan-done-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
@@ -5137,7 +5100,6 @@
         (mapping.lan_off || 0) > 0
           ? `⚠️ ${mapping.lan_off} on Wi-Fi but LAN Control is off, see Govee app settings`
           : '';
-      document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
       return;
@@ -5161,7 +5123,6 @@
         + ((mapping.lan_off || 0) > 0
             ? `  ·  ⚠️ ${mapping.lan_off} more are on Wi-Fi but LAN Control is off, see Govee app settings`
             : '');
-      document.getElementById('mapping-not-responding').classList.add('hidden');
       document.getElementById('mapping-rescan-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
       // Size/disable math runs on CELLS (a per-segment strip needs a cell per segment), not on
@@ -5174,7 +5135,7 @@
     document.getElementById('mapping-simulate-btn').classList.add('hidden');
     closeGridConfig();
 
-    // Strip controls (Flip ⇄): only for a grid-extension strip. Per-segment placement has no flip —
+    // Retry/Later/Leave it out show for any lit light; Flip ⇄ only for a grid-extension strip. Per-segment placement has no flip —
     // each segment is placed individually. Neither applies while waiting for a depopulate tap —
     // there's no active device being chased, just a slot to pick.
     document.getElementById('mapping-light-controls').classList.toggle('hidden',
@@ -5201,30 +5162,6 @@
     const { current, total, assigned_positions } = mapping;
     const n = mapping.grid_size > 0 ? mapping.grid_size : total;
     const disabledSet = new Set(mapping.disabled_positions || []);
-
-    // Reset "not responding" timer whenever current light advances — including moving to the
-    // next SEGMENT of a per-segment strip, not just the next device, or segments 2..N would never
-    // get a chance to show the popup (current only changes once per whole device).
-    const segIdx = mapping.per_segment ? mapping.seg_index : 0;
-    if (current !== _lastMappingCurrent || segIdx !== _lastMappingSeg) {
-      _lastMappingCurrent = current;
-      _lastMappingSeg = segIdx;
-      clearTimeout(_mappingNoResponseTimer);
-      _mappingNoResponseTimer = null;
-      document.getElementById('mapping-not-responding').classList.add('hidden');
-      if (current < total) {
-        _mappingNoResponseTimer = setTimeout(() => {
-          document.getElementById('mapping-not-responding').classList.remove('hidden');
-        }, 6000);
-      }
-    }
-    // Nothing is actively being chased while waiting for a depopulate tap — Retry/Don't-use
-    // don't apply to "which slot should stay empty", so keep the popup down for this sub-mode.
-    if (mapping.awaiting_depopulate) {
-      clearTimeout(_mappingNoResponseTimer);
-      _mappingNoResponseTimer = null;
-      document.getElementById('mapping-not-responding').classList.add('hidden');
-    }
 
     const foundNote = mapping.found_count > 0 ? `  ·  ${mapping.found_count} found` : '';
     const segNote = mapping.per_segment ? `  ·  segment ${mapping.seg_index}/${mapping.segments}` : '';
@@ -5381,9 +5318,6 @@
   }
 
   function mappingAssign(stageIdx) {
-    clearTimeout(_mappingNoResponseTimer);
-    _mappingNoResponseTimer = null;
-    document.getElementById('mapping-not-responding').classList.add('hidden');
     fetch('/mapping/assign', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5398,32 +5332,21 @@
       fetch('/mapping/cancel', { method: 'POST' }).catch(() => {});
       return;
     }
-    clearTimeout(_mappingNoResponseTimer);
-    _mappingNoResponseTimer = null;
-    _lastMappingCurrent = -1;
-    _lastMappingSeg = -1;
-    document.getElementById('mapping-not-responding').classList.add('hidden');
     fetch('/mapping/undo', { method: 'POST' }).catch(() => {});
   }
 
   function mappingCancel() {
     simulateMode = false;
     closeGridConfig();
-    clearTimeout(_mappingNoResponseTimer);
-    _mappingNoResponseTimer = null;
-    _lastMappingCurrent = -1;
-    _lastMappingSeg = -1;
     fetch('/mapping/cancel', { method: 'POST' }).catch(() => {});
   }
 
   function mappingRetry() {
-    clearTimeout(_mappingNoResponseTimer);
-    _mappingNoResponseTimer = null;
-    document.getElementById('mapping-not-responding').classList.add('hidden');
     fetch('/mapping/retry', { method: 'POST' }).catch(() => {});
-    _mappingNoResponseTimer = setTimeout(() => {
-      document.getElementById('mapping-not-responding').classList.remove('hidden');
-    }, 6000);
+  }
+
+  function mappingLater() {
+    fetch('/mapping/later', { method: 'POST' }).catch(() => {});
   }
 
   // "Leave it out" (was "Skip this light"): leave the current device off the map entirely — never re-offered, and
@@ -5431,17 +5354,7 @@
   // It used to be "Don't use this light" and used to then demand a tap naming which cell should
   // become the resulting hole; it doesn't any more, because the cells you never tap while placing
   // the REST of the lights are the holes. The grid size doesn't shrink, one slot just stays empty.
-  function mappingLater() {
-    clearTimeout(_mappingNoResponseTimer);
-    _mappingNoResponseTimer = null;
-    document.getElementById('mapping-not-responding').classList.add('hidden');
-    fetch('/mapping/later', { method: 'POST' }).catch(() => {});
-  }
-
   function mappingSkip() {
-    clearTimeout(_mappingNoResponseTimer);
-    _mappingNoResponseTimer = null;
-    document.getElementById('mapping-not-responding').classList.add('hidden');
     fetch('/mapping/skip', { method: 'POST' }).catch(() => {});
   }
 
@@ -5471,12 +5384,7 @@
     simulateMode = false;
     _gridFoundCount = 0;
     closeGridConfig();
-    clearTimeout(_mappingNoResponseTimer);
-    _mappingNoResponseTimer = null;
-    _lastMappingCurrent = -1;
-    _lastMappingSeg = -1;
     _lastMappingRenderKey = null;
-    document.getElementById('mapping-not-responding').classList.add('hidden');
     document.getElementById('mapping-rescan-btn').classList.add('hidden');
     fetch('/mapping/rescan', { method: 'POST' }).catch(() => {});
   }
@@ -5494,7 +5402,6 @@
     document.getElementById('mapping-instruction').textContent = 'Set up your virtual stage';
     document.getElementById('mapping-progress').textContent = '';
     document.getElementById('mapping-stage-area').innerHTML = '';
-    document.getElementById('mapping-not-responding').classList.add('hidden');
     document.getElementById('mapping-rescan-btn').classList.add('hidden');
     document.getElementById('mapping-simulate-btn').classList.add('hidden');
     document.getElementById('grid-config-panel').classList.remove('hidden');
