@@ -8669,12 +8669,11 @@ def ocean_hue_ripple(x, t):
 # around"). A third field, on its own clock again, so a dark patch drifts through the swell and
 # the colour ripple instead of riding either. Each patch follows its own Lissajous path over the
 # rig's real (x, y) extents. Frequencies are multiples of 0.05, so the clock wraps every 20.0.
-# 2026-10-07: "they need to be thicker. Right now they are one segment traveling, but they need
-# to be more like 3, in which the center one is the strongest." Sigma 1.5 -> 2.5 and core
-# 0.5 -> 0.3 (the black core stays 0.75 cells wide). Brightness at 0/1/2/3 cells from a centre
-# is now 0 / 15% / 47% / 76%; it was 0 / 36% / 83% / 98%, which the eye read as one segment.
-OCEAN_DARK_SIGMA      = 2.5   # patch radius, in slot cells (strip segments are 1 cell apart)
-OCEAN_DARK_CORE       = 0.3   # within this many sigmas of a centre a light is fully dark
+# 2026-10-07, then the same day again: "~10 segments instead of just 3, making a broad
+# transition from 1-N/2 from full to darkness." The Gaussian is gone: brightness now climbs in a
+# straight line from black at the centre to full at OCEAN_DARK_RADIUS cells out, so a patch is
+# ~10 segments across with an even ramp each side. At 0/1/2/3/4/5 cells: 0/.2/.4/.6/.8/1.
+OCEAN_DARK_RADIUS     = 5.0   # cells from a centre to full brightness (strip segments are 1 cell apart)
 OCEAN_DARK_TIME_SCALE = 1.7   # dark clock runs this many times slower than the swell — not an
                               # integer, and not 2.6 (the colour field's), so none of them lock
 OCEAN_DARK_SLOTS_PER_PATCH = 40   # one patch per this many lights, at least 2
@@ -8694,16 +8693,15 @@ def ocean_dark_centres(t, extents, n):
     return out
 
 
-def ocean_dark_mask(x, y, centres, sigma=OCEAN_DARK_SIGMA):
-    """0..1 brightness multiplier for a light at (x, y): 1 far from every patch, easing down to
-    near black over about a sigma, and exactly 0 within OCEAN_DARK_CORE sigmas of a centre."""
+def ocean_dark_mask(x, y, centres, radius=OCEAN_DARK_RADIUS):
+    """0..1 brightness multiplier for a light at (x, y): 0 at a patch centre, rising linearly to
+    1 at `radius` cells out, 1 beyond. Overlapping patches multiply."""
     m = 1.0
+    r2 = radius * radius
     for cx, cy in centres:
-        d2 = ((x - cx) ** 2 + (y - cy) ** 2) / (sigma * sigma)
-        if d2 < OCEAN_DARK_CORE * OCEAN_DARK_CORE:
-            return 0.0
-        if d2 < 9.0:                 # beyond 3 sigma the dip is under 0.02%: skip the exp
-            m *= 1.0 - math.exp(-d2)
+        d2 = (x - cx) ** 2 + (y - cy) ** 2
+        if d2 < r2:
+            m *= math.sqrt(d2) / radius
     return m
 
 

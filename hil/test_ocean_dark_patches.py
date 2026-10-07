@@ -6,8 +6,8 @@ These would be small patches of a few segments of near darkness with one of comp
 the middle, moving around. Similar to the way the colors move around."
 
 Checked against the shipping module-level functions, and on a real simulated rig:
-  1. A patch is fully dark at its centre, near dark one segment away, back to normal a few
-     segments out — "a few segments", not a wash.
+  1. A patch is fully dark at its centre and ramps evenly back to full 5 segments out, so it
+     is ~10 segments across (widened 2026-10-07).
   2. The patches move, and over a clock cycle each one crosses the whole rig.
   3. Two patches on top of each other stay 0..1 (they multiply, never go negative).
   4. On --sim: some light hits black during Ocean (the swell alone never goes below ~45%), while
@@ -39,13 +39,16 @@ def check(label, ok, detail=""):
 def shape():
     print("1. the shape of one patch")
     c = [(10.0, 0.0)]
-    at = [sl.ocean_dark_mask(10.0 + dx, 0.0, c) for dx in range(0, 6)]
+    at = [sl.ocean_dark_mask(10.0 + dx, 0.0, c) for dx in range(0, 7)]
+    # 2026-10-07: ~10 segments across, an even ramp from black at the centre to full 5 out.
     check("fully dark at the centre", at[0] == 0.0, at[0])
-    check("near dark one segment away", at[1] < 0.45, round(at[1], 3))
-    check("mostly back three segments away", at[3] > 0.95, round(at[3], 3))
-    check("untouched five away", at[5] > 0.999, round(at[5], 4))
-    check("so the dark bit is a few segments wide, not a wash",
-          sum(1 for dx in range(-8, 9) if sl.ocean_dark_mask(10.0 + dx, 0.0, c) < 0.5) <= 3)
+    check("halfway up two-and-a-half segments away",
+          abs(sl.ocean_dark_mask(12.5, 0.0, c) - 0.5) < 1e-9)
+    check("the ramp is even", all(abs(at[i + 1] - at[i] - 0.2) < 1e-9 for i in range(5)),
+          [round(v, 2) for v in at])
+    check("untouched five or more away", at[5] == 1.0 and at[6] == 1.0)
+    check("so the dark bit is ~10 segments wide",
+          sum(1 for dx in range(-8, 9) if sl.ocean_dark_mask(10.0 + dx, 0.0, c) < 1.0) == 9)
 
     print("3. overlapping patches")
     two = [(0.0, 0.0), (0.8, 0.0)]
