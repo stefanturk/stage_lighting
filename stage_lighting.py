@@ -8669,8 +8669,12 @@ def ocean_hue_ripple(x, t):
 # around"). A third field, on its own clock again, so a dark patch drifts through the swell and
 # the colour ripple instead of riding either. Each patch follows its own Lissajous path over the
 # rig's real (x, y) extents. Frequencies are multiples of 0.05, so the clock wraps every 20.0.
-OCEAN_DARK_SIGMA      = 1.5   # patch radius, in slot cells (strip segments are 1 cell apart)
-OCEAN_DARK_CORE       = 0.5   # within this many sigmas of a centre a light is fully dark
+# 2026-10-07: "they need to be thicker. Right now they are one segment traveling, but they need
+# to be more like 3, in which the center one is the strongest." Sigma 1.5 -> 2.5 and core
+# 0.5 -> 0.3 (the black core stays 0.75 cells wide). Brightness at 0/1/2/3 cells from a centre
+# is now 0 / 15% / 47% / 76%; it was 0 / 36% / 83% / 98%, which the eye read as one segment.
+OCEAN_DARK_SIGMA      = 2.5   # patch radius, in slot cells (strip segments are 1 cell apart)
+OCEAN_DARK_CORE       = 0.3   # within this many sigmas of a centre a light is fully dark
 OCEAN_DARK_TIME_SCALE = 1.7   # dark clock runs this many times slower than the swell — not an
                               # integer, and not 2.6 (the colour field's), so none of them lock
 OCEAN_DARK_SLOTS_PER_PATCH = 40   # one patch per this many lights, at least 2
