@@ -11902,6 +11902,25 @@ class SceneEngine:
         a = self._dev_anchor.get(dev, dev)
         return [a]
 
+    def _strip_neighbours(self, slots):
+        """{slot: (neighbour, ...)} for every strip segment in `slots`: the segments either side
+        of it on the SAME device, in physical segment order. Used to spread a one-segment effect
+        across ~3 segments (2026-10-07: "more like 3, in which the center one is the
+        strongest"). A neighbour outside `slots` is left out."""
+        want = set(slots)
+        out = {}
+        if not self._slots:
+            return out
+        for dev in {self._slots[s][0] for s in want if s < len(self._slots)}:
+            lst = self._dev_slot_list(dev)
+            if len(lst) < 2:
+                continue
+            for i, s in enumerate(lst):
+                if s in want:
+                    out[s] = tuple(lst[j] for j in (i - 1, i + 1)
+                                   if 0 <= j < len(lst) and lst[j] in want)
+        return out
+
     def _live_slot_list(self):
         """Render slots that can actually light up: the device is mapped, and (for a strip
         segment) it isn't a "don't use this light" alias (_seg_disabled — the flush loop forces
@@ -19391,6 +19410,14 @@ class SceneEngine:
         SPLIT_SPARK_ON_MULT = 3.0    # x Sparkle's SPARKLE_ON_BEATS for this speed
         SPLIT_SPARK_ATTACK = 0.25    # fraction of the span spent fading IN; the rest fades out
         SPLIT_SPARK_HUE_BASE, SPLIT_SPARK_HUE_MAX = 0.03, 0.30   # Sparkle's variance range
+        # 2026-10-07: "Splits colored sparkles are too bright, we need to fade them down to the
+        # base color a bit, and also 'spread' the colors across nearby segments". A coloured
+        # sparkle now peaks only SPLIT_SPARK_PEAK of the way from the pale secondary to the full
+        # complement, and BOTH sides' sparkles light the segment either side of them at
+        # SPLIT_SPARK_SPREAD of their own strength (the white ones on request too).
+        SPLIT_SPARK_PEAK = 0.5
+        SPLIT_SPARK_SPREAD = 0.4
+        spark_nbrs = self._strip_neighbours(spark_slots)
         spark_lit = {}                 # slot -> (lit_at, off_at, hue_unit)
         spark_bag = [[], 0]            # [shuffled slots, next position]
         # ...and the mirror on the COLOURED side (2026-09-16: "Split still needs sparkles of white
@@ -19450,6 +19477,19 @@ class SceneEngine:
                     lit[li] = (now, now + random.uniform(0.7, 1.3) * on_s,
                                random.uniform(-1.0, 1.0))
 
+        def _spark_glow(lit, eligible, now):
+            """{slot: (strength, entry)} -- each lit sparkle at full envelope plus its two strip
+            neighbours at SPLIT_SPARK_SPREAD of it, never across the wipe front (`eligible`).
+            Where two glows meet, the stronger one paints the slot."""
+            glow = {}
+            for li, e in lit.items():
+                env = _spark_env(e, now)
+                for s, w in ((li, 1.0),) + tuple((nb, SPLIT_SPARK_SPREAD)
+                                                 for nb in spark_nbrs.get(li, ())):
+                    if s in eligible and (s not in glow or glow[s][0] < env * w):
+                        glow[s] = (env * w, e)
+            return glow
+
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('split', 1)
             # Size-aware: the wave still advances one slot/step, but the step ticks at a faster beat
@@ -19476,6 +19516,7 @@ class SceneEngine:
                 dev_track = _devs_of(all_lights)
                 spark_slots = {s for d in dev_track
                                for s in self._cell_slots(d) if len(self._cell_slots(d)) > 1}
+                spark_nbrs = self._strip_neighbours(spark_slots)
                 n = len(all_lights)
                 w_step, w_cum, w_total = _weights(all_lights)
                 period = 2 * w_total
@@ -19519,13 +19560,14 @@ class SceneEngine:
             spark_on_s = (max(0.05, self.tap.beat_seconds)
                           * self.SPARKLE_ON_BEATS[speed] * SPLIT_SPARK_ON_MULT)
             _spark_pool(spark_lit, spark_bag, sec_set, now, spark_on_s)
+            spark_glow = _spark_glow(spark_lit, sec_set, now)
             # White sparkles over the primary side (strictly before the edge slot, mirroring the
             # pale side's strictly-after). An ended white spark needs no bookkeeping either: the
             # next frame either restates the slot's recipe or repaints its trail.
-            _spark_pool(wspark_lit, wspark_bag,
-                        {li for j, li in enumerate(all_lights)
-                         if j < b_int and li in spark_slots},
-                        now, spark_on_s)
+            prim_set = {li for j, li in enumerate(all_lights)
+                        if j < b_int and li in spark_slots}
+            _spark_pool(wspark_lit, wspark_bag, prim_set, now, spark_on_s)
+            wspark_glow = _spark_glow(wspark_lit, prim_set, now)
             if spark_lit:
                 ph, ps, _ = colorsys.rgb_to_hsv(rv / 255.0, gv / 255.0, bv / 255.0)
                 spark_hue = (ph + 0.5) % 1.0
@@ -19581,7 +19623,7 @@ class SceneEngine:
                         # Freshness = time since the wipe front passed this slot (cyc==j) over how long
                         # it stays primary before the returning front reverts it (cyc==2n-j): a comet
                         # trail brightest just behind the front, decaying to the floor by revert.
-                        if light_idx in wspark_lit:
+                        if light_idx in wspark_glow:
                             # A white sparkle. This slot may be under a Lever B recipe, and a
                             # segment with a standing recipe is drawn by the strip worker and
                             # never read from the frame array -- so a sparkle painted without
@@ -19591,7 +19633,7 @@ class SceneEngine:
                             if light_idx in desc_prim:
                                 self._desc_clear(light_idx)
                                 desc_prim.discard(light_idx)
-                            env = _spark_env(wspark_lit[light_idx], now)
+                            env = wspark_glow[light_idx][0]
                             base = _env_col(pr_, pg_, pb_,
                                             1.0 - (cyc - w_cum[j]) / (2.0 * remaining))
                             self._set_slot(light_idx, *_mix(base, (255, 255, 255), env))
@@ -19640,11 +19682,12 @@ class SceneEngine:
                             bulb_sec[light_idx] = self._faded_complement(base, value=value)
                         else:
                             del bulb_dim_since[light_idx]   # ramp done — cached bulb_sec is final
-                    spark = spark_lit.get(light_idx)
-                    if spark is not None:
+                    glow = spark_glow.get(light_idx)
+                    if glow is not None:
+                        env, spark = glow
                         sr, sg, sb = colorsys.hsv_to_rgb((spark_hue + spark[2] * spark_var) % 1.0,
                                                          ps, 1.0)
-                        env = _spark_env(spark, now)
+                        env *= SPLIT_SPARK_PEAK
                         self._set_slot(light_idx, *_mix(bulb_sec.get(light_idx, sec),
                                                         (int(sr * 255), int(sg * 255),
                                                          int(sb * 255)), env))
