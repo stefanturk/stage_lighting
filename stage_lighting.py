@@ -20758,6 +20758,24 @@ class SceneEngine:
         STRIP_LIT_FRAC = 0.15
         SPARKLE_SPREAD = 0.35
         strip_nbrs = self._strip_neighbours(strip_slots)
+        # Twinkles fade in and out instead of snapping (2026-10-07: "Make sparkles lights fade in
+        # and out instead of being binary"). Fractions of each twinkle's own on-span, eased with
+        # a smoothstep; full brightness in between.
+        SPARKLE_FADE_IN, SPARKLE_FADE_OUT = 0.3, 0.4
+
+        def twinkle_env(pool, s, tm):
+            t_on, t_off = pool["on_at"].get(s, tm), pool["off_at"].get(s, tm)
+            span = t_off - t_on
+            if span <= 0:
+                return 1.0
+            x = (tm - t_on) / span
+            if x < SPARKLE_FADE_IN:
+                e = max(0.0, x / SPARKLE_FADE_IN)
+            elif x > 1.0 - SPARKLE_FADE_OUT:
+                e = max(0.0, (1.0 - x) / SPARKLE_FADE_OUT)
+            else:
+                return 1.0
+            return e * e * (3 - 2 * e)
 
         def make_pool(slots, frac):
             """One independent twinkle pool: its own shuffle-bag, own lit set, own per-slot
@@ -20765,7 +20783,8 @@ class SceneEngine:
             if not slots:
                 return None
             pool = {"slots": slots, "target": max(1, round(len(slots) * frac)),
-                    "order": list(slots), "pos": 0, "lit": set(), "off_at": {}}
+                    "order": list(slots), "pos": 0, "lit": set(), "off_at": {},
+                    "on_at": {}}
             random.shuffle(pool["order"])
             return pool
 
@@ -20787,6 +20806,7 @@ class SceneEngine:
                 pool["lit"].add(s)
                 slot_hue_unit[s] = random.uniform(-1.0, 1.0)   # fresh tint per light-up
                 pool["off_at"][s] = now0 + random.uniform(0.0, 1.0)
+                pool["on_at"][s] = now0 - 1.0    # already lit: it only fades out
 
         def step_pool(pool, on_span, tm):
             off_at = pool["off_at"]
@@ -20794,6 +20814,7 @@ class SceneEngine:
             for s in [s for s, t in off_at.items() if t <= tm]:
                 lit.discard(s)
                 del off_at[s]
+                pool["on_at"].pop(s, None)
             # Backfill toward the target from this pool's OWN shuffle-bag. Pulling a fresh slot
             # (not necessarily the one that just went dark) is what keeps this evenly random
             # rather than a fixed per-slot duty cycle.
@@ -20806,6 +20827,7 @@ class SceneEngine:
                 lit.add(s)
                 slot_hue_unit[s] = random.uniform(-1.0, 1.0)   # fresh tint per light-up
                 off_at[s] = tm + random.uniform(0.7, 1.3) * on_span
+                pool["on_at"][s] = tm
 
         pools = [p for p in (make_pool(bulb_slots, TARGET_LIT_FRAC),
                              make_pool(strip_slots, STRIP_LIT_FRAC)) if p]
@@ -20895,16 +20917,32 @@ class SceneEngine:
             for pool in pools:
                 step_pool(pool, on_span, tm)
                 is_bulbs = pool["slots"] is bulb_slots
-                halo = {}
+                env_of = {s: twinkle_env(pool, s, tm) for s in pool["lit"]}
+                halo = {}                 # neighbour -> (strength, colour); strongest wins
                 if not is_bulbs:
                     for s in pool["lit"]:
+                        w = SPARKLE_SPREAD * env_of[s]
                         for nb in strip_nbrs.get(s, ()):
-                            if nb not in pool["lit"] and nb not in halo:
-                                halo[nb] = self._hue_shift_rgb(
-                                    *hi, slot_hue_unit.get(s, 0.0) * hue_variance)
+                            if nb not in pool["lit"] and (nb not in halo or halo[nb][0] < w):
+                                halo[nb] = (w, self._hue_shift_rgb(
+                                    *hi, slot_hue_unit.get(s, 0.0) * hue_variance))
                 for s in pool["slots"]:
                     if s in pool["lit"]:
                         col = self._hue_shift_rgb(*hi, slot_hue_unit.get(s, 0.0) * hue_variance)
+                        env = env_of[s]
+                        if env < 1.0:
+                            # Fading in or out: drawn here, never described (a recipe is flat).
+                            if is_bulbs:
+                                self._set_slot(s, *(int(floor[i] + (col[i] - floor[i]) * env)
+                                                    for i in range(3)))
+                            else:
+                                if s in desc_state:
+                                    self._desc_clear(s)
+                                    del desc_state[s]
+                                # Scaled raw colour, like the entry fade below: at 0 it lands on
+                                # the same rest level a dark segment shows, so there is no step.
+                                self._set_slot(s, *(int(c * env) for c in col))
+                            continue
                         if desc and not is_bulbs:
                             if desc_state.get(s) == col:
                                 continue          # the worker is already drawing this
@@ -20935,13 +20973,13 @@ class SceneEngine:
                         else:
                             self._set_slot(s, *floor)
                     elif s in halo:
-                        # A twinkle's neighbour, dimmer than it. Not a flat full-colour recipe,
-                        # so the main loop draws it: hand back any recipe the segment had first.
+                        # A twinkle's neighbour, dimmer than it and fading with it. Not a flat
+                        # recipe, so the main loop draws it: hand back any recipe it had first.
                         if s in desc_state:
                             self._desc_clear(s)
                             del desc_state[s]
-                        col = halo[s]
-                        self._set_slot_env(s, col[0], col[1], col[2], SPARKLE_SPREAD)
+                        w, col = halo[s]
+                        self._set_slot(s, *(int(c * w) for c in col))
                     elif entry_e < 1.0:
                         # The outgoing colour ramped down and written LIT. on=False here is the
                         # whole bug: _bri_apply would throw the ramp away and substitute the
