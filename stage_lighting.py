@@ -20753,13 +20753,20 @@ class SceneEngine:
         # Aim a bit above the requested "~1/4 or more" so ordinary random variance rarely dips
         # below 25%.
         TARGET_LIT_FRAC = 0.30
+        # Strip twinkles spread onto the segment either side at SPARKLE_SPREAD of full brightness
+        # (2026-10-07: spread "more like 3, in which the center one is the strongest"). Each
+        # twinkle now covers ~3 segments, so the STRIP pool lights half as many centres to keep
+        # about the same amount of light on the strip. Bulbs are single lights: no spread.
+        STRIP_LIT_FRAC = 0.15
+        SPARKLE_SPREAD = 0.35
+        strip_nbrs = self._strip_neighbours(strip_slots)
 
-        def make_pool(slots):
+        def make_pool(slots, frac):
             """One independent twinkle pool: its own shuffle-bag, own lit set, own per-slot
             off-timers. See the docstring above for why bulbs and strips each get their own."""
             if not slots:
                 return None
-            pool = {"slots": slots, "target": max(1, round(len(slots) * TARGET_LIT_FRAC)),
+            pool = {"slots": slots, "target": max(1, round(len(slots) * frac)),
                     "order": list(slots), "pos": 0, "lit": set(), "off_at": {}}
             random.shuffle(pool["order"])
             return pool
@@ -20802,7 +20809,8 @@ class SceneEngine:
                 slot_hue_unit[s] = random.uniform(-1.0, 1.0)   # fresh tint per light-up
                 off_at[s] = tm + random.uniform(0.7, 1.3) * on_span
 
-        pools = [p for p in (make_pool(bulb_slots), make_pool(strip_slots)) if p]
+        pools = [p for p in (make_pool(bulb_slots, TARGET_LIT_FRAC),
+                             make_pool(strip_slots, STRIP_LIT_FRAC)) if p]
         now0 = time.monotonic()
         for pool in pools:
             seed_pool(pool, now0)
@@ -20889,6 +20897,13 @@ class SceneEngine:
             for pool in pools:
                 step_pool(pool, on_span, tm)
                 is_bulbs = pool["slots"] is bulb_slots
+                halo = {}
+                if not is_bulbs:
+                    for s in pool["lit"]:
+                        for nb in strip_nbrs.get(s, ()):
+                            if nb not in pool["lit"] and nb not in halo:
+                                halo[nb] = self._hue_shift_rgb(
+                                    *hi, slot_hue_unit.get(s, 0.0) * hue_variance)
                 for s in pool["slots"]:
                     if s in pool["lit"]:
                         col = self._hue_shift_rgb(*hi, slot_hue_unit.get(s, 0.0) * hue_variance)
@@ -20921,6 +20936,14 @@ class SceneEngine:
                                            int(pb + (floor[2] - pb) * entry_e))
                         else:
                             self._set_slot(s, *floor)
+                    elif s in halo:
+                        # A twinkle's neighbour, dimmer than it. Not a flat full-colour recipe,
+                        # so the main loop draws it: hand back any recipe the segment had first.
+                        if s in desc_state:
+                            self._desc_clear(s)
+                            del desc_state[s]
+                        col = halo[s]
+                        self._set_slot_env(s, col[0], col[1], col[2], SPARKLE_SPREAD)
                     elif entry_e < 1.0:
                         # The outgoing colour ramped down and written LIT. on=False here is the
                         # whole bug: _bri_apply would throw the ramp away and substitute the
