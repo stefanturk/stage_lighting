@@ -7885,6 +7885,15 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
 MAP_SCAN_ROUND_S = 1.5
 MAP_SCAN_QUIET_S = 20.0
 MAP_SCAN_MAX_S = 90.0
+
+# When the boot scan finds nobody, how long to wait before looking again. Measured on a whole-room
+# cold start 2026-10-07: the Pi was up at 13s, the router's wifi at ~71s, the lights joined at
+# ~129s and had addresses at ~143s, and the old flat 30s wait then found them at ~151s (up to 30s
+# late on an unlucky cycle). Look every 2s while the rig is fresh, then fall back to 30s so a rig
+# left on with no lights doesn't scan forever.
+BOOT_RETRY_FAST_S = 2.0
+BOOT_RETRY_FAST_FOR_S = 300.0
+BOOT_RETRY_SLOW_S = 30.0
 # Only every Nth round sweeps all of the bridged subnet; the rest ask just the lights the rig has
 # already heard of. Measured from the Pi on a venue's wifi 2026-09-25: six rounds of the full
 # 254-address sweep heard 12 of 20 known lights, six rounds asking only those 20 heard 17. Each
@@ -26010,8 +26019,10 @@ def main():
                 print(f"[Govee] No bulbs found — sim mode ({args.lights}-light default); will keep retrying.")
 
             def _retry_connect():
+                t_start = time.monotonic()
                 while engine.real is None:
-                    time.sleep(30)
+                    fresh = time.monotonic() - t_start < BOOT_RETRY_FAST_FOR_S
+                    time.sleep(BOOT_RETRY_FAST_S if fresh else BOOT_RETRY_SLOW_S)
                     if engine._mapping_active or engine._simulated or engine.real is not None:
                         continue   # calibration/Simulate owns the driver; or we connected meanwhile
                     try:
