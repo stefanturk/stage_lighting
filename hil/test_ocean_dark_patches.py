@@ -6,8 +6,8 @@ These would be small patches of a few segments of near darkness with one of comp
 the middle, moving around. Similar to the way the colors move around."
 
 Checked against the shipping module-level functions, and on a real simulated rig:
-  1. A patch is fully dark at its centre and ramps evenly back to full 5 segments out, so it
-     is ~10 segments across (widened 2026-10-07).
+  1. A patch is fully dark at its centre and ramps evenly back to full OCEAN_DARK_RADIUS
+     segments out (widened twice on 2026-10-07).
   2. The patches move, and over a clock cycle each one crosses the whole rig.
   3. Two patches on top of each other stay 0..1 (they multiply, never go negative).
   4. On --sim: some light hits black during Ocean (the swell alone never goes below ~45%), while
@@ -39,16 +39,15 @@ def check(label, ok, detail=""):
 def shape():
     print("1. the shape of one patch")
     c = [(10.0, 0.0)]
-    at = [sl.ocean_dark_mask(10.0 + dx, 0.0, c) for dx in range(0, 7)]
-    # 2026-10-07: ~10 segments across, an even ramp from black at the centre to full 5 out.
+    R = sl.OCEAN_DARK_RADIUS
+    at = [sl.ocean_dark_mask(10.0 + R * k / 5.0, 0.0, c) for k in range(0, 7)]
+    # An even ramp from black at the centre to full at OCEAN_DARK_RADIUS cells out.
     check("fully dark at the centre", at[0] == 0.0, at[0])
-    check("halfway up two-and-a-half segments away",
-          abs(sl.ocean_dark_mask(12.5, 0.0, c) - 0.5) < 1e-9)
+    check("halfway up at half the radius",
+          abs(sl.ocean_dark_mask(10.0 + R / 2.0, 0.0, c) - 0.5) < 1e-9)
     check("the ramp is even", all(abs(at[i + 1] - at[i] - 0.2) < 1e-9 for i in range(5)),
           [round(v, 2) for v in at])
-    check("untouched five or more away", at[5] == 1.0 and at[6] == 1.0)
-    check("so the dark bit is ~10 segments wide",
-          sum(1 for dx in range(-8, 9) if sl.ocean_dark_mask(10.0 + dx, 0.0, c) < 1.0) == 9)
+    check("untouched at the radius and beyond", at[5] == 1.0 and at[6] == 1.0)
 
     print("3. overlapping patches")
     two = [(0.0, 0.0), (0.8, 0.0)]

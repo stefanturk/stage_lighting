@@ -8673,7 +8673,9 @@ def ocean_hue_ripple(x, t):
 # transition from 1-N/2 from full to darkness." The Gaussian is gone: brightness now climbs in a
 # straight line from black at the centre to full at OCEAN_DARK_RADIUS cells out, so a patch is
 # ~10 segments across with an even ramp each side. At 0/1/2/3/4/5 cells: 0/.2/.4/.6/.8/1.
-OCEAN_DARK_RADIUS     = 5.0   # cells from a centre to full brightness (strip segments are 1 cell apart)
+# Then "dont LOOK like they are 10 segments wide, maybe cuz of how subtle they are ... try out 30
+# segments wide for this test, but then maybe scale with size": radius 5 -> 15, a trial value.
+OCEAN_DARK_RADIUS     = 15.0  # cells from a centre to full brightness (strip segments are 1 cell apart)
 OCEAN_DARK_TIME_SCALE = 1.7   # dark clock runs this many times slower than the swell — not an
                               # integer, and not 2.6 (the colour field's), so none of them lock
 OCEAN_DARK_SLOTS_PER_PATCH = 40   # one patch per this many lights, at least 2
