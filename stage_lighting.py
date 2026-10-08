@@ -4897,6 +4897,144 @@ class VirtualDriver:
             return out
 
 
+def is_dmx(addr):
+    """A light_map address that is a DMX fixture ("dmx:<start channel>"), not a Govee IP.
+
+    A wired DMX light is just one more 1-segment device to the engine: scenes, rollouts, Auto Dim
+    and the sliders reach it through GoveeDriver.set_light like any bulb, and _send_ip hands it to
+    DmxOutput instead of a socket. What it must NEVER do is enter a network path -- a probe, a
+    discovery hint, the offline sweep, the unheard-gate -- where an address that cannot answer
+    reads as a dead bulb."""
+    return isinstance(addr, str) and addr.startswith("dmx:")
+
+
+def dmx_start(addr):
+    """Start channel (1-based) of a "dmx:N" address."""
+    return int(addr[4:])
+
+
+class DmxOutput:
+    """One DMX universe, pushed to OLA (or held in memory).
+
+    Lights write RGB into a 512-byte buffer; one sender thread pushes the whole universe when it
+    changed, at most SEND_HZ, plus a KEEPALIVE_S refresh. OLA itself keeps the cable refreshed
+    between our sends, so a gap here never blacks a fixture out.
+
+    The fixture layout is DATA (settings "dmx"), not code, because the ZQ01641's channel map was
+    unconfirmed when this was written (2026-10-07): `rgb` are the 1-based offsets of red, green,
+    blue within a fixture, and `fixed` pins every other channel to a constant -- the master dimmer
+    at full (brightness rides on RGB, through the same _bri_apply window as a bulb), strobe off,
+    mode manual. Confirming the real map means editing that block, nothing else.
+
+    Backends: "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs) and
+    "null" (keeps frames in memory: the simulator and tests). A failing OLA logs once and keeps
+    retrying quietly; the rest of the rig never waits on it."""
+
+    SEND_HZ = 40.0
+    KEEPALIVE_S = 1.0
+    DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7,
+                "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}}
+
+    def __init__(self, cfg=None):
+        c = dict(self.DEFAULTS)
+        c.update(cfg or {})
+        self.backend = str(c["backend"])
+        self.universe = int(c["universe"])
+        self.count = max(0, int(c["count"]))
+        self.footprint = max(1, int(c["footprint"]))
+        self.rgb = [int(x) for x in c["rgb"]][:3]
+        self.fixed = {int(k): max(0, min(255, int(v))) for k, v in (c["fixed"] or {}).items()}
+        self.buf = bytearray(512)
+        self._lock = threading.Lock()
+        self._dirty = False
+        self._sent_t = 0.0
+        self._client = None
+        self._warned = False
+        self.sent = 0               # frames pushed (null backend: frames "sent")
+        self.last_frame = bytes(512)
+        self._stop = threading.Event()
+        self._thread = None
+
+    def addresses(self):
+        """The light_map addresses of the configured fixtures: dmx:1, dmx:1+fp, ..."""
+        return ["dmx:%d" % (1 + k * self.footprint) for k in range(self.count)
+                if k * self.footprint + self.footprint <= 512]
+
+    def set_rgb(self, start, r, g, b):
+        base = start - 1
+        if base < 0 or base + self.footprint > 512:
+            return
+        with self._lock:
+            for off, val in self.fixed.items():
+                if 1 <= off <= self.footprint:
+                    self.buf[base + off - 1] = val
+            for off, val in zip(self.rgb, (r, g, b)):
+                if 1 <= off <= self.footprint:
+                    self.buf[base + off - 1] = max(0, min(255, int(val)))
+            self._dirty = True
+        self._ensure_thread()
+
+    def _ensure_thread(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name="dmx-out", daemon=True)
+            self._thread.start()
+
+    def _loop(self):
+        dt = 1.0 / self.SEND_HZ
+        while not self._stop.is_set():
+            _loop_cpu("dmx")
+            now = time.monotonic()
+            with self._lock:
+                due = self._dirty or now - self._sent_t >= self.KEEPALIVE_S
+                frame = bytes(self.buf) if due else None
+                self._dirty = False
+            if frame is not None:
+                self._send(frame)
+                self._sent_t = now
+            self._stop.wait(dt)
+
+    def _send(self, frame):
+        self.last_frame = frame
+        if self.backend != "ola":
+            self.sent += 1
+            return
+        try:
+            if self._client is None:
+                from ola.StreamingClient import StreamingClient
+                self._client = StreamingClient()
+            self._client.SendDmx(self.universe, array.array("B", frame))
+            self.sent += 1
+            self._warned = False
+        except Exception as exc:
+            self._client = None
+            if not self._warned:
+                self._warned = True
+                print("[DMX] send failed (%s: %s) -- retrying quietly" % (type(exc).__name__, exc))
+                _diag_record("DMX", "send failed: %s" % (exc,))
+
+    def stop(self):
+        self._stop.set()
+
+
+_DMX = [None]
+
+
+def dmx_output():
+    """The process's DmxOutput, built from settings on first use (count 0 = no fixtures)."""
+    if _DMX[0] is None:
+        _DMX[0] = DmxOutput(load_settings().get("dmx"))
+    return _DMX[0]
+
+
+def dmx_configure(cfg):
+    """Replace the DmxOutput (settings changed, or the simulator wants a null one)."""
+    old = _DMX[0]
+    _DMX[0] = DmxOutput(cfg)
+    if old is not None:
+        old.stop()
+    return _DMX[0]
+
+
 _PULSE_KEEP = object()
 """Sentinel for SceneEngine's strip pulse queue: "leave this field alone". Can't use None —
 pulse_cap=None is itself a meaningful value (uncapped peak, Beat Light "hard" mode)."""
@@ -4991,6 +5129,20 @@ class GoveeDriver:
         if ip is None or ip in self.strip_ips:
             return          # never colorwc a streaming strip — see strip_ips in __init__
         self._last_true[ip] = (r, g, b, on)
+        if ip[:4] == "dmx:":
+            # A wired DMX fixture (is_dmx). Same Beat Light boost as a bulb, then straight into
+            # the universe: none of what follows is about DMX. Off is a true 0 (the 1,1,1 below
+            # keeps a Govee bulb's radio awake), there is no airtime to cap, and a fixture can
+            # never "answer", so the quiet/unheard gates would only hold it dark.
+            if not on:
+                r = g = b = 0
+            elif self.pulse_blend != 1.0 and not self._resting.get(ip):
+                r, g, b = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap),
+                                       self.pulse_blend)
+            dmx_output().set_rgb(dmx_start(ip), int(r), int(g), int(b))
+            self._last[ip] = (int(r), int(g), int(b))
+            self._last_t[ip] = time.monotonic()
+            return
         if not on:
             r, g, b = 1, 1, 1
         elif self.pulse_blend != 1.0 and not self._resting.get(ip):
@@ -7353,7 +7505,7 @@ def _govee_probe_burst(ips, rounds=LAN_OFF_BURST_ROUNDS, wait_s=0.3, tail_s=None
     devices are faulted. That is deliberate: this holds _discovery_lock, which the 1.5s strip
     watchdog also needs, so the cost must not scale with the number of faults.
     """
-    ips = [ip for ip in ips if ip]
+    ips = [ip for ip in ips if ip and not is_dmx(ip)]     # a DMX fixture cannot answer a scan
     if not ips:
         return set(), True
     if tail_s is None:
@@ -7706,6 +7858,8 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
     bridge). Serialized via _discovery_lock to prevent port 4002 conflicts. Filters by
     sku_whitelist from settings.json when non-empty."""
     global _last_scan_devices, _last_scan_ids
+    if hint_ips:
+        hint_ips = [ip for ip in hint_ips if not is_dmx(ip)]   # wired, nothing to scan for
     SCAN_MSG = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}).encode()
     whitelist = load_settings().get('sku_whitelist', [])
     ips_before_scan = set(_last_scan_devices.keys())
@@ -11373,7 +11527,7 @@ class SceneEngine:
         indices = set()
         if whitelist:
             for i, ip in enumerate(self.light_map):
-                if (ip is not None and ip not in sw._AIR_IPS
+                if (ip is not None and ip not in sw._AIR_IPS and not is_dmx(ip)
                         and _last_scan_devices.get(ip, "") not in whitelist):
                     indices.add(i)
         self._disabled_sku_indices = indices
@@ -11519,6 +11673,9 @@ class SceneEngine:
         known_skus, known_id_skus = {}, dict(saved_id_skus)
         for idx, ip in enumerate(self.light_map):
             if ip is None:
+                continue
+            if is_dmx(ip):
+                counts[idx] = 1     # a DMX fixture is one colour; never a strip, never cached
                 continue
             # This session's scan is the freshest truth; the id saved at mapping time survives a
             # scan the light slept through, which is exactly when this cache has to work.
@@ -23273,7 +23430,7 @@ class SceneEngine:
             try:
                 deadline = t0 + self.HEARD_GATE_MAX_S
                 while time.monotonic() < deadline:
-                    mapped = {ip for ip in self.light_map if ip}
+                    mapped = {ip for ip in self.light_map if ip and not is_dmx(ip)}
                     if not mapped - set(self.real.heard_ips):
                         reason = "all answered"
                         return          # everyone has checked in — lift the gate early
@@ -23293,7 +23450,8 @@ class SceneEngine:
                 # Always, on every path including an exception: the gate is a precaution and
                 # must never be the reason the stage stays dark. See HEARD_GATE_MAX_S.
                 self.real.unheard_gate = False
-                still = sorted({ip for ip in self.light_map if ip} - set(self.real.heard_ips))
+                still = sorted({ip for ip in self.light_map if ip and not is_dmx(ip)}
+                               - set(self.real.heard_ips))
                 _diag_record("HEARDGATE",
                              "lifted after %.1fs [%s] — %d of %d mapped answered; "
                              "streaming to %r unheard"
@@ -23326,7 +23484,7 @@ class SceneEngine:
             # the whole way through, so an index taken on one line is valid on the next.
             lm = list(self.light_map)
             mapped = [ip for ip in lm
-                      if ip is not None and ip not in sw._AIR_IPS]
+                      if ip is not None and ip not in sw._AIR_IPS and not is_dmx(ip)]
             found_set = discover_govee(timeout=2.0, hint_ips=mapped, broadcast=False,
                                        none_on_skip=True)
             if found_set is None:
@@ -23350,7 +23508,8 @@ class SceneEngine:
             if moves and not self._mapping_active and list(self.light_map) == lm:
                 self._move_lights(moves, why="serial")
                 lm = list(self.light_map)
-                mapped = [ip for ip in lm if ip is not None and ip not in sw._AIR_IPS]
+                mapped = [ip for ip in lm
+                          if ip is not None and ip not in sw._AIR_IPS and not is_dmx(ip)]
 
             # Auto-reconnect: if any device didn't respond, check whether it moved to
             # a new DHCP IP (common for bridged 192.168.68.x devices). We match by the
@@ -23426,7 +23585,7 @@ class SceneEngine:
             # the warning. A successful probe clears it immediately.
             confirmed = set()
             for i, ip in enumerate(lm):
-                if ip is None or ip in sw._AIR_IPS:
+                if ip is None or ip in sw._AIR_IPS or is_dmx(ip):
                     continue
                 # A strip the 1.5s watchdog heard from seconds ago is answering, whatever
                 # this 30s sweep just failed to hear. Same probe, same device, 20x the
@@ -23935,13 +24094,20 @@ class SceneEngine:
             if not part:
                 continue
             count, _, seg = part.partition("x")
-            groups.append((int(count), int(seg or 1)))
+            # "8xdmx": eight wired DMX fixtures on a null DmxOutput (nothing leaves the Mac).
+            groups.append((int(count), 0 if seg.strip().lower() == "dmx" else int(seg or 1)))
         if not groups:
             raise ValueError("empty sim spec")
 
+        n_dmx = sum(c for c, s_ in groups if s_ == 0)
+        dmx = dmx_configure({"backend": "null", "count": n_dmx}) if n_dmx else None
+        dmx_addrs = iter(dmx.addresses() if dmx else ())
         new_map, sim_ips = [], set()
         for count, seg in groups:
             for _ in range(count):
+                if seg == 0:
+                    new_map.append(next(dmx_addrs))
+                    continue
                 ip = "10.99.0.%d" % (len(new_map) + 1)
                 # H618F = 15 segments, H14A1 = 1, both already in SKU_SEGMENTS. Anything else
                 # gets a synthetic SKU registered in the learned-segments cache instead.
@@ -23970,9 +24136,9 @@ class SceneEngine:
         self._sim_devices = True
         n_strip = sum(c for c, s in groups if s > 1)
         n_seg = sum(c * s for c, s in groups if s > 1)
-        print("[Sim] %d device(s): %d strip(s) / %d segments, %d bulb(s), wire=%s"
+        print("[Sim] %d device(s): %d strip(s) / %d segments, %d bulb(s), %d DMX, wire=%s"
               % (len(new_map), n_strip, n_seg,
-                 sum(c for c, s in groups if s == 1), sw._SIM_WIRE))
+                 sum(c for c, s in groups if s == 1), n_dmx, sw._SIM_WIRE))
         _tm_event("SIM", "simulating %d devices (%d strip segments), wire=%s"
                   % (len(new_map), n_seg, sw._SIM_WIRE), sev=1, gap=0)
         self.set_scene("disco", reason="sim-start")

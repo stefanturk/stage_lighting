@@ -219,6 +219,11 @@ def _sendto_safe(sock, pkt, ip, port, kind):
     SimGoveeDriver subclass would have had to override exactly this one call anyway, across
     six construction sites plus a StripDriver that is built inside SceneEngine.__init__ and
     never injected: strictly more code for strictly less fidelity."""
+    if isinstance(ip, str) and ip.startswith("dmx:"):
+        # A wired DMX fixture's light_map address (stage_lighting.is_dmx), not a host. Its colour
+        # goes out through DmxOutput; every network path is supposed to skip it already, and this
+        # is the backstop so a missed one costs nothing instead of a resolver lookup per packet.
+        return False
     if ip in _AIR_IPS:
         # Byte-for-byte what the fake strip would have got, across the air to the catcher.
         # Counted only when the kernel took it, so sent-minus-caught is loss on the way rather
