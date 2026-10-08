@@ -8679,18 +8679,33 @@ OCEAN_DARK_RADIUS     = 15.0  # cells from a centre to full brightness (strip se
 OCEAN_DARK_TIME_SCALE = 1.7   # dark clock runs this many times slower than the swell — not an
                               # integer, and not 2.6 (the colour field's), so none of them lock
 OCEAN_DARK_SLOTS_PER_PATCH = 40   # one patch per this many lights, at least 2
-OCEAN_DARK_PATHS = (          # (x cycles, y cycles, x phase, y phase) per dark-clock unit
+OCEAN_DARK_PATHS = (          # (unused x, y cycles, unused x phase, y phase) per dark-clock unit
     (0.10, 0.15, 0.0, 1.3), (0.15, 0.10, 2.1, 0.4), (0.05, 0.20, 4.0, 2.7),
     (0.20, 0.05, 1.1, 5.2), (0.10, 0.05, 3.3, 0.8), (0.05, 0.15, 5.5, 3.9))
+# Across the stage the patches no longer wander on their own paths. 2026-10-07: "make ocean's
+# darkness waves not come right after each other in the same direction ... a little more
+# regular". Independent Lissajous x paths let two patches bunch up and travel together. Now even
+# patches travel one way and odd ones the other, each group evenly spaced over the run and
+# wrapping, so two going the same way are always a full spacing apart. The odd group is offset
+# by half a spacing so the two groups never start on top of each other.
+OCEAN_DARK_TRAVEL = 0.15      # runs (span + both margins) per dark-clock unit; x 20 is whole
 
 
-def ocean_dark_centres(t, extents, n):
+def ocean_dark_centres(t, extents, n, margin=0.0):
     """Where Ocean's `n` dark patches are at dark-clock time `t`, over (min_x, min_y, max_x,
-    max_y). Each sweeps the whole rig back and forth on its own path."""
+    max_y). Across: evenly spaced, alternate patches travelling opposite ways, wrapping
+    `margin` past each end so a patch slides fully off before it reappears. Up/down: each
+    patch's own slow sine from OCEAN_DARK_PATHS."""
     min_x, min_y, max_x, max_y = extents
+    run = (max_x - min_x) + 2.0 * margin
     out = []
-    for fx, fy, px, py in OCEAN_DARK_PATHS[:max(0, n)]:
-        out.append((min_x + (max_x - min_x) * (0.5 + 0.5 * math.sin(2 * math.pi * fx * t + px)),
+    for k, (_fx, fy, _px, py) in enumerate(OCEAN_DARK_PATHS[:max(0, n)]):
+        odd = k % 2
+        group = (n + 1 - odd) // 2              # patches travelling this patch's way
+        u = (OCEAN_DARK_TRAVEL * t + (k // 2 + 0.5 * odd) / group) % 1.0
+        if odd:
+            u = 1.0 - u
+        out.append((min_x - margin + run * u,
                     min_y + (max_y - min_y) * (0.5 + 0.5 * math.sin(2 * math.pi * fy * t + py))))
     return out
 
@@ -16833,8 +16848,10 @@ class SceneEngine:
                 # strip sees a patch ~9 segments across where a 42-segment one sees ~30.
                 dark_r = [OCEAN_DARK_RADIUS * self._slot_scale(s_) for s_ in range(len(dark_xy))]
 
+                dark_margin = max(dark_r) if dark_r else OCEAN_DARK_RADIUS
+
                 def _dark_field(dark_t):
-                    cs = ocean_dark_centres(dark_t, dark_ext, dark_n)
+                    cs = ocean_dark_centres(dark_t, dark_ext, dark_n, dark_margin)
                     return [ocean_dark_mask(x_, y_, cs, r_)
                             for (x_, y_), r_ in zip(dark_xy, dark_r)]
 
