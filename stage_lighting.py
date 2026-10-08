@@ -11902,6 +11902,22 @@ class SceneEngine:
         a = self._dev_anchor.get(dev, dev)
         return [a]
 
+    # Effect widths are tuned on a 42-segment strip (2026-10-07: "Everything right now looks good
+    # on 42, and can be scaled from there"). A strip with fewer, bigger segments gets a
+    # proportionally narrower effect in segments, so it covers the same share of the light.
+    STRIP_REF_SEGS = 42
+
+    def _slot_scale(self, slot):
+        """How wide an effect should be on this slot's light, relative to the 42-segment strip
+        the widths were tuned on: segment count / 42 for a strip segment, 1.0 for a bulb (bulbs
+        keep the tuned width, so a bulb-only rig is unchanged)."""
+        if not self._slots or slot >= len(self._slots):
+            return 1.0
+        dev, seg = self._slots[slot]
+        if seg == 0:
+            return 1.0
+        return len(self._dev_slot_list(dev)) / float(self.STRIP_REF_SEGS)
+
     def _strip_neighbours(self, slots):
         """{slot: (neighbour, ...)} for every strip segment in `slots`: the segments either side
         of it on the SAME device, in physical segment order. Used to spread a one-segment effect
@@ -16775,9 +16791,14 @@ class SceneEngine:
                 dark_ext = (_fx0, _fy0, _fx1, _fy1)
                 dark_n = max(2, int(round(len(dark_xy) / float(OCEAN_DARK_SLOTS_PER_PATCH))))
 
+                # Each light's patch radius is scaled to its own size (_slot_scale): a 12-segment
+                # strip sees a patch ~9 segments across where a 42-segment one sees ~30.
+                dark_r = [OCEAN_DARK_RADIUS * self._slot_scale(s_) for s_ in range(len(dark_xy))]
+
                 def _dark_field(dark_t):
                     cs = ocean_dark_centres(dark_t, dark_ext, dark_n)
-                    return [ocean_dark_mask(x_, y_, cs) for (x_, y_) in dark_xy]
+                    return [ocean_dark_mask(x_, y_, cs, r_)
+                            for (x_, y_), r_ in zip(dark_xy, dark_r)]
 
                 # Strip segments are ordinary render slots with real (x, y) coords, so they flow
                 # through the same wave field as bulbs — no separate strip render path. Razer

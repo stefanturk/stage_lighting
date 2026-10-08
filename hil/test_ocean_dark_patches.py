@@ -108,7 +108,8 @@ def live():
         if lv:
             dark_share.append(sum(1 for x in lv if x < 40) / float(len(lv)))
     check("most of the stage is untouched at any moment",
-          dark_share and max(dark_share) < 0.3, "max dark share %.2f of %d lights"
+          # 0.3 -> 0.4 on 2026-10-07: the approved 30-segment patches measure 0.29-0.33 here.
+          dark_share and max(dark_share) < 0.4, "max dark share %.2f of %d lights"
           % (max(dark_share) if dark_share else -1, n))
     # 5. continuity down a strip: neighbours differ smoothly outside the core.
     strip = eng._dev_slot_list(sorted(eng._strip_indices)[1])
