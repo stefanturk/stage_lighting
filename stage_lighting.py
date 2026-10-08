@@ -9816,6 +9816,7 @@ class SceneEngine:
         self._reveal_claimed = set()    # slots the incoming scene has claimed this switch
         self._reveal_claimed_at = {}    # slot -> monotonic time of claim, for the blend window
         self._outgoing_live_color = (180, 0, 255)   # outgoing scene's frozen live_color/drift_amount
+        self._handoff_color_from = None             # colour on screen before a pick that precedes a switch
         self._outgoing_drift_amount = 0.5           # (see the live_color/drift_amount properties)
         self._strip_seg_outgoing = set()   # (ip, seg) still owned by the outgoing generation —
                                             # exempt from the entry-fade slew, see _slew_toward
@@ -15287,6 +15288,11 @@ class SceneEngine:
             # normal, not just the momentum from before the gap — and restart the 16-bar
             # confidence window fresh from here.
             if self.auto_on:
+                # The Dim scene is still running when the colour is picked, so without this it
+                # repaints the whole stage in the new colour at once and the incoming scene's
+                # bloom has nothing to reveal -- "it seems to just fade" (2026-10-07). The switch
+                # below freezes the outgoing Dim on what it was SHOWING instead.
+                self._handoff_color_from = self._live_color_eased()
                 self._auto_pick_color()
             group = "NORMAL"
             pool = self._favorite_pool(group)
@@ -16202,12 +16208,15 @@ class SceneEngine:
                    and not instant and self._n_slots() > 1
                    and self._thread is not None and self._thread.is_alive()
                    and not self.audio_tempo.warmup_active)
+        # A colour staged just before this switch (Auto Dim's undim) names what was on screen.
+        handoff_from = getattr(self, "_handoff_color_from", None)
+        self._handoff_color_from = None
         if handoff:
             self._retire_outgoing()   # only one outgoing generation alive at a time
             # Freeze the color/drift the OUTGOING scene was actually using, before the
             # lines below overwrite live_color/drift_amount for the incoming scene — see
             # the live_color/drift_amount properties.
-            self._outgoing_live_color = self.live_color
+            self._outgoing_live_color = handoff_from or self.live_color
             self._outgoing_drift_amount = self.drift_amount
             self._outgoing_thread = self._thread
             self._outgoing_gen = self._gen
