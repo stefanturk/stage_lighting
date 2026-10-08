@@ -9621,8 +9621,10 @@ class SceneEngine:
         # with staggered random start offsets instead of a hard cut, so there's no separate
         # rollout treatment to add back the way earlier band/comet-era experiments needed. See
         # sparkle-strips-dark-and-mirror-dark-rollout memory for that history (superseded).
-        "mirror":      {"kind": "converge", "gate_strips": True},
-        "subdivide":   {"kind": "converge", "gate_strips": True},
+        # Mirror and Subdivide bloom centre-out like Ocean (2026-10-07: they rolled in "out to
+        # in, need to reverse"). Were "converge".
+        "mirror":      {"kind": "bloom", "gate_strips": True},
+        "subdivide":   {"kind": "bloom", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
         # front/back: sweep along the stage's DEPTH (back-to-front row order — see _rows_for),
         # not left/right. "front" always reveals front-most row first, receding toward the back;
