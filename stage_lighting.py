@@ -22494,12 +22494,13 @@ class SceneEngine:
 
     def _light_mapping_bulb(self, disc_idx):
         """Continuous loop: active light = bright white, all others = near-black. If the active
-        device is a strip/multi-zone device (segment count > 1), it instead shows segment 1 GREEN
-        and segment N RED with the rest faintly lit, so ONE glance answers both questions: which
-        physical end is segment 1 (Flip to match) and whether the count is right (bump it until
-        red sits on the last LED; one too many and the strip stops answering, so step back).
-        Was a travelling comet until 2026-10-07 ("I want to see and edit the number of segments"
-        while mapping): a comet makes you wait a whole lap to see where the end is."""
+        device is a strip/multi-zone device (segment count > 1), it shows segment 1 GREEN and
+        segment N RED, with the old white comet still running green -> red between them over a
+        faint floor. The ends answer both questions at a glance: which physical end is segment 1
+        (Flip to match) and whether the count is right (bump until red sits on the last LED; one
+        too many and the strip stops answering, so step back). The comet shows the direction of
+        travel and that every segment in between is alive. 2026-10-07: ends added on request,
+        then the comet put back ("Need to make the green and red AND the comet")."""
         self._stop_mapping_loop()
         ips = list(self._mapping_ips)
         if disc_idx >= len(ips):
@@ -22571,7 +22572,12 @@ class SceneEngine:
                 if i != disc_idx and ip in armed_strips:
                     self._strips_razer_exit(ip)
 
+        TRAIL_S = 0.45   # hold each segment fully ON this long after the comet head passes (time-
+                         # based, so it stays bright at any chase speed — LEDs need ~0.5s to ramp)
+
         def _loop():
+            pos = 0
+            last_hit = []   # per-segment monotonic time the head last lit it (None = never)
             while not self._mapping_stop.is_set():
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
@@ -22595,16 +22601,24 @@ class SceneEngine:
                     cols[k] = self._identify_white(255)
                     self.strips.frame(active_ip, cols, force=True)
                 elif is_strip:
-                    # Static start/end picture (see the docstring). Flip (_mapping_dir<0) swaps
-                    # which physical end is green. The middle is faint rather than black so a
-                    # strip that is still listening is visibly on end to end, and a count that is
-                    # too high reads as the whole strip going dark, not just the red dot.
+                    # Green start, red end, and the white comet running start -> end between
+                    # them (see the docstring). Flip (_mapping_dir<0) swaps which physical end is
+                    # green and reverses the comet with it. The middle is faint rather than black
+                    # so a strip that is still listening is visibly on end to end, and a count
+                    # that is too high reads as the whole strip going dark, not just the red dot.
                     # The on-screen arrow follows the saved flip (_strip_run_dir), not this preview.
                     seg = max(2, self._mapping_seg)
-                    cols = [MAP_SEG_MID] * seg
-                    first, last = (0, seg - 1) if self._mapping_dir > 0 else (seg - 1, 0)
-                    cols[first], cols[last] = MAP_SEG_START, MAP_SEG_END
+                    if len(last_hit) != seg:
+                        last_hit = [None] * seg
+                    order = list(range(seg)) if self._mapping_dir > 0 else list(range(seg - 1, -1, -1))
+                    now = time.monotonic()
+                    last_hit[order[pos % seg]] = now
+                    _cw = self._identify_white(255)
+                    cols = [(_cw if (t is not None and now - t < TRAIL_S) else MAP_SEG_MID)
+                            for t in last_hit]
+                    cols[order[0]], cols[order[-1]] = MAP_SEG_START, MAP_SEG_END   # ends always win
                     self.strips.frame(active_ip, cols, force=True)
+                    pos += 1
                 self._mapping_stop.wait(0.167 if is_strip else 0.6)
 
         self._mapping_thread = threading.Thread(target=_loop, daemon=True)
