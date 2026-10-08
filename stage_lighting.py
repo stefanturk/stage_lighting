@@ -16198,8 +16198,17 @@ class SceneEngine:
         # already behind — a warm-up episode's own SCENE-T lines showed a 151ms retire-join
         # stall the same night. A plain hard cut costs less right when it matters most; the
         # crossfade only affects how a switch LOOKS, never whether Auto Dim/Auto Scene work.
+        #
+        # Never out of Dim (pulse), 2026-10-07: "it only works perfectly from OFF. Same behavior
+        # for dim no matter who pushes it", plus strips flickering through Checkers' rollout.
+        # Pulse paints every device whole through _set_light -> _strip_fill each frame, so kept
+        # alive as the outgoing generation it repaints entire strips under the rollout. Measured
+        # at the wire on --sim 1x45,2x42,1x12: Pulse -> Checkers ~200 flick-backs per strip,
+        # Off -> Checkers 0. A hard cut leaves the dim frame held under the reveal gate, which
+        # is exactly what leaving Off does; Pulse's slow breath just pauses for the rollout.
         handoff = ((bool(self.SCENE_ENTRY.get(name)) or name in self.OWN_REVEAL_SCENES)
                    and not instant and self._n_slots() > 1
+                   and self.current != "pulse"
                    and self._thread is not None and self._thread.is_alive()
                    and not self.audio_tempo.warmup_active)
         if handoff:
