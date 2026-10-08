@@ -8722,6 +8722,55 @@ def ocean_dark_mask(x, y, centres, radius=OCEAN_DARK_RADIUS):
     return m
 
 
+# Subdivide's run sizes, (cells, weight). 2026-10-07 (user: "subdivide needs a bit more
+# randomness", chosen: a wider size mix): was a flat 3-5. Weighted toward small so the packet count
+# stays close to the 2026-09-20 "double the amount" level (mean 4.3 cells, was 3.7) while the odd
+# 6-8 cell packet breaks up the evenness. Minimum stays 3: a 2-cell run is all boundary blend.
+SUBDIVIDE_RUN_WEIGHTS = ((3, 6), (4, 4), (5, 2), (6, 1), (7, 1), (8, 1))
+
+
+class SubdivideRuns:
+    """Subdivide's endless strip of alternating bright/dim runs along the diagonal.
+
+    Replaces a fixed 48-cell tile read cyclically (`d % L`), which repeated the same packets every
+    48 cells for the whole scene (2026-10-07, chosen: "the pattern keeps changing"). Runs are made
+    lazily as the slide reaches new indices and dropped once every slot is past them, so there is
+    no wrap, the pattern never repeats, and memory stays flat. The old tile's odd-run-count merge
+    (see hil/test_subdivide_spread.py) cannot happen without a wrap.
+
+    Not thread-safe; one per scene thread."""
+
+    def __init__(self, lo, rng=random):
+        self._rng = rng
+        self._sizes = [s for s, w in SUBDIVIDE_RUN_WEIGHTS for _ in range(w)]
+        self.starts, self.lens, self.bright = [], [], []
+        self._add(lo, True)
+
+    def _add(self, start, bright):
+        self.starts.append(start)
+        self.lens.append(self._rng.choice(self._sizes))
+        self.bright.append(bright)
+
+    def run_at(self, d):
+        """(bright, cells to the nearest run edge: 1 = on the boundary cell). The neighbour across
+        that edge is always the other phase, since runs alternate."""
+        while d >= self.starts[-1] + self.lens[-1]:
+            self._add(self.starts[-1] + self.lens[-1], not self.bright[-1])
+        i = bisect.bisect_right(self.starts, d) - 1
+        if i < 0:
+            # Behind the first run (the slide only moves forward, so only a slot that sits far
+            # behind the field's own minimum lands here): read it as more of the first run.
+            i = 0
+        st = self.starts[i]
+        return self.bright[i], max(1, min(d - st + 1, st + self.lens[i] - d))
+
+    def trim(self, lo):
+        """Forget runs that end before `lo`, keeping the one that contains it."""
+        k = bisect.bisect_right(self.starts, lo) - 1
+        if k > 0:
+            del self.starts[:k], self.lens[:k], self.bright[:k]
+
+
 def comet_desc_t0(anchor, k, speed, period, now):
     """The `t0` Fireworks publishes for the segment at spatial index `k` — the instant a head
     reaches it — back-dated by whole train periods so it is never in the future.
@@ -21416,58 +21465,20 @@ class SceneEngine:
                                                          # around the wheel (opposite hue) at max drift
         DIM_HUE_RATE = 0.15                             # rad/s of the dim phase's drift oscillation
 
-        # Diagonal-index group pattern: instead of a fixed mod-3 (2-bright/1-dim) tile, the
-        # diagonal is partitioned into runs of random length drawn from {1,2,3,4} cells,
-        # alternating bright/dim, all sizes mixed together across the tile at once. Built once
-        # per scene entry (not per frame) so the pattern itself holds still while the beat-step
-        # cadence slides it along the diagonal, same as the old mod-3 version did.
-        # 2026-08-27: widened (user request, "make subdivides sizes 3-10 instead") — was
-        # (2, 3, 4, 5, 6, 7) over a 32-cell pattern, itself widened from the original (1, 2, 3, 4)
-        # over 24.
-        # 2026-09-20 (user: "double the AMOUNT of splotches (packets of color)"): runs narrowed to
-        # 3-5, which roughly doubles how many packets fit in the tile. Minimum stays 3: a 2-cell
-        # run is all boundary and would read as a blur between its neighbours.
-        SUBDIVIDE_PATTERN_LEN = 48
-        SUBDIVIDE_RUN_MIN, SUBDIVIDE_RUN_MAX = 3, 5
-        # An EVEN number of runs, always. The tile is read cyclically (`idx = d % L`) and runs
-        # alternate starting bright, so an odd count makes the last run abut the first and MERGE.
-        # Measured at 50.7% of entries under the old random-draw builder, producing merged runs of
-        # up to 20 cells against an intended 3-10 — on a 45-segment strip that is half the strip
-        # stuck as one block for the whole scene. That is the "*sometimes* all on the left" half
-        # of the 2026-09-20 report. Both counts satisfy 3n <= 48 <= 5n, so a valid partition
-        # always exists; 16 is left out because it forces every run to exactly 3 (a uniform tile,
-        # which loses the uneven-band character this scene is built around).
-        n_runs = random.choice((12, 14))
-        sizes = [SUBDIVIDE_RUN_MIN] * n_runs
-        # Hand out the remaining cells one at a time to runs that still have headroom, so every
-        # run lands in [3, 5] and the total is exactly SUBDIVIDE_PATTERN_LEN by construction.
-        for _ in range(SUBDIVIDE_PATTERN_LEN - SUBDIVIDE_RUN_MIN * n_runs):
-            room = [i for i, sz in enumerate(sizes) if sz < SUBDIVIDE_RUN_MAX]
-            i = random.choice(room)
-            sizes[i] += 1
+        # The bright/dim runs along the diagonal: an endless, never-repeating sequence of mixed
+        # sizes (SubdivideRuns / SUBDIVIDE_RUN_WEIGHTS), alternating bright and dim, slid along by
+        # the beat-step cadence. History of the sizes: 1-4 over a 24-cell tile, then 2-7 over 32,
+        # 3-10 on 2026-08-27, 3-5 over 48 on 2026-09-20 ("double the AMOUNT of splotches"), and
+        # 3-8 weighted small, with no tile at all, on 2026-10-07 ("a bit more randomness").
+        #
         # Cells each side of a run boundary that blend toward the neighbour: 50% at the boundary
         # cell, falling evenly to 0 past SUBDIVIDE_EDGE_W cells. 1 -> 2 on 2026-10-07 ("Make
         # Subdivides 'blend' be larger than 1 segment"), so a 3- or 4-cell run is now blended
-        # all the way through and only 5-cell runs keep a pure middle.
+        # all the way through and only runs of 5+ keep a pure middle.
         SUBDIVIDE_EDGE_W = 2
-        bright_arr = []
-        bright = True
-        for size in sizes:
-            bright_arr.extend([bright] * size)
-            bright = not bright
-        L = len(bright_arr)
-        dist_to_edge = [L] * L
-        edge_neighbor = list(bright_arr)
-        for i in range(L):
-            for d in range(1, L // 2 + 1):
-                right = bright_arr[(i + d) % L]
-                left = bright_arr[(i - d) % L]
-                if right != bright_arr[i]:
-                    dist_to_edge[i], edge_neighbor[i] = d, right
-                    break
-                if left != bright_arr[i]:
-                    dist_to_edge[i], edge_neighbor[i] = d, left
-                    break
+        live_d = [slot_diag[sl] / slot_sc[sl] for sl in live if sl < len(slot_diag)]
+        runs = SubdivideRuns(int(math.floor(min(live_d, default=0.0))) - 1)
+        d_lo_seen = None    # smallest index read last frame — runs below it can be forgotten
 
         # Dim stripes never drop below this fraction of the colour's value (2026-09-15 user
         # request: dim stripes keep some colour). Reverses the 2026-08 "fade all the way off at
@@ -21555,17 +21566,22 @@ class SceneEngine:
                 return colorsys.hsv_to_rgb(hh, s, vv)
 
             def group_blend(d, w, si):
-                idx = d % L
-                col = cell_rgb(bright_arr[idx], w, si)
-                dist = dist_to_edge[idx]
+                nonlocal d_lo
+                if d < d_lo:
+                    d_lo = d
+                bright, dist = runs.run_at(d)
+                col = cell_rgb(bright, w, si)
                 if dist <= SUBDIVIDE_EDGE_W:
-                    nb_col = cell_rgb(edge_neighbor[idx], w, si)
+                    nb_col = cell_rgb(not bright, w, si)
                     edge = 0.5 * (1.0 - (dist - 1) / float(SUBDIVIDE_EDGE_W))
                     col = (col[0] + (nb_col[0] - col[0]) * edge,
                            col[1] + (nb_col[1] - col[1]) * edge,
                            col[2] + (nb_col[2] - col[2]) * edge)
                 return col
 
+            if d_lo_seen is not None:
+                runs.trim(d_lo_seen - 1)
+            d_lo = 1 << 30
             for ci in range(C):
                 for ri, row in enumerate(rows):
                     if ci >= len(row):
@@ -21578,7 +21594,7 @@ class SceneEngine:
                         # cell_rgb reads h, s, v from this scope when it is called, so setting
                         # them per slot is what gives each slot its place in a colour wash.
                         h, s, v = self._wash_hsv(slot, base_h, base_s, base_v)
-                    # Mixed 3-5 cell runs along the diagonal (see the pattern built above), each
+                    # Mixed 3-8 cell runs along the diagonal (see SubdivideRuns above), each
                     # with a soft spatial fade at its boundary toward the neighboring run's color.
                     # The diagonal is the slot's REAL position, so it advances by exactly one cell
                     # per segment along a strip instead of stalling wherever a row changes length.
@@ -21600,6 +21616,8 @@ class SceneEngine:
                             G = int(pg + (G - pg) * e)
                             B = int(pb + (B - pb) * e)
                     self._set_slot(slot, R, G, B)
+            if d_lo < (1 << 30):
+                d_lo_seen = d_lo
 
             self._tls.stop.wait(self._frame_wait_dt(period))
 

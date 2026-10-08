@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Subdivide: twice as many colour packets, spread over the WHOLE strip instead of one end.
+"""Subdivide: plenty of colour packets, a wide mix of sizes that never repeats, spread over the
+WHOLE strip instead of one end.
+
+Updated 2026-10-07 ("subdivide needs a bit more randomness"): the 48-cell tile is gone. Runs are
+3-8 cells weighted small and come from SubdivideRuns, an endless sequence, so causes 2 below no
+longer has a wrap to happen at; the checks for it are now "runs alternate" and "never repeats".
 
 Reported from the rig 2026-09-20: "double the AMOUNT of sploteches (packets of color). They are
 sometimes all on the left side of the strip and not on the right."
@@ -28,7 +33,6 @@ Nothing here needs lights, a desk, or the router.
 import inspect
 import os
 import random
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -44,34 +48,21 @@ def check(label, ok, detail=""):
         FAILED.append(label)
 
 
-def build_tile(src, seed):
-    """Run the SHIPPING tile builder, lifted out of _subdivide_loop by source.
-
-    Executing the real lines (rather than a copy) is the point: a future edit to the builder that
-    reintroduces an odd run count fails here instead of silently passing.
-    """
-    lines = src.split("\n")
-    start = next(i for i, l in enumerate(lines) if "SUBDIVIDE_PATTERN_LEN = 48" in l)
-    end = next(i for i, l in enumerate(lines) if re.match(r"\s+L = len\(bright_arr\)", l))
-    body = "\n".join(l[8:] for l in lines[start:end + 1])
-    ns = {"random": random.Random(seed)}
-    exec(compile(body, "<subdivide-tile>", "exec"), ns)            # noqa: S102
-    return ns["bright_arr"], ns["SUBDIVIDE_PATTERN_LEN"], ns["SUBDIVIDE_EDGE_W"]
+def read_cells(runs, lo, hi):
+    """(bright, dist) for every diagonal index in [lo, hi), the way the scene reads them."""
+    return [runs.run_at(d) for d in range(lo, hi)]
 
 
-def runs_of(arr):
-    """Run lengths around the cycle, merging the wrap if the ends match — which is what the
-    hardware shows, since the tile is indexed `d % L`."""
+def runs_of(cells):
+    """Run lengths of a stretch of (bright, dist) cells, partial runs at either end included."""
     out, cur = [], 1
-    for i in range(1, len(arr)):
-        if arr[i] == arr[i - 1]:
+    for i in range(1, len(cells)):
+        if cells[i][0] == cells[i - 1][0]:
             cur += 1
         else:
             out.append(cur)
             cur = 1
     out.append(cur)
-    if len(out) > 1 and arr[0] == arr[-1]:
-        out = [out[0] + out[-1]] + out[1:-1]
     return out
 
 
@@ -80,38 +71,39 @@ def main():
     eng = rig_engine()
     strips = {d: eng._dev_slot_lists[d] for d in sorted(SEG_COUNTS)}
 
-    print("the tile: twice as many packets, and never a merged monster run")
-    counts, longest, shortest, merged = [], 0, 99, 0
-    for seed in range(4000):
-        arr, LEN, EDGE_W = build_tile(src, seed)
-        if len(arr) != LEN:
-            check("tile is exactly the pattern length", False, "%d != %d" % (len(arr), LEN))
-            break
-        if arr[0] == arr[-1]:
-            merged += 1
-        rl = runs_of(arr)
-        counts.append(len(rl))
-        longest, shortest = max(longest, max(rl)), min(shortest, min(rl))
-    else:
-        mean = sum(counts) / len(counts)
-        # The old builder drew from (3,4,5,6,7,8,9,10): 7.4 runs per tile before merging, 6.9
-        # after (measured over 20000 tiles, 2026-09-20). n_runs of 12 or 14 averages 13, which is
-        # 1.9x that -- the doubling that was asked for. 12.5 leaves room for the draw's variance
-        # without admitting a builder that quietly went back to wide runs.
-        check("about twice as many packets per tile", mean >= 12.5,
-              "%.1f runs per tile vs 6.9 before = %.1fx" % (mean, mean / 6.9))
-        check("the tile never wrap-merges", merged == 0,
-              "%d of %d tiles merged, was 50.7%%" % (merged, len(counts)))
-        check("no run is longer than 5 cells", longest <= 5,
-              "longest %d, was up to 20" % longest)
-        # 2026-10-07: the blend was widened past 1 cell on request, so a 3-cell run no longer
-        # has a PURE core. What must survive is that every run's middle stays mostly its own
-        # colour: a 2-cell run is all boundary (50/50) and would not read as a packet at all,
-        # and the blend one cell in from a boundary is 0.5 * (1 - 1/EDGE_W).
-        inner = 0.5 * (1.0 - 1.0 / EDGE_W)
-        check("every run's middle stays mostly its own colour",
-              shortest >= 3 and inner <= 0.25, "shortest run %d, %.2f blend one cell in"
-              % (shortest, inner))
+    print("the runs: a wider mix, still plenty of packets, and never repeating")
+    # 2026-10-07: "subdivide needs a bit more randomness" -> wider sizes (3-8, weighted small) and
+    # no repeating tile. Was a 48-cell tile of 3-5 runs read `d % L`.
+    sizes = []
+    for seed in range(300):
+        r = sl.SubdivideRuns(0, random.Random(seed))
+        cells = read_cells(r, 0, 400)
+        sizes.extend(runs_of(cells)[:-1])       # the last run may be cut off by the window
+    mean = sum(sizes) / float(len(sizes))
+    check("sizes span the whole 3-8 mix", min(sizes) == 3 and max(sizes) == 8,
+          "seen %d..%d" % (min(sizes), max(sizes)))
+    # Mean 4.3 against the old 3-5 tile's 3.7: about 15% fewer packets for the occasional big one.
+    # Capped so a change to the weights cannot quietly undo 2026-09-20's "double the amount".
+    check("packets stay small on average", 3.7 <= mean <= 4.8, "mean %.2f cells" % mean)
+    r = sl.SubdivideRuns(0, random.Random(7))
+    cells = read_cells(r, 0, 2000)
+    check("runs alternate bright and dim", all(
+        r.bright[i] != r.bright[i + 1] for i in range(len(r.bright) - 1)))
+    win = [c[0] for c in cells[:48]]
+    repeats = [k for k in range(48, 2000 - 48) if [c[0] for c in cells[k:k + 48]] == win]
+    check("the pattern never repeats", not repeats,
+          "a 48-cell window recurs at %s" % repeats[:3] if repeats else "")
+    inner = 0.5 * (1.0 - 1.0 / 2)     # SUBDIVIDE_EDGE_W = 2
+    check("every run's middle stays mostly its own colour", min(sizes) >= 3 and inner <= 0.25)
+    check("dist is 1 on a boundary and counts inward",
+          all(c[1] >= 1 for c in cells) and all(
+              cells[i][1] == 1 for i in range(1, len(cells)) if cells[i][0] != cells[i - 1][0]))
+    # Memory stays flat: trimming behind the slide keeps only a handful of runs.
+    r = sl.SubdivideRuns(0, random.Random(1))
+    for lo in range(0, 20000, 7):
+        r.run_at(lo + 60)
+        r.trim(lo)
+    check("trimming keeps the run list short", len(r.starts) < 40, "%d runs held" % len(r.starts))
 
     print("the accent gate reaches every strip, over its whole length")
     w = sl.SceneEngine._depth_weight_map(eng)
@@ -147,6 +139,8 @@ def main():
     print("the render loop actually reads those maps, not the row index")
     # Without this the checks above pass while _subdivide_loop quietly goes back to
     # _row_depth_weight(ri, ...) — caught by mutating exactly that, 2026-09-20.
+    check("the runs come from SubdivideRuns, not a tile", "runs.run_at(d)" in src
+          and "% L" not in src)
     check("the depth weight is read per slot", "w = slot_weight[slot]" in src)
     check("the diagonal is read per slot", "t_pat = slot_diag[slot] / slot_sc[slot] + pos" in src)
     check("no row-indexed depth weight is left in the scene",
