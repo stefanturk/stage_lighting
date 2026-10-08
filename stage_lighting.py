@@ -4926,13 +4926,18 @@ class DmxOutput:
     at full (brightness rides on RGB, through the same _bri_apply window as a bulb), strobe off,
     mode manual. Confirming the real map means editing that block, nothing else.
 
+    `spacing` is how far apart the fixtures' start addresses sit, and the first one sits at
+    `spacing` too: at 10, the pars are set to 10, 20, 30 ... instead of the footprint's 1, 8, 15,
+    22 ... -- numbers you can set on a fixture's menu without working anything out. The unused
+    channels in between cost nothing (8 pars still reach only channel 86 of 512).
+
     Backends: "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs) and
     "null" (keeps frames in memory: the simulator and tests). A failing OLA logs once and keeps
     retrying quietly; the rest of the rig never waits on it."""
 
     SEND_HZ = 40.0
     KEEPALIVE_S = 1.0
-    DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7,
+    DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}}
 
     def __init__(self, cfg=None):
@@ -4942,6 +4947,7 @@ class DmxOutput:
         self.universe = int(c["universe"])
         self.count = max(0, int(c["count"]))
         self.footprint = max(1, int(c["footprint"]))
+        self.spacing = max(self.footprint, int(c["spacing"]))
         self.rgb = [int(x) for x in c["rgb"]][:3]
         self.fixed = {int(k): max(0, min(255, int(v))) for k, v in (c["fixed"] or {}).items()}
         self.buf = bytearray(512)
@@ -4956,9 +4962,13 @@ class DmxOutput:
         self._thread = None
 
     def addresses(self):
-        """The light_map addresses of the configured fixtures: dmx:1, dmx:1+fp, ..."""
-        return ["dmx:%d" % (1 + k * self.footprint) for k in range(self.count)
-                if k * self.footprint + self.footprint <= 512]
+        """The light_map addresses of the configured fixtures: dmx:10, dmx:20, ... (spacing 10)."""
+        return ["dmx:%d" % ((k + 1) * self.spacing)
+                for k in range(min(self.count, self.max_count()))]
+
+    def max_count(self):
+        """How many fixtures fit in one universe at this spacing."""
+        return (513 - self.footprint) // self.spacing
 
     def set_rgb(self, start, r, g, b):
         base = start - 1
@@ -24674,7 +24684,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "row_count": len(engine._rows()),
                             # Wired DMX fixtures Map adds to its line (DmxOutput).
                             "dmx_count": dmx_output().count,
-                            "dmx_max": 512 // dmx_output().footprint})
+                            "dmx_max": dmx_output().max_count(),
+                            # So the panel can say what to set each fixture's address to.
+                            "dmx_addresses": [dmx_start(a) for a in DmxOutput(
+                                dict(s.get("dmx") or {}, count=73)).addresses()]})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
@@ -25430,12 +25443,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     engine.beat_sync = bool(body["beat_sync"])
                 if "dmx_count" in body:
                     # How many wired DMX fixtures Map should offer (Devices panel). Addresses follow
-                    # from the footprint: 1, 1+fp, ... Rebuilding the output keeps it in step.
+                    # from the spacing: 10, 20, 30, ... Rebuilding the output keeps it in step.
                     def _merge_dmx(data):
                         d = dict(data.get("dmx") or {})
-                        fp = max(1, int(d.get("footprint", DmxOutput.DEFAULTS["footprint"])))
+                        cap = DmxOutput(d).max_count()
                         try:
-                            d["count"] = max(0, min(512 // fp, int(body["dmx_count"])))
+                            d["count"] = max(0, min(cap, int(body["dmx_count"])))
                         except (TypeError, ValueError):
                             return
                         data["dmx"] = d

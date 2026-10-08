@@ -1454,6 +1454,7 @@
     .device-seg-input:focus { outline: none; border-color: #4a9; }
     /* Flashed green by applySegCount when the change has landed on the rig. */
     .device-seg-input.saved { border-color: #4a9; }
+    .device-dmx-hint { padding: 0 2px 12px; color: #8a9; font-size: 12px; line-height: 1.4; }
     .device-dmx-row {
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
       padding: 8px 2px 12px; color: #bcd; font-size: 14px;
@@ -2580,12 +2581,14 @@
       <h3>Device Filter</h3>
       <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Strip segment counts are auto-detected. Run a scan first to see devices.</p>
       <!-- Wired DMX lights (2026-10-07). They can't be found by a scan, so Map just offers this
-           many, first in its line, at DMX addresses 1, 8, 15, ... (7 channels each). -->
+           many, first in its line, at DMX addresses 10, 20, 30, ... (the server's DmxOutput
+           spacing). The line under it says exactly what to set on each light's menu. -->
       <div class="device-dmx-row">
         <label for="dmx-count">Wired DMX lights</label>
-        <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="73"
+        <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="50"
                onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">
       </div>
+      <div id="dmx-addr-hint" class="device-dmx-hint hidden"></div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
         <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
@@ -5510,8 +5513,10 @@
         fetch('/settings').then(r => r.json()),
       ]);
       const dmxIn = document.getElementById('dmx-count');
-      dmxIn.max = setResp.dmx_max || 73;
+      dmxIn.max = setResp.dmx_max || 50;
       dmxIn.value = setResp.dmx_count || 0;
+      dmxAddrs = setResp.dmx_addresses || [];
+      showDmxAddrs(setResp.dmx_count || 0);
       const whitelist = setResp.sku_whitelist || [];
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
@@ -5617,11 +5622,23 @@
   // The server re-resolves segment counts on receipt (_resolve_seg_counts), which re-attaches
   // the strip to the output bus at its new width and re-arms it, so the next rendered frame is
   // already the new shape. No restart, no re-map.
+  // Start addresses the server will use, in order (GET /settings dmx_addresses).
+  let dmxAddrs = [];
+  function showDmxAddrs(n) {
+    const el = document.getElementById('dmx-addr-hint');
+    const list = dmxAddrs.slice(0, n);
+    el.classList.toggle('hidden', !list.length);
+    el.textContent = list.length
+      ? 'Set each light to 7-channel mode, address ' + list.join(', ') + ' (any order).'
+      : '';
+  }
+
   async function applyDmxCount(input) {
     let n = parseInt(input.value, 10);
     if (!Number.isFinite(n)) n = 0;
-    n = Math.max(0, Math.min(parseInt(input.max, 10) || 73, n));
+    n = Math.max(0, Math.min(parseInt(input.max, 10) || 50, n));
     input.value = n;
+    showDmxAddrs(n);
     try {
       await fetch('/settings', {
         method: 'POST',

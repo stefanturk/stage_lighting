@@ -64,7 +64,7 @@ def main():
         idx = [eng.light_map.index(a) for a in addrs]
 
         print("1. plain 1-segment lights")
-        check("four fixtures at 1, 8, 15, 22", addrs == ["dmx:1", "dmx:8", "dmx:15", "dmx:22"],
+        check("four fixtures at 10, 20, 30, 40", addrs == ["dmx:10", "dmx:20", "dmx:30", "dmx:40"],
               addrs)
         check("none of them is a strip", not (set(idx) & set(eng._strip_indices)),
               "strips %s" % sorted(eng._strip_indices))
@@ -130,24 +130,24 @@ def main():
         eng._mapping_disabled_positions, eng._mapping_grid_size = set(), 5
         eng._mapping_seed_queue()
         line = [eng._mapping_ips[i] for i in eng._mapping_queue]
-        check("DMX fixtures lead the line", line[:3] == ["dmx:1", "dmx:8", "dmx:15"], line)
+        check("DMX fixtures lead the line", line[:3] == ["dmx:10", "dmx:20", "dmx:30"], line)
         eng._mapping_active = True
         eng._light_mapping_bulb(eng._mapping_queue[0])
         time.sleep(0.8)
-        lit = [chans(dmx, a)[1:4] for a in ("dmx:1", "dmx:8", "dmx:15")]
+        lit = [chans(dmx, a)[1:4] for a in ("dmx:10", "dmx:20", "dmx:30")]
         check("the one being placed is white, the others dark",
               min(lit[0]) > 100 and lit[1] == [0, 0, 0] and lit[2] == [0, 0, 0], lit)
-        check("labelled by channel", eng._mapping_current_sku() == "DMX ch 1",
+        check("labelled by channel", eng._mapping_current_sku() == "DMX ch 10",
               eng._mapping_current_sku())
         eng.set_mapping_segments(delta=3)
         check("no segment count on a DMX light", eng._mapping_seg == 1, eng._mapping_seg)
         for pos in range(5):
             eng.assign_mapping_position(pos)
-        check("the live map has them in place", eng.light_map[:3] == ["dmx:1", "dmx:8", "dmx:15"],
+        check("the live map has them in place", eng.light_map[:3] == ["dmx:10", "dmx:20", "dmx:30"],
               eng.light_map)
         time.sleep(1.0)                 # save_settings writes on a background thread
         lm = sl.load_settings().get("light_map")
-        check("the saved map keeps the fixtures", lm and lm[:3] == ["dmx:1", "dmx:8", "dmx:15"], lm)
+        check("the saved map keeps the fixtures", lm and lm[:3] == ["dmx:10", "dmx:20", "dmx:30"], lm)
         ids = sl.load_settings().get("device_id_map", {})
         check("no serial is invented for them", all(k not in ids for k in ("0", "1", "2")), ids)
     finally:
