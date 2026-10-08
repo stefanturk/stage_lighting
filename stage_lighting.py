@@ -9642,7 +9642,10 @@ class SceneEngine:
         "right":       {"kind": "location", "direction": "reverse"},   # right-to-left
         "center":      {"kind": "location", "direction": "converge"},  # outside-in, both edges
         "centerfront": {"kind": "location", "direction": "converge"},
-        "split":       {"kind": "author", "direction": "random"},      # random corner each entry
+        # Split blooms centre-out too (2026-10-07: "roll out the primary color (plus sparkles
+        # animating) everywhere and then start the animation"). Its own device-paced wipe ran on
+        # the beat and could be cut short; the split line now waits for this reveal to finish.
+        "split":       {"kind": "bloom", "gate_strips": True},
         "checkers":    {"kind": "author", "direction": "random"},      # random column direction
     }
     # Scenes that own their OWN spatial reveal and so deserve the soft handoff even though they
@@ -16312,8 +16315,10 @@ class SceneEngine:
         # 2026-09-23 for exactly the Fireworks reason: each strip WIPES into the new scene, and a
         # 2s ease smears the wipe's front into a crossfade ("they only roll out for a few seconds
         # and then blend into the scene").
+        # Split stays off it after moving to the bloom gate (2026-10-07): the ease is what made
+        # its strips "blend into the scene" mid-rollout (see hil/test_strip_wipe_entry.py).
         self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off", "chase", "sparkle",
-                                                               "fireworks")
+                                                               "fireworks", "split")
                                            or name in self.AUTHORED_REVEAL_SCENES)
                                     else time.monotonic() + self.STRIP_ENTRY_FADE_S)
         # Mirror/Subdivide ease in from a DIMMED version of the leftover color, not full black —
@@ -19310,14 +19315,9 @@ class SceneEngine:
 
     def _split_loop(self, r, g, b):
         """Boustrophedon color wipe. The steady-state ping-pong is the ORIGINAL, unchanged
-        per-light model (a strip's segments are individual positions in the wave, same as
-        before) — only the ENTRY rollout is device-paced (_flyby_slots, same helper
-        _checkers_entry/_location_entry already use elsewhere): a strip flies by in one
-        device-step, its segments revealed at sub-step offsets, instead of costing one step
-        per segment — so the NEXT device's entry starts one bulb-length later, not one whole
-        strip later. Simpler alternatives that also tried to slow/rebalance the ongoing wipe's
-        pace (see git history) made it in various ways glitchy/unpredictable; this is the
-        minimal fix for the one actual complaint (rollout blocking on the next device)."""
+        per-light model (a strip's segments are individual positions in the wave). The ENTRY is
+        the shared centre-out bloom reveal gate, with the stage held all-primary until it
+        finishes (2026-10-07; it was a device-paced wipe of Split's own, see git history)."""
         def _devs_of(slot_track):
             """The devices the track visits, in first-appearance order — the entry rollout below
             still paces by DEVICE turn (a strip flies by in one step). Derived from the slot track
@@ -19380,39 +19380,13 @@ class SceneEngine:
         SPLIT_SEC_FLOOR = 0.15      # fresh-secondary floor, right as the front passes
         SPLIT_SEC_RAMP_BEATS = 4.0  # beats to climb from floor to ceiling
 
-        # Entry rollout: sweep primary color across the DEVICE track before starting ping-pong —
-        # bulbs stagger by device turn (_flyby_slots); every strip starts revealing its own
-        # segments at t=0, the same instant the bulb cascade starts, instead of costing one step
-        # per segment or waiting on its device-index turn (matches _location_entry).
-        base_step_beats = self._rollout_step_beats()
-        bulb_devs = [d for d in dev_track if len(self._cell_slots(d)) <= 1]
+        # Entry: the centre-out bloom reveal gate (SCENE_ROLLOUT) reveals the stage while the
+        # loop below paints it all primary, white sparkles running. The split line holds at the
+        # far end (pos_f == w_total, every slot primary) until the gate's last reveal, then
+        # starts back across the stage. Replaced a device-paced wipe of its own (2026-10-07).
         strip_devs = [d for d in dev_track if len(self._cell_slots(d)) > 1]
-        sched, _ = self._flyby_slots(bulb_devs, base_step_beats)
-        beat_s = self.tap.beat_seconds
-        # A strip's own segments reveal in the order THIS track walks them, not always near-end
-        # first — otherwise a right-to-left cycle's entry ran every strip left-to-right internally,
-        # the same backwards-at-the-boundary look the steady-state wave had.
-        track_pos = {slot: i for i, slot in enumerate(all_lights)}
-        for dev in strip_devs:
-            slots = sorted(self._cell_slots(dev), key=lambda s: track_pos.get(s, 0))
-            strip_t = self._entry_strip_wipe_s(beat_s)
-            for j, slot in enumerate(slots):
-                sched.append((strip_t * j / len(slots), slot))
-        sched.sort(key=lambda e: e[0])
-        t0 = time.monotonic()
-        for off, slot in sched:
-            if self._tls.stop.is_set():
-                return
-            if not self._instant:
-                dt = off - (time.monotonic() - t0)
-                if dt > 0:
-                    self._tls.stop.wait(dt)
-                    if self._tls.stop.is_set():
-                        return
-            self._set_slot(slot, rv, gv, bv)
-        # The wipe has reached every slot: release the outgoing scene now instead of waiting
-        # out AUTHORED_HANDOFF_BEATS.
-        self._end_outgoing_window()
+        gate = getattr(self, "_entry_gate", None)   # absent on a test's bare engine
+        hold_until = gate["until"] if gate and not self._instant else 0.0
 
         pos_f = w_total    # continuous WEIGHTED position, starts at full-color (== old step=n)
         prev_cyc = pos_f % period
@@ -19546,6 +19520,8 @@ class SceneEngine:
             now = time.time()
             dt = now - prev_t
             prev_t = now
+            if time.monotonic() < hold_until:
+                dt = 0.0           # the entry reveal is still running: the line waits
             pos_f += dt / beat_s   # continuous "steps" per beat_s seconds — same wall-clock rate as before
 
             cyc = pos_f % period
