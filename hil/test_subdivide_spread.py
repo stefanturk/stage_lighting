@@ -104,11 +104,14 @@ def main():
               "%d of %d tiles merged, was 50.7%%" % (merged, len(counts)))
         check("no run is longer than 5 cells", longest <= 5,
               "longest %d, was up to 20" % longest)
-        # SUBDIVIDE_EDGE_W blends one cell either side of a boundary, so a 2-cell run is all
-        # blend and no core — it would not read as a packet at all.
-        check("every run keeps a core the edge blend can't eat",
-              shortest >= 2 * EDGE_W + 1, "shortest run %d, edge blend %d each side"
-              % (shortest, EDGE_W))
+        # 2026-10-07: the blend was widened past 1 cell on request, so a 3-cell run no longer
+        # has a PURE core. What must survive is that every run's middle stays mostly its own
+        # colour: a 2-cell run is all boundary (50/50) and would not read as a packet at all,
+        # and the blend one cell in from a boundary is 0.5 * (1 - 1/EDGE_W).
+        inner = 0.5 * (1.0 - 1.0 / EDGE_W)
+        check("every run's middle stays mostly its own colour",
+              shortest >= 3 and inner <= 0.25, "shortest run %d, %.2f blend one cell in"
+              % (shortest, inner))
 
     print("the accent gate reaches every strip, over its whole length")
     w = sl.SceneEngine._depth_weight_map(eng)
@@ -145,7 +148,7 @@ def main():
     # Without this the checks above pass while _subdivide_loop quietly goes back to
     # _row_depth_weight(ri, ...) — caught by mutating exactly that, 2026-09-20.
     check("the depth weight is read per slot", "w = slot_weight[slot]" in src)
-    check("the diagonal is read per slot", "d_now = slot_diag[slot] + step_i" in src)
+    check("the diagonal is read per slot", "t_pat = slot_diag[slot] / slot_sc[slot] + pos" in src)
     check("no row-indexed depth weight is left in the scene",
           "_row_depth_weight(" not in src)
     check("the maps are built once at entry, not per frame",

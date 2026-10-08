@@ -21369,6 +21369,10 @@ class SceneEngine:
         # wherever a row changed length: measured on the live map as steps of 0 and -3 along
         # strips that are physically one cell apart end to end, replaying part of the pattern.
         slot_diag = [(x - min_x) + (y - min_y) for (x, y) in self._slot_xy]
+        # The pattern is read at diag / scale (2026-10-07, see STRIP_REF_SEGS): runs, blends and
+        # glide speed are tuned in segments of a 42-segment strip, so a strip of fewer, bigger
+        # segments shows the same runs over the same share of the light. Bulbs: scale 1.
+        slot_sc = [self._slot_scale(s_) or 1.0 for s_ in range(len(slot_diag))]
 
         CENTER_DIM_FRAC, EDGE_DIM_FRAC = 0.55, 0.12    # dim-phase brightness by depth weight
         EDGE_HUE_OFS_MAX = 0.45                        # outside rows' occasional accent hue
@@ -21390,9 +21394,8 @@ class SceneEngine:
         # (2, 3, 4, 5, 6, 7) over a 32-cell pattern, itself widened from the original (1, 2, 3, 4)
         # over 24.
         # 2026-09-20 (user: "double the AMOUNT of splotches (packets of color)"): runs narrowed to
-        # 3-5, which roughly doubles how many packets fit in the tile. Minimum stays 3 because
-        # SUBDIVIDE_EDGE_W blends one cell either side of a boundary, so a 2-cell run is blended
-        # on both cells and has no pure core left.
+        # 3-5, which roughly doubles how many packets fit in the tile. Minimum stays 3: a 2-cell
+        # run is all boundary and would read as a blur between its neighbours.
         SUBDIVIDE_PATTERN_LEN = 48
         SUBDIVIDE_RUN_MIN, SUBDIVIDE_RUN_MAX = 3, 5
         # An EVEN number of runs, always. The tile is read cyclically (`idx = d % L`) and runs
@@ -21411,7 +21414,11 @@ class SceneEngine:
             room = [i for i, sz in enumerate(sizes) if sz < SUBDIVIDE_RUN_MAX]
             i = random.choice(room)
             sizes[i] += 1
-        SUBDIVIDE_EDGE_W = 1   # cells each side of a run boundary that blend toward the neighbor
+        # Cells each side of a run boundary that blend toward the neighbour: 50% at the boundary
+        # cell, falling evenly to 0 past SUBDIVIDE_EDGE_W cells. 1 -> 2 on 2026-10-07 ("Make
+        # Subdivides 'blend' be larger than 1 segment"), so a 3- or 4-cell run is now blended
+        # all the way through and only 5-cell runs keep a pure middle.
+        SUBDIVIDE_EDGE_W = 2
         bright_arr = []
         bright = True
         for size in sizes:
@@ -21495,8 +21502,7 @@ class SceneEngine:
             now_t = time.monotonic()
             pos += min(0.25, now_t - prev_t) / period   # cap: a stalled frame must not leap
             prev_t = now_t
-            step_i = int(pos)
-            mix = pos - step_i                           # linear — constant glide speed
+            step_i = int(pos)   # the glide's fraction is per slot below (its pattern is scaled)
 
             def cell_rgb(bright, w, si):
                 if bright:
@@ -21523,7 +21529,7 @@ class SceneEngine:
                 dist = dist_to_edge[idx]
                 if dist <= SUBDIVIDE_EDGE_W:
                     nb_col = cell_rgb(edge_neighbor[idx], w, si)
-                    edge = 1.0 - (dist / (SUBDIVIDE_EDGE_W + 1))
+                    edge = 0.5 * (1.0 - (dist - 1) / float(SUBDIVIDE_EDGE_W))
                     col = (col[0] + (nb_col[0] - col[0]) * edge,
                            col[1] + (nb_col[1] - col[1]) * edge,
                            col[2] + (nb_col[2] - col[2]) * edge)
@@ -21545,7 +21551,9 @@ class SceneEngine:
                     # with a soft spatial fade at its boundary toward the neighboring run's color.
                     # The diagonal is the slot's REAL position, so it advances by exactly one cell
                     # per segment along a strip instead of stalling wherever a row changes length.
-                    d_now = slot_diag[slot] + step_i
+                    t_pat = slot_diag[slot] / slot_sc[slot] + pos
+                    d_now = int(math.floor(t_pat))
+                    mix = t_pat - d_now
                     r0, g0, b0 = group_blend(d_now, w, step_i)
                     r1, g1, b1 = group_blend(d_now + 1, w, step_i + 1)
                     rr = r0 + (r1 - r0) * mix
