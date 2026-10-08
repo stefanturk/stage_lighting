@@ -21182,6 +21182,22 @@ class SceneEngine:
         FIELD_RATE = 0.03          # field phase advance per second at Medium speed (scales with time_k)
         FIELD_JITTER = 0.15        # per-slot jitter as a fraction of the field's current span — keeps
                                     # neighbors close without making every slot perfectly identical
+        # Dark spots (2026-10-07, user: "Aurora at low color drift is basically a solid color. Need
+        # to do dark spots like we do for subdivide with low color drift"). At Drift 0 the hue span
+        # is 0.02 and the wobble +/-6%, so the shape has to come from darkness instead of colour,
+        # the way Subdivide's dim runs carry it there. A second slow field over x that drifts
+        # continuously. NOT picked per slot on the hue's dwell/glide schedule: that was tried, and
+        # because every slot picks at its own random moment, neighbours sat at different stages of
+        # their glides and a strip read as speckle (measured 228/255 between adjacent segments).
+        # Evaluated live, two neighbours differ only by their distance apart, so a spot is a patch.
+        # Its STRENGTH is read live from the knob too: full at Drift 0, gone by DARK_GONE_AT.
+        DARK_CYCLES = 2.3          # dark-field wave cycles across the stage (not a multiple of the
+                                    # hue field's 1.5, so the two never line up)
+        DARK_RATE = 0.02           # its phase advance per second at Medium speed (a slow drift)
+        DARK_START, DARK_FULL = -0.3, -0.8   # field level where a slot starts to darken / is darkest
+        DARK_FLOOR = 0.12          # darkest a spot goes, as a fraction of the colour's value — the
+                                    # same 12% Subdivide's dim runs rest at (SUBDIVIDE_DIM_FLOOR)
+        DARK_GONE_AT = 0.5         # Color Drift at which the spots have faded out completely
 
         xs = [self._cell_slot(slot)[0] for slot in live]
         x_min, x_max = min(xs), max(xs)
@@ -21197,6 +21213,12 @@ class SceneEngine:
             jitter = random.uniform(-FIELD_JITTER, FIELD_JITTER)
             return (field * 0.5 + jitter) * span
 
+        def dark_at(slot, phase):
+            """0 = untouched, 1 = darkest."""
+            f = math.sin(2 * math.pi * (x_norm[slot] * DARK_CYCLES + phase))
+            e = max(0.0, min(1.0, (DARK_START - f) / (DARK_START - DARK_FULL)))
+            return e * e * (3 - 2 * e)
+
         now0 = time.time()
         state = {}
         for slot in live:
@@ -21209,12 +21231,18 @@ class SceneEngine:
         # Entry: the centre-out bloom reveal gate (SCENE_ROLLOUT), like Ocean. Was a
         # whole-stage ~2-beat fade from each slot's prior colour, all together.
 
+        # Accumulated, not now * rate: a Speed change must not jump the patches (Mirror's idiom).
+        dark_phase = random.random()
+        prev_t = now0
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('aurora', 1)
             time_k = self.SPEED_AURORA[1] / max(1.0, self.SPEED_AURORA[speed])
             now = time.time()
+            dark_phase = (dark_phase + min(0.25, now - prev_t) * DARK_RATE * time_k) % 1.0
+            prev_t = now
             rv, gv, bv = self._live_color_eased()   # a colour press melts in over COLOR_FADE_S
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
+            dark_k = max(0.0, 1.0 - self.drift_amount / DARK_GONE_AT)
             for slot in live:
                 st = state[slot]
                 if now >= st["next_pick_at"]:
@@ -21229,6 +21257,8 @@ class SceneEngine:
                 hh = (h + hue_ofs) % 1.0
                 wobble = math.sin(now * st["val_rate"] * time_k * 2 * math.pi + st["val_phase"])
                 vv = max(0.05, min(1.0, v * (1.0 - AURORA_VAL_SPAN * 0.5 + AURORA_VAL_SPAN * 0.5 * wobble)))
+                if dark_k > 0.0:
+                    vv *= 1.0 - dark_k * (1.0 - DARK_FLOOR) * dark_at(slot, dark_phase)
                 rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
                 self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
             self._tls.stop.wait(self._frame_wait_dt())
