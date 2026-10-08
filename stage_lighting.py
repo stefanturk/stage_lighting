@@ -9625,6 +9625,11 @@ class SceneEngine:
         # in, need to reverse"). Were "converge".
         "mirror":      {"kind": "bloom", "gate_strips": True},
         "subdivide":   {"kind": "bloom", "gate_strips": True},
+        # Rainbow and Aurora too (2026-10-07: "need rollouts like Ocean too. Currently they just
+        # fade in"). Both paint every slot every frame, so the gate is all they need; their own
+        # whole-stage 2-beat fade from the prior colours is gone.
+        "rainbow":     {"kind": "bloom", "gate_strips": True},
+        "aurora":      {"kind": "bloom", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
         # front/back: sweep along the stage's DEPTH (back-to-front row order — see _rows_for),
         # not left/right. "front" always reveals front-most row first, receding toward the back;
@@ -18770,19 +18775,15 @@ class SceneEngine:
         def frame_color(slot, phase, wp):
             return light_rgb(slot, phase, wp)
 
-        # Entry: same smooth fade-in Chase uses for its background — every light eases from its
-        # PRIOR color to its live rainbow target over ~2 beats, all together, instead of a
-        # staggered tier-by-tier cascade sweeping across the stage. The rainbow itself (hue cycle +
-        # roaming brightness wave) starts moving immediately at t=0, same as Chase's dots.
+        # Entry: the centre-out bloom reveal gate (SCENE_ROLLOUT), like Ocean. This used to be
+        # a whole-stage ~2-beat fade from each light's prior colour, all together. The rainbow
+        # itself (hue cycle + roaming brightness wave) starts moving at t=0 underneath the gate.
         self._stop_drift()
-        prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
-        fade_dur = 0.0 if self._instant else max(1.0, 2.0 * self.tap.beat_seconds)
         if self.drift_amount > 0:
             self._restart_drift()
 
         phase = 0.0
         prev_t = time.time()
-        t0 = time.monotonic()
         glide = None   # (from_h, signed delta, t0) while a colour press glides the anchor
         while not self._tls.stop.is_set() and self._is_current():
             if self._color_dirty:
@@ -18817,17 +18818,8 @@ class SceneEngine:
             elif wave_pos <= 0.0:
                 wave_pos = 0.0; wave_dir = 1.0
 
-            e = 1.0 if fade_dur <= 0 else min(1.0, (time.monotonic() - t0) / fade_dur)
-            e = e * e * (3 - 2 * e)                 # smoothstep ease for the entry fade
             for i in range(n):
-                tr, tg, tb = frame_color(i, phase, wave_pos)
-                if e >= 1.0:
-                    self._set_slot(i, tr, tg, tb)
-                else:
-                    dev = self._slots[i][0] if i < len(self._slots) else i
-                    pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
-                    self._set_slot(i, int(pr + (tr - pr) * e),
-                                   int(pg + (tg - pg) * e), int(pb + (tb - pb) * e))
+                self._set_slot(i, *frame_color(i, phase, wave_pos))
 
             self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider) — was hardcoded RAINBOW_STEP (~8 FPS)
 
@@ -21209,15 +21201,8 @@ class SceneEngine:
                             "val_phase": random.uniform(0, 2 * math.pi),
                             "val_rate": random.uniform(0.12, 0.22)}
 
-        # Entry: same fade Rainbow uses — every slot eases from its own PRIOR real color to its
-        # live per-slot target over ~2 beats, all together, instead of relying on the generic
-        # strip entry ease (which starts from a shared flat color and only reads as "resolving
-        # into variety" once mostly converged — too subtle for Aurora's comparatively narrow hue
-        # spread). Blending from the ACTUAL prior color per device (not black) means the target's
-        # per-slot variance is visible in proportion from frame one, same reasoning as Rainbow.
-        prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
-        fade_dur = 0.0 if self._instant else max(1.0, 2.0 * self.tap.beat_seconds)
-        t0 = time.monotonic()
+        # Entry: the centre-out bloom reveal gate (SCENE_ROLLOUT), like Ocean. Was a
+        # whole-stage ~2-beat fade from each slot's prior colour, all together.
 
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('aurora', 1)
@@ -21225,8 +21210,6 @@ class SceneEngine:
             now = time.time()
             rv, gv, bv = self._live_color_eased()   # a colour press melts in over COLOR_FADE_S
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
-            e = 1.0 if fade_dur <= 0 else min(1.0, (time.monotonic() - t0) / fade_dur)
-            e = e * e * (3 - 2 * e)   # smoothstep ease for the entry fade
             for slot in live:
                 st = state[slot]
                 if now >= st["next_pick_at"]:
@@ -21242,14 +21225,7 @@ class SceneEngine:
                 wobble = math.sin(now * st["val_rate"] * time_k * 2 * math.pi + st["val_phase"])
                 vv = max(0.05, min(1.0, v * (1.0 - AURORA_VAL_SPAN * 0.5 + AURORA_VAL_SPAN * 0.5 * wobble)))
                 rr, gg, bb = colorsys.hsv_to_rgb(hh, s, vv)
-                tr, tg, tb = int(rr * 255), int(gg * 255), int(bb * 255)
-                if e >= 1.0:
-                    self._set_slot(slot, tr, tg, tb)
-                else:
-                    dev = self._slots[slot][0] if slot < len(self._slots) else slot
-                    pr, pg, pb = prev[dev] if dev < len(prev) else (0, 0, 0)
-                    self._set_slot(slot, int(pr + (tr - pr) * e),
-                                   int(pg + (tg - pg) * e), int(pb + (tb - pb) * e))
+                self._set_slot(slot, int(rr * 255), int(gg * 255), int(bb * 255))
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _mirror_loop(self, r, g, b):
