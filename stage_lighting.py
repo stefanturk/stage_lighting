@@ -11918,11 +11918,17 @@ class SceneEngine:
             return 1.0
         return len(self._dev_slot_list(dev)) / float(self.STRIP_REF_SEGS)
 
-    def _strip_neighbours(self, slots):
-        """{slot: (neighbour, ...)} for every strip segment in `slots`: the segments either side
-        of it on the SAME device, in physical segment order. Used to spread a one-segment effect
-        across ~3 segments (2026-10-07: "more like 3, in which the center one is the
-        strongest"). A neighbour outside `slots` is left out."""
+    def _strip_halo(self, slots, spread):
+        """{slot: ((neighbour, weight), ...)} for every strip segment in `slots`: the segments
+        around it on the SAME device that a one-segment effect should glow onto, and how
+        strongly. Spreads a twinkle across ~3 segments, the centre strongest (2026-10-07: "more
+        like 3, in which the center one is the strongest").
+
+        Tuned on a 42-segment strip, where the reach is 1 segment and a neighbour gets `spread`.
+        The reach scales with the strip (_slot_scale): a strip of fewer, bigger segments gets
+        no glow, because its one segment is already as wide as the 42-segment glow; a longer
+        strip reaches further, weight spread ** (distance / reach). A neighbour outside `slots`
+        is left out."""
         want = set(slots)
         out = {}
         if not self._slots:
@@ -11931,10 +11937,13 @@ class SceneEngine:
             lst = self._dev_slot_list(dev)
             if len(lst) < 2:
                 continue
+            reach = len(lst) / float(self.STRIP_REF_SEGS)
+            k_max = int(reach + 1e-9)
             for i, s in enumerate(lst):
                 if s in want:
-                    out[s] = tuple(lst[j] for j in (i - 1, i + 1)
-                                   if 0 <= j < len(lst) and lst[j] in want)
+                    out[s] = tuple((lst[j], spread ** (abs(j - i) / reach))
+                                   for j in range(i - k_max, i + k_max + 1)
+                                   if j != i and 0 <= j < len(lst) and lst[j] in want)
         return out
 
     def _live_slot_list(self):
@@ -19438,7 +19447,7 @@ class SceneEngine:
         # SPLIT_SPARK_SPREAD of their own strength (the white ones on request too).
         SPLIT_SPARK_PEAK = 0.5
         SPLIT_SPARK_SPREAD = 0.4
-        spark_nbrs = self._strip_neighbours(spark_slots)
+        spark_nbrs = self._strip_halo(spark_slots, SPLIT_SPARK_SPREAD)
         spark_lit = {}                 # slot -> (lit_at, off_at, hue_unit)
         spark_bag = [[], 0]            # [shuffled slots, next position]
         # ...and the mirror on the COLOURED side (2026-09-16: "Split still needs sparkles of white
@@ -19499,14 +19508,13 @@ class SceneEngine:
                                random.uniform(-1.0, 1.0))
 
         def _spark_glow(lit, eligible, now):
-            """{slot: (strength, entry)} -- each lit sparkle at full envelope plus its two strip
-            neighbours at SPLIT_SPARK_SPREAD of it, never across the wipe front (`eligible`).
-            Where two glows meet, the stronger one paints the slot."""
+            """{slot: (strength, entry)} -- each lit sparkle at full envelope plus its strip
+            neighbours' glow (_strip_halo, scaled to the strip's size), never across the wipe
+            front (`eligible`). Where two glows meet, the stronger one paints the slot."""
             glow = {}
             for li, e in lit.items():
                 env = _spark_env(e, now)
-                for s, w in ((li, 1.0),) + tuple((nb, SPLIT_SPARK_SPREAD)
-                                                 for nb in spark_nbrs.get(li, ())):
+                for s, w in ((li, 1.0),) + spark_nbrs.get(li, ()):
                     if s in eligible and (s not in glow or glow[s][0] < env * w):
                         glow[s] = (env * w, e)
             return glow
@@ -19537,7 +19545,7 @@ class SceneEngine:
                 dev_track = _devs_of(all_lights)
                 spark_slots = {s for d in dev_track
                                for s in self._cell_slots(d) if len(self._cell_slots(d)) > 1}
-                spark_nbrs = self._strip_neighbours(spark_slots)
+                spark_nbrs = self._strip_halo(spark_slots, SPLIT_SPARK_SPREAD)
                 n = len(all_lights)
                 w_step, w_cum, w_total = _weights(all_lights)
                 period = 2 * w_total
@@ -20788,7 +20796,7 @@ class SceneEngine:
         # about the same amount of light on the strip. Bulbs are single lights: no spread.
         STRIP_LIT_FRAC = 0.15
         SPARKLE_SPREAD = 0.35
-        strip_nbrs = self._strip_neighbours(strip_slots)
+        strip_nbrs = self._strip_halo(strip_slots, SPARKLE_SPREAD)
         # Twinkles fade in and out instead of snapping (2026-10-07: "Make sparkles lights fade in
         # and out instead of being binary"). Fractions of each twinkle's own on-span, eased with
         # a smoothstep; full brightness in between.
@@ -20808,12 +20816,12 @@ class SceneEngine:
                 return 1.0
             return e * e * (3 - 2 * e)
 
-        def make_pool(slots, frac):
+        def make_pool(slots, target):
             """One independent twinkle pool: its own shuffle-bag, own lit set, own per-slot
             off-timers. See the docstring above for why bulbs and strips each get their own."""
             if not slots:
                 return None
-            pool = {"slots": slots, "target": max(1, round(len(slots) * frac)),
+            pool = {"slots": slots, "target": max(1, target),
                     "order": list(slots), "pos": 0, "lit": set(), "off_at": {},
                     "on_at": {}}
             random.shuffle(pool["order"])
@@ -20860,8 +20868,23 @@ class SceneEngine:
                 off_at[s] = tm + random.uniform(0.7, 1.3) * on_span
                 pool["on_at"][s] = tm
 
-        pools = [p for p in (make_pool(bulb_slots, TARGET_LIT_FRAC),
-                             make_pool(strip_slots, STRIP_LIT_FRAC)) if p]
+        # Each strip gets its OWN pool, sized so the same SHARE of every strip is lit as on a
+        # 42-segment one (2026-10-07, see STRIP_REF_SEGS). The glow scales with the strip
+        # (_strip_halo), so a short strip of big segments has little or none and needs more
+        # centres to give the same light: a 12-segment strip lights 3, not the 2 its segment
+        # count alone would give. light = centres x (1 + the glow's total weight).
+        ref_light = STRIP_LIT_FRAC * (1.0 + 2.0 * SPARKLE_SPREAD)
+        strip_by_dev = {}
+        for s_ in strip_slots:
+            strip_by_dev.setdefault(self._slots[s_][0], []).append(s_)
+
+        def strip_target(sl_):
+            mid = sl_[len(sl_) // 2]
+            glow = 1.0 + sum(w for _nb, w in strip_nbrs.get(mid, ()))
+            return round(len(sl_) * ref_light / glow)
+
+        pools = [p for p in [make_pool(bulb_slots, round(len(bulb_slots) * TARGET_LIT_FRAC))]
+                 + [make_pool(sl_, strip_target(sl_)) for sl_ in strip_by_dev.values()] if p]
         now0 = time.monotonic()
         for pool in pools:
             seed_pool(pool, now0)
@@ -20952,8 +20975,8 @@ class SceneEngine:
                 halo = {}                 # neighbour -> (strength, colour); strongest wins
                 if not is_bulbs:
                     for s in pool["lit"]:
-                        w = SPARKLE_SPREAD * env_of[s]
-                        for nb in strip_nbrs.get(s, ()):
+                        for nb, wn in strip_nbrs.get(s, ()):
+                            w = wn * env_of[s]
                             if nb not in pool["lit"] and (nb not in halo or halo[nb][0] < w):
                                 halo[nb] = (w, self._hue_shift_rgb(
                                     *hi, slot_hue_unit.get(s, 0.0) * hue_variance))
