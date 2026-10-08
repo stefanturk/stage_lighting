@@ -19966,14 +19966,20 @@ class SceneEngine:
             slots_d = self._dev_slot_list(dev)
             if not slots_d:
                 continue
-            nb = max(1, len(slots_d) // 6)
             now_m = time.monotonic()
-            smult = self.SPEED_CHASE_STRIP[self.scene_speeds.get('chase', 1)]
+            # Blob width AND speed are in segments, tuned on a 42-segment strip; scale both by
+            # this strip's size so a short strip of big segments shows the same blobs crossing it
+            # at the same pace (2026-10-07, see STRIP_REF_SEGS). The count is the 42-segment
+            # strip's (one per 6 segments) on every strip, for the same reason: it used to grow
+            # with the segment count, which a scaled width would turn into a sparse short strip.
+            scale = len(slots_d) / float(self.STRIP_REF_SEGS)
+            nb = max(1, self.STRIP_REF_SEGS // 6)
+            smult = self.SPEED_CHASE_STRIP[self.scene_speeds.get('chase', 1)] * scale
             blobs = [{"pos": random.uniform(0, len(slots_d)), "dir": random.choice((1, -1)),
                       "speed": random.uniform(2.5 * smult, 5.0 * smult),
                       "next_turn": now_m + random.uniform(0.4, 1.6)}
                      for _ in range(nb)]
-            strip_blobs[dev] = {"slots": slots_d, "blobs": blobs}
+            strip_blobs[dev] = {"slots": slots_d, "blobs": blobs, "scale": scale}
 
         # Per-segment strip cells ride the SAME dot/tail math as bulbs above (each cell is its own
         # track slot), but their color still lands on the strip via the razer flush loop's own
@@ -20066,14 +20072,16 @@ class SceneEngine:
                 for blob in blobs:
                     if now_m >= blob["next_turn"]:
                         blob["dir"] = random.choice((1, -1))
-                        blob["speed"] = random.uniform(2.5 * smult, 5.0 * smult)
+                        blob["speed"] = random.uniform(2.5 * smult * sb["scale"],
+                                                       5.0 * smult * sb["scale"])
                         # Turn interval scaled by the live beat length (not a fixed wall-clock
                         # range) so the "organic" random re-picks stay tempo-relative instead of
                         # drifting away from the beat as BPM changes. Multiplier range chosen so a
                         # ~120bpm beat (0.5s) reproduces the old 0.4-1.6s wall-clock feel.
                         blob["next_turn"] = now_m + random.uniform(0.8, 3.2) * self.tap.beat_seconds
                     blob["pos"] = (blob["pos"] + blob["dir"] * blob["speed"] * dt) % max(L, 1)
-                half = self.CHASE_STRIP_BLOB_LEN / 2.0
+                half = self.CHASE_STRIP_BLOB_LEN / 2.0 * sb["scale"]
+                edge_w = self.CHASE_STRIP_EDGE_W * sb["scale"]
                 for ci, slot in enumerate(slots_d):
                     best = 0.0
                     for blob in blobs:
@@ -20081,8 +20089,8 @@ class SceneEngine:
                         d = min(d, L - d)
                         if d <= half:
                             f = 1.0
-                        elif d <= half + self.CHASE_STRIP_EDGE_W:
-                            e2 = 1.0 - (d - half) / self.CHASE_STRIP_EDGE_W
+                        elif d <= half + edge_w:
+                            e2 = 1.0 - (d - half) / edge_w
                             f = e2 * e2 * (3 - 2 * e2)   # smoothstep: no corner at the edge
                         else:
                             f = 0.0
