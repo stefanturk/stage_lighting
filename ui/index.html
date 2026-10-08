@@ -1454,6 +1454,10 @@
     .device-seg-input:focus { outline: none; border-color: #4a9; }
     /* Flashed green by applySegCount when the change has landed on the rig. */
     .device-seg-input.saved { border-color: #4a9; }
+    .device-dmx-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 8px 2px 12px; color: #bcd; font-size: 14px;
+    }
     /* Which wifi a device type is reachable over. Replaced the "Strip" checkbox here on
        2026-09-10 — a strip is always a strip now, and the network is the thing worth knowing at
        a glance. Shows the real SSID when the router can tell us (see _wifi_names server-side),
@@ -2575,6 +2579,13 @@
     <div class="device-filter-inner">
       <h3>Device Filter</h3>
       <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Strip segment counts are auto-detected. Run a scan first to see devices.</p>
+      <!-- Wired DMX lights (2026-10-07). They can't be found by a scan, so Map just offers this
+           many, first in its line, at DMX addresses 1, 8, 15, ... (7 channels each). -->
+      <div class="device-dmx-row">
+        <label for="dmx-count">Wired DMX lights</label>
+        <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="73"
+               onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">
+      </div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
         <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
@@ -5172,7 +5183,8 @@
     // The stepper shows for any light still being placed, not only strips: a strip whose type is
     // not known yet is driven as 1 segment (a plain bulb), and + is how it becomes a strip.
     const segCtl = document.getElementById('seg-controls');
-    segCtl.classList.toggle('hidden', mapping.awaiting_depopulate || mapping.per_segment || !(mapping.left > 0));
+    segCtl.classList.toggle('hidden', mapping.awaiting_depopulate || mapping.per_segment
+                                      || mapping.is_dmx || !(mapping.left > 0));
     const segIn = document.getElementById('seg-count');
     if (document.activeElement !== segIn && mapping.segments) segIn.value = mapping.segments;
     // Instruction: per-segment placement walks the segments one at a time; "don't use this light"
@@ -5497,6 +5509,9 @@
         fetch('/devices').then(r => r.json()),
         fetch('/settings').then(r => r.json()),
       ]);
+      const dmxIn = document.getElementById('dmx-count');
+      dmxIn.max = setResp.dmx_max || 73;
+      dmxIn.value = setResp.dmx_count || 0;
       const whitelist = setResp.sku_whitelist || [];
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
@@ -5602,6 +5617,22 @@
   // The server re-resolves segment counts on receipt (_resolve_seg_counts), which re-attaches
   // the strip to the output bus at its new width and re-arms it, so the next rendered frame is
   // already the new shape. No restart, no re-map.
+  async function applyDmxCount(input) {
+    let n = parseInt(input.value, 10);
+    if (!Number.isFinite(n)) n = 0;
+    n = Math.max(0, Math.min(parseInt(input.max, 10) || 73, n));
+    input.value = n;
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_count: n }),
+      });
+      input.classList.add('saved');
+      setTimeout(() => input.classList.remove('saved'), 600);
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
   async function applySegCount(input) {
     const max = parseInt(input.max, 10) || 120;
     let n = parseInt(input.value, 10);

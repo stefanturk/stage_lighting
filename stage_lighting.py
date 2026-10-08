@@ -22457,11 +22457,13 @@ class SceneEngine:
                 return      # cancelled mid-scan; this result belongs to nobody
             self._mapping_scanning = False
             self._mapping_lan_off_entries = govee_lan_off(discovered)
+            discovered = self._with_dmx(discovered)
             if not discovered:
                 print("[Map] No lights found for calibration.")
                 self._mapping_error = "no_lights"
                 return
             self._mapping_error = None
+            self._mapping_found_count = len(discovered)
             self._mapping_ips = discovered
             self._mapping_current = 0
             self._mapping_assignments = []
@@ -22577,6 +22579,11 @@ class SceneEngine:
                         # The strip drives itself below (chase); every OTHER device stays dim.
                         if i == disc_idx and is_strip:
                             continue
+                        if is_dmx(ip):
+                            # Wired: the one being placed is white, the rest fully dark (a DMX
+                            # fixture has no radio to keep awake, so no need for the dim floor).
+                            dmx_output().set_rgb(dmx_start(ip), *(_bw if i == disc_idx else (0, 0, 0)))
+                            continue
                         _sendto_safe(s, BRIGHT if i == disc_idx else DIM, ip, GoveeDriver.PORT, "mapping")
                 finally:
                     s.close()
@@ -22603,17 +22610,26 @@ class SceneEngine:
         self._mapping_thread = threading.Thread(target=_loop, daemon=True)
         self._mapping_thread.start()
 
+    def _with_dmx(self, discovered):
+        """The discovered Govee lights plus every configured DMX fixture (settings "dmx" count).
+        A wired fixture cannot be discovered — it never answers — so Map adds them by address."""
+        have = set(discovered)
+        return list(discovered) + [a for a in dmx_output().addresses() if a not in have]
+
     def _mapping_seed_queue(self):
         """Start the line of lights to place: every discovered light the operator hasn't already
-        ruled out. Lights on the rig's own network come first and bridged lights after, each group
-        in discovery order — the operator asked to place all the local ones before any bridge
-        ones. Called where placement begins (grid confirmed, or Remap's Place).
+        ruled out. Wired DMX fixtures come first (2026-10-07, "make DMX lights be first in the
+        mapping, before even the local wireless ones"), then lights on the rig's own network, then
+        bridged lights, each group in discovery order — the operator asked to place all the local
+        ones before any bridge ones. Called where placement begins (grid confirmed, or Remap's
+        Place).
 
         Only the line is reordered, never _mapping_ips: place_remap keys _mapping_dirs by index
         into it."""
         bridged = _bridged_set(self._mapping_ips)
         pending = [i for i in range(len(self._mapping_ips)) if i not in self._mapping_excluded_disc]
-        self._mapping_queue = sorted(pending, key=lambda i: self._mapping_ips[i] in bridged)
+        self._mapping_queue = sorted(pending, key=lambda i: (not is_dmx(self._mapping_ips[i]),
+                                                              self._mapping_ips[i] in bridged))
         self._mapping_history = []
         self._mapping_current = self._mapping_queue[0] if self._mapping_queue else len(self._mapping_ips)
         self._mapping_current_seg = 1
@@ -22899,7 +22915,10 @@ class SceneEngine:
         """SKU of the device currently being placed (empty when not mapping / out of range)."""
         if not self._mapping_active or self._mapping_current >= len(self._mapping_ips):
             return ""
-        return _last_scan_devices.get(self._mapping_ips[self._mapping_current], "")
+        ip = self._mapping_ips[self._mapping_current]
+        if is_dmx(ip):
+            return "DMX ch %d" % dmx_start(ip)
+        return _last_scan_devices.get(ip, "")
 
     def _mapping_excluded_ips(self):
         """IPs of devices marked "don't use this light" this session (_mapping_excluded_disc
@@ -22930,6 +22949,8 @@ class SceneEngine:
         of that type is recognized from now on. Clamped to [SEG_MIN, SEG_MAX]; 1 = a plain flood."""
         if not self._mapping_active or self._mapping_current >= len(self._mapping_ips):
             return
+        if is_dmx(self._mapping_ips[self._mapping_current]):
+            return      # a DMX fixture is one colour; there is nothing to count
         if value is not None:
             seg = int(value)
         else:
@@ -23333,9 +23354,11 @@ class SceneEngine:
                 return      # cancelled mid-scan; this result belongs to nobody
             self._mapping_scanning = False
             self._mapping_lan_off_entries = govee_lan_off(discovered)
+            discovered = self._with_dmx(discovered)
             if not discovered:
                 self._mapping_error = "no_lights"
                 return
+            self._mapping_found_count = len(discovered)
             self._mapping_ips = discovered
             self._mapping_current = 0
             self._mapping_assignments = []
@@ -24634,7 +24657,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # Physical rows (front/back/audience, per _rows()) flagged to stop
                             # receiving runtime updates — frozen at their last color, not remapped.
                             "disabled_rows": sorted(engine._disabled_rows),
-                            "row_count": len(engine._rows())})
+                            "row_count": len(engine._rows()),
+                            # Wired DMX fixtures Map adds to its line (DmxOutput).
+                            "dmx_count": dmx_output().count,
+                            "dmx_max": 512 // dmx_output().footprint})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
@@ -25076,6 +25102,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "direction": engine._mapping_dir,
                         "segments": engine._mapping_seg,
                         "sku": engine._mapping_current_sku(),
+                        "is_dmx": bool(engine._mapping_active
+                                       and engine._mapping_current < len(engine._mapping_ips)
+                                       and is_dmx(engine._mapping_ips[engine._mapping_current])),
                         "bridged": bool(engine._mapping_active and engine._mapping_queue
                                         and _bridged_set([engine._mapping_ips[engine._mapping_current]])),
                         # Per-segment ("Strip" unchecked) placement: the operator maps each segment
@@ -25385,6 +25414,20 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
+                if "dmx_count" in body:
+                    # How many wired DMX fixtures Map should offer (Devices panel). Addresses follow
+                    # from the footprint: 1, 1+fp, ... Rebuilding the output keeps it in step.
+                    def _merge_dmx(data):
+                        d = dict(data.get("dmx") or {})
+                        fp = max(1, int(d.get("footprint", DmxOutput.DEFAULTS["footprint"])))
+                        try:
+                            d["count"] = max(0, min(512 // fp, int(body["dmx_count"])))
+                        except (TypeError, ValueError):
+                            return
+                        data["dmx"] = d
+                    mutate_settings(_merge_dmx)
+                    if not engine._sim_devices:
+                        dmx_configure(load_settings().get("dmx"))
                 if "sku_segments" in body:
                     # Plug-and-play segment discovery: manual per-SKU count override (the offline
                     # path — read the count off the Govee app, type it once, learned for that SKU).

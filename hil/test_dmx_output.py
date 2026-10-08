@@ -12,6 +12,7 @@ GoveeDriver._send_ip into DmxOutput. On a simulated rig with 4 DMX fixtures and 
   4. Beat Light boosts them like a bulb.
   5. The sender thread actually pushes frames, and an animating scene moves them.
   6. No DMX address reaches a socket, a scan or a probe.
+  7. Map offers them first, lights the one being placed, and saves them in the map.
 
     python3 hil/test_dmx_output.py
 """
@@ -116,6 +117,39 @@ def main():
         # never be reported dead by the sweep, which is the point.
         check("a probe never reports a DMX fixture silent", not silent, (silent, asked))
         check("no DMX address reached a socket", not leaked, leaked[:3])
+
+        print("7. Map: DMX first, lit white one at a time, saved like any light")
+        eng.set_scene("off", instant=True, reason="test")
+        sl.dmx_configure({"backend": "null", "count": 3})
+        dmx = sl.dmx_output()
+        govee = ["10.99.0.1", "10.99.0.2"]
+        eng._mapping_old_map = list(eng.light_map)
+        eng._mapping_ips = eng._with_dmx(govee)
+        eng._mapping_excluded_disc = set()
+        eng._mapping_assignments, eng._mapping_assigned_positions = [], set()
+        eng._mapping_disabled_positions, eng._mapping_grid_size = set(), 5
+        eng._mapping_seed_queue()
+        line = [eng._mapping_ips[i] for i in eng._mapping_queue]
+        check("DMX fixtures lead the line", line[:3] == ["dmx:1", "dmx:8", "dmx:15"], line)
+        eng._mapping_active = True
+        eng._light_mapping_bulb(eng._mapping_queue[0])
+        time.sleep(0.8)
+        lit = [chans(dmx, a)[1:4] for a in ("dmx:1", "dmx:8", "dmx:15")]
+        check("the one being placed is white, the others dark",
+              min(lit[0]) > 100 and lit[1] == [0, 0, 0] and lit[2] == [0, 0, 0], lit)
+        check("labelled by channel", eng._mapping_current_sku() == "DMX ch 1",
+              eng._mapping_current_sku())
+        eng.set_mapping_segments(delta=3)
+        check("no segment count on a DMX light", eng._mapping_seg == 1, eng._mapping_seg)
+        for pos in range(5):
+            eng.assign_mapping_position(pos)
+        check("the live map has them in place", eng.light_map[:3] == ["dmx:1", "dmx:8", "dmx:15"],
+              eng.light_map)
+        time.sleep(1.0)                 # save_settings writes on a background thread
+        lm = sl.load_settings().get("light_map")
+        check("the saved map keeps the fixtures", lm and lm[:3] == ["dmx:1", "dmx:8", "dmx:15"], lm)
+        ids = sl.load_settings().get("device_id_map", {})
+        check("no serial is invented for them", all(k not in ids for k in ("0", "1", "2")), ids)
     finally:
         sw._sendto_safe = real_send
         sl.SETTINGS_PATH = real_path
