@@ -38,6 +38,8 @@ class _Eng:
     DARK_REST_MIN = sl.SceneEngine.DARK_REST_MIN
     _bri_apply = sl.SceneEngine._bri_apply
     _dark_rest_rgb = sl.SceneEngine._dark_rest_rgb
+    _rest_rgb = sl.SceneEngine._rest_rgb
+    STRIP_BLACK_GAP_SCENES = sl.SceneEngine.STRIP_BLACK_GAP_SCENES
     _bri_new_v_table = sl.SceneEngine._bri_new_v_table
 
     def __init__(self, scene="sparkle"):
@@ -122,7 +124,7 @@ def main():
                         # Stub the dark-rest substitution so this section tests ONLY the
                         # window arithmetic — the rest floor gets its own section below.
                         frozen = (7, 3, 1)
-                        eng._dark_rest_rgb = lambda _c, _m, _f=frozen: _f
+                        eng._dark_rest_rgb = lambda _c, _m, clamp=True, _f=frozen: _f
                         got = eng._bri_apply(r, g, b, on, strip=strip)
                         want = _reference(eng, r, g, b, on, strip)
                         n += 1

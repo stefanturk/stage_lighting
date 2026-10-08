@@ -41,6 +41,8 @@ class _Eng(object):
     DARK_REST_MIN = sl.SceneEngine.DARK_REST_MIN
     _bri_apply = sl.SceneEngine._bri_apply
     _dark_rest_rgb = sl.SceneEngine._dark_rest_rgb
+    _rest_rgb = sl.SceneEngine._rest_rgb
+    STRIP_BLACK_GAP_SCENES = sl.SceneEngine.STRIP_BLACK_GAP_SCENES
     _bri_new_v_table = sl.SceneEngine._bri_new_v_table
 
     def __init__(self, scene):

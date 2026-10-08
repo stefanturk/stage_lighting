@@ -58,6 +58,8 @@ class _SlotEng(object):
     _set_slot = sl.SceneEngine._set_slot
     _bri_apply = sl.SceneEngine._bri_apply
     _dark_rest_rgb = sl.SceneEngine._dark_rest_rgb
+    _rest_rgb = sl.SceneEngine._rest_rgb
+    STRIP_BLACK_GAP_SCENES = sl.SceneEngine.STRIP_BLACK_GAP_SCENES
     _bri_new_v_table = sl.SceneEngine._bri_new_v_table
     _highlight_color = sl.SceneEngine._highlight_color
     _highlight_blend = sl.SceneEngine._highlight_blend

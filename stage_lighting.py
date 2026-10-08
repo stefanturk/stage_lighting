@@ -9307,6 +9307,12 @@ class SceneEngine:
     # comets are the same plain rest as Sparkle's.
     DESC_DARK_REST_SCENES = frozenset({"sparkle", "fireworks"})
     DARK_REST_MIN = 0.03
+    # ...except on STRIPS in these (2026-10-07: "there is a background color (ie off segments are
+    # not actually off) ... I wanted them to have some real darkness"). A strip's unlit segment
+    # is true black again here; bulbs keep resting at their floor, and Pulse keeps its rest
+    # glow. Beat Light is unaffected: these are all PULSE_HERO_SCENES, whose rest pixels the
+    # flash skips anyway, so DARK_REST_MIN's "stay above the flash cutoff" reason doesn't apply.
+    STRIP_BLACK_GAP_SCENES = frozenset({"sparkle", "chase", "fireworks"})
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
     LOCATION_REST_MIN = 0.10
@@ -13852,7 +13858,7 @@ class SceneEngine:
             if ct is None:
                 return None
             return sw._comet_rgb(rec[1], rec[2], ct, tbl[1], self.live_color,
-                                 self._dark_rest_rgb(tbl[2], tbl[3]),
+                                 self._rest_rgb(tbl[2], tbl[3], True),
                                  time.monotonic() if now is None else now,
                                  self._desc_comet_period)
         if rec == "rest":
@@ -13860,7 +13866,7 @@ class SceneEngine:
             # but it must still be answered here, or the UI falls back to _strip_buf and shows
             # whatever colour the segment had before it went dark, frozen, for as long as it
             # stays dark. tbl is (key, table, ceiling, eff_min).
-            return self._dark_rest_rgb(tbl[2], tbl[3])
+            return self._rest_rgb(tbl[2], tbl[3], True)
         r, g, b, t0, tau, peak = rec
         frac = sw._saw_frac(t0, tau, time.monotonic() if now is None else now)
         er, eg, eb = sw._env_rgb(r, g, b, frac, peak)
@@ -14033,7 +14039,9 @@ class SceneEngine:
         if bus is None:
             return
         live = self.live_color
-        key = (self.bri_min_strip, self.bri_max_strip, live)
+        # The scene is in the key because the strip rest colour depends on it (_rest_rgb).
+        key = (self.bri_min_strip, self.bri_max_strip, live,
+               self.current in self.STRIP_BLACK_GAP_SCENES)
         if key == self._desc_bri_key:
             return
         tbl, ceiling, eff_min = self._bri_new_v_table(True)
@@ -14041,7 +14049,7 @@ class SceneEngine:
         # a function of exactly the same two things as the table — the thumbs and live_color —
         # so the key above already covers it, and publishing it here rather than letting the
         # worker re-derive it keeps _dark_rest_rgb's clamp in one place.
-        bus.set_bri_table(tbl, ceiling, live, self._dark_rest_rgb(ceiling, eff_min))
+        bus.set_bri_table(tbl, ceiling, live, self._rest_rgb(ceiling, eff_min, True))
         self._desc_bri_key = key
 
     def _cell(self, i):
@@ -17866,7 +17874,7 @@ class SceneEngine:
         # dead rather than deliberate, so a completely-dark cell rests at the min floor instead.
         if not on:
             if self.current in self.DARK_REST_SCENES:
-                br, bg, bb = self._dark_rest_rgb(eff_max_ceiling, eff_min)
+                br, bg, bb = self._rest_rgb(eff_max_ceiling, eff_min, strip)
                 return br, bg, bb, bool(br or bg or bb), self.current in self.PULSE_HERO_SCENES
             return 0, 0, 0, False, False
         # Strips author 0..1 directly (no BRI_REF_MIN crush, floor at STRIP_REF_MIN lifted
@@ -17876,7 +17884,7 @@ class SceneEngine:
         new_v = _tbl[m]
         if new_v < 0.0:
             if self.current in self.DARK_REST_SCENES:
-                br, bg, bb = self._dark_rest_rgb(eff_max_ceiling, eff_min)
+                br, bg, bb = self._rest_rgb(eff_max_ceiling, eff_min, strip)
                 return br, bg, bb, bool(br or bg or bb), self.current in self.PULSE_HERO_SCENES
             return 0, 0, 0, False, False        # min pulled to 0 → genuine off stays off
         chroma = m - min(r, g, b)
@@ -17889,7 +17897,15 @@ class SceneEngine:
         scale = (new_v * 255.0) / m
         return int(r * scale), int(g * scale), int(b * scale), True, False
 
-    def _dark_rest_rgb(self, eff_max_ceiling, eff_min):
+    def _rest_rgb(self, eff_max_ceiling, eff_min, strip):
+        """What an unlit pixel shows in DARK_REST_SCENES: _dark_rest_rgb, except on a strip in
+        STRIP_BLACK_GAP_SCENES, where it is true black at Min 0 and the Min thumb lifts it from
+        there (its share of eff_min above STRIP_REF_MIN), with no DARK_REST_MIN clamp."""
+        if strip and self.current in self.STRIP_BLACK_GAP_SCENES:
+            return self._dark_rest_rgb(eff_max_ceiling, eff_min - self.STRIP_REF_MIN, clamp=False)
+        return self._dark_rest_rgb(eff_max_ceiling, eff_min)
+
+    def _dark_rest_rgb(self, eff_max_ceiling, eff_min, clamp=True):
         """The dim ambient level a completely-dark segment shows instead of true black, in
         DARK_REST_SCENES (see _bri_apply). Static — it does NOT animate. Uses live_color's hue
         so the glow matches whatever the stage is actually showing.
@@ -17912,11 +17928,13 @@ class SceneEngine:
         # short anyway so a colour change still lands within a frame.
         bucket = int(time.time() * 50.0)
         hit = self._breathe_cache
-        if hit is not None and hit[0] == bucket and hit[1] == (eff_max_ceiling, eff_min):
+        ck = (eff_max_ceiling, eff_min, clamp)
+        if hit is not None and hit[0] == bucket and hit[1] == ck:
             return hit[2]
-        level = min(eff_max_ceiling, max(eff_min, eff_max_ceiling * self.DARK_REST_MIN))
+        floor = eff_max_ceiling * self.DARK_REST_MIN if clamp else 0.0
+        level = min(eff_max_ceiling, max(eff_min, floor))
         if level <= 0.001:
-            self._breathe_cache = (bucket, (eff_max_ceiling, eff_min), (0, 0, 0))
+            self._breathe_cache = (bucket, ck, (0, 0, 0))
             return 0, 0, 0
         r, g, b = self.live_color
         m = max(r, g, b)
@@ -17925,7 +17943,7 @@ class SceneEngine:
             m = 255
         scale = (level * 255.0) / m
         out = (int(r * scale), int(g * scale), int(b * scale))
-        self._breathe_cache = (bucket, (eff_max_ceiling, eff_min), out)
+        self._breathe_cache = (bucket, ck, out)
         return out
 
     def set_brightness(self, bmin, bmax, kind="strip"):
