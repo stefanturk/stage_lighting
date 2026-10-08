@@ -1786,6 +1786,23 @@
       -webkit-tap-highlight-color: transparent;
     }
     .map-light-controls button:active { background: #1f2e40; }
+    .seg-stepper { display: flex; align-items: center; gap: 6px; }
+    .seg-stepper.hidden { display: none; }
+    .seg-stepper button { padding: 12px 16px; }
+    .seg-stepper input {
+      width: 64px;
+      padding: 11px 4px;
+      border-radius: 10px;
+      border: 1px solid #2a4a6a;
+      background: #0e151d;
+      color: #e8f0f8;
+      font-size: 17px;
+      font-weight: 700;
+      text-align: center;
+      -moz-appearance: textfield;
+    }
+    .seg-stepper input::-webkit-outer-spin-button,
+    .seg-stepper input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
     /* ── Mapping footer toolbar ── */
     .mapping-footer {
       position: absolute;
@@ -2302,6 +2319,16 @@
     <div id="mapping-light-controls" class="map-light-controls hidden">
       <button type="button" onclick="mappingRetry()">Retry</button>
       <button type="button" id="strip-controls" class="hidden" onclick="mappingFlip()">Flip ⇄</button>
+      <!-- Segment count for the lit strip (2026-10-07). The strip shows green at segment 1 and red
+           at the last one: bump until red sits on the last LED. One too many and the strip stops
+           answering, so step back one. Arrow keys Up/Down do the same (Shift = 5). -->
+      <span id="seg-controls" class="seg-stepper hidden">
+        <button type="button" onclick="mappingSegBump(-1)" aria-label="One fewer segment">−</button>
+        <input id="seg-count" type="number" inputmode="numeric" min="1" max="120"
+               aria-label="Segments" onchange="mappingSegSet(this.value)"
+               onkeydown="if (event.key === 'Enter') this.blur()">
+        <button type="button" onclick="mappingSegBump(1)" aria-label="One more segment">+</button>
+      </span>
       <button type="button" id="mapping-later-btn" onclick="mappingLater()">Later ↻</button>
       <button type="button" onclick="mappingSkip()">Leave it out</button>
     </div>
@@ -5142,6 +5169,12 @@
       mapping.awaiting_depopulate || !(mapping.left > 0));
     const stripCtl = document.getElementById('strip-controls');
     stripCtl.classList.toggle('hidden', mapping.awaiting_depopulate || !(mapping.is_strip && !mapping.per_segment));
+    // The stepper shows for any light still being placed, not only strips: a strip whose type is
+    // not known yet is driven as 1 segment (a plain bulb), and + is how it becomes a strip.
+    const segCtl = document.getElementById('seg-controls');
+    segCtl.classList.toggle('hidden', mapping.awaiting_depopulate || mapping.per_segment || !(mapping.left > 0));
+    const segIn = document.getElementById('seg-count');
+    if (document.activeElement !== segIn && mapping.segments) segIn.value = mapping.segments;
     // Instruction: per-segment placement walks the segments one at a time; "don't use this light"
     // swaps to picking which cell should stay empty instead of assigning the current device.
     ensureSkuNames();
@@ -5157,6 +5190,8 @@
       ? 'Tap the position you want to leave empty'
       : mapping.per_segment
       ? `Tap where segment ${mapping.seg_index} of ${mapping.segments} is${skuNote}`
+      : mapping.is_strip
+      ? `Tap where this light is on the stage${skuNote}  ·  green = start, red = end`
       : `Tap where this light is on the stage${skuNote}`;
 
     const { current, total, assigned_positions } = mapping;
@@ -5366,10 +5401,47 @@
     }).catch(() => {});
   }
 
-  // Reverse the strip's traveling-light direction (which physical end is segment 1).
+  // Reverse which physical end is segment 1 (the green end).
   function mappingFlip() {
     fetch('/mapping/flip', { method: 'POST' }).catch(() => {});
   }
+
+  // Segment count for the light being placed. The server clamps, saves it for this light type and
+  // re-arms the strip; the number shown comes back from /state.
+  function _mappingSegPost(body) {
+    fetch('/mapping/segments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then(r => r.json()).then(j => {
+      const el = document.getElementById('seg-count');
+      if (j && j.segments && document.activeElement !== el) el.value = j.segments;
+    }).catch(() => {});
+  }
+  function mappingSegBump(delta) {
+    const el = document.getElementById('seg-count');
+    const n = parseInt(el.value, 10);
+    if (n > 0) el.value = Math.max(1, Math.min(120, n + delta));   // show it now, not a poll later
+    _mappingSegPost({ delta });
+  }
+  function mappingSegSet(v) {
+    const n = parseInt(v, 10);
+    if (n > 0) _mappingSegPost({ value: n });
+    document.getElementById('seg-count').blur();
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    const ctl = document.getElementById('seg-controls');
+    if (!ctl || ctl.classList.contains('hidden') || !ctl.offsetParent) return;   // not mapping
+    if (e.target && e.target.id === 'seg-count') {
+      // Typing in the box: let Enter commit it; the arrows still bump immediately.
+      e.target.blur();
+    } else if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) {
+      return;
+    }
+    e.preventDefault();
+    mappingSegBump((e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 5 : 1));
+  });
 
   function mappingScanDone() {
     // Stops the search and keeps what it found; the server ends within one 1.5s round.

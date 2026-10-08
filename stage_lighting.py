@@ -8927,6 +8927,8 @@ SKU_SEGMENTS = {
 # indication why. Kept <= strip_worker.STRIP_MAX_SEGS (128), which is the hard shared-memory
 # ceiling — a count above that would index off the end of the bus.
 SEG_MIN, SEG_MAX = 1, 120
+# Mapping's strip picture (see SceneEngine._light_mapping_bulb): segment 1, segment N, the rest.
+MAP_SEG_START, MAP_SEG_END, MAP_SEG_MID = (0, 255, 0), (255, 0, 0), (14, 14, 14)
 
 def device_segments(sku):
     """Resolve a SKU's addressable-segment count. >1 ⇒ multi-zone device that extends the
@@ -22333,10 +22335,12 @@ class SceneEngine:
 
     def _light_mapping_bulb(self, disc_idx):
         """Continuous loop: active light = bright white, all others = near-black. If the active
-        device is a strip/multi-zone device (segment count > 1), it instead shows a slow
-        TRAVELING LIGHT — a bright dot running segment 1 → N in the current direction — so the
-        operator can see which physical end is segment 1 (flip to match) and how far it extends
-        (bump the segment count until the dot reaches the real end)."""
+        device is a strip/multi-zone device (segment count > 1), it instead shows segment 1 GREEN
+        and segment N RED with the rest faintly lit, so ONE glance answers both questions: which
+        physical end is segment 1 (Flip to match) and whether the count is right (bump it until
+        red sits on the last LED; one too many and the strip stops answering, so step back).
+        Was a travelling comet until 2026-10-07 ("I want to see and edit the number of segments"
+        while mapping): a comet makes you wait a whole lap to see where the end is."""
         self._stop_mapping_loop()
         ips = list(self._mapping_ips)
         if disc_idx >= len(ips):
@@ -22408,12 +22412,7 @@ class SceneEngine:
                 if i != disc_idx and ip in armed_strips:
                     self._strips_razer_exit(ip)
 
-        TRAIL_S = 0.45   # hold each segment fully ON this long after the head passes (time-based, so
-                         # the comet stays bright at any chase speed — physical LEDs need ~0.5s to ramp)
-
         def _loop():
-            pos = 0
-            last_hit = []   # per-segment monotonic time the head last lit it (None = never)
             while not self._mapping_stop.is_set():
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
@@ -22432,22 +22431,16 @@ class SceneEngine:
                     cols[k] = self._identify_white(255)
                     self.strips.frame(active_ip, cols, force=True)
                 elif is_strip:
-                    seg = max(1, self._mapping_seg)
-                    if len(last_hit) != seg:
-                        last_hit = [None] * seg
-                    # The dot runs along the physical segments; flip (_mapping_dir<0) reverses the
-                    # travel so the operator can match it to how the strip is physically laid out.
+                    # Static start/end picture (see the docstring). Flip (_mapping_dir<0) swaps
+                    # which physical end is green. The middle is faint rather than black so a
+                    # strip that is still listening is visibly on end to end, and a count that is
+                    # too high reads as the whole strip going dark, not just the red dot.
                     # The on-screen arrow follows the saved flip (_strip_run_dir), not this preview.
-                    order = list(range(seg)) if self._mapping_dir > 0 else list(range(seg - 1, -1, -1))
-                    now = time.monotonic()
-                    last_hit[order[pos % seg]] = now
-                    # A segment is full-bright (255) while inside its trail window, else the (2,2,2)
-                    # floor — so at speed the head + a couple of trailing segs glow, a clean comet.
-                    _cw = self._identify_white(255)
-                    cols = [(_cw if (t is not None and now - t < TRAIL_S) else (2, 2, 2))
-                            for t in last_hit]
+                    seg = max(2, self._mapping_seg)
+                    cols = [MAP_SEG_MID] * seg
+                    first, last = (0, seg - 1) if self._mapping_dir > 0 else (seg - 1, 0)
+                    cols[first], cols[last] = MAP_SEG_START, MAP_SEG_END
                     self.strips.frame(active_ip, cols, force=True)
-                    pos += 1
                 self._mapping_stop.wait(0.167 if is_strip else 0.6)
 
         self._mapping_thread = threading.Thread(target=_loop, daemon=True)
@@ -22785,8 +22778,18 @@ class SceneEngine:
         else:
             seg = self._mapping_seg + int(delta or 0)
         seg = max(SEG_MIN, min(SEG_MAX, seg))
+        changed = seg != self._mapping_seg
         self._mapping_segs[self._mapping_current] = seg
-        sku = _last_scan_devices.get(self._mapping_ips[self._mapping_current], "")
+        ip = self._mapping_ips[self._mapping_current]
+        if changed and ip:
+            # The razer activation fixes the strip's cell count, and a frame of a different length
+            # can leave it frozen on the old picture — the same reason _resolve_seg_counts re-arms
+            # on a count change. Without this, overshooting by one froze the strip and stepping
+            # back down could not wake it. Costs one blink per bump. The identify loop drives
+            # through self.strips in-process (workers skip it via _strip_mapping_suppress), so
+            # that is the one to re-arm; _stop_mapping_loop re-arms the workers afterwards.
+            self.strips.rearm(ip)
+        sku = _last_scan_devices.get(ip, "")
         if sku:
             merged = dict(load_settings().get("sku_segments", {}))
             merged[sku] = seg
