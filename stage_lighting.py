@@ -18852,7 +18852,10 @@ class SceneEngine:
         sched, _ = self._flyby_slots(bulb_devs, base_step_beats)
         beat_s = self.tap.beat_seconds
         for dev in strip_devs:
-            slots = self._cell_slots(dev)
+            # Inner end first, so every strip wipes outward from the middle of the stage
+            # (2026-10-07: both strips wiped the same way, left-to-right or right-to-left).
+            # _cell_slots is in left-to-right build order; _slot_seg_pos counts from the inner end.
+            slots = sorted(self._cell_slots(dev), key=lambda s_: self._slot_seg_pos.get(s_, 0))
             strip_t = self._entry_strip_wipe_s(beat_s)
             for j, slot in enumerate(slots):
                 sched.append((strip_t * j / len(slots), slot))
