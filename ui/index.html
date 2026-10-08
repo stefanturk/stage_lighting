@@ -2285,7 +2285,6 @@
     <div class="mapping-progress" id="remap-progress"></div>
     <div class="mapping-footer">
       <button id="remap-place-btn" class="map-footer-btn" onclick="remapPlace()">Place</button>
-      <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
       <button class="map-footer-btn" onclick="openSignalModal()">SNR</button>
       <button class="map-footer-btn map-footer-cancel" onclick="remapCancel()">Cancel</button>
     </div>
@@ -2355,7 +2354,6 @@
            wait. Hidden once the identify chase has started: the server refuses to cut into a Map
            that is already placing lights, and a button that does nothing is worse than no button. -->
       <button id="mapping-remap-btn" class="map-footer-btn" onclick="openRemap()">Remap</button>
-      <button class="map-footer-btn" onclick="openDeviceFilter()">Devices</button>
       <!-- Moved here from the main screen's view-row 2026-09 — only needed while mapping/checking
            reception, no reason to spend main-screen space on it permanently. -->
       <button id="signals-btn" class="map-footer-btn" onclick="openSignalModal()">SNR</button>
@@ -2555,15 +2553,17 @@
 
     <!-- Admin's buttons, pinned to the bottom edge of the screen like Map's toolbar. -->
     <div class="admin-footer">
-    <!-- Views: Health / Map / Audio / Favorites — each opens a different view, same size -->
+    <!-- Views: Map / Devices / Health / Favorites / Audio — each opens a different view -->
     <div class="view-row">
-      <!-- Order is the owner's, set 2026-09-19: the two you reach for mid-set (Health, Favorites)
-           lead, and the two you open between songs (Map, Audio) trail. .view-row is flex with
-           .map-btn{flex:1}, so the four just split the row. -->
+      <!-- Order is the owner's, set 2026-10-07: Map leads, then Devices (moved here out of Map's
+           toolbar, so DMX count and segment counts don't need a Map running), then the rest.
+           .view-row is flex with .map-btn{flex:1}, so the buttons just split the row. -->
+      <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
+      <button class="map-btn" id="devices-btn" onclick="openDeviceFilter()"
+              title="Device types, strip segment counts and wired DMX lights">Devices</button>
       <button class="map-btn" id="health-btn" onclick="openHealth()"
               title="Session performance: what broke, when, and what you were doing">Health</button>
       <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which dark/normal/crazy scenes Auto Scene is allowed to use">Favorites</button>
-      <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
               title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
     </div>
