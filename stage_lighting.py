@@ -21934,10 +21934,39 @@ class SceneEngine:
         # Block leaders only — a block is one unit of change, so the whole strip is not
         # recoloured 42 times per pass. n_live therefore counts BLOCKS, which is what keeps
         # _density's per-tick count and the decay time tau paced by what the eye actually sees.
-        order = [s for s in (self._live_slot_list() or list(range(n)))
-                 if lead.get(s, s) == s]
-        random.shuffle(order)
-        n_live = len(order)
+        live = [s for s in (self._live_slot_list() or list(range(n)))
+                if lead.get(s, s) == s]
+        n_live = len(live)
+        # Strips do NOT take part in the shuffle (user request 2026-10-07): their blocks bloom
+        # outward from the stage centre, skipping every other one and coming back for it —
+        # inner block 1 on every strip at once, then 3, 5, 7, then 2, 4, 6 — "so it doesn't
+        # look like as steady of an animation, still almost feels barely random". Blocks are
+        # ranked by their innermost segment (_slot_seg_pos is 0 at a rope's stage-centre end),
+        # so the two ropes facing out from the middle change as mirror pairs. Each rank is one
+        # GROUP that _paint lands on the same tick; the groups are spread evenly through each
+        # pass between the shuffled bulbs, so the bloom keeps a steady pace.
+        live_set = set(live)
+        ranked = {}
+        for dev in self._comet_strip_indices:
+            heads = [s for s in self._dev_slot_list(dev) if lead.get(s, s) == s and s in live_set]
+            heads.sort(key=lambda h_: min(self._slot_seg_pos.get(m, 0)
+                                          for m in members.get(h_, (h_,))))
+            for k, h_ in enumerate(heads):
+                ranked.setdefault(k, []).append(h_)
+        ranks = sorted(ranked)
+        strip_groups = [ranked[k] for k in ranks[0::2] + ranks[1::2]]
+        in_strip = set(s for grp in strip_groups for s in grp)
+        loose = [s for s in live if s not in in_strip]
+
+        def _new_order():
+            random.shuffle(loose)
+            out = [[s] for s in loose]
+            total = len(out) + len(strip_groups)
+            for gi, grp in enumerate(strip_groups):
+                out.insert(int(gi * total / len(strip_groups)), grp)
+            return out
+
+        order = _new_order()
         h0, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         variation = 0.1 + self.drift_amount * 0.4
         now = time.time()
@@ -21969,9 +21998,10 @@ class SceneEngine:
         # (_instant) still snaps the whole stage on at once, no rollout.
         pos = 0
         if self._instant:
-            for i in order:
-                _paint(i, _hue_for(i, h0), now)
-            pos = n_live
+            for grp in order:
+                for i in grp:
+                    _paint(i, _hue_for(i, h0), now)
+            pos = len(order)
 
         # Density: change several slots per beat-quantized tick on a big stage — sized on the
         # LIVE slot count, so empty cells don't inflate how many changes a tick claims to make.
@@ -21991,7 +22021,7 @@ class SceneEngine:
         # entry, matching the pace _rollout_step_beats() now also uses for this scene's generic
         # reveal gate — then the very first reshuffle/wrap (the whole stage has now been hit
         # once) hands off to the actual selected speed for ongoing motion.
-        filling = not self._instant and pos < n_live
+        filling = not self._instant and pos < len(order)
         while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
@@ -22014,18 +22044,21 @@ class SceneEngine:
                             and time.monotonic() < self._outgoing_deadline)
                 changed = 0
                 scanned = 0
-                while changed < per_tick and scanned < n_live:
-                    if pos >= n_live:        # whole stage hit once → reshuffle and start over
-                        random.shuffle(order)
+                while changed < per_tick and scanned < len(order):
+                    if pos >= len(order):    # whole stage hit once → reshuffle and start over
+                        order = _new_order()
                         pos = 0
                         filling = False
-                    target = order[pos]
+                    grp = order[pos]
                     pos += 1
                     scanned += 1
-                    if outgoing and target in self._reveal_claimed:
-                        continue
-                    _paint(target, _hue_for(target, h), now)
-                    changed += 1
+                    # A strip group is several blocks landing together; each counts against
+                    # per_tick so the pass still takes n_live changes, as before.
+                    for target in grp:
+                        if outgoing and target in self._reveal_claimed:
+                            continue
+                        _paint(target, _hue_for(target, h), now)
+                        changed += 1
             # Each slot decays from its last recolor toward the floor over the time it takes the
             # shuffle to come back around to it (~n/per_tick ticks) — "fade until replaced". 2x'd
             # so a slot lingers well past its next scheduled recolor instead of hitting true black
