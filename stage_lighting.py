@@ -11147,6 +11147,7 @@ class SceneEngine:
         'until': t_mono}."""
         order = self._gateable_slots()
         n = len(order)
+        strips = {}         # dev -> its continuous-strip segment slots (bloom/converge only)
         if kind == "dissolve":
             random.shuffle(order)
         else:
@@ -11166,16 +11167,48 @@ class SceneEngine:
                 min_x, max_x = min(p[0] for p in dev_pts), max(p[0] for p in dev_pts)
                 min_y, max_y = min(p[1] for p in dev_pts), max(p[1] for p in dev_pts)
             cx, cy = (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
+
+            def dist(s):
+                x, y = self._cell_slot(s)
+                return math.hypot(x - cx, y - cy)
+            # Continuous strips leave the bloom and all start at t=0, each wiping down its own
+            # line from the end nearer the centre -- the way Checkers enters (2026-10-08: "strips
+            # should all start their animation at the same time"). Sorted into the bloom with the
+            # bulbs, an outer strip's first segment waited for every inner one to light. A
+            # per-segment ("Strip" unchecked) cell is a stage point of its own and stays in.
+            per_seg = set(self._per_seg_cell_slot.values())
+            for s in order:
+                dev, seg = self._slots[s] if self._slots else (s, 0)
+                if seg != 0 and s not in per_seg:
+                    strips.setdefault(dev, []).append(s)
+            if strips:
+                strip_slots = {s for segs in strips.values() for s in segs}
+                order = [s for s in order if s not in strip_slots]
+                n = len(order)
             if kind == "bloom":     # center-out, Euclidean (the fireworks blast shape)
-                order.sort(key=lambda s: math.hypot(self._cell_slot(s)[0] - cx,
-                                                    self._cell_slot(s)[1] - cy))
+                order.sort(key=dist)
             else:                   # converge: from the SIDES in — x-distance, farthest first
                 order.sort(key=lambda s: -abs(self._cell_slot(s)[0] - cx))
-        step_beats, k = self._cascade_plan(n, self._rollout_step_beats())
-        step_t = max(0.03, step_beats * self.tap.beat_seconds)
         t0 = time.monotonic()
-        reveal = {slot: t0 + (i // k) * step_t for i, slot in enumerate(order)}
-        return {"reveal": reveal, "until": t0 + (((n - 1) // k) + 1) * step_t}
+        reveal, until = {}, t0
+        if n:
+            step_beats, k = self._cascade_plan(n, self._rollout_step_beats())
+            step_t = max(0.03, step_beats * self.tap.beat_seconds)
+            reveal = {slot: t0 + (i // k) * step_t for i, slot in enumerate(order)}
+            until = t0 + (((n - 1) // k) + 1) * step_t
+        if strips:
+            wipe_s = self._entry_strip_wipe_s(self.tap.beat_seconds)
+            for segs in strips.values():
+                segs.sort(key=lambda s: self._slots[s][1])
+                if kind == "bloom" and dist(segs[-1]) < dist(segs[0]):
+                    segs.reverse()
+                elif kind != "bloom" and (abs(self._cell_slot(segs[-1])[0] - cx)
+                                          > abs(self._cell_slot(segs[0])[0] - cx)):
+                    segs.reverse()      # converge: start at the end farther from the centre
+                for j, s in enumerate(segs):
+                    reveal[s] = t0 + wipe_s * j / len(segs)
+            until = max(until, t0 + wipe_s)
+        return {"reveal": reveal, "until": until}
 
     def _cascade(self, ordered, r, g, b, base_step_beats):
         """Reveal `ordered` bulbs as a beat-synced entry cascade in a single uniform color, scaled
