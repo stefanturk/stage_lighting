@@ -10046,7 +10046,6 @@ class SceneEngine:
         self._reveal_claimed = set()    # slots the incoming scene has claimed this switch
         self._reveal_claimed_at = {}    # slot -> monotonic time of claim, for the blend window
         self._outgoing_live_color = (180, 0, 255)   # outgoing scene's frozen live_color/drift_amount
-        self._ride_color = None             # (scene, r, g, b, is_white): a colour riding a /scene tap
         self._outgoing_drift_amount = 0.5           # (see the live_color/drift_amount properties)
         self._strip_seg_outgoing = set()   # (ip, seg) still owned by the outgoing generation —
                                             # exempt from the entry-fade slew, see _slew_toward
@@ -10171,6 +10170,7 @@ class SceneEngine:
         self.beat_latency = 0.10
         self.pending_scene = None
         self.pending_reason = "?"   # provenance tag carried to the beat-synced switch
+        self.pending_color = None   # a colour riding that switch (see _set_scene_locked's `color`)
         self._switch_timer = None
         # An async scene-switch worker (queue + background thread) used to live here, added
         # because a switch's cost (~0.3-0.5s: thread joins, entry setup, first sends) ran INSIDE
@@ -10723,7 +10723,7 @@ class SceneEngine:
         self._pulse_thread = threading.Thread(target=self._beat_pulse_loop, daemon=True)
         self._pulse_thread.start()
 
-    def _update_staged_color(self, r, g, b, is_white=False):
+    def _update_staged_color(self, r, g, b, is_white=False, flow=True):
         # A return-glide (drift→0) is the only drift thread that should be cancelled by a color
         # change — normal drift (>0) re-centers on the new color below without restarting.
         if self._gliding:
@@ -10735,14 +10735,15 @@ class SceneEngine:
         # used to last a whole breath, it made the second tap look like the only one that worked.
         self._prev_live = self._live_color_eased()
         self._color_changed_at = time.time()
-        self._color_dirty = True   # let the running scene flow the new color in via its sequence
+        if flow:
+            self._color_dirty = True   # let the running scene flow the new color in via its sequence
         self.staged_color = (int(r), int(g), int(b))
         self._drift_anchor_h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
         self.live_color = self.staged_color
         # White is the one swatch that isn't a fixed RGB — it tracks the white_warmth knob live.
         # See _brightness_ease_loop, which re-stages _warm_white() every tick while this is set.
         self._live_color_is_white = is_white
-        if self.current in self.GATE_WASH_SCENES and self._n_slots() > 1:
+        if flow and self.current in self.GATE_WASH_SCENES and self._n_slots() > 1:
             gate = self._build_entry_gate(self.SCENE_ENTRY[self.current])
             self._start_color_wash(gate["reveal"], gate["until"], self._prev_live)
 
@@ -16386,11 +16387,11 @@ class SceneEngine:
             next_tick = time.monotonic() + 0.2
             time.sleep(0.2)
 
-    def set_scene(self, name, instant=False, reason="?"):
+    def set_scene(self, name, instant=False, reason="?", color=None):
         t_req = time.monotonic()
         with self._scene_lock:
             t_lock = time.monotonic()
-            self._set_scene_locked(name, instant=instant, reason=reason)
+            self._set_scene_locked(name, instant=instant, reason=reason, color=color)
             t_done = time.monotonic()
         # Ring-only switch timing forensics: how long a button press actually spends waiting
         # for the scene lock vs inside the switch itself (joins, entry setup, first sends).
@@ -16409,7 +16410,7 @@ class SceneEngine:
         if total_ms > 150:
             _tm_event("SCENE-SLOW", f"{name} took {total_ms:.0f}ms ({reason})", sev=1, gap=0)
 
-    def _set_scene_locked(self, name, instant=False, reason="?"):
+    def _set_scene_locked(self, name, instant=False, reason="?", color=None):
         t_switch0 = time.monotonic()
         self._switch_stop_ms = 0.0
         # Refuse rather than freeze. Every caller funnels through here, so this catches an HTTP
@@ -16494,15 +16495,6 @@ class SceneEngine:
             self._handoff_gen = self._gen + 1   # the incoming gen _start() is about to create
         else:
             self._kill()
-        # A colour that rode in on this scene tap (/scene/<name>?r=&g=&b=, see the handler) is
-        # staged only now, after the old scene's colour was frozen above: the colour was meant
-        # for the NEW scene, so the old one finishes its rollout in its own colour without ever
-        # rendering a frame of the new one (2026-10-08: "Scene 1 with Color 1 is unaffected ...
-        # until the bloom overcomes it with scene 2 with color 2"). The wash/flow-in this would
-        # start on the old scene is cleared a few lines down with the rest of its colour state.
-        ride, self._ride_color = self._ride_color, None
-        if ride is not None and ride[0] == name:
-            self._update_staged_color(*ride[1:4], is_white=ride[4])
         # Phase stamp for SCENE-T: how much of a switch is spent STOPPING the old scene (a
         # thread join, i.e. waiting to be scheduled) versus building the new one. On the rig a
         # switch costs 32-490ms while the identical code costs 0-2ms in the simulator, so the
@@ -16689,6 +16681,20 @@ class SceneEngine:
         # phase_origin is intentionally left untouched here — it's the tap-tempo beat
         # clock, not a property of the scene. Resetting it on every switch used to
         # decouple the show from the tapped groove each time you changed scenes.
+        # A colour that rode in on this scene tap (/scene/<name>?r=&g=&b=, see the handler) is
+        # meant for the NEW scene only: the old one finishes its rollout in its own colour without
+        # ever rendering a frame of the new one (2026-10-08: "Scene 1 with Color 1 is unaffected
+        # ... until the bloom overcomes it with scene 2 with color 2"). Staged HERE, not earlier:
+        # until _outgoing_deadline is set just above, the old thread is still fully current
+        # (_gen has not moved yet) and _outgoing_active() is False, so it reads the shared
+        # live_color -- and the stop/join between the top of this method and here is 30-500ms
+        # on the Pi. Staging it at the top painted the old scene in the new colour for that long
+        # (Aurora -> Mirror, and Checkers on a flip). flow=False: no flow-in or wash, which would
+        # only target the old scene; the switch below resets that state anyway.
+        # `color` is (r, g, b, is_white), carried by the call rather than a shared slot, so no
+        # other switch in between (Auto Dim, Auto Scene) can take it or drop it.
+        if color is not None:
+            self._update_staged_color(*color[:3], is_white=color[3], flow=False)
         self._color_dirty = False   # don't let a pending flow-in leak into the new scene
         self._color_wash = None     # ...nor a colour wash the old scene was running
         self._active_indices = []   # cleared until a location thread publishes its zone
@@ -17262,7 +17268,7 @@ class SceneEngine:
         elif name == "strobe":
             self._start(self._strobe_loop)
 
-    def request_scene(self, name, instant=False, visual_instant=None, reason="?"):
+    def request_scene(self, name, instant=False, visual_instant=None, reason="?", color=None):
         # ANY manual pick (not just Pulse/Off) buys a grace window against Auto Dim — holding
         # off both its own undim (see the Pulse/Off case in _exit_pulse_fallback) AND, via the
         # same timestamp, its ENTRY into Pulse in the first place (see _beat_pulse_loop's
@@ -17282,12 +17288,13 @@ class SceneEngine:
         if visual_instant is None:
             visual_instant = instant
         if instant or not self.beat_sync:
-            self.set_scene(name, instant=visual_instant, reason=reason)
+            self.set_scene(name, instant=visual_instant, reason=reason, color=color)
             return
         if self._switch_timer:
             self._switch_timer.cancel()
         self.pending_scene = name
         self.pending_reason = reason
+        self.pending_color = color
         measure_s = self.tap.beat_seconds * 4
         elapsed = time.time() - self.phase_origin
         wait = measure_s - (elapsed % measure_s)
@@ -17297,7 +17304,9 @@ class SceneEngine:
 
     def _apply_pending(self):
         if self.pending_scene:
-            self.set_scene(self.pending_scene, reason=getattr(self, "pending_reason", "?"))
+            self.set_scene(self.pending_scene, reason=getattr(self, "pending_reason", "?"),
+                           color=self.pending_color)
+            self.pending_color = None
             self.pending_scene = None
 
     # ── Auto mode (server-side shared cycler) ──────────────────────────────
@@ -25285,6 +25294,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # and it saves a full network round-trip off the release, which is the rest of
                 # what read as "the old scene doesn't come back smoothly".
                 qs = urllib.parse.parse_qs(query)
+                ride = None
                 try:
                     cr, cg, cb = (int(qs[k][0]) for k in ("r", "g", "b"))
                 except (KeyError, ValueError, IndexError):
@@ -25296,10 +25306,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             engine._update_staged_color(cr, cg, cb, is_white=white)
                         else:
                             # A tap (2026-10-08): the iPad held a colour tap back and it now
-                            # rides this scene. Staged inside the switch, after the old scene's
-                            # colour is frozen (see _set_scene_locked), so the old scene never
-                            # shows it; under beat_sync it waits for the deferred switch too.
-                            engine._ride_color = (name, cr, cg, cb, white)
+                            # rides this scene. Staged inside the switch, once the old scene is
+                            # reading its frozen colour (see _set_scene_locked), so the old scene
+                            # never shows it; under beat_sync it waits for the deferred switch too.
+                            ride = (cr, cg, cb, white)
                 # Answer honestly instead of accepting it and doing nothing. The engine refuses an
                 # unknown name too (see _set_scene_locked), but a 200 for a scene that will never
                 # appear is how a stale client stays broken quietly.
@@ -25324,7 +25334,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # unguarded dict write, so whichever one actually finishes last is what wins —
                 # never a silently dropped request.
                 engine.request_scene(name, instant=instant,
-                                      reason="preview" if instant else "user")
+                                      reason="preview" if instant else "user",
+                                      color=ride)
                 self._json({
                     # Always the requested name, never engine.current: still true under beat_sync
                     # (request_scene defers to pending_scene + a Timer there, so engine.current
