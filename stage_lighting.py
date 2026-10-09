@@ -9937,6 +9937,9 @@ class SceneEngine:
     # own (see _live_color_eased): a quick wall-clock melt, not beat-tied, so it always feels
     # immediate regardless of tempo instead of a harsh snap on the very next render frame.
     COLOR_REAPPLY_FADE_S = 0.35
+    # A scene tap this soon after a colour tap takes the colour WITH it: the outgoing scene goes
+    # back to its old colour for the rollout (see _set_scene_locked). User's pick, 2026-10-08.
+    COLOR_THEN_SCENE_S = 1.0
     # Scenes with no beat step and no wash to carry a new colour on: a colour press fades in
     # over COLOR_FADE_S instead (2026-09-23, user's pick: "~2s fade"). Pulse is the Auto Dim
     # scene — it used to fade over one whole breath (16-40s), which read as "the first tap does
@@ -10046,6 +10049,9 @@ class SceneEngine:
         self._reveal_claimed = set()    # slots the incoming scene has claimed this switch
         self._reveal_claimed_at = {}    # slot -> monotonic time of claim, for the blend window
         self._outgoing_live_color = (180, 0, 255)   # outgoing scene's frozen live_color/drift_amount
+        self._outgoing_color_from = None    # colour the outgoing scene eases FROM (see COLOR_THEN_SCENE_S)
+        self._outgoing_color_at = 0.0
+        self._color_tap = None              # (on-screen colour before it, monotonic t, scene) of the last colour tap
         self._outgoing_drift_amount = 0.5           # (see the live_color/drift_amount properties)
         self._strip_seg_outgoing = set()   # (ip, seg) still owned by the outgoing generation —
                                             # exempt from the entry-fade slew, see _slew_toward
@@ -10733,6 +10739,7 @@ class SceneEngine:
         # fade jump straight to the first pick, then fade from there — and in Pulse, whose fade
         # used to last a whole breath, it made the second tap look like the only one that worked.
         self._prev_live = self._live_color_eased()
+        self._color_tap = (self._prev_live, time.monotonic(), self.current)
         self._color_changed_at = time.time()
         self._color_dirty = True   # let the running scene flow the new color in via its sequence
         self.staged_color = (int(r), int(g), int(b))
@@ -16483,6 +16490,18 @@ class SceneEngine:
             # lines below overwrite live_color/drift_amount for the incoming scene — see
             # the live_color/drift_amount properties.
             self._outgoing_live_color = self.live_color
+            self._outgoing_color_from = None
+            # Colour tap, then a scene tap straight after (COLOR_THEN_SCENE_S): the two are one
+            # move, the colour was meant for the NEW scene. The old one finishes its rollout in
+            # the colour it had before the tap, easing back from wherever its fade had got to
+            # (2026-10-08: "Scene 1 with Color 1 is unaffected by this behavior, until the bloom
+            # overcomes it with scene 2 with color 2").
+            tap = self._color_tap
+            if (tap is not None and tap[2] == self.current and tap[0] is not None
+                    and time.monotonic() - tap[1] < self.COLOR_THEN_SCENE_S):
+                self._outgoing_color_from = self._live_color_eased()
+                self._outgoing_color_at = time.monotonic()
+                self._outgoing_live_color = tuple(int(c) for c in tap[0][:3])
             self._outgoing_drift_amount = self.drift_amount
             self._outgoing_thread = self._thread
             self._outgoing_gen = self._gen
@@ -16700,6 +16719,7 @@ class SceneEngine:
         # _outgoing_live_color further up, before any of this ran.
         self._prev_live = None
         self._color_changed_at = None
+        self._color_tap = None      # a tap belongs to the scene it was made in
         if saved_drift > 0:
             self._restart_drift()
         else:
@@ -18898,6 +18918,12 @@ class SceneEngine:
         the old scene still animating. The outgoing thread gets its own frozen snapshot
         instead (see _outgoing_live_color)."""
         if self._outgoing_active():
+            frm = self._outgoing_color_from
+            if frm is not None:
+                e = (time.monotonic() - self._outgoing_color_at) / self.COLOR_REAPPLY_FADE_S
+                if e < 1.0:
+                    to = self._outgoing_live_color
+                    return tuple(int(f + (t - f) * e) for f, t in zip(frm, to))
             return self._outgoing_live_color
         return self._live_color_val
 
