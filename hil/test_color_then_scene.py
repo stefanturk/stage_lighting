@@ -3,11 +3,13 @@
 
 Asked for 2026-10-08: "Scene 1 with Color 1 -> Color 2 Tap, then quickly -> Scene 2 tap. Scene 1
 with Color 1 is unafected by this behavior, until the bloom overcomes it with scene 2 with
-color 2." Window COLOR_THEN_SCENE_S (1s, the user's pick).
+color 2." The iPad holds a colour tap back 1s; a scene tap inside that second sends the colour ON
+the /scene request (?r=&g=&b=), which the handler parks in _ride_color for the switch to stage.
 
 On a simulated rig, Ocean in red:
-  1. blue, then Rainbow 0.5s later: the OUTGOING Ocean paints red, the incoming Rainbow blue-ish.
-  2. blue, then Rainbow 1.5s later: too late to count as one move, the outgoing Ocean stays blue.
+  1. Rainbow with blue riding along: the OUTGOING Ocean never writes a blue frame, not even one
+     (a split-second flash of the new colour was the 323cc81 bug).
+  2. Control, blue sent on its own first, then Rainbow: the outgoing Ocean is blue.
 
     python3 hil/test_color_then_scene.py
 """
@@ -29,7 +31,7 @@ def check(label, ok, detail=""):
         FAILED.append(label)
 
 
-def run(eng, gap):
+def run(eng, ride):
     eng._update_staged_color(255, 0, 0)
     eng.set_scene("ocean", instant=True, reason="test")
     time.sleep(2.5)
@@ -43,16 +45,18 @@ def run(eng, gap):
 
     eng._set_slot = spy
     try:
-        eng._update_staged_color(0, 0, 255)
-        time.sleep(gap)
-        t_sw = time.monotonic()
+        if ride:
+            eng._ride_color = ("rainbow", 0, 0, 255, False)     # what the /scene handler does
+        else:
+            eng._update_staged_color(0, 0, 255)
+            time.sleep(1.5)
+            del out[:]
         eng.set_scene("rainbow", reason="test")
         time.sleep(1.5)
     finally:
         eng._set_slot = orig
-    late = [w for w in out if w[0] > t_sw + 0.45]
-    red = sum(1 for _, r, g, b in late if r > b)
-    return late, red
+    red = sum(1 for _, r, g, b in out if r > b or max(r, g, b) < 8)   # Ocean dips near black
+    return out, red
 
 
 def main():
@@ -66,13 +70,14 @@ def main():
         eng.scene_drifts["ocean"] = 0.0
         eng.scene_drifts["rainbow"] = 0.0
 
-        print("1. colour then scene within 1s: the old scene goes back to red")
-        late, red = run(eng, 0.5)
+        print("1. colour riding the scene tap: the old scene never shows it")
+        late, red = run(eng, True)
         check("the outgoing scene kept painting", len(late) > 50, "%d writes" % len(late))
-        check("...in red", late and red / float(len(late)) > 0.9, "%d of %d red" % (red, len(late)))
+        check("...and every write is red", late and red == len(late), "%d of %d red" % (red, len(late)))
+        check("the new scene took blue", eng.staged_color == (0, 0, 255), eng.staged_color)
 
-        print("2. colour, a pause, then scene: the old scene stays blue")
-        late, red = run(eng, 1.5)
+        print("2. colour sent first, then scene: the old scene is blue")
+        late, red = run(eng, False)
         check("the outgoing scene kept painting", len(late) > 50, "%d writes" % len(late))
         check("...in blue", late and red / float(len(late)) < 0.1, "%d of %d red" % (red, len(late)))
     finally:

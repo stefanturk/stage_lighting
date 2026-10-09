@@ -3411,12 +3411,22 @@
   }
 
   // A colour tap waits this long before it reaches the lights, so "tap a colour, then a scene"
-  // opens the NEW scene in that colour without first recolouring the old one (2026-09-23). A
-  // scene press inside the window cancels the wait (cancelPendingColor) and setScene sends the
-  // colour ahead of the scene instead, because selectedSwatch !== _appliedSwatch.
-  const COLOR_APPLY_DELAY_MS = 200;
+  // opens the NEW scene in that colour without first recolouring the old one (2026-09-23; 1s
+  // since 2026-10-08, user's pick). A press on another scene inside the window cancels the wait
+  // (cancelPendingColor) and setScene sends the colour ON the /scene request, because
+  // selectedSwatch !== _appliedSwatch. A tap on the scene already playing just sends it now
+  // (flushPendingColor): same bloom, sooner.
+  const COLOR_APPLY_DELAY_MS = 1000;
   let _pendingColorTimer = null;
   let _pendingColorIdx = null;
+  let _pendingColorSend = null;
+
+  function flushPendingColor() {
+    if (_pendingColorTimer === null) return false;
+    clearTimeout(_pendingColorTimer);
+    _pendingColorSend();
+    return true;
+  }
 
   // Returns true if a colour tap was still waiting. Its local half (the highlighted swatch) has
   // already happened; only the POSTs are dropped.
@@ -3424,6 +3434,7 @@
     if (_pendingColorTimer === null) return false;
     clearTimeout(_pendingColorTimer);
     _pendingColorTimer = null;
+    _pendingColorSend = null;
     applyNoDriftState(PRESETS[_pendingColorIdx], false);
     _pendingColorIdx = null;
     return true;
@@ -3441,9 +3452,10 @@
     // Live is always on: stage on the server after the short wait; loops pick it up then.
     if (_pendingColorTimer !== null) clearTimeout(_pendingColorTimer);
     _pendingColorIdx = idx;
-    _pendingColorTimer = setTimeout(() => {
+    _pendingColorSend = () => {
       _pendingColorTimer = null;
       _pendingColorIdx = null;
+      _pendingColorSend = null;
       applyNoDriftState(preset);
       fetch('/color', {
         method: 'POST',
@@ -3451,7 +3463,8 @@
         body: JSON.stringify({ r, g, b, is_white: !!isWhite }),
       }).catch(() => {});
       setAppliedSwatch(idx);
-    }, COLOR_APPLY_DELAY_MS);
+    };
+    _pendingColorTimer = setTimeout(_pendingColorSend, COLOR_APPLY_DELAY_MS);
   }
 
   async function applyColor() {
@@ -3971,7 +3984,8 @@
     }
     // While auto is driving from the server, follow its color on the swatches so the
     // highlighted swatch matches what's actually playing.
-    if (autoMode && data.staged_color !== undefined && !cmdHeld('color')) {
+    if (autoMode && data.staged_color !== undefined && !cmdHeld('color')
+        && _pendingColorTimer === null) {
       const { r, g, b } = data.staged_color;
       // White's RGB isn't fixed any more (it follows the warmth knob), so match on the
       // server's explicit flag rather than on RGB equality — during the brief window the knob
@@ -4089,6 +4103,7 @@
     let _holdIsTapChase = false;   // this hold is on the ALREADY-PLAYING scene → tap chase, not preview
     let _myPrevScene = null;     // per-button: scene to restore on release (was a shared global)
     let _myPrevSwatch = null;    // per-button: swatch to restore on release (was a shared global)
+    let _flushOnTap = false;     // pressed the playing scene with a colour still waiting
     btn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       // Capture the pointer so the release always fires on THIS button, even if
@@ -4101,7 +4116,9 @@
       // A colour tapped just before this press has not reached the lights yet: it now goes out
       // with this scene instead (setScene), and it is not yet the "live" colour a hold reverts
       // from — _appliedSwatch still is.
-      const _colorWasPending = cancelPendingColor();
+      // A press on the scene already playing keeps it waiting: a tap sends it now (onRelease).
+      _flushOnTap = sceneName === currentScene && _pendingColorTimer !== null;
+      const _colorWasPending = !_flushOnTap && cancelPendingColor();
       // The color to restore on release: if the user picked a color for THIS hold, that pick
       // already applied to the live scene, so the pre-hold look is ONE step back (blue → tap
       // red → hold → release returns to blue). If nothing was picked, the live color IS the
@@ -4182,7 +4199,15 @@
         // skips), and clear the repeat-hold color memory: the stage has a new baseline now.
         _lastHoldSwatch = null;
         _pickedSinceRelease = false;
-        setScene(sceneName, false);
+        if (_flushOnTap) {
+          // Colour, then the scene that's already playing: no re-roll, the colour just goes
+          // out now instead of at the end of its wait (2026-10-08: "basically just speed up
+          // the process"). It blooms outward like any colour change.
+          flushPendingColor();
+          _sceneLockedUntil = 0;
+        } else {
+          setScene(sceneName, false);
+        }
       }
     }
     btn.addEventListener('pointerup', onRelease);
@@ -4248,11 +4273,9 @@
     if (color) {
       setAppliedSwatch(color.idx);   // the color rides along on the /scene URL below
     } else if (p && selectedSwatch !== _appliedSwatch) {
-      await fetch('/color', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ r: p.r, g: p.g, b: p.b, is_white: !!p.isWhite }),
-      }).catch(() => {});
+      // A colour tapped just before (still waiting, see COLOR_APPLY_DELAY_MS) rides on the
+      // /scene URL too: one request, so the old scene never gets a moment in it (2026-10-08).
+      color = { r: p.r, g: p.g, b: p.b, isWhite: !!p.isWhite, idx: selectedSwatch };
       setAppliedSwatch(selectedSwatch);
     }
     // A newer tap already superseded this one while the /color POST above was in flight — don't
@@ -4264,7 +4287,7 @@
     try {
       const q = [];
       if (instant) q.push('instant=1');
-      if (color) q.push(`r=${color.r}&g=${color.g}&b=${color.b}`);
+      if (color) q.push(`r=${color.r}&g=${color.g}&b=${color.b}` + (color.isWhite ? '&is_white=1' : ''));
       const sceneUrl = q.length ? `/scene/${name}?${q.join('&')}` : `/scene/${name}`;
       const data = await fetch(sceneUrl, { method: 'POST' }).then(r => r.json());
       // A newer tap already took over while this request was in flight — its own call will
