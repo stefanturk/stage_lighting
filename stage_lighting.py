@@ -4945,6 +4945,12 @@ class DmxOutput:
     Only the RGB channels ease: a fixed channel (strobe, mode) must never sweep through values.
     `buf` stays the engine's target; `last_frame` is what went out.
 
+    `delay_s` holds every frame back that long before it goes out (0.2 by default; strips use
+    DEVICE_DELAY_DEFAULT_STRIP_S 0.1): a par reacts instantly, so undelayed it ran ahead of the
+    Govee lights beside it. Beat Light's flash is already baked into `buf` by _send_ip, so it
+    rides the same line and stays on the colour it flashes -- unlike strips, no separate
+    pulse queue is needed.
+
     A dumb cable is only alive while we refresh it -- there is no OLA holding the last frame -- so
     "serial" sends every tick, changed or not, and always the full 512-channel universe (~23ms on
     the wire): a cheap par flickered on a short 27-channel frame and was steady on a full one
@@ -4955,7 +4961,7 @@ class DmxOutput:
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
-                "smooth_s": 0.1}
+                "smooth_s": 0.1, "delay_s": 0.2}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -4969,6 +4975,7 @@ class DmxOutput:
         self.fixed = {int(k): max(0, min(255, int(v))) for k, v in (c["fixed"] or {}).items()}
         self.port = str(c["port"])
         self.smooth_s = max(0.0, float(c["smooth_s"]))
+        self.delay_s = max(0.0, min(2.0, float(c["delay_s"])))
         self._serial = None
         self.buf = bytearray(512)
         self._out = [0.0] * 512     # eased output, see smooth_s
@@ -5032,14 +5039,25 @@ class DmxOutput:
         dt = 1.0 / self.SEND_HZ
         last = time.monotonic()
         moving = False
+        hist = deque()              # (t, buf snapshot), oldest first
+        delayed = played = bytes(512)
         while not self._stop.is_set():
             _loop_cpu("dmx")
             now = time.monotonic()
             with self._lock:
-                due = (self._dirty or moving or now - self._sent_t >= self.KEEPALIVE_S
-                       or self.backend == "serial")
-                target = bytes(self.buf) if due else None
-                self._dirty = False
+                snap = bytes(self.buf)
+                dirty, self._dirty = self._dirty, False
+            # Delay line (see delay_s): the frame from delay_s ago, or what was already playing
+            # until the line has caught up.
+            hist.append((now, snap))
+            while len(hist) > 1 and hist[1][0] <= now - self.delay_s:
+                hist.popleft()
+            if hist[0][0] <= now - self.delay_s:
+                delayed = hist[0][1]
+            due = (moving or delayed != played or now - self._sent_t >= self.KEEPALIVE_S
+                   or self.backend == "serial" or (dirty and self.delay_s <= 0))
+            played = delayed
+            target = delayed if due else None
             frame = None
             if target is not None:
                 frame, moving = self._eased(target, min(0.2, now - last))
