@@ -2595,7 +2595,10 @@
            many, first in its line, at DMX addresses 10, 20, 30, ... (the server's DmxOutput
            spacing). The line under it says exactly what to set on each light's menu. -->
       <div class="device-dmx-row">
-        <label for="dmx-count">Wired DMX lights</label>
+        <label class="device-check" title="Switch every wired DMX light off at once: they go dark and Map stops offering them. The count is kept.">
+          <input id="dmx-enabled" type="checkbox" checked onchange="applyDmxEnabled(this)">
+          <span>Wired DMX lights</span>
+        </label>
         <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="50"
                onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">
       </div>
@@ -5564,6 +5567,8 @@
       const dmxIn = document.getElementById('dmx-count');
       dmxIn.max = setResp.dmx_max || 50;
       dmxIn.value = setResp.dmx_count || 0;
+      document.getElementById('dmx-enabled').checked = setResp.dmx_enabled !== false;
+      dmxIn.disabled = setResp.dmx_enabled === false;
       dmxAddrs = setResp.dmx_addresses || [];
       showDmxAddrs(setResp.dmx_count || 0);
       const whitelist = setResp.sku_whitelist || [];
@@ -5680,6 +5685,17 @@
     el.textContent = list.length
       ? 'Set each light to 7-channel mode, address ' + list.join(', ') + ' (any order).'
       : '';
+  }
+
+  async function applyDmxEnabled(box) {
+    document.getElementById('dmx-count').disabled = !box.checked;
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_enabled: box.checked }),
+      });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
   }
 
   async function applyDmxCount(input) {

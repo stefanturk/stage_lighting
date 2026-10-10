@@ -4961,7 +4961,7 @@ class DmxOutput:
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
-                "smooth_s": 0.1, "delay_s": 0.2}
+                "smooth_s": 0.1, "delay_s": 0.2, "enabled": True}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -4976,6 +4976,9 @@ class DmxOutput:
         self.port = str(c["port"])
         self.smooth_s = max(0.0, float(c["smooth_s"]))
         self.delay_s = max(0.0, min(2.0, float(c["delay_s"])))
+        # Devices panel "on" switch for every wired light at once. Off: Map stops offering
+        # them and the universe is held at 0 (the count is kept for switching back on).
+        self.enabled = bool(c["enabled"])
         self._serial = None
         self.buf = bytearray(512)
         self._out = [0.0] * 512     # eased output, see smooth_s
@@ -4994,6 +4997,8 @@ class DmxOutput:
 
     def addresses(self):
         """The light_map addresses of the configured fixtures: dmx:10, dmx:20, ... (spacing 10)."""
+        if not self.enabled:
+            return []
         return ["dmx:%d" % ((k + 1) * self.spacing)
                 for k in range(min(self.count, self.max_count()))]
 
@@ -5045,7 +5050,7 @@ class DmxOutput:
             _loop_cpu("dmx")
             now = time.monotonic()
             with self._lock:
-                snap = bytes(self.buf)
+                snap = bytes(self.buf) if self.enabled else bytes(512)
                 dirty, self._dirty = self._dirty, False
             # Delay line (see delay_s): the frame from delay_s ago, or what was already playing
             # until the line has caught up.
@@ -24870,10 +24875,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "row_count": len(engine._rows()),
                             # Wired DMX fixtures Map adds to its line (DmxOutput).
                             "dmx_count": dmx_output().count,
+                            "dmx_enabled": dmx_output().enabled,
                             "dmx_max": dmx_output().max_count(),
                             # So the panel can say what to set each fixture's address to.
                             "dmx_addresses": [dmx_start(a) for a in DmxOutput(
-                                dict(s.get("dmx") or {}, count=73)).addresses()]})
+                                dict(s.get("dmx") or {}, count=73, enabled=True)).addresses()]})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
@@ -25148,7 +25154,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_max_bulb": engine.bri_max_bulb_target,
                     "bri_min_dmx": engine.bri_min_dmx_target,
                     "bri_max_dmx": engine.bri_max_dmx_target,
-                    "dmx_count": dmx_output().count,     # the UI hides the DMX rail at 0
+                    # the UI hides the DMX rail at 0 (switched off in Devices reads as 0)
+                    "dmx_count": dmx_output().count if dmx_output().enabled else 0,
                     "white_warmth": engine.white_warmth_target,
                     "live_color_is_white": engine._live_color_is_white,
                     "row_layout": engine.row_layout,
@@ -25643,6 +25650,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
+                if "dmx_enabled" in body:
+                    def _merge_dmx_on(data):
+                        d = dict(data.get("dmx") or {})
+                        d["enabled"] = bool(body["dmx_enabled"])
+                        data["dmx"] = d
+                    mutate_settings(_merge_dmx_on)
+                    if not engine._sim_devices and "dmx_count" not in body:
+                        dmx_configure(load_settings().get("dmx"))
                 if "dmx_count" in body:
                     # How many wired DMX fixtures Map should offer (Devices panel). Addresses follow
                     # from the spacing: 10, 20, 30, ... Rebuilding the output keeps it in step.
