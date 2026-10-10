@@ -6944,6 +6944,9 @@
     // Two devices answering for one light's address (see _clash_check). The server's text
     // already says what to do about it.
     'ADDR-CLASH':    ['bad',  null, 'lights'],
+    // The wired DMX cable stopped taking frames, and came back (DmxOutput._send).
+    'DMX-LOST':      ['bad',  null, 'lights'],
+    'DMX-BACK':      ['ok',   null, 'lights'],
   };
 
   function openHealth() {
@@ -7317,6 +7320,25 @@
         sub: sub,
         series: ['bridge_rtt_ms', 'round trip to the house wifi, ms', 'ms'],
       });
+    }
+    // DMX — the wired USB cable to the pars. Only shown once DMX lights are set up in Devices.
+    const d = h.dmx;
+    if (d) {
+      const pars = (h.dmx_mapped || 0) + ' of ' + d.count + ' placed';
+      const t = { key: 'dmx', name: 'DMX', dot: 'ok', main: 'connected',
+                  sub: Math.round(d.hz) + ' /s · ' + pars,
+                  series: ['dmx_hz', 'frames per second to the pars', '/s'] };
+      if (d.state === 'off') { t.dot = ''; t.main = 'off'; t.sub = 'switched off in Devices'; }
+      else if (d.state === 'sim') { t.main = 'pretend'; t.sub = 'no cable · ' + pars; }
+      else if (d.state === 'down') {
+        t.dot = 'bad';
+        t.main = /no USB-DMX cable|No such file|could not open|Errno 2|Errno 6/i.test(d.err || '')
+                 ? 'unplugged' : 'not working';
+        t.sub = 'pars dark ' + _fmtDur(d.down_s) + ' · retrying';
+      }
+      else if (d.state === 'starting') { t.dot = 'warn'; t.main = 'starting'; t.sub = pars; }
+      else if (d.hz < 20) { t.dot = 'warn'; t.sub = 'slow, may flicker · ' + Math.round(d.hz) + ' /s'; }
+      tiles.push(t);
     }
     return tiles;
   }

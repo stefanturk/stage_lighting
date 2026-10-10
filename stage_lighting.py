@@ -4991,6 +4991,11 @@ class DmxOutput:
         self._client = None
         self._warned = False
         self.sent = 0               # frames pushed (null backend: frames "sent")
+        self.rate = 0.0             # frames/s that actually went out, over the last ~1s
+        self._rate_mark = (time.monotonic(), 0)
+        self._err = None            # why the last send failed; None once one goes through
+        self._down_since = None     # monotonic time sends started failing
+        self._ok_t = 0.0            # monotonic time of the last good send
         self.last_frame = bytes(512)
         self._stop = threading.Event()
         self._thread = None
@@ -5001,6 +5006,30 @@ class DmxOutput:
             return []
         return ["dmx:%d" % ((k + 1) * self.spacing)
                 for k in range(min(self.count, self.max_count()))]
+
+    def status(self):
+        """The Health panel's DMX tile (see health_summary). None when no fixtures are set up.
+
+        Starts the sender if nothing has yet: with no par on the map nobody calls set_rgb, and a
+        tile can't say "cable unplugged" about a cable nobody has tried to open."""
+        if not self.count:
+            return None
+        if self.enabled:
+            self._ensure_thread()
+        now = time.monotonic()
+        if not self.enabled:
+            state = "off"
+        elif self.backend not in ("ola", "serial"):
+            state = "sim"
+        elif self._down_since is not None:
+            state = "down"
+        elif self._ok_t and now - self._ok_t < 3.0:
+            state = "ok"
+        else:
+            state = "starting"
+        return {"state": state, "backend": self.backend, "count": self.count,
+                "hz": round(self.rate, 1), "err": self._err,
+                "down_s": round(now - self._down_since, 1) if self._down_since else 0.0}
 
     def max_count(self):
         """How many fixtures fit in one universe at this spacing."""
@@ -5070,6 +5099,10 @@ class DmxOutput:
             if frame is not None:
                 self._send(frame)
                 self._sent_t = now
+            t0, n0 = self._rate_mark
+            if now - t0 >= 1.0:
+                self.rate = (self.sent - n0) / (now - t0)
+                self._rate_mark = (now, self.sent)
             # a full serial frame takes ~23ms to drain, so wait out only what's left of the tick
             self._stop.wait(max(0.002, dt - (time.monotonic() - now)))
 
@@ -5109,6 +5142,12 @@ class DmxOutput:
                 self._client.SendDmx(self.universe, array.array("B", frame))
             self.sent += 1
             self._warned = False
+            self._ok_t = time.monotonic()
+            if self._down_since is not None:
+                _tm_event("DMX-BACK", "DMX cable working again after %.0fs"
+                          % (self._ok_t - self._down_since), sev=1)
+                self._down_since = None
+            self._err = None
         except Exception as exc:
             self._client = None
             if self._serial is not None:
@@ -5117,6 +5156,10 @@ class DmxOutput:
                 except Exception:
                     pass
                 self._serial = None
+            self._err = "%s: %s" % (type(exc).__name__, exc)
+            if self._down_since is None:
+                self._down_since = time.monotonic()
+                _tm_event("DMX-LOST", "DMX cable not working (%s)" % (exc,), sev=3)
             if not self._warned:
                 self._warned = True
                 print("[DMX] send failed (%s: %s) -- retrying quietly" % (type(exc).__name__, exc))
@@ -5927,6 +5970,8 @@ TM_SERIES = (
     # The tempo the lights followed (TapTempo.bpm: the ear's estimate under Auto Tap, the tapped
     # tempo otherwise). The Health panel's BPM tile draws it to show how steady a night was.
     "bpm",
+    # Frames/s the wired DMX cable actually took (DmxOutput.rate); 0 with no DMX set up.
+    "dmx_hz",
 )
 # Series where a decimation bucket must report its MAX, not its mean: these are spike
 # detectors, and averaging a 400ms stall across a 20-sample bucket erases the thing we
@@ -6885,6 +6930,7 @@ def _metrics_sampler(engine):
                 "bridge_rtt_ms": (getattr(engine, "_bridge", None) or {}).get("rtt_ms"),
                 "bridge_loss_pct": (getattr(engine, "_bridge", None) or {}).get("loss_pct"),
                 "bpm": engine.tap.bpm,
+                "dmx_hz": _DMX[0].rate if _DMX[0] is not None else 0.0,
                 "cpu_unattributed": max(0.0, proc_pct
                     - sum(_loop_pct(b) for b in _CPU_BUCKETS_IN_PROC)
                     - (0.0 if wk_now is not None else _loop_pct("flush"))),
@@ -6915,7 +6961,7 @@ def _metrics_sampler(engine):
 # much; a restart (deploy, Restart button, systemd stop) flushes first and loses nothing.
 # _tm_event still never touches the disk -- the writer copies from the rings on its own thread.
 HIST_SERIES = ("audio_backlog_s", "probe_miss_pct", "proc_cpu_pct", "flush_hz",
-               "bridge_rtt_ms", "bpm")
+               "bridge_rtt_ms", "bpm", "dmx_hz")
 HIST_KEEP_S = 48 * 3600
 HIST_FLUSH_S = 60.0
 HIST_DIR = Path(__file__).parent / "telemetry"
@@ -13328,6 +13374,9 @@ class SceneEngine:
             "bpm": round(self.tap.bpm, 1),
             "tempo_source": self.tempo_source,
             "audio_lock": bool(at.locked),
+            # The DMX tile: is the wired cable taking frames. None = no DMX set up, no tile.
+            "dmx": dmx_output().status(),
+            "dmx_mapped": sum(1 for ip in mapped if is_dmx(ip)),
         }
 
     def _armed_strip_ips(self):
