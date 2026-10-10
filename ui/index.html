@@ -7340,7 +7340,10 @@
       else if (d.hz < 20) { t.dot = 'warn'; t.sub = 'slow, may flicker · ' + Math.round(d.hz) + ' /s'; }
       tiles.push(t);
     }
-    return tiles;
+    // Display order. BRIDGE isn't in the list, so it goes last.
+    const order = ['cpu', 'sound', 'bpm', 'lights', 'strips', 'dmx'];
+    const rank = k => { const i = order.indexOf(k); return i < 0 ? order.length : i; };
+    return tiles.sort((a, b) => rank(a.key) - rank(b.key));
   }
 
   function _healthRenderTiles(h) {
