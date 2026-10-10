@@ -13,6 +13,7 @@ import audioop
 import colorsys
 import ctypes
 import errno
+import glob
 import hmac
 import ipaddress
 import json
@@ -4931,14 +4932,22 @@ class DmxOutput:
     22 ... -- numbers you can set on a fixture's menu without working anything out. The unused
     channels in between cost nothing (8 pars still reach only channel 86 of 512).
 
-    Backends: "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs) and
-    "null" (keeps frames in memory: the simulator and tests). A failing OLA logs once and keeps
-    retrying quietly; the rest of the rig never waits on it."""
+    Backends: "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs),
+    "serial" (a dumb FTDI USB-DMX cable such as the DSD TECH SH-RS09B, driven directly with
+    pyserial: no OLA, works on the Mac and the Pi) and "null" (keeps frames in memory: the
+    simulator and tests). A failing backend logs once and keeps retrying quietly; the rest of the
+    rig never waits on it.
+
+    A dumb cable is only alive while we refresh it -- there is no OLA holding the last frame -- so
+    "serial" sends every tick, changed or not, and only up to the highest channel a fixture uses
+    (padded to DMX's 24-channel minimum): 8 pars at spacing 10 is an 87-byte frame, ~4ms on the
+    wire instead of ~23ms for a full universe. `port` "auto" takes the first /dev/cu.usbserial-*
+    (macOS's built-in FTDI driver) or /dev/ttyUSB* (Linux)."""
 
     SEND_HZ = 40.0
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
-                "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}}
+                "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto"}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -4950,6 +4959,8 @@ class DmxOutput:
         self.spacing = max(self.footprint, int(c["spacing"]))
         self.rgb = [int(x) for x in c["rgb"]][:3]
         self.fixed = {int(k): max(0, min(255, int(v))) for k, v in (c["fixed"] or {}).items()}
+        self.port = str(c["port"])
+        self._serial = None
         self.buf = bytearray(512)
         self._lock = threading.Lock()
         self._dirty = False
@@ -4995,7 +5006,8 @@ class DmxOutput:
             _loop_cpu("dmx")
             now = time.monotonic()
             with self._lock:
-                due = self._dirty or now - self._sent_t >= self.KEEPALIVE_S
+                due = (self._dirty or now - self._sent_t >= self.KEEPALIVE_S
+                       or self.backend == "serial")
                 frame = bytes(self.buf) if due else None
                 self._dirty = False
             if frame is not None:
@@ -5003,20 +5015,55 @@ class DmxOutput:
                 self._sent_t = now
             self._stop.wait(dt)
 
+    def _frame_len(self):
+        """Channels a serial frame carries: up to the last fixture's last channel, min 24."""
+        n = min(self.count, self.max_count())
+        return max(24, min(512, n * self.spacing + self.footprint - 1))
+
+    def _serial_port(self):
+        if self.port != "auto":
+            return self.port
+        found = sorted(glob.glob("/dev/cu.usbserial-*")) or sorted(glob.glob("/dev/ttyUSB*"))
+        if not found:
+            raise IOError("no USB-DMX cable found (/dev/cu.usbserial-* or /dev/ttyUSB*)")
+        return found[0]
+
+    def _send_serial(self, frame):
+        if self._serial is None:
+            import serial
+            self._serial = serial.Serial(self._serial_port(), baudrate=250000, bytesize=8,
+                                         parity="N", stopbits=2, timeout=1, write_timeout=1)
+        s = self._serial
+        s.break_condition = True        # BREAK: line low >= 88us
+        time.sleep(0.00015)
+        s.break_condition = False       # mark-after-break >= 8us
+        time.sleep(0.00002)
+        s.write(b"\x00" + frame[:self._frame_len()])     # start code 0, then the channels
+        s.flush()
+
     def _send(self, frame):
         self.last_frame = frame
-        if self.backend != "ola":
+        if self.backend not in ("ola", "serial"):
             self.sent += 1
             return
         try:
-            if self._client is None:
-                from ola.StreamingClient import StreamingClient
-                self._client = StreamingClient()
-            self._client.SendDmx(self.universe, array.array("B", frame))
+            if self.backend == "serial":
+                self._send_serial(frame)
+            else:
+                if self._client is None:
+                    from ola.StreamingClient import StreamingClient
+                    self._client = StreamingClient()
+                self._client.SendDmx(self.universe, array.array("B", frame))
             self.sent += 1
             self._warned = False
         except Exception as exc:
             self._client = None
+            if self._serial is not None:
+                try:
+                    self._serial.close()
+                except Exception:
+                    pass
+                self._serial = None
             if not self._warned:
                 self._warned = True
                 print("[DMX] send failed (%s: %s) -- retrying quietly" % (type(exc).__name__, exc))
@@ -5024,6 +5071,11 @@ class DmxOutput:
 
     def stop(self):
         self._stop.set()
+        if self._serial is not None:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
 
 
 _DMX = [None]
