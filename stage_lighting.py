@@ -4939,9 +4939,9 @@ class DmxOutput:
     rig never waits on it.
 
     A dumb cable is only alive while we refresh it -- there is no OLA holding the last frame -- so
-    "serial" sends every tick, changed or not, and only up to the highest channel a fixture uses
-    (padded to DMX's 24-channel minimum): 8 pars at spacing 10 is an 87-byte frame, ~4ms on the
-    wire instead of ~23ms for a full universe. `port` "auto" takes the first /dev/cu.usbserial-*
+    "serial" sends every tick, changed or not, and always the full 512-channel universe (~23ms on
+    the wire): a cheap par flickered on a short 27-channel frame and was steady on a full one
+    (by eye, 2026-10-10). `port` "auto" takes the first /dev/cu.usbserial-*
     (macOS's built-in FTDI driver) or /dev/ttyUSB* (Linux)."""
 
     SEND_HZ = 40.0
@@ -5013,12 +5013,8 @@ class DmxOutput:
             if frame is not None:
                 self._send(frame)
                 self._sent_t = now
-            self._stop.wait(dt)
-
-    def _frame_len(self):
-        """Channels a serial frame carries: up to the last fixture's last channel, min 24."""
-        n = min(self.count, self.max_count())
-        return max(24, min(512, n * self.spacing + self.footprint - 1))
+            # a full serial frame takes ~23ms to drain, so wait out only what's left of the tick
+            self._stop.wait(max(0.002, dt - (time.monotonic() - now)))
 
     def _serial_port(self):
         if self.port != "auto":
@@ -5038,7 +5034,7 @@ class DmxOutput:
         time.sleep(0.00015)
         s.break_condition = False       # mark-after-break >= 8us
         time.sleep(0.00002)
-        s.write(b"\x00" + frame[:self._frame_len()])     # start code 0, then the channels
+        s.write(b"\x00" + frame)       # start code 0, then all 512 channels
         s.flush()
 
     def _send(self, frame):
