@@ -25200,6 +25200,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # _mapping_excluded_disc / dont_use_current_light).
                         "found_count": engine._mapping_found_count - len(engine._mapping_excluded_disc),
                         "found_bridge": engine._mapping_found_bridge,
+                        # Wired DMX fixtures from settings "dmx" count. A scan never finds them
+                        # (they don't answer); Map adds them when the scan ends, so the scanning
+                        # line shows them separately and the grid step's found_count includes them.
+                        "found_dmx": len(dmx_output().addresses()),
                         # Cells the found devices need (per-segment strips count each segment).
                         # The grid panel's minimum/default/auto-disable math runs on THIS.
                         "cells_needed": engine._mapping_cells_needed(),
