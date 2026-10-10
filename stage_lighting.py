@@ -4938,6 +4938,13 @@ class DmxOutput:
     simulator and tests). A failing backend logs once and keeps retrying quietly; the rest of the
     rig never waits on it.
 
+    `smooth_s` eases every colour channel toward what the engine wrote (a time constant, 0 =
+    snap). A Govee bulb blurs anything faster than its own fade, so the engine's fast steps --
+    a 0.4s hold ramp re-mixed every frame with a scene still moving underneath -- were never
+    seen on a bulb; a par shows each one and reads as colour flicker (by eye, 2026-10-10).
+    Only the RGB channels ease: a fixed channel (strobe, mode) must never sweep through values.
+    `buf` stays the engine's target; `last_frame` is what went out.
+
     A dumb cable is only alive while we refresh it -- there is no OLA holding the last frame -- so
     "serial" sends every tick, changed or not, and always the full 512-channel universe (~23ms on
     the wire): a cheap par flickered on a short 27-channel frame and was steady on a full one
@@ -4947,7 +4954,8 @@ class DmxOutput:
     SEND_HZ = 40.0
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
-                "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto"}
+                "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
+                "smooth_s": 0.1}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -4960,8 +4968,13 @@ class DmxOutput:
         self.rgb = [int(x) for x in c["rgb"]][:3]
         self.fixed = {int(k): max(0, min(255, int(v))) for k, v in (c["fixed"] or {}).items()}
         self.port = str(c["port"])
+        self.smooth_s = max(0.0, float(c["smooth_s"]))
         self._serial = None
         self.buf = bytearray(512)
+        self._out = [0.0] * 512     # eased output, see smooth_s
+        self._ease = sorted({s - 1 + off - 1 for s in range(self.spacing, 513, self.spacing)
+                             for off in self.rgb if 1 <= off <= self.footprint
+                             and s - 1 + off - 1 < 512})
         self._lock = threading.Lock()
         self._dirty = False
         self._sent_t = 0.0
@@ -5000,16 +5013,37 @@ class DmxOutput:
             self._thread = threading.Thread(target=self._loop, name="dmx-out", daemon=True)
             self._thread.start()
 
+    def _eased(self, target, elapsed):
+        """One easing step of `_out` toward `target`; returns (frame, still_moving)."""
+        a = 1.0 if self.smooth_s <= 0 else 1.0 - math.exp(-elapsed / self.smooth_s)
+        prev, out = self._out, bytearray(target)
+        moving = False
+        for i in self._ease:
+            v = prev[i] + (target[i] - prev[i]) * a
+            if abs(target[i] - v) < 0.5:
+                v = float(target[i])
+            else:
+                moving = True
+            prev[i] = v
+            out[i] = int(round(v))
+        return bytes(out), moving
+
     def _loop(self):
         dt = 1.0 / self.SEND_HZ
+        last = time.monotonic()
+        moving = False
         while not self._stop.is_set():
             _loop_cpu("dmx")
             now = time.monotonic()
             with self._lock:
-                due = (self._dirty or now - self._sent_t >= self.KEEPALIVE_S
+                due = (self._dirty or moving or now - self._sent_t >= self.KEEPALIVE_S
                        or self.backend == "serial")
-                frame = bytes(self.buf) if due else None
+                target = bytes(self.buf) if due else None
                 self._dirty = False
+            frame = None
+            if target is not None:
+                frame, moving = self._eased(target, min(0.2, now - last))
+            last = now
             if frame is not None:
                 self._send(frame)
                 self._sent_t = now
