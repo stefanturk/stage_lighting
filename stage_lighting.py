@@ -26714,13 +26714,19 @@ def main():
             # probes known lights (see the strip watchdog at :9396, rescan at :16803).
             discovered = discover_govee(
                 timeout=3.0, hint_ips=[ip for ip in saved_map if ip is not None])
-            if not discovered:
+            # Wired DMX pars on the saved map are there whether or not any wifi light answers:
+            # they can't answer a scan, so a rig of only pars (or pars plus lights still
+            # waking up) used to boot with no driver at all and the pars sat dark until a
+            # fresh Map (2026-10-10). They connect on their own, never count as offline, and
+            # never count toward the "more lights than the map" remap check.
+            wired = [ip for ip in saved_map if ip is not None and is_dmx(ip)]
+            if not discovered and not wired:
                 return False
-            mapped_ips = [ip for ip in saved_map if ip is not None]
+            mapped_ips = [ip for ip in saved_map if ip is not None and not is_dmx(ip)]
             # A lone bulb isn't a stage. Stay on the virtual 2×4 default until at least 2 real
             # lights are involved, so a single discoverable bulb can't collapse the whole stage
             # down to one dot. (Adopts normally — incl. remap/offline handling — once 2+ exist.)
-            if max(len(mapped_ips), len(discovered)) < 2:
+            if max(len(mapped_ips), len(discovered)) + len(wired) < 2:
                 return False
             if saved_map and len(discovered) > len(mapped_ips):
                 engine.requires_remap = True
@@ -26734,7 +26740,9 @@ def main():
             if saved_map:
                 engine.light_map = list(saved_map)
                 found_set = set(discovered)
-                engine.offline_indices = {i for i, ip in enumerate(saved_map) if ip is not None and ip not in found_set}
+                engine.offline_indices = {i for i, ip in enumerate(saved_map)
+                                          if ip is not None and not is_dmx(ip)
+                                          and ip not in found_set}
             else:
                 engine.light_map = list(discovered)
             engine.real = GoveeDriver(engine.light_map)
