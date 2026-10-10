@@ -921,6 +921,7 @@
       box-shadow: 0 0 8px -11px var(--drift-color, #888);
     }
     /* ── Brightness row (dual-thumb min/max rail) ── */
+    .brightness-row.hidden { display: none; }
     .brightness-row {
       display: flex;
       align-items: center;
@@ -2540,6 +2541,16 @@
         <input type="range" id="bri-bulb-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
+    <!-- Wired DMX pars: their own window (2026-10-10). Hidden while no DMX lights are set up. -->
+    <div class="brightness-row hidden" id="bri-dmx-row">
+      <span class="drift-label">DMX<br>bright</span>
+      <div class="range-rail" id="bri-dmx-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-dmx-fill"></div>
+        <input type="range" id="bri-dmx-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
+        <input type="range" id="bri-dmx-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
     <!-- One warmth knob: left = fully warm (~2700K), right = fully bright/cool. Drives the
          palette's white swatch, the bulb hold-to-highlight color and the mapping identify
          flash, all live — it replaces what used to be two separate fixed white swatches. -->
@@ -4024,6 +4035,15 @@
       briBulb.max.value = Math.round(data.bri_max_bulb * 100);
       briBulb.updateFill();
     }
+    if (data.dmx_count !== undefined) {
+      document.getElementById('bri-dmx-row').classList.toggle('hidden', !(data.dmx_count > 0));
+    }
+    if (data.bri_min_dmx !== undefined && data.bri_max_dmx !== undefined
+        && !briDmx.state.isDragging && Date.now() - briDmx.state.commandedAt > 500) {
+      briDmx.min.value = Math.round(data.bri_min_dmx * 100);
+      briDmx.max.value = Math.round(data.bri_max_dmx * 100);
+      briDmx.updateFill();
+    }
     if (data.white_warmth !== undefined && !warmth.state.isDragging
         && Date.now() - warmth.state.commandedAt > 500) {
       const next = Math.round(data.white_warmth * 100);
@@ -4503,6 +4523,7 @@
 
   const briStrip = makeBrightnessControl('strip', 'bri-strip-min', 'bri-strip-max', 'bri-strip-fill');
   const briBulb  = makeBrightnessControl('bulb',  'bri-bulb-min',  'bri-bulb-max',  'bri-bulb-fill');
+  const briDmx   = makeBrightnessControl('dmx',   'bri-dmx-min',   'bri-dmx-max',   'bri-dmx-fill');
 
   // ── Beat pulse ───────────────────────────────────────────────────────
   let phaseOrigin = Date.now() / 1000;

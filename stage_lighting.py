@@ -8780,12 +8780,14 @@ def save_presets(scene_speeds, scene_drifts, delay=10.0):
         _presets_timer.daemon = True
         _presets_timer.start()
 
-def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb):
+def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb,
+                    bri_min_dmx=0.0, bri_max_dmx=1.0):
     """Persist both brightness windows (strip + bulb, split 2026-09) as top-level settings
     keys. Infrequent (a knob you set occasionally), so write straight through on a daemon
     thread — durable, same fsync path as the presets."""
     bmin_s, bmax_s = float(bri_min_strip), float(bri_max_strip)
     bmin_b, bmax_b = float(bri_min_bulb), float(bri_max_bulb)
+    bmin_d, bmax_d = float(bri_min_dmx), float(bri_max_dmx)
 
     def _write():
         try:
@@ -8798,6 +8800,8 @@ def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb):
                 data['bri_max_strip'] = bmax_s
                 data['bri_min_bulb'] = bmin_b
                 data['bri_max_bulb'] = bmax_b
+                data['bri_min_dmx'] = bmin_d
+                data['bri_max_dmx'] = bmax_d
                 # Legacy shared keys removed on write now that the two are independent — leaving
                 # them would let a future downgrade/rollback read stale, pre-split values.
                 data.pop('bri_min', None)
@@ -10236,6 +10240,13 @@ class SceneEngine:
         self.bri_max_strip_target = 1.0
         self.bri_min_bulb_target = 0.0
         self.bri_max_bulb_target = 1.0
+        # Wired DMX pars get their own window (2026-10-10): a par is far brighter than a bulb at
+        # the same value, so sharing the bulb slider meant one could never be set for the other.
+        # Same curve as a bulb (BRI_REF_MIN floor) — _bri_apply(strip="dmx").
+        self.bri_min_dmx = 0.0
+        self.bri_max_dmx = 1.0
+        self.bri_min_dmx_target = 0.0
+        self.bri_max_dmx_target = 1.0
         self._bri_gen = 0
         self._bri_stop = threading.Event()
         self._bri_thread = None
@@ -14799,8 +14810,7 @@ class SceneEngine:
                     # STRIP_REF_MIN instead of silently inheriting the bulb floor (see _bri_apply).
                     # A bulb-string device is excluded — it wants the bulb floor/curve, not the
                     # strip one (see _bulb_string_indices).
-                    cr, cg, cb, con, _ = self._bri_apply(r, g, b, on,
-                        strip=i in self._strip_indices and i not in self._bulb_string_indices)
+                    cr, cg, cb, con, _ = self._bri_apply(r, g, b, on, strip=self._bri_kind(i))
                 else:
                     cr, cg, cb, con = rr, rg, rb, rest_on                 # rest: raw, bypasses window
                 if i in self._strip_indices:
@@ -18059,8 +18069,7 @@ class SceneEngine:
             else:
                 # A bulb-string device wants the bulb floor/curve, not the strip one — see
                 # _bulb_string_indices.
-                rr, rg, rb, ron, rrest = self._bri_apply(r, g, b, on,
-                    strip=index in self._strip_indices and index not in self._bulb_string_indices)
+                rr, rg, rb, ron, rrest = self._bri_apply(r, g, b, on, strip=self._bri_kind(index))
             # A strip/multi-zone device renders as one coherent whole-device color here (the
             # universal fallback for every scene except Rainbow, which paints it per-segment) —
             # UNLESS it's held/fading, in which case only its first segment takes the boost so
@@ -18199,21 +18208,26 @@ class SceneEngine:
         Why it matters: _bri_apply runs once per SLOT per frame and was 24% of the scene loop
         (cumulative) in the 2026-09-09 router profile, nearly all of it recomputing eff_min /
         eff_max / span / win — four values that are constant across every slot of a frame."""
-        key = ((self.bri_min_strip, self.bri_max_strip) if strip
-               else (self.bri_min_bulb, self.bri_max_bulb))
+        if strip == "dmx":
+            key = (self.bri_min_dmx, self.bri_max_dmx)
+        elif strip:
+            key = (self.bri_min_strip, self.bri_max_strip)
+        else:
+            key = (self.bri_min_bulb, self.bri_max_bulb)
         hit = self._bri_tbl.get(strip)
         if hit is not None and hit[0] == key:
             return hit[1], hit[2], hit[3]
-        if strip:
+        if strip is True:
             ceiling = self.bri_max_strip
             eff_min = self.STRIP_REF_MIN + self.STRIP_MIN_GAIN * self.bri_min_strip
             eff_max = max(ceiling, eff_min)
             tbl = [eff_min + (eff_max - eff_min) * (m / 255.0) for m in range(256)]
         else:
-            ceiling = self.BRI_REF_MIN + (1.0 - self.BRI_REF_MIN) * self.bri_max_bulb
+            bmin, bmax = key        # the bulb pair, or the DMX pair on the same curve
+            ceiling = self.BRI_REF_MIN + (1.0 - self.BRI_REF_MIN) * bmax
             span = 1.0 - self.BRI_REF_MIN
             win = 1.0 - self.BRI_REF_MIN
-            eff_min = self.BRI_REF_MIN + win * self.bri_min_bulb
+            eff_min = self.BRI_REF_MIN + win * bmin
             tbl = []
             for m in range(256):
                 v = m / 255.0
@@ -18223,6 +18237,15 @@ class SceneEngine:
         tbl = [(-1.0 if nv <= 0.001 else nv) for nv in tbl]
         self._bri_tbl[strip] = (key, tbl, ceiling, eff_min)
         return tbl, ceiling, eff_min
+
+    def _bri_kind(self, i):
+        """_bri_apply's `strip` argument for device i: True (strip curve), "dmx" (a wired par,
+        its own window on the bulb curve) or False (bulb, and a bulb-string device)."""
+        if i in self._strip_indices and i not in self._bulb_string_indices:
+            return True
+        if i < len(self.light_map) and is_dmx(self.light_map[i]):
+            return "dmx"
+        return False
 
     def _bri_apply(self, r, g, b, on, strip=False):
         """Remap a frame pixel's brightness (value) into the live global window
@@ -18291,7 +18314,7 @@ class SceneEngine:
         """What an unlit pixel shows in DARK_REST_SCENES: _dark_rest_rgb, except on a strip in
         STRIP_BLACK_GAP_SCENES, where it is true black at Min 0 and the Min thumb lifts it from
         there (its share of eff_min above STRIP_REF_MIN), with no DARK_REST_MIN clamp."""
-        if strip and self.current in self.STRIP_BLACK_GAP_SCENES:
+        if strip is True and self.current in self.STRIP_BLACK_GAP_SCENES:
             return self._dark_rest_rgb(eff_max_ceiling, eff_min - self.STRIP_REF_MIN, clamp=False)
         return self._dark_rest_rgb(eff_max_ceiling, eff_min)
 
@@ -18353,6 +18376,9 @@ class SceneEngine:
         if kind == "bulb":
             self.bri_min_bulb_target = bmin
             self.bri_max_bulb_target = bmax
+        elif kind == "dmx":
+            self.bri_min_dmx_target = bmin
+            self.bri_max_dmx_target = bmax
         else:
             self.bri_min_strip_target = bmin
             self.bri_max_strip_target = bmax
@@ -18406,7 +18432,7 @@ class SceneEngine:
         # a time. Own thread + generation guard so it never fights the drift/glide thread (which
         # owns _drift_thread).
         start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb,
-                 self.white_warmth)
+                 self.white_warmth, self.bri_min_dmx, self.bri_max_dmx)
         t0 = time.monotonic()
         while not self._bri_stop.is_set() and self._bri_gen == gen:
             frac = (time.monotonic() - t0) / self.BRI_EASE_S
@@ -18417,6 +18443,8 @@ class SceneEngine:
             self.bri_min_bulb  = start[2] + (self.bri_min_bulb_target  - start[2]) * frac
             self.bri_max_bulb  = start[3] + (self.bri_max_bulb_target  - start[3]) * frac
             self.white_warmth  = start[4] + (self.white_warmth_target  - start[4]) * frac
+            self.bri_min_dmx   = start[5] + (self.bri_min_dmx_target   - start[5]) * frac
+            self.bri_max_dmx   = start[6] + (self.bri_max_dmx_target   - start[6]) * frac
             if self._live_color_is_white:
                 self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
@@ -18424,6 +18452,7 @@ class SceneEngine:
         if self._bri_gen == gen and not self._bri_stop.is_set():
             self.bri_min_strip, self.bri_max_strip = self.bri_min_strip_target, self.bri_max_strip_target
             self.bri_min_bulb, self.bri_max_bulb = self.bri_min_bulb_target, self.bri_max_bulb_target
+            self.bri_min_dmx, self.bri_max_dmx = self.bri_min_dmx_target, self.bri_max_dmx_target
             self.white_warmth = self.white_warmth_target
             if self._live_color_is_white:
                 self.staged_color = self.live_color = self._warm_white()
@@ -18757,7 +18786,8 @@ class SceneEngine:
                     self.virtual.set_light(i, hr, hg, hb, hon)
         if self.real:
             self._last_frame_t = time.monotonic()
-            if held_or_fading or self._strip_indices:
+            dmx_idx = {i for i, ip in enumerate(self.light_map) if is_dmx(ip)}
+            if held_or_fading or self._strip_indices or dmx_idx:
                 # A held bulb needs the full-bright boost and a strip needs a whole-device fill;
                 # set_all can't override per index, so fan out by index whenever either is present
                 # (held = rare/only during a touch; strips = whenever the rig has one). Two
@@ -18765,6 +18795,8 @@ class SceneEngine:
                 # silently inheriting the bulb floor (see _bri_apply / _set_indices' same fix).
                 rr, rg, rb, ron, _ = self._bri_apply(r, g, b, on)
                 sr, sg, sb, son, _ = self._bri_apply(r, g, b, on, strip=True)
+                if dmx_idx:
+                    dr, dg, db, don, _ = self._bri_apply(r, g, b, on, strip="dmx")
                 for i, ip in enumerate(self.light_map):
                     if ip is None:
                         continue
@@ -18774,6 +18806,8 @@ class SceneEngine:
                                                                  warm=i not in self._strip_indices)
                     elif i in self._strip_indices and i not in self._bulb_string_indices:
                         cr, cg, cb, con = sr, sg, sb, son
+                    elif i in dmx_idx:
+                        cr, cg, cb, con = dr, dg, db, don
                     else:
                         cr, cg, cb, con = rr, rg, rb, ron
                     if i in self._strip_indices:
@@ -25094,6 +25128,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_max_strip": engine.bri_max_strip_target,
                     "bri_min_bulb": engine.bri_min_bulb_target,
                     "bri_max_bulb": engine.bri_max_bulb_target,
+                    "bri_min_dmx": engine.bri_min_dmx_target,
+                    "bri_max_dmx": engine.bri_max_dmx_target,
+                    "dmx_count": dmx_output().count,     # the UI hides the DMX rail at 0
                     "white_warmth": engine.white_warmth_target,
                     "live_color_is_white": engine._live_color_is_white,
                     "row_layout": engine.row_layout,
@@ -25680,16 +25717,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # kind picks which slider this call is for — split strip/bulb 2026-09 (was one
                 # shared window); defaults to strip for any older client that omits it.
                 bmin = float(body["min"]); bmax = float(body["max"])
-                kind = "bulb" if body.get("kind") == "bulb" else "strip"
+                kind = body.get("kind") if body.get("kind") in ("bulb", "dmx") else "strip"
                 if bmin > 1.0 or bmax > 1.0:
                     bmin /= 100.0; bmax /= 100.0
                 engine.set_brightness(bmin, bmax, kind)
                 save_brightness(engine.bri_min_strip_target, engine.bri_max_strip_target,
-                                 engine.bri_min_bulb_target, engine.bri_max_bulb_target)
+                                 engine.bri_min_bulb_target, engine.bri_max_bulb_target,
+                                 engine.bri_min_dmx_target, engine.bri_max_dmx_target)
                 self._json({"bri_min_strip": engine.bri_min_strip_target,
                             "bri_max_strip": engine.bri_max_strip_target,
                             "bri_min_bulb": engine.bri_min_bulb_target,
-                            "bri_max_bulb": engine.bri_max_bulb_target})
+                            "bri_max_bulb": engine.bri_max_bulb_target,
+                            "bri_min_dmx": engine.bri_min_dmx_target,
+                            "bri_max_dmx": engine.bri_max_dmx_target})
             elif self.path == "/warmth":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -26455,6 +26495,13 @@ def main():
             engine.bri_max_strip = engine.bri_max_strip_target = bmax_s
             engine.bri_min_bulb = engine.bri_min_bulb_target = bmin_b
             engine.bri_max_bulb = engine.bri_max_bulb_target = bmax_b
+        if "bri_min_dmx" in settings or "bri_max_dmx" in settings:
+            bmin_d = max(0.0, min(1.0, float(settings.get("bri_min_dmx", 0.0))))
+            bmax_d = max(0.0, min(1.0, float(settings.get("bri_max_dmx", 1.0))))
+            if bmax_d - bmin_d < 0.20:
+                bmax_d = min(1.0, bmin_d + 0.20)
+            engine.bri_min_dmx = engine.bri_min_dmx_target = bmin_d
+            engine.bri_max_dmx = engine.bri_max_dmx_target = bmax_d
         _warmth = load_white_warmth(settings)
         if _warmth is not None:
             engine.white_warmth = engine.white_warmth_target = _warmth
