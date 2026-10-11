@@ -5505,6 +5505,9 @@ def _rearm_all_strips(reason):
         return
     if not ips:
         return
+    if not getattr(engine, "strip_auto_rearm", True):
+        engine._auto_rearm_blocked("%d strip(s)" % len(ips), reason)
+        return
     print(f"[Strips] {reason} — re-arming {len(ips)} strip(s) as a precaution")
     for ip in ips:
         engine.strips.rearm(ip)
@@ -10683,6 +10686,11 @@ class SceneEngine:
         self._joining = set()              # ips _on_light_joined is already handling
         self._joining_lock = threading.Lock()
         self._rearm_t = {}                 # ip -> monotonic time of its last re-arm; see REARM_DEDUPE_S
+        # Health panel switch "Auto re-arm strips" (settings strip_auto_rearm, default on). Off
+        # stops the re-arms the rig does BY ITSELF when a strip seems to come back (watchdog,
+        # rejoin, address move, new device on the LAN) — to test whether they were needed.
+        # Map's own re-arms, a segment-count change and the Re-sync Strips button still run.
+        self.strip_auto_rearm = load_settings().get("strip_auto_rearm", True) is not False
         self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
         self._light_heard_t = {}       # ip -> monotonic time the health sweep last heard it; the
                                        # LIGHT-DROP line says how long it had been silent
@@ -13039,12 +13047,27 @@ class SceneEngine:
                 _diag_record("RECONNECT", f"L{pos} {c['old']}→{moves[pos]} ({why})")
             self._resolve_seg_counts_live()
             for ip in rearm:
+                if self._auto_rearm_blocked(ip, "moved to a new address"):
+                    continue
                 try:
                     self.strips.rearm(ip)
                     self._strip_worker_rearm(ip)
                     self._stamp_rearm(ip)
                 except Exception:
                     pass
+
+    def _auto_rearm_blocked(self, ip, why):
+        """True when the Health switch has automatic strip re-arms off. Logs the one that was
+        skipped, so the panel shows how often the rig WOULD have re-armed."""
+        if getattr(self, "strip_auto_rearm", True):
+            return False
+        _diag_record("REARM-OFF", f"{ip} {why} — skipped, auto re-arm is off")
+        try:
+            _tm_event("STRIP-REARM-OFF", "%s %s — not re-armed (switch off)"
+                      % (self._light_label(ip), why), sev=1)
+        except Exception:
+            pass
+        return True
 
     def _stamp_rearm(self, ip):
         rt = getattr(self, "_rearm_t", None)
@@ -13155,6 +13178,8 @@ class SceneEngine:
         if ip in drv.strip_ips or ip in self._strip_n:
             if self._rearmed_recently(ip):
                 _diag_record("JOIN", f"L{pos} {ip} ({note}) — strip already re-armed")
+                return
+            if self._auto_rearm_blocked(ip, "rejoined the wifi"):
                 return
             self.strips.rearm(ip)
             self._strip_worker_rearm(ip)
@@ -13866,6 +13891,9 @@ class SceneEngine:
                         if misses.get(ip, 0) >= threshold and self._rearmed_recently(ip):
                             _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes"
                                                   " — already re-armed on joining")
+                        elif (misses.get(ip, 0) >= threshold
+                              and self._auto_rearm_blocked(ip, f"back after {misses[ip]} missed probes")):
+                            pass
                         elif misses.get(ip, 0) >= threshold:
                             print(f"[Strips] {ip} back after {misses[ip]} missed probes — razer re-armed")
                             _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes")
@@ -24936,6 +24964,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # Wired DMX fixtures Map adds to its line (DmxOutput).
                             "dmx_count": dmx_output().count,
                             "dmx_enabled": dmx_output().enabled,
+                            "strip_auto_rearm": engine.strip_auto_rearm,
                             "dmx_max": dmx_output().max_count(),
                             # So the panel can say what to set each fixture's address to.
                             "dmx_addresses": [dmx_start(a) for a in DmxOutput(
@@ -25710,6 +25739,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "beat_sync" in body:
                     engine.beat_sync = bool(body["beat_sync"])
+                if "strip_auto_rearm" in body:
+                    engine.strip_auto_rearm = bool(body["strip_auto_rearm"])
+                    on = engine.strip_auto_rearm
+                    mutate_settings(lambda data: data.__setitem__("strip_auto_rearm", on))
                 if "dmx_enabled" in body:
                     def _merge_dmx_on(data):
                         d = dict(data.get("dmx") or {})

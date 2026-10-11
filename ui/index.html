@@ -1590,6 +1590,13 @@
     .health-restart > span.hold-label { position: relative; z-index: 1; }
     .health-resync { color: #6a6; background: #111; border-color: #2a5a2a !important; }
     .health-resync:disabled { color: #555; border-color: #262626 !important; }
+    /* Auto re-arm switch: green when the rig re-arms strips by itself, amber when that is off. */
+    .health-rearm { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+                    padding: 9px; border-radius: 8px; border: 1px solid #2a5a2a; font-size: 11px;
+                    font-weight: 700; letter-spacing: 1px; cursor: pointer; color: #6a6; background: #111; }
+    .health-rearm.off { color: #d93; border-color: #6a4a1a; }
+    .health-rearm input { margin: 0; accent-color: #6a6; }
+    .health-rearm.off input { accent-color: #d93; }
     /* Built for a two-second glance mid-show, and for "what did I miss" afterwards. Four tiles
        that never move, a one-line count of tonight's trouble, a timeline read for SHAPE (detail
        only on tap), and a problem-lights list that does not exist on a good night. The old panel
@@ -2816,6 +2823,13 @@
                 title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart (hold)</span></button>
         <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
                 title="Force every strip back into streaming mode. Use when a strip is stuck on one colour.">Re-sync Strips</button>
+        <!-- 2026-10-11: off stops the re-arms the rig does by itself when a strip seems to come
+             back (each one is a visible blink). Skipped ones still show on the timeline. -->
+        <label class="health-rearm" id="health-rearm"
+               title="Unticked: strips are never re-armed automatically. Re-sync Strips still works.">
+          <input type="checkbox" id="health-rearm-box" checked onchange="setStripAutoRearm(this.checked)">
+          <span>Auto Re-arm</span>
+        </label>
         <button class="device-filter-cancel" onclick="closeHealth()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeHealth)">Exit</button>
       </div>
@@ -6928,6 +6942,7 @@
     'AUDIO-LAG':     ['warn', 'Sound fell behind', 'audio'],
     'STRIP-REARM':   ['warn', null, 'strips'],
     'STRIP-RESYNC':  ['info', null, 'strips'],
+    'STRIP-REARM-OFF': ['info', null, 'strips'],   // one the switch stopped
     'STRIP-WORKER':  ['warn', 'Strip sender restarted', 'strips'],
     'STALL':         ['bad',  null, null],     // the server names the scene and how long
     'SCENE-CRASH':   ['bad',  null, null],
@@ -6961,10 +6976,25 @@
     // record, not from this poll.
     if (_healthPollSaved === null) { _healthPollSaved = _pollIntervalMs; _pollIntervalMs = 200; }
     _healthFetch();
+    fetch('/settings').then(r => r.json())
+      .then(s => _showStripAutoRearm(s.strip_auto_rearm !== false)).catch(() => {});
     if (_healthTimer) clearInterval(_healthTimer);
     // 2s, because the server samples at 1Hz — polling faster returns nothing new, and would
     // repeat the mistake that made /diag itself a source of lag.
     _healthTimer = setInterval(_healthFetch, 2000);
+  }
+
+  function _showStripAutoRearm(on) {
+    document.getElementById('health-rearm-box').checked = on;
+    document.getElementById('health-rearm').classList.toggle('off', !on);
+  }
+  function setStripAutoRearm(on) {
+    _showStripAutoRearm(on);
+    fetch('/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ strip_auto_rearm: on }),
+    }).catch(() => {});
   }
 
   function closeHealth() {
