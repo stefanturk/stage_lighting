@@ -4945,9 +4945,9 @@ class DmxOutput:
     Only the RGB channels ease: a fixed channel (strobe, mode) must never sweep through values.
     `buf` stays the engine's target; `last_frame` is what went out.
 
-    `delay_s` holds every frame back that long before it goes out (0.2 by default; strips use
-    DEVICE_DELAY_DEFAULT_STRIP_S 0.1): a par reacts instantly, so undelayed it ran ahead of the
-    Govee lights beside it. Beat Light's flash is already baked into `buf` by _send_ip, so it
+    `delay_s` holds every frame back that long before it goes out (default 0 = off since
+    2026-10-11: the user found 0.2 unnecessary by eye; strips use DEVICE_DELAY_DEFAULT_STRIP_S
+    0.1). Kept as a setting in case a par ever needs to wait for the Govee lights beside it. Beat Light's flash is already baked into `buf` by _send_ip, so it
     rides the same line and stays on the colour it flashes -- unlike strips, no separate
     pulse queue is needed.
 
@@ -4961,7 +4961,7 @@ class DmxOutput:
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
-                "smooth_s": 0.1, "delay_s": 0.2, "enabled": True}
+                "smooth_s": 0.1, "delay_s": 0.0, "enabled": True}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
