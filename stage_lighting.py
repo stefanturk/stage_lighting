@@ -4961,7 +4961,7 @@ class DmxOutput:
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
-                "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 20, "sender": "process",
+                "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 8, "sender": "thread",
                 "enabled": True}
 
     def __init__(self, cfg=None):
@@ -4978,13 +4978,14 @@ class DmxOutput:
         self.smooth_s = max(0.0, float(c["smooth_s"]))
         self.delay_s = max(0.0, min(2.0, float(c["delay_s"])))
         # Quiet time after each serial frame before the next BREAK (see _send_serial). Bigger is
-        # fewer frames a second but more room for USB/Pi timing jitter. 8 -> 20 on 2026-10-11
-        # after 6 pars on long cable flashed off now and then: ~29 -> ~23 frames/s.
+        # fewer frames a second but more room for USB/Pi timing jitter. Tried 20 on 2026-10-11
+        # for 6 pars on long cable that flashed off now and then; no better by eye, back to 8.
         self.gap_s = max(0.001, min(0.2, float(c["gap_ms"]) / 1000.0))
-        # "process" (default since 2026-10-11): the serial backend's wire timing runs in
+        # "thread" (default): the in-process _send_serial. "process": the wire timing runs in
         # dmx_wire.py, a child process that only repeats the latest frame, so this process's
-        # GIL can't hold a frame up. "thread": the old in-process _send_serial, kept to compare.
-        self.sender = "thread" if str(c["sender"]) == "thread" else "process"
+        # GIL can't hold a frame up. Tried as the default 2026-10-11 against occasional
+        # flash-offs; by eye no better, maybe worse, so it is opt-in.
+        self.sender = "process" if str(c["sender"]) == "process" else "thread"
         self._child = None          # the dmx_wire.py Popen, see _send_child
         self._child_retry_t = 0.0   # no respawn before this (monotonic), so no cable = no storm
         self._child_err = None      # the child's last "ERR ..." line
@@ -5146,12 +5147,10 @@ class DmxOutput:
         wait = self._wire_free - time.monotonic()
         if wait > 0:
             time.sleep(wait)
-        # BREAK and mark-after-break well past the minimums (88us / 8us): some fixtures are picky,
-        # and the sleeps are only a floor anyway.
         s.break_condition = True        # BREAK: line low >= 88us
-        time.sleep(0.0002)
+        time.sleep(0.00015)
         s.break_condition = False       # mark-after-break >= 8us
-        time.sleep(0.0001)
+        time.sleep(0.00002)
         s.write(b"\x00" + frame)       # start code 0, then all 512 channels
         s.flush()
         # 11 bits a slot at 250k baud, plus the gap (gap_ms)
@@ -25846,7 +25845,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     def _merge_dmx_wire(data):
                         d = dict(data.get("dmx") or {})
                         if "dmx_sender" in body:
-                            d["sender"] = "thread" if body["dmx_sender"] == "thread" else "process"
+                            d["sender"] = "process" if body["dmx_sender"] == "process" else "thread"
                         if "dmx_gap_ms" in body:
                             try:
                                 d["gap_ms"] = max(1, min(200, int(body["dmx_gap_ms"])))
