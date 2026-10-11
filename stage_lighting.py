@@ -4980,6 +4980,7 @@ class DmxOutput:
         # them and the universe is held at 0 (the count is kept for switching back on).
         self.enabled = bool(c["enabled"])
         self._serial = None
+        self._wire_free = 0.0       # monotonic time the last serial frame is off the wire
         self.buf = bytearray(512)
         self._out = [0.0] * 512     # eased output, see smooth_s
         self._ease = sorted({s - 1 + off - 1 for s in range(self.spacing, 513, self.spacing)
@@ -5120,12 +5121,22 @@ class DmxOutput:
             self._serial = serial.Serial(self._serial_port(), baudrate=250000, bytesize=8,
                                          parity="N", stopbits=2, timeout=1, write_timeout=1)
         s = self._serial
+        # flush() is no proof the frame left: on the Mac it returns at once (measured 0.04ms for
+        # a 22.6ms frame), so the next BREAK could land on the tail of the frame still going
+        # out. That misframes the universe and both pars blink dark for a frame (by eye,
+        # 2026-10-10: "brief off and back on, both at once", in waves). Wait out the wire time
+        # ourselves, plus room for USB latency before the bytes start moving.
+        wait = self._wire_free - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
         s.break_condition = True        # BREAK: line low >= 88us
         time.sleep(0.00015)
         s.break_condition = False       # mark-after-break >= 8us
         time.sleep(0.00002)
         s.write(b"\x00" + frame)       # start code 0, then all 512 channels
         s.flush()
+        # 11 bits a slot at 250k baud, plus 8ms margin
+        self._wire_free = time.monotonic() + (len(frame) + 1) * 11 / 250000.0 + 0.008
 
     def _send(self, frame):
         self.last_frame = frame
