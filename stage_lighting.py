@@ -4961,7 +4961,7 @@ class DmxOutput:
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
-                "smooth_s": 0.1, "delay_s": 0.0, "enabled": True}
+                "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 20, "enabled": True}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -4976,6 +4976,10 @@ class DmxOutput:
         self.port = str(c["port"])
         self.smooth_s = max(0.0, float(c["smooth_s"]))
         self.delay_s = max(0.0, min(2.0, float(c["delay_s"])))
+        # Quiet time after each serial frame before the next BREAK (see _send_serial). Bigger is
+        # fewer frames a second but more room for USB/Pi timing jitter. 8 -> 20 on 2026-10-11
+        # after 6 pars on long cable flashed off now and then: ~29 -> ~23 frames/s.
+        self.gap_s = max(0.001, min(0.2, float(c["gap_ms"]) / 1000.0))
         # Devices panel "on" switch for every wired light at once. Off: Map stops offering
         # them and the universe is held at 0 (the count is kept for switching back on).
         self.enabled = bool(c["enabled"])
@@ -5129,14 +5133,16 @@ class DmxOutput:
         wait = self._wire_free - time.monotonic()
         if wait > 0:
             time.sleep(wait)
+        # BREAK and mark-after-break well past the minimums (88us / 8us): some fixtures are picky,
+        # and the sleeps are only a floor anyway.
         s.break_condition = True        # BREAK: line low >= 88us
-        time.sleep(0.00015)
+        time.sleep(0.0002)
         s.break_condition = False       # mark-after-break >= 8us
-        time.sleep(0.00002)
+        time.sleep(0.0001)
         s.write(b"\x00" + frame)       # start code 0, then all 512 channels
         s.flush()
-        # 11 bits a slot at 250k baud, plus 8ms margin
-        self._wire_free = time.monotonic() + (len(frame) + 1) * 11 / 250000.0 + 0.008
+        # 11 bits a slot at 250k baud, plus the gap (gap_ms)
+        self._wire_free = time.monotonic() + (len(frame) + 1) * 11 / 250000.0 + self.gap_s
 
     def _send(self, frame):
         self.last_frame = frame
