@@ -4961,7 +4961,8 @@ class DmxOutput:
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
-                "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 20, "enabled": True}
+                "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 20, "sender": "process",
+                "enabled": True}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -4980,6 +4981,16 @@ class DmxOutput:
         # fewer frames a second but more room for USB/Pi timing jitter. 8 -> 20 on 2026-10-11
         # after 6 pars on long cable flashed off now and then: ~29 -> ~23 frames/s.
         self.gap_s = max(0.001, min(0.2, float(c["gap_ms"]) / 1000.0))
+        # "process" (default since 2026-10-11): the serial backend's wire timing runs in
+        # dmx_wire.py, a child process that only repeats the latest frame, so this process's
+        # GIL can't hold a frame up. "thread": the old in-process _send_serial, kept to compare.
+        self.sender = "thread" if str(c["sender"]) == "thread" else "process"
+        self._child = None          # the dmx_wire.py Popen, see _send_child
+        self._child_retry_t = 0.0   # no respawn before this (monotonic), so no cable = no storm
+        self._child_err = None      # the child's last "ERR ..." line
+        self._child_frame = None    # last frame written to it, and when
+        self._child_sent_t = 0.0
+        self.gap_ms = 0.0           # child: longest time between two frames over the last second
         # Devices panel "on" switch for every wired light at once. Off: Map stops offering
         # them and the universe is held at 0 (the count is kept for switching back on).
         self.enabled = bool(c["enabled"])
@@ -5105,7 +5116,9 @@ class DmxOutput:
                 self._send(frame)
                 self._sent_t = now
             t0, n0 = self._rate_mark
-            if now - t0 >= 1.0:
+            if self._child is not None:
+                pass                # the child reports the true wire rate (see _child_stats)
+            elif now - t0 >= 1.0:
                 self.rate = (self.sent - n0) / (now - t0)
                 self._rate_mark = (now, self.sent)
             # a full serial frame takes ~23ms to drain, so wait out only what's left of the tick
@@ -5150,7 +5163,9 @@ class DmxOutput:
             self.sent += 1
             return
         try:
-            if self.backend == "serial":
+            if self.backend == "serial" and self.sender == "process":
+                self._send_child(frame)
+            elif self.backend == "serial":
                 self._send_serial(frame)
             else:
                 if self._client is None:
@@ -5165,8 +5180,12 @@ class DmxOutput:
                           % (self._ok_t - self._down_since), sev=1)
                 self._down_since = None
             self._err = None
+        except _DmxRetryWait:
+            pass                    # still down, already reported; see _send_child
         except Exception as exc:
             self._client = None
+            self._kill_child()
+            self.rate = 0.0
             if self._serial is not None:
                 try:
                     self._serial.close()
@@ -5182,13 +5201,82 @@ class DmxOutput:
                 print("[DMX] send failed (%s: %s) -- retrying quietly" % (type(exc).__name__, exc))
                 _diag_record("DMX", "send failed: %s" % (exc,))
 
+    def _send_child(self, frame):
+        """Hand the frame to dmx_wire.py, starting it if needed. Raises when it isn't running,
+        so _send's DMX-LOST / DMX-BACK bookkeeping works as for the in-process sender."""
+        now = time.monotonic()
+        p = self._child
+        if p is not None and p.poll() is not None:
+            self._child = None
+            raise IOError(self._child_err or "DMX sender stopped (exit %s)" % p.returncode)
+        if p is None:
+            if now < self._child_retry_t:
+                raise _DmxRetryWait()
+            self._child_retry_t = now + 2.0
+            port = self._serial_port()          # raises with no cable: nothing to start
+            self._child_err = None
+            p = subprocess.Popen(
+                [sys.executable, "-u", str(Path(__file__).parent / "dmx_wire.py"), port,
+                 str(self.gap_s * 1000.0)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self._child = p
+            self._child_frame = None
+            threading.Thread(target=self._child_stats, args=(p,), name="dmx-wire-stat",
+                             daemon=True).start()
+        # Only what changed, plus a refresh: the child repeats the latest frame on its own.
+        if frame != self._child_frame or now - self._child_sent_t >= 0.5:
+            p.stdin.write(frame)
+            p.stdin.flush()
+            self._child_frame = frame
+            self._child_sent_t = now
+
+    def _child_stats(self, p):
+        """Read dmx_wire.py's lines: once a second the frames it put out and the longest
+        pause between two of them, which goes on the Health timeline when it is long enough
+        for a fixture to notice."""
+        expect_ms = ((512 + 1) * 11 / 250000.0 + self.gap_s) * 1000.0
+        for raw in p.stdout:
+            parts = raw.decode("utf-8", "replace").split()
+            if not parts:
+                continue
+            if parts[0] == "STAT" and len(parts) == 3:
+                try:
+                    n, worst = int(parts[1]), float(parts[2])
+                except ValueError:
+                    continue
+                if p is self._child:
+                    self.rate = float(n)
+                    self.gap_ms = worst
+                if worst > expect_ms + 100.0:
+                    _tm_event("DMX-GAP", "DMX signal paused %.0f ms" % worst, sev=2)
+            elif parts[0] == "ERR":
+                self._child_err = " ".join(parts[1:])
+
+    def _kill_child(self):
+        p, self._child = self._child, None
+        if p is None:
+            return
+        try:
+            p.stdin.close()
+        except Exception:
+            pass
+        try:
+            p.terminate()
+        except Exception:
+            pass
+
     def stop(self):
         self._stop.set()
+        self._kill_child()
         if self._serial is not None:
             try:
                 self._serial.close()
             except Exception:
                 pass
+
+
+class _DmxRetryWait(Exception):
+    """_send_child between respawns: the sender is still down and that is already reported."""
 
 
 _DMX = [None]
@@ -5204,9 +5292,12 @@ def dmx_output():
 def dmx_configure(cfg):
     """Replace the DmxOutput (settings changed, or the simulator wants a null one)."""
     old = _DMX[0]
-    _DMX[0] = DmxOutput(cfg)
+    new = DmxOutput(cfg)
     if old is not None:
         old.stop()
+        with old._lock:
+            new.buf[:] = old.buf        # keep the picture: the engine only re-sends on change
+    _DMX[0] = new
     return _DMX[0]
 
 
@@ -25749,6 +25840,22 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     engine.strip_auto_rearm = bool(body["strip_auto_rearm"])
                     on = engine.strip_auto_rearm
                     mutate_settings(lambda data: data.__setitem__("strip_auto_rearm", on))
+                if "dmx_sender" in body or "dmx_gap_ms" in body:
+                    # Wire-timing knobs for a dumb DMX cable (DmxOutput "sender", "gap_ms"), set
+                    # from a curl while testing on site; no panel control on purpose.
+                    def _merge_dmx_wire(data):
+                        d = dict(data.get("dmx") or {})
+                        if "dmx_sender" in body:
+                            d["sender"] = "thread" if body["dmx_sender"] == "thread" else "process"
+                        if "dmx_gap_ms" in body:
+                            try:
+                                d["gap_ms"] = max(1, min(200, int(body["dmx_gap_ms"])))
+                            except (TypeError, ValueError):
+                                pass
+                        data["dmx"] = d
+                    mutate_settings(_merge_dmx_wire)
+                    if not engine._sim_devices:
+                        dmx_configure(load_settings().get("dmx"))
                 if "dmx_enabled" in body:
                     def _merge_dmx_on(data):
                         d = dict(data.get("dmx") or {})
@@ -26165,7 +26272,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # shipped by scp, on a path with none of this route's auth, size cap or restart.
                 # Found 2026-09-21, shipping a gain change that lives entirely in that file.
                 ALLOWED = {'stage_lighting.py', 'strip_worker.py', 'run.py', 'ui24_audio.py',
-                           'ui/index.html'}
+                           'dmx_wire.py', 'ui/index.html'}
                 if fname not in ALLOWED:
                     self.send_response(400); self.end_headers(); return
                 content_length = int(self.headers.get('Content-Length', 0))
@@ -26183,7 +26290,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # colour instead of raising.
                 # ui24_audio.py is imported by the capture child at startup, so a push with no
                 # restart leaves the running child on the old code -- same skew argument as above.
-                if fname in ('stage_lighting.py', 'strip_worker.py', 'run.py', 'ui24_audio.py'):
+                # dmx_wire.py: same, it is only read when the DMX sender child starts.
+                if fname in ('stage_lighting.py', 'strip_worker.py', 'run.py', 'ui24_audio.py',
+                             'dmx_wire.py'):
                     _restart_for_supervisor('deploy')
             else:
                 self.send_response(404); self.end_headers()
