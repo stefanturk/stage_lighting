@@ -4961,7 +4961,7 @@ class DmxOutput:
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
-                "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 8, "sender": "thread",
+                "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 8, "sender": "thread", "break": "baud",
                 "enabled": True}
 
     def __init__(self, cfg=None):
@@ -4986,6 +4986,12 @@ class DmxOutput:
         # GIL can't hold a frame up. Tried as the default 2026-10-11 against occasional
         # flash-offs; by eye no better, maybe worse, so it is opt-in.
         self.sender = "process" if str(c["sender"]) == "process" else "thread"
+        # How the serial backend starts each frame. "baud" (default): one 0x00 byte at 76800
+        # baud, i.e. 117us low then 26us high, then back to 250000. "ioctl": pyserial's
+        # break_condition. On the Pi (Linux ftdi_sio) the ioctl BREAK made 6 pars flash about
+        # once a second even on a still frame with nothing else running; the baud break gave
+        # 0 flashes in the same test (scripts/pi_dmx_diag.sh B vs E, 2026-10-11).
+        self.break_mode = "ioctl" if str(c["break"]) == "ioctl" else "baud"
         self._child = None          # the dmx_wire.py Popen, see _send_child
         self._child_retry_t = 0.0   # no respawn before this (monotonic), so no cable = no storm
         self._child_err = None      # the child's last "ERR ..." line
@@ -5147,10 +5153,17 @@ class DmxOutput:
         wait = self._wire_free - time.monotonic()
         if wait > 0:
             time.sleep(wait)
-        s.break_condition = True        # BREAK: line low >= 88us
-        time.sleep(0.00015)
-        s.break_condition = False       # mark-after-break >= 8us
-        time.sleep(0.00002)
+        if self.break_mode == "baud":
+            s.baudrate = 76800
+            s.write(b"\x00")           # BREAK 117us + mark-after-break 26us, see break_mode
+            s.flush()
+            time.sleep(0.003)           # flush() can return before the byte left (Mac)
+            s.baudrate = 250000
+        else:
+            s.break_condition = True    # BREAK: line low >= 88us
+            time.sleep(0.00015)
+            s.break_condition = False   # mark-after-break >= 8us
+            time.sleep(0.00002)
         s.write(b"\x00" + frame)       # start code 0, then all 512 channels
         s.flush()
         # 11 bits a slot at 250k baud, plus the gap (gap_ms)
@@ -5216,7 +5229,7 @@ class DmxOutput:
             self._child_err = None
             p = subprocess.Popen(
                 [sys.executable, "-u", str(Path(__file__).parent / "dmx_wire.py"), port,
-                 str(self.gap_s * 1000.0)],
+                 str(self.gap_s * 1000.0), self.break_mode],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             self._child = p
             self._child_frame = None
