@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Puts DMX on the wire for a dumb USB-DMX cable (DSD TECH SH-RS09B, FTDI), in its own process.
 
-    python3 dmx_wire.py <port> <gap_ms>
+    python3 dmx_wire.py <port> <gap_ms> [ioctl|long|baud]
+
+The third argument picks how the BREAK (the "new frame starts" signal) is made -- a test knob
+for scripts/pi_dmx_diag.sh. ioctl (default): break_condition, 150us low, 20us high (the same as
+stage_lighting.py's in-process sender). long: break_condition held 2ms, then 1ms high. baud:
+no break ioctl at all; one 0x00 byte sent at 76800 baud is 117us low then 26us high, the
+trick other dumb-FTDI DMX senders use, then back to 250000 for the frame.
 
 Why a separate process: a dumb cable is only as steady as the program feeding it. Inside
 stage_lighting.py the sender thread shares one GIL with the scene thread, the HTTP server and
@@ -27,6 +33,7 @@ FRAME = 512
 
 def main():
     port, gap_s = sys.argv[1], max(0.001, float(sys.argv[2]) / 1000.0)
+    mode = sys.argv[3] if len(sys.argv) > 3 else "ioctl"
     latest = [bytes(FRAME)]
     done = threading.Event()
 
@@ -57,11 +64,22 @@ def main():
     mark = time.monotonic()
     try:
         while not done.is_set():
-            # BREAK and mark-after-break well past the minimums (88us / 8us).
-            s.break_condition = True
-            time.sleep(0.0002)
-            s.break_condition = False
-            time.sleep(0.0001)
+            if mode == "baud":
+                s.baudrate = 76800
+                s.write(b"\x00")
+                s.flush()
+                time.sleep(0.003)       # flush() can return before the byte left (Mac)
+                s.baudrate = 250000
+            elif mode == "long":
+                s.break_condition = True
+                time.sleep(0.002)
+                s.break_condition = False
+                time.sleep(0.001)
+            else:
+                s.break_condition = True        # BREAK: line low >= 88us
+                time.sleep(0.00015)
+                s.break_condition = False       # mark-after-break >= 8us
+                time.sleep(0.00002)
             s.write(b"\x00" + latest[0])
             s.flush()
             now = time.monotonic()
