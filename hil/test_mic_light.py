@@ -11,7 +11,7 @@ Now ui24_audio._MicGate answers only "over its threshold right now", and the sha
 next to the thing that renders it:
 
     gate opens   -> full brightness on the same tick        (MIC_ATTACK_S = 0)
-    gate shuts   -> still fully lit for MIC_HOLD_S          (0.5s, survives the gaps)
+    gate shuts   -> still fully lit for MIC_HOLD_S          (2.0s, survives the gaps)
     then         -> eases out over MIC_FADE_S               (0.5s)
 
 A FINGER hold is deliberately unchanged at HIGHLIGHT_FADE_S in both directions, and that
@@ -152,17 +152,17 @@ def _run(clk):
     print("the envelope constants are the ones that were asked for")
     check("attack is instant — no ramp", sl.SceneEngine.MIC_ATTACK_S == 0.0,
           "%ss" % sl.SceneEngine.MIC_ATTACK_S)
-    check("hold is 0.5s", sl.SceneEngine.MIC_HOLD_S == 0.5)
+    check("hold is 2.0s", sl.SceneEngine.MIC_HOLD_S == 2.0)
     check("fade is 0.5s", sl.SceneEngine.MIC_FADE_S == 0.5)
 
     print("a slot is live while its gate is open, and for MIC_HOLD_S after it shuts")
     e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0], 3: [0]})
     check("open -> live", e._mic_slot_live(0) is True)
     e.audio_tempo.mic_env[0] = 0.0
-    clk.t += 0.4
-    check("still live 0.4s after it shuts — inside the hold", e._mic_slot_live(0) is True)
-    clk.t += 0.2                                    # 0.6s total, past the 0.5s hold
-    check("let go once the hold expires", e._mic_slot_live(0) is False, "at 0.6s")
+    clk.t += 1.6
+    check("still live 1.6s after it shuts — inside the hold", e._mic_slot_live(0) is True)
+    clk.t += 0.6                                    # 2.2s total, past the 2.0s hold
+    check("let go once the hold expires", e._mic_slot_live(0) is False, "at 2.2s")
     check("...and the deadline is cleaned up, not left to leak",
           0 not in e._mic_release_at, "%s" % e._mic_release_at)
 
@@ -170,14 +170,14 @@ def _run(clk):
     e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]})
     e._mic_slot_live(0)
     e.audio_tempo.mic_env[0] = 0.0
-    clk.t += 0.4
+    clk.t += 1.6
     e._mic_slot_live(0)                             # still inside the hold
     e.audio_tempo.mic_env[0] = 1.0                  # next word
     check("re-crossing re-opens it", e._mic_slot_live(0) is True)
     e.audio_tempo.mic_env[0] = 0.0
-    clk.t += 0.4
+    clk.t += 1.6
     check("and the hold restarts from THAT word, not the first one",
-          e._mic_slot_live(0) is True, "0.8s after the first word ended")
+          e._mic_slot_live(0) is True, "3.2s after the first word ended")
 
     print("a slot that never opened is never held")
     e = _Eng(env=[0.0] * 8, lights={0: [0]})

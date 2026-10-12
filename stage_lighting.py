@@ -9918,7 +9918,8 @@ class SceneEngine:
     # enough that the release does not read as a cut.
     MIC_ATTACK_S = 0.0       # instant, on purpose — "no ramp"
     MIC_DIM_THRESH_SCALE = 0.5   # mic thresholds are halved on the Dim scene (id "pulse")
-    MIC_HOLD_S = 0.5         # stays fully lit this long after the input drops back under its gate
+    MIC_HOLD_S = 2.0         # stays fully lit this long after the input drops back under its gate
+                             # (was 0.5; user asked for ~4x longer, 2026-10-11)
     MIC_FADE_S = 0.5         # then eases out over this
     # Hold-to-highlight on a single BULB (not a strip/segment) shows this fixed warm white instead
     # of a value-maxed version of whatever color it was already showing — user request 2026-08-27:
