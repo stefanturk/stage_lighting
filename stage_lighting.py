@@ -9942,9 +9942,9 @@ class SceneEngine:
     # Hold-row scenes (2026-10-12). Slow/Med/Fast/Ultra.
     SPEED_LIGHTSABERS = [2.0, 1.0, 0.5, 0.25]   # beats each side holds before the swap
     SPEED_WAVE        = [16.0, 8.0, 4.0, 2.0]   # beats for one pass across the stage
-    SPEED_SIREN       = [8.0, 4.0, 2.0, 1.0]    # beats for a full left + right cycle
+    SPEED_SIREN       = [8.0, 4.0, 2.0, 1.0]    # beats for a full left + right cycle (a burst each)
     SPEED_STARS       = [6.0, 4.0, 2.0, 1.0]    # beats a star takes to twinkle in and out
-    SIREN_ON_FRACTION = 0.7                     # share of each Siren step a flash stays lit
+    SIREN_ON_FRACTION = 0.5                     # share of a Siren burst each light stays lit
     SPEED_EVERYWHERE = [2, 1, 0.5, 0.25]   # beats per location switch (slow→ultra); halved 2026-09-16, "twice as fast"
     SPEED_PULSE   = [64.0, 32.0, 16.0, 8.0]   # 2x'd across the board — was too fast for a breathing scene
     # beats per pulse cycle (== spread): Slow = 2 bars, Med = 1 bar (kept — the "right ratio"
@@ -23131,16 +23131,37 @@ class SceneEngine:
                                       for s_ in range(n_slots)])
             self._tls.stop.wait(self._frame_wait_dt(per))
 
+    def _row_ranks(self, units):
+        """{unit index: (rank, n)} -- each light's place left to right within its own map row,
+        and how many lights that row has. Wave and Siren step light by light at 1/n of their
+        time per light, so a row of 4 and a row of 12 both cross in the same time and the gaps
+        between lights don't speed anything up or slow it down."""
+        rows = {}
+        for i, (_sl, x, row) in enumerate(units):
+            rows.setdefault(row, []).append(i)
+        out = {}
+        for members in rows.values():
+            members.sort(key=lambda i: units[i][1])
+            for r, i in enumerate(members):
+                out[i] = (r, len(members))
+        return out
+
     def _wave_loop(self):
-        """A medium-wide band of light sweeps left to right and back across the map's columns,
-        everything outside it off. Bulbs glow with the band as it passes; a strip, when the band
-        reaches it, fires its comet as if it had just been held for a second (the same roll the
-        map's hold-to-highlight sends down it, see HL_ROLL_STEP_S). Each light's hue leans a
-        little by where it sits and where the wave is, so the band shimmers as it travels.
-        Speed = beats per pass; drift widens the hue lean and walks the base colour."""
-        WAVE_HALF_WIDTH = 0.2        # of the stage width, either side of the crest
+        """A wide band of light sweeps left to right and back along every map row, everything
+        outside it off. Each row is stepped light by light (_row_ranks): a pass gives every
+        light the same share of its time, however many lights the row has. Bulbs glow with the
+        band as it passes; a strip, when the crest reaches it, fires its comet as if it had just
+        been held for a second (the same roll the map's hold-to-highlight sends down it, see
+        HL_ROLL_STEP_S). Each light's hue leans a little by where it sits and where the wave
+        is, so the band shimmers as it travels. Speed = beats per pass; drift widens the hue
+        lean and walks the base colour. Widened 3x on 2026-10-12 (was 0.2), by request."""
+        WAVE_HALF_WIDTH = 0.6        # of the row, either side of the crest
         COMET_HOLD_S = 1.0           # the "held for a second" a strip's comet is
         units = self._hold_units()
+        ranks = self._row_ranks(units)
+        # evenly spaced 0..1 by rank within the row (a lone light sits in the middle)
+        xr = {i: (r / float(n - 1) if n > 1 else 0.5) for i, (r, n) in ranks.items()}
+        hit = {i: 0.5 / max(1, n - 1) for i, (r, n) in ranks.items()}    # half a light's gap
         strips = [i for i, (sl, _x, _r) in enumerate(units) if len(sl) > 1]
         comets = {i: [] for i in strips}     # unit -> [(t_on, hue)]
         inside = {i: False for i in strips}
@@ -23157,13 +23178,12 @@ class SceneEngine:
             # Integrated phase, so a tempo or speed change bends the sweep instead of jumping it.
             phase = (phase + (now - last) / pass_s) % 2.0
             last = now
-            # Cosine ease: the crest slows into each end and swings back, never bounces off it.
-            crest = 0.5 - 0.5 * math.cos(math.pi * phase)
-            # Overshoot a little so the band fully leaves the stage at each end.
-            crest = -WAVE_HALF_WIDTH * 0.5 + crest * (1.0 + WAVE_HALF_WIDTH)
+            # A straight there-and-back: an even pace, so each light gets the same 1/n.
+            crest = phase if phase < 1.0 else 2.0 - phase
             h, sat = self._hold_hue(t0, cycle_s=16.0)
             lean = 0.06 + 0.20 * self.drift_amount
-            for i, (sl, x, _row) in enumerate(units):
+            for i, (sl, _x, _row) in enumerate(units):
+                x = xr[i]
                 d = abs(x - crest) / WAVE_HALF_WIDTH
                 hue = h + lean * math.sin(2 * math.pi * (x * 1.5 - phase))
                 if i not in comets:
@@ -23171,7 +23191,7 @@ class SceneEngine:
                     self._set_slot(sl[0], *self._hue_rgb(hue, sat, level))
                     continue
                 # Strip: a new comet each time the crest arrives (once each way).
-                now_in = d < 0.5
+                now_in = abs(x - crest) <= hit[i]
                 if now_in and not inside[i]:
                     comets[i].append((now, hue))
                 inside[i] = now_in
@@ -23186,41 +23206,48 @@ class SceneEngine:
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _siren_loop(self):
-        """The left half and the right half take turns, police-light style: a double flash on the
-        left in the colour, then a double flash on the right in its opposite. Each flash stays
-        lit SIREN_ON_FRACTION of its step (the first cut was lit half the time and dark the
-        rest, which read as a strobe, not a siren). Speed =
-        beats per full left+right cycle; drift walks both colours round the wheel."""
+        """Each half of every map row bursts outward from the middle, light by light: the left
+        half in the colour, the right half in its opposite. A burst steps one light every 1/n of
+        the burst (n = lights in that half), so it reaches the far end just as the next one
+        leaves the middle. The right half fires halfway through the left's burst, and each keeps
+        spreading while the other starts -- so there are always lights on, pushing outward.
+        Every light stays lit SIREN_ON_FRACTION of a burst and fades out over the end of it.
+        Beat-locked: a burst starts on the grid. Speed = beats per full left + right cycle (one
+        burst a side); drift walks both colours round the wheel. Reworked 2026-10-12 from
+        alternating double flashes of each whole half."""
+        FADE_FROM = 0.6              # of the lit time: full until here, then fades to dark
         units = self._hold_units()
-        n_slots = self._n_slots()
-        side_of = {}
-        for sl, x, _row in units:
-            # Split by position; an odd middle light joins whichever side it leans to.
-            side = 0 if (x < 0.5 if len(units) > 1 else True) else 1
-            for s_ in sl:
-                side_of[s_] = side
+        ranks = self._row_ranks(units)
+        legs = {}                    # unit -> [(side, k from the middle, lights in that half)]
+        for i, (r, n) in ranks.items():
+            half = n // 2
+            if n % 2:                # an odd middle light starts BOTH bursts
+                legs[i] = ([(0, half - r, half + 1)] if r <= half else []) + \
+                          ([(1, r - half, half + 1)] if r >= half else [])
+            else:
+                legs[i] = [(0, half - 1 - r, half)] if r < half else [(1, r - half, half)]
         t0 = time.monotonic()
-        last_tick, start_tick, blank_at = None, None, None
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('siren', 1)
-            cycle = max(0.2, self.tap.beat_seconds * self.SPEED_SIREN[speed])
-            step = cycle / 4.0       # 4 flashes a cycle: L, L, R, R -- each lit most of its step
-            tick = self._beat_index(step)
-            if start_tick is None:
-                start_tick = tick
-            if tick != last_tick:
-                last_tick = tick
-                k = (tick - start_tick) % 4
-                side = 0 if k < 2 else 1
-                h, sat = self._hold_hue(t0)
-                col = self._hue_rgb(h if side == 0 else h + 0.5, sat)
-                self._paint_reliable([col if side_of.get(s_) == side else None
-                                      for s_ in range(n_slots)])
-                blank_at = time.monotonic() + step * self.SIREN_ON_FRACTION
-            elif blank_at is not None and time.monotonic() >= blank_at:
-                blank_at = None
-                self._paint_reliable([None] * n_slots)
-            self._tls.stop.wait(min(self._frame_wait_dt(step), 0.02))
+            burst = max(0.1, self.tap.beat_seconds * self.SPEED_SIREN[speed] / 2.0)
+            u = self._beat_index(burst) + self._beat_frac(burst)    # bursts since the grid's origin
+            h, sat = self._hold_hue(t0)
+            for i, (sl, _x, _row) in enumerate(units):
+                best, col = 0.0, None
+                for side, k, n in legs.get(i, ()):
+                    f = (u - 0.5 * side - k / float(n)) % 1.0     # how far into this light's turn
+                    if f >= self.SIREN_ON_FRACTION:
+                        continue
+                    g = f / self.SIREN_ON_FRACTION
+                    level = 1.0 if g < FADE_FROM else 1.0 - (g - FADE_FROM) / (1.0 - FADE_FROM)
+                    if level > best:
+                        best, col = level, self._hue_rgb(h if side == 0 else h + 0.5, sat, level)
+                for s_ in sl:
+                    if col is None:
+                        self._set_slot(s_, 0, 0, 0, on=False)
+                    else:
+                        self._set_slot(s_, *col)
+            self._tls.stop.wait(self._frame_wait_dt(burst))
 
     def _stars_loop(self):
         """A slow starfield: well over half the lights are twinkling at any moment, each fading
