@@ -1210,7 +1210,7 @@
     .md.off  { background: #181818; border: 1px solid #222; }
 
     /* Scene appearances */
-    .s-stage, .s-everywhereallatonce { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
+    .s-stage, .s-everywhereallatonce, .s-audience, .s-background { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
 
     /* Split pair button — two halves share one grid cell */
     .sb-pair {
@@ -2318,7 +2318,9 @@
         <button type="button" id="rowsel-2" onclick="setRowLayout(2)">2</button>
         <button type="button" id="rowsel-3b" onclick="setRowLayout(3,'background')">3 (background)</button>
         <button type="button" id="rowsel-3a" onclick="setRowLayout(3,'audience')">3 (audience)</button>
-        <button type="button" id="rowsel-4" onclick="setRowLayout(4)">4</button>
+        <button type="button" id="rowsel-4" onclick="setRowLayout(4,'audience')">4</button>
+        <button type="button" id="rowsel-4a" onclick="setRowLayout(4,'aud2')">4 (2 audience)</button>
+        <button type="button" id="rowsel-4b" onclick="setRowLayout(4,'bg2')">4 (2 background)</button>
       </div>
       <div class="grid-config-hint" id="grid-config-hint"></div>
       <div id="grid-config-preview"></div>
@@ -2929,6 +2931,11 @@
     { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
     { id: 'pulse',     cls: 's-pulse',    label: 'Dim',        icon: '◉' },
     { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
+    { pair: [
+        { id: 'audience',   cls: 's-audience',   label: 'Audience',   icon: '👥' },
+        { id: 'background', cls: 's-background', label: 'Background', icon: '🌄' },
+      ], col: true
+    },
   ];
 
   const SPEED_LABELS = ['slow', 'med', 'fast', 'ultra'];
@@ -2980,7 +2987,10 @@
   // of truth (shared across devices); localStorage is just a first-paint guess until /state lands.
   let _rowLayout = parseInt(localStorage.getItem('rowLayout') || '2', 10);   // rows: 1–4
   if (![1, 2, 3, 4].includes(_rowLayout)) _rowLayout = 2;
-  let _rowVariant = localStorage.getItem('rowVariant') === 'background' ? 'background' : 'audience'; // for 3-row
+  // Which outer rows a 3/4-row map has -- mirrors ROW_VARIANTS in stage_lighting.py.
+  const ROW_VARIANTS = ['audience', 'background', 'aud2', 'bg2'];
+  let _rowVariant = ROW_VARIANTS.includes(localStorage.getItem('rowVariant'))
+    ? localStorage.getItem('rowVariant') : 'audience';
   let _gridCols = parseInt(localStorage.getItem('gridCols') || '0', 10) || 0;   // cols per row (R≥3)
   let _rowLayoutCommandedAt = 0;   // debounce: ignore server echo right after we set it locally
 
@@ -2990,10 +3000,16 @@
     if (R <= 1) return [{ label: 'front', cls: 'front-dot' }];
     if (R === 2) return [{ label: 'back', cls: 'back-dot' }, { label: 'front', cls: 'front-dot' }];
     if (R === 3) {
-      return variant === 'background'
+      return ['background', 'bg2'].includes(variant)
         ? [{ label: 'background', cls: 'back-dot' }, { label: 'back', cls: 'back-dot' }, { label: 'front', cls: 'front-dot' }]
         : [{ label: 'back', cls: 'back-dot' }, { label: 'front', cls: 'front-dot' }, { label: 'audience', cls: 'front-dot' }];
     }
+    if (variant === 'aud2')
+      return [{ label: 'back', cls: 'back-dot' }, { label: 'front', cls: 'front-dot' },
+              { label: 'audience', cls: 'front-dot' }, { label: 'audience', cls: 'front-dot' }];
+    if (variant === 'bg2')
+      return [{ label: 'background', cls: 'back-dot' }, { label: 'background', cls: 'back-dot' },
+              { label: 'back', cls: 'back-dot' }, { label: 'front', cls: 'front-dot' }];
     return [{ label: 'background', cls: 'back-dot' }, { label: 'back', cls: 'back-dot' },
             { label: 'front', cls: 'front-dot' }, { label: 'audience', cls: 'front-dot' }];
   }
@@ -3807,7 +3823,7 @@
     if (data.row_layout !== undefined && Date.now() - _rowLayoutCommandedAt > 3000
         && !_gridConfigOpen && !simulateMode) {
       const srv = [1, 2, 3, 4].includes(data.row_layout) ? data.row_layout : 2;
-      const srvVar = data.row_variant === 'background' ? 'background' : 'audience';
+      const srvVar = ROW_VARIANTS.includes(data.row_variant) ? data.row_variant : 'audience';
       const srvCols = (data.grid_cols && data.grid_cols > 0) ? data.grid_cols : _gridCols;
       if (srv !== _rowLayout || srvVar !== _rowVariant || srvCols !== _gridCols) {
         _rowLayout = srv; _rowVariant = srvVar; _gridCols = srvCols;
@@ -6540,9 +6556,11 @@
     const set = (id, on) => { const b = document.getElementById(id); if (b) b.classList.toggle('active', on); };
     set('rowsel-1', _rowLayout === 1);
     set('rowsel-2', _rowLayout === 2);
-    set('rowsel-3b', _rowLayout === 3 && _rowVariant === 'background');
-    set('rowsel-3a', _rowLayout === 3 && _rowVariant === 'audience');
-    set('rowsel-4', _rowLayout === 4);
+    set('rowsel-3b', _rowLayout === 3 && ['background', 'bg2'].includes(_rowVariant));
+    set('rowsel-3a', _rowLayout === 3 && ['audience', 'aud2'].includes(_rowVariant));
+    set('rowsel-4', _rowLayout === 4 && ['audience', 'background'].includes(_rowVariant));
+    set('rowsel-4a', _rowLayout === 4 && _rowVariant === 'aud2');
+    set('rowsel-4b', _rowLayout === 4 && _rowVariant === 'bg2');
   }
 
   // Explicit 1–4 row choice (no auto-split). 3-row picks which outer row is present (audience or

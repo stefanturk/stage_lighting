@@ -9414,6 +9414,18 @@ def _resolve_unknown_segments(skus):
     threading.Thread(target=_go, daemon=True).start()
 
 
+# Which outer rows a 3- or 4-row map has. 'audience'/'background' pick the one outer row of a
+# 3-row map (4 rows = both). 'aud2'/'bg2' (2026-10-12) are 4-row maps with TWO audience rows
+# (back, front, audience, audience) or two background rows (bg, bg, back, front); on a 3-row
+# map they read as plain audience/background.
+ROW_VARIANTS = ('audience', 'background', 'aud2', 'bg2')
+
+
+def _norm_row_variant(v):
+    v = str(v)
+    return v if v in ROW_VARIANTS else 'audience'
+
+
 def save_row_layout(layout, variant=None, grid_cols=None):
     """Persist the stage-map row layout (1–4 rows) and, for a 3-row stage, which outer row is
     present (variant: 'audience' or 'background'), plus the grid column count. Shared via /state
@@ -9422,7 +9434,7 @@ def save_row_layout(layout, variant=None, grid_cols=None):
     n = int(layout) if int(layout) in (1, 2, 3, 4) else 2
     keys = {'row_layout': n}
     if variant is not None:
-        keys['row_variant'] = 'background' if str(variant) == 'background' else 'audience'
+        keys['row_variant'] = _norm_row_variant(variant)
     if grid_cols is not None:
         keys['grid_cols'] = int(grid_cols)
     save_settings_keys(**keys)
@@ -9436,7 +9448,7 @@ def apply_layout_from_body(engine, body, grid_size=None):
     layout = layout if layout in (1, 2, 3, 4) else 2
     engine.row_layout = layout
     if 'variant' in body:
-        engine.row_variant = 'background' if str(body.get('variant')) == 'background' else 'audience'
+        engine.row_variant = _norm_row_variant(body.get('variant'))
     cols = int(body.get('cols', 0) or 0)
     if cols <= 0 and grid_size and layout >= 1:
         cols = max(1, -(-int(grid_size) // layout))   # ceil so every light fits in a row
@@ -9736,7 +9748,11 @@ class SceneEngine:
     STRIP_BLACK_GAP_SCENES = frozenset({"sparkle", "chase", "fireworks"})
     # Location scenes' off-zone floor (used only by _rest_dim_rgb) — kept separate from BRI_REF_MIN
     # (which many other scenes' brightness math shares) so this can be tuned on its own.
-    LOCATION_REST_MIN = 0.10
+    # 2026-10-12: 0.10 -> 0.04 and no longer raised by the min-brightness thumb. Stage,
+    # Everywhere, Audience and Background are the made-to-hold "spotlight" looks and the user
+    # wants the unlit lights "basically minimum or even off" for drama. Not 0: a lit-but-dim
+    # bulb keeps its hue and reacts instantly, an off one has to be switched back on.
+    LOCATION_REST_MIN = 0.04
     # (Razer streaming needs no pacing/drain machinery: one whole-strip frame per flush tick,
     # replace-latest semantics on the device — see StripDriver.)
     # Strip watchdog (event-driven razer re-arm — see _strip_watchdog_loop):
@@ -9915,7 +9931,7 @@ class SceneEngine:
     # caught offline rather than on stage.
     SCENE_NAMES = frozenset({
         "off", "all", "strobe", "pulse",
-        "stage", "everywhereallatonce",
+        "stage", "everywhereallatonce", "audience", "background",
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
@@ -9938,7 +9954,8 @@ class SceneEngine:
     # flash) mute it. Strobe/Pulse are here for that visual-conflict reason only and are NOT a
     # manual hold: the auto-cycler may still rotate away from either.
     PULSE_MUTE_SCENES = {"off", "strobe", "pulse"}
-    SLEW_SCENES = {"all", "off", "stage", "checkers", "everywhereallatonce"}
+    SLEW_SCENES = {"all", "off", "stage", "audience", "background", "checkers",
+                   "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
     # Inter-frame smoothing for the ANIMATED scenes — the ones that used to snap.
     #
@@ -10063,6 +10080,8 @@ class SceneEngine:
         # Front/Back/Left/Right/Center were retired 2026-10-12 for the Hold row. Stage (was
         # Center Front) is the one location scene left.
         "stage":       {"kind": "location", "direction": "converge"},
+        "audience":    {"kind": "location", "direction": "converge"},
+        "background":  {"kind": "location", "direction": "converge"},
         # Split blooms centre-out too (2026-10-07: "roll out the primary color (plus sparkles
         # animating) everywhere and then start the animation"). Its own device-paced wipe ran on
         # the beat and could be cut short; the split line now waits for this reveal to finish.
@@ -11204,7 +11223,7 @@ class SceneEngine:
             for i in bulb_idx:
                 self._set_light(i, *target[i])
 
-    LOCATION_SCENES = frozenset({'stage'})
+    LOCATION_SCENES = frozenset({'stage', 'audience', 'background'})
 
     def _apply_drift_to_scene(self, from_color_change=False):
         # Location scenes: push the SAME flat frame the maintenance loop paints, over the
@@ -11720,16 +11739,22 @@ class SceneEngine:
     def _row_slots(self):
         """Named row slots present, ordered back → front (see SLOT_*). 3-row is 4-row with one
         outer row dropped, chosen by row_variant ('audience' keeps the front row, 'background'
-        the back row)."""
+        the back row). A slot name can repeat (the aud2/bg2 4-row maps): callers match rows by
+        name, so both rows of a pair count."""
         R = self.row_layout
         if R <= 1:
             return [SLOT_STAGE_FRONT]
         if R == 2:
             return [SLOT_STAGE_BACK, SLOT_STAGE_FRONT]
         if R == 3:
-            if self.row_variant == 'background':
+            if self.row_variant in ('background', 'bg2'):
                 return [SLOT_BACKGROUND, SLOT_STAGE_BACK, SLOT_STAGE_FRONT]
             return [SLOT_STAGE_BACK, SLOT_STAGE_FRONT, SLOT_AUDIENCE]
+        # 4 rows: one of each, or two audience / two background rows (see ROW_VARIANTS).
+        if self.row_variant == 'aud2':
+            return [SLOT_STAGE_BACK, SLOT_STAGE_FRONT, SLOT_AUDIENCE, SLOT_AUDIENCE]
+        if self.row_variant == 'bg2':
+            return [SLOT_BACKGROUND, SLOT_BACKGROUND, SLOT_STAGE_BACK, SLOT_STAGE_FRONT]
         return [SLOT_BACKGROUND, SLOT_STAGE_BACK, SLOT_STAGE_FRONT, SLOT_AUDIENCE]
 
     def _cols(self):
@@ -14847,6 +14872,13 @@ class SceneEngine:
         zone = self._live(zone) or zone
         return sorted(zone, key=lambda i: self._cell(i))
 
+    def _slot_zone(self, slot):
+        """Every light in the rows named `slot` (both rows on a 2-audience / 2-background map),
+        live-filtered, sorted like _stage_zone. Empty when the map has no such row."""
+        zone = [i for row in self._rows_for({slot}) for i in row] if self._multi_row() else []
+        zone = self._live(zone) or zone
+        return sorted(zone, key=lambda i: self._cell(i))
+
     def _left(self):
         if not self._multi_row():
             front = self._front()
@@ -14886,17 +14918,14 @@ class SceneEngine:
         return front + back[::-1]
 
     def _rest_dim_rgb(self, frac=1.0):
-        """The dim 'rest' color for the off-zone of a location scene: live_color scaled to the
-        brightness-window FLOOR (eff_min = LOCATION_REST_MIN + (1-LOCATION_REST_MIN)·bri_min). So at
-        min thumb 0 the off-zone sits at the LOCATION_REST_MIN floor and rises with the min thumb,
-        always ≤ the active zone (which sits at eff_max, still keyed off BRI_REF_MIN). `frac` ramps
-        it 0→floor for the entry fade.
+        """The dim 'rest' color for the off-zone of a location scene: live_color scaled to the flat
+        LOCATION_REST_MIN floor (the min thumb no longer lifts it, 2026-10-12). `frac` ramps it
+        0→floor for the entry fade.
 
         Keyed off the BULB brightness window: location scenes (front/back/left/right/center) are
         a bulb concept and LOCATION_REST_MIN was tuned against BRI_REF_MIN's bulb curve, from
         back when there was only one shared bri_min — simplification, not re-verified per-type."""
-        win = 1.0 - self.LOCATION_REST_MIN
-        level = (self.LOCATION_REST_MIN + win * self.bri_min_bulb) * frac
+        level = self.LOCATION_REST_MIN * frac
         r, g, b = self.live_color
         return int(r * level), int(g * level), int(b * level)
 
@@ -16986,10 +17015,16 @@ class SceneEngine:
                     # speedup below. Frame-rate polling picks it up within ~1 frame (~25-40ms).
                     self._tls.stop.wait(self._frame_wait_dt())
             self._start(_all_thread)
-        elif name == "stage":
+        elif name in ("stage", "audience", "background"):
+            # Stage lights both stage rows; Audience / Background (2026-10-12) light just their
+            # row(s) -- 1 or 2 depending on the map, and none at all (everything rests dim) on a
+            # map without that row. Everything else drops to the LOCATION_REST_MIN floor.
+            zone_of = {"stage": self._stage_zone,
+                       "audience": lambda: self._slot_zone(SLOT_AUDIENCE),
+                       "background": lambda: self._slot_zone(SLOT_BACKGROUND)}[name]
             def _mid_thread():
                 self._stop_drift()   # cascade owns the zone; drift would snap it all on at once
-                mid = self._stage_zone()
+                mid = zone_of()
                 self._active_indices = mid
                 r2, g2, b2 = self.staged_color
                 # Entry pace is fixed at Slow (not read from scene_speeds) — see
@@ -17028,8 +17063,7 @@ class SceneEngine:
                     # Same rest-floor scale as _rest_dim_rgb, but applied to a GIVEN color instead
                     # of the current (possibly since-drifted) live_color — used to dim a side down
                     # to the floor while freezing the hue it actually held while lit.
-                    win = 1.0 - self.LOCATION_REST_MIN
-                    level = self.LOCATION_REST_MIN + win * self.bri_min_bulb
+                    level = self.LOCATION_REST_MIN
                     r, g, b = rgb
                     return int(r * level), int(g * level), int(b * level)
 
@@ -26516,7 +26550,7 @@ def main():
             rl = int(settings.get("row_layout", 2))
             engine.row_layout = rl if rl in (1, 2, 3, 4) else 2
         if "row_variant" in settings:
-            engine.row_variant = 'background' if str(settings.get("row_variant")) == 'background' else 'audience'
+            engine.row_variant = _norm_row_variant(settings.get("row_variant"))
         if "grid_cols" in settings:
             engine.grid_cols = max(0, int(settings.get("grid_cols", 0)))
         # Restore each strip's persisted traveling-light direction (keyed by stage index).
