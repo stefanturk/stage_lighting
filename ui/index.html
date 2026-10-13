@@ -1478,6 +1478,9 @@
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
       padding: 8px 2px 12px; color: #bcd; font-size: 14px;
     }
+    /* pars and heads sit under the one on/off switch, lined up with its label */
+    .device-dmx-row.device-dmx-sub { padding: 2px 2px 8px 30px; }
+    .device-dmx-hint.device-dmx-sub { padding-left: 30px; }
     /* Which wifi a device type is reachable over. Replaced the "Strip" checkbox here on
        2026-09-10 — a strip is always a strip now, and the network is the thing worth knowing at
        a glance. Shows the real SSID when the router can tell us (see _wifi_names server-side),
@@ -2591,6 +2594,16 @@
         <input type="range" id="bri-dmx-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
+    <!-- Moving heads' beams: their own window (2026-10-12). Hidden while no heads are set up. -->
+    <div class="brightness-row hidden" id="bri-head-row">
+      <span class="drift-label">head<br>bright</span>
+      <div class="range-rail" id="bri-head-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-head-fill"></div>
+        <input type="range" id="bri-head-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
+        <input type="range" id="bri-head-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
     <!-- One warmth knob: left = fully warm (~2700K), right = fully bright/cool. Drives the
          palette's white swatch, the bulb hold-to-highlight color and the mapping identify
          flash, all live — it replaces what used to be two separate fixed white swatches. -->
@@ -2635,21 +2648,24 @@
            many, first in its line, at DMX addresses 10, 20, 30, ... (the server's DmxOutput
            spacing). The line under it says exactly what to set on each light's menu. -->
       <div class="device-dmx-row">
-        <label class="device-check" title="Switch every wired DMX light off at once: they go dark and Map stops offering them. The count is kept.">
+        <label class="device-check" title="Switch every wired DMX light (pars and moving heads) off at once: they go dark and Map stops offering them. The counts are kept.">
           <input id="dmx-enabled" type="checkbox" checked onchange="applyDmxEnabled(this)">
           <span>Wired DMX lights</span>
         </label>
+      </div>
+      <div class="device-dmx-row device-dmx-sub">
+        <span>Pars (7-channel)</span>
         <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="50"
                onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">
       </div>
-      <div id="dmx-addr-hint" class="device-dmx-hint hidden"></div>
+      <div id="dmx-addr-hint" class="device-dmx-hint device-dmx-sub hidden"></div>
       <!-- Moving heads (2026-10-12): a second wired profile on the same cable, at 300, 320, ... -->
-      <div class="device-dmx-row">
-        <span>Moving heads</span>
+      <div class="device-dmx-row device-dmx-sub">
+        <span>Moving heads (13-channel)</span>
         <input id="dmx-heads" class="device-seg-input" type="number" inputmode="numeric" min="0" max="8"
                onchange="applyDmxHeads(this)" onkeydown="if (event.key === 'Enter') this.blur()">
       </div>
-      <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
+      <div id="dmx-head-hint" class="device-dmx-hint device-dmx-sub hidden"></div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
         <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
@@ -4133,6 +4149,15 @@
       briDmx.max.value = Math.round(data.bri_max_dmx * 100);
       briDmx.updateFill();
     }
+    if (data.heads !== undefined) {
+      document.getElementById('bri-head-row').classList.toggle('hidden', !(data.heads > 0));
+    }
+    if (data.bri_min_head !== undefined && data.bri_max_head !== undefined
+        && !briHead.state.isDragging && Date.now() - briHead.state.commandedAt > 500) {
+      briHead.min.value = Math.round(data.bri_min_head * 100);
+      briHead.max.value = Math.round(data.bri_max_head * 100);
+      briHead.updateFill();
+    }
     if (data.white_warmth !== undefined && !warmth.state.isDragging
         && Date.now() - warmth.state.commandedAt > 500) {
       const next = Math.round(data.white_warmth * 100);
@@ -4613,6 +4638,7 @@
   const briStrip = makeBrightnessControl('strip', 'bri-strip-min', 'bri-strip-max', 'bri-strip-fill');
   const briBulb  = makeBrightnessControl('bulb',  'bri-bulb-min',  'bri-bulb-max',  'bri-bulb-fill');
   const briDmx   = makeBrightnessControl('dmx',   'bri-dmx-min',   'bri-dmx-max',   'bri-dmx-fill');
+  const briHead  = makeBrightnessControl('head',  'bri-head-min',  'bri-head-max',  'bri-head-fill');
 
   // ── Beat pulse ───────────────────────────────────────────────────────
   let phaseOrigin = Date.now() / 1000;
@@ -5293,7 +5319,7 @@
       document.getElementById('mapping-progress').textContent =
         (fc === 0 ? 'looking…' : `${fc} wireless light${fc === 1 ? '' : 's'} found so far`
           + ` (${Math.max(0, fc - (mapping.found_bridge || 0))} local, ${mapping.found_bridge || 0} bridge)`)
-        + (fd > 0 ? ` + ${fd} wired DMX` : '')
+        + (fd > 0 ? ` + ${dmxFoundText(fd, mapping.found_heads || 0)}` : '')
         + ' · still looking, tap Done when they are all in';
       document.getElementById('mapping-rescan-btn').classList.add('hidden');
       document.getElementById('mapping-scan-done-btn').classList.remove('hidden');
@@ -5333,7 +5359,7 @@
       document.getElementById('mapping-progress').textContent =
         `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`
         + ((mapping.found_dmx || 0) > 0
-            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${mapping.found_dmx} wired DMX)`
+            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0)})`
             : '')
         + (cellsNeeded > mapping.found_count ? ` (${cellsNeeded} cells incl. strip segments)` : '')
         + ((mapping.lan_off || 0) > 0
@@ -5811,8 +5837,17 @@
     const list = dmxAddrs.slice(0, n);
     el.classList.toggle('hidden', !list.length);
     el.textContent = list.length
-      ? 'Set each light to 7-channel mode, address ' + list.join(', ') + ' (any order).'
+      ? 'Set each par to 7-channel mode, address ' + list.join(', ') + ' (any order).'
       : '';
+  }
+
+  // Map's "found" line: the wired count, naming the moving heads apart from the pars.
+  function dmxFoundText(total, heads) {
+    const pars = Math.max(0, total - heads);
+    const parts = [];
+    if (pars) parts.push(`${pars} wired DMX par${pars === 1 ? "" : "s"}`);
+    if (heads) parts.push(`${heads} moving head${heads === 1 ? '' : 's'}`);
+    return parts.join(' + ');
   }
 
   let headAddrs = [];
@@ -5837,9 +5872,21 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dmx_heads: n }),
       });
+      await refreshDmxPars();
       input.classList.add('saved');
       setTimeout(() => input.classList.remove('saved'), 600);
     } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  // The pars stop below the first head, so the heads' count moves the pars' ceiling: re-read it
+  // (and the addresses, in case the server had to trim the pars to fit).
+  async function refreshDmxPars() {
+    const setResp = await fetch('/settings').then(r => r.json());
+    const dmxIn = document.getElementById('dmx-count');
+    dmxIn.max = setResp.dmx_max || 50;
+    dmxIn.value = setResp.dmx_count || 0;
+    dmxAddrs = setResp.dmx_addresses || [];
+    showDmxAddrs(setResp.dmx_count || 0);
   }
 
   async function applyDmxEnabled(box) {

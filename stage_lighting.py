@@ -5043,6 +5043,16 @@ class DmxOutput:
         self.last_frame = bytes(512)
         self._stop = threading.Event()
         self._thread = None
+        # What goes out while every wired light is switched off in Devices. All zeros for a par
+        # is dark, but a head at pan 0 / tilt 0 swings to the end of its travel -- so a head
+        # stays parked straight up instead, with its dimmer at 0.
+        self._off = bytearray(512)
+        for s in self.head_starts:
+            for key in ("pan", "tilt"):
+                off = int(h[key])
+                if 1 <= off <= self.head_footprint:
+                    self._off[s - 1 + off - 1] = max(0, min(255, int(h["home_" + key])))
+        self._off = bytes(self._off)
         self.prime_heads()
 
     def addresses(self):
@@ -5057,12 +5067,13 @@ class DmxOutput:
     def is_head(self, start):
         return start in self._head_set
 
-    def prime_heads(self):
+    def prime_heads(self, only=None):
         """Write every head's constant channels and park it at home (straight up), so a head
-        that no scene has painted yet still sits still, dark, and pointing up."""
+        that no scene has painted yet still sits still, dark, and pointing up. `only`: just
+        these starts (a reconfigure must not yank the heads already dancing back home)."""
         h = self.head
         with self._lock:
-            for s in self.head_starts:
+            for s in (self.head_starts if only is None else only):
                 base = s - 1
                 for off, val in self.head_fixed.items():
                     if 1 <= off <= self.head_footprint:
@@ -5177,7 +5188,7 @@ class DmxOutput:
             _loop_cpu("dmx")
             now = time.monotonic()
             with self._lock:
-                snap = bytes(self.buf) if self.enabled else bytes(512)
+                snap = bytes(self.buf) if self.enabled else self._off
                 dirty, self._dirty = self._dirty, False
             # Delay line (see delay_s): the frame from delay_s ago, or what was already playing
             # until the line has caught up.
@@ -5308,7 +5319,20 @@ def dmx_configure(cfg):
         old.stop()
         with old._lock:
             new.buf[:] = old.buf        # keep the picture: the engine only re-sends on change
-        new.prime_heads()               # a head that was just added starts at home, not 0,0
+        # A fixture that was just taken out of the count would otherwise hold its last colour
+        # forever (nothing writes to it any more): blank every channel no fixture owns now. A
+        # removed head keeps its position, so it doesn't swing to pan 0 / tilt 0 as it goes dark.
+        owned = {(k + 1) * new.spacing - 1 + j
+                 for k in range(min(new.count, new.max_count())) for j in range(new.footprint)}
+        owned |= {s - 1 + j for s in new.head_starts for j in range(new.head_footprint)}
+        for s in old.head_starts:
+            if s not in new._head_set:
+                owned |= {s - 1 + int(old.head[k]) - 1 for k in ("pan", "tilt")}
+        for i in range(512):
+            if i not in owned:
+                new.buf[i] = 0
+        # a head that was just added starts at home, not 0,0
+        new.prime_heads(only=[s for s in new.head_starts if s not in old._head_set])
     _DMX[0] = new
     return _DMX[0]
 
@@ -5377,6 +5401,7 @@ class HeadMotion:
         self.auto_stars = False
         self.beats = 0.0            # beats since start, for Auto Stars' bar cycle
         self.star_on = False        # what the star is showing now (for the UI)
+        self._warned = False        # logged a failed tick once already
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
 
@@ -5407,7 +5432,7 @@ class HeadMotion:
     def _sides(self, dmx):
         """{head start: +1 / -1}, alternating left to right across the map."""
         eng = self.engine
-        lm = list(eng.light_map or [])
+        lm = list(getattr(eng, "light_map", None) or [])
 
         def key(s):
             a = "dmx:%d" % s
@@ -5467,40 +5492,49 @@ class HeadMotion:
             now = time.monotonic()
             dt = min(0.2, now - last)
             last = now
-            eng = self.engine
-            name = eng.current
-            if name != self.scene:
-                self._scene_changed(name, now)
-            speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
-            beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
-            self.beats += dt / beat_s
-            if name not in ("off", "strobe"):
-                self.phase += dt / (self.CYCLE_BEATS * beat_s / self.SPEED_MULT[speed])
-            g = self._ease((now - self.glide_t0) / self.GLIDE_S)
-            xo = 0.0
-            if self.x_t0 is not None:
-                u = (now - self.x_t0) / self.X_S
-                if u >= 1.0:
-                    self.x_t0 = None
-                else:
-                    xo = self.X_DEG * math.sin(math.pi * u)
-            ring, star = self.effects(name)
-            self.star_on = star
-            h = dmx.head
-            for start, side in self._sides(dmx).items():
-                pan, tilt = self.path(self.move, self.phase)
-                pan, tilt = pan * side, tilt * side
-                if g < 1.0 and start in self.glide_from:
-                    p0, t0 = self.glide_from[start]
-                    pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
-                tilt += xo * side           # both lean inward together: the beams cross
-                tilt = max(-self.MAX_TILT_DEG, min(self.MAX_TILT_DEG, tilt))
-                self.pos[start] = (pan, tilt)
-                dmx.set_head(start,
-                             pan=h["home_pan"] + pan / float(h["pan_deg"]) * 255.0,
-                             tilt=h["home_tilt"] + tilt / float(h["tilt_deg"]) * 255.0,
-                             ring=ring, star=star)
+            try:
+                self._tick(dmx, now, dt)
+            except Exception as e:      # noqa: BLE001 -- one bad tick must not stop the heads
+                if not self._warned:
+                    self._warned = True
+                    _crash_log("HEADS tick failed: %r" % (e,))
+                time.sleep(0.5)
             time.sleep(max(0.005, 1.0 / self.HZ - (time.monotonic() - now)))
+
+    def _tick(self, dmx, now, dt):
+        eng = self.engine
+        name = getattr(eng, "current", None) or "off"     # None until the engine is built
+        if name != self.scene:
+            self._scene_changed(name, now)
+        speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
+        beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
+        self.beats += dt / beat_s
+        if name not in ("off", "strobe"):
+            self.phase += dt / (self.CYCLE_BEATS * beat_s / self.SPEED_MULT[speed])
+        g = self._ease((now - self.glide_t0) / self.GLIDE_S)
+        xo = 0.0
+        if self.x_t0 is not None:
+            u = (now - self.x_t0) / self.X_S
+            if u >= 1.0:
+                self.x_t0 = None
+            else:
+                xo = self.X_DEG * math.sin(math.pi * u)
+        ring, star = self.effects(name)
+        self.star_on = star
+        h = dmx.head
+        for start, side in self._sides(dmx).items():
+            pan, tilt = self.path(self.move, self.phase)
+            pan, tilt = pan * side, tilt * side
+            if g < 1.0 and start in self.glide_from:
+                p0, t0 = self.glide_from[start]
+                pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
+            tilt += xo * side           # both lean inward together: the beams cross
+            tilt = max(-self.MAX_TILT_DEG, min(self.MAX_TILT_DEG, tilt))
+            self.pos[start] = (pan, tilt)
+            dmx.set_head(start,
+                         pan=h["home_pan"] + pan / float(h["pan_deg"]) * 255.0,
+                         tilt=h["home_tilt"] + tilt / float(h["tilt_deg"]) * 255.0,
+                         ring=ring, star=star)
 
 
 _PULSE_KEEP = object()
@@ -9163,13 +9197,14 @@ def save_presets(scene_speeds, scene_drifts, delay=10.0):
         _presets_timer.start()
 
 def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb,
-                    bri_min_dmx=0.0, bri_max_dmx=1.0):
+                    bri_min_dmx=0.0, bri_max_dmx=1.0, bri_min_head=0.0, bri_max_head=1.0):
     """Persist both brightness windows (strip + bulb, split 2026-09) as top-level settings
     keys. Infrequent (a knob you set occasionally), so write straight through on a daemon
     thread — durable, same fsync path as the presets."""
     bmin_s, bmax_s = float(bri_min_strip), float(bri_max_strip)
     bmin_b, bmax_b = float(bri_min_bulb), float(bri_max_bulb)
     bmin_d, bmax_d = float(bri_min_dmx), float(bri_max_dmx)
+    bmin_h, bmax_h = float(bri_min_head), float(bri_max_head)
 
     def _write():
         try:
@@ -9184,6 +9219,8 @@ def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb,
                 data['bri_max_bulb'] = bmax_b
                 data['bri_min_dmx'] = bmin_d
                 data['bri_max_dmx'] = bmax_d
+                data['bri_min_head'] = bmin_h
+                data['bri_max_head'] = bmax_h
                 # Legacy shared keys removed on write now that the two are independent — leaving
                 # them would let a future downgrade/rollback read stale, pre-split values.
                 data.pop('bri_min', None)
@@ -10657,6 +10694,12 @@ class SceneEngine:
         self.bri_max_dmx = 1.0
         self.bri_min_dmx_target = 0.0
         self.bri_max_dmx_target = 1.0
+        # Moving heads get a window of their own too (2026-10-12): a 50W beam into the ceiling is
+        # a different animal from a par on the stage. Same bulb curve -- _bri_apply(strip="head").
+        self.bri_min_head = 0.0
+        self.bri_max_head = 1.0
+        self.bri_min_head_target = 0.0
+        self.bri_max_head_target = 1.0
         self._bri_gen = 0
         self._bri_stop = threading.Event()
         self._bri_thread = None
@@ -18593,6 +18636,8 @@ class SceneEngine:
         eff_max / span / win — four values that are constant across every slot of a frame."""
         if strip == "dmx":
             key = (self.bri_min_dmx, self.bri_max_dmx)
+        elif strip == "head":
+            key = (self.bri_min_head, self.bri_max_head)
         elif strip:
             key = (self.bri_min_strip, self.bri_max_strip)
         else:
@@ -18627,7 +18672,7 @@ class SceneEngine:
         if i in self._strip_indices and i not in self._bulb_string_indices:
             return True
         if i < len(self.light_map) and is_dmx(self.light_map[i]):
-            return "dmx"
+            return "head" if dmx_output().is_head(dmx_start(self.light_map[i])) else "dmx"
         return False
 
     def _bri_apply(self, r, g, b, on, strip=False):
@@ -18762,6 +18807,9 @@ class SceneEngine:
         elif kind == "dmx":
             self.bri_min_dmx_target = bmin
             self.bri_max_dmx_target = bmax
+        elif kind == "head":
+            self.bri_min_head_target = bmin
+            self.bri_max_head_target = bmax
         else:
             self.bri_min_strip_target = bmin
             self.bri_max_strip_target = bmax
@@ -18815,7 +18863,8 @@ class SceneEngine:
         # a time. Own thread + generation guard so it never fights the drift/glide thread (which
         # owns _drift_thread).
         start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb,
-                 self.white_warmth, self.bri_min_dmx, self.bri_max_dmx)
+                 self.white_warmth, self.bri_min_dmx, self.bri_max_dmx,
+                 self.bri_min_head, self.bri_max_head)
         t0 = time.monotonic()
         while not self._bri_stop.is_set() and self._bri_gen == gen:
             frac = (time.monotonic() - t0) / self.BRI_EASE_S
@@ -18828,6 +18877,8 @@ class SceneEngine:
             self.white_warmth  = start[4] + (self.white_warmth_target  - start[4]) * frac
             self.bri_min_dmx   = start[5] + (self.bri_min_dmx_target   - start[5]) * frac
             self.bri_max_dmx   = start[6] + (self.bri_max_dmx_target   - start[6]) * frac
+            self.bri_min_head  = start[7] + (self.bri_min_head_target  - start[7]) * frac
+            self.bri_max_head  = start[8] + (self.bri_max_head_target  - start[8]) * frac
             if self._live_color_is_white:
                 self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
@@ -18836,6 +18887,7 @@ class SceneEngine:
             self.bri_min_strip, self.bri_max_strip = self.bri_min_strip_target, self.bri_max_strip_target
             self.bri_min_bulb, self.bri_max_bulb = self.bri_min_bulb_target, self.bri_max_bulb_target
             self.bri_min_dmx, self.bri_max_dmx = self.bri_min_dmx_target, self.bri_max_dmx_target
+            self.bri_min_head, self.bri_max_head = self.bri_min_head_target, self.bri_max_head_target
             self.white_warmth = self.white_warmth_target
             if self._live_color_is_white:
                 self.staged_color = self.live_color = self._warm_white()
@@ -19170,6 +19222,7 @@ class SceneEngine:
         if self.real:
             self._last_frame_t = time.monotonic()
             dmx_idx = {i for i, ip in enumerate(self.light_map) if is_dmx(ip)}
+            head_idx = {i for i in dmx_idx if dmx_output().is_head(dmx_start(self.light_map[i]))}
             if held_or_fading or self._strip_indices or dmx_idx:
                 # A held bulb needs the full-bright boost and a strip needs a whole-device fill;
                 # set_all can't override per index, so fan out by index whenever either is present
@@ -19180,6 +19233,8 @@ class SceneEngine:
                 sr, sg, sb, son, _ = self._bri_apply(r, g, b, on, strip=True)
                 if dmx_idx:
                     dr, dg, db, don, _ = self._bri_apply(r, g, b, on, strip="dmx")
+                if head_idx:
+                    hr, hg, hb, hon, _ = self._bri_apply(r, g, b, on, strip="head")
                 for i, ip in enumerate(self.light_map):
                     if ip is None:
                         continue
@@ -19189,6 +19244,8 @@ class SceneEngine:
                                                                  warm=i not in self._strip_indices)
                     elif i in self._strip_indices and i not in self._bulb_string_indices:
                         cr, cg, cb, con = sr, sg, sb, son
+                    elif i in head_idx:
+                        cr, cg, cb, con = hr, hg, hb, hon
                     elif i in dmx_idx:
                         cr, cg, cb, con = dr, dg, db, don
                     else:
@@ -25784,9 +25841,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_max_bulb": engine.bri_max_bulb_target,
                     "bri_min_dmx": engine.bri_min_dmx_target,
                     "bri_max_dmx": engine.bri_max_dmx_target,
-                    # the UI hides the DMX rail at 0 (switched off in Devices reads as 0)
-                    "dmx_count": ((dmx_output().count + len(dmx_output().head_starts))
-                                  if dmx_output().enabled else 0),
+                    "bri_min_head": engine.bri_min_head_target,
+                    "bri_max_head": engine.bri_max_head_target,
+                    # the UI hides the DMX rail at 0 (switched off in Devices reads as 0), and
+                    # the heads' rail while `heads` is 0
+                    "dmx_count": (dmx_output().count if dmx_output().enabled else 0),
                     "white_warmth": engine.white_warmth_target,
                     "live_color_is_white": engine._live_color_is_white,
                     "row_layout": engine.row_layout,
@@ -25931,6 +25990,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # (they don't answer); Map adds them when the scan ends, so the scanning
                         # line shows them separately and the grid step's found_count includes them.
                         "found_dmx": len(dmx_output().addresses()),
+                        # ...of which moving heads, so the readout can name them apart
+                        "found_heads": (len(dmx_output().head_starts)
+                                        if dmx_output().enabled else 0),
                         # Cells the found devices need (per-segment strips count each segment).
                         # The grid panel's minimum/default/auto-disable math runs on THIS.
                         "cells_needed": engine._mapping_cells_needed(),
@@ -26314,6 +26376,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         except (TypeError, ValueError):
                             return
                         d["heads"] = h
+                        # pars stop below the first head: trim them rather than leave a count
+                        # that silently maps fewer lights than it says
+                        d["count"] = min(int(d.get("count") or 0), DmxOutput(d).max_count())
                         data["dmx"] = d
                     mutate_settings(_merge_heads)
                     if not engine._sim_devices and "dmx_count" not in body:
@@ -26410,19 +26475,22 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # kind picks which slider this call is for — split strip/bulb 2026-09 (was one
                 # shared window); defaults to strip for any older client that omits it.
                 bmin = float(body["min"]); bmax = float(body["max"])
-                kind = body.get("kind") if body.get("kind") in ("bulb", "dmx") else "strip"
+                kind = body.get("kind") if body.get("kind") in ("bulb", "dmx", "head") else "strip"
                 if bmin > 1.0 or bmax > 1.0:
                     bmin /= 100.0; bmax /= 100.0
                 engine.set_brightness(bmin, bmax, kind)
                 save_brightness(engine.bri_min_strip_target, engine.bri_max_strip_target,
                                  engine.bri_min_bulb_target, engine.bri_max_bulb_target,
-                                 engine.bri_min_dmx_target, engine.bri_max_dmx_target)
+                                 engine.bri_min_dmx_target, engine.bri_max_dmx_target,
+                                 engine.bri_min_head_target, engine.bri_max_head_target)
                 self._json({"bri_min_strip": engine.bri_min_strip_target,
                             "bri_max_strip": engine.bri_max_strip_target,
                             "bri_min_bulb": engine.bri_min_bulb_target,
                             "bri_max_bulb": engine.bri_max_bulb_target,
                             "bri_min_dmx": engine.bri_min_dmx_target,
-                            "bri_max_dmx": engine.bri_max_dmx_target})
+                            "bri_max_dmx": engine.bri_max_dmx_target,
+                            "bri_min_head": engine.bri_min_head_target,
+                            "bri_max_head": engine.bri_max_head_target})
             elif self.path == "/warmth":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -27196,6 +27264,13 @@ def main():
                 bmax_d = min(1.0, bmin_d + 0.20)
             engine.bri_min_dmx = engine.bri_min_dmx_target = bmin_d
             engine.bri_max_dmx = engine.bri_max_dmx_target = bmax_d
+        if "bri_min_head" in settings or "bri_max_head" in settings:
+            bmin_h = max(0.0, min(1.0, float(settings.get("bri_min_head", 0.0))))
+            bmax_h = max(0.0, min(1.0, float(settings.get("bri_max_head", 1.0))))
+            if bmax_h - bmin_h < 0.20:
+                bmax_h = min(1.0, bmin_h + 0.20)
+            engine.bri_min_head = engine.bri_min_head_target = bmin_h
+            engine.bri_max_head = engine.bri_max_head_target = bmax_h
         _warmth = load_white_warmth(settings)
         if _warmth is not None:
             engine.white_warmth = engine.white_warmth_target = _warmth
