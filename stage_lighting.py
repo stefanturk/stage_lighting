@@ -4963,6 +4963,23 @@ class DmxOutput:
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
                 "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
                 "enabled": True}
+    # Moving heads (settings "dmx" -> "heads"), a second fixture profile on the same universe.
+    # Written 2026-10-12 BEFORE the heads arrived: the 13-channel layout below is a GUESS from
+    # the listing (13CH, RGBW beam, a 12-LED "horse racing" ring, a green star, 450/180 degrees).
+    # Confirming it means editing this block or the settings, nothing else -- same as the pars.
+    # They sit at 300, 320, ... so up to 29 pars (10..290) fit below them untouched.
+    #   pan/tilt   8-bit position; home_* is straight up (calibrated later on the rig)
+    #   speed      the head's own motor speed; 0 is usually fastest. The engine glides the
+    #              position itself at frame rate, so the motor only has to follow.
+    #   dimmer     held at 255: brightness rides on RGBW like every other light
+    #   rgbw       colour; white = min(r, g, b) so pastels come out brighter
+    #   ring/star  0 = off, ring_on/star_on when the engine turns them on
+    #   fixed      strobe 0 (never used: flashes are software), auto/sound mode 0, reset 0
+    HEAD_DEFAULTS = {"count": 0, "start": 300, "spacing": 20, "footprint": 13,
+                     "pan": 1, "tilt": 2, "speed": 3, "dimmer": 4, "rgbw": [6, 7, 8, 9],
+                     "ring": 10, "star": 11, "fixed": {"5": 0, "12": 0, "13": 0},
+                     "motor_speed": 0, "ring_on": 128, "star_on": 128,
+                     "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -4990,13 +5007,28 @@ class DmxOutput:
         # Devices panel "on" switch for every wired light at once. Off: Map stops offering
         # them and the universe is held at 0 (the count is kept for switching back on).
         self.enabled = bool(c["enabled"])
+        h = dict(self.HEAD_DEFAULTS)
+        h.update(c.get("heads") or {})
+        self.head = h
+        self.head_footprint = max(1, int(h["footprint"]))
+        self.head_spacing = max(self.head_footprint, int(h["spacing"]))
+        hs = max(1, int(h["start"]))
+        self.head_starts = [hs + k * self.head_spacing
+                            for k in range(max(0, int(h["count"])))
+                            if hs + k * self.head_spacing + self.head_footprint - 1 <= 512]
+        self._head_set = frozenset(self.head_starts)
+        self.head_fixed = {int(k): max(0, min(255, int(v))) for k, v in (h["fixed"] or {}).items()}
         self._serial = None
         self._wire_free = 0.0       # monotonic time the last serial frame is off the wire
         self.buf = bytearray(512)
         self._out = [0.0] * 512     # eased output, see smooth_s
-        self._ease = sorted({s - 1 + off - 1 for s in range(self.spacing, 513, self.spacing)
-                             for off in self.rgb if 1 <= off <= self.footprint
-                             and s - 1 + off - 1 < 512})
+        ease = {s - 1 + off - 1 for s in range(self.spacing, 513, self.spacing)
+                for off in self.rgb if 1 <= off <= self.footprint and s - 1 + off - 1 < 512}
+        # a head's colour eases like a par's; its position is already glided by the engine
+        in_head = {s - 1 + k for s in self.head_starts for k in range(self.head_footprint)}
+        ease -= in_head
+        ease |= {s - 1 + int(off) - 1 for s in self.head_starts for off in h["rgbw"]}
+        self._ease = sorted(i for i in ease if 0 <= i < 512)
         self._lock = threading.Lock()
         self._dirty = False
         self._sent_t = 0.0
@@ -5011,20 +5043,60 @@ class DmxOutput:
         self.last_frame = bytes(512)
         self._stop = threading.Event()
         self._thread = None
+        self.prime_heads()
 
     def addresses(self):
-        """The light_map addresses of the configured fixtures: dmx:10, dmx:20, ... (spacing 10)."""
+        """The light_map addresses of the configured fixtures: dmx:10, dmx:20, ... (spacing 10),
+        then the moving heads: dmx:300, dmx:320, ..."""
         if not self.enabled:
             return []
-        return ["dmx:%d" % ((k + 1) * self.spacing)
-                for k in range(min(self.count, self.max_count()))]
+        return (["dmx:%d" % ((k + 1) * self.spacing)
+                 for k in range(min(self.count, self.max_count()))]
+                + ["dmx:%d" % s for s in self.head_starts])
+
+    def is_head(self, start):
+        return start in self._head_set
+
+    def prime_heads(self):
+        """Write every head's constant channels and park it at home (straight up), so a head
+        that no scene has painted yet still sits still, dark, and pointing up."""
+        h = self.head
+        with self._lock:
+            for s in self.head_starts:
+                base = s - 1
+                for off, val in self.head_fixed.items():
+                    if 1 <= off <= self.head_footprint:
+                        self.buf[base + off - 1] = val
+                for key, val in (("dimmer", 255), ("speed", h["motor_speed"]),
+                                 ("pan", h["home_pan"]), ("tilt", h["home_tilt"]),
+                                 ("ring", 0), ("star", 0)):
+                    off = int(h[key])
+                    if 1 <= off <= self.head_footprint:
+                        self.buf[base + off - 1] = max(0, min(255, int(val)))
+            self._dirty = True
+
+    def set_head(self, start, pan=None, tilt=None, ring=None, star=None):
+        """Position (0-255 each) and the ring/star effects (bool) of one head; None = leave."""
+        if start not in self._head_set:
+            return
+        h = self.head
+        base = start - 1
+        with self._lock:
+            for key, val in (("pan", pan), ("tilt", tilt)):
+                if val is not None:
+                    self.buf[base + int(h[key]) - 1] = max(0, min(255, int(round(val))))
+            for key, val in (("ring", ring), ("star", star)):
+                if val is not None:
+                    self.buf[base + int(h[key]) - 1] = int(h[key + "_on"]) if val else 0
+            self._dirty = True
+        self._ensure_thread()
 
     def status(self):
         """The Health panel's DMX tile (see health_summary). None when no fixtures are set up.
 
         Starts the sender if nothing has yet: with no par on the map nobody calls set_rgb, and a
         tile can't say "cable unplugged" about a cable nobody has tried to open."""
-        if not self.count:
+        if not self.count and not self.head_starts:
             return None
         if self.enabled:
             self._ensure_thread()
@@ -5039,16 +5111,30 @@ class DmxOutput:
             state = "ok"
         else:
             state = "starting"
-        return {"state": state, "backend": self.backend, "count": self.count,
+        return {"state": state, "backend": self.backend,
+                "count": self.count + len(self.head_starts),
                 "hz": round(self.rate, 1), "err": self._err,
                 "down_s": round(now - self._down_since, 1) if self._down_since else 0.0}
 
     def max_count(self):
-        """How many fixtures fit in one universe at this spacing."""
-        return (513 - self.footprint) // self.spacing
+        """How many pars fit in one universe at this spacing, below the first moving head."""
+        end = min(self.head_starts) if self.head_starts else 513
+        return max(0, (end - self.footprint) // self.spacing)
 
     def set_rgb(self, start, r, g, b):
         base = start - 1
+        if start in self._head_set:
+            # RGBW: the white LED takes the part all three share, so a pastel is brighter
+            # and a pure colour is untouched (white = 0).
+            w = min(r, g, b)
+            with self._lock:
+                for off, val in zip(self.head["rgbw"], (r, g, b, w)):
+                    off = int(off)
+                    if 1 <= off <= self.head_footprint:
+                        self.buf[base + off - 1] = max(0, min(255, int(val)))
+                self._dirty = True
+            self._ensure_thread()
+            return
         if base < 0 or base + self.footprint > 512:
             return
         with self._lock:
@@ -5222,6 +5308,7 @@ def dmx_configure(cfg):
         old.stop()
         with old._lock:
             new.buf[:] = old.buf        # keep the picture: the engine only re-sends on change
+        new.prime_heads()               # a head that was just added starts at home, not 0,0
     _DMX[0] = new
     return _DMX[0]
 
@@ -23462,6 +23549,8 @@ class SceneEngine:
             return ""
         ip = self._mapping_ips[self._mapping_current]
         if is_dmx(ip):
+            if dmx_output().is_head(dmx_start(ip)):
+                return "Moving head ch %d" % dmx_start(ip)
             return "DMX ch %d" % dmx_start(ip)
         return _last_scan_devices.get(ip, "")
 
@@ -24663,18 +24752,27 @@ class SceneEngine:
                 continue
             count, _, seg = part.partition("x")
             # "8xdmx": eight wired DMX fixtures on a null DmxOutput (nothing leaves the Mac).
-            groups.append((int(count), 0 if seg.strip().lower() == "dmx" else int(seg or 1)))
+            # "2xhead": two moving heads on the same null output.
+            kind = seg.strip().lower()
+            groups.append((int(count), 0 if kind == "dmx" else -1 if kind == "head"
+                           else int(seg or 1)))
         if not groups:
             raise ValueError("empty sim spec")
 
         n_dmx = sum(c for c, s_ in groups if s_ == 0)
-        dmx = dmx_configure({"backend": "null", "count": n_dmx}) if n_dmx else None
-        dmx_addrs = iter(dmx.addresses() if dmx else ())
+        n_head = sum(c for c, s_ in groups if s_ == -1)
+        dmx = (dmx_configure({"backend": "null", "count": n_dmx, "heads": {"count": n_head}})
+               if n_dmx or n_head else None)
+        dmx_addrs = iter(dmx.addresses()[:n_dmx] if dmx else ())
+        head_addrs = iter(dmx.addresses()[n_dmx:] if dmx else ())
         new_map, sim_ips = [], set()
         for count, seg in groups:
             for _ in range(count):
                 if seg == 0:
                     new_map.append(next(dmx_addrs))
+                    continue
+                if seg == -1:
+                    new_map.append(next(head_addrs))
                     continue
                 ip = "10.99.0.%d" % (len(new_map) + 1)
                 # H618F = 15 segments, H14A1 = 1, both already in SKU_SEGMENTS. Anything else
@@ -24704,9 +24802,9 @@ class SceneEngine:
         self._sim_devices = True
         n_strip = sum(c for c, s in groups if s > 1)
         n_seg = sum(c * s for c, s in groups if s > 1)
-        print("[Sim] %d device(s): %d strip(s) / %d segments, %d bulb(s), %d DMX, wire=%s"
-              % (len(new_map), n_strip, n_seg,
-                 sum(c for c, s in groups if s == 1), n_dmx, sw._SIM_WIRE))
+        print("[Sim] %d device(s): %d strip(s) / %d segments, %d bulb(s), %d DMX, %d head(s), "
+              "wire=%s" % (len(new_map), n_strip, n_seg,
+                           sum(c for c, s in groups if s == 1), n_dmx, n_head, sw._SIM_WIRE))
         _tm_event("SIM", "simulating %d devices (%d strip segments), wire=%s"
                   % (len(new_map), n_seg, sw._SIM_WIRE), sev=1, gap=0)
         self.set_scene("disco", reason="sim-start")
@@ -25205,6 +25303,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "row_count": len(engine._rows()),
                             # Wired DMX fixtures Map adds to its line (DmxOutput).
                             "dmx_count": dmx_output().count,
+                            "dmx_heads": len(dmx_output().head_starts),
+                            "dmx_head_addresses": DmxOutput(dict(
+                                s.get("dmx") or {}, heads=dict(
+                                    (s.get("dmx") or {}).get("heads") or {}, count=8))
+                            ).head_starts,
                             "dmx_enabled": dmx_output().enabled,
                             "strip_auto_rearm": engine.strip_auto_rearm,
                             "dmx_max": dmx_output().max_count(),
@@ -25486,7 +25589,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_min_dmx": engine.bri_min_dmx_target,
                     "bri_max_dmx": engine.bri_max_dmx_target,
                     # the UI hides the DMX rail at 0 (switched off in Devices reads as 0)
-                    "dmx_count": dmx_output().count if dmx_output().enabled else 0,
+                    "dmx_count": ((dmx_output().count + len(dmx_output().head_starts))
+                                  if dmx_output().enabled else 0),
                     "white_warmth": engine.white_warmth_target,
                     "live_color_is_white": engine._live_color_is_white,
                     "row_layout": engine.row_layout,
@@ -25991,6 +26095,20 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         d["enabled"] = bool(body["dmx_enabled"])
                         data["dmx"] = d
                     mutate_settings(_merge_dmx_on)
+                    if not engine._sim_devices and "dmx_count" not in body:
+                        dmx_configure(load_settings().get("dmx"))
+                if "dmx_heads" in body:
+                    # How many moving heads (Devices panel); they sit at 300, 320, ...
+                    def _merge_heads(data):
+                        d = dict(data.get("dmx") or {})
+                        h = dict(d.get("heads") or {})
+                        try:
+                            h["count"] = max(0, min(8, int(body["dmx_heads"])))
+                        except (TypeError, ValueError):
+                            return
+                        d["heads"] = h
+                        data["dmx"] = d
+                    mutate_settings(_merge_heads)
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
                 if "dmx_count" in body:

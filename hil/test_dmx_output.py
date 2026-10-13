@@ -150,6 +150,28 @@ def main():
         check("the saved map keeps the fixtures", lm and lm[:3] == ["dmx:10", "dmx:20", "dmx:30"], lm)
         ids = sl.load_settings().get("device_id_map", {})
         check("no serial is invented for them", all(k not in ids for k in ("0", "1", "2")), ids)
+
+        print("8. moving heads: their own 13-channel profile at 300, 320")
+        eng.set_scene("off", instant=True, reason="test")
+        eng.sim_devices("2x1,2xdmx,2xhead", "drop")
+        dmx = sl.dmx_output()
+        heads = [a for a in eng.light_map if sl.is_dmx(a) and dmx.is_head(sl.dmx_start(a))]
+        check("two heads at 300 and 320", heads == ["dmx:300", "dmx:320"], eng.light_map)
+        check("pars stop below the first head", dmx.max_count() == 29, dmx.max_count())
+        h = list(dmx.buf[299:312])
+        check("parked: home pan/tilt, dimmer full, strobe/ring/star off",
+              h[0] == 128 and h[1] == 128 and h[3] == 255 and h[4] == 0 and h[9] == 0
+              and h[10] == 0, h)
+        hi = eng.light_map.index("dmx:300")
+        eng.real.set_light(hi, 255, 200, 40, force=True)
+        c = list(dmx.buf[304:309])
+        check("colour lands as RGBW, white = the shared part", c[:4] == [255, 200, 40, 40], c)
+        dmx.set_head(300, pan=10, tilt=250, ring=True, star=False)
+        check("set_head writes position and the ring",
+              list(dmx.buf[299:301]) == [10, 250] and dmx.buf[308] > 0 and dmx.buf[309] == 0,
+              list(dmx.buf[299:312]))
+        par = list(dmx.buf[9:16])
+        check("the pars' layout is untouched", par[0] == 255 and par[4:] == [0, 0, 0], par)
     finally:
         sw._sendto_safe = real_send
         sl.SETTINGS_PATH = real_path

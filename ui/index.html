@@ -2626,6 +2626,13 @@
                onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">
       </div>
       <div id="dmx-addr-hint" class="device-dmx-hint hidden"></div>
+      <!-- Moving heads (2026-10-12): a second wired profile on the same cable, at 300, 320, ... -->
+      <div class="device-dmx-row">
+        <span>Moving heads</span>
+        <input id="dmx-heads" class="device-seg-input" type="number" inputmode="numeric" min="0" max="8"
+               onchange="applyDmxHeads(this)" onkeydown="if (event.key === 'Enter') this.blur()">
+      </div>
+      <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
         <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
@@ -5625,6 +5632,11 @@
       dmxIn.disabled = setResp.dmx_enabled === false;
       dmxAddrs = setResp.dmx_addresses || [];
       showDmxAddrs(setResp.dmx_count || 0);
+      const headIn = document.getElementById('dmx-heads');
+      headIn.value = setResp.dmx_heads || 0;
+      headIn.disabled = setResp.dmx_enabled === false;
+      headAddrs = setResp.dmx_head_addresses || [];
+      showHeadAddrs(setResp.dmx_heads || 0);
       const whitelist = setResp.sku_whitelist || [];
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
@@ -5741,8 +5753,36 @@
       : '';
   }
 
+  let headAddrs = [];
+  function showHeadAddrs(n) {
+    const el = document.getElementById('dmx-head-hint');
+    const list = headAddrs.slice(0, n);
+    el.classList.toggle('hidden', !list.length);
+    el.textContent = list.length
+      ? 'Set each head to 13-channel mode, address ' + list.join(', ') + ' (any order).'
+      : '';
+  }
+
+  async function applyDmxHeads(input) {
+    let n = parseInt(input.value, 10);
+    if (!Number.isFinite(n)) n = 0;
+    n = Math.max(0, Math.min(8, n));
+    input.value = n;
+    showHeadAddrs(n);
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_heads: n }),
+      });
+      input.classList.add('saved');
+      setTimeout(() => input.classList.remove('saved'), 600);
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
   async function applyDmxEnabled(box) {
     document.getElementById('dmx-count').disabled = !box.checked;
+    document.getElementById('dmx-heads').disabled = !box.checked;
     try {
       await fetch('/settings', {
         method: 'POST',
