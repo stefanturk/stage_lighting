@@ -5355,6 +5355,14 @@ class HeadMotion:
     NO_X = {"off", "strobe", "pulse", "stars", "sparkle", "stage", "background"}
     RING_SCENES = {"chase", "rainbow", "wave"}
     STAR_SCENES = {"sparkle", "stars"}
+    # Auto Stars: in these (the dark row's moodier scenes) the star comes on by itself for the
+    # last AUTO_STAR_ON of every AUTO_STAR_CYCLE beats -- 4 bars in every 16.
+    AUTO_STAR_SCENES = {"ocean", "chase", "fireworks", "aurora"}
+    AUTO_STAR_CYCLE = 64.0
+    AUTO_STAR_ON = 16.0
+    # A held star button lets go by itself after this long, in case the release never arrives
+    # (iPad asleep, wifi dropped mid-hold).
+    STAR_HOLD_MAX_S = 30.0
 
     def __init__(self, engine):
         self.engine = engine
@@ -5365,8 +5373,10 @@ class HeadMotion:
         self.glide_from = {}        # head start -> position the current glide started at
         self.glide_t0 = 0.0
         self.x_t0 = None
-        self.star_held = False      # the green star button, while a finger is on it
+        self.star_held_t = None     # the green star button: monotonic time it went down
         self.auto_stars = False
+        self.beats = 0.0            # beats since start, for Auto Stars' bar cycle
+        self.star_on = False        # what the star is showing now (for the UI)
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
 
@@ -5420,11 +5430,24 @@ class HeadMotion:
         self.x_t0 = (now if name not in self.NO_X and self.pos and random.random() < self.X_CHANCE
                      else None)
 
+    @property
+    def star_held(self):
+        t = self.star_held_t
+        return t is not None and time.monotonic() - t < self.STAR_HOLD_MAX_S
+
+    @star_held.setter
+    def star_held(self, on):
+        self.star_held_t = time.monotonic() if on else None
+
     def effects(self, name):
-        """(ring on, star on) for scene `name`. Stars are baked into Sparkle and Stars; the
-        button flips whatever the scene would show (on in most scenes, OFF in those two)."""
+        """(ring on, star on) for scene `name`. Stars are baked into Sparkle and Stars, and Auto
+        Stars adds them now and then in AUTO_STAR_SCENES. The button flips whatever the scene
+        would show: on in most scenes, OFF where stars are already on."""
         ring = name in self.RING_SCENES
         star = name in self.STAR_SCENES
+        if (self.auto_stars and name in self.AUTO_STAR_SCENES
+                and self.beats % self.AUTO_STAR_CYCLE >= self.AUTO_STAR_CYCLE - self.AUTO_STAR_ON):
+            star = True
         if name == "off":
             star = False
         if self.star_held:
@@ -5450,6 +5473,7 @@ class HeadMotion:
                 self._scene_changed(name, now)
             speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
             beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
+            self.beats += dt / beat_s
             if name not in ("off", "strobe"):
                 self.phase += dt / (self.CYCLE_BEATS * beat_s / self.SPEED_MULT[speed])
             g = self._ease((now - self.glide_t0) / self.GLIDE_S)
@@ -5461,6 +5485,7 @@ class HeadMotion:
                 else:
                     xo = self.X_DEG * math.sin(math.pi * u)
             ring, star = self.effects(name)
+            self.star_on = star
             h = dmx.head
             for start, side in self._sides(dmx).items():
                 pan, tilt = self.path(self.move, self.phase)
@@ -25715,6 +25740,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         if (engine._scene_beat_off_t
                             and time.monotonic() - engine._scene_beat_off_t < 3.0) else None),
                     "pulse_enabled": engine.pulse_enabled,
+                    # Moving heads: the UI shows the star button + Auto Stars only when > 0.
+                    "heads": (len(dmx_output().head_starts) if dmx_output().enabled else 0),
+                    "auto_stars": engine.heads.auto_stars,
+                    "star_on": engine.heads.star_on,
                     # The REQUESTED values, so the UI's button lights up the instant it is
                     # pressed even though the change itself waits for the flash to finish. The
                     # _active pair says what is actually driving the lights right now.
@@ -26173,6 +26202,17 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         engine.stop_pulse()
                     save_settings_keys(pulse_enabled=on)
                 self._json({"pulse_enabled": engine.pulse_enabled})
+            elif self.path == "/heads":
+                # Moving heads: the green star button (star: held or not) and Auto Stars.
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                if "star" in body:
+                    engine.heads.star_held = bool(body["star"])
+                if "auto_stars" in body:
+                    engine.heads.auto_stars = bool(body["auto_stars"])
+                    save_settings_keys(auto_stars=engine.heads.auto_stars)
+                self._json({"auto_stars": engine.heads.auto_stars,
+                            "star_held": engine.heads.star_held})
             elif self.path == "/pulse_style":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
@@ -27188,6 +27228,7 @@ def main():
         engine.tempo_source = "audio"
         print("[audio-tempo] Restoring audio tempo mode (waiting for USB audio device)")
 
+    engine.heads.auto_stars = bool(settings.get("auto_stars", False))
     if bool(settings.get("pulse_enabled", False)):
         engine.start_pulse()
         print("[pulse] Restoring Beat Light mode")

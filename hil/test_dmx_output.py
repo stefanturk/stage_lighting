@@ -197,6 +197,20 @@ def main():
         time.sleep(3.0)
         check("Off glides home", [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts]
               == [(128, 128), (128, 128)] and dmx.buf[308] == 0)
+
+        print("10. the star button and Auto Stars")
+        hm = eng.heads
+        check("Disco: no star", hm.effects("disco") == (False, False))
+        hm.star_held = True
+        check("...held: star on", hm.effects("disco")[1] is True)
+        check("Sparkle has stars baked in; held hides them", hm.effects("sparkle")[1] is False)
+        hm.star_held_t = time.monotonic() - hm.STAR_HOLD_MAX_S - 1
+        check("a hold whose release never came lets go by itself", hm.star_held is False)
+        hm.auto_stars, hm.beats = True, 60.0
+        check("Auto Stars: on in Ocean's last 4 bars of 16", hm.effects("ocean")[1] is True)
+        hm.beats = 10.0
+        check("...off for the rest", hm.effects("ocean")[1] is False)
+        hm.auto_stars = False
     finally:
         sw._sendto_safe = real_send
         sl.SETTINGS_PATH = real_path
