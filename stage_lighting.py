@@ -5459,19 +5459,25 @@ class HeadMotion:
     #   blip      both on for the first LASER_BLIP of every step
     #   pingpong  one side per step, swapping
     #   together  both on one step, off the next
-    #   solid     both on
+    #   solid     both on (never turns off)
+    #   hit       on for LASER_MIN_S from each of the scene's beat hits (Fireworks)
     # A step is SPEED_BEATS / LASER_STEP_DIV beats, so the speed knob scales it like the scenes.
     LASER_PATTERNS = {"lightsabers": "follow", "siren": "follow", "wave": "follow",
                       "sparkle": "twinkle", "stars": "twinkle",
-                      "strobe": "blip", "heartbeat": "blip", "disco": "pingpong"}
+                      "strobe": "blip", "heartbeat": "blip", "disco": "pingpong",
+                      "fireworks": "hit"}
     LASER_TWINKLE_ON = {"sparkle": 0.5, "stars": 0.75}
     LASER_BLIP = 0.15
     LASER_STEP_DIV = 2.0
     LASER_FOLLOW_V = 0.25       # a head's beam counts as lit above this (0-1 of full)
+    # A soft floor on how briefly the laser shows: once on, these patterns keep it on at least
+    # this long so a flicker doesn't read as a glitch. A goal, not a rule -- blip (Strobe,
+    # Heartbeat) stays short on purpose, and solid never turns off at all.
+    LASER_MIN_S = 0.5
+    LASER_SOFT_MIN = {"twinkle", "follow", "pingpong", "together"}
     # Auto Laser: in these (the dark row's moodier scenes) the laser comes on by itself for the
     # last AUTO_LASER_ON of every AUTO_LASER_CYCLE beats -- 4 bars in every 16 -- in its pattern.
-    AUTO_LASER_SCENES = {"ocean": "solid", "aurora": "solid", "chase": "pingpong",
-                         "fireworks": "together"}
+    AUTO_LASER_SCENES = {"ocean": "solid", "aurora": "solid", "chase": "pingpong"}
     AUTO_LASER_CYCLE = 64.0
     AUTO_LASER_ON = 16.0
     # Beat Light on the heads: in Crazy scenes each flash blips the laser, in Normal scenes it
@@ -5511,6 +5517,7 @@ class HeadMotion:
         self.laser_on = False        # what the laser is showing now (for the UI)
         self.laser_starts = set()    # ...and on which heads (for the map's green glow)
         self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
+        self._laser_t = {}           # head start -> monotonic time its laser last came on
         self._hand_w = {}            # head start -> 0..1 how far into "held on the map" (up)
         self._frenzy_w = 0.0         # 0..1 how far into the tap-chase frenzy
         self._frenzy_ph = 0.0
@@ -5691,7 +5698,19 @@ class HeadMotion:
         if name == "off" or pattern is None:
             return ring, {s: False for s in sides}
         now = time.monotonic() if now is None else now
-        return ring, {s: self._laser(pattern, name, s, side, now) for s, side in sides.items()}
+        out = {}
+        for s, side in sides.items():
+            on = self._laser(pattern, name, s, side, now)
+            t = self._laser_t.get(s)
+            if on and t is None:
+                self._laser_t[s] = now
+            elif not on and t is not None:
+                if pattern in self.LASER_SOFT_MIN and now - t < self.LASER_MIN_S:
+                    on = True                   # hold it a moment longer
+                else:
+                    self._laser_t.pop(s, None)
+            out[s] = on
+        return ring, out
 
     def _laser(self, pattern, name, start, side, now):
         """Is head `start` (on side +1/-1) lasering right now under `pattern`?"""
@@ -5703,11 +5722,19 @@ class HeadMotion:
             on, until = self._twinkle.get(start, (False, 0.0))
             if now >= until:
                 on = random.random() < self.LASER_TWINKLE_ON.get(name, 0.5)
-                until = now + random.uniform(0.3, 1.5) * beat_s
+                until = now + max(self.LASER_MIN_S, random.uniform(0.3, 1.5) * beat_s)
                 self._twinkle[start] = (on, until)
             return on
         if pattern == "follow":
             return self._lit(start) >= self.LASER_FOLLOW_V
+        if pattern == "hit":                # with each launch of the scene's hit
+            spec = self.HEAD_MOVES.get(name, {})
+            if spec.get("block") != "hit":
+                return False
+            period = beat_s * spec["beats"] / self._pace(name)
+            team = self._team(_DMX[0]) if _DMX[0] is not None else {}
+            lag = self._sign_lag(spec, *team[start])[1] if start in team else 0.0
+            return ((eng._beat_frac(period) - lag) % 1.0) * period < self.LASER_MIN_S
         speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
         step_s = beat_s * SceneEngine.SPEED_BEATS[speed] / self.LASER_STEP_DIV
         k = eng._beat_index(step_s)
