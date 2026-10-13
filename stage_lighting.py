@@ -9941,7 +9941,7 @@ class SceneEngine:
     SPEED_STROBE     = [2.0, 1.0, 0.5, 0.25]
     # Hold-row scenes (2026-10-12). Slow/Med/Fast/Ultra.
     SPEED_LIGHTSABERS = [2.0, 1.0, 0.5, 0.25]   # beats each side holds before the swap
-    SPEED_WAVE        = [16.0, 8.0, 4.0, 2.0]   # beats for one pass across the stage
+    SPEED_WAVE        = [4.0, 2.0, 1.0, 0.5]    # beats for one pass across the stage (4x faster 2026-10-12)
     SPEED_SIREN       = [8.0, 4.0, 2.0, 1.0]    # beats for a full left + right cycle (a burst each)
     SPEED_STARS       = [6.0, 4.0, 2.0, 1.0]    # beats a star takes to twinkle in and out
     SIREN_ON_FRACTION = 0.5                     # share of a Siren burst each light stays lit
@@ -23017,7 +23017,7 @@ class SceneEngine:
                         r, g, b = int(fr * 255), int(fg * 255), int(fb * 255)
                     flash_no += 1
                     if flash_no % STROBE_FULL_EVERY == 1 or len(units) < 3:
-                        self._set_all_reliable(r, g, b)
+                        self._paint_reliable([(r, g, b)] * n_slots)
                     else:
                         take = max(1, len(units) // 2)
                         if len(bag) < take:
@@ -23029,7 +23029,10 @@ class SceneEngine:
                         self._paint_reliable([(r, g, b) if sl in lit else None
                                               for sl in range(n_slots)])
                 else:
-                    self._set_all_reliable(0, 0, 0, on=False)
+                    # Per slot, like the clusters: a whole-rig set_all here bypassed _set_slot,
+                    # so the next cluster's _set_slot saw "already that colour" and the sim's
+                    # map never saw the dark half at all.
+                    self._paint_reliable([None] * n_slots)
             self._tls.stop.wait(self._frame_wait_dt(half))
 
     # ── Hold-row scenes (2026-10-12) ──────────────────────────────────────────
