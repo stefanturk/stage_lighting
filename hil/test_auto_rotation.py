@@ -222,11 +222,11 @@ def main():
         check("...and the %s row holds the same scenes" % g,
               sorted(ui_groups.get(g, [])) == sorted(names),
               "ui %s vs server %s" % (sorted(ui_groups.get(g, [])), sorted(names)))
-    # The Hold row is a pool of its own, never auto. Its pairs list both halves in the UI, so
-    # every server Hold id must be there (the pair's other half, Everywhere, is extra).
+    # The Hold row is a pool of its own, never auto. Same ids in the same order: with no saved
+    # favorites both sides show the first 4.
     hold = sl.SceneEngine.HOLD_SCENES
-    check("the UI's Hold row holds every server Hold scene",
-          all(n in ui_groups.get("HOLD", []) for n in hold),
+    check("the UI's Hold row is the server's Hold pool, in order",
+          ui_groups.get("HOLD", []) == list(hold),
           "ui %s vs server %s" % (ui_groups.get("HOLD"), hold))
     check("no Hold scene is ever auto-picked", not set(hold) & set(sl.SceneEngine.AUTO_SCENES))
     check("every Hold scene is one the engine can actually paint",
@@ -237,7 +237,7 @@ def main():
           all(n in sl.SceneEngine.SCENE_NAMES for names in server.values() for n in names))
     # The Favorites view draws only sections named in this hardcoded list. Rename a row and
     # forget this and the grid comes up blank with nothing in any log.
-    fav = re.search(r"if \(!\[([^\]]+)\]\.includes\(section\)\) return;", html)
+    fav = re.search(r"const FAV_SECTIONS = \[([^\]]+)\];", html)
     fav_names = sorted(x.strip().strip("'").upper() for x in fav.group(1).split(",")) if fav else []
     check("the Favorites grid filters on those same row names, plus Hold",
           fav_names == sorted(list(server) + ["HOLD"]),

@@ -9911,11 +9911,13 @@ class SceneEngine:
         "CRAZY": ["split", "checkers", "heartbeat", "disco"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["NORMAL"] + SCENE_GROUPS["CRAZY"]
-    # The Hold row (2026-10-12, replaced Location): made-to-hold scenes, in board order. NEVER
-    # auto-picked -- deliberately not in SCENE_GROUPS, which _auto_choose_group draws from.
-    # "stage" is the favorite id of the [Stage | Everywhere] pair. KEEP IN SYNC with the
-    # Hold section of SCENES in ui/index.html.
-    HOLD_SCENES = ["stage", "strobe", "lightsabers", "wave", "siren", "stars"]
+    # The Hold row (2026-10-12, replaced Location; sits below Crazy): made-to-hold scenes, in
+    # board order. NEVER auto-picked -- deliberately not in SCENE_GROUPS, which
+    # _auto_choose_group draws from. With no saved favorites the first FAVORITE_ROW_MAX show.
+    # Strobe went back to the fixed Dynamic row. KEEP IN SYNC with the Hold section of SCENES in
+    # ui/index.html.
+    HOLD_SCENES = ["stage", "everywhereallatonce", "lightsabers", "wave",
+                   "audience", "background", "siren", "stars"]
     # Favorites decide what the board SHOWS (and, for SCENE_GROUPS rows, what Auto Scene may
     # pick). A row shows at most this many, so favoriting a 5th is refused.
     FAVORITE_ROW_MAX = 4
