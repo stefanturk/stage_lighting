@@ -5418,11 +5418,14 @@ class HeadMotion:
         "rainbow": dict(block="wander", team="together", beats=4, glide=1.0, pan=(0, 150),
                         lean=(30, 15)),
         # Crazy: a bit quick
-        "split": dict(block="wander", team="mirror", beats=4, glide=0.5, pan=(0, 150),
-                      lean=(35, 20), gather=True),
-        "checkers": dict(block="wander", team="alternate", beats=2, glide=0.25, pan=(0, 120),
-                         lean=(35, 20)),
-        "heartbeat": dict(block="hit", team="together", beats=1, az=180, lean=15, kick=25,
+        # Split: every head leans toward the wipe front, so the beams sweep left and right
+        # with it (reach = the most it leans, gain = how sharply it turns as the front passes).
+        "split": dict(block="follow", team="together", az=90, reach=55, gain=2.5),
+        # Checkers: a calm hop every 2 bars, not a jump every beat or two.
+        "checkers": dict(block="wander", team="alternate", beats=8, glide=0.6, pan=(0, 90),
+                         lean=(30, 10)),
+        # Heartbeat: one lub-dub a bar, not on every flash.
+        "heartbeat": dict(block="hit", team="together", beats=4, az=180, lean=15, kick=25,
                           double=True),
         "disco": dict(block="wander", team="random", beats=2, glide=1.0, pan=(0, 120),
                       lean=(0, 35)),
@@ -5464,6 +5467,7 @@ class HeadMotion:
     BEAM_FADE_S = 0.3
     # Everywhere: where the heads aim for each zone its scene lights (_everywhere_loc).
     SABER_S = 0.25              # Lightsabers: how quickly a head leans in when its side lights
+    FOLLOW_S = 0.3              # Split: how quickly a head turns after the wipe front
     AIM = {"left": (-90, 45), "right": (90, 45), "front": (180, 45), "back": (0, 45)}
     RING_SCENES = {"chase", "rainbow", "wave", "disco", "siren", "lightsabers"}
     # How each scene plays the green laser, head by head (2026-10-12; the laser is taken to be
@@ -5478,12 +5482,18 @@ class HeadMotion:
     # A step is SPEED_BEATS / LASER_STEP_DIV beats, so the speed knob scales it like the scenes.
     LASER_PATTERNS = {"lightsabers": "follow", "siren": "follow", "wave": "follow",
                       "sparkle": "twinkle", "stars": "twinkle",
-                      "strobe": "blip", "heartbeat": "blip", "disco": "pingpong",
+                      "strobe": "blip", "heartbeat": "blip", "disco": "recolor",
                       "fireworks": "hit"}
     LASER_TWINKLE_ON = {"sparkle": 0.5, "stars": 0.75}
     LASER_BLIP = 0.15
     LASER_STEP_DIV = 2.0
     LASER_FOLLOW_V = 0.25       # a head's beam counts as lit above this (0-1 of full)
+    # recolor (Disco): a laser flash each time the scene gives that head a new colour, like the
+    # disco squares flipping. A change smaller than this (0-255, summed RGB) is a fade, not a flip.
+    LASER_RECOLOR_MIN = 90
+    # Scenes whose ring runs only while that head's own beam is lit, with the scene's dots
+    # (Chase: the ring chases along with them). Other RING_SCENES keep it on throughout.
+    RING_FOLLOW = {"chase"}
     # A soft floor on how briefly the laser shows: once on, these patterns keep it on at least
     # this long so a flicker doesn't read as a glitch. A goal, not a rule -- blip (Strobe,
     # Heartbeat) stays short on purpose, and solid never turns off at all.
@@ -5522,6 +5532,7 @@ class HeadMotion:
         self._wander_k = None       # the step the current hops belong to
         self._wander_loc = None     # Everywhere: the zone the current hops aim at
         self._saber = {}            # head start -> eased 0..1 of how lit its beam is
+        self._follow = {}           # head start -> eased lean toward Split's wipe front
         self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.beam = {}              # head start -> 0..1 the beam's dimmer, as last written
         self._beam_tw = {}          # head start -> (on, monotonic time to re-roll) for Sparkle
@@ -5531,6 +5542,7 @@ class HeadMotion:
         self.laser_on = False        # what the laser is showing now (for the UI)
         self.laser_starts = set()    # ...and on which heads (for the map's green glow)
         self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
+        self._recolor = {}           # head start -> (last scene colour, monotonic time it flipped)
         self._laser_t = {}           # head start -> monotonic time its laser last came on
         self._hand_w = {}            # head start -> 0..1 how far into "held on the map" (up)
         self._frenzy_w = 0.0         # 0..1 how far into the tap-chase frenzy
@@ -5618,6 +5630,15 @@ class HeadMotion:
             fam = "calm"
         speed = max(0, min(3, self.engine.scene_speeds.get(name, 1)))
         return self.PACE[fam][speed]
+
+    def _rgb(self, start):
+        """(r, g, b) the scene paints this head's beam ((0, 0, 0) off or not on the map)."""
+        eng = self.engine
+        try:
+            d = eng.virtual._lights[eng.light_map.index("dmx:%d" % start)]
+        except (ValueError, IndexError, AttributeError):
+            return (0, 0, 0)
+        return (d["r"], d["g"], d["b"]) if d["on"] else (0, 0, 0)
 
     def _lit(self, start):
         """0..1: how bright the scene paints this head's own beam (0 when it isn't on the map)."""
@@ -5741,6 +5762,13 @@ class HeadMotion:
             return on
         if pattern == "follow":
             return self._lit(start) >= self.LASER_FOLLOW_V
+        if pattern == "recolor":
+            rgb = self._rgb(start)
+            last, t = self._recolor.get(start, (rgb, -1e9))
+            if sum(abs(a - b) for a, b in zip(rgb, last)) >= self.LASER_RECOLOR_MIN:
+                t = now
+            self._recolor[start] = (rgb, t)
+            return now - t < self.LASER_MIN_S
         if pattern == "hit":                # with each launch of the scene's hit
             spec = self.HEAD_MOVES.get(name, {})
             if spec.get("block") != "hit":
@@ -5838,6 +5866,8 @@ class HeadMotion:
             self._saber[start] = lit
             w = 2.0 * math.pi * (self.phase - lag)
             return ((spec["az"] + spec["pan"] * math.sin(w)) * sign, 15.0 + 35.0 * lit)
+        if block == "follow":
+            return spec["az"], self._follow_tilt(start, spec)
         if block in ("wander", "aim"):
             hop = self._wander.get(start)
             if hop is None:
@@ -5846,6 +5876,24 @@ class HeadMotion:
             u = self._ease((now - t0) / gs) if gs > 0 else 1.0
             return p0[0] + (p1[0] - p0[0]) * u, p0[1] + (p1[1] - p0[1]) * u
         return spec.get("pan", 0) * sign, spec.get("lean", 0)
+
+    def _follow_tilt(self, start, spec):
+        """Split: how far head `start` leans toward the wipe front (+ = right), eased so a
+        bulb-slow front stepping from light to light still reads as one smooth sweep."""
+        eng = self.engine
+        try:
+            idx = eng.light_map.index("dmx:%d" % start)
+            hx = eng._slot_xy[eng._dev_slot_list(idx)[0]][0]
+            fx = eng._split_front_x
+            span = eng._field_extents()[5]
+        except (ValueError, IndexError, AttributeError, TypeError):
+            return self._follow.get(start, 0.0)
+        off = max(-1.0, min(1.0, (fx - hx) / float(span) * spec["gain"]))
+        want = spec["reach"] * off
+        cur = self._follow.get(start, want)
+        cur += (want - cur) * min(1.0, 1.0 / (self.HZ * self.FOLLOW_S))
+        self._follow[start] = cur
+        return cur
 
     def _step_wander(self, sides_team, now, beat_s, eng):
         """Start new hops when the wander step (or Everywhere's zone) moves on."""
@@ -5901,6 +5949,7 @@ class HeadMotion:
         for s in sides:
             self._hand_w[s] = self._approach(self._hand_w.get(s, 0.0), s in hand, dt,
                                              self.HAND_IN_S, self.HAND_OUT_S)
+        kick_ring = False
         if not self.laser_held:
             if frenzy:
                 k = eng._beat_index(beat_s)
@@ -5910,7 +5959,7 @@ class HeadMotion:
             if kick and name in groups["CRAZY"]:
                 lasers = {s: True for s in sides}
             if kick and name in groups["NORMAL"]:
-                ring = True
+                ring = kick_ring = True
             for s in hand:
                 lasers[s] = True
         self.laser_starts = {s for s, on in lasers.items() if on}
@@ -5942,7 +5991,9 @@ class HeadMotion:
             dmx.set_head(start,
                          pan=h["home_pan"] + pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + tilt / float(h["tilt_deg"]) * 255.0,
-                         ring=ring, laser=lasers[start], dimmer=b)
+                         ring=ring and (name not in self.RING_FOLLOW or kick_ring
+                                        or (b > 0.5 and self._lit(start) >= self.LASER_FOLLOW_V)),
+                         laser=lasers[start], dimmer=b)
 
 
 _PULSE_KEEP = object()
@@ -20834,6 +20885,14 @@ class SceneEngine:
                 b_frac = 0.0
             elif b_frac > 1.0:
                 b_frac = 1.0
+            # Where the front is across the stage, for the moving heads to lean toward
+            # (HeadMotion "follow"): this slot's x, slid toward the next one's as it crosses.
+            try:
+                fx0 = self._slot_xy[all_lights[b_int]][0]
+                fx1 = self._slot_xy[all_lights[min(b_int + 1, n - 1)]][0]
+                self._split_front_x = fx0 + (fx1 - fx0) * b_frac
+            except IndexError:
+                pass
 
             ramp_s = SPLIT_SEC_RAMP_BEATS * max(0.05, self.tap.beat_seconds)
 

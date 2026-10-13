@@ -177,9 +177,10 @@ def main():
         dmx.prime_heads()               # undo 8's hand-placed position
         time.sleep(1.2)                 # HeadMotion naps 1s while no head is set up
         eng.set_scene("chase", instant=True, reason="test")
-        trace = []
+        trace, rings = [], set()
         for _ in range(100):
             trace.append([(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts])
+            rings.add(dmx.buf[308] > 0)
             time.sleep(0.04)
         step = max(abs(a[k][j] - b[k][j]) for a, b in zip(trace, trace[1:])
                    for k in range(2) for j in range(2))
@@ -192,8 +193,9 @@ def main():
         check("mirror-image", all(abs(t[0][0] + t[1][0] - 256) <= 1
                                   and abs(t[0][1] - t[1][1]) <= 1 for t in trace[-10:]),
               trace[-1])
-        check("ring on, laser off (Chase has none without Auto Laser)", dmx.buf[308] > 0 and dmx.buf[309] == 0,
-              (dmx.buf[308], dmx.buf[309]))
+        # The ring chases with the dots: on while the head's beam is lit, off while it's dark.
+        check("ring comes and goes with the chase", rings == {True, False}, rings)
+        check("laser off (Chase has none without Auto Laser)", dmx.buf[309] == 0, dmx.buf[309])
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
         check("Off glides home", [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts]
@@ -210,8 +212,14 @@ def main():
         hm.laser_held_t = time.monotonic() - hm.LASER_HOLD_MAX_S - 1
         check("a hold whose release never came lets go by itself", hm.laser_held is False)
         check("Off is always dark", las("off") == {300: False, 320: False})
-        pp = las("disco")
-        check("Disco ping-pongs: exactly one side at a time", sum(pp.values()) == 1, pp)
+        cols = {300: (255, 0, 0), 320: (255, 0, 0)}
+        hm._rgb = lambda st: cols[st]
+        hm._recolor = {st: (c, -1e9) for st, c in cols.items()}
+        check("Disco: no laser while a head's colour holds", not any(las("disco").values()))
+        cols[300] = (0, 0, 255)
+        check("...a flash on the head whose colour flips", las("disco") == {300: True, 320: False},
+              las("disco"))
+        del hm._rgb
         hm.auto_laser, hm.beats = True, 60.0
         check("Auto Laser: on in Ocean's last 4 bars of 16", las("ocean") == {300: True, 320: True})
         hm.beats = 10.0
