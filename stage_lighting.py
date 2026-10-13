@@ -5431,6 +5431,14 @@ class HeadMotion:
                        lean=(30, 30)),
         "off": _HOME,
     }
+    # Holding a scene button (preview): the heads roll out through the X before dancing --
+    # from where they are up to straight up, down into crossed beams at ROLLOUT_X, bent on
+    # toward the audience at ROLLOUT_FWD, then eased into the scene's own move. Seconds per
+    # stage. NO_X scenes never do it, nor the frenzy X of holding the playing scene.
+    ROLLOUT_STAGES = (0.5, 1.5, 1.5, 1.5)
+    ROLLOUT_X = (90.0, 45.0)
+    ROLLOUT_FWD = (150.0, 60.0)
+    NO_X = {"strobe", "off"}
     # Everywhere: where the heads aim for each zone its scene lights (_everywhere_loc).
     SABER_S = 0.25              # Lightsabers: how quickly a head leans in when its side lights
     AIM = {"left": (-90, 45), "right": (90, 45), "front": (180, 45), "back": (0, 45)}
@@ -5485,6 +5493,7 @@ class HeadMotion:
         self._wander_k = None       # the step the current hops belong to
         self._wander_loc = None     # Everywhere: the zone the current hops aim at
         self._saber = {}            # head start -> eased 0..1 of how lit its beam is
+        self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.laser_held_t = None     # the green laser button: monotonic time it went down
         self.auto_laser = False
         self.beats = 0.0            # beats since start, for Auto Laser's bar cycle
@@ -5595,6 +5604,39 @@ class HeadMotion:
         self._wander = {}
         self._wander_k = None
         self._wander_loc = None
+
+    def rollout(self, name):
+        """A scene button was held: roll the heads out through the X into `name`."""
+        if name in self.NO_X:
+            self._rollout = None
+            return
+        self._rollout = (name, time.monotonic(), dict(self.pos))
+
+    def _rollout_pose(self, start, side, now):
+        """(pose, weight) of the rollout for one head, or None when none is running. Weight 1
+        = the rollout owns the head, easing to 0 as the scene's move takes over."""
+        ro = self._rollout
+        if ro is None or ro[0] != self.scene:
+            return None
+        u = now - ro[1]
+        a, b, c, e = self.ROLLOUT_STAGES
+        if u >= a + b + c + e:
+            self._rollout = None
+            return None
+        x = (self.ROLLOUT_X[0] * side, self.ROLLOUT_X[1])
+        fwd = (self.ROLLOUT_FWD[0] * side, self.ROLLOUT_FWD[1])
+        p0 = ro[2].get(start, (0.0, 0.0))
+
+        def mix(p, q, f):
+            f = self._ease(f)
+            return p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f
+        if u < a:
+            return mix(p0, (0.0, 0.0), u / a), 1.0
+        if u < a + b:
+            return mix((0.0, 0.0), x, (u - a) / b), 1.0
+        if u < a + b + c:
+            return mix(x, fwd, (u - a - b) / c), 1.0
+        return fwd, 1.0 - self._ease((u - a - b - c) / e)
 
     @property
     def laser_held(self):
@@ -5779,7 +5821,7 @@ class HeadMotion:
         self._step_wander({s: self._sign_lag(spec, *team[s]) for s in team}, now, beat_s, eng)
         ring, lasers = self.effects(name, sides, now)
         # Hands on: the tap chase (holding the playing scene) and a finger on a head's dot.
-        frenzy = bool(getattr(eng, "_tapchase_active", False)) and name != "off"
+        frenzy = bool(getattr(eng, "_tapchase_active", False)) and name not in self.NO_X
         self._frenzy_w = self._approach(self._frenzy_w, frenzy, dt,
                                         self.FRENZY_IN_S, self.FRENZY_OUT_S)
         if self._frenzy_w > 0.0:
@@ -5812,6 +5854,10 @@ class HeadMotion:
             if g < 1.0 and start in self.glide_from:
                 p0, t0 = self.glide_from[start]
                 pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
+            ro = self._rollout_pose(start, side, now)
+            if ro is not None:
+                (rp, rt), w = ro
+                pan, tilt = pan + (rp - pan) * w, tilt + (rt - tilt) * w
             fw = self._ease(self._frenzy_w)
             if fw > 0.0:
                 fp, ft = self.path("frenzy", self._frenzy_ph)
@@ -26456,6 +26502,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 rest = self.path[len("/scene/"):]
                 name, _, query = rest.partition("?")
                 instant = "instant=1" in query   # hold/preview → snap, no roll-out, no beat-sync wait
+                if "held=1" in query:            # a held scene button: the heads' X rollout
+                    engine.heads.rollout(name.partition("?")[0])
                 # Optional ?r=&g=&b=: stage this color as part of the SAME request that switches
                 # the scene, instead of the client firing /color and /scene back to back. Added
                 # 2026-09-07 for the hold-to-preview release path (hold Strobe, let go, land back

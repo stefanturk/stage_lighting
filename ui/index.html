@@ -4335,7 +4335,7 @@
             el.classList.toggle('selected', i === selectedSwatch));
           applyNoDriftState(PRESETS[selectedSwatch]);
         }
-        setScene(sceneName, true);   // confirmed hold → snap the preview in, no roll-out
+        setScene(sceneName, true, null, true);   // confirmed hold → snap the preview in, no roll-out
       }, HOLD_THRESHOLD_MS);
     });
     function onRelease() {
@@ -4423,7 +4423,7 @@
   // /scene request rather than sending /color first. Used by the hold-release revert, where the
   // scene and the color always change together — see the server-side ?r=&g=&b= comment for the
   // race two separate POSTs could lose.
-  async function setScene(name, instant = false, color = null) {
+  async function setScene(name, instant = false, color = null, held = false) {
     const _mySeq = ++_sceneReqSeq;
     // Pressing OFF while auto is on disables auto mode (the server does this too;
     // update the toggle optimistically so it doesn't flash back on before the next poll).
@@ -4468,6 +4468,7 @@
     try {
       const q = [];
       if (instant) q.push('instant=1');
+      if (held) q.push('held=1');   // a held button: the moving heads do their X rollout
       if (color) q.push(`r=${color.r}&g=${color.g}&b=${color.b}` + (color.isWhite ? '&is_white=1' : ''));
       const sceneUrl = q.length ? `/scene/${name}?${q.join('&')}` : `/scene/${name}`;
       const data = await fetch(sceneUrl, { method: 'POST' }).then(r => r.json());
