@@ -5313,6 +5313,171 @@ def dmx_configure(cfg):
     return _DMX[0]
 
 
+class HeadMotion:
+    """Where the moving heads point, and their ring/star effects (2026-10-12, before the heads
+    arrived; nothing here has been seen on real hardware).
+
+    What the user asked for: flowy, dance-like movement from one place to the next -- never a
+    jump on the beat -- slow in slow songs; the two heads moving mirror-image ("opposite but
+    same circles"); home straight up; each scene starting from its own move; and now and then a
+    quick X criss-cross thrown in as a scene change.
+
+    So every move is a smooth periodic path in degrees away from home (pan, tilt), driven by a
+    PHASE that advances at the song's tempo times the scene's speed knob. Advancing a phase
+    (rather than reading the clock) means a tempo change bends the speed without a jump. A scene
+    change glides from wherever the heads are into the new path over GLIDE_S with an ease in and
+    out, sometimes with the X laid over the first part of the glide.
+
+    The heads sit on the two main speakers. The leftmost on the map (or the lowest address if a
+    head is unplaced) is "side +1" and the next "side -1"; the right one's path is the left
+    one's negated, so they mirror. Which way +tilt points on the real rig is unknown until
+    calibration -- "audience" and the X assume +tilt on the left head leans in/forward.
+    Tilt is clamped to MAX_TILT_DEG from straight up."""
+
+    HZ = 25.0
+    GLIDE_S = 2.5
+    X_S = 1.6
+    X_DEG = 50.0
+    X_CHANCE = 0.3
+    MAX_TILT_DEG = 70.0
+    # beats in one full cycle of a path at speed knob 1; the knob scales it like the scenes'
+    CYCLE_BEATS = 16.0
+    SPEED_MULT = [0.5, 1.0, 1.6, 2.4]
+    # scene -> starting move. Unlisted scenes go home.
+    MOVES = {
+        "ocean": "swirl", "sparkle": "home", "chase": "fan", "fireworks": "figure8",
+        "aurora": "swirl", "subdivide": "sway", "mirror": "sway", "rainbow": "fan",
+        "split": "sway", "checkers": "sway", "heartbeat": "breathe", "disco": "figure8",
+        "everywhereallatonce": "swirl", "lightsabers": "sway", "wave": "fan",
+        "audience": "audience", "siren": "swirl", "stars": "breathe", "all": "breathe",
+    }
+    # the X is a transition INTO these; never into off/strobe or a quiet scene
+    NO_X = {"off", "strobe", "pulse", "stars", "sparkle", "stage", "background"}
+    RING_SCENES = {"chase", "rainbow", "wave"}
+    STAR_SCENES = {"sparkle", "stars"}
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.scene = None
+        self.move = "home"
+        self.phase = 0.0
+        self.pos = {}               # head start -> (pan_deg, tilt_deg) last written
+        self.glide_from = {}        # head start -> position the current glide started at
+        self.glide_t0 = 0.0
+        self.x_t0 = None
+        self.star_held = False      # the green star button, while a finger is on it
+        self.auto_stars = False
+        self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def path(move, ph):
+        """(pan_deg, tilt_deg) of the left head at phase ph (cycles). Every path is 0,0 or close
+        at phase 0, so a scene starts near home and the glide is short."""
+        w = 2.0 * math.pi * ph
+        if move == "breathe":
+            return 0.0, 8.0 * math.sin(w)
+        if move == "sway":                          # side to side; mirrored = opening/closing V
+            return 0.0, 40.0 * math.sin(w)
+        if move == "swirl":                         # arcs around a cone, back and forth
+            return 120.0 * math.sin(w), 30.0 + 10.0 * math.sin(2 * w) - 30.0 * math.cos(w)
+        if move == "figure8":
+            return 60.0 * math.sin(w), 30.0 * math.sin(2 * w)
+        if move == "fan":                           # a slow wide sweep, leaning out
+            return 150.0 * math.sin(w), 35.0 * (1.0 - math.cos(w)) / 2.0 + 10.0
+        if move == "audience":                      # lean toward the crowd, a little drift
+            return 15.0 * math.sin(w), 45.0 + 5.0 * math.sin(2 * w)
+        return 0.0, 0.0                             # home: straight up
+
+    @staticmethod
+    def _ease(u):
+        u = max(0.0, min(1.0, u))
+        return u * u * (3.0 - 2.0 * u)
+
+    def _sides(self, dmx):
+        """{head start: +1 / -1}, alternating left to right across the map."""
+        eng = self.engine
+        lm = list(eng.light_map or [])
+
+        def key(s):
+            a = "dmx:%d" % s
+            if a in lm:
+                try:
+                    col, row = eng._cell(lm.index(a))
+                    return (0, col, row, s)
+                except Exception:
+                    pass
+            return (1, 0, 0, s)
+        order = sorted(dmx.head_starts, key=key)
+        return {s: (1 if k % 2 == 0 else -1) for k, s in enumerate(order)}
+
+    def _scene_changed(self, name, now):
+        self.scene = name
+        self.move = self.MOVES.get(name, "home")
+        self.phase = 0.0
+        self.glide_from = dict(self.pos)
+        self.glide_t0 = now
+        self.x_t0 = (now if name not in self.NO_X and self.pos and random.random() < self.X_CHANCE
+                     else None)
+
+    def effects(self, name):
+        """(ring on, star on) for scene `name`. Stars are baked into Sparkle and Stars; the
+        button flips whatever the scene would show (on in most scenes, OFF in those two)."""
+        ring = name in self.RING_SCENES
+        star = name in self.STAR_SCENES
+        if name == "off":
+            star = False
+        if self.star_held:
+            star = not star
+        return ring, star
+
+    def _loop(self):
+        last = time.monotonic()
+        while True:
+            dmx = _DMX[0]
+            if dmx is None or not dmx.head_starts or not dmx.enabled:
+                self.pos = {}
+                time.sleep(1.0)
+                last = time.monotonic()
+                continue
+            _loop_cpu("heads")
+            now = time.monotonic()
+            dt = min(0.2, now - last)
+            last = now
+            eng = self.engine
+            name = eng.current
+            if name != self.scene:
+                self._scene_changed(name, now)
+            speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
+            beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
+            if name not in ("off", "strobe"):
+                self.phase += dt / (self.CYCLE_BEATS * beat_s / self.SPEED_MULT[speed])
+            g = self._ease((now - self.glide_t0) / self.GLIDE_S)
+            xo = 0.0
+            if self.x_t0 is not None:
+                u = (now - self.x_t0) / self.X_S
+                if u >= 1.0:
+                    self.x_t0 = None
+                else:
+                    xo = self.X_DEG * math.sin(math.pi * u)
+            ring, star = self.effects(name)
+            h = dmx.head
+            for start, side in self._sides(dmx).items():
+                pan, tilt = self.path(self.move, self.phase)
+                pan, tilt = pan * side, tilt * side
+                if g < 1.0 and start in self.glide_from:
+                    p0, t0 = self.glide_from[start]
+                    pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
+                tilt += xo * side           # both lean inward together: the beams cross
+                tilt = max(-self.MAX_TILT_DEG, min(self.MAX_TILT_DEG, tilt))
+                self.pos[start] = (pan, tilt)
+                dmx.set_head(start,
+                             pan=h["home_pan"] + pan / float(h["pan_deg"]) * 255.0,
+                             tilt=h["home_tilt"] + tilt / float(h["tilt_deg"]) * 255.0,
+                             ring=ring, star=star)
+            time.sleep(max(0.005, 1.0 / self.HZ - (time.monotonic() - now)))
+
+
 _PULSE_KEEP = object()
 """Sentinel for SceneEngine's strip pulse queue: "leave this field alone". Can't use None —
 pulse_cap=None is itself a meaningful value (uncapped peak, Beat Light "hard" mode)."""
@@ -10574,6 +10739,8 @@ class SceneEngine:
         # (or re-pointed mid-show over /mic_lights) needs nothing restarted to take effect.
         self._mic_thread = threading.Thread(target=self._mic_light_loop, daemon=True)
         self._mic_thread.start()
+        # Moving heads: position, ring and star (HeadMotion). Sleeps while no head is set up.
+        self.heads = HeadMotion(self)
 
         # Hold/preview: when a scene button is HELD (and on release back to the prior scene),
         # the UI sets the scene "instant" so it snaps straight to its steady pattern with no

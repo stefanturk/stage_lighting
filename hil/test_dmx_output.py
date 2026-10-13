@@ -172,6 +172,31 @@ def main():
               list(dmx.buf[299:312]))
         par = list(dmx.buf[9:16])
         check("the pars' layout is untouched", par[0] == 255 and par[4:] == [0, 0, 0], par)
+
+        print("9. heads move smoothly, mirror-image, ring on in Chase")
+        dmx.prime_heads()               # undo 8's hand-placed position
+        time.sleep(1.2)                 # HeadMotion naps 1s while no head is set up
+        eng.set_scene("chase", instant=True, reason="test")
+        trace = []
+        for _ in range(100):
+            trace.append([(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts])
+            time.sleep(0.04)
+        step = max(abs(a[k][j] - b[k][j]) for a, b in zip(trace, trace[1:])
+                   for k in range(2) for j in range(2))
+        check("they move", len({tuple(t[0]) for t in trace}) > 20,
+              "%d positions" % len({tuple(t[0]) for t in trace}))
+        jumps = [(i, a, b) for i, (a, b) in enumerate(zip(trace, trace[1:]))
+                 if max(abs(a[k][j] - b[k][j]) for k in range(2) for j in range(2)) > 8]
+        check("no jumps (a glide, not a snap)", step <= 8, "biggest step %d %s" % (step, jumps[:2]))
+        check("mirror-image", all(abs(t[0][0] + t[1][0] - 256) <= 1
+                                  and abs(t[0][1] + t[1][1] - 256) <= 1 for t in trace[-10:]),
+              trace[-1])
+        check("ring on, star off", dmx.buf[308] > 0 and dmx.buf[309] == 0,
+              (dmx.buf[308], dmx.buf[309]))
+        eng.set_scene("off", instant=True, reason="test")
+        time.sleep(3.0)
+        check("Off glides home", [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts]
+              == [(128, 128), (128, 128)] and dmx.buf[308] == 0)
     finally:
         sw._sendto_safe = real_send
         sl.SETTINGS_PATH = real_path
