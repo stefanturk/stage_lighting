@@ -354,10 +354,10 @@
     /* Auto Tap is holding the tempo. TAP stays LIVE — tapping is how you overrule a bad lock, or
        deliberately halve/double the tempo (the PLL adopts the tap as its new setpoint) — so this
        is a "something else is driving this" hint only, never a disable. */
-    /* the green star is showing on the heads right now */
-    #star-btn.on { color: #6f6; border-color: #3a3; box-shadow: 0 0 10px #2a2 inset; }
-    #star-btn { touch-action: none; user-select: none; -webkit-user-select: none; }
-    #star-btn.hidden, .auto-stars-block.hidden, .device-dmx-hint.hidden { display: none; }
+    /* the green laser is showing on the heads right now */
+    #laser-btn.on { color: #6f6; border-color: #3a3; box-shadow: 0 0 10px #2a2 inset; }
+    #laser-btn { touch-action: none; user-select: none; -webkit-user-select: none; }
+    #laser-btn.hidden, .auto-laser-block.hidden, .device-dmx-hint.hidden { display: none; }
     #tap-btn.auto-locked {
       opacity: 0.6;
     }
@@ -2515,13 +2515,13 @@
         </label>
         <div class="pulse-label">mic light</div>
       </div>
-      <div class="pulse-block auto-stars-block hidden" id="auto-stars-block"
-           title="The moving heads' green stars come on by themselves for 4 bars in every 16, in Ocean, Chase, Fireworks and Aurora">
+      <div class="pulse-block auto-laser-block hidden" id="auto-laser-block"
+           title="The moving heads' green laser comes on by itself for 4 bars in every 16, in Ocean, Chase, Fireworks and Aurora">
         <label class="pulse-toggle">
-          <input type="checkbox" id="auto-stars-toggle" onchange="setAutoStars(this.checked)">
+          <input type="checkbox" id="auto-laser-toggle" onchange="setAutoLaser(this.checked)">
           <span class="pulse-slider"></span>
         </label>
-        <div class="pulse-label">auto stars</div>
+        <div class="pulse-label">auto laser</div>
       </div>
       <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
         <label class="pulse-toggle">
@@ -2550,11 +2550,11 @@
           <div class="auto-scene-state" id="auto-scene-state">--</div>
         </div>
       </div>
-      <!-- Moving heads' green star (2026-10-12): hold to show it, let go to hide. Where a
-           scene already has stars (Sparkle, Stars) holding it hides them instead. Only shown
+      <!-- Moving heads' green laser (2026-10-12): hold to show it, let go to hide. Where a
+           scene already has the laser (Sparkle, Stars) holding it hides it instead. Only shown
            once heads are set up in Devices. -->
-      <button id="star-btn" class="status-side-btn hidden"
-              title="Hold: the moving heads' green stars (in Sparkle and Stars, hold hides them)">STAR</button>
+      <button id="laser-btn" class="status-side-btn hidden"
+              title="Hold: the moving heads' green laser (in Sparkle and Stars, hold hides it)">LASER</button>
       <button id="tap-btn" class="status-side-btn" onclick="tap()">TAP</button>
     </div>
 
@@ -4073,11 +4073,11 @@
     }
     if (data.heads !== undefined) {
       const has = data.heads > 0;
-      document.getElementById('star-btn')?.classList.toggle('hidden', !has);
-      document.getElementById('auto-stars-block')?.classList.toggle('hidden', !has);
-      document.getElementById('star-btn')?.classList.toggle('on', !!data.star_on);
-      const a = document.getElementById('auto-stars-toggle');
-      if (a && !cmdHeld('autostars')) a.checked = !!data.auto_stars;
+      document.getElementById('laser-btn')?.classList.toggle('hidden', !has);
+      document.getElementById('auto-laser-block')?.classList.toggle('hidden', !has);
+      document.getElementById('laser-btn')?.classList.toggle('on', !!data.laser_on);
+      const a = document.getElementById('auto-laser-toggle');
+      if (a && !cmdHeld('autolaser')) a.checked = !!data.auto_laser;
     }
     if (data.pulse_firing !== undefined && !!data.pulse_firing !== pulseFiring) {
       pulseFiring = !!data.pulse_firing;
@@ -5106,24 +5106,24 @@
   let pulseFireSeq = null;    // mirrors pulse_fire_seq; null until the first poll, so a page load
                               // mid-set does not blink once for a flash that already happened
 
-  function setAutoStars(on) {
-    holdCmd('autostars');
+  function setAutoLaser(on) {
+    holdCmd('autolaser');
     fetch('/heads', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ auto_stars: on }),
+      body: JSON.stringify({ auto_laser: on }),
     }).catch(() => {});
   }
 
-  // The star button is momentary: down = show, any kind of let-go = hide.
-  (function wireStarBtn() {
-    const btn = document.getElementById('star-btn');
+  // The laser button is momentary: down = show, any kind of let-go = hide.
+  (function wireLaserBtn() {
+    const btn = document.getElementById('laser-btn');
     if (!btn) return;
     let down = false;
     const send = (on) => fetch('/heads', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ star: on }),
+      body: JSON.stringify({ laser: on }),
     }).catch(() => {});
     btn.addEventListener('pointerdown', (e) => {
       e.preventDefault();

@@ -4965,7 +4965,7 @@ class DmxOutput:
                 "enabled": True}
     # Moving heads (settings "dmx" -> "heads"), a second fixture profile on the same universe.
     # Written 2026-10-12 BEFORE the heads arrived: the 13-channel layout below is a GUESS from
-    # the listing (13CH, RGBW beam, a 12-LED "horse racing" ring, a green star, 450/180 degrees).
+    # the listing (13CH, RGBW beam, a 12-LED "horse racing" ring, a green laser, 450/180 degrees).
     # Confirming it means editing this block or the settings, nothing else -- same as the pars.
     # They sit at 300, 320, ... so up to 29 pars (10..290) fit below them untouched.
     #   pan/tilt   8-bit position; home_* is straight up (calibrated later on the rig)
@@ -4973,12 +4973,12 @@ class DmxOutput:
     #              position itself at frame rate, so the motor only has to follow.
     #   dimmer     held at 255: brightness rides on RGBW like every other light
     #   rgbw       colour; white = min(r, g, b) so pastels come out brighter
-    #   ring/star  0 = off, ring_on/star_on when the engine turns them on
+    #   ring/laser  0 = off, ring_on/laser_on when the engine turns them on
     #   fixed      strobe 0 (never used: flashes are software), auto/sound mode 0, reset 0
     HEAD_DEFAULTS = {"count": 0, "start": 300, "spacing": 20, "footprint": 13,
                      "pan": 1, "tilt": 2, "speed": 3, "dimmer": 4, "rgbw": [6, 7, 8, 9],
-                     "ring": 10, "star": 11, "fixed": {"5": 0, "12": 0, "13": 0},
-                     "motor_speed": 0, "ring_on": 128, "star_on": 128,
+                     "ring": 10, "laser": 11, "fixed": {"5": 0, "12": 0, "13": 0},
+                     "motor_speed": 0, "ring_on": 128, "laser_on": 128,
                      "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180}
 
     def __init__(self, cfg=None):
@@ -5080,14 +5080,14 @@ class DmxOutput:
                         self.buf[base + off - 1] = val
                 for key, val in (("dimmer", 255), ("speed", h["motor_speed"]),
                                  ("pan", h["home_pan"]), ("tilt", h["home_tilt"]),
-                                 ("ring", 0), ("star", 0)):
+                                 ("ring", 0), ("laser", 0)):
                     off = int(h[key])
                     if 1 <= off <= self.head_footprint:
                         self.buf[base + off - 1] = max(0, min(255, int(val)))
             self._dirty = True
 
-    def set_head(self, start, pan=None, tilt=None, ring=None, star=None):
-        """Position (0-255 each) and the ring/star effects (bool) of one head; None = leave."""
+    def set_head(self, start, pan=None, tilt=None, ring=None, laser=None):
+        """Position (0-255 each) and the ring/laser effects (bool) of one head; None = leave."""
         if start not in self._head_set:
             return
         h = self.head
@@ -5096,7 +5096,7 @@ class DmxOutput:
             for key, val in (("pan", pan), ("tilt", tilt)):
                 if val is not None:
                     self.buf[base + int(h[key]) - 1] = max(0, min(255, int(round(val))))
-            for key, val in (("ring", ring), ("star", star)):
+            for key, val in (("ring", ring), ("laser", laser)):
                 if val is not None:
                     self.buf[base + int(h[key]) - 1] = int(h[key + "_on"]) if val else 0
             self._dirty = True
@@ -5338,7 +5338,7 @@ def dmx_configure(cfg):
 
 
 class HeadMotion:
-    """Where the moving heads point, and their ring/star effects (2026-10-12, before the heads
+    """Where the moving heads point, and their ring/laser effects (2026-10-12, before the heads
     arrived; nothing here has been seen on real hardware).
 
     What the user asked for: flowy, dance-like movement from one place to the next -- never a
@@ -5378,15 +5378,15 @@ class HeadMotion:
     # the X is a transition INTO these; never into off/strobe or a quiet scene
     NO_X = {"off", "strobe", "pulse", "stars", "sparkle", "stage", "background"}
     RING_SCENES = {"chase", "rainbow", "wave"}
-    STAR_SCENES = {"sparkle", "stars"}
-    # Auto Stars: in these (the dark row's moodier scenes) the star comes on by itself for the
-    # last AUTO_STAR_ON of every AUTO_STAR_CYCLE beats -- 4 bars in every 16.
-    AUTO_STAR_SCENES = {"ocean", "chase", "fireworks", "aurora"}
-    AUTO_STAR_CYCLE = 64.0
-    AUTO_STAR_ON = 16.0
-    # A held star button lets go by itself after this long, in case the release never arrives
+    LASER_SCENES = {"sparkle", "stars"}
+    # Auto Laser: in these (the dark row's moodier scenes) the laser comes on by itself for the
+    # last AUTO_LASER_ON of every AUTO_LASER_CYCLE beats -- 4 bars in every 16.
+    AUTO_LASER_SCENES = {"ocean", "chase", "fireworks", "aurora"}
+    AUTO_LASER_CYCLE = 64.0
+    AUTO_LASER_ON = 16.0
+    # A held laser button lets go by itself after this long, in case the release never arrives
     # (iPad asleep, wifi dropped mid-hold).
-    STAR_HOLD_MAX_S = 30.0
+    LASER_HOLD_MAX_S = 30.0
 
     def __init__(self, engine):
         self.engine = engine
@@ -5397,10 +5397,10 @@ class HeadMotion:
         self.glide_from = {}        # head start -> position the current glide started at
         self.glide_t0 = 0.0
         self.x_t0 = None
-        self.star_held_t = None     # the green star button: monotonic time it went down
-        self.auto_stars = False
-        self.beats = 0.0            # beats since start, for Auto Stars' bar cycle
-        self.star_on = False        # what the star is showing now (for the UI)
+        self.laser_held_t = None     # the green laser button: monotonic time it went down
+        self.auto_laser = False
+        self.beats = 0.0            # beats since start, for Auto Laser's bar cycle
+        self.laser_on = False        # what the laser is showing now (for the UI)
         self._warned = False        # logged a failed tick once already
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
@@ -5456,28 +5456,28 @@ class HeadMotion:
                      else None)
 
     @property
-    def star_held(self):
-        t = self.star_held_t
-        return t is not None and time.monotonic() - t < self.STAR_HOLD_MAX_S
+    def laser_held(self):
+        t = self.laser_held_t
+        return t is not None and time.monotonic() - t < self.LASER_HOLD_MAX_S
 
-    @star_held.setter
-    def star_held(self, on):
-        self.star_held_t = time.monotonic() if on else None
+    @laser_held.setter
+    def laser_held(self, on):
+        self.laser_held_t = time.monotonic() if on else None
 
     def effects(self, name):
-        """(ring on, star on) for scene `name`. Stars are baked into Sparkle and Stars, and Auto
-        Stars adds them now and then in AUTO_STAR_SCENES. The button flips whatever the scene
+        """(ring on, laser on) for scene `name`. The laser is baked into Sparkle and Stars, and Auto
+        Laser adds it now and then in AUTO_LASER_SCENES. The button flips whatever the scene
         would show: on in most scenes, OFF where stars are already on."""
         ring = name in self.RING_SCENES
-        star = name in self.STAR_SCENES
-        if (self.auto_stars and name in self.AUTO_STAR_SCENES
-                and self.beats % self.AUTO_STAR_CYCLE >= self.AUTO_STAR_CYCLE - self.AUTO_STAR_ON):
-            star = True
+        laser = name in self.LASER_SCENES
+        if (self.auto_laser and name in self.AUTO_LASER_SCENES
+                and self.beats % self.AUTO_LASER_CYCLE >= self.AUTO_LASER_CYCLE - self.AUTO_LASER_ON):
+            laser = True
         if name == "off":
-            star = False
-        if self.star_held:
-            star = not star
-        return ring, star
+            laser = False
+        if self.laser_held:
+            laser = not laser
+        return ring, laser
 
     def _loop(self):
         last = time.monotonic()
@@ -5519,8 +5519,8 @@ class HeadMotion:
                 self.x_t0 = None
             else:
                 xo = self.X_DEG * math.sin(math.pi * u)
-        ring, star = self.effects(name)
-        self.star_on = star
+        ring, laser = self.effects(name)
+        self.laser_on = laser
         h = dmx.head
         for start, side in self._sides(dmx).items():
             pan, tilt = self.path(self.move, self.phase)
@@ -5534,7 +5534,7 @@ class HeadMotion:
             dmx.set_head(start,
                          pan=h["home_pan"] + pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + tilt / float(h["tilt_deg"]) * 255.0,
-                         ring=ring, star=star)
+                         ring=ring, laser=laser)
 
 
 _PULSE_KEEP = object()
@@ -10807,7 +10807,7 @@ class SceneEngine:
         # (or re-pointed mid-show over /mic_lights) needs nothing restarted to take effect.
         self._mic_thread = threading.Thread(target=self._mic_light_loop, daemon=True)
         self._mic_thread.start()
-        # Moving heads: position, ring and star (HeadMotion). Sleeps while no head is set up.
+        # Moving heads: position, ring and laser (HeadMotion). Sleeps while no head is set up.
         self.heads = HeadMotion(self)
 
         # Hold/preview: when a scene button is HELD (and on release back to the prior scene),
@@ -25797,10 +25797,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         if (engine._scene_beat_off_t
                             and time.monotonic() - engine._scene_beat_off_t < 3.0) else None),
                     "pulse_enabled": engine.pulse_enabled,
-                    # Moving heads: the UI shows the star button + Auto Stars only when > 0.
+                    # Moving heads: the UI shows the laser button + Auto Laser only when > 0.
                     "heads": (len(dmx_output().head_starts) if dmx_output().enabled else 0),
-                    "auto_stars": engine.heads.auto_stars,
-                    "star_on": engine.heads.star_on,
+                    "auto_laser": engine.heads.auto_laser,
+                    "laser_on": engine.heads.laser_on,
                     # The REQUESTED values, so the UI's button lights up the instant it is
                     # pressed even though the change itself waits for the flash to finish. The
                     # _active pair says what is actually driving the lights right now.
@@ -26265,16 +26265,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     save_settings_keys(pulse_enabled=on)
                 self._json({"pulse_enabled": engine.pulse_enabled})
             elif self.path == "/heads":
-                # Moving heads: the green star button (star: held or not) and Auto Stars.
+                # Moving heads: the green laser button (laser: held or not) and Auto Laser.
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
-                if "star" in body:
-                    engine.heads.star_held = bool(body["star"])
-                if "auto_stars" in body:
-                    engine.heads.auto_stars = bool(body["auto_stars"])
-                    save_settings_keys(auto_stars=engine.heads.auto_stars)
-                self._json({"auto_stars": engine.heads.auto_stars,
-                            "star_held": engine.heads.star_held})
+                if "laser" in body:
+                    engine.heads.laser_held = bool(body["laser"])
+                if "auto_laser" in body:
+                    engine.heads.auto_laser = bool(body["auto_laser"])
+                    save_settings_keys(auto_laser=engine.heads.auto_laser)
+                self._json({"auto_laser": engine.heads.auto_laser,
+                            "laser_held": engine.heads.laser_held})
             elif self.path == "/pulse_style":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
@@ -27303,7 +27303,7 @@ def main():
         engine.tempo_source = "audio"
         print("[audio-tempo] Restoring audio tempo mode (waiting for USB audio device)")
 
-    engine.heads.auto_stars = bool(settings.get("auto_stars", False))
+    engine.heads.auto_laser = bool(settings.get("auto_laser", settings.get("auto_stars", False)))
     if bool(settings.get("pulse_enabled", False)):
         engine.start_pulse()
         print("[pulse] Restoring Beat Light mode")

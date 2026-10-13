@@ -159,14 +159,14 @@ def main():
         check("two heads at 300 and 320", heads == ["dmx:300", "dmx:320"], eng.light_map)
         check("pars stop below the first head", dmx.max_count() == 29, dmx.max_count())
         h = list(dmx.buf[299:312])
-        check("parked: home pan/tilt, dimmer full, strobe/ring/star off",
+        check("parked: home pan/tilt, dimmer full, strobe/ring/laser off",
               h[0] == 128 and h[1] == 128 and h[3] == 255 and h[4] == 0 and h[9] == 0
               and h[10] == 0, h)
         hi = eng.light_map.index("dmx:300")
         eng.real.set_light(hi, 255, 200, 40, force=True)
         c = list(dmx.buf[304:309])
         check("colour lands as RGBW, white = the shared part", c[:4] == [255, 200, 40, 40], c)
-        dmx.set_head(300, pan=10, tilt=250, ring=True, star=False)
+        dmx.set_head(300, pan=10, tilt=250, ring=True, laser=False)
         check("set_head writes position and the ring",
               list(dmx.buf[299:301]) == [10, 250] and dmx.buf[308] > 0 and dmx.buf[309] == 0,
               list(dmx.buf[299:312]))
@@ -191,26 +191,26 @@ def main():
         check("mirror-image", all(abs(t[0][0] + t[1][0] - 256) <= 1
                                   and abs(t[0][1] + t[1][1] - 256) <= 1 for t in trace[-10:]),
               trace[-1])
-        check("ring on, star off", dmx.buf[308] > 0 and dmx.buf[309] == 0,
+        check("ring on, laser off", dmx.buf[308] > 0 and dmx.buf[309] == 0,
               (dmx.buf[308], dmx.buf[309]))
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
         check("Off glides home", [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts]
               == [(128, 128), (128, 128)] and dmx.buf[308] == 0)
 
-        print("10. the star button and Auto Stars")
+        print("10. the laser button and Auto Laser")
         hm = eng.heads
-        check("Disco: no star", hm.effects("disco") == (False, False))
-        hm.star_held = True
-        check("...held: star on", hm.effects("disco")[1] is True)
-        check("Sparkle has stars baked in; held hides them", hm.effects("sparkle")[1] is False)
-        hm.star_held_t = time.monotonic() - hm.STAR_HOLD_MAX_S - 1
-        check("a hold whose release never came lets go by itself", hm.star_held is False)
-        hm.auto_stars, hm.beats = True, 60.0
-        check("Auto Stars: on in Ocean's last 4 bars of 16", hm.effects("ocean")[1] is True)
+        check("Disco: no laser", hm.effects("disco") == (False, False))
+        hm.laser_held = True
+        check("...held: laser on", hm.effects("disco")[1] is True)
+        check("Sparkle has the laser baked in; held hides it", hm.effects("sparkle")[1] is False)
+        hm.laser_held_t = time.monotonic() - hm.LASER_HOLD_MAX_S - 1
+        check("a hold whose release never came lets go by itself", hm.laser_held is False)
+        hm.auto_laser, hm.beats = True, 60.0
+        check("Auto Laser: on in Ocean's last 4 bars of 16", hm.effects("ocean")[1] is True)
         hm.beats = 10.0
         check("...off for the rest", hm.effects("ocean")[1] is False)
-        hm.auto_stars = False
+        hm.auto_laser = False
     finally:
         sw._sendto_safe = real_send
         sl.SETTINGS_PATH = real_path
