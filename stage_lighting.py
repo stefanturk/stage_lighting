@@ -5400,6 +5400,18 @@ class HeadMotion:
                          "fireworks": "together"}
     AUTO_LASER_CYCLE = 64.0
     AUTO_LASER_ON = 16.0
+    # Beat Light on the heads: in Crazy scenes each flash blips the laser, in Normal scenes it
+    # flashes the ring, for this long. Dark scenes: neither.
+    BEAT_FX_S = 0.15
+    # Holding a head's dot on the map: that head glides straight up (home) and lasers, over
+    # HAND_IN_S, and back into the dance over HAND_OUT_S when let go.
+    HAND_IN_S = 0.6
+    HAND_OUT_S = 1.5
+    # Holding the playing scene (the tap chase): both heads swing big, fast, mirrored loops whose
+    # beams cross in an X, one loop every FRENZY_BEATS, lasers left/right on every beat.
+    FRENZY_BEATS = 2.0
+    FRENZY_IN_S = 0.4
+    FRENZY_OUT_S = 1.5
     # A held laser button lets go by itself after this long, in case the release never arrives
     # (iPad asleep, wifi dropped mid-hold).
     LASER_HOLD_MAX_S = 30.0
@@ -5419,6 +5431,9 @@ class HeadMotion:
         self.laser_on = False        # what the laser is showing now (for the UI)
         self.laser_starts = set()    # ...and on which heads (for the map's green glow)
         self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
+        self._hand_w = {}            # head start -> 0..1 how far into "held on the map" (up)
+        self._frenzy_w = 0.0         # 0..1 how far into the tap-chase frenzy
+        self._frenzy_ph = 0.0
         self._warned = False        # logged a failed tick once already
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
@@ -5438,6 +5453,8 @@ class HeadMotion:
             return 60.0 * math.sin(w), 30.0 * math.sin(2 * w)
         if move == "fan":                           # a slow wide sweep, leaning out
             return 150.0 * math.sin(w), 35.0 * (1.0 - math.cos(w)) / 2.0 + 10.0
+        if move == "frenzy":                        # big fast loops; mirrored, the beams cross: an X
+            return 170.0 * math.sin(w), 50.0 * math.cos(w)
         if move == "audience":                      # lean toward the crowd, a little drift
             return 15.0 * math.sin(w), 45.0 + 5.0 * math.sin(2 * w)
         return 0.0, 0.0                             # home: straight up
@@ -5446,6 +5463,13 @@ class HeadMotion:
     def _ease(u):
         u = max(0.0, min(1.0, u))
         return u * u * (3.0 - 2.0 * u)
+
+    @staticmethod
+    def _approach(w, on, dt, in_s, out_s):
+        """Step a 0..1 blend weight toward 1 (on) or 0 over in_s / out_s seconds."""
+        if on:
+            return min(1.0, w + dt / in_s)
+        return max(0.0, w - dt / out_s)
 
     def _sides(self, dmx):
         """{head start: +1 / -1}, alternating left to right across the map."""
@@ -5574,6 +5598,32 @@ class HeadMotion:
                 xo = self.X_DEG * math.sin(math.pi * u)
         sides = self._sides(dmx)
         ring, lasers = self.effects(name, sides, now)
+        # Hands on: the tap chase (holding the playing scene) and a finger on a head's dot.
+        frenzy = bool(getattr(eng, "_tapchase_active", False)) and name != "off"
+        self._frenzy_w = self._approach(self._frenzy_w, frenzy, dt,
+                                        self.FRENZY_IN_S, self.FRENZY_OUT_S)
+        if self._frenzy_w > 0.0:
+            self._frenzy_ph += dt / (self.FRENZY_BEATS * beat_s)
+        else:
+            self._frenzy_ph = 0.0
+        touched = set(getattr(eng, "_ui_highlight", ()) or ())
+        lm = list(getattr(eng, "light_map", None) or [])
+        hand = {s for s in sides if "dmx:%d" % s in lm and lm.index("dmx:%d" % s) in touched}
+        for s in sides:
+            self._hand_w[s] = self._approach(self._hand_w.get(s, 0.0), s in hand, dt,
+                                             self.HAND_IN_S, self.HAND_OUT_S)
+        if not self.laser_held:
+            if frenzy:
+                k = eng._beat_index(beat_s)
+                lasers = {s: (k % 2 == 0) == (side > 0) for s, side in sides.items()}
+            kick = now - getattr(eng, "_beat_light_t", 0.0) < self.BEAT_FX_S and name != "off"
+            groups = SceneEngine.SCENE_GROUPS
+            if kick and name in groups["CRAZY"]:
+                lasers = {s: True for s in sides}
+            if kick and name in groups["NORMAL"]:
+                ring = True
+            for s in hand:
+                lasers[s] = True
         self.laser_starts = {s for s, on in lasers.items() if on}
         self.laser_on = bool(self.laser_starts)
         h = dmx.head
@@ -5584,6 +5634,12 @@ class HeadMotion:
                 p0, t0 = self.glide_from[start]
                 pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
             tilt += xo * side           # both lean inward together: the beams cross
+            fw = self._ease(self._frenzy_w)
+            if fw > 0.0:
+                fp, ft = self.path("frenzy", self._frenzy_ph)
+                pan, tilt = pan + (fp * side - pan) * fw, tilt + (ft * side - tilt) * fw
+            hw = self._ease(self._hand_w.get(start, 0.0))
+            pan, tilt = pan * (1.0 - hw), tilt * (1.0 - hw)     # held: glide straight up
             tilt = max(-self.MAX_TILT_DEG, min(self.MAX_TILT_DEG, tilt))
             self.pos[start] = (pan, tilt)
             dmx.set_head(start,
@@ -11306,6 +11362,7 @@ class SceneEngine:
         # Dim. A browser animating its own guess of the beat grid would drift away from what the
         # lamps are really doing, which is exactly the thing worth being able to see.
         self._pulse_firing = False
+        self._beat_light_t = 0.0   # monotonic time of the last Beat Light flash (HeadMotion reads it)
         self._pulse_fire_seq = 0
         # The scene-side twin of _pulse_fire_off (see _beat_edge). Beat Light polls the beat grid
         # at a fixed 50Hz and lands ~11ms past each tick; a scene loop polls the SAME grid once
@@ -16289,6 +16346,7 @@ class SceneEngine:
         # Idempotent: soft/med's pre-rise already opened this one. hard has no pre-rise, so this
         # is where its cycle starts.
         self._pulse_cycle_begin()
+        self._beat_light_t = time.monotonic()
 
         if self.pulse_style == "hard":
             self._fire_pulse_hard(my_gen)
@@ -16538,6 +16596,7 @@ class SceneEngine:
         If no build reached this beat (the very first "reverse" beat after switching styles, or
         a stride change meant nothing was armed in time) there's nothing to release — fall back
         to an ordinary hard flash instead, since there's no time left to build one now."""
+        self._beat_light_t = time.monotonic()
         if self._pulse_reverse_build_bi != bi:
             self._pulse_gen += 1
             self._pulse_cycle_begin()   # no build ran, so this hard flash is the whole cycle
