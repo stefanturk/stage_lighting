@@ -45,8 +45,8 @@ def main():
         eng = sl.SceneEngine(sl.VirtualDriver(12), None, sl.TapTempo())
         sl._engine_ref[0] = eng
         eng.sim_devices("2x15,8x1", "drop")
-        eng.scene_drifts["front"] = 1.0
-        eng.set_scene("front", instant=True, reason="test")
+        eng.scene_drifts["stage"] = 1.0
+        eng.set_scene("stage", instant=True, reason="test")
         time.sleep(1.0)
         bulbs = [i for i, ip in enumerate(eng.light_map)
                  if ip is not None and i not in eng._strip_indices]
@@ -77,7 +77,7 @@ def main():
         eng.set_ui_highlight([])
         time.sleep(2.0)
         check("no scene or drift thread died", not died, died[:2])
-        check("still in Front", eng.current == "front", eng.current)
+        check("still in Stage", eng.current == "stage", eng.current)
     finally:
         sl.SETTINGS_PATH = real_path
         sl._crash_log = real_log

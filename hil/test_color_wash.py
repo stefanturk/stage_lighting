@@ -183,11 +183,11 @@ def split():
 
 
 def front_direction():
-    print("Front washes in its entry direction")
+    print("Stage washes in its entry direction")
     firsts = []
     for _ in range(3):
         eng = _engine("8x1")
-        _t, sw, _w = _run(eng, "front", 4.0, press_after=3.0)
+        _t, sw, _w = _run(eng, "stage", 4.0, press_after=3.0)
         if sw:
             firsts.append(min(sw, key=sw.get))
     check("the same light starts the wash every time", len(firsts) == 3 and len(set(firsts)) == 1,

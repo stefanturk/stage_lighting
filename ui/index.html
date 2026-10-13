@@ -1120,12 +1120,12 @@
       border-color: #8a7a3a;
       color: #e0c866;
     }
-    /* Same grid look as .scenes, just three section-pairs (Dark/Normal/Crazy) instead of five —
-       favoriting only ever concerns AUTO_SCENES (see SceneEngine.AUTO_SCENES). The columns are a
+    /* Same grid look as .scenes, just four section-pairs (Hold/Dark/Normal/Crazy) instead of five —
+       the fixed Dynamic row has nothing to favorite. The columns are a
        fixed 4 x 90px inherited from .scenes, so inside the Favorites window (which is a centred
        card, not a column) it has to be centred explicitly or it hugs the left edge. */
     .favorites-grid {
-      grid-template-rows: repeat(3, 18px 72px);
+      grid-template-rows: repeat(4, 18px 72px);
       justify-content: center;
       margin-top: 10px;
     }
@@ -1197,6 +1197,10 @@
       100% { box-shadow: 0 0 0 3px transparent, 0 0 0 0 rgba(224,32,32,0); }
     }
     .sb.favorite-denied { animation: favorite-denied-flash 0.4s ease-out; }
+    /* Pooled rows (Hold/Dark/Normal/Crazy): an unfavorited scene leaves the board, and an
+       invisible pad keeps its slot so every row stays 4 wide. */
+    .scenes .fav-hidden { display: none !important; }
+    .sb-pad { visibility: hidden; }
 
     /* Mini light diagrams (location scenes) */
     .mini-stage { display: flex; flex-direction: column; gap: 2px; align-items: center; margin-bottom: 5px; }
@@ -1206,7 +1210,7 @@
     .md.off  { background: #181818; border: 1px solid #222; }
 
     /* Scene appearances */
-    .s-front, .s-back, .s-center, .s-centerfront, .s-left, .s-right, .s-everywhereallatonce { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
+    .s-stage, .s-everywhereallatonce { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
 
     /* Split pair button — two halves share one grid cell */
     .sb-pair {
@@ -2581,7 +2585,7 @@
               title="Device types, strip segment counts and wired DMX lights">Devices</button>
       <button class="map-btn" id="health-btn" onclick="openHealth()"
               title="Session performance: what broke, when, and what you were doing">Health</button>
-      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which dark/normal/crazy scenes Auto Scene is allowed to use">Favorites</button>
+      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which scenes show on the board (up to 4 a row). Dark/Normal/Crazy favorites are also what Auto Scene picks from">Favorites</button>
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
               title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
     </div>
@@ -2633,7 +2637,8 @@
   </div>
 
 
-  <!-- Favorites: which of the twelve Auto Scene scenes it is allowed to rotate through. Its own
+  <!-- Favorites: which scenes show on the board (and, for Dark/Normal/Crazy, which ones Auto
+       Scene may rotate through -- 2026-10-12 it also became "what's in use"). Its own
        window since 2026-09-19 -- it used to REPLACE the scene grid in place, which meant the
        board you were playing from vanished and came back, and the only clue you were in the
        other mode was the amber button off to the side. A window with a Close is unambiguous.
@@ -2644,7 +2649,7 @@
   <div id="favorites-modal" class="device-filter-modal page-modal hidden">
     <div class="device-filter-inner page-inner">
       <h3>Favorites</h3>
-      <p class="device-filter-hint">The scenes Auto Scene is allowed to pick from. Tap to include or drop one. Each row keeps at least one — the rig needs something to play at every energy level.</p>
+      <p class="device-filter-hint">What shows on the board, up to 4 a row. Dark, Normal and Crazy favorites are also what Auto Scene picks from, so those rows keep at least one. Hold scenes are only ever yours.</p>
       <div class="scenes favorites-grid" id="favorites-grid"></div>
       <div class="device-filter-actions page-actions">
         <button class="device-filter-cancel" onclick="closeFavorites()" style="flex: 1;">Cancel</button>
@@ -2889,23 +2894,16 @@
   }
 
   const SCENES = [
-    { section: 'Location' },
+    // Hold (2026-10-12, was Location): the made-to-hold scenes. A POOL -- Favorites picks which
+    // (up to 4) show. Never used by Auto Scene. KEEP IN SYNC with SceneEngine.HOLD_SCENES; a
+    // pair is favorited as one unit through its `fav` id.
+    { section: 'Hold' },
     { pair: [
-        { id: 'back',  cls: 's-back',  label: 'Back',  diagram: [[1,1,1,1],[0,0,0,0]] },
-        { id: 'front', cls: 's-front', label: 'Front', diagram: [[0,0,0,0],[1,1,1,1]] },
-      ], col: true
+        { id: 'stage', cls: 's-stage', label: 'Stage', icon: '🎤' },
+        { id: 'everywhereallatonce', cls: 's-everywhereallatonce', label: 'Everywhere', icon: '✦' },
+      ], col: true, fav: 'stage'
     },
-    { pair: [
-        { id: 'left',  cls: 's-left',  label: 'Left',  diagram: [[1,1,0,0],[1,1,0,0]] },
-        { id: 'right', cls: 's-right', label: 'Right', diagram: [[0,0,1,1],[0,0,1,1]] },
-      ]
-    },
-    { pair: [
-        { id: 'center', cls: 's-center', label: 'Center',    diagram: [[0,1,1,0],[0,1,1,0]] },
-        { id: 'centerfront', cls: 's-centerfront', label: 'Center Front', diagram: [[0,0,0,0],[0,1,1,0]] },
-      ], col: true
-    },
-    { id: 'everywhereallatonce', cls: 's-everywhereallatonce', label: 'Everywhere all at once', icon: '✦' },
+    { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
     // Rows regrouped 2026-09-19 (was Chill/Solid/Crazy, grouped by how busy a scene looks).
     // These three names and their membership MUST match SceneEngine.SCENE_GROUPS in
     // stage_lighting.py -- the server picks a ROW from beat confidence (DARK when the beat is
@@ -2929,7 +2927,6 @@
     { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
     { section: 'Dynamic' },
     { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
-    { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
     { id: 'pulse',     cls: 's-pulse',    label: 'Dim',        icon: '◉' },
     { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
   ];
@@ -3007,56 +3004,11 @@
     const need = Math.max(1, Math.ceil(n / R));
     return (_gridCols && _gridCols >= need) ? _gridCols : need;
   }
-  // ── Center zone — mirrors the engine's _center(): the center-third columns of the STAGE rows
-  //    only (never the audience/background rows). Used to outline the zone the Center scene targets
-  //    on both the calibration preview and the live stage map. ──
-  function _stageRowIdx(R, variant) {
-    if (R <= 1) return [0];
-    if (R === 2) return [0, 1];
-    if (R === 3) return variant === 'background' ? [1, 2] : [0, 1];
-    return [1, 2];                              // 4 rows: drop background (0) + audience (3)
-  }
-  // Given center cells tagged with their visual {el, row, col}, add cz-top/right/bottom/left only on
-  // the group's OUTER edges (the neighbour in that direction isn't itself a center cell). The four
-  // partial borders combine into one continuous outline around the whole middle block — instead of a
-  // ring per bulb, which looked too much like the off-selector.
-  function applyCenterEdges(cells) {
-    const member = new Set(cells.map(c => c.row + ':' + c.col));
-    for (const { el, row, col } of cells) {
-      if (!member.has((row - 1) + ':' + col)) el.classList.add('cz-top');
-      if (!member.has((row + 1) + ':' + col)) el.classList.add('cz-bottom');
-      if (!member.has(row + ':' + (col - 1))) el.classList.add('cz-left');
-      if (!member.has(row + ':' + (col + 1))) el.classList.add('cz-right');
-    }
-  }
-  function centerZonePositions(n) {
-    const set = new Set();
-    if (n <= 0) return set;
-    if (_rowLayout >= 3) {
-      const C = gridColsFor(n, _rowLayout);
-      const w = Math.max(1, C - 2 * Math.floor(C / 3));   // _center_width()
-      const start = Math.floor((C - w) / 2);
-      for (const r of _stageRowIdx(_rowLayout, _rowVariant)) {
-        for (let c = start; c < start + w; c++) {
-          const pos = r * C + c;
-          if (pos < n) set.add(pos);
-        }
-      }
-    } else if (_rowLayout === 1) {
-      const b = Math.floor(n / 3);                          // center third of the single row
-      for (let i = b; i < n - b; i++) set.add(i);
-    } else {                                                // 2 rows: center third of back AND front
-      const nBack = Math.floor(n / 2);
-      const back = [], front = [];
-      for (let i = 0; i < nBack; i++) back.push(i);
-      for (let i = nBack; i < n; i++) front.push(i);
-      for (const arr of [back, front]) {
-        const b = Math.floor(arr.length / 3);
-        for (let i = b; i < arr.length - b; i++) set.add(arr[i]);
-      }
-    }
-    return set;
-  }
+  // The Center scene and its outline on the map were retired 2026-10-12 ("the square in the
+  // middle of the map is kinda meaningless"). Kept as an empty set so the map builders'
+  // zone plumbing stays a no-op rather than being unpicked from four places.
+  function centerZonePositions(n) { return new Set(); }
+  function applyCenterEdges(cells) {}
   let currentScene = 'off';
   let selectedSwatch = 6; // cyan / light blue
   let _appliedSwatch = 6; // last color actually pushed to the lights (vs. merely staged)
@@ -3573,33 +3525,88 @@
     return btn;
   }
 
+  // Rows whose buttons are a POOL that Favorites trims to what's in use (2026-10-12). Every
+  // other section (Dynamic) is fixed and always shows everything. A row never shows more than
+  // ROW_SLOTS; empty slots are padded with invisible placeholders so the board stays 5 x 4.
+  const FAV_SECTIONS = ['Hold', 'Dark', 'Normal', 'Crazy'];
+  const ROW_SLOTS = 4;
+  // The id a SCENES entry is favorited by: a pair uses its `fav`, a single button its own id.
+  const _favKey = s => s.fav || s.id;
+
   function buildScenes() {
     const grid = document.getElementById('scenes');
     grid.innerHTML = '';
+    let section = null;
+    const flushPads = () => {
+      if (!FAV_SECTIONS.includes(section)) return;
+      for (let i = 0; i < ROW_SLOTS; i++) {
+        const pad = document.createElement('div');
+        pad.className = 'sb-pad';
+        pad.dataset.section = section;
+        grid.appendChild(pad);
+      }
+    };
     SCENES.forEach(s => {
       if (s.section !== undefined) {
+        flushPads();
+        section = s.section;
         const lbl = document.createElement('div');
         lbl.className = 'section-label';
         lbl.textContent = s.section;
         grid.appendChild(lbl);
         return;
       }
+      let el;
       if (s.pair) {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'sb-pair' + (s.col ? ' col' : '');
-        s.pair.forEach(half => wrapper.appendChild(buildSceneBtn(half, attachHoldBehavior)));
-        grid.appendChild(wrapper);
-        return;
+        el = document.createElement('div');
+        el.className = 'sb-pair' + (s.col ? ' col' : '');
+        s.pair.forEach(half => el.appendChild(buildSceneBtn(half, attachHoldBehavior)));
+      } else {
+        el = buildSceneBtn(s, attachHoldBehavior);
       }
-      grid.appendChild(buildSceneBtn(s, attachHoldBehavior));
+      if (FAV_SECTIONS.includes(section)) {
+        el.dataset.section = section;
+        el.dataset.fav = _favKey(s);
+      }
+      grid.appendChild(el);
+    });
+    flushPads();
+    _applySceneVisibility();
+  }
+
+  // Show only favorited scenes in the pooled rows (first ROW_SLOTS of them, in SCENES order),
+  // then reveal just enough placeholders to fill each row to ROW_SLOTS. Until the first /state
+  // tells us the favorites, every pooled row shows its first ROW_SLOTS entries.
+  let _favoritesKnown = false;
+  let _visibilityKey = null;
+  function _applySceneVisibility() {
+    const key = _favoritesKnown ? [...favoriteScenes].sort().join(',') : '*';
+    if (key === _visibilityKey) return;   // the /state poll calls this ~30x a second
+    _visibilityKey = key;
+    const grid = document.getElementById('scenes');
+    if (!grid) return;
+    const shown = {};
+    grid.querySelectorAll('[data-fav]').forEach(el => {
+      const sec = el.dataset.section;
+      const want = !_favoritesKnown || favoriteScenes.has(el.dataset.fav);
+      const ok = want && (shown[sec] || 0) < ROW_SLOTS;
+      if (ok) shown[sec] = (shown[sec] || 0) + 1;
+      el.classList.toggle('fav-hidden', !ok);
+    });
+    const padded = {};
+    grid.querySelectorAll('.sb-pad').forEach(el => {
+      const sec = el.dataset.section;
+      padded[sec] = (padded[sec] || 0) + 1;
+      el.classList.toggle('fav-hidden', (shown[sec] || 0) + padded[sec] > ROW_SLOTS);
     });
   }
 
   // ── Favorites window ─────────────────────────────────────────────────
-  // A separate, simpler render of just the Dark/Normal/Crazy scenes (SceneEngine.AUTO_SCENES) —
-  // same buttons as the main board, but a tap here toggles favorite status (Auto Scene rotation
-  // eligibility) instead of switching scenes, and the white "selected" ring instead marks which
-  // scenes are currently favorited. Independent of currentScene/setScene entirely.
+  // Every pooled row (Hold, Dark, Normal, Crazy), drawn with the same buttons as the main
+  // board, but a tap here toggles favorite status instead of switching scenes, and the white
+  // "selected" ring marks what is favorited. Favorited = shown on the main board (up to 4 a
+  // row); for Dark/Normal/Crazy it also means Auto Scene may pick it. Hold scenes are never
+  // auto. Independent of currentScene/setScene entirely.
   //
   // showingFavorites means "the window is up". It gates the ring repaint in the /state poll, so
   // it must stay in step with #favorites-modal's hidden class -- open/close are the only two
@@ -3611,12 +3618,18 @@
     const grid = document.getElementById('favorites-grid');
     grid.innerHTML = '';
     let section = null;
+    const favAttach = fav => (btn) => { btn.onclick = () => tapFavorite(fav, btn); btn.dataset.fav = fav; };
     SCENES.forEach(s => {
       if (s.section !== undefined) { section = s.section; return; }
-      if (!['Dark', 'Normal', 'Crazy'].includes(section)) return;
-      const btn = buildSceneBtn(s, (btn, sceneId) => {
-        btn.onclick = () => tapFavorite(sceneId);
-      });
+      if (!['Hold', 'Dark', 'Normal', 'Crazy'].includes(section)) return;
+      let btn;
+      if (s.pair) {
+        btn = document.createElement('div');
+        btn.className = 'sb-pair' + (s.col ? ' col' : '');
+        s.pair.forEach(half => btn.appendChild(buildSceneBtn(half, favAttach(_favKey(s)))));
+      } else {
+        btn = buildSceneBtn(s, favAttach(s.id));
+      }
       if (section !== grid.dataset.lastSection) {
         const lbl = document.createElement('div');
         lbl.className = 'section-label';
@@ -3633,8 +3646,7 @@
     const grid = document.getElementById('favorites-grid');
     if (!grid) return;
     grid.querySelectorAll('.sb').forEach(el => {
-      const sceneId = el.id.replace(/^btn-/, '');
-      el.classList.toggle('active', favoriteScenes.has(sceneId));
+      el.classList.toggle('active', favoriteScenes.has(el.dataset.fav));
     });
   }
 
@@ -3662,7 +3674,7 @@
     document.getElementById('favorites-toggle-btn')?.classList.remove('active');
   }
 
-  async function tapFavorite(sceneId) {
+  async function tapFavorite(sceneId, tapped) {
     const wasFavorite = favoriteScenes.has(sceneId);
     try {
       const data = await fetch('/favorites', {
@@ -3672,15 +3684,16 @@
       }).then(r => r.json());
       if (data.favorite_scenes) {
         favoriteScenes = new Set(data.favorite_scenes);
+        _favoritesKnown = true;
         _updateFavoritesRings();
+        _applySceneVisibility();
       }
       if (!data.ok) {
-        // Refused (e.g. last favorite in its category) — briefly flash the button red rather
-        // than silently doing nothing, so the tap doesn't read as unresponsive. Scoped to the
-        // favorites grid specifically — btn-<scene> ids are duplicated between it and the main
-        // board (hidden while this view is open), and a plain getElementById would find the
-        // main board's (invisible) copy instead of the one the user actually tapped.
-        const btn = document.getElementById('favorites-grid')?.querySelector(`#btn-${sceneId}`);
+        // Refused (last favorite in its row, or the row already shows 4) — briefly flash the
+        // button red rather than silently doing nothing, so the tap doesn't read as
+        // unresponsive. The tapped element itself, not a lookup by id: btn-<scene> ids are
+        // duplicated between this grid and the main board.
+        const btn = tapped;
         if (btn) {
           btn.classList.add('favorite-denied');
           setTimeout(() => btn.classList.remove('favorite-denied'), 400);
@@ -4008,7 +4021,9 @@
     }
     if (data.favorite_scenes !== undefined) {
       favoriteScenes = new Set(data.favorite_scenes);
-      if (showingFavorites) _updateFavoritesRings();   // 12 tiles at 30Hz behind a shut window
+      _favoritesKnown = true;
+      _applySceneVisibility();                          // no-op unless the set changed
+      if (showingFavorites) _updateFavoritesRings();   // 16 tiles at 30Hz behind a shut window
     }
     // While auto is driving from the server, follow its color on the swatches so the
     // highlighted swatch matches what's actually playing.

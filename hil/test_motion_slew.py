@@ -49,7 +49,7 @@ def main():
               "got %r" % e._scene_slew_s(name))
 
     print("the abrupt scenes keep their 0.5s transition, unchanged")
-    for name in ("all", "off", "left", "everywhereallatonce"):
+    for name in ("all", "off", "stage", "everywhereallatonce"):
         check("%s still eases over %.2fs" % (name, e.STRIP_SLEW_S),
               e._scene_slew_s(name) == e.STRIP_SLEW_S, "got %r" % e._scene_slew_s(name))
 

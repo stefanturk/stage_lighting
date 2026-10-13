@@ -9890,6 +9890,14 @@ class SceneEngine:
         "CRAZY": ["split", "checkers", "heartbeat", "disco"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["NORMAL"] + SCENE_GROUPS["CRAZY"]
+    # The Hold row (2026-10-12, replaced Location): made-to-hold scenes, in board order. NEVER
+    # auto-picked -- deliberately not in SCENE_GROUPS, which _auto_choose_group draws from.
+    # "stage" is the favorite id of the [Stage | Everywhere] pair. KEEP IN SYNC with the
+    # Hold section of SCENES in ui/index.html.
+    HOLD_SCENES = ["stage", "strobe"]
+    # Favorites decide what the board SHOWS (and, for SCENE_GROUPS rows, what Auto Scene may
+    # pick). A row shows at most this many, so favoriting a 5th is refused.
+    FAVORITE_ROW_MAX = 4
 
     # Scenes whose STRIPS ease (soft ~0.5s fade) instead of hard-cutting — the abrupt all-at-once
     # looks (a solid flood, the checkers 2-beat swap, a location zone, everywhere). off/strobe stay
@@ -9907,7 +9915,7 @@ class SceneEngine:
     # caught offline rather than on stage.
     SCENE_NAMES = frozenset({
         "off", "all", "strobe", "pulse",
-        "front", "back", "left", "right", "center", "centerfront", "everywhereallatonce",
+        "stage", "everywhereallatonce",
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
@@ -9930,8 +9938,7 @@ class SceneEngine:
     # flash) mute it. Strobe/Pulse are here for that visual-conflict reason only and are NOT a
     # manual hold: the auto-cycler may still rotate away from either.
     PULSE_MUTE_SCENES = {"off", "strobe", "pulse"}
-    SLEW_SCENES = {"all", "off", "front", "back", "left", "right",
-                   "center", "centerfront", "checkers", "everywhereallatonce"}
+    SLEW_SCENES = {"all", "off", "stage", "checkers", "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
     # Inter-frame smoothing for the ANIMATED scenes — the ones that used to snap.
     #
@@ -10053,17 +10060,9 @@ class SceneEngine:
         "rainbow":     {"kind": "bloom", "gate_strips": True},
         "aurora":      {"kind": "bloom", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
-        # front/back: sweep along the stage's DEPTH (back-to-front row order — see _rows_for),
-        # not left/right. "front" always reveals front-most row first, receding toward the back;
-        # "back" always reveals back-most row first, receding toward the front — deterministic,
-        # no longer a random.choice([1, -1]) coin flip per press. On a flat 2-row rig (no real
-        # depth in a single "front" or "back" row) this just fixes a consistent left/right order.
-        "front":       {"kind": "location", "direction": "front_to_back"},
-        "back":        {"kind": "location", "direction": "back_to_front"},
-        "left":        {"kind": "location", "direction": "forward"},   # natural left-array order
-        "right":       {"kind": "location", "direction": "reverse"},   # right-to-left
-        "center":      {"kind": "location", "direction": "converge"},  # outside-in, both edges
-        "centerfront": {"kind": "location", "direction": "converge"},
+        # Front/Back/Left/Right/Center were retired 2026-10-12 for the Hold row. Stage (was
+        # Center Front) is the one location scene left.
+        "stage":       {"kind": "location", "direction": "converge"},
         # Split blooms centre-out too (2026-10-07: "roll out the primary color (plus sparkles
         # animating) everywhere and then start the animation"). Its own device-paced wipe ran on
         # the beat and could be cut short; the split line now waits for this reveal to finish.
@@ -10504,6 +10503,12 @@ class SceneEngine:
         for _names in self.SCENE_GROUPS.values():
             if not any(_s in self.favorite_scenes for _s in _names):
                 self.favorite_scenes.update(_names)
+        # Hold favorites live under their own key: favorite_scenes predates the Hold row, so a
+        # missing key must mean "never chosen" (show the first 4), not "none".
+        _hold = load_settings().get("favorite_hold")
+        self.favorite_hold = set(s for s in (_hold if _hold is not None
+                                             else self.HOLD_SCENES[:self.FAVORITE_ROW_MAX])
+                                 if s in self.HOLD_SCENES)
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
         self._auto_thread.start()
 
@@ -11199,7 +11204,7 @@ class SceneEngine:
             for i in bulb_idx:
                 self._set_light(i, *target[i])
 
-    LOCATION_SCENES = frozenset({'front', 'back', 'left', 'right', 'center', 'centerfront'})
+    LOCATION_SCENES = frozenset({'stage'})
 
     def _apply_drift_to_scene(self, from_color_change=False):
         # Location scenes: push the SAME flat frame the maintenance loop paints, over the
@@ -14830,6 +14835,18 @@ class SceneEngine:
             return front_center
         return self._center_slice(stage[0], w) or front_center
 
+    def _stage_zone(self):
+        """The Stage scene's lights: BOTH stage rows whole (2026-10-12, was Center Front's
+        centre band of one row). On a 1-2 row map every row is a stage row, so that is the
+        whole map. Sorted left to right (then back to front) so the scene's outside-in
+        interleave walks columns, not one row and then the other."""
+        if self._multi_row():
+            zone = [i for row in self._stage_rows() for i in row]
+        else:
+            zone = list(range(self._n_geom()))
+        zone = self._live(zone) or zone
+        return sorted(zone, key=lambda i: self._cell(i))
+
     def _left(self):
         if not self._multi_row():
             front = self._front()
@@ -16969,128 +16986,14 @@ class SceneEngine:
                     # speedup below. Frame-rate polling picks it up within ~1 frame (~25-40ms).
                     self._tls.stop.wait(self._frame_wait_dt())
             self._start(_all_thread)
-        elif name == "front":
-            def _front_thread():
-                self._stop_drift()   # cascade owns the zone; drift would snap it all on at once
-                front = self._live(self._front()) or self._live(self._back()) or self._front()
-                self._active_indices = front
-                r2, g2, b2 = self.staged_color
-                # Entry pace is fixed at Slow (not read from scene_speeds) — see
-                # _rollout_step_beats's comment; the speed slider no longer affects this scene's
-                # one-shot entry, only kept around as a (now inert) UI control.
-                spd = 0
-                # front/back rows come back in back->front order (_rows_for); "front_to_back"
-                # (SCENE_ROLLOUT) means reveal the front-most row first, so reverse it. Fixed,
-                # not random.choice([1, -1]) — front always rolls the same way now.
-                if not self._location_entry(front[::-1], r2, g2, b2,
-                                            self.SPEED_LOCATION[spd], reverse_segments=True):
-                    return
-                if self.drift_amount > 0:
-                    self._restart_drift()
-                while not self._tls.stop.is_set() and self._is_current():
-                    self._next_beat_wait(self.tap.beat_seconds)
-                    if self._tls.stop.is_set():
-                        return
-                    self._repaint_or_sweep(front, lambda: self._set_indices(front, *self.live_color),
-                                           order=front[::-1], reverse_segments=True)
-            self._start(_front_thread)
-        elif name == "back":
-            def _back_thread():
-                self._stop_drift()   # cascade owns the zone; drift would snap it all on at once
-                back = self._live(self._back()) or self._live(self._front()) or self._back() or self._front()
-                self._active_indices = back
-                r2, g2, b2 = self.staged_color
-                # Entry pace fixed at Slow — see the matching comment in "front" above.
-                spd = 0
-                # back's natural order is already back->front (_rows_for) — exactly
-                # SCENE_ROLLOUT's "back_to_front" direction, so no reversal needed. Fixed, not
-                # random.choice([1, -1]) — back always rolls the same way now.
-                if not self._location_entry(back, r2, g2, b2,
-                                            self.SPEED_LOCATION[spd]):
-                    return
-                if self.drift_amount > 0:
-                    self._restart_drift()
-                while not self._tls.stop.is_set() and self._is_current():
-                    self._next_beat_wait(self.tap.beat_seconds)
-                    if self._tls.stop.is_set():
-                        return
-                    self._repaint_or_sweep(back, lambda: self._set_indices(back, *self.live_color),
-                                           order=back)
-            self._start(_back_thread)
-        elif name == "left":
-            def _left_thread():
-                self._stop_drift()   # cascade owns the zone; drift would snap it all on at once
-                left = self._left()
-                self._active_indices = left
-                r2, g2, b2 = self.staged_color
-                # Entry pace fixed at Slow — see the matching comment in "front" above.
-                spd = 0
-                if not self._location_entry(list(left), r2, g2, b2, self.SPEED_LOCATION[spd]):
-                    return
-                if self.drift_amount > 0:
-                    self._restart_drift()
-                while not self._tls.stop.is_set() and self._is_current():
-                    self._next_beat_wait(self.tap.beat_seconds)
-                    if self._tls.stop.is_set():
-                        return
-                    self._repaint_or_sweep(left, lambda: self._set_indices(left, *self.live_color),
-                                           order=list(left))
-            self._start(_left_thread)
-        elif name == "right":
-            def _right_thread():
-                self._stop_drift()   # cascade owns the zone; drift would snap it all on at once
-                right = self._right()
-                self._active_indices = right
-                r2, g2, b2 = self.staged_color
-                # Entry pace fixed at Slow — see the matching comment in "front" above.
-                spd = 0
-                if not self._location_entry(right[::-1], r2, g2, b2, self.SPEED_LOCATION[spd],
-                                            reverse_segments=True):
-                    return
-                if self.drift_amount > 0:
-                    self._restart_drift()
-                while not self._tls.stop.is_set() and self._is_current():
-                    self._next_beat_wait(self.tap.beat_seconds)
-                    if self._tls.stop.is_set():
-                        return
-                    self._repaint_or_sweep(right, lambda: self._set_indices(right, *self.live_color),
-                                           order=right[::-1], reverse_segments=True)
-            self._start(_right_thread)
-        elif name == "center":
-            def _center_thread():
-                self._stop_drift()   # cascade owns the zone; drift would snap it all on at once
-                r2, g2, b2 = self.staged_color
-                center = self._center()
-                self._active_indices = center
-                # Cascade center on from both sides in; the off-zone holds prior, then fades to rest.
-                # Entry pace fixed at Slow — see the matching comment in "front" above.
-                spd = 0
-                # Build outside-in traversal: interleave left and right edges toward center
-                lo, hi = 0, len(center) - 1
-                outside_in = []
-                while lo <= hi:
-                    outside_in.append(center[lo])
-                    if lo != hi:
-                        outside_in.append(center[hi])
-                    lo += 1; hi -= 1
-                if not self._location_entry(outside_in, r2, g2, b2, self.SPEED_LOCATION[spd] * 2):
-                    return
-                if self.drift_amount > 0:
-                    self._restart_drift()
-                while not self._tls.stop.is_set() and self._is_current():
-                    self._next_beat_wait(self.tap.beat_seconds)
-                    if self._tls.stop.is_set():
-                        return
-                    self._repaint_or_sweep(center, lambda: self._set_indices(center, *self.live_color),
-                                           order=outside_in)
-            self._start(_center_thread)
-        elif name == "centerfront":
+        elif name == "stage":
             def _mid_thread():
                 self._stop_drift()   # cascade owns the zone; drift would snap it all on at once
-                mid = self._mid()
+                mid = self._stage_zone()
                 self._active_indices = mid
                 r2, g2, b2 = self.staged_color
-                # Entry pace fixed at Slow — see the matching comment in "front" above.
+                # Entry pace is fixed at Slow (not read from scene_speeds) — see
+                # _rollout_step_beats's comment.
                 spd = 0
                 lo, hi = 0, len(mid) - 1
                 outside_in = []
@@ -17692,13 +17595,28 @@ class SceneEngine:
         names = (self.AUTO_SCENES if group is None else self.SCENE_GROUPS[group])
         return [s for s in names if s in self.favorite_scenes] or list(names)
 
+    def all_favorites(self):
+        """Every favorited scene, Hold row included: what /state publishes and the board shows."""
+        return sorted(self.favorite_scenes | self.favorite_hold)
+
     def set_favorite(self, scene, favorite):
-        """Toggle a scene's Auto Scene eligibility. Un-favoriting the last favorited scene in its
-        chill/solid/crazy category is refused — Auto Scene must always have at least one pick per
-        category — everything else (manual selection via /scene/<name>) is unaffected either way."""
+        """Toggle whether a scene is in use: shown on the board and, for the Dark/Normal/Crazy
+        rows, eligible for Auto Scene. Refused: a 5th favorite in a row (the board shows 4), and
+        un-favoriting the last one in an auto row (Auto Scene needs a pick at every energy).
+        Manual selection via /scene/<name> is unaffected either way."""
+        if scene in self.HOLD_SCENES:
+            if favorite and scene not in self.favorite_hold \
+                    and len(self.favorite_hold) >= self.FAVORITE_ROW_MAX:
+                return False, "a row shows at most %d scenes" % self.FAVORITE_ROW_MAX
+            (self.favorite_hold.add if favorite else self.favorite_hold.discard)(scene)
+            mutate_settings(lambda data: data.__setitem__("favorite_hold", sorted(self.favorite_hold)))
+            return True, None
         group = next((g for g, names in self.SCENE_GROUPS.items() if scene in names), None)
         if group is None:
             return False, "unknown scene"
+        if favorite and scene not in self.favorite_scenes:
+            if sum(s in self.favorite_scenes for s in self.SCENE_GROUPS[group]) >= self.FAVORITE_ROW_MAX:
+                return False, "a row shows at most %d scenes" % self.FAVORITE_ROW_MAX
         if not favorite:
             remaining = [s for s in self.SCENE_GROUPS[group]
                          if s in self.favorite_scenes and s != scene]
@@ -25234,7 +25152,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                    if engine._pulse_rate_req is not None else engine.pulse_rate),
                     "pulse_style_active": engine.pulse_style,
                     "pulse_rate_active": engine.pulse_rate,
-                    "favorite_scenes": sorted(engine.favorite_scenes),
+                    "favorite_scenes": engine.all_favorites(),
                     # On but NOT flashing is a real, common state (no lock, nothing audible,
                     # confidence under AUDIO_CONF_FLASH_MIN, Auto Dim parked, scene is off/strobe)
                     # and it used to be indistinguishable in the UI from on-and-flashing. The
@@ -25717,11 +25635,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length)) if length else {}
                 scene = body.get("scene")
                 favorite = bool(body.get("favorite"))
-                if scene not in SceneEngine.AUTO_SCENES:
+                if scene not in SceneEngine.AUTO_SCENES and scene not in SceneEngine.HOLD_SCENES:
                     self.send_response(400); self.end_headers(); return
                 ok, err = engine.set_favorite(scene, favorite)
                 self._json({"ok": ok, "error": err,
-                            "favorite_scenes": sorted(engine.favorite_scenes)})
+                            "favorite_scenes": engine.all_favorites()})
             elif self.path == "/silence_fallback":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
@@ -26582,7 +26500,8 @@ def main():
         # without this a rename silently resets the operator's saved settings for that scene to
         # the defaults — the change looks cosmetic and quietly loses tuning.
         _SCENE_RENAMES = {"alternate": "checkers",     # pre-4-way-style
-                          "mid": "centerfront",        # id now matches the "Center Front" button
+                          "mid": "stage",              # was "centerfront" (Center Front)
+                          "centerfront": "stage",      # renamed Stage 2026-10-12
                           "everywhere": "everywhereallatonce",
                           "white": "all",              # the "All" button; `all` is now the only id
                           "blackout": "off"}           # alias removed

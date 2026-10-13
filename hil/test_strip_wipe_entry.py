@@ -54,7 +54,7 @@ class _Null(object):
 
 def windows(eng):
     print("the 2s strip entry ease is off for the wipe scenes, still on elsewhere")
-    for name in ("checkers", "split", "front", "back"):
+    for name in ("checkers", "split", "stage"):
         eng.set_scene(name, instant=False, reason="test")
         time.sleep(0.2)
         check("%s: no entry ease" % name, eng._strip_entry_until == 0.0,

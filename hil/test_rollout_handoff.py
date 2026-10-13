@@ -213,9 +213,8 @@ def main():
     print("1. every authored rollout is handoff-eligible, on a real engine")
     eng = sl.SceneEngine(sl.VirtualDriver(8), None, sl.TapTempo())
     authored = set(eng.AUTHORED_REVEAL_SCENES)
-    check("all eight authored-rollout scenes are in the set",
-          authored == {"checkers", "split", "front", "back", "left", "right",
-                       "center", "centerfront"},
+    check("all the authored-rollout scenes are in the set",
+          authored == {"checkers", "stage"},
           "%s" % sorted(authored))
     check("...derived from SCENE_ROLLOUT, not hand-listed",
           "SCENE_ROLLOUT.items()" in inspect.getsource(sl.SceneEngine).split(
@@ -225,7 +224,7 @@ def main():
     check("a gate scene is NOT (it reads its deadline off the gate)",
           "disco" not in eng.OWN_REVEAL_SCENES and eng.SCENE_ENTRY.get("disco"))
 
-    for name in ("checkers", "split", "front"):
+    for name in ("checkers", "split", "stage"):
         eng.set_scene("sparkle", reason="test")
         time.sleep(0.2)
         prev_thread, prev_gen = eng._thread, eng._gen
@@ -311,7 +310,7 @@ def main():
 
     print("5. a location entry claims its OFF-zone before the fade starts")
     clock = harness.Clock()
-    eng, rec = engine(clock, 400, 'front')
+    eng, rec = engine(clock, 400, 'stage')
     zone = [0, 1]                                  # a bulb and a strip
     rest = [i for i in range(len(eng.light_map)) if i not in zone]
     rest_slots = {s for i in rest for s in sl.SceneEngine._cell_slots(eng, i)}
