@@ -25949,6 +25949,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "laser_dots": [engine.light_map.index("dmx:%d" % st)
                                    for st in sorted(engine.heads.laser_starts)
                                    if "dmx:%d" % st in engine.light_map],
+                    # Where each placed head points, by map position: [pan, tilt] in degrees
+                    # from home (tilt 0 = straight up). The map draws it as a little beam.
+                    "head_pose": {str(engine.light_map.index("dmx:%d" % st)):
+                                  [round(pt[0]), round(pt[1])]
+                                  for st, pt in list(engine.heads.pos.items())
+                                  if "dmx:%d" % st in engine.light_map},
                     # The REQUESTED values, so the UI's button lights up the instant it is
                     # pressed even though the change itself waits for the flash to finish. The
                     # _active pair says what is actually driving the lights right now.
