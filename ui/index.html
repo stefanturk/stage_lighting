@@ -2516,7 +2516,7 @@
         <div class="pulse-label">mic light</div>
       </div>
       <div class="pulse-block auto-laser-block hidden" id="auto-laser-block"
-           title="The moving heads' green laser comes on by itself for 4 bars in every 16, in Ocean, Chase, Fireworks and Aurora">
+           title="The moving heads' green laser joins in by itself for 4 bars in every 16: solid in Ocean and Aurora, left/right in Chase, on the beat in Fireworks">
         <label class="pulse-toggle">
           <input type="checkbox" id="auto-laser-toggle" onchange="setAutoLaser(this.checked)">
           <span class="pulse-slider"></span>
@@ -2550,11 +2550,11 @@
           <div class="auto-scene-state" id="auto-scene-state">--</div>
         </div>
       </div>
-      <!-- Moving heads' green laser (2026-10-12): hold to show it, let go to hide. Where a
-           scene already has the laser (Sparkle, Stars) holding it hides it instead. Only shown
+      <!-- Moving heads' green laser (2026-10-12): hold = both lasers on, steady, over any
+           pattern the scene plays with them; let go and the scene's pattern comes back. Only shown
            once heads are set up in Devices. -->
       <button id="laser-btn" class="status-side-btn hidden"
-              title="Hold: the moving heads' green laser (in Sparkle and Stars, hold hides it)">LASER</button>
+              title="Hold: both moving heads' green lasers on, steady, over whatever the scene is doing with them">LASER</button>
       <button id="tap-btn" class="status-side-btn" onclick="tap()">TAP</button>
     </div>
 

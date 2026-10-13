@@ -191,25 +191,30 @@ def main():
         check("mirror-image", all(abs(t[0][0] + t[1][0] - 256) <= 1
                                   and abs(t[0][1] + t[1][1] - 256) <= 1 for t in trace[-10:]),
               trace[-1])
-        check("ring on, laser off", dmx.buf[308] > 0 and dmx.buf[309] == 0,
+        check("ring on, laser off (Chase has none without Auto Laser)", dmx.buf[308] > 0 and dmx.buf[309] == 0,
               (dmx.buf[308], dmx.buf[309]))
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
         check("Off glides home", [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts]
               == [(128, 128), (128, 128)] and dmx.buf[308] == 0)
 
-        print("10. the laser button and Auto Laser")
+        print("10. the laser: per-head patterns, the button and Auto Laser")
         hm = eng.heads
-        check("Disco: no laser", hm.effects("disco") == (False, False))
+        sides = {300: 1, 320: -1}
+        las = lambda name: hm.effects(name, sides)[1]
+        check("Ocean: no laser", las("ocean") == {300: False, 320: False}, las("ocean"))
         hm.laser_held = True
-        check("...held: laser on", hm.effects("disco")[1] is True)
-        check("Sparkle has the laser baked in; held hides it", hm.effects("sparkle")[1] is False)
+        check("...held: both solid on", las("ocean") == {300: True, 320: True})
+        check("held wins in a patterned scene too", las("disco") == {300: True, 320: True})
         hm.laser_held_t = time.monotonic() - hm.LASER_HOLD_MAX_S - 1
         check("a hold whose release never came lets go by itself", hm.laser_held is False)
+        check("Off is always dark", las("off") == {300: False, 320: False})
+        pp = las("disco")
+        check("Disco ping-pongs: exactly one side at a time", sum(pp.values()) == 1, pp)
         hm.auto_laser, hm.beats = True, 60.0
-        check("Auto Laser: on in Ocean's last 4 bars of 16", hm.effects("ocean")[1] is True)
+        check("Auto Laser: on in Ocean's last 4 bars of 16", las("ocean") == {300: True, 320: True})
         hm.beats = 10.0
-        check("...off for the rest", hm.effects("ocean")[1] is False)
+        check("...off for the rest", not any(las("ocean").values()))
         hm.auto_laser = False
     finally:
         sw._sendto_safe = real_send

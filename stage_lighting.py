@@ -5378,10 +5378,26 @@ class HeadMotion:
     # the X is a transition INTO these; never into off/strobe or a quiet scene
     NO_X = {"off", "strobe", "pulse", "stars", "sparkle", "stage", "background"}
     RING_SCENES = {"chase", "rainbow", "wave"}
-    LASER_SCENES = {"sparkle", "stars"}
+    # How each scene plays the green laser, head by head (2026-10-12; the laser is taken to be
+    # on/off only, so every pattern is timing, never brightness). Unlisted scenes: off.
+    #   follow    a head's laser is on while the scene lights that head's own beam
+    #   twinkle   each head flicks on and off at random, on about LASER_TWINKLE_ON of the time
+    #   blip      both on for the first LASER_BLIP of every step
+    #   pingpong  one side per step, swapping
+    #   together  both on one step, off the next
+    #   solid     both on
+    # A step is SPEED_BEATS / LASER_STEP_DIV beats, so the speed knob scales it like the scenes.
+    LASER_PATTERNS = {"lightsabers": "follow", "siren": "follow", "wave": "follow",
+                      "sparkle": "twinkle", "stars": "twinkle",
+                      "strobe": "blip", "heartbeat": "blip", "disco": "pingpong"}
+    LASER_TWINKLE_ON = {"sparkle": 0.5, "stars": 0.75}
+    LASER_BLIP = 0.15
+    LASER_STEP_DIV = 2.0
+    LASER_FOLLOW_V = 0.25       # a head's beam counts as lit above this (0-1 of full)
     # Auto Laser: in these (the dark row's moodier scenes) the laser comes on by itself for the
-    # last AUTO_LASER_ON of every AUTO_LASER_CYCLE beats -- 4 bars in every 16.
-    AUTO_LASER_SCENES = {"ocean", "chase", "fireworks", "aurora"}
+    # last AUTO_LASER_ON of every AUTO_LASER_CYCLE beats -- 4 bars in every 16 -- in its pattern.
+    AUTO_LASER_SCENES = {"ocean": "solid", "aurora": "solid", "chase": "pingpong",
+                         "fireworks": "together"}
     AUTO_LASER_CYCLE = 64.0
     AUTO_LASER_ON = 16.0
     # A held laser button lets go by itself after this long, in case the release never arrives
@@ -5401,6 +5417,8 @@ class HeadMotion:
         self.auto_laser = False
         self.beats = 0.0            # beats since start, for Auto Laser's bar cycle
         self.laser_on = False        # what the laser is showing now (for the UI)
+        self.laser_starts = set()    # ...and on which heads (for the map's green glow)
+        self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
         self._warned = False        # logged a failed tick once already
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
@@ -5464,20 +5482,55 @@ class HeadMotion:
     def laser_held(self, on):
         self.laser_held_t = time.monotonic() if on else None
 
-    def effects(self, name):
-        """(ring on, laser on) for scene `name`. The laser is baked into Sparkle and Stars, and Auto
-        Laser adds it now and then in AUTO_LASER_SCENES. The button flips whatever the scene
-        would show: on in most scenes, OFF where stars are already on."""
+    def effects(self, name, sides=None, now=None):
+        """(ring on, {head start: laser on}) for scene `name`. `sides` is _sides()'s
+        {start: +1/-1}; None reads the live DMX output. The scene's LASER_PATTERNS entry plays
+        the laser, Auto Laser adds its own pattern now and then in AUTO_LASER_SCENES, Off is
+        always dark, and a held button wins over everything: both solid on."""
         ring = name in self.RING_SCENES
-        laser = name in self.LASER_SCENES
+        if sides is None:
+            dmx = _DMX[0]
+            sides = self._sides(dmx) if dmx is not None else {}
+        if self.laser_held:
+            return ring, {s: True for s in sides}
+        pattern = self.LASER_PATTERNS.get(name)
         if (self.auto_laser and name in self.AUTO_LASER_SCENES
                 and self.beats % self.AUTO_LASER_CYCLE >= self.AUTO_LASER_CYCLE - self.AUTO_LASER_ON):
-            laser = True
-        if name == "off":
-            laser = False
-        if self.laser_held:
-            laser = not laser
-        return ring, laser
+            pattern = self.AUTO_LASER_SCENES[name]
+        if name == "off" or pattern is None:
+            return ring, {s: False for s in sides}
+        now = time.monotonic() if now is None else now
+        return ring, {s: self._laser(pattern, name, s, side, now) for s, side in sides.items()}
+
+    def _laser(self, pattern, name, start, side, now):
+        """Is head `start` (on side +1/-1) lasering right now under `pattern`?"""
+        eng = self.engine
+        if pattern == "solid":
+            return True
+        beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
+        if pattern == "twinkle":
+            on, until = self._twinkle.get(start, (False, 0.0))
+            if now >= until:
+                on = random.random() < self.LASER_TWINKLE_ON.get(name, 0.5)
+                until = now + random.uniform(0.3, 1.5) * beat_s
+                self._twinkle[start] = (on, until)
+            return on
+        if pattern == "follow":
+            try:
+                d = eng.virtual._lights[eng.light_map.index("dmx:%d" % start)]
+            except (ValueError, IndexError, AttributeError):
+                return False                    # not on the map: nothing to follow
+            return bool(d["on"]) and max(d["r"], d["g"], d["b"]) >= 255 * self.LASER_FOLLOW_V
+        speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
+        step_s = beat_s * SceneEngine.SPEED_BEATS[speed] / self.LASER_STEP_DIV
+        k = eng._beat_index(step_s)
+        if pattern == "blip":
+            return eng._beat_frac(step_s) < self.LASER_BLIP
+        if pattern == "pingpong":
+            return (k % 2 == 0) == (side > 0)
+        if pattern == "together":
+            return k % 2 == 0
+        return False
 
     def _loop(self):
         last = time.monotonic()
@@ -5519,10 +5572,12 @@ class HeadMotion:
                 self.x_t0 = None
             else:
                 xo = self.X_DEG * math.sin(math.pi * u)
-        ring, laser = self.effects(name)
-        self.laser_on = laser
+        sides = self._sides(dmx)
+        ring, lasers = self.effects(name, sides, now)
+        self.laser_starts = {s for s, on in lasers.items() if on}
+        self.laser_on = bool(self.laser_starts)
         h = dmx.head
-        for start, side in self._sides(dmx).items():
+        for start, side in sides.items():
             pan, tilt = self.path(self.move, self.phase)
             pan, tilt = pan * side, tilt * side
             if g < 1.0 and start in self.glide_from:
@@ -5534,7 +5589,7 @@ class HeadMotion:
             dmx.set_head(start,
                          pan=h["home_pan"] + pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + tilt / float(h["tilt_deg"]) * 255.0,
-                         ring=ring, laser=laser)
+                         ring=ring, laser=lasers[start])
 
 
 _PULSE_KEEP = object()
