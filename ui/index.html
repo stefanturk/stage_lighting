@@ -3856,7 +3856,7 @@
       let b = el.querySelector('.head-beam');
       if (!b) { b = document.createElement('div'); b.className = 'head-beam'; el.appendChild(b); }
       el.classList.add('head-dot');
-      const [pan, tilt] = pt;
+      const [pan, tilt, beam = 1] = pt;
       const lean = Math.min(1, Math.abs(tilt) / 70);
       let dir = pan + (tilt < 0 ? 0 : 180);
       // A beam swinging through straight up flips 180; take the short way round so the
@@ -3866,6 +3866,7 @@
       b.dataset.dir = dir;
       b.style.height = `${(0.6 + 1.0 * lean) * 140}%`;
       b.style.transform = `translateX(-50%) rotate(${dir}deg)`;
+      b.style.opacity = 0.15 + 0.85 * beam;   // Chase/Sparkle switch the beam itself off
     }
   }
 

@@ -5086,8 +5086,9 @@ class DmxOutput:
                         self.buf[base + off - 1] = max(0, min(255, int(val)))
             self._dirty = True
 
-    def set_head(self, start, pan=None, tilt=None, ring=None, laser=None):
-        """Position (0-255 each) and the ring/laser effects (bool) of one head; None = leave."""
+    def set_head(self, start, pan=None, tilt=None, ring=None, laser=None, dimmer=None):
+        """Position (0-255 each), the ring/laser effects (bool) and the beam's dimmer (0..1) of
+        one head; None = leave."""
         if start not in self._head_set:
             return
         h = self.head
@@ -5099,6 +5100,8 @@ class DmxOutput:
             for key, val in (("ring", ring), ("laser", laser)):
                 if val is not None:
                     self.buf[base + int(h[key]) - 1] = int(h[key + "_on"]) if val else 0
+            if dimmer is not None:
+                self.buf[base + int(h["dimmer"]) - 1] = max(0, min(255, int(round(dimmer * 255))))
             self._dirty = True
         self._ensure_thread()
 
@@ -5439,6 +5442,12 @@ class HeadMotion:
     ROLLOUT_X = (90.0, 45.0)
     ROLLOUT_FWD = (150.0, 60.0)
     NO_X = {"strobe", "off"}
+    # The beam switching itself on and off with the dance (the head's dimmer channel, over the
+    # scene's colour). Chase: lit only while it sweeps, dark at each turnaround -- searchlights.
+    # Sparkle: flicks on and off at random. Every other scene: always on. Faded over BEAM_FADE_S.
+    BEAM_SWEEP = {"chase"}
+    BEAM_TWINKLE = {"sparkle": 0.6}
+    BEAM_FADE_S = 0.3
     # Everywhere: where the heads aim for each zone its scene lights (_everywhere_loc).
     SABER_S = 0.25              # Lightsabers: how quickly a head leans in when its side lights
     AIM = {"left": (-90, 45), "right": (90, 45), "front": (180, 45), "back": (0, 45)}
@@ -5494,6 +5503,8 @@ class HeadMotion:
         self._wander_loc = None     # Everywhere: the zone the current hops aim at
         self._saber = {}            # head start -> eased 0..1 of how lit its beam is
         self._rollout = None        # (scene, monotonic start, {start: pose it began from})
+        self.beam = {}              # head start -> 0..1 the beam's dimmer, as last written
+        self._beam_tw = {}          # head start -> (on, monotonic time to re-roll) for Sparkle
         self.laser_held_t = None     # the green laser button: monotonic time it went down
         self.auto_laser = False
         self.beats = 0.0            # beats since start, for Auto Laser's bar cycle
@@ -5637,6 +5648,21 @@ class HeadMotion:
         if u < a + b + c:
             return mix(x, fwd, (u - a - b) / c), 1.0
         return fwd, 1.0 - self._ease((u - a - b - c) / e)
+
+    def _beam_target(self, start, k, n, side, d, now, beat_s):
+        """0 or 1: should this head's beam be lit right now (before the fade)?"""
+        name = self.scene
+        if name in self.BEAM_SWEEP and self.spec["block"] == "orbit":
+            _sign, lag, _key = self._sign_lag(self.spec, k, n, side, d)
+            return 1.0 if abs(math.cos(2.0 * math.pi * (self.phase - lag))) > 0.45 else 0.0
+        if name in self.BEAM_TWINKLE:
+            on, until = self._beam_tw.get(start, (True, 0.0))
+            if now >= until:
+                on = random.random() < self.BEAM_TWINKLE[name]
+                until = now + random.uniform(0.5, 2.0) * beat_s
+                self._beam_tw[start] = (on, until)
+            return 1.0 if on else 0.0
+        return 1.0
 
     @property
     def laser_held(self):
@@ -5867,10 +5893,15 @@ class HeadMotion:
             tilt = max(-self.MAX_TILT_DEG, min(self.MAX_TILT_DEG, tilt))
             pan = max(-self.MAX_PAN_DEG, min(self.MAX_PAN_DEG, pan))
             self.pos[start] = (pan, tilt)
+            want = 1.0 if start in hand else self._beam_target(start, k, n, side, d, now, beat_s)
+            b = self.beam.get(start, 1.0)
+            step = dt / self.BEAM_FADE_S
+            b = min(want, b + step) if want > b else max(want, b - step)
+            self.beam[start] = b
             dmx.set_head(start,
                          pan=h["home_pan"] + pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + tilt / float(h["tilt_deg"]) * 255.0,
-                         ring=ring, laser=lasers[start])
+                         ring=ring, laser=lasers[start], dimmer=b)
 
 
 _PULSE_KEEP = object()
@@ -26178,8 +26209,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                    if "dmx:%d" % st in engine.light_map],
                     # Where each placed head points, by map position: [pan, tilt] in degrees
                     # from home (tilt 0 = straight up). The map draws it as a little beam.
+                    # Third: 0..1 how lit its beam is (Chase/Sparkle switch it on and off).
                     "head_pose": {str(engine.light_map.index("dmx:%d" % st)):
-                                  [round(pt[0]), round(pt[1])]
+                                  [round(pt[0]), round(pt[1]),
+                                   round(engine.heads.beam.get(st, 1.0), 2)]
                                   for st, pt in list(engine.heads.pos.items())
                                   if "dmx:%d" % st in engine.light_map},
                     # The REQUESTED values, so the UI's button lights up the instant it is
