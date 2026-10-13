@@ -5465,7 +5465,7 @@ class HeadMotion:
     # Everywhere: where the heads aim for each zone its scene lights (_everywhere_loc).
     SABER_S = 0.25              # Lightsabers: how quickly a head leans in when its side lights
     AIM = {"left": (-90, 45), "right": (90, 45), "front": (180, 45), "back": (0, 45)}
-    RING_SCENES = {"chase", "rainbow", "wave"}
+    RING_SCENES = {"chase", "rainbow", "wave", "disco", "siren", "lightsabers"}
     # How each scene plays the green laser, head by head (2026-10-12; the laser is taken to be
     # on/off only, so every pattern is timing, never brightness). Unlisted scenes: off.
     #   follow    a head's laser is on while the scene lights that head's own beam
