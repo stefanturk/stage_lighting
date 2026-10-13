@@ -5443,6 +5443,10 @@ class HeadMotion:
                       lean=MAX_TILT_DEG, nod=0),
         "stars": dict(block="wander", team="random", beats=8, glide=1.0, pan=(0, 90),
                       lean=(0, 20)),
+        # Hollywood: searchlights in the sky -- mostly straight up, each head drifting slowly
+        # its own way around ~5-25 degrees off vertical. Slow even though it's a Hold scene.
+        "hollywood": dict(block="wander", team="random", beats=8, glide=1.0, pan=(0, 180),
+                          lean=(15, 10), pace="calm"),
         # Dynamic
         "all": _HOME,
         "pulse": dict(block="wander", team="random", beats=6, glide=1.0, pan=(0, 90),
@@ -5458,7 +5462,7 @@ class HeadMotion:
     ROLLOUT_STAGES = (0.5, 1.5, 1.5, 1.5)
     ROLLOUT_X = (90.0, 45.0)
     ROLLOUT_FWD = (150.0, 60.0)
-    NO_X = {"strobe", "off"}
+    NO_X = {"strobe", "off", "hollywood"}
     # The beam switching itself on and off with the dance (the head's dimmer channel, over the
     # scene's colour). Chase: lit only while it sweeps, dark at each turnaround -- searchlights.
     # Sparkle: flicks on and off at random. Every other scene: always on. Faded over BEAM_FADE_S.
@@ -5622,7 +5626,9 @@ class HeadMotion:
 
     def _pace(self, name):
         groups = SceneEngine.SCENE_GROUPS
-        if name in SceneEngine.HOLD_SCENES:
+        if "pace" in self.HEAD_MOVES.get(name, {}):
+            fam = self.HEAD_MOVES[name]["pace"]
+        elif name in SceneEngine.HOLD_SCENES:
             fam = "hold"
         elif name in groups["CRAZY"]:
             fam = "crazy"
@@ -10691,7 +10697,7 @@ class SceneEngine:
     # Strobe went back to the fixed Dynamic row. KEEP IN SYNC with the Hold section of SCENES in
     # ui/index.html.
     HOLD_SCENES = ["stage", "everywhereallatonce", "lightsabers", "wave",
-                   "audience", "background", "siren", "stars"]
+                   "audience", "background", "siren", "stars", "hollywood"]
     # Favorites decide what the board SHOWS (and, for SCENE_GROUPS rows, what Auto Scene may
     # pick). A row shows at most this many, so favoriting a 5th is refused.
     FAVORITE_ROW_MAX = 4
@@ -10713,7 +10719,7 @@ class SceneEngine:
     SCENE_NAMES = frozenset({
         "off", "all", "strobe", "pulse",
         "stage", "everywhereallatonce", "audience", "background",
-        "lightsabers", "wave", "siren", "stars",
+        "lightsabers", "wave", "siren", "stars", "hollywood",
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
@@ -10735,7 +10741,8 @@ class SceneEngine:
     # its own continuous flash/breathing animation that visually conflicts with Beat Light's own
     # flash) mute it. Strobe/Pulse are here for that visual-conflict reason only and are NOT a
     # manual hold: the auto-cycler may still rotate away from either.
-    PULSE_MUTE_SCENES = {"off", "strobe", "pulse", "lightsabers", "wave", "siren", "stars"}
+    PULSE_MUTE_SCENES = {"off", "strobe", "pulse", "lightsabers", "wave", "siren", "stars",
+                         "hollywood"}
     SLEW_SCENES = {"all", "off", "stage", "audience", "background", "checkers",
                    "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
@@ -17661,7 +17668,8 @@ class SceneEngine:
         # its strips "blend into the scene" mid-rollout (see hil/test_strip_wipe_entry.py).
         self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off", "chase", "sparkle",
                                                                "fireworks", "split", "lightsabers",
-                                                               "wave", "siren", "stars")
+                                                               "wave", "siren", "stars",
+                                                               "hollywood")
                                            or name in self.AUTHORED_REVEAL_SCENES)
                                     else time.monotonic() + self.STRIP_ENTRY_FADE_S)
         # Mirror/Subdivide ease in from a DIMMED version of the leftover color, not full black —
@@ -18234,6 +18242,8 @@ class SceneEngine:
             self._start(self._siren_loop)
         elif name == "stars":
             self._start(self._stars_loop)
+        elif name == "hollywood":
+            self._start(self._hollywood_loop)
 
     def request_scene(self, name, instant=False, visual_instant=None, reason="?", color=None):
         # ANY manual pick (not just Pulse/Off) buys a grace window against Auto Dim — holding
@@ -19166,6 +19176,10 @@ class SceneEngine:
         thread it down to _strip_write_seg/_set_light so the per-beat flash transform can skip
         exactly this pixel without needing to know anything about scenes itself."""
         if self.current == 'off':
+            return r, g, b, on, False
+        # Hollywood is the heads' white searchlights and nothing else: true white (not the scene
+        # colour greys borrow below) at full, past the window -- "VERY BRIGHT" was the ask.
+        if self.current == 'hollywood':
             return r, g, b, on, False
         # The table carries the CEILING and the FLOOR alongside it — needed for the normal remap
         # below and ALSO for DARK_REST_SCENES' "don't go fully black" substitution, so both paths
@@ -23765,6 +23779,24 @@ class SceneEngine:
                 for s_ in sl:
                     self._set_slot(s_, *col)
             self._tls.stop.wait(self._frame_wait_dt())
+
+    def _hollywood_loop(self):
+        """Hollywood: the whole stage dark except the moving heads, full white, sweeping the sky
+        slowly (HeadMotion's "hollywood" row does the moving). Colour, speed and drift don't
+        change the light; speed only paces the heads. Repainted every half second so nothing
+        else (a stray flash, a late write) can leave a light on."""
+        dmx = _DMX[0]
+        heads = set()
+        for i, a in enumerate(self.light_map):
+            if a and is_dmx(a) and dmx is not None and dmx.is_head(dmx_start(a)):
+                heads.update(self._dev_slot_list(i))
+        while not self._tls.stop.is_set() and self._is_current():
+            for s_ in range(self._n_slots()):
+                if s_ in heads:
+                    self._set_slot(s_, 255, 255, 255)
+                else:
+                    self._set_slot(s_, 0, 0, 0)
+            self._tls.stop.wait(0.5)
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 
