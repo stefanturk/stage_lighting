@@ -3842,7 +3842,7 @@
   }
 
   // Shared dot painter (used by both the device-indexed pass and the per-segment circle pass).
-  // Moving heads, seen from above. Pan 0 = facing the audience (down on the map); tilt is
+  // Moving heads, seen from above. Pan 0 = facing away from the audience (up on the map); tilt is
   // how far the beam leans from straight up (max ~70). Negative tilt leans the other way.
   // The beam's length shows the lean, its angle shows the direction, so a spinning pan reads
   // as a turning pointer. Which way is really "pan 0" is a guess until the heads arrive.
@@ -3858,7 +3858,7 @@
       el.classList.add('head-dot');
       const [pan, tilt] = pt;
       const lean = Math.min(1, Math.abs(tilt) / 70);
-      let dir = pan + (tilt < 0 ? 180 : 0);
+      let dir = pan + (tilt < 0 ? 0 : 180);
       // A beam swinging through straight up flips 180; take the short way round so the
       // transition doesn't spin the stub a full turn.
       const prev = +(b.dataset.dir || dir);
