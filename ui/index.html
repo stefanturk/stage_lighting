@@ -362,12 +362,14 @@
                    filter: drop-shadow(0 0 8px #3f3) drop-shadow(0 0 4px #3f3); }
     /* A moving head's aim, seen from above: the beam stretches from the dot's middle toward
        where it leans (pan = which way, tilt = how far). Straight up = a short stub. */
-    .head-beam { position: absolute; left: 50%; top: 50%; width: 18%; min-width: 6px; height: 0; z-index: 1;
+    .head-beam { position: absolute; left: 50%; top: 50%; width: 22%; min-width: 8px; height: 0; z-index: 1;
                  border: 1px solid rgba(0,0,0,0.7);
                  pointer-events: none; transition: transform 0.12s linear, height 0.12s linear;
                  transform-origin: 50% 0; border-radius: 50%;
                  background: linear-gradient(#fff, rgba(255,255,255,0.75));
                  box-shadow: 0 0 6px 1px rgba(255,255,255,0.9); }
+    /* the beam reaches past the dot: keep it above the neighbouring dots */
+    .light.head-dot { z-index: 3; }
     #laser-btn { touch-action: none; user-select: none; -webkit-user-select: none; }
     #laser-btn.hidden, .auto-laser-block.hidden, .device-dmx-hint.hidden { display: none; }
     #tap-btn.auto-locked {
@@ -3846,13 +3848,14 @@
   // as a turning pointer. Which way is really "pan 0" is a guess until the heads arrive.
   function _paintHeadPose(pose) {
     document.querySelectorAll('.head-beam').forEach(b => {
-      if (!(b.parentElement.id.slice(6) in pose)) b.remove();
+      if (!(b.parentElement.id.slice(6) in pose)) { b.parentElement.classList.remove('head-dot'); b.remove(); }
     });
     for (const [i, pt] of Object.entries(pose)) {
       const el = document.getElementById(`light-${i}`);
       if (!el) continue;
       let b = el.querySelector('.head-beam');
       if (!b) { b = document.createElement('div'); b.className = 'head-beam'; el.appendChild(b); }
+      el.classList.add('head-dot');
       const [pan, tilt] = pt;
       const lean = Math.min(1, Math.abs(tilt) / 70);
       let dir = pan + (tilt < 0 ? 180 : 0);
@@ -3861,7 +3864,7 @@
       const prev = +(b.dataset.dir || dir);
       dir += 360 * Math.round((prev - dir) / 360);
       b.dataset.dir = dir;
-      b.style.height = `${(0.3 + 0.7 * lean) * 110}%`;
+      b.style.height = `${(0.6 + 1.0 * lean) * 140}%`;
       b.style.transform = `translateX(-50%) rotate(${dir}deg)`;
     }
   }
