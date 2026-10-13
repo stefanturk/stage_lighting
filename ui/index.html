@@ -366,8 +366,22 @@
                  border: 1px solid rgba(0,0,0,0.7);
                  pointer-events: none; transition: transform 0.12s linear, height 0.12s linear;
                  transform-origin: 50% 0; border-radius: 50%;
-                 background: linear-gradient(#fff, rgba(255,255,255,0.75));
-                 box-shadow: 0 0 6px 1px rgba(255,255,255,0.9); }
+                 --beam: #fff;
+                 background: var(--beam);
+                 box-shadow: 0 0 6px 1px var(--beam); }
+    /* switched off (or painted black): a dark stub with a faint rim so it still shows the aim */
+    .head-beam.dark { box-shadow: 0 0 0 1px rgba(255,255,255,0.35); }
+    /* The "horse racing" ring: 12 LEDs round the head running their own built-in chase. We can
+       only switch it on, not pick its colours, so it is drawn as a rainbow rim going round. */
+    .head-ring { position: absolute; left: 50%; top: 50%; height: calc(100% + 10px); aspect-ratio: 1;
+                 transform: translate(-50%, -50%); border-radius: 50%; pointer-events: none;
+                 z-index: 0; display: none;
+                 background: conic-gradient(red, orange, yellow, lime, cyan, blue, magenta, red);
+                 -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 3px));
+                 mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 3px));
+                 animation: head-ring-spin 1.2s linear infinite; }
+    .head-ring.on { display: block; }
+    @keyframes head-ring-spin { to { transform: translate(-50%, -50%) rotate(360deg); } }
     /* the beam reaches past the dot: keep it above the neighbouring dots */
     .light.head-dot { z-index: 3; }
     #laser-btn { touch-action: none; user-select: none; -webkit-user-select: none; }
@@ -3848,7 +3862,11 @@
   // as a turning pointer. Which way is really "pan 0" is a guess until the heads arrive.
   function _paintHeadPose(pose) {
     document.querySelectorAll('.head-beam').forEach(b => {
-      if (!(b.parentElement.id.slice(6) in pose)) { b.parentElement.classList.remove('head-dot'); b.remove(); }
+      if (!(b.parentElement.id.slice(6) in pose)) {
+        b.parentElement.classList.remove('head-dot');
+        b.parentElement.querySelector('.head-ring')?.remove();
+        b.remove();
+      }
     });
     for (const [i, pt] of Object.entries(pose)) {
       const el = document.getElementById(`light-${i}`);
@@ -3856,7 +3874,9 @@
       let b = el.querySelector('.head-beam');
       if (!b) { b = document.createElement('div'); b.className = 'head-beam'; el.appendChild(b); }
       el.classList.add('head-dot');
-      const [pan, tilt, beam = 1] = pt;
+      let rg = el.querySelector('.head-ring');
+      if (!rg) { rg = document.createElement('div'); rg.className = 'head-ring'; el.appendChild(rg); }
+      const [pan, tilt, beam = 1, color = '#ffffff', ring = false] = pt;
       const lean = Math.min(1, Math.abs(tilt) / 70);
       let dir = pan + (tilt < 0 ? 0 : 180);
       // A beam swinging through straight up flips 180; take the short way round so the
@@ -3866,7 +3886,12 @@
       b.dataset.dir = dir;
       b.style.height = `${(0.6 + 1.0 * lean) * 140}%`;
       b.style.transform = `translateX(-50%) rotate(${dir}deg)`;
-      b.style.opacity = 0.15 + 0.85 * beam;   // Chase/Sparkle switch the beam itself off
+      // The beam's real colour off the wire, dimmer included: switched off = black.
+      b.style.setProperty('--beam', color);
+      const lum = parseInt(color.slice(1, 3), 16) + parseInt(color.slice(3, 5), 16)
+                + parseInt(color.slice(5, 7), 16);
+      b.classList.toggle('dark', lum < 60);
+      rg.classList.toggle('on', !!ring);
     }
   }
 

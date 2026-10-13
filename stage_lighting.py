@@ -5105,6 +5105,20 @@ class DmxOutput:
             self._dirty = True
         self._ensure_thread()
 
+    def head_look(self, start):
+        """What head `start` shows right now, read back off the wire buffer: ("#rrggbb", ring on).
+        The colour is the beam as the eye sees it: RGB plus the white LED, times the dimmer, so
+        a beam Chase/Sparkle switched off reads black."""
+        if start not in self._head_set:
+            return "#000000", False
+        h, base = self.head, start - 1
+        with self._lock:
+            r, g, b, w = (self.buf[base + int(c) - 1] for c in h["rgbw"])
+            dim = self.buf[base + int(h["dimmer"]) - 1] / 255.0
+            ring = self.buf[base + int(h["ring"]) - 1] > 0
+        r, g, b = (min(255, int(round((x + w) * dim))) for x in (r, g, b))
+        return "#%02x%02x%02x" % (r, g, b), ring
+
     def status(self):
         """The Health panel's DMX tile (see health_summary). None when no fixtures are set up.
 
@@ -26237,9 +26251,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Where each placed head points, by map position: [pan, tilt] in degrees
                     # from home (tilt 0 = straight up). The map draws it as a little beam.
                     # Third: 0..1 how lit its beam is (Chase/Sparkle switch it on and off).
+                    # Fourth/fifth: the beam's colour off the wire (black = off) and whether
+                    # the "horse racing" ring is running (the map draws a spinning rainbow rim).
                     "head_pose": {str(engine.light_map.index("dmx:%d" % st)):
                                   [round(pt[0]), round(pt[1]),
-                                   round(engine.heads.beam.get(st, 1.0), 2)]
+                                   round(engine.heads.beam.get(st, 1.0), 2),
+                                   *dmx_output().head_look(st)]
                                   for st, pt in list(engine.heads.pos.items())
                                   if "dmx:%d" % st in engine.light_map},
                     # The REQUESTED values, so the UI's button lights up the instant it is
