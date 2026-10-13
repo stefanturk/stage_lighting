@@ -2673,28 +2673,37 @@
     <div class="device-filter-inner">
       <h3>Device Filter</h3>
       <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Strip segment counts are auto-detected. Run a scan first to see devices.</p>
-      <!-- Wired DMX lights (2026-10-07). They can't be found by a scan, so Map just offers this
-           many, first in its line, at DMX addresses 10, 20, 30, ... (the server's DmxOutput
-           spacing). The line under it says exactly what to set on each light's menu. -->
-      <div class="device-dmx-row">
-        <label class="device-check" title="Switch every wired DMX light (pars and moving heads) off at once: they go dark and Map stops offering them. The counts are kept.">
-          <input id="dmx-enabled" type="checkbox" checked onchange="applyDmxEnabled(this)">
-          <span>Wired DMX lights</span>
+      <!-- Wired DMX lights: one row per type, styled like the Govee types below (2026-10-12).
+           They can't be found by a scan, so the count says how many Map offers, first in its
+           line. The tick box switches that type on/off live (off: dark, heads parked up; the
+           count is kept). Addresses: heads 10, 30, 50, 70; pars 110, 120, ... (server
+           DmxOutput). The line under each row says what to set on each light. -->
+      <div class="device-item">
+        <label class="device-check" title="Switch the moving heads on/off. Off: dark, parked straight up, and Map skips them.">
+          <input id="dmx-heads-on" type="checkbox" checked onchange="applyDmxTypeOn('heads', this)">
+          <span class="device-sku">DMX HEAD</span>
         </label>
+        <input type="text" class="device-name-input" data-sku="DMX HEAD" placeholder="Moving heads">
+        <span class="device-ips">qty</span>
+        <span class="device-seg">
+          <input id="dmx-heads" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
+                 onchange="applyDmxHeads(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+        <span class="device-net">Wired</span>
       </div>
-      <div class="device-dmx-row device-dmx-sub">
-        <span>Pars (7-channel)</span>
-        <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="50"
-               onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">
+      <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
+      <div class="device-item">
+        <label class="device-check" title="Switch the pars on/off. Off: dark, and Map skips them.">
+          <input id="dmx-pars-on" type="checkbox" checked onchange="applyDmxTypeOn('pars', this)">
+          <span class="device-sku">DMX PAR</span>
+        </label>
+        <input type="text" class="device-name-input" data-sku="DMX PAR" placeholder="Pars">
+        <span class="device-ips">qty</span>
+        <span class="device-seg">
+          <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="40"
+                 onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+        <span class="device-net">Wired</span>
       </div>
-      <div id="dmx-addr-hint" class="device-dmx-hint device-dmx-sub hidden"></div>
-      <!-- Moving heads (2026-10-12): a second wired profile on the same cable, at 300, 320, ... -->
-      <div class="device-dmx-row device-dmx-sub">
-        <span>Moving heads (13-channel)</span>
-        <input id="dmx-heads" class="device-seg-input" type="number" inputmode="numeric" min="0" max="8"
-               onchange="applyDmxHeads(this)" onkeydown="if (event.key === 'Enter') this.blur()">
-      </div>
-      <div id="dmx-head-hint" class="device-dmx-hint device-dmx-sub hidden"></div>
+      <div id="dmx-addr-hint" class="device-dmx-hint hidden"></div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
         <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
@@ -5800,17 +5809,26 @@
         fetch('/settings').then(r => r.json()),
       ]);
       const dmxIn = document.getElementById('dmx-count');
-      dmxIn.max = setResp.dmx_max || 50;
+      dmxIn.max = setResp.dmx_max || 40;
       dmxIn.value = setResp.dmx_count || 0;
-      document.getElementById('dmx-enabled').checked = setResp.dmx_enabled !== false;
-      dmxIn.disabled = setResp.dmx_enabled === false;
+      const allOn = setResp.dmx_enabled !== false;
+      const parsOn = allOn && setResp.dmx_pars_on !== false;
+      document.getElementById('dmx-pars-on').checked = parsOn;
+      dmxIn.disabled = !parsOn;
       dmxAddrs = setResp.dmx_addresses || [];
       showDmxAddrs(setResp.dmx_count || 0);
       const headIn = document.getElementById('dmx-heads');
+      headIn.max = setResp.dmx_head_max || 4;
       headIn.value = setResp.dmx_heads || 0;
-      headIn.disabled = setResp.dmx_enabled === false;
+      const headsOn = allOn && setResp.dmx_heads_on !== false;
+      document.getElementById('dmx-heads-on').checked = headsOn;
+      headIn.disabled = !headsOn;
       headAddrs = setResp.dmx_head_addresses || [];
       showHeadAddrs(setResp.dmx_heads || 0);
+      const savedDmxNames = setResp.sku_names || {};
+      for (const inp of document.querySelectorAll('#device-filter-modal .device-name-input[data-sku^="DMX "]')) {
+        inp.value = savedDmxNames[inp.dataset.sku] || '';
+      }
       const whitelist = setResp.sku_whitelist || [];
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
@@ -5891,7 +5909,7 @@
     const whitelist = selected.length === all.length ? [] : selected;
     // Collect custom type names (blank = fall back to built-in default).
     const sku_names = {};
-    for (const inp of document.querySelectorAll('#device-filter-list .device-name-input')) {
+    for (const inp of document.querySelectorAll('#device-filter-modal .device-name-input')) {
       const v = inp.value.trim();
       if (v) sku_names[inp.dataset.sku] = v;
     }
@@ -5923,7 +5941,7 @@
     const list = dmxAddrs.slice(0, n);
     el.classList.toggle('hidden', !list.length);
     el.textContent = list.length
-      ? 'Set each par to 7-channel mode, address ' + list.join(', ') + ' (any order).'
+      ? 'Addresses ' + list.join(', ')
       : '';
   }
 
@@ -5942,14 +5960,14 @@
     const list = headAddrs.slice(0, n);
     el.classList.toggle('hidden', !list.length);
     el.textContent = list.length
-      ? 'Set each head to 13-channel mode, address ' + list.join(', ') + ' (any order).'
+      ? 'Addresses ' + list.join(', ')
       : '';
   }
 
   async function applyDmxHeads(input) {
     let n = parseInt(input.value, 10);
     if (!Number.isFinite(n)) n = 0;
-    n = Math.max(0, Math.min(8, n));
+    n = Math.max(0, Math.min(parseInt(input.max, 10) || 4, n));
     input.value = n;
     showHeadAddrs(n);
     try {
@@ -5969,20 +5987,23 @@
   async function refreshDmxPars() {
     const setResp = await fetch('/settings').then(r => r.json());
     const dmxIn = document.getElementById('dmx-count');
-    dmxIn.max = setResp.dmx_max || 50;
+    dmxIn.max = setResp.dmx_max || 40;
     dmxIn.value = setResp.dmx_count || 0;
     dmxAddrs = setResp.dmx_addresses || [];
     showDmxAddrs(setResp.dmx_count || 0);
   }
 
-  async function applyDmxEnabled(box) {
-    document.getElementById('dmx-count').disabled = !box.checked;
-    document.getElementById('dmx-heads').disabled = !box.checked;
+  // A row's tick box: that type on/off, live. Also lifts the old all-DMX switch (dmx_enabled)
+  // in case an earlier build left it off -- there's no separate control for it any more.
+  async function applyDmxTypeOn(kind, box) {
+    document.getElementById(kind === 'pars' ? 'dmx-count' : 'dmx-heads').disabled = !box.checked;
+    const body = { dmx_enabled: true };
+    body[kind === 'pars' ? 'dmx_pars_on' : 'dmx_heads_on'] = box.checked;
     try {
       await fetch('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dmx_enabled: box.checked }),
+        body: JSON.stringify(body),
       });
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }

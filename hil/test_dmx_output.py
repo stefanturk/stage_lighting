@@ -64,7 +64,8 @@ def main():
         idx = [eng.light_map.index(a) for a in addrs]
 
         print("1. plain 1-segment lights")
-        check("four fixtures at 10, 20, 30, 40", addrs == ["dmx:10", "dmx:20", "dmx:30", "dmx:40"],
+        check("four fixtures at 110, 120, 130, 140",
+              addrs == ["dmx:110", "dmx:120", "dmx:130", "dmx:140"],
               addrs)
         check("none of them is a strip", not (set(idx) & set(eng._strip_indices)),
               "strips %s" % sorted(eng._strip_indices))
@@ -107,7 +108,7 @@ def main():
         seen = set()
         for _ in range(40):
             time.sleep(0.1)
-            seen.add(bytes(dmx.last_frame[:28]))
+            seen.add(bytes(dmx.last_frame[109:145]))
         check("the sender pushed frames", dmx.sent - sent0 >= 20, "%d in 4s" % (dmx.sent - sent0))
         check("ocean moves the pars", len(seen) >= 10, "%d distinct frames" % len(seen))
 
@@ -130,47 +131,48 @@ def main():
         eng._mapping_disabled_positions, eng._mapping_grid_size = set(), 5
         eng._mapping_seed_queue()
         line = [eng._mapping_ips[i] for i in eng._mapping_queue]
-        check("DMX fixtures lead the line", line[:3] == ["dmx:10", "dmx:20", "dmx:30"], line)
+        check("DMX fixtures lead the line", line[:3] == ["dmx:110", "dmx:120", "dmx:130"], line)
         eng._mapping_active = True
         eng._light_mapping_bulb(eng._mapping_queue[0])
         time.sleep(0.8)
-        lit = [chans(dmx, a)[1:4] for a in ("dmx:10", "dmx:20", "dmx:30")]
+        lit = [chans(dmx, a)[1:4] for a in ("dmx:110", "dmx:120", "dmx:130")]
         check("the one being placed is white, the others dark",
               min(lit[0]) > 100 and lit[1] == [0, 0, 0] and lit[2] == [0, 0, 0], lit)
-        check("labelled by channel", eng._mapping_current_sku() == "DMX ch 10",
+        check("labelled by channel", eng._mapping_current_sku() == "Par at 110",
               eng._mapping_current_sku())
         eng.set_mapping_segments(delta=3)
         check("no segment count on a DMX light", eng._mapping_seg == 1, eng._mapping_seg)
         for pos in range(5):
             eng.assign_mapping_position(pos)
-        check("the live map has them in place", eng.light_map[:3] == ["dmx:10", "dmx:20", "dmx:30"],
+        check("the live map has them in place", eng.light_map[:3] == ["dmx:110", "dmx:120", "dmx:130"],
               eng.light_map)
         time.sleep(1.0)                 # save_settings writes on a background thread
         lm = sl.load_settings().get("light_map")
-        check("the saved map keeps the fixtures", lm and lm[:3] == ["dmx:10", "dmx:20", "dmx:30"], lm)
+        check("the saved map keeps the fixtures", lm and lm[:3] == ["dmx:110", "dmx:120", "dmx:130"], lm)
         ids = sl.load_settings().get("device_id_map", {})
         check("no serial is invented for them", all(k not in ids for k in ("0", "1", "2")), ids)
 
-        print("8. moving heads: their own 13-channel profile at 300, 320")
+        print("8. moving heads: their own 13-channel profile at 10, 30; pars from 110")
         eng.set_scene("off", instant=True, reason="test")
         eng.sim_devices("2x1,2xdmx,2xhead", "drop")
         dmx = sl.dmx_output()
         heads = [a for a in eng.light_map if sl.is_dmx(a) and dmx.is_head(sl.dmx_start(a))]
-        check("two heads at 300 and 320", heads == ["dmx:300", "dmx:320"], eng.light_map)
-        check("pars stop below the first head", dmx.max_count() == 29, dmx.max_count())
-        h = list(dmx.buf[299:312])
+        check("two heads at 10 and 30", heads == ["dmx:10", "dmx:30"], eng.light_map)
+        check("pars fill 110 up to the end of the universe", dmx.max_count() == 40,
+              dmx.max_count())
+        h = list(dmx.buf[9:22])
         check("parked: home pan/tilt, dimmer full, strobe/ring/laser off",
               h[0] == 128 and h[1] == 128 and h[3] == 255 and h[4] == 0 and h[9] == 0
               and h[10] == 0, h)
-        hi = eng.light_map.index("dmx:300")
+        hi = eng.light_map.index("dmx:10")
         eng.real.set_light(hi, 255, 200, 40, force=True)
-        c = list(dmx.buf[304:309])
+        c = list(dmx.buf[14:19])
         check("colour lands as RGBW, white = the shared part", c[:4] == [255, 200, 40, 40], c)
-        dmx.set_head(300, pan=10, tilt=250, ring=True, laser=False)
+        dmx.set_head(10, pan=10, tilt=250, ring=True, laser=False)
         check("set_head writes position and the ring",
-              list(dmx.buf[299:301]) == [10, 250] and dmx.buf[308] > 0 and dmx.buf[309] == 0,
-              list(dmx.buf[299:312]))
-        par = list(dmx.buf[9:16])
+              list(dmx.buf[9:11]) == [10, 250] and dmx.buf[18] > 0 and dmx.buf[19] == 0,
+              list(dmx.buf[9:22]))
+        par = list(dmx.buf[109:116])
         check("the pars' layout is untouched", par[0] == 255 and par[4:] == [0, 0, 0], par)
 
         print("9. heads move smoothly, mirror-image, ring on in Chase")
@@ -180,7 +182,7 @@ def main():
         trace, rings = [], set()
         for _ in range(100):
             trace.append([(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts])
-            rings.add(dmx.buf[308] > 0)
+            rings.add(dmx.buf[18] > 0)
             time.sleep(0.04)
         step = max(abs(a[k][j] - b[k][j]) for a, b in zip(trace, trace[1:])
                    for k in range(2) for j in range(2))
@@ -195,33 +197,33 @@ def main():
               trace[-1])
         # The ring chases with the dots: on while the head's beam is lit, off while it's dark.
         check("ring comes and goes with the chase", rings == {True, False}, rings)
-        check("laser off (Chase has none without Auto Laser)", dmx.buf[309] == 0, dmx.buf[309])
+        check("laser off (Chase has none without Auto Laser)", dmx.buf[19] == 0, dmx.buf[19])
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
         check("Off glides home", [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts]
-              == [(128, 128), (128, 128)] and dmx.buf[308] == 0)
+              == [(128, 128), (128, 128)] and dmx.buf[18] == 0)
 
         print("10. the laser: per-head patterns, the button and Auto Laser")
         hm = eng.heads
-        sides = {300: 1, 320: -1}
+        sides = {10: 1, 30: -1}
         las = lambda name: hm.effects(name, sides)[1]
-        check("Ocean: no laser", las("ocean") == {300: False, 320: False}, las("ocean"))
+        check("Ocean: no laser", las("ocean") == {10: False, 30: False}, las("ocean"))
         hm.laser_held = True
-        check("...held: both solid on", las("ocean") == {300: True, 320: True})
-        check("held wins in a patterned scene too", las("disco") == {300: True, 320: True})
+        check("...held: both solid on", las("ocean") == {10: True, 30: True})
+        check("held wins in a patterned scene too", las("disco") == {10: True, 30: True})
         hm.laser_held_t = time.monotonic() - hm.LASER_HOLD_MAX_S - 1
         check("a hold whose release never came lets go by itself", hm.laser_held is False)
-        check("Off is always dark", las("off") == {300: False, 320: False})
-        cols = {300: (255, 0, 0), 320: (255, 0, 0)}
+        check("Off is always dark", las("off") == {10: False, 30: False})
+        cols = {10: (255, 0, 0), 30: (255, 0, 0)}
         hm._rgb = lambda st: cols[st]
         hm._recolor = {st: (c, -1e9) for st, c in cols.items()}
         check("Disco: no laser while a head's colour holds", not any(las("disco").values()))
-        cols[300] = (0, 0, 255)
-        check("...a flash on the head whose colour flips", las("disco") == {300: True, 320: False},
+        cols[10] = (0, 0, 255)
+        check("...a flash on the head whose colour flips", las("disco") == {10: True, 30: False},
               las("disco"))
         del hm._rgb
         hm.auto_laser, hm.beats = True, 60.0
-        check("Auto Laser: on in Ocean's last 4 bars of 16", las("ocean") == {300: True, 320: True})
+        check("Auto Laser: on in Ocean's last 4 bars of 16", las("ocean") == {10: True, 30: True})
         hm.beats = 10.0
         check("...off for the rest", not any(las("ocean").values()))
         hm.auto_laser = False

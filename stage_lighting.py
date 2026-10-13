@@ -4960,6 +4960,7 @@ class DmxOutput:
     SEND_HZ = 40.0
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
+                "start": 110,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
                 "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
                 "enabled": True}
@@ -4967,7 +4968,10 @@ class DmxOutput:
     # Written 2026-10-12 BEFORE the heads arrived: the 13-channel layout below is a GUESS from
     # the listing (13CH, RGBW beam, a 12-LED "horse racing" ring, a green laser, 450/180 degrees).
     # Confirming it means editing this block or the settings, nothing else -- same as the pars.
-    # They sit at 300, 320, ... so up to 29 pars (10..290) fit below them untouched.
+    # Addresses (layout 2, 2026-10-12): the heads own 1-100 -- 10, 30, 50, 70, at most
+    # HEAD_MAX -- and the pars start above them at 110, 120, ... The heads are the rig's own;
+    # pars are borrowed add-ons, so they take what's left. Was pars 10.. and heads 300..; see
+    # _migrate_dmx_layout.
     #   pan/tilt   8-bit position; home_* is straight up (calibrated later on the rig)
     #   speed      the head's own motor speed; 0 is usually fastest. The engine glides the
     #              position itself at frame rate, so the motor only has to follow.
@@ -4975,7 +4979,8 @@ class DmxOutput:
     #   rgbw       colour; white = min(r, g, b) so pastels come out brighter
     #   ring/laser  0 = off, ring_on/laser_on when the engine turns them on
     #   fixed      strobe 0 (never used: flashes are software), auto/sound mode 0, reset 0
-    HEAD_DEFAULTS = {"count": 0, "start": 300, "spacing": 20, "footprint": 13,
+    HEAD_MAX = 4
+    HEAD_DEFAULTS = {"count": 0, "start": 10, "spacing": 20, "footprint": 13,
                      "pan": 1, "tilt": 2, "speed": 3, "dimmer": 4, "rgbw": [6, 7, 8, 9],
                      "ring": 10, "laser": 11, "fixed": {"5": 0, "12": 0, "13": 0},
                      "motor_speed": 0, "ring_on": 128, "laser_on": 128,
@@ -4989,6 +4994,7 @@ class DmxOutput:
         self.count = max(0, int(c["count"]))
         self.footprint = max(1, int(c["footprint"]))
         self.spacing = max(self.footprint, int(c["spacing"]))
+        self.start = max(1, int(c["start"]))
         self.rgb = [int(x) for x in c["rgb"]][:3]
         self.fixed = {int(k): max(0, min(255, int(v))) for k, v in (c["fixed"] or {}).items()}
         self.port = str(c["port"])
@@ -5007,14 +5013,18 @@ class DmxOutput:
         # Devices panel "on" switch for every wired light at once. Off: Map stops offering
         # them and the universe is held at 0 (the count is kept for switching back on).
         self.enabled = bool(c["enabled"])
+        # ...and per type (Devices panel, one tick box a row like the Govee types): a par or head
+        # switched off is skipped by Map and held dark; a head stays parked straight up.
+        self.pars_on = bool(c.get("pars_on", True))
         h = dict(self.HEAD_DEFAULTS)
         h.update(c.get("heads") or {})
         self.head = h
+        self.heads_on = bool(h.get("on", True))
         self.head_footprint = max(1, int(h["footprint"]))
         self.head_spacing = max(self.head_footprint, int(h["spacing"]))
         hs = max(1, int(h["start"]))
         self.head_starts = [hs + k * self.head_spacing
-                            for k in range(max(0, int(h["count"])))
+                            for k in range(max(0, min(self.HEAD_MAX, int(h["count"]))))
                             if hs + k * self.head_spacing + self.head_footprint - 1 <= 512]
         self._head_set = frozenset(self.head_starts)
         self.head_fixed = {int(k): max(0, min(255, int(v))) for k, v in (h["fixed"] or {}).items()}
@@ -5022,7 +5032,7 @@ class DmxOutput:
         self._wire_free = 0.0       # monotonic time the last serial frame is off the wire
         self.buf = bytearray(512)
         self._out = [0.0] * 512     # eased output, see smooth_s
-        ease = {s - 1 + off - 1 for s in range(self.spacing, 513, self.spacing)
+        ease = {s - 1 + off - 1 for s in range(self.start, 513, self.spacing)
                 for off in self.rgb if 1 <= off <= self.footprint and s - 1 + off - 1 < 512}
         # a head's colour eases like a par's; its position is already glided by the engine
         in_head = {s - 1 + k for s in self.head_starts for k in range(self.head_footprint)}
@@ -5056,13 +5066,16 @@ class DmxOutput:
         self.prime_heads()
 
     def addresses(self):
-        """The light_map addresses of the configured fixtures: dmx:10, dmx:20, ... (spacing 10),
-        then the moving heads: dmx:300, dmx:320, ..."""
+        """The light_map addresses of the configured fixtures: the pars at dmx:110, dmx:120, ...
+        then the moving heads: dmx:10, dmx:30, ..."""
         if not self.enabled:
             return []
-        return (["dmx:%d" % ((k + 1) * self.spacing)
-                 for k in range(min(self.count, self.max_count()))]
-                + ["dmx:%d" % s for s in self.head_starts])
+        return (["dmx:%d" % self.par_start(k) for k in range(self.live_pars())]
+                + (["dmx:%d" % s for s in self.head_starts] if self.heads_on else []))
+
+    def live_pars(self):
+        """How many pars are actually driven (0 while the Pars row is switched off)."""
+        return min(self.count, self.max_count()) if self.pars_on else 0
 
     def is_head(self, start):
         return start in self._head_set
@@ -5144,13 +5157,21 @@ class DmxOutput:
                 "hz": round(self.rate, 1), "err": self._err,
                 "down_s": round(now - self._down_since, 1) if self._down_since else 0.0}
 
+    def par_start(self, k):
+        """Start address of the k-th par (0-based)."""
+        return self.start + k * self.spacing
+
     def max_count(self):
-        """How many pars fit in one universe at this spacing, below the first moving head."""
-        end = min(self.head_starts) if self.head_starts else 513
-        return max(0, (end - self.footprint) // self.spacing)
+        """How many pars fit from `start` to the end of the universe (or to a head above them)."""
+        above = [h for h in self.head_starts if h >= self.start]
+        end = min(above) if above else 513
+        room = end - self.start - self.footprint
+        return max(0, room // self.spacing + 1) if room >= 0 else 0
 
     def set_rgb(self, start, r, g, b):
         base = start - 1
+        if (not self.heads_on) if start in self._head_set else (not self.pars_on):
+            return                      # that type is switched off in Devices: stay dark
         if start in self._head_set:
             # RGBW: the white LED takes the part all three share, so a pastel is brighter
             # and a pure colour is untouched (white = 0).
@@ -5321,6 +5342,42 @@ class DmxOutput:
 _DMX = [None]
 
 
+def _migrate_dmx_layout():
+    """Move a settings.json written with the old DMX addresses (pars 10, 20, ...; heads 300,
+    320, ...) to layout 2 (heads 10, 30, 50, 70; pars 110, 120, ...): the saved map's dmx:
+    entries are renamed so every light keeps its place, and an explicit old head start/spacing
+    is dropped so the new defaults apply. Runs once; returns True when it changed anything."""
+    changed = []
+
+    def _mig(data):
+        d = dict(data.get("dmx") or {})
+        if int(d.get("layout", 1)) >= 2:
+            return
+        h = dict(d.get("heads") or {})
+        old_hs, old_hsp = int(h.get("start", 300)), int(h.get("spacing", 20))
+        old_psp = int(d.get("spacing", 10))
+        for k in ("start", "spacing"):
+            h.pop(k, None)
+        d.pop("start", None)
+        d["heads"] = h
+        d["layout"] = 2
+        data["dmx"] = d
+        new = DmxOutput(dict(d, backend="null"))
+        lm = list(data.get("light_map") or [])
+        for i, a in enumerate(lm):
+            if not (isinstance(a, str) and is_dmx(a)):
+                continue
+            st = dmx_start(a)
+            if st >= old_hs and (st - old_hs) % old_hsp == 0:
+                lm[i] = "dmx:%d" % (new.head["start"] + (st - old_hs) // old_hsp * new.head_spacing)
+            elif st % old_psp == 0:
+                lm[i] = "dmx:%d" % new.par_start(st // old_psp - 1)
+        data["light_map"] = lm
+        changed.append(True)
+    mutate_settings(_mig)
+    return bool(changed)
+
+
 def dmx_output():
     """The process's DmxOutput, built from settings on first use (count 0 = no fixtures)."""
     if _DMX[0] is None:
@@ -5339,8 +5396,8 @@ def dmx_configure(cfg):
         # A fixture that was just taken out of the count would otherwise hold its last colour
         # forever (nothing writes to it any more): blank every channel no fixture owns now. A
         # removed head keeps its position, so it doesn't swing to pan 0 / tilt 0 as it goes dark.
-        owned = {(k + 1) * new.spacing - 1 + j
-                 for k in range(min(new.count, new.max_count())) for j in range(new.footprint)}
+        owned = {new.par_start(k) - 1 + j
+                 for k in range(new.live_pars()) for j in range(new.footprint)}
         owned |= {s - 1 + j for s in new.head_starts for j in range(new.head_footprint)}
         for s in old.head_starts:
             if s not in new._head_set:
@@ -5350,6 +5407,12 @@ def dmx_configure(cfg):
                 new.buf[i] = 0
         # a head that was just added starts at home, not 0,0
         new.prime_heads(only=[s for s in new.head_starts if s not in old._head_set])
+        if not new.heads_on:            # switched off: home, beam dark
+            new.prime_heads()
+            with new._lock:
+                for s in new.head_starts:
+                    for off in new.head["rgbw"]:
+                        new.buf[s - 1 + int(off) - 1] = 0
     _DMX[0] = new
     return _DMX[0]
 
@@ -5798,7 +5861,7 @@ class HeadMotion:
         last = time.monotonic()
         while True:
             dmx = _DMX[0]
-            if dmx is None or not dmx.head_starts or not dmx.enabled:
+            if dmx is None or not dmx.head_starts or not dmx.enabled or not dmx.heads_on:
                 self.pos = {}
                 time.sleep(1.0)
                 last = time.monotonic()
@@ -7397,7 +7460,10 @@ def _light_nickname(ip):
     Devices), or "" if it has none or its SKU is not known yet. The SKU comes from the last
     scan/probe that heard it. settings.json is re-read only when its mtime changes: the Health
     block asks for this on every /metrics build."""
-    sku = _last_scan_devices.get(ip) if ip else None
+    if ip and is_dmx(ip):       # wired: named by type in Devices ("DMX PAR" / "DMX HEAD")
+        sku = "DMX HEAD" if dmx_output().is_head(dmx_start(ip)) else "DMX PAR"
+    else:
+        sku = _last_scan_devices.get(ip) if ip else None
     if not sku:
         return ""
     try:
@@ -24332,9 +24398,10 @@ class SceneEngine:
             return ""
         ip = self._mapping_ips[self._mapping_current]
         if is_dmx(ip):
+            name = _light_nickname(ip)
             if dmx_output().is_head(dmx_start(ip)):
-                return "Moving head ch %d" % dmx_start(ip)
-            return "DMX ch %d" % dmx_start(ip)
+                return "%s at %d" % (name or "Moving head", dmx_start(ip))
+            return "%s at %d" % (name or "Par", dmx_start(ip))
         return _last_scan_devices.get(ip, "")
 
     def _mapping_excluded_ips(self):
@@ -26089,14 +26156,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_heads": len(dmx_output().head_starts),
                             "dmx_head_addresses": DmxOutput(dict(
                                 s.get("dmx") or {}, heads=dict(
-                                    (s.get("dmx") or {}).get("heads") or {}, count=8))
+                                    (s.get("dmx") or {}).get("heads") or {},
+                                    count=DmxOutput.HEAD_MAX))
                             ).head_starts,
                             "dmx_enabled": dmx_output().enabled,
+                            "dmx_head_max": DmxOutput.HEAD_MAX,
+                            "dmx_pars_on": dmx_output().pars_on,
+                            "dmx_heads_on": dmx_output().heads_on,
                             "strip_auto_rearm": engine.strip_auto_rearm,
                             "dmx_max": dmx_output().max_count(),
                             # So the panel can say what to set each fixture's address to.
                             "dmx_addresses": [dmx_start(a) for a in DmxOutput(
-                                dict(s.get("dmx") or {}, count=73, enabled=True)).addresses()]})
+                                dict(s.get("dmx") or {}, count=73, enabled=True, pars_on=True)).addresses()]})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
@@ -26917,13 +26988,25 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     mutate_settings(_merge_dmx_on)
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
+                if "dmx_pars_on" in body or "dmx_heads_on" in body:
+                    # Devices panel: the Pars / Moving heads rows' own tick boxes.
+                    def _merge_dmx_types(data):
+                        d = dict(data.get("dmx") or {})
+                        if "dmx_pars_on" in body:
+                            d["pars_on"] = bool(body["dmx_pars_on"])
+                        if "dmx_heads_on" in body:
+                            d["heads"] = dict(d.get("heads") or {}, on=bool(body["dmx_heads_on"]))
+                        data["dmx"] = d
+                    mutate_settings(_merge_dmx_types)
+                    if not engine._sim_devices and "dmx_count" not in body:
+                        dmx_configure(load_settings().get("dmx"))
                 if "dmx_heads" in body:
-                    # How many moving heads (Devices panel); they sit at 300, 320, ...
+                    # How many moving heads (Devices panel); they sit at 10, 30, 50, 70
                     def _merge_heads(data):
                         d = dict(data.get("dmx") or {})
                         h = dict(d.get("heads") or {})
                         try:
-                            h["count"] = max(0, min(8, int(body["dmx_heads"])))
+                            h["count"] = max(0, min(DmxOutput.HEAD_MAX, int(body["dmx_heads"])))
                         except (TypeError, ValueError):
                             return
                         d["heads"] = h
@@ -27733,6 +27816,11 @@ def main():
             print(f"[settings] Pruned dead key(s): {', '.join(_pruned)}")
     except OSError as e:
         print(f"[settings] Prune failed (harmless, keys are ignored anyway): {e}")
+    try:
+        if _migrate_dmx_layout():
+            print("[settings] DMX addresses moved: heads 10, 30, 50, 70; pars from 110")
+    except (OSError, ValueError, TypeError) as e:
+        print(f"[settings] DMX layout migration failed: {e}")
     settings = load_settings()
     saved_map = settings.get("light_map", [])
 
