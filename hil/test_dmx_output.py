@@ -188,8 +188,9 @@ def main():
         jumps = [(i, a, b) for i, (a, b) in enumerate(zip(trace, trace[1:]))
                  if max(abs(a[k][j] - b[k][j]) for k in range(2) for j in range(2)) > 8]
         check("no jumps (a glide, not a snap)", step <= 8, "biggest step %d %s" % (step, jumps[:2]))
+        # mirror = the right head's pan reflected; both lean the same way (2026-10-12 rework)
         check("mirror-image", all(abs(t[0][0] + t[1][0] - 256) <= 1
-                                  and abs(t[0][1] + t[1][1] - 256) <= 1 for t in trace[-10:]),
+                                  and abs(t[0][1] - t[1][1]) <= 1 for t in trace[-10:]),
               trace[-1])
         check("ring on, laser off (Chase has none without Auto Laser)", dmx.buf[308] > 0 and dmx.buf[309] == 0,
               (dmx.buf[308], dmx.buf[309]))

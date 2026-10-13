@@ -5341,42 +5341,99 @@ class HeadMotion:
     """Where the moving heads point, and their ring/laser effects (2026-10-12, before the heads
     arrived; nothing here has been seen on real hardware).
 
-    What the user asked for: flowy, dance-like movement from one place to the next -- never a
-    jump on the beat -- slow in slow songs; the two heads moving mirror-image ("opposite but
-    same circles"); home straight up; each scene starting from its own move; and now and then a
-    quick X criss-cross thrown in as a scene change.
+    What the user asked for: flowy, dance-like movement -- slow and easing faster and slower in
+    most scenes, a bit quick in Crazy, and as fast as the motors go only in the Hold row at the
+    top speed; never through straight up in a scene that should keep flowing; each scene its own
+    move but built from a few shared pieces. Rebuilt 2026-10-12 from the doc "Moving Heads:
+    Movement per Scene" after a 4-head sim showed Aurora "resetting" (its path crossed home every
+    loop) and Mirror not mirroring (heads alternated +1/-1 across the map).
 
-    So every move is a smooth periodic path in degrees away from home (pan, tilt), driven by a
-    PHASE that advances at the song's tempo times the scene's speed knob. Advancing a phase
-    (rather than reading the clock) means a tempo change bends the speed without a jump. A scene
-    change glides from wherever the heads are into the new path over GLIDE_S with an ease in and
-    out, sometimes with the X laid over the first part of the glide.
+    Every scene is one HEAD_MOVES row: a BLOCK and its dials.
+      orbit   a smooth loop: pan = az + pan*sin(w), tilt = lean + nod*sin(ratio*w); w advances at
+              the song's tempo. Nod, sway, cone, sweep, figure-8, the Siren beacon, cathedral.
+      wander  every step (beats) pick a new spot, glide there over `glide` of the step (eased),
+              wait out the rest. glide 1 = always drifting, small = a freeze-frame jump.
+              `gather`: every other step all heads meet instead of scattering.
+      hit     a kick on the beat: fast out, slow drift back (Fireworks, Heartbeat's lub-dub).
+      pose    a fixed spot. aim / saber: Everywhere's lit zone / Lightsabers' lit side.
+    Directions are degrees from home: pan 0 = toward the back of the map, +90 = right, 180 =
+    the audience (map rows top to bottom); tilt = lean away from straight up (negative leans
+    the other way). That frame is a GUESS until the heads are calibrated on the speakers.
 
-    The heads sit on the two main speakers. The leftmost on the map (or the lowest address if a
-    head is unplaced) is "side +1" and the next "side -1"; the right one's path is the left
-    one's negated, so they mirror. Which way +tilt points on the real rig is unknown until
-    calibration -- "audience" and the X assume +tilt on the left head leans in/forward.
-    Tilt is clamped to MAX_TILT_DEG from straight up."""
+    TEAM says how the heads relate, from their left-to-right order on the map:
+      together   all the same.     mirror   right half is the left half reflected (pan negated);
+      alternate  every other head reflected.    ripple   the same move, each head `lag` later.
+      random     each its own.     `lag` on mirror staggers the pairs from the centre out.
+    PACE: the speed knob scales every move by the scene's family -- calm, crazy or hold.
+    """
 
     HZ = 25.0
     GLIDE_S = 2.5
-    X_S = 1.6
-    X_DEG = 50.0
-    X_CHANCE = 0.3
     MAX_TILT_DEG = 70.0
-    # beats in one full cycle of a path at speed knob 1; the knob scales it like the scenes'
-    CYCLE_BEATS = 16.0
-    SPEED_MULT = [0.5, 1.0, 1.6, 2.4]
-    # scene -> starting move. Unlisted scenes go home.
-    MOVES = {
-        "ocean": "swirl", "sparkle": "home", "chase": "fan", "fireworks": "figure8",
-        "aurora": "swirl", "subdivide": "sway", "mirror": "sway", "rainbow": "fan",
-        "split": "sway", "checkers": "sway", "heartbeat": "breathe", "disco": "figure8",
-        "everywhereallatonce": "swirl", "lightsabers": "sway", "wave": "fan",
-        "audience": "audience", "siren": "swirl", "stars": "breathe", "all": "breathe",
+    MAX_PAN_DEG = 220.0         # inside the 450 degree travel either side of home
+    # speed knob -> how many times faster than the HEAD_MOVES row's own `beats`, per family.
+    # Most scenes stay slow; Crazy can be a bit fast; the Hold row goes all out at the top.
+    PACE = {"calm": [0.25, 0.5, 0.75, 1.0],
+            "crazy": [0.4, 0.8, 1.3, 2.0],
+            "hold": [0.5, 1.0, 2.0, 4.0]}
+    # Orbits speed up and slow down by +/-surge over SURGE_BEATS, so a loop never feels
+    # metronomic. Mirror leans on it hard ("fast and slow").
+    SURGE = 0.3
+    SURGE_BEATS = 32.0
+    _HOME = dict(block="pose", team="together", pan=0, lean=0)
+    HEAD_MOVES = {
+        # Dark: slow, moody
+        "ocean": dict(block="orbit", team="ripple", lag=0.12, beats=32, az=180, pan=0, lean=30,
+                      nod=18),
+        "sparkle": dict(block="wander", team="mirror", beats=8, glide=0.4, pan=(0, 120),
+                        lean=(25, 15)),
+        "chase": dict(block="orbit", team="mirror", lag=0.2, beats=24, az=0, pan=180, lean=35,
+                      nod=0),
+        "fireworks": dict(block="hit", team="mirror", lag=0.15, beats=2, az=-90, lean=12,
+                          kick=45),
+        # Normal
+        "aurora": dict(block="orbit", team="mirror", beats=48, az=0, pan=160, lean=22, nod=6,
+                       ratio=2),
+        "subdivide": dict(block="wander", team="mirror", beats=8, glide=0.5, pan=(0, 150),
+                          lean=(35, 20), gather=True),
+        "mirror": dict(block="orbit", team="mirror", beats=16, az=0, pan=200, lean=35, nod=10,
+                       ratio=2, surge=0.7),
+        "rainbow": dict(block="wander", team="together", beats=4, glide=1.0, pan=(0, 150),
+                        lean=(30, 15)),
+        # Crazy: a bit quick
+        "split": dict(block="wander", team="mirror", beats=4, glide=0.5, pan=(0, 150),
+                      lean=(35, 20), gather=True),
+        "checkers": dict(block="wander", team="alternate", beats=2, glide=0.25, pan=(0, 120),
+                         lean=(35, 20)),
+        "heartbeat": dict(block="hit", team="together", beats=1, az=180, lean=15, kick=25,
+                          double=True),
+        "disco": dict(block="wander", team="random", beats=2, glide=1.0, pan=(0, 120),
+                      lean=(0, 35)),
+        # Hold: the fast ones at the top speed
+        "stage": dict(block="orbit", team="mirror", beats=16, az=90, pan=0, lean=22, nod=12),
+        "everywhereallatonce": dict(block="aim", team="together", glide_s=0.3),
+        "lightsabers": dict(block="saber", team="mirror", beats=8, az=90, pan=15),
+        "wave": dict(block="orbit", team="ripple", lag=0.15, beats=8, az=180, pan=0, lean=30,
+                     nod=20),
+        "audience": dict(block="orbit", team="together", beats=16, az=180, pan=15, lean=45, nod=5,
+                         ratio=2),
+        "background": dict(block="orbit", team="together", beats=16, az=0, pan=15, lean=45,
+                           nod=5, ratio=2),
+        "siren": dict(block="orbit", team="mirror", lag=0.25, beats=4, az=0, pan=180,
+                      lean=MAX_TILT_DEG, nod=0),
+        "stars": dict(block="wander", team="random", beats=8, glide=1.0, pan=(0, 90),
+                      lean=(0, 20)),
+        # Dynamic
+        "all": _HOME,
+        "pulse": dict(block="wander", team="random", beats=6, glide=1.0, pan=(0, 90),
+                      lean=(0, 20)),
+        "strobe": dict(block="wander", team="random", beats=0.5, glide=0.15, pan=(0, 180),
+                       lean=(30, 30)),
+        "off": _HOME,
     }
-    # the X is a transition INTO these; never into off/strobe or a quiet scene
-    NO_X = {"off", "strobe", "pulse", "stars", "sparkle", "stage", "background"}
+    # Everywhere: where the heads aim for each zone its scene lights (_everywhere_loc).
+    SABER_S = 0.25              # Lightsabers: how quickly a head leans in when its side lights
+    AIM = {"left": (-90, 45), "right": (90, 45), "front": (180, 45), "back": (0, 45)}
     RING_SCENES = {"chase", "rainbow", "wave"}
     # How each scene plays the green laser, head by head (2026-10-12; the laser is taken to be
     # on/off only, so every pattern is timing, never brightness). Unlisted scenes: off.
@@ -5419,12 +5476,15 @@ class HeadMotion:
     def __init__(self, engine):
         self.engine = engine
         self.scene = None
-        self.move = "home"
-        self.phase = 0.0
+        self.spec = self._HOME
+        self.phase = 0.0            # orbit cycles; never reset, so a scene change cannot jump
         self.pos = {}               # head start -> (pan_deg, tilt_deg) last written
         self.glide_from = {}        # head start -> position the current glide started at
         self.glide_t0 = 0.0
-        self.x_t0 = None
+        self._wander = {}           # head start -> (from, to, t0, glide_s) of the current hop
+        self._wander_k = None       # the step the current hops belong to
+        self._wander_loc = None     # Everywhere: the zone the current hops aim at
+        self._saber = {}            # head start -> eased 0..1 of how lit its beam is
         self.laser_held_t = None     # the green laser button: monotonic time it went down
         self.auto_laser = False
         self.beats = 0.0            # beats since start, for Auto Laser's bar cycle
@@ -5440,23 +5500,11 @@ class HeadMotion:
 
     @staticmethod
     def path(move, ph):
-        """(pan_deg, tilt_deg) of the left head at phase ph (cycles). Every path is 0,0 or close
-        at phase 0, so a scene starts near home and the glide is short."""
+        """(pan_deg, tilt_deg) of a left head on a fixed path at phase ph (cycles). Only the
+        hands-on frenzy uses this now; scenes go through HEAD_MOVES."""
         w = 2.0 * math.pi * ph
-        if move == "breathe":
-            return 0.0, 8.0 * math.sin(w)
-        if move == "sway":                          # side to side; mirrored = opening/closing V
-            return 0.0, 40.0 * math.sin(w)
-        if move == "swirl":                         # arcs around a cone, back and forth
-            return 120.0 * math.sin(w), 30.0 + 10.0 * math.sin(2 * w) - 30.0 * math.cos(w)
-        if move == "figure8":
-            return 60.0 * math.sin(w), 30.0 * math.sin(2 * w)
-        if move == "fan":                           # a slow wide sweep, leaning out
-            return 150.0 * math.sin(w), 35.0 * (1.0 - math.cos(w)) / 2.0 + 10.0
         if move == "frenzy":                        # big fast loops; mirrored, the beams cross: an X
             return 170.0 * math.sin(w), 50.0 * math.cos(w)
-        if move == "audience":                      # lean toward the crowd, a little drift
-            return 15.0 * math.sin(w), 45.0 + 5.0 * math.sin(2 * w)
         return 0.0, 0.0                             # home: straight up
 
     @staticmethod
@@ -5471,8 +5519,8 @@ class HeadMotion:
             return min(1.0, w + dt / in_s)
         return max(0.0, w - dt / out_s)
 
-    def _sides(self, dmx):
-        """{head start: +1 / -1}, alternating left to right across the map."""
+    def _order(self, dmx):
+        """Head starts left to right across the map (an unplaced head after, by address)."""
         eng = self.engine
         lm = list(getattr(eng, "light_map", None) or [])
 
@@ -5485,17 +5533,68 @@ class HeadMotion:
                 except Exception:
                     pass
             return (1, 0, 0, s)
-        order = sorted(dmx.head_starts, key=key)
-        return {s: (1 if k % 2 == 0 else -1) for k, s in enumerate(order)}
+        return sorted(dmx.head_starts, key=key)
+
+    def _team(self, dmx):
+        """{start: (k, n, side, d)}: k = place left to right, side = +1 on the left half and -1
+        on the right (an odd middle head counts as left), d = place from the centre out (0 =
+        innermost), so a head and its mirror partner share d."""
+        order = self._order(dmx)
+        n = len(order)
+        out = {}
+        for k, s in enumerate(order):
+            left = k < (n + 1) // 2
+            d = ((n + 1) // 2 - 1 - k) if left else (k - (n + 1) // 2)
+            out[s] = (k, n, 1 if left else -1, d)
+        return out
+
+    def _sides(self, dmx):
+        """{head start: +1 / -1}: left half / right half of the map."""
+        return {s: t[2] for s, t in self._team(dmx).items()}
+
+    def _sign_lag(self, spec, k, n, side, d):
+        """How one head plays the scene's move: (pan sign, phase lag in cycles, wander key).
+        Heads with the same wander key share a target before the sign is applied."""
+        team = spec.get("team", "together")
+        lag = float(spec.get("lag", 0.0))
+        if team == "mirror":
+            return side, lag * d, ("m", d)
+        if team == "alternate":
+            return (1 if k % 2 == 0 else -1), 0.0, ("a",)
+        if team == "ripple":
+            return 1, lag * k, ("r", k)
+        if team == "random":
+            return 1, (k * 0.618) % 1.0, ("x", k)
+        return 1, 0.0, ("t",)
+
+    def _pace(self, name):
+        groups = SceneEngine.SCENE_GROUPS
+        if name in SceneEngine.HOLD_SCENES:
+            fam = "hold"
+        elif name in groups["CRAZY"]:
+            fam = "crazy"
+        else:
+            fam = "calm"
+        speed = max(0, min(3, self.engine.scene_speeds.get(name, 1)))
+        return self.PACE[fam][speed]
+
+    def _lit(self, start):
+        """0..1: how bright the scene paints this head's own beam (0 when it isn't on the map)."""
+        eng = self.engine
+        try:
+            d = eng.virtual._lights[eng.light_map.index("dmx:%d" % start)]
+        except (ValueError, IndexError, AttributeError):
+            return 0.0
+        return max(d["r"], d["g"], d["b"]) / 255.0 if d["on"] else 0.0
 
     def _scene_changed(self, name, now):
         self.scene = name
-        self.move = self.MOVES.get(name, "home")
-        self.phase = 0.0
+        self.spec = self.HEAD_MOVES.get(name, self._HOME)
         self.glide_from = dict(self.pos)
         self.glide_t0 = now
-        self.x_t0 = (now if name not in self.NO_X and self.pos and random.random() < self.X_CHANCE
-                     else None)
+        self._wander = {}
+        self._wander_k = None
+        self._wander_loc = None
 
     @property
     def laser_held(self):
@@ -5540,11 +5639,7 @@ class HeadMotion:
                 self._twinkle[start] = (on, until)
             return on
         if pattern == "follow":
-            try:
-                d = eng.virtual._lights[eng.light_map.index("dmx:%d" % start)]
-            except (ValueError, IndexError, AttributeError):
-                return False                    # not on the map: nothing to follow
-            return bool(d["on"]) and max(d["r"], d["g"], d["b"]) >= 255 * self.LASER_FOLLOW_V
+            return self._lit(start) >= self.LASER_FOLLOW_V
         speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
         step_s = beat_s * SceneEngine.SPEED_BEATS[speed] / self.LASER_STEP_DIV
         k = eng._beat_index(step_s)
@@ -5578,25 +5673,110 @@ class HeadMotion:
                 time.sleep(0.5)
             time.sleep(max(0.005, 1.0 / self.HZ - (time.monotonic() - now)))
 
+    def _hit(self, spec, frac):
+        """0..1 kick envelope at `frac` (0..1) through one hit period: up in 8% of it, then a
+        slow fall. `double`: a second, smaller kick right after (lub-dub)."""
+        def one(u):
+            if u < 0.0:
+                return 0.0
+            if u < 0.08:
+                return self._ease(u / 0.08)
+            return (1.0 - min(1.0, (u - 0.08) / 0.92)) ** 2
+        e = one(frac)
+        if spec.get("double"):
+            e = max(e, 0.7 * one(frac - 0.2))
+        return e
+
+    def _wander_targets(self, spec, team, step_k, eng):
+        """New hop targets for every head for step `step_k`: {start: (pan, tilt)}."""
+        pc, ps = spec["pan"]
+        lc, ls = spec["lean"]
+        gather = spec.get("gather") and step_k % 2 == 1
+        if gather:          # all meet: the left half leans in, the right mirrors it
+            meet = (90.0, lc + random.uniform(-0.5, 0.5) * ls)
+        drawn = {}
+        out = {}
+        for s, (sign, _lag, key) in team.items():
+            if key not in drawn:
+                drawn[key] = meet if gather else (pc + random.uniform(-ps, ps),
+                                                  lc + random.uniform(-ls, ls))
+            p, t = drawn[key]
+            out[s] = (p * sign, t)
+        return out
+
+    def _aim_targets(self, team, loc):
+        p, t = self.AIM.get(loc, (random.uniform(-180, 180), 12.0))
+        return {s: (p, t) for s in team}
+
+    def _scene_pose(self, start, k, n, side, d, now, beat_s, eng):
+        """(pan, tilt) the scene's move wants for one head right now."""
+        spec = self.spec
+        sign, lag, _key = self._sign_lag(spec, k, n, side, d)
+        block = spec["block"]
+        if block == "orbit":
+            w = 2.0 * math.pi * (self.phase - lag)
+            pan = spec["az"] + spec["pan"] * math.sin(w)
+            tilt = spec["lean"] + spec["nod"] * math.sin(spec.get("ratio", 1) * w)
+            return pan * sign, tilt
+        if block == "hit":
+            period = beat_s * spec["beats"] / self._pace(self.scene)
+            frac = (eng._beat_frac(period) - lag) % 1.0
+            e = self._hit(spec, frac)
+            return spec["az"] * sign, spec["lean"] + spec["kick"] * e
+        if block == "saber":            # the lit side leans in; eased, the scene snaps
+            lit = self._saber.get(start, 0.0)
+            lit += (self._lit(start) - lit) * min(1.0, 1.0 / (self.HZ * self.SABER_S))
+            self._saber[start] = lit
+            w = 2.0 * math.pi * (self.phase - lag)
+            return ((spec["az"] + spec["pan"] * math.sin(w)) * sign, 15.0 + 35.0 * lit)
+        if block in ("wander", "aim"):
+            hop = self._wander.get(start)
+            if hop is None:
+                return self.pos.get(start, (0.0, 0.0))
+            p0, p1, t0, gs = hop
+            u = self._ease((now - t0) / gs) if gs > 0 else 1.0
+            return p0[0] + (p1[0] - p0[0]) * u, p0[1] + (p1[1] - p0[1]) * u
+        return spec.get("pan", 0) * sign, spec.get("lean", 0)
+
+    def _step_wander(self, sides_team, now, beat_s, eng):
+        """Start new hops when the wander step (or Everywhere's zone) moves on."""
+        spec = self.spec
+        if spec["block"] == "aim":
+            loc = getattr(eng, "_everywhere_loc", None)
+            if loc == self._wander_loc and self._wander:
+                return
+            self._wander_loc = loc
+            targets = self._aim_targets(sides_team, loc)
+            gs = spec.get("glide_s", 0.3)
+        elif spec["block"] == "wander":
+            step_s = beat_s * spec["beats"] / self._pace(self.scene)
+            kk = eng._beat_index(step_s)
+            if kk == self._wander_k and self._wander:
+                return
+            self._wander_k = kk
+            targets = self._wander_targets(spec, sides_team, kk, eng)
+            gs = max(0.05, spec["glide"] * step_s)
+        else:
+            return
+        for s, tgt in targets.items():
+            self._wander[s] = (self.pos.get(s, (0.0, 0.0)), tgt, now, gs)
+
     def _tick(self, dmx, now, dt):
         eng = self.engine
         name = getattr(eng, "current", None) or "off"     # None until the engine is built
         if name != self.scene:
             self._scene_changed(name, now)
-        speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
+        spec = self.spec
         beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
         self.beats += dt / beat_s
-        if name not in ("off", "strobe"):
-            self.phase += dt / (self.CYCLE_BEATS * beat_s / self.SPEED_MULT[speed])
+        if spec["block"] in ("orbit", "saber"):
+            surge = 1.0 + spec.get("surge", self.SURGE) * math.sin(
+                2.0 * math.pi * self.beats / self.SURGE_BEATS)
+            self.phase += dt * self._pace(name) * surge / (spec["beats"] * beat_s)
         g = self._ease((now - self.glide_t0) / self.GLIDE_S)
-        xo = 0.0
-        if self.x_t0 is not None:
-            u = (now - self.x_t0) / self.X_S
-            if u >= 1.0:
-                self.x_t0 = None
-            else:
-                xo = self.X_DEG * math.sin(math.pi * u)
-        sides = self._sides(dmx)
+        team = self._team(dmx)
+        sides = {s: t[2] for s, t in team.items()}
+        self._step_wander({s: self._sign_lag(spec, *team[s]) for s in team}, now, beat_s, eng)
         ring, lasers = self.effects(name, sides, now)
         # Hands on: the tap chase (holding the playing scene) and a finger on a head's dot.
         frenzy = bool(getattr(eng, "_tapchase_active", False)) and name != "off"
@@ -5627,13 +5807,11 @@ class HeadMotion:
         self.laser_starts = {s for s, on in lasers.items() if on}
         self.laser_on = bool(self.laser_starts)
         h = dmx.head
-        for start, side in sides.items():
-            pan, tilt = self.path(self.move, self.phase)
-            pan, tilt = pan * side, tilt * side
+        for start, (k, n, side, d) in team.items():
+            pan, tilt = self._scene_pose(start, k, n, side, d, now, beat_s, eng)
             if g < 1.0 and start in self.glide_from:
                 p0, t0 = self.glide_from[start]
                 pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
-            tilt += xo * side           # both lean inward together: the beams cross
             fw = self._ease(self._frenzy_w)
             if fw > 0.0:
                 fp, ft = self.path("frenzy", self._frenzy_ph)
@@ -5641,6 +5819,7 @@ class HeadMotion:
             hw = self._ease(self._hand_w.get(start, 0.0))
             pan, tilt = pan * (1.0 - hw), tilt * (1.0 - hw)     # held: glide straight up
             tilt = max(-self.MAX_TILT_DEG, min(self.MAX_TILT_DEG, tilt))
+            pan = max(-self.MAX_PAN_DEG, min(self.MAX_PAN_DEG, pan))
             self.pos[start] = (pan, tilt)
             dmx.set_head(start,
                          pan=h["home_pan"] + pan / float(h["pan_deg"]) * 255.0,
@@ -17529,6 +17708,7 @@ class SceneEngine:
                 seq_idx = 0
                 cur_loc = CYCLE[seq_idx % len(CYCLE)]
                 seq_idx += 1
+                self._everywhere_loc = cur_loc      # the moving heads aim at the lit zone
                 cur_set = set(get_indices(cur_loc))
                 rv, gv, bv = self.live_color
                 dr, dg, db = self._rest_dim_rgb(1.0)   # dark side sits at a dim floor, not truly off
@@ -17582,6 +17762,7 @@ class SceneEngine:
                     # Switch: advance to next step in cycle
                     cur_loc = CYCLE[seq_idx % len(CYCLE)]
                     seq_idx += 1
+                    self._everywhere_loc = cur_loc
                     next_set = set(get_indices(cur_loc))
                     off_set = cur_set - next_set
                     # The outgoing side dims down to the floor at the SAME hue it just held (not a
