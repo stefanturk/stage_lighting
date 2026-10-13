@@ -1124,8 +1124,13 @@
        the fixed Dynamic row has nothing to favorite. The columns are a
        fixed 4 x 90px inherited from .scenes, so inside the Favorites window (which is a centred
        card, not a column) it has to be centred explicitly or it hugs the left edge. */
+    /* The Favorites window shows each row's WHOLE pool, so a row can wrap past 4 (Hold has 6):
+       rows size to their content instead of the main board's fixed label/button tracks. */
+    .favorites-grid > .section-label { height: 18px; }
+    .favorites-grid > .sb, .favorites-grid > .sb-pair { height: 72px; }
     .favorites-grid {
-      grid-template-rows: repeat(4, 18px 72px);
+      grid-template-rows: none;
+      grid-auto-rows: auto;
       justify-content: center;
       margin-top: 10px;
     }
@@ -1211,6 +1216,11 @@
 
     /* Scene appearances */
     .s-stage, .s-everywhereallatonce, .s-audience, .s-background { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
+    /* Hold-row scenes (2026-10-12) */
+    .s-lightsabers { background: linear-gradient(135deg, #3a0d12 0 50%, #0d1a3a 50% 100%); border-color: #2a2030; color: #ddd; }
+    .s-wave        { background: linear-gradient(90deg, #050a14, #0f3a5a 45%, #1f6f8f 50%, #0f3a5a 55%, #050a14); border-color: #16304a; color: #ddd; }
+    .s-siren       { background: linear-gradient(90deg, #4a0d14 0 50%, #0d1f4a 50% 100%); border-color: #2a2030; color: #eee; }
+    .s-stars       { background: radial-gradient(circle at 25% 30%, #3a5a3a 0 2px, transparent 3px), radial-gradient(circle at 70% 60%, #3a5a3a 0 2px, transparent 3px), #050805; border-color: #142014; color: #aaa; }
 
     /* Split pair button — two halves share one grid cell */
     .sb-pair {
@@ -2906,6 +2916,10 @@
       ], col: true, fav: 'stage'
     },
     { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
+    { id: 'lightsabers', cls: 's-lightsabers', label: 'Lightsabers', icon: '⚔' },
+    { id: 'wave',      cls: 's-wave',     label: 'Wave',       icon: '〰' },
+    { id: 'siren',     cls: 's-siren',    label: 'Siren',      icon: '🚨' },
+    { id: 'stars',     cls: 's-stars',    label: 'Stars',      icon: '✨' },
     // Rows regrouped 2026-09-19 (was Chill/Solid/Crazy, grouped by how busy a scene looks).
     // These three names and their membership MUST match SceneEngine.SCENE_GROUPS in
     // stage_lighting.py -- the server picks a ROW from beat confidence (DARK when the beat is

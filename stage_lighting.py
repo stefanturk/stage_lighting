@@ -9625,6 +9625,11 @@ class SceneEngine:
     # latency issues") — was [4.0, 2.0, 1.0, 0.5]. Ultra at 120 BPM is a 62ms half-period, still
     # above GoveeDriver.MIN_SEND_S (50ms); _strobe_loop's 30ms floor is unchanged.
     SPEED_STROBE     = [2.0, 1.0, 0.5, 0.25]
+    # Hold-row scenes (2026-10-12). Slow/Med/Fast/Ultra.
+    SPEED_LIGHTSABERS = [2.0, 1.0, 0.5, 0.25]   # beats each side holds before the swap
+    SPEED_WAVE        = [16.0, 8.0, 4.0, 2.0]   # beats for one pass across the stage
+    SPEED_SIREN       = [8.0, 4.0, 2.0, 1.0]    # beats for a full left + right cycle
+    SPEED_STARS       = [6.0, 4.0, 2.0, 1.0]    # beats a star takes to twinkle in and out
     SPEED_EVERYWHERE = [2, 1, 0.5, 0.25]   # beats per location switch (slow→ultra); halved 2026-09-16, "twice as fast"
     SPEED_PULSE   = [64.0, 32.0, 16.0, 8.0]   # 2x'd across the board — was too fast for a breathing scene
     # beats per pulse cycle (== spread): Slow = 2 bars, Med = 1 bar (kept — the "right ratio"
@@ -9910,7 +9915,7 @@ class SceneEngine:
     # auto-picked -- deliberately not in SCENE_GROUPS, which _auto_choose_group draws from.
     # "stage" is the favorite id of the [Stage | Everywhere] pair. KEEP IN SYNC with the
     # Hold section of SCENES in ui/index.html.
-    HOLD_SCENES = ["stage", "strobe"]
+    HOLD_SCENES = ["stage", "strobe", "lightsabers", "wave", "siren", "stars"]
     # Favorites decide what the board SHOWS (and, for SCENE_GROUPS rows, what Auto Scene may
     # pick). A row shows at most this many, so favoriting a 5th is refused.
     FAVORITE_ROW_MAX = 4
@@ -9932,6 +9937,7 @@ class SceneEngine:
     SCENE_NAMES = frozenset({
         "off", "all", "strobe", "pulse",
         "stage", "everywhereallatonce", "audience", "background",
+        "lightsabers", "wave", "siren", "stars",
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
@@ -9953,7 +9959,7 @@ class SceneEngine:
     # its own continuous flash/breathing animation that visually conflicts with Beat Light's own
     # flash) mute it. Strobe/Pulse are here for that visual-conflict reason only and are NOT a
     # manual hold: the auto-cycler may still rotate away from either.
-    PULSE_MUTE_SCENES = {"off", "strobe", "pulse"}
+    PULSE_MUTE_SCENES = {"off", "strobe", "pulse", "lightsabers", "wave", "siren", "stars"}
     SLEW_SCENES = {"all", "off", "stage", "audience", "background", "checkers",
                    "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
@@ -9984,7 +9990,7 @@ class SceneEngine:
     # the default for a rig with no saved setting — judge it by eye, don't re-derive it.
     STRIP_MOTION_SLEW_S = 0.2
     # Scenes whose strips must land hard, whatever the motion slew is set to. See _scene_slew_s.
-    SNAP_SCENES = {"strobe", "checkers"}
+    SNAP_SCENES = {"strobe", "checkers", "lightsabers", "siren"}
     # Scene ENTRY is smoothed separately from steady state: for the first window after most scene
     # switches the flush loop eases each strip from whatever is physically on its LEDs toward the
     # new scene, then the per-scene steady-state slew above takes over (0 again for sawtooth/
@@ -16867,7 +16873,8 @@ class SceneEngine:
         # Split stays off it after moving to the bloom gate (2026-10-07): the ease is what made
         # its strips "blend into the scene" mid-rollout (see hil/test_strip_wipe_entry.py).
         self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off", "chase", "sparkle",
-                                                               "fireworks", "split")
+                                                               "fireworks", "split", "lightsabers",
+                                                               "wave", "siren", "stars")
                                            or name in self.AUTHORED_REVEAL_SCENES)
                                     else time.monotonic() + self.STRIP_ENTRY_FADE_S)
         # Mirror/Subdivide ease in from a DIMMED version of the leftover color, not full black —
@@ -17430,6 +17437,14 @@ class SceneEngine:
             self._start(lambda: self._disco_loop(r, g, b))
         elif name == "strobe":
             self._start(self._strobe_loop)
+        elif name == "lightsabers":
+            self._start(self._lightsabers_loop)
+        elif name == "wave":
+            self._start(self._wave_loop)
+        elif name == "siren":
+            self._start(self._siren_loop)
+        elif name == "stars":
+            self._start(self._stars_loop)
 
     def request_scene(self, name, instant=False, visual_instant=None, reason="?", color=None):
         # ANY manual pick (not just Pulse/Off) buys a grace window against Auto Dim — holding
@@ -22634,6 +22649,13 @@ class SceneEngine:
         # At drift 0 it contributes exactly nothing and Strobe is bit-for-bit what it was.
         STROBE_HUE_CYCLE_S = 4.0
         hue_t0 = time.monotonic()
+        # Clusters (2026-10-12, "spruce up strobe"): a lit half-period flashes a random half of
+        # the lights (a shuffle bag, so every light gets its turn), and every STROBE_FULL_EVERY-th
+        # flash is the whole rig at once as the accent. Was the whole rig on every flash.
+        STROBE_FULL_EVERY = 4
+        units = [u[0] for u in self._hold_units()]
+        n_slots = self._n_slots()
+        bag, flash_no = [], 0
         while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             speed = self.scene_speeds.get('strobe', 1)
@@ -22648,18 +22670,243 @@ class SceneEngine:
                     d = self.drift_amount
                     if d > 0:
                         # Sampled once per flash and held for it, rather than re-pushed every
-                        # frame: a flash is a single instantaneous look, and _set_all_reliable is
-                        # a FORCED double send to the whole fleet — running it per frame would be
-                        # ~40 full-stage bursts a second. So the wheel is walked in flash-sized
-                        # steps, which is what the eye reads on a strobe anyway.
-                        h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+                        # frame: a flash is a single instantaneous look. So the wheel is walked
+                        # in flash-sized steps, which is what the eye reads on a strobe anyway.
+                        h, s_, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
                         h = (h + (time.monotonic() - hue_t0) * d / STROBE_HUE_CYCLE_S) % 1.0
-                        fr, fg, fb = colorsys.hsv_to_rgb(h, s, v)
+                        fr, fg, fb = colorsys.hsv_to_rgb(h, s_, v)
                         r, g, b = int(fr * 255), int(fg * 255), int(fb * 255)
-                    self._set_all_reliable(r, g, b)
+                    flash_no += 1
+                    if flash_no % STROBE_FULL_EVERY == 1 or len(units) < 3:
+                        self._set_all_reliable(r, g, b)
+                    else:
+                        take = max(1, len(units) // 2)
+                        if len(bag) < take:
+                            more = list(range(len(units)))
+                            random.shuffle(more)
+                            bag += more
+                        picked, bag = bag[:take], bag[take:]
+                        lit = {sl for u in picked for sl in units[u]}
+                        self._paint_reliable([(r, g, b) if sl in lit else None
+                                              for sl in range(n_slots)])
                 else:
                     self._set_all_reliable(0, 0, 0, on=False)
             self._tls.stop.wait(self._frame_wait_dt(half))
+
+    # ── Hold-row scenes (2026-10-12) ──────────────────────────────────────────
+    # Lightsabers, Wave, Siren and Stars: made to be HELD for a moment, never auto-picked
+    # (HOLD_SCENES). They work on whole lights ("units": a bulb, or every live segment of a
+    # strip) placed left to right, so "every other light" and "the left half" mean what they
+    # look like on stage.
+
+    def _hold_units(self):
+        """[(slots, x, row)] for every whole light, sorted left to right; x is 0..1 across the
+        stage (the mean x of its slots over the full slot field, see _field_extents), row is the
+        light's map row (_cell)."""
+        if not self._slots:
+            groups = {i: [i] for i in range(self._n())
+                      if not self.light_map or (i < len(self.light_map)
+                                                and self.light_map[i] is not None)}
+        else:
+            groups = {}
+            for slot, (dev, seg) in enumerate(self._slots):
+                ip = self.light_map[dev] if dev < len(self.light_map) else None
+                if ip is None:
+                    continue
+                if seg > 0 and (seg - 1) in self._seg_disabled.get(ip, ()):
+                    continue
+                groups.setdefault(dev, []).append(slot)
+        xy = self._slot_xy
+        min_x, _my, _mx, _My, _d, span_x = self._field_extents()
+
+        def x_of(slot):
+            if slot < len(xy):
+                return (xy[slot][0] - min_x) / float(span_x)
+            return (self._cell(slot)[0] - min_x) / float(span_x)
+        units = [(sl, sum(x_of(s_) for s_ in sl) / len(sl), self._cell(dev)[1])
+                 for dev, sl in groups.items() if sl]
+        units.sort(key=lambda u: u[1])
+        return units
+
+    def _paint_reliable(self, colors):
+        """One whole-stage look, sent twice like _set_all_reliable: colors[slot] is (r, g, b) or
+        None for off. For the hard-cut hold scenes, where a dropped packet is a visibly wrong
+        light for a whole beat."""
+        for _pass in range(2):
+            for slot, c in enumerate(colors):
+                if c is None:
+                    self._set_slot(slot, 0, 0, 0, on=False, force=True)
+                else:
+                    self._set_slot(slot, c[0], c[1], c[2], force=True)
+            if _pass == 0:
+                if self._tls.stop.wait(self.RESEND_GAP_S):
+                    return
+
+    def _hold_hue(self, t0, cycle_s=8.0):
+        """The base hue for a hold scene: live_color's hue, walked round the wheel at a rate set
+        by Color Drift (a full wheel every cycle_s at full drift; still at drift 0). Same idea as
+        Strobe's flash-stepped walk -- the global drift alone is far too slow to read."""
+        r, g, b = self._live_color_eased()
+        h, s_, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+        h = (h + (time.monotonic() - t0) * self.drift_amount / cycle_s) % 1.0
+        return h, (s_ if (r or g or b) else 1.0)
+
+    @staticmethod
+    def _hue_rgb(h, s=1.0, v=1.0):
+        fr, fg, fb = colorsys.hsv_to_rgb(h % 1.0, s, v)
+        return int(fr * 255), int(fg * 255), int(fb * 255)
+
+    def _lightsabers_loop(self):
+        """Every other light is group A, the rest group B. On the beat A flashes the colour while
+        B is dark, then A goes dark and B flashes the OPPOSITE hue -- two light-saber teams
+        trading blows. Speed = beats per swap; drift walks both colours round the wheel.
+
+        "Every other" is counted along each map row and offset by the row, a checkerboard:
+        alternating along one left-to-right list instead put whole rows on one team whenever
+        two rows line up column for column."""
+        units = self._hold_units()
+        n_slots = self._n_slots()
+        team, rank_in_row = {}, {}
+        for sl, _x, row in units:                 # already left to right
+            k = rank_in_row.get(row, 0)
+            rank_in_row[row] = k + 1
+            for s_ in sl:
+                team[s_] = (k + row) % 2
+        t0 = time.monotonic()
+        last_tick, lit_parity = None, None
+        while not self._tls.stop.is_set() and self._is_current():
+            speed = self.scene_speeds.get('lightsabers', 1)
+            per = max(0.06, self.tap.beat_seconds * self.SPEED_LIGHTSABERS[speed])
+            tick = self._beat_index(per)
+            if lit_parity is None:
+                lit_parity = tick % 2   # open on team A, whatever the grid's phase
+            if tick != last_tick:
+                last_tick = tick
+                self._beat_edge(per)
+                h, sat = self._hold_hue(t0)
+                side = 0 if tick % 2 == lit_parity else 1
+                col = self._hue_rgb(h if side == 0 else h + 0.5, sat)
+                self._paint_reliable([col if team.get(s_) == side else None
+                                      for s_ in range(n_slots)])
+            self._tls.stop.wait(self._frame_wait_dt(per))
+
+    def _wave_loop(self):
+        """A medium-wide band of light sweeps left to right and back, everything outside it off.
+        Inside the band each light's hue leans a little by where it sits and where the wave is,
+        so the band shimmers as it travels. Speed = beats per pass; drift widens the hue lean
+        and walks the base colour."""
+        WAVE_HALF_WIDTH = 0.2        # of the stage width, either side of the crest
+        units = self._hold_units()
+        n_slots = self._n_slots()
+        slot_x = [None] * n_slots
+        for sl, x, _row in units:
+            for s_ in sl:
+                slot_x[s_] = x
+        # Strip segments sit at their own x, so a band crosses a long strip segment by segment.
+        xy = self._slot_xy
+        if xy:
+            min_x, _my, _mx, _My, _d, span_x = self._field_extents()
+            for s_ in range(min(n_slots, len(xy))):
+                if slot_x[s_] is not None:
+                    slot_x[s_] = (xy[s_][0] - min_x) / float(span_x)
+        t0 = time.monotonic()
+        phase, last = 0.0, t0
+        while not self._tls.stop.is_set() and self._is_current():
+            now = time.monotonic()
+            speed = self.scene_speeds.get('wave', 1)
+            pass_s = max(0.3, self.tap.beat_seconds * self.SPEED_WAVE[speed])
+            # Integrated phase, so a tempo or speed change bends the sweep instead of jumping it.
+            phase = (phase + (now - last) / pass_s) % 2.0
+            last = now
+            # Cosine ease: the crest slows into each end and swings back, never bounces off it.
+            crest = 0.5 - 0.5 * math.cos(math.pi * phase)
+            # Overshoot a little so the band fully leaves the stage at each end.
+            crest = -WAVE_HALF_WIDTH * 0.5 + crest * (1.0 + WAVE_HALF_WIDTH)
+            h, sat = self._hold_hue(t0, cycle_s=16.0)
+            lean = 0.06 + 0.20 * self.drift_amount
+            for s_ in range(n_slots):
+                x = slot_x[s_]
+                if x is None:
+                    continue
+                d = abs(x - crest) / WAVE_HALF_WIDTH
+                if d >= 1.0:
+                    self._set_slot(s_, 0, 0, 0)
+                    continue
+                level = math.cos(d * math.pi / 2) ** 2
+                hue = h + lean * math.sin(2 * math.pi * (x * 1.5 - phase))
+                self._set_slot(s_, *self._hue_rgb(hue, sat, level))
+            self._tls.stop.wait(self._frame_wait_dt())
+
+    def _siren_loop(self):
+        """The left half and the right half take turns, police-light style: a quick double flash
+        on the left in the colour, then a double flash on the right in its opposite. Speed =
+        beats per full left+right cycle; drift walks both colours round the wheel."""
+        units = self._hold_units()
+        n_slots = self._n_slots()
+        side_of = {}
+        for sl, x, _row in units:
+            # Split by position; an odd middle light joins whichever side it leans to.
+            side = 0 if (x < 0.5 if len(units) > 1 else True) else 1
+            for s_ in sl:
+                side_of[s_] = side
+        t0 = time.monotonic()
+        last_tick, start_tick = None, None
+        while not self._tls.stop.is_set() and self._is_current():
+            speed = self.scene_speeds.get('siren', 1)
+            cycle = max(0.2, self.tap.beat_seconds * self.SPEED_SIREN[speed])
+            step = cycle / 8.0       # 8 steps a cycle: L on, off, L on, off, R on, off, R on, off
+            tick = self._beat_index(step)
+            if start_tick is None:
+                start_tick = tick
+            if tick != last_tick:
+                last_tick = tick
+                k = (tick - start_tick) % 8
+                if k % 2 == 1:
+                    self._paint_reliable([None] * n_slots)
+                else:
+                    side = 0 if k < 4 else 1
+                    h, sat = self._hold_hue(t0)
+                    col = self._hue_rgb(h if side == 0 else h + 0.5, sat)
+                    self._paint_reliable([col if side_of.get(s_) == side else None
+                                          for s_ in range(n_slots)])
+            self._tls.stop.wait(self._frame_wait_dt(step))
+
+    def _stars_loop(self):
+        """Blackout with a sparse, slow starfield: a few lights at a time fade softly up to a
+        low glow and back down, in the colour. Made for a breakdown. (The moving heads' green
+        star effect will join this scene when they are wired in.) Speed = how long one star's
+        twinkle lasts; drift spreads the stars' hues."""
+        STAR_FRACTION = 0.12         # roughly this share of the lights glowing at once
+        STAR_PEAK = 0.35
+        units = self._hold_units()
+        n_slots = self._n_slots()
+        for s_ in range(n_slots):
+            self._set_slot(s_, 0, 0, 0)
+        stars = {}                   # unit -> (t_start, dur, hue offset)
+        t0 = time.monotonic()
+        while not self._tls.stop.is_set() and self._is_current():
+            now = time.monotonic()
+            speed = self.scene_speeds.get('stars', 1)
+            dur = max(0.4, self.tap.beat_seconds * self.SPEED_STARS[speed])
+            want = max(1, int(round(len(units) * STAR_FRACTION))) if units else 0
+            idle = [u for u in range(len(units)) if u not in stars]
+            while len(stars) < want and idle:
+                u = idle.pop(random.randrange(len(idle)))
+                stars[u] = (now, dur * random.uniform(0.8, 1.3), random.uniform(-1.0, 1.0))
+            h, sat = self._hold_hue(t0, cycle_s=30.0)
+            spread = 0.04 + 0.25 * self.drift_amount
+            for u, (ts, d, ofs) in list(stars.items()):
+                f = (now - ts) / d
+                sl = units[u][0]
+                if f >= 1.0:
+                    del stars[u]
+                    for s_ in sl:
+                        self._set_slot(s_, 0, 0, 0)
+                    continue
+                col = self._hue_rgb(h + ofs * spread, sat, STAR_PEAK * math.sin(math.pi * f))
+                for s_ in sl:
+                    self._set_slot(s_, *col)
+            self._tls.stop.wait(self._frame_wait_dt())
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 
