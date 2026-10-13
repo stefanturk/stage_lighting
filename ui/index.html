@@ -372,16 +372,16 @@
     /* switched off (or painted black): a dark stub with a faint rim so it still shows the aim */
     .head-beam.dark { box-shadow: 0 0 0 1px rgba(255,255,255,0.35); }
     /* The "horse racing" ring: 12 LEDs round the head running their own built-in chase. We can
-       only switch it on, not pick its colours, so it is drawn as a rainbow rim going round. */
-    .head-ring { position: absolute; left: 50%; top: 50%; height: calc(100% + 10px); aspect-ratio: 1;
-                 transform: translate(-50%, -50%); border-radius: 50%; pointer-events: none;
+       only switch it on, not pick its colours, so it is drawn as a still rainbow rim. */
+    .head-ring { position: absolute; inset: -5px; border-radius: 50%; pointer-events: none;
                  z-index: 0; display: none;
                  background: conic-gradient(red, orange, yellow, lime, cyan, blue, magenta, red);
-                 -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 3px));
-                 mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 3px));
-                 animation: head-ring-spin 1.2s linear infinite; }
+                 /* cut the middle out: an even 3px rim that follows the dot's own oval */
+                 padding: 3px; box-sizing: border-box;
+                 -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+                 -webkit-mask-composite: xor;
+                 mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
     .head-ring.on { display: block; }
-    @keyframes head-ring-spin { to { transform: translate(-50%, -50%) rotate(360deg); } }
     /* the beam reaches past the dot: keep it above the neighbouring dots */
     .light.head-dot { z-index: 3; }
     #laser-btn { touch-action: none; user-select: none; -webkit-user-select: none; }
