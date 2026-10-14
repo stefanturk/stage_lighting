@@ -403,9 +403,6 @@
     .pt-pad .pt-hint { position: absolute; inset: 0; display: flex; align-items: center;
                        justify-content: center; text-align: center; color: #666; font-size: 13px;
                        padding: 20px; pointer-events: none; }
-    .pt-nudge { display: grid; grid-template-columns: repeat(3, 52px); gap: 6px; }
-    .pt-nudge button { height: 52px; background: #111; color: #ccc; border: 1px solid #2a2a2a;
-                       border-radius: 8px; font-size: 18px; }
     .pt-readout { color: #888; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
     #pt-edit.on { background: #3a2a10; color: #fc6; border-color: #a73 !important; }
     #laser-btn.hidden, .auto-laser-block.hidden, .device-dmx-hint.hidden { display: none; }
@@ -2926,13 +2923,6 @@
       <div class="pt-aim">
         <div class="pt-pad off" id="pt-pad"><div class="pt-hint" id="pt-hint">Tap Edit to aim a head</div></div>
         <div>
-          <div class="pt-nudge">
-            <span></span><button onclick="pointNudge(0, -1)" aria-label="up">&#9650;</button><span></span>
-            <button onclick="pointNudge(-1, 0)" aria-label="left">&#9664;</button>
-            <span></span>
-            <button onclick="pointNudge(1, 0)" aria-label="right">&#9654;</button>
-            <span></span><button onclick="pointNudge(0, 1)" aria-label="down">&#9660;</button><span></span>
-          </div>
           <div class="pt-readout" id="pt-readout"></div>
         </div>
       </div>
@@ -6468,12 +6458,6 @@
     _renderPointing();
     _ptSendMode();
   }
-  function pointNudge(dx, dy) {
-    if (!_ptEdit || _ptHead == null) return;
-    const [p, t] = _ptAngle(_ptSpot, _ptHead);
-    _ptSet(_ptHead, p + dx, t + dy, true);
-    _ptFlush(_ptHead);
-  }
   function pointUndo() {
     const u = _ptUndo.pop();
     if (!u) return;
@@ -6552,7 +6536,8 @@
     pad.addEventListener('pointermove', (e) => {
       if (!drag) return;
       const r = pad.getBoundingClientRect();
-      const pan = drag.base[0] + (e.clientX - drag.x) / r.width * PT_PAD_PAN;
+      // drag right = pan down (left/right were swapped on the rig, 2026-10-14)
+      const pan = drag.base[0] - (e.clientX - drag.x) / r.width * PT_PAD_PAN;
       const tilt = drag.base[1] + (e.clientY - drag.y) / r.height * PT_PAD_TILT;
       _ptSet(drag.head, pan, tilt, false);
       const now = Date.now();
