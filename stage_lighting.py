@@ -5687,9 +5687,13 @@ class HeadMotion:
     RING_COLOUR = {"red": 130, "green": 120, "blue": 140, "yellow": 150,
                    "cyan": 70, "magenta": 80, "white": RING_WHITE}
     # The ring keeps a colour for a whole turn before it may switch ("only switches to another
-    # colour after making a complete rotation"). Seconds a turn takes at spin speed v, a GUESS
-    # until timed on the head: RING_TURN_S * 30 / v.
-    RING_TURN_S = 2.0
+    # colour after making a complete rotation"). Timed by the user on the growing green ring,
+    # 4 turns each (2026-10-14): ch12 30 -> 3.55 s a turn, 70 looked the same, 200 -> 1.15 s.
+    # So the dial is flat up to RING_FLAT_SPEED, then turns/s rise in a line through the 200
+    # point (255 is a guess off that line, ~0.9 s). See _ring_turn_s.
+    RING_TURN_S = 3.55
+    RING_FLAT_SPEED = 70
+    RING_TURN_FAST = (200, 1.15)
     # Spin speed follows the scene: RING_SPEED_BASE x pace x tempo/120 x (0.5 + 0.8 x how lit
     # the head is), within RING_SPEED_RANGE, eased over RING_SPEED_EASE_S.
     RING_SPEED_BASE = 30.0
@@ -6260,6 +6264,13 @@ class HeadMotion:
             return "blue"
         return "magenta"
 
+    def _ring_turn_s(self, speed):
+        """Seconds one ring turn takes at ch12 `speed` (timed on the head, see RING_TURN_S)."""
+        slow, flat = 1.0 / self.RING_TURN_S, self.RING_FLAT_SPEED
+        v1, t1 = self.RING_TURN_FAST
+        rate = slow + max(0.0, speed - flat) * (1.0 / t1 - slow) / (v1 - flat)
+        return 1.0 / rate
+
     def _ring_pattern(self, name, start, dmx, now, speed):
         """ch11 for every head's ring: the scene's fixed pattern, or the colour the scene paints
         the lead head `start` (white for bright white), held for a whole turn before it may
@@ -6276,7 +6287,7 @@ class HeadMotion:
                 return cur[0] if cur else self.RING_COLOUR["green"]
             want = self.RING_COLOUR[hue]
         cur = self._ring
-        turn_s = self.RING_TURN_S * 30.0 / max(10.0, speed)
+        turn_s = self._ring_turn_s(speed)
         if cur is None or (cur[0] != want and now - cur[1] >= turn_s):
             self._ring = cur = (want, now)
         return cur[0]
