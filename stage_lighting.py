@@ -5637,8 +5637,9 @@ class HeadMotion:
                           pace="calm"),
         # Dynamic
         "all": _HOME,
-        # Dim: the heads stay dark (role "dark"); the slow loop just keeps them moving.
-        "pulse": dict(block="orbit", team="together", beats=32, az=0, pan=30, lean=60, nod=6),
+        # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
+        # how off does", 2026-10-14).
+        "pulse": _HOME,
         "strobe": dict(block="drift", team="random", beats=2, pan=(0, 150), lean=(60, 20)),
         "off": _HOME,
     }
