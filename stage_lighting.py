@@ -5563,7 +5563,9 @@ class HeadMotion:
         # Dark
         "ocean": dict(block="orbit", team="ripple", lag=0.12, beats=24, az=0, pan=45, lean=35,
                       nod=10),
-        "sparkle": dict(block="drift", team="mirror", beats=4, pan=(0, 110), lean=(32, 10)),
+        # Sparkle: lasers only, high, each head swaying gently its own way (2026-10-14).
+        "sparkle": dict(block="drift", team="random", beats=8, pan=(0, 70), lean=(30, 8),
+                        pace="calm"),
         # Chase: lit for the whole slow turn, ends included (2026-10-13).
         "chase": dict(block="spin", kind="reset", team="mirror", beats=12, pan=MAX_PAN_DEG,
                       lean=(70, 70)),
@@ -5628,7 +5630,8 @@ class HeadMotion:
     #   laser      beam + green laser; leans high (20-40) so the dots land above people
     #   ring       beam + ring; faces the audience
     #   ring_only  the ring alone, beam dark, toward the audience
-    HEAD_ROLE = {"ocean": "laser", "sparkle": "laser", "heartbeat": "laser", "stars": "laser",
+    #   laser_ring lasers + ring, beam dark (Sparkle: "only lasers and maybe ring light on")
+    HEAD_ROLE = {"ocean": "laser", "sparkle": "laser_ring", "heartbeat": "laser", "stars": "laser",
                  "aurora": "ring_only", "pulse": "ring_only",
                  "rainbow": "ring", "disco": "ring", "wave": "ring", "siren": "ring",
                  "audience": "ring", "stage": "ring"}
@@ -5662,7 +5665,7 @@ class HeadMotion:
     ROLLOUT_FWD = (30.0, 70.0)
     NO_X = {"strobe", "off", "hollywood"}
     # Sparkle: the beam flicks on and off at random. Faded over BEAM_FADE_S; BEAM_FADE per scene.
-    BEAM_TWINKLE = {"sparkle": 0.6}
+    BEAM_TWINKLE = {}
     BEAM_FADE_S = 0.3
     BEAM_FADE = {"disco": 0.04}
     # Disco: the beam dips nearly to black between hits and jumps up on each one.
@@ -5683,6 +5686,9 @@ class HeadMotion:
     # A ring scene's ring follows the colour the scene paints that head; RING_FIXED scenes
     # keep one pattern, and a bright white beam always gets the white spin.
     RING_FIXED = {"rainbow": 40, "siren": 180}
+    # RING_CYCLE scenes step through these patterns, one whole turn each (the slow colour
+    # change the user picked by eye, 2026-10-14).
+    RING_CYCLE = {"sparkle": (120, 130, 140, 150)}
     RING_WHITE = 10
     RING_COLOUR = {"red": 130, "green": 120, "blue": 140, "yellow": 150,
                    "cyan": 70, "magenta": 80, "white": RING_WHITE}
@@ -5715,9 +5721,9 @@ class HeadMotion:
     #   recolor   a flash each time the scene gives that head a new colour (Disco)
     # A step is SPEED_BEATS / LASER_STEP_DIV beats, so the speed knob scales it like the scenes.
     # Only HEAD_ROLE "laser" scenes play one (2026-10-13).
-    LASER_PATTERNS = {"ocean": "pingpong", "stars": "follow", "sparkle": "twinkle",
+    LASER_PATTERNS = {"ocean": "pingpong", "stars": "follow", "sparkle": "solid",
                       "heartbeat": "blip"}
-    LASER_TWINKLE_ON = {"sparkle": 0.5}
+    LASER_TWINKLE_ON = {}
     LASER_BLIP = {"heartbeat": 0.3}
     LASER_BLIP_DEFAULT = 0.15
     LASER_STEP_DIV = 2.0
@@ -5984,7 +5990,7 @@ class HeadMotion:
         {start: +1/-1}; None reads the live DMX output. The scene's LASER_PATTERNS entry plays
         the laser, Auto Laser adds its own pattern now and then in AUTO_LASER_SCENES, Off is
         always dark, and a held button wins over everything: both solid on."""
-        ring = self.HEAD_ROLE.get(name) in ("ring", "ring_only")
+        ring = self.HEAD_ROLE.get(name) in ("ring", "ring_only", "laser_ring")
         if sides is None:
             dmx = _DMX[0]
             sides = self._sides(dmx) if dmx is not None else {}
@@ -6286,6 +6292,13 @@ class HeadMotion:
         change."""
         if name in self.RING_FIXED:
             return self.RING_FIXED[name]
+        if name in self.RING_CYCLE:
+            seq, cur = self.RING_CYCLE[name], self._ring
+            if cur is None or cur[0] not in seq:
+                self._ring = cur = (seq[0], now)
+            elif now - cur[1] >= self._ring_turn_s(speed):
+                self._ring = cur = (seq[(seq.index(cur[0]) + 1) % len(seq)], now)
+            return cur[0]
         if self.HEAD_FULL.get(name) == "white" or name in self.WHITE_LED:
             want = self.RING_WHITE
         else:
@@ -6417,8 +6430,8 @@ class HeadMotion:
             if g < 1.0 and start in self.glide_from:
                 p0, t0 = self.glide_from[start]
                 pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
-            if role == "ring_only":
-                want = 0.0                  # the ring alone: beam dark
+            if role in ("ring_only", "laser_ring"):
+                want = 0.0                  # the ring (and lasers) alone: beam dark
             if dmx.head_full or repaint:    # full brightness even if the scene is dim
                 dmx.set_rgb(start, *self._rgb(start))
             ro = self._rollout_pose(start, side, now)
