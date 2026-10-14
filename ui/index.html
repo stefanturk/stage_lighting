@@ -385,6 +385,29 @@
     /* the beam reaches past the dot: keep it above the neighbouring dots */
     .light.head-dot { z-index: 3; }
     #laser-btn { touch-action: none; user-select: none; -webkit-user-select: none; }
+    /* Pointing page (Admin > Pointing): spots, heads, and a trackpad that aims one head. */
+    .pt-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 12px; }
+    .pt-row button { flex: 1 1 90px; min-height: 44px; background: #111; color: #aaa;
+                     border: 1px solid #2a2a2a; border-radius: 8px; font-weight: 700; font-size: 13px; }
+    .pt-row button.on { background: #262626; color: #fff; border-color: #ddd; }
+    .pt-row button.saved::after { content: " \2022"; color: #8c8; }
+    .pt-label { color: #777; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
+    .pt-aim { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+    .pt-pad { position: relative; width: min(340px, 80vw); aspect-ratio: 1; background: #141414;
+              border: 1px solid #333; border-radius: 12px; touch-action: none; user-select: none;
+              -webkit-user-select: none;
+              background-image: linear-gradient(#222 1px, transparent 1px),
+                                linear-gradient(90deg, #222 1px, transparent 1px);
+              background-size: 25% 25%; }
+    .pt-pad.off { opacity: 0.35; }
+    .pt-pad .pt-hint { position: absolute; inset: 0; display: flex; align-items: center;
+                       justify-content: center; text-align: center; color: #666; font-size: 13px;
+                       padding: 20px; pointer-events: none; }
+    .pt-nudge { display: grid; grid-template-columns: repeat(3, 52px); gap: 6px; }
+    .pt-nudge button { height: 52px; background: #111; color: #ccc; border: 1px solid #2a2a2a;
+                       border-radius: 8px; font-size: 18px; }
+    .pt-readout { color: #888; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+    #pt-edit.on { background: #3a2a10; color: #fc6; border-color: #a73 !important; }
     #laser-btn.hidden, .auto-laser-block.hidden, .device-dmx-hint.hidden { display: none; }
     #tap-btn.auto-locked {
       opacity: 0.6;
@@ -2552,6 +2575,16 @@
         </label>
         <div class="pulse-label">auto laser</div>
       </div>
+      <!-- Disco Ball (2026-10-14): every moving head throws bright white onto the ball (its
+           spot is set in Admin > Pointing), ring and lasers hard off. The bulbs keep playing. -->
+      <div class="pulse-block auto-laser-block hidden" id="disco-block"
+           title="Moving heads: bright white onto the disco ball, nothing else. Aim it in Admin > Pointing">
+        <label class="pulse-toggle">
+          <input type="checkbox" id="disco-toggle" onchange="setDisco(this.checked)">
+          <span class="pulse-slider"></span>
+        </label>
+        <div class="pulse-label">disco ball</div>
+      </div>
       <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
         <label class="pulse-toggle">
           <input type="checkbox" id="pulse-toggle" onchange="setPulseEnabled(this.checked)">
@@ -2659,6 +2692,8 @@
       <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which scenes show on the board (up to 4 a row). Dark/Normal/Crazy favorites are also what Auto Scene picks from">Favorites</button>
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
               title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
+      <button class="map-btn" id="pointing-btn" onclick="openPointing()"
+              title="Aim the moving heads at real places: audience, stage, each singer, the disco ball">Pointing</button>
     </div>
 
     <button class="admin-cancel" onclick="closeAdmin()">Cancel</button>
@@ -2871,6 +2906,41 @@
         <button id="audio-tab-bpm" class="audio-tab" onclick="setAudioTab('bpm')">BPM Detect</button>
         <button class="device-filter-cancel" onclick="closeAudioPanel()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeAudioPanel)">Exit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pointing (2026-10-14): where the moving heads aim. Each spot keeps an angle PER HEAD
+       (one disco ball sits at a different angle from each head). Tap a spot: every head goes
+       there in bright white while the bulbs keep playing. Edit: the other heads dim, one stays
+       lit, and the pad moves it live. Every move is saved by itself; Undo steps back. Mic 1-4
+       are the mic lights' spots: a head on a mic (Audio > Mic Light) points at its own spot for
+       that mic when the singer sings. -->
+  <div id="pointing-modal" class="device-filter-modal page-modal hidden">
+    <div class="device-filter-inner wide-panel page-inner">
+      <h3>Pointing</h3>
+      <div class="pt-label">Spot</div>
+      <div class="pt-row" id="pt-spots"></div>
+      <div class="pt-label">Head</div>
+      <div class="pt-row" id="pt-heads"></div>
+      <div class="pt-aim">
+        <div class="pt-pad off" id="pt-pad"><div class="pt-hint" id="pt-hint">Tap Edit to aim a head</div></div>
+        <div>
+          <div class="pt-nudge">
+            <span></span><button onclick="pointNudge(0, -1)" aria-label="up">&#9650;</button><span></span>
+            <button onclick="pointNudge(-1, 0)" aria-label="left">&#9664;</button>
+            <span></span>
+            <button onclick="pointNudge(1, 0)" aria-label="right">&#9654;</button>
+            <span></span><button onclick="pointNudge(0, 1)" aria-label="down">&#9660;</button><span></span>
+          </div>
+          <div class="pt-readout" id="pt-readout"></div>
+        </div>
+      </div>
+      <div class="device-filter-actions page-actions">
+        <button id="pt-edit" class="audio-tab" onclick="togglePointEdit()">Edit</button>
+        <button class="audio-tab" onclick="pointUndo()">Undo</button>
+        <button class="device-filter-cancel" onclick="closePointing()">Cancel</button>
+        <button class="device-filter-cancel" onclick="exitAdmin(closePointing)">Exit</button>
       </div>
     </div>
   </div>
@@ -4159,8 +4229,15 @@
       document.getElementById('pulse-rate-block')?.classList.toggle('disabled', !pulseEnabled);
       _updateBeatLightColor();
     }
+    if (data.head_point) {
+      headPoint = data.head_point;
+      const dt = document.getElementById('disco-toggle');
+      if (dt && Date.now() > _discoHoldUntil) dt.checked = !!headPoint.disco;
+      if (_ptOpen) _renderPointing();
+    }
     if (data.heads !== undefined) {
       const has = data.heads > 0;
+      document.getElementById('disco-block')?.classList.toggle('hidden', !has);
       document.getElementById('laser-btn')?.classList.toggle('hidden', !has);
       document.getElementById('auto-laser-block')?.classList.toggle('hidden', !has);
       document.getElementById('laser-btn')?.classList.toggle('on', !!data.laser_on);
@@ -6319,6 +6396,179 @@
     _micSel = null;
     document.getElementById('audio-modal').classList.add('hidden');
   }
+
+  // ── Pointing (Admin > Pointing) and the DISCO button ─────────────────────
+  // The server keeps the spots (head_spots); /state's head_point carries every head's angle on
+  // every spot, saved or not. Angles are the head's own pan/tilt in degrees.
+  let headPoint = null, _discoHoldUntil = 0;
+  let _ptOpen = false, _ptSpot = 'disco', _ptHead = null, _ptEdit = false;
+  let _ptUndo = [], _ptLocal = {}, _ptAlive = null;
+  const PT_SPOTS = [['disco', 'Disco Ball'], ['audience', 'Audience'], ['stage', 'Stage'],
+                    ['background', 'Background'], ['mic1', 'Mic 1'], ['mic2', 'Mic 2'],
+                    ['mic3', 'Mic 3'], ['mic4', 'Mic 4']];
+  const PT_PAD_PAN = 120, PT_PAD_TILT = 90;      // degrees across the whole pad
+  const _postHeads = (body) => fetch('/heads', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }).then(r => r.json()).then(j => { if (j && j.point) { headPoint = j.point; if (_ptOpen) _renderPointing(); } })
+    .catch(() => {});
+
+  function setDisco(on) {
+    _discoHoldUntil = Date.now() + 1500;          // a poll already in flight must not undo the tap
+    _postHeads({ disco: on });
+  }
+
+  function _ptHeads() {
+    const sp = headPoint && headPoint.spots && headPoint.spots.disco;
+    return sp ? Object.keys(sp).map(Number).sort((a, b) => a - b) : [];
+  }
+  function _ptAngle(spot, head) {
+    const loc = _ptLocal[spot] && _ptLocal[spot][head];
+    if (loc) return loc;
+    const v = headPoint && headPoint.spots[spot] && headPoint.spots[spot][head];
+    return v ? [v[0], v[1]] : [0, 0];
+  }
+  function _ptSendMode() {
+    _postHeads({ point: { spot: _ptSpot, edit: _ptEdit ? _ptHead : null } });
+  }
+  function _ptSet(head, pan, tilt, undoable) {
+    if (undoable) _ptUndo.push({ spot: _ptSpot, head, prev: _ptAngle(_ptSpot, head) });
+    pan = Math.max(-220, Math.min(220, pan));
+    tilt = Math.max(-90, Math.min(90, tilt));
+    (_ptLocal[_ptSpot] = _ptLocal[_ptSpot] || {})[head] = [pan, tilt];
+    _renderPointing();
+  }
+  function _ptFlush(head) {
+    const [pan, tilt] = _ptAngle(_ptSpot, head);
+    _postHeads({ point_set: { spot: _ptSpot, head, pan, tilt } });
+  }
+
+  function openPointing() {
+    _ptOpen = true;
+    _ptEdit = false;
+    _ptUndo = [];
+    _ptLocal = {};
+    document.getElementById('pointing-modal').classList.remove('hidden');
+    _renderPointing();
+    _ptSendMode();
+    clearInterval(_ptAlive);
+    _ptAlive = setInterval(_ptSendMode, 3000);     // keepalive: the server lets go after 10 s
+  }
+  function closePointing() {
+    _ptOpen = false;
+    clearInterval(_ptAlive);
+    _ptAlive = null;
+    _postHeads({ point: { spot: null } });
+    document.getElementById('pointing-modal').classList.add('hidden');
+  }
+  function pickPointSpot(spot) { _ptSpot = spot; _renderPointing(); _ptSendMode(); }
+  function pickPointHead(head) { _ptHead = head; _renderPointing(); _ptSendMode(); }
+  function togglePointEdit() {
+    _ptEdit = !_ptEdit;
+    if (_ptEdit && _ptHead == null) _ptHead = _ptHeads()[0] ?? null;
+    _renderPointing();
+    _ptSendMode();
+  }
+  function pointNudge(dx, dy) {
+    if (!_ptEdit || _ptHead == null) return;
+    const [p, t] = _ptAngle(_ptSpot, _ptHead);
+    _ptSet(_ptHead, p + dx, t + dy, true);
+    _ptFlush(_ptHead);
+  }
+  function pointUndo() {
+    const u = _ptUndo.pop();
+    if (!u) return;
+    (_ptLocal[u.spot] = _ptLocal[u.spot] || {})[u.head] = u.prev;
+    _postHeads({ point_set: { spot: u.spot, head: u.head, pan: u.prev[0], tilt: u.prev[1] } });
+    _renderPointing();
+  }
+
+  function _micSpotLabel(i) {
+    const sl = micSlots[i];
+    return sl && sl.channel != null ? `Mic ${i + 1} · Ch ${sl.channel}` : `Mic ${i + 1}`;
+  }
+  function _renderPointing() {
+    const saved = (headPoint && headPoint.saved) || {};
+    const spots = document.getElementById('pt-spots');
+    const sk = PT_SPOTS.map(([k]) => k + (_ptSpot === k ? '*' : '') + ((saved[k] || []).length ? '+' : '')).join();
+    if (spots.dataset.k !== sk) {
+      spots.dataset.k = sk;
+      spots.innerHTML = '';
+      PT_SPOTS.forEach(([k, label], i) => {
+        const b = document.createElement('button');
+        b.textContent = k.startsWith('mic') ? _micSpotLabel(+k.slice(3) - 1) : label;
+        b.classList.toggle('on', _ptSpot === k);
+        b.classList.toggle('saved', (saved[k] || []).length > 0);
+        b.onclick = () => pickPointSpot(k);
+        spots.appendChild(b);
+      });
+    }
+    const heads = _ptHeads();
+    if (_ptHead != null && !heads.includes(_ptHead)) _ptHead = null;
+    const hb = document.getElementById('pt-heads');
+    const hk = heads.join() + '|' + _ptHead + '|' + (saved[_ptSpot] || []).join();
+    if (hb.dataset.k !== hk) {
+      hb.dataset.k = hk;
+      hb.innerHTML = '';
+      heads.forEach((h, i) => {
+        const b = document.createElement('button');
+        b.textContent = `Head ${i + 1}`;
+        b.title = `DMX address ${h}`;
+        b.classList.toggle('on', _ptHead === h);
+        b.classList.toggle('saved', (saved[_ptSpot] || []).includes(String(h)));
+        b.onclick = () => pickPointHead(h);
+        hb.appendChild(b);
+      });
+      if (!heads.length) hb.textContent = 'No moving heads set up (Devices).';
+    }
+    document.getElementById('pt-edit').classList.toggle('on', _ptEdit);
+    const live = _ptEdit && _ptHead != null;
+    document.getElementById('pt-pad').classList.toggle('off', !live);
+    document.getElementById('pt-hint').textContent = live
+      ? 'Drag to aim. Left/right turns, up/down raises and lowers.'
+      : 'Tap Edit to aim a head';
+    const ro = document.getElementById('pt-readout');
+    if (live) {
+      const [p, t] = _ptAngle(_ptSpot, _ptHead);
+      ro.textContent = `Head ${heads.indexOf(_ptHead) + 1}: turn ${Math.round(p)}°, lean ${Math.round(t)}°`;
+    } else {
+      ro.textContent = 'All heads show this spot. Saved spots have a green dot.';
+    }
+  }
+
+  // The pad works like a laptop trackpad: drag and the head follows by the same amount, lift
+  // and it stays. Sends at most 20 a second; the last position always goes on release.
+  (function wirePointPad() {
+    const pad = document.getElementById('pt-pad');
+    if (!pad) return;
+    let drag = null, lastSend = 0, pending = null;
+    pad.addEventListener('pointerdown', (e) => {
+      if (!_ptEdit || _ptHead == null) return;
+      e.preventDefault();
+      try { pad.setPointerCapture(e.pointerId); } catch (_) {}
+      const base = _ptAngle(_ptSpot, _ptHead);
+      _ptUndo.push({ spot: _ptSpot, head: _ptHead, prev: base });
+      drag = { x: e.clientX, y: e.clientY, base, head: _ptHead };
+    });
+    pad.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const r = pad.getBoundingClientRect();
+      const pan = drag.base[0] + (e.clientX - drag.x) / r.width * PT_PAD_PAN;
+      const tilt = drag.base[1] + (e.clientY - drag.y) / r.height * PT_PAD_TILT;
+      _ptSet(drag.head, pan, tilt, false);
+      const now = Date.now();
+      if (now - lastSend >= 50) { lastSend = now; _ptFlush(drag.head); }
+      else { clearTimeout(pending); pending = setTimeout(() => _ptFlush(drag ? drag.head : _ptHead), 60); }
+    });
+    const up = () => {
+      if (!drag) return;
+      clearTimeout(pending);
+      _ptFlush(drag.head);
+      drag = null;
+    };
+    pad.addEventListener('pointerup', up);
+    pad.addEventListener('pointercancel', up);
+    pad.addEventListener('lostpointercapture', up);
+  })();
 
   // ── Mic Lights, inside the Inputs panel ──────────────────────────────────
   function _micSlotForChannel(ch) {
