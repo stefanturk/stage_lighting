@@ -189,8 +189,10 @@ def main():
         check("they move", len({tuple(t[0]) for t in trace}) > 20,
               "%d positions" % len({tuple(t[0]) for t in trace}))
         check("no jumps (a glide, not a snap)", step <= 8, "biggest step %d" % step)
-        # mirror = the right head's pan reflected; both lean the same way
-        check("mirror-image", all(abs(t[0][0] + t[1][0] - 256) <= 1
+        # mirror = the right head's pan reflected about the real audience (aim_offset_deg
+        # clockwise of pan 0); both lean the same way
+        mid = 128 + dmx.head["pan_sign"] * dmx.head["aim_offset_deg"] / 450.0 * 255.0
+        check("mirror-image", all(abs(t[0][0] + t[1][0] - 2 * mid) <= 1.5
                                   and abs(t[0][1] - t[1][1]) <= 1 for t in trace[-10:]),
               trace[-1])
         check("low: leaning well over toward the audience",

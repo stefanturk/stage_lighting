@@ -4989,7 +4989,7 @@ class DmxOutput:
                      "ring": 11, "laser": 10, "fixed": {"5": 0, "12": 0, "13": 0},
                      "motor_speed": 0, "ring_on": 128, "laser_on": 255,
                      "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180,
-                     "pan_sign": 1, "tilt_sign": 1}
+                     "pan_sign": 1, "tilt_sign": 1, "aim_offset_deg": 45.0}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -5586,7 +5586,7 @@ class HeadMotion:
         "stars": dict(block="drift", team="random", beats=6, pan=(0, 90), lean=(30, 10)),
         # Hollywood: searchlights in the sky, sweeping down lower now and then. Slow even
         # though it's a Hold scene.
-        "hollywood": dict(block="drift", team="random", beats=8, pan=(0, 180), lean=(30, 20),
+        "hollywood": dict(block="drift", team="random", beats=8, pan=(0, 170), lean=(30, 20),
                           pace="calm"),
         # Dynamic
         "all": _HOME,
@@ -5738,6 +5738,7 @@ class HeadMotion:
         self._follow = {}           # head start -> eased lean toward Split's wipe front
         self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.beam = {}              # head start -> 0..1 the beam's dimmer, as last written
+        self._aim = 0.0             # aim_offset_deg this tick: the real audience vs scene pan 0
         self._beam_tw = {}          # head start -> (on, monotonic time to re-roll) for Sparkle
         self.laser_held_t = None     # the green laser button: monotonic time it went down
         self.auto_laser = False
@@ -5901,8 +5902,8 @@ class HeadMotion:
         if u >= a + h + b + e:
             self._rollout = None
             return None
-        x = (self.ROLLOUT_X[0] * side, self.ROLLOUT_X[1])
-        fwd = (self.ROLLOUT_FWD[0] * side, self.ROLLOUT_FWD[1])
+        x = (self.ROLLOUT_X[0] * side + self._aim, self.ROLLOUT_X[1])
+        fwd = (self.ROLLOUT_FWD[0] * side + self._aim, self.ROLLOUT_FWD[1])
         p0 = ro[2].get(start, (0.0, 0.0))
 
         def mix(p, q, f):
@@ -6334,12 +6335,27 @@ class HeadMotion:
         else:
             repaint = False
         dark_moves = block in ("spin", "stroke", "hop") and spec.get("kind") != "pendulum"
+        # The real audience is aim_offset_deg clockwise of the scene's pan 0 (user, 2026-10-14:
+        # "forward is actually 45 degrees to the right"). Every pose is turned by it, in the
+        # head's own frame, so glides and the rollout start where the head really is. A full
+        # reset lap is left alone: it looks the same turned, and the turn would only push it
+        # into the travel stop.
+        self._aim = float(dmx.head.get("aim_offset_deg", 0.0) or 0.0)
+        aim = self._aim
+        if block == "spin" and spec.get("kind") == "reset" or spec is self._HOME:
+            aim = 0.0                   # (and home: straight up, parked square)
         tempo = 60.0 / beat_s / 120.0
         tints = {}
         h = dmx.head
         levels = {}
         for start, (k, n, side, d) in team.items():
             pan, tilt, want = self._scene_pose(start, k, n, side, d, now, beat_s, eng)
+            pan += aim
+            if "az" in spec and block in ("orbit", "swing"):
+                # a zone centre turned past the back (Background: 180 + 45) is the same
+                # direction the other way round, inside the travel
+                c = spec["az"] * self._sign_lag(spec, k, n, side, d)[0] + aim
+                pan += -360.0 if c > 180.0 else 360.0 if c < -180.0 else 0.0
             if name == "siren":
                 tints[start] = self.SIREN_TINTS[(k + self._lap) % 2]
             if name in self.BEAM_TWINKLE:
@@ -6360,7 +6376,7 @@ class HeadMotion:
             fw = self._ease(self._frenzy_w)
             if fw > 0.0:
                 fp, ft = self.path("frenzy", self._frenzy_ph)
-                pan, tilt = pan + (fp * side - pan) * fw, tilt + (ft - tilt) * fw
+                pan, tilt = pan + (fp * side + self._aim - pan) * fw, tilt + (ft - tilt) * fw
                 want = max(want, fw)
             hw = self._ease(self._hand_w.get(start, 0.0))
             pan, tilt = pan * (1.0 - hw), tilt * (1.0 - hw)     # held: glide straight up
@@ -26762,7 +26778,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Fourth/fifth: the beam's colour off the wire (black = off) and whether
                     # the "horse racing" ring is running (the map draws a spinning rainbow rim).
                     "head_pose": {str(engine.light_map.index("dmx:%d" % st)):
-                                  [round(pt[0]), round(pt[1]),
+                                  [round(pt[0] - engine.heads._aim), round(pt[1]),
                                    round(engine.heads.beam.get(st, 1.0), 2),
                                    *dmx_output().head_look(st)]
                                   for st, pt in list(engine.heads.pos.items())
