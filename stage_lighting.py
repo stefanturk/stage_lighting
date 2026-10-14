@@ -5038,6 +5038,10 @@ class DmxOutput:
         self.white_only = False
         self.head_hold = False
         self.head_tint = {}
+        # head start -> 0..255: that head shows the white LED alone at this level, whatever the
+        # scene paints (HeadMotion's pointing overrides: Disco Ball, a mic's spot, the Pointing
+        # page). Per head, which the global flags here can't say.
+        self.head_override = {}
         self.head_full = None       # "white" / "colour": a location scene's heads at full
         self._head_last = {}        # head start -> last non-black colour the scene painted
         self._head_lvl = {}         # head start -> 0..1 its RGBW level as last written
@@ -5245,7 +5249,10 @@ class DmxOutput:
             # scene's brightness, whatever the colour.
             # head_full (location scenes): full brightness whatever the scene's level -- the
             # white LED alone, or the scene's own colour scaled up to full.
-            if self.head_full == "white":
+            ov = self.head_override.get(start)
+            if ov is not None:
+                r, g, b, w = 0, 0, 0, int(ov)
+            elif self.head_full == "white":
                 r, g, b, w = 0, 0, 0, 255
             elif self.head_full == "colour":
                 r, g, b = self._head_last.get(start, (255, 255, 255)) if max(r, g, b) == 0 \
@@ -5809,6 +5816,21 @@ class HeadMotion:
         # patterns one whole turn each, back to back, at ring_speed_try (default 30).
         self.ring_cycle = None
         self._cycle_t0 = None
+        # Pointing (Admin -> Pointing, the DISCO button, mic lights): saved spots, per head, in
+        # the head's real frame (the pan/tilt it is sent, aim included) so what was aimed is
+        # what comes back. {spot: {"<start>": [pan, tilt]}}; settings key head_spots.
+        self.spots = {}
+        self.point_preview = None   # spot every head shows while the Pointing page is open
+        self.point_edit = None      # head start being aimed (the others dim white)
+        self.point_seen_t = 0.0     # the page's last keepalive
+        self.disco = False          # the DISCO button: every head on its Disco Ball spot
+        self._ov_w = {}             # head start -> 0..1 how far into its pointing override
+        self._ov_pos = {}           # head start -> (pan, tilt) the override is at (slewed)
+        self._ov_tgt = {}           # head start -> its last override target (to glide out from)
+        self._ov_now = set()        # heads overridden this tick (ring/laser hard off)
+        self._mic_on = {}           # mic slot -> monotonic time it went live
+        self._mic_slot = {}         # head start -> the mic slot whose spot it shows
+        self._spots_save_at = None  # monotonic time to write head_spots (debounced)
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
 
@@ -5975,6 +5997,119 @@ class HeadMotion:
             until = now + random.uniform(0.5, 2.0) * beat_s
             self._beam_tw[start] = (on, until)
         return 1.0 if on else 0.0
+
+    # ── Pointing ──────────────────────────────────────────────────────────────────────
+    SPOTS = ("audience", "background", "stage", "mic1", "mic2", "mic3", "mic4", "disco")
+    POINT_ALIVE_S = 10.0        # the Pointing page went quiet this long: heads back to the scene
+    POINT_DIM = 0.3             # the heads not being aimed: dim white (over DmxOutput.BEAM_CUT)
+    OV_IN_S, OV_OUT_S = 0.6, 1.5
+    OV_SLEW_DEG_S = 180.0       # how fast an override moves between spots (the lit speed cap)
+    SPOT_SAVE_S = 1.0           # write head_spots this long after the last change (SD card)
+
+    def spot(self, name, start, side=1):
+        """(pan, tilt) of head `start` on spot `name`, real frame: the saved angle, or where the
+        rig pointed before anything was saved (a mic: the Audience centre; Disco: straight up)."""
+        v = (self.spots.get(name) or {}).get(str(start))
+        if v:
+            return float(v[0]), float(v[1])
+        if name == "disco":
+            return self._aim, 0.0
+        spec = self.HEAD_MOVES.get(name if name in ("audience", "background", "stage")
+                                   else "audience")
+        sign = side if spec.get("team") == "mirror" else 1
+        c = spec["az"] * sign + self._aim
+        c += -360.0 if c > 180.0 else 360.0 if c < -180.0 else 0.0
+        return c, float(spec["lean"])
+
+    def set_spot(self, name, start, pan, tilt):
+        pan = max(-self.MAX_PAN_DEG, min(self.MAX_PAN_DEG, float(pan)))
+        tilt = max(-self.MAX_LEAN_DEG, min(self.MAX_LEAN_DEG, float(tilt)))
+        self.spots.setdefault(name, {})[str(int(start))] = [round(pan, 1), round(tilt, 1)]
+        self._spots_save_at = time.monotonic() + self.SPOT_SAVE_S
+        return pan, tilt
+
+    def point_state(self):
+        """For /state: every head's angle on every spot (saved or default), what is saved, and
+        what the Pointing page / DISCO button are doing."""
+        dmx = _DMX[0]
+        sides = self._sides(dmx) if dmx is not None and dmx.head_starts else {}
+        return {"spots": {n: {str(s): [round(a, 1) for a in self.spot(n, s, sd)]
+                              for s, sd in sides.items()} for n in self.SPOTS},
+                "saved": {n: sorted(v) for n, v in self.spots.items() if v},
+                "preview": self.point_preview, "edit": self.point_edit, "disco": self.disco}
+
+    def _pointing(self):
+        return (self.point_preview is not None
+                and time.monotonic() - self.point_seen_t < self.POINT_ALIVE_S)
+
+    def _mic_slots(self, eng, sides, now):
+        """Which mic's spot each mic-lit head shows: of the mics lighting it right now, the one
+        that started most recently; through the mic's hold, the one it showed last."""
+        held = set(getattr(eng, "_mic_held", ()) or ())
+        table = dict(getattr(eng, "_mic_lights", None) or {})
+        try:
+            env = list(eng.audio_tempo.mic_env)
+        except AttributeError:
+            env = []
+        rel = dict(getattr(eng, "_mic_release_at", None) or {})
+        for sl in range(len(env)):
+            if env[sl] > 0.0 or rel.get(sl, 0.0) > now:
+                self._mic_on.setdefault(sl, now)
+            else:
+                self._mic_on.pop(sl, None)
+        lm = list(getattr(eng, "light_map", None) or [])
+        for s in sides:
+            key = "dmx:%d" % s
+            dev = lm.index(key) if key in lm else None
+            if dev is None or dev not in held:
+                self._mic_slot.pop(s, None)
+                continue
+            live = [sl for sl in table.get(dev, ()) if sl in self._mic_on]
+            if live:
+                self._mic_slot[s] = max(live, key=lambda sl: self._mic_on[sl])
+
+    def _override(self, start, side, name):
+        """(target (pan, tilt), white 0..1) that takes this head over, or None: the Pointing
+        page, then the DISCO button, then a mic. Each one is the white LED alone, ring and
+        lasers hard off."""
+        if self._pointing():
+            lvl = 1.0 if self.point_edit in (None, start) else self.POINT_DIM
+            return self.spot(self.point_preview, start, side), lvl
+        if self.disco and name != "off":
+            return self.spot("disco", start, side), 1.0
+        sl = self._mic_slot.get(start)
+        if sl is not None:
+            return self.spot("mic%d" % (sl + 1), start, side), 1.0
+        return None
+
+    def _apply_override(self, dmx, start, side, name, pan, tilt, dt):
+        """Blend the head's scene pose toward its override; returns (pan, tilt, overridden)."""
+        ov = self._override(start, side, name)
+        w = self._approach(self._ov_w.get(start, 0.0), ov is not None, dt,
+                           self.OV_IN_S, self.OV_OUT_S)
+        self._ov_w[start] = w
+        white = int(round(255 * ov[1])) if ov is not None else None
+        if dmx.head_override.get(start) != white:      # (a rebuilt DmxOutput starts empty)
+            if white is None:
+                dmx.head_override.pop(start, None)
+            else:
+                dmx.head_override[start] = white
+            dmx.set_rgb(start, *self._rgb(start))       # repaint: the override is in set_rgb
+        if ov is not None:
+            self._ov_tgt[start] = ov[0]
+        if w <= 0.0:
+            self._ov_pos.pop(start, None)
+            return pan, tilt, False
+        tgt = self._ov_tgt[start]
+        cur = self._ov_pos.get(start, (pan, tilt))
+        if ov is not None and self._pointing() and self.point_edit == start:
+            cur = tgt                   # being aimed: follow the finger, no slew
+        else:
+            step = self.OV_SLEW_DEG_S * dt
+            cur = tuple(c + max(-step, min(step, t - c)) for c, t in zip(cur, tgt))
+        self._ov_pos[start] = cur
+        e = self._ease(w)
+        return pan + (cur[0] - pan) * e, tilt + (cur[1] - tilt) * e, ov is not None
 
     @property
     def laser_held(self):
@@ -6370,6 +6505,11 @@ class HeadMotion:
             self._hand_w[s] = self._approach(self._hand_w.get(s, 0.0), s in hand, dt,
                                              self.HAND_IN_S, self.HAND_OUT_S)
         role = self.HEAD_ROLE.get(name, "light")
+        self._mic_slots(eng, sides, now)
+        self._ov_now = set()
+        if self._spots_save_at is not None and now >= self._spots_save_at:
+            self._spots_save_at = None
+            save_settings_keys(head_spots={n: dict(v) for n, v in self.spots.items()})
         if not self.laser_held:
             if frenzy:                      # its lasers ping-pong, so no ring (never all three)
                 k = eng._beat_index(beat_s)
@@ -6448,6 +6588,10 @@ class HeadMotion:
             hw = self._ease(self._hand_w.get(start, 0.0))
             pan = self._aim + (pan - self._aim) * (1.0 - hw)    # held: glide straight up,
             tilt = tilt * (1.0 - hw)                            # square to the audience
+            pan, tilt, ovr = self._apply_override(dmx, start, team[start][2], name, pan, tilt, dt)
+            if ovr:
+                want = 1.0
+                self._ov_now.add(start)
             if self.pose_try is not None:       # pose audition: every head, scene frame
                 pan, tilt = self.pose_try[0] + self._aim, self.pose_try[1]
                 want = 1.0
@@ -6463,10 +6607,12 @@ class HeadMotion:
             # Dark and travelling: ring and laser off too, whatever the scene wants ("When
             # things are supposed to be dark and spinning, turn off the ring light (and lasers
             # even if they are supposed to be on)", 2026-10-13).
-            dark = dark_moves and b < 0.5 and start not in hand
+            dark = dark_moves and b < 0.5 and start not in hand and not ovr
             lv = self._laser_lv.get(start, 0.0)
             target = 1.0 if lasers[start] and not dark else 0.0
             fade = laser_fade if not dark else min(laser_fade, self.LASER_HELD_FADE_S)
+            if ovr:                     # pointing: lasers HARD off, whoever holds LASER
+                target, fade = 0.0, 0.0
             lv = target if fade <= 0.0 else (
                 min(target, lv + dt / fade) if target > lv else max(target, lv - dt / fade))
             self._laser_lv[start] = lv
@@ -6507,7 +6653,8 @@ class HeadMotion:
             elif self.ring_speed_try is not None:
                 ring_speed = self.ring_speed_try
             for start in team:
-                dmx.set_head(start, ring=ring_val)
+                # a pointing head's ring is hard off; the rest stay in sync
+                dmx.set_head(start, ring=0 if start in self._ov_now else ring_val)
                 dmx.set_ring_speed(start, ring_speed)
         dmx.head_tint = tints
         self.laser_starts = {s for s, lv in levels.items() if lv > 0.3}
@@ -26856,6 +27003,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "heads": (len(dmx_output().head_starts) if dmx_output().enabled else 0),
                     "auto_laser": engine.heads.auto_laser,
                     "laser_on": engine.heads.laser_on,
+                    "head_point": engine.heads.point_state(),
                     # Map positions of the heads lasering right now: the UI rings those dots green.
                     "laser_dots": [engine.light_map.index("dmx:%d" % st)
                                    for st in sorted(engine.heads.laser_starts)
@@ -27356,7 +27504,26 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if "pose_try" in body:                          # pose audition; null clears
                     v = body["pose_try"]
                     engine.heads.pose_try = None if v is None else (float(v[0]), float(v[1]))
+                hm = engine.heads
+                if "point" in body:
+                    # Pointing page: {"spot": s|null, "edit": start|null}; re-sent as its
+                    # keepalive. A spot of null leaves (the heads glide back to the scene).
+                    v = body["point"] or {}
+                    sp = v.get("spot")
+                    hm.point_preview = sp if sp in HeadMotion.SPOTS else None
+                    ed = v.get("edit")
+                    hm.point_edit = int(ed) if ed is not None and hm.point_preview else None
+                    hm.point_seen_t = time.monotonic()
+                if "point_set" in body:
+                    # {"spot", "head", "pan", "tilt"}: aim one head on one spot (saved ~1 s later)
+                    v = body["point_set"]
+                    if v.get("spot") in HeadMotion.SPOTS:
+                        hm.set_spot(v["spot"], int(v["head"]), v["pan"], v["tilt"])
+                        hm.point_seen_t = time.monotonic()
+                if "disco" in body:
+                    hm.disco = bool(body["disco"])
                 self._json({"auto_laser": engine.heads.auto_laser,
+                            "point": hm.point_state(),
                             "laser_held": engine.heads.laser_held,
                             "pose_try": engine.heads.pose_try,
                             "ring_cycle": engine.heads.ring_cycle,
@@ -28408,6 +28575,12 @@ def main():
         print("[audio-tempo] Restoring audio tempo mode (waiting for USB audio device)")
 
     engine.heads.auto_laser = bool(settings.get("auto_laser", settings.get("auto_stars", False)))
+    try:
+        engine.heads.spots = {str(n): {str(k): [float(a[0]), float(a[1])] for k, a in v.items()}
+                              for n, v in (settings.get("head_spots") or {}).items()
+                              if n in HeadMotion.SPOTS}
+    except (TypeError, ValueError, AttributeError, IndexError) as e:
+        print(f"[heads] Ignoring malformed head_spots: {e}")
     if bool(settings.get("pulse_enabled", False)):
         engine.start_pulse()
         print("[pulse] Restoring Beat Light mode")
