@@ -4984,11 +4984,13 @@ class DmxOutput:
     #   ring/laser  0 = off, ring_on/laser_on when the engine turns them on
     #   fixed      strobe 0 (never used: flashes are software), auto/sound mode 0, reset 0
     HEAD_MAX = 4
+    full_white = False          # heads show white as all four LEDs (see set_rgb); Hollywood
     HEAD_DEFAULTS = {"count": 0, "start": 10, "spacing": 20, "footprint": 13,
                      "pan": 1, "tilt": 2, "speed": 3, "dimmer": 4, "rgbw": [6, 7, 8, 9],
                      "ring": 11, "laser": 10, "fixed": {"5": 0, "12": 0, "13": 0},
                      "motor_speed": 0, "ring_on": 128, "laser_on": 255,
-                     "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180}
+                     "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180,
+                     "pan_sign": -1, "tilt_sign": -1}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -5177,9 +5179,14 @@ class DmxOutput:
         if (not self.heads_on) if start in self._head_set else (not self.pars_on):
             return                      # that type is switched off in Devices: stay dark
         if start in self._head_set:
-            # RGBW: the white LED takes the part all three share, so a pastel is brighter
-            # and a pure colour is untouched (white = 0).
+            # RGBW: the white LED takes the part all three share and red/green/blue keep only
+            # what's left, so asked-for white is the white LED alone and a pastel is white plus
+            # one tint (user, 2026-10-13: "if a user requests white, it will just go white
+            # without the 3 colors"). FULL WHITE -- all four LEDs at once, the head's brightest
+            # -- only while full_white is set (Hollywood).
             w = min(r, g, b)
+            if not DmxOutput.full_white:
+                r, g, b = r - w, g - w, b - w
             with self._lock:
                 for off, val in zip(self.head["rgbw"], (r, g, b, w)):
                     off = int(off)
@@ -5442,7 +5449,9 @@ class HeadMotion:
       pose    a fixed spot. aim / saber: Everywhere's lit zone / Lightsabers' lit side.
     Directions are degrees from home: pan 0 = toward the back of the map, +90 = right, 180 =
     the audience (map rows top to bottom); tilt = lean away from straight up (negative leans
-    the other way). That frame is a GUESS until the heads are calibrated on the speakers.
+    the other way). Checked on the first head 2026-10-13, base screen toward the audience and
+    cables at the back: raw pan 128 + tilt above 128 leans toward the screen and raw pan up
+    turns the lean the other way round, hence pan_sign = tilt_sign = -1 in HEAD_DEFAULTS.
 
     TEAM says how the heads relate, from their left-to-right order on the map:
       together   all the same.     mirror   right half is the left half reflected (pan negated);
@@ -6062,8 +6071,8 @@ class HeadMotion:
             b = min(want, b + step) if want > b else max(want, b - step)
             self.beam[start] = b
             dmx.set_head(start,
-                         pan=h["home_pan"] + pan / float(h["pan_deg"]) * 255.0,
-                         tilt=h["home_tilt"] + tilt / float(h["tilt_deg"]) * 255.0,
+                         pan=h["home_pan"] + h["pan_sign"] * pan / float(h["pan_deg"]) * 255.0,
+                         tilt=h["home_tilt"] + h["tilt_sign"] * tilt / float(h["tilt_deg"]) * 255.0,
                          ring=ring and (name not in self.RING_FOLLOW or kick_ring
                                         or (b > 0.5 and self._lit(start) >= self.LASER_FOLLOW_V)),
                          laser=lasers[start], dimmer=b)
@@ -23860,13 +23869,17 @@ class SceneEngine:
         for i, a in enumerate(self.light_map):
             if a and is_dmx(a) and dmx is not None and dmx.is_head(dmx_start(a)):
                 heads.update(self._dev_slot_list(i))
-        while not self._tls.stop.is_set() and self._is_current():
-            for s_ in range(self._n_slots()):
-                if s_ in heads:
-                    self._set_slot(s_, 255, 255, 255)
-                else:
-                    self._set_slot(s_, 0, 0, 0)
-            self._tls.stop.wait(0.5)
+        DmxOutput.full_white = True     # the heads' brightest: RGB and the white LED together
+        try:
+            while not self._tls.stop.is_set() and self._is_current():
+                for s_ in range(self._n_slots()):
+                    if s_ in heads:
+                        self._set_slot(s_, 255, 255, 255)
+                    else:
+                        self._set_slot(s_, 0, 0, 0)
+                self._tls.stop.wait(0.5)
+        finally:
+            DmxOutput.full_white = False
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 

@@ -167,7 +167,7 @@ def main():
         hi = eng.light_map.index("dmx:10")
         eng.real.set_light(hi, 255, 200, 40, force=True)
         c = list(dmx.buf[14:19])
-        check("colour lands as RGBW, white = the shared part", c[:4] == [255, 200, 40, 40], c)
+        check("colour lands as RGBW: white LED takes the shared part", c[:4] == [215, 160, 0, 40], c)
         dmx.set_head(10, pan=10, tilt=250, ring=True, laser=False)
         check("set_head writes position and the ring",
               list(dmx.buf[9:11]) == [10, 250] and dmx.buf[19] > 0 and dmx.buf[18] == 0,
