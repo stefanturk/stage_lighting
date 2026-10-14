@@ -5117,12 +5117,26 @@ class DmxOutput:
                 if val is not None:
                     self.buf[base + int(h[key]) - 1] = max(0, min(255, int(round(val))))
             for key, val in (("ring", ring), ("laser", laser)):
-                if val is not None:
-                    self.buf[base + int(h[key]) - 1] = int(h[key + "_on"]) if val else 0
+                if val is None:
+                    continue
+                if val is True or val is False:
+                    val = int(h[key + "_on"]) if val else 0
+                self.buf[base + int(h[key]) - 1] = max(0, min(255, int(val)))
             if dimmer is not None:
                 self.buf[base + int(h["dimmer"]) - 1] = max(0, min(255, int(round(dimmer * 255))))
             self._dirty = True
         self._ensure_thread()
+
+    def set_ring_speed(self, start, val):
+        """The ring's spin speed (ch12, 0..255) on one head; normally held 0 as a fixed channel."""
+        if start not in self._head_set or "12" not in {str(k) for k in self.head["fixed"]}:
+            return
+        with self._lock:
+            i = start - 1 + 12 - 1
+            v = max(0, min(255, int(val)))
+            if self.buf[i] != v:
+                self.buf[i] = v
+                self._dirty = True
 
     def head_look(self, start):
         """What head `start` shows right now, read back off the wire buffer: ("#rrggbb", ring on).
@@ -5628,6 +5642,12 @@ class HeadMotion:
         self._frenzy_w = 0.0         # 0..1 how far into the tap-chase frenzy
         self._frenzy_ph = 0.0
         self._warned = False        # logged a failed tick once already
+        # Ring audition (POST /heads {"ring_try": N, "ring_speed_try": N}, never saved): while
+        # set, every head shows ring pattern N (ch11) at spin speed N (ch12) in every scene, so
+        # the user can judge patterns through the rig itself -- never a second raw DMX sender
+        # (a leftover one fought the rig and strobed the head, 2026-10-13).
+        self.ring_try = None
+        self.ring_speed_try = None
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
 
@@ -6076,6 +6096,9 @@ class HeadMotion:
                          ring=ring and (name not in self.RING_FOLLOW or kick_ring
                                         or (b > 0.5 and self._lit(start) >= self.LASER_FOLLOW_V)),
                          laser=lasers[start], dimmer=b)
+            if self.ring_try is not None:
+                dmx.set_head(start, ring=self.ring_try)
+            dmx.set_ring_speed(start, self.ring_speed_try or 0)
 
 
 _PULSE_KEEP = object()
@@ -26912,8 +26935,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if "auto_laser" in body:
                     engine.heads.auto_laser = bool(body["auto_laser"])
                     save_settings_keys(auto_laser=engine.heads.auto_laser)
+                for key in ("ring_try", "ring_speed_try"):     # ring audition; null clears
+                    if key in body:
+                        v = body[key]
+                        setattr(engine.heads, key, None if v is None else max(0, min(255, int(v))))
                 self._json({"auto_laser": engine.heads.auto_laser,
-                            "laser_held": engine.heads.laser_held})
+                            "laser_held": engine.heads.laser_held,
+                            "ring_try": engine.heads.ring_try,
+                            "ring_speed_try": engine.heads.ring_speed_try})
             elif self.path == "/pulse_style":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
