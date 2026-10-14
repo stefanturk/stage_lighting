@@ -24145,13 +24145,9 @@ class SceneEngine:
         # At drift 0 it contributes exactly nothing and Strobe is bit-for-bit what it was.
         STROBE_HUE_CYCLE_S = 4.0
         hue_t0 = time.monotonic()
-        # Clusters (2026-10-12, "spruce up strobe"): a lit half-period flashes a random half of
-        # the lights (a shuffle bag, so every light gets its turn), and every STROBE_FULL_EVERY-th
-        # flash is the whole rig at once as the accent. Was the whole rig on every flash.
-        STROBE_FULL_EVERY = 4
-        units = [u[0] for u in self._hold_units()]
+        # Every light on every flash. (2026-10-12 tried random half-rig clusters; the user read
+        # them as lights being skipped and asked for all of them back, 2026-10-14.)
         n_slots = self._n_slots()
-        bag, flash_no = [], 0
         while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             speed = self.scene_speeds.get('strobe', 1)
@@ -24172,21 +24168,9 @@ class SceneEngine:
                         h = (h + (time.monotonic() - hue_t0) * d / STROBE_HUE_CYCLE_S) % 1.0
                         fr, fg, fb = colorsys.hsv_to_rgb(h, s_, v)
                         r, g, b = int(fr * 255), int(fg * 255), int(fb * 255)
-                    flash_no += 1
-                    if flash_no % STROBE_FULL_EVERY == 1 or len(units) < 3:
-                        self._paint_reliable([(r, g, b)] * n_slots)
-                    else:
-                        take = max(1, len(units) // 2)
-                        if len(bag) < take:
-                            more = list(range(len(units)))
-                            random.shuffle(more)
-                            bag += more
-                        picked, bag = bag[:take], bag[take:]
-                        lit = {sl for u in picked for sl in units[u]}
-                        self._paint_reliable([(r, g, b) if sl in lit else None
-                                              for sl in range(n_slots)])
+                    self._paint_reliable([(r, g, b)] * n_slots)
                 else:
-                    # Per slot, like the clusters: a whole-rig set_all here bypassed _set_slot,
+                    # Per slot, like the flash: a whole-rig set_all here bypassed _set_slot,
                     # so the next cluster's _set_slot saw "already that colour" and the sim's
                     # map never saw the dark half at all.
                     self._paint_reliable([None] * n_slots)
