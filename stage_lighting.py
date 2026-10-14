@@ -5673,17 +5673,9 @@ class HeadMotion:
     DRIFT_CIRCLE = (12.0, 6.0)  # drift: the little circle (pan, tilt degrees) it rides on
     STROKE_PAN = 35.0           # ...half its width
     STROKE_LIFT = 15.0          # ...how far it curves up in the middle
-    # Holding a scene button (preview): the heads glide straight into crossed beams at
-    # ROLLOUT_X, bend on toward the audience at ROLLOUT_FWD, then ease into the scene's own move.
-    # Seconds per stage: into the X, hold it, turn to the audience, ease into the scene. (Was
-    # via straight up first: "the hold for X seems to go to straight up position before
-    # starting X"; then "The X needs to be directly over the stage ... hold there a bit longer.
-    # Right now it pans to audience too fast", 2026-10-13: the X now tips back over the band.)
-    # NO_X scenes never do it.
-    # The X hold was 1.5 s ("it doesn't need to stop for as long on the initial point", 2026-10-14).
-    ROLLOUT_STAGES = (0.8, 0.6, 2.0, 1.5)
-    ROLLOUT_X = (125.0, 50.0)
-    ROLLOUT_FWD = (30.0, 70.0)
+    # Holding a scene button goes straight into the scene's own move -- the X rollout is gone
+    # ("When going to hold scenes, they should NOT do the X, but instead go straight to their
+    # animation", 2026-10-14). NO_X: scenes the tap-chase frenzy leaves alone.
     NO_X = {"strobe", "off", "hollywood"}
     # A held scene button: the heads stay lit at full brightness (the scene's colour turned all
     # the way up) the whole time it is held, whatever the move would do ("This is a big moment",
@@ -5693,8 +5685,7 @@ class HeadMotion:
     # Reset spins (a lit lap, a dark snap back): entering, the head goes dark straight to its
     # lap's start in ENTRY_GLIDE_S, and the clock is set so that lap starts ENTRY_S after the
     # scene does -- it used to glide slowly after the moving spin, then swing 360+ back to the
-    # start ("Why doesnt it just go to the starting point quickly?", 2026-10-14). They skip
-    # the X rollout too, which kept Lightsabers and Siren dark for seconds.
+    # start ("Why doesnt it just go to the starting point quickly?", 2026-10-14).
     ENTRY_GLIDE_S = 1.0
     ENTRY_S = 1.8
     # Sparkle: the beam flicks on and off at random. Faded over BEAM_FADE_S; BEAM_FADE per scene.
@@ -5819,7 +5810,6 @@ class HeadMotion:
         self._ring = None           # (ring pattern, monotonic time it came on), every head
         self._ring_spd = None       # the rings' eased spin speed, every head
         self._follow = {}           # head start -> eased lean toward Split's wipe front
-        self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.held = None            # (scene, monotonic time) while its button is held down
         self._entry = False         # a reset spin was just entered: set its clock (see ENTRY_S)
         self.beam = {}              # head start -> 0..1 the beam's dimmer, as last written
@@ -5995,41 +5985,9 @@ class HeadMotion:
         self._entry = self.spec.get("block") == "spin" and self.spec.get("kind") == "reset"
 
     def rollout(self, name):
-        """A scene button was held: roll the heads out through the X into `name`, and keep them
-        lit at full while it is held."""
+        """A scene button was held: keep the heads lit at full while it is held. They go
+        straight into the scene's own move (no X)."""
         self.held = (name, time.monotonic())
-        spec = self.HEAD_MOVES.get(name, {})
-        if name in self.NO_X or (spec.get("block") == "spin" and spec.get("kind") == "reset"):
-            self._rollout = None
-            return
-        self._rollout = (name, time.monotonic(), dict(self.pos))
-
-    def _rollout_pose(self, start, side, now):
-        """(pose, weight, lit) of the rollout for one head, or None when none is running.
-        Weight 1 = the rollout owns the head, easing to 0 as the scene's move takes over; lit:
-        the beam is on (through the X, its hold and the turn to the audience)."""
-        ro = self._rollout
-        if ro is None or ro[0] != self.scene:
-            return None
-        u = now - ro[1]
-        a, h, b, e = self.ROLLOUT_STAGES
-        if u >= a + h + b + e:
-            self._rollout = None
-            return None
-        x = (self.ROLLOUT_X[0] * side + self._aim, self.ROLLOUT_X[1])
-        fwd = (self.ROLLOUT_FWD[0] * side + self._aim, self.ROLLOUT_FWD[1])
-        p0 = ro[2].get(start, (0.0, 0.0))
-
-        def mix(p, q, f):
-            f = self._ease(f)
-            return p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f
-        if u < a:
-            return mix(p0, x, u / a), 1.0, True
-        if u < a + h:
-            return x, 1.0, True
-        if u < a + h + b:
-            return mix(x, fwd, (u - a - h) / b), 1.0, True
-        return fwd, 1.0 - self._ease((u - a - h - b) / e), True
 
     def _twinkle_beam(self, start, now, beat_s):
         """Sparkle: 0 or 1, re-rolled at random every half to two beats."""
@@ -6642,12 +6600,6 @@ class HeadMotion:
                 want = 0.0                  # the ring (and lasers) alone: beam dark
             if dmx.head_full or repaint:    # full brightness even if the scene is dim
                 dmx.set_rgb(start, *self._rgb(start))
-            ro = self._rollout_pose(start, side, now)
-            if ro is not None:
-                (rp, rt), w, ro_lit = ro
-                pan, tilt = pan + (rp - pan) * w, tilt + (rt - tilt) * w
-                if ro_lit:
-                    want = 1.0
             fw = self._ease(self._frenzy_w)
             if fw > 0.0:
                 fp, ft = self.path("frenzy", self._frenzy_ph)
@@ -27405,7 +27357,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 rest = self.path[len("/scene/"):]
                 name, _, query = rest.partition("?")
                 instant = "instant=1" in query   # hold/preview → snap, no roll-out, no beat-sync wait
-                if "held=1" in query:            # a held scene button: the heads' X rollout
+                if "held=1" in query:            # a held scene button: heads lit at full
                     engine.heads.rollout(name.partition("?")[0])
                 # Optional ?r=&g=&b=: stage this color as part of the SAME request that switches
                 # the scene, instead of the client firing /color and /scene back to back. Added
