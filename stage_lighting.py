@@ -5047,7 +5047,7 @@ class DmxOutput:
         # dim the laser too -- Sparkle's lasers never showed with the dimmer at 0 (2026-10-14,
         # a guess from the rig: the wire said laser 255).
         self.head_blank = set()
-        self.head_full = None       # "white" / "colour": a location scene's heads at full
+        self.head_full = None       # "full"/"white"/"colour": a location scene's heads at full
         self._head_last = {}        # head start -> last non-black colour the scene painted
         self._head_lvl = {}         # head start -> 0..1 its RGBW level as last written
         self._head_dim = {}         # head start -> 0..1 the dimmer HeadMotion asked for
@@ -5262,6 +5262,8 @@ class DmxOutput:
                 r = g = b = w = 0
             elif self.head_full == "white":
                 r, g, b, w = 0, 0, 0, 255
+            elif self.head_full == "full":
+                r, g, b, w = 255, 255, 255, 255
             elif self.head_full == "colour":
                 r, g, b = self._head_last.get(start, (255, 255, 255)) if max(r, g, b) == 0 \
                     else (r, g, b)
@@ -5657,9 +5659,10 @@ class HeadMotion:
                  "aurora": "ring_only", "pulse": "dark",
                  "rainbow": "ring", "disco": "ring", "wave": "ring", "siren": "ring",
                  "audience": "ring", "stage": "ring", "strobe": "ring"}
-    # Location scenes: the heads join the zone at full brightness -- white (Audience, Stage)
-    # or the scene's own colour made full (Background).
-    HEAD_FULL = {"audience": "white", "stage": "white", "background": "colour"}
+    # Location scenes: the heads join the zone at full brightness -- every LED flat out
+    # (Audience: "full blast white (ie all red/blue/green, not just white", 2026-10-14), the
+    # white LED (Stage) or the scene's own colour made full (Background).
+    HEAD_FULL = {"audience": "full", "stage": "white", "background": "colour"}
     MAX_LEAN_DEG = 90.0         # the hard limit (level); Rainbow's arc goes all the way down
     # Moves that go dark while they travel fast: how long the beam takes to fade out (still
     # moving), the fast dark move, then a still dark wait so the motor -- which lags the
@@ -6448,7 +6451,7 @@ class HeadMotion:
             elif now - cur[1] >= self._ring_turn_s(speed) * self.RING_CYCLE_TURNS.get(name, 1):
                 self._ring = cur = (seq[(seq.index(cur[0]) + 1) % len(seq)], now)
             return cur[0]
-        if self.HEAD_FULL.get(name) == "white" or name in self.WHITE_LED:
+        if self.HEAD_FULL.get(name) in ("white", "full") or name in self.WHITE_LED:
             want = self.RING_WHITE
         else:
             rgb = self._rgb(start)          # the scene's colour now; its last lit one if dark
@@ -6554,7 +6557,7 @@ class HeadMotion:
         # full-brightness white or colour.
         dmx.white_only = name in self.WHITE_LED
         dmx.head_hold = block == "spin"
-        dmx.head_full = "colour" if held and self.HEAD_FULL.get(name) != "white" \
+        dmx.head_full = "colour" if held and self.HEAD_FULL.get(name) not in ("white", "full") \
             else self.HEAD_FULL.get(name)
         looks = (dmx.white_only, dmx.head_hold, dmx.head_full)
         if looks != getattr(self, "_looks", None):
