@@ -162,7 +162,7 @@ def main():
               dmx.max_count())
         h = list(dmx.buf[9:22])
         check("parked: home pan/tilt, dimmer full, strobe/ring/laser off",
-              h[0] == 128 and h[1] == 128 and h[3] == 255 and h[4] == 0 and h[9] == 0
+              h[0] == int(128 + 45.0 / 450 * 255) and h[1] == 128 and h[3] == 255 and h[4] == 0 and h[9] == 0
               and h[10] == 0, h)
         hi = eng.light_map.index("dmx:10")
         eng.real.set_light(hi, 255, 200, 40, force=True)
@@ -225,8 +225,10 @@ def main():
         check("Siren: the police ring (180)", rings == {180}, rings)
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
-        check("Off glides home", [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts]
-              == [(128, 128), (128, 128)] and dmx.buf[18] == 0)
+        home = 128 + 45.0 / 450 * 255           # straight up, turned to the real audience
+        check("Off glides home", all(abs(dmx.buf[s - 1] - home) <= 1 and dmx.buf[s] == 128
+                                     for s in dmx.head_starts) and dmx.buf[18] == 0,
+              [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts])
 
         print("10. the laser: per-head patterns, the button and Auto Laser")
         hm = eng.heads

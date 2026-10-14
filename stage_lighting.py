@@ -5110,8 +5110,9 @@ class DmxOutput:
                     if 1 <= off <= self.head_footprint:
                         self.buf[base + off - 1] = val
                 for key, val in (("dimmer", 255), ("speed", h["motor_speed"]),
-                                 ("pan", h["home_pan"]), ("tilt", h["home_tilt"]),
-                                 ("ring", 0), ("laser", 0)):
+                                 ("pan", h["home_pan"] + h["pan_sign"] * float(
+                                     h.get("aim_offset_deg", 0.0) or 0.0) / h["pan_deg"] * 255),
+                                 ("tilt", h["home_tilt"]), ("ring", 0), ("laser", 0)):
                     off = int(h[key])
                     if 1 <= off <= self.head_footprint:
                         self.buf[base + off - 1] = max(0, min(255, int(val)))
@@ -5785,6 +5786,10 @@ class HeadMotion:
         # (a leftover one fought the rig and strobed the head, 2026-10-13).
         self.ring_try = None
         self.ring_speed_try = None
+        # Pose audition (POST /heads {"pose_try": [pan, tilt]}, null clears, never saved): every
+        # head lit and held at that pan/tilt in the scene frame (pan 0 = the audience, + =
+        # clockwise; tilt = lean from straight up), to check by eye which way is which.
+        self.pose_try = None
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
 
@@ -6366,11 +6371,12 @@ class HeadMotion:
         # "forward is actually 45 degrees to the right"). Every pose is turned by it, in the
         # head's own frame, so glides and the rollout start where the head really is. A full
         # reset lap is left alone: it looks the same turned, and the turn would only push it
-        # into the travel stop.
+        # into the travel stop. Home ("all", "off") is turned too: straight up, square to the
+        # audience ("When I go to all ... I expected this to be 0 degrees", 2026-10-14).
         self._aim = float(dmx.head.get("aim_offset_deg", 0.0) or 0.0)
         aim = self._aim
-        if block == "spin" and spec.get("kind") == "reset" or spec is self._HOME:
-            aim = 0.0                   # (and home: straight up, parked square)
+        if block == "spin" and spec.get("kind") == "reset":
+            aim = 0.0
         tempo = 60.0 / beat_s / 120.0
         tints = {}
         h = dmx.head
@@ -6407,7 +6413,11 @@ class HeadMotion:
                 pan, tilt = pan + (fp * side + self._aim - pan) * fw, tilt + (ft - tilt) * fw
                 want = max(want, fw)
             hw = self._ease(self._hand_w.get(start, 0.0))
-            pan, tilt = pan * (1.0 - hw), tilt * (1.0 - hw)     # held: glide straight up
+            pan = self._aim + (pan - self._aim) * (1.0 - hw)    # held: glide straight up,
+            tilt = tilt * (1.0 - hw)                            # square to the audience
+            if self.pose_try is not None:       # pose audition: every head, scene frame
+                pan, tilt = self.pose_try[0] + self._aim, self.pose_try[1]
+                want = 1.0
             tilt = max(-self.MAX_LEAN_DEG, min(self.MAX_LEAN_DEG, tilt))
             pan = max(-self.MAX_PAN_DEG, min(self.MAX_PAN_DEG, pan))
             self.pos[start] = (pan, tilt)
@@ -27297,8 +27307,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if key in body:
                         v = body[key]
                         setattr(engine.heads, key, None if v is None else max(0, min(255, int(v))))
+                if "pose_try" in body:                          # pose audition; null clears
+                    v = body["pose_try"]
+                    engine.heads.pose_try = None if v is None else (float(v[0]), float(v[1]))
                 self._json({"auto_laser": engine.heads.auto_laser,
                             "laser_held": engine.heads.laser_held,
+                            "pose_try": engine.heads.pose_try,
                             "ring_try": engine.heads.ring_try,
                             "ring_speed_try": engine.heads.ring_speed_try})
             elif self.path == "/pulse_style":
