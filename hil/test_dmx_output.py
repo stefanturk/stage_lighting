@@ -222,7 +222,8 @@ def main():
         check("Siren: dark whenever it snaps back", not back_lit, back_lit[:2])
         check("Siren: no laser", all(dmx.buf[s + 8] == 0 for s in dmx.head_starts))
         rings = {dmx.buf[19] for _ in range(1)}
-        check("Siren: the police ring (180)", rings == {180}, rings)
+        check("Siren: the police ring (180, or its twin 80 every other 2 bars)",
+              rings <= {180, 80} and len(rings) == 1, rings)
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
         home = 128 - 45.0 / 450 * 255           # straight up, turned to the real audience
