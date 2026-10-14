@@ -5040,6 +5040,9 @@ class DmxOutput:
         self.head_tint = {}
         self.head_full = None       # "white" / "colour": a location scene's heads at full
         self._head_last = {}        # head start -> last non-black colour the scene painted
+        self._head_lvl = {}         # head start -> 0..1 its RGBW level as last written
+        self._head_dim = {}         # head start -> 0..1 the dimmer HeadMotion asked for
+        self._head_cut = set()      # heads whose beam is cut to black (see BEAM_CUT)
         self._serial = None
         self._wire_free = 0.0       # monotonic time the last serial frame is off the wire
         self.buf = bytearray(512)
@@ -5100,6 +5103,9 @@ class DmxOutput:
         with self._lock:
             for s in (self.head_starts if only is None else only):
                 base = s - 1
+                self._head_dim.pop(s, None)
+                self._head_lvl.pop(s, None)
+                self._head_cut.discard(s)
                 for off, val in self.head_fixed.items():
                     if 1 <= off <= self.head_footprint:
                         self.buf[base + off - 1] = val
@@ -5110,6 +5116,23 @@ class DmxOutput:
                     if 1 <= off <= self.head_footprint:
                         self.buf[base + off - 1] = max(0, min(255, int(val)))
             self._dirty = True
+
+    # A faint beam looks worse than none (user, 2026-10-14: "when the moving heads go to low
+    # light, its better to just turn completely off"): once dimmer x colour level falls under
+    # the first figure the dimmer goes to 0, and it comes back above the second, so a level
+    # resting on the line can't flicker.
+    BEAM_CUT = (0.15, 0.20)
+
+    def _write_head_dimmer(self, start):
+        """Under self._lock: the dimmer channel from the asked-for dimmer, cut near black."""
+        dim = self._head_dim.get(start, 1.0)
+        lvl = dim * self._head_lvl.get(start, 1.0)
+        if lvl < self.BEAM_CUT[0]:
+            self._head_cut.add(start)
+        elif lvl > self.BEAM_CUT[1]:
+            self._head_cut.discard(start)
+        out = 0.0 if start in self._head_cut else dim
+        self.buf[start - 1 + int(self.head["dimmer"]) - 1] = max(0, min(255, int(round(out * 255))))
 
     def set_head(self, start, pan=None, tilt=None, ring=None, laser=None, dimmer=None):
         """Position (0-255 each), the ring/laser effects (bool) and the beam's dimmer (0..1) of
@@ -5132,7 +5155,8 @@ class DmxOutput:
                     val = round(float(val) * int(h["laser_on"]))
                 self.buf[base + int(h[key]) - 1] = max(0, min(255, int(val)))
             if dimmer is not None:
-                self.buf[base + int(h["dimmer"]) - 1] = max(0, min(255, int(round(dimmer * 255))))
+                self._head_dim[start] = float(dimmer)
+                self._write_head_dimmer(start)
             self._dirty = True
         self._ensure_thread()
 
@@ -5239,6 +5263,8 @@ class DmxOutput:
                     off = int(off)
                     if 1 <= off <= self.head_footprint:
                         self.buf[base + off - 1] = max(0, min(255, int(val)))
+                self._head_lvl[start] = max(r, g, b, w) / 255.0
+                self._write_head_dimmer(start)
                 self._dirty = True
             self._ensure_thread()
             return
