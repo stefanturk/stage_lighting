@@ -6000,6 +6000,7 @@ class HeadMotion:
 
     # ── Pointing ──────────────────────────────────────────────────────────────────────
     SPOTS = ("audience", "background", "stage", "mic1", "mic2", "mic3", "mic4", "disco")
+    SPOT_SCENES = ("audience", "background", "stage")     # sway round their saved spot
     POINT_ALIVE_S = 10.0        # the Pointing page went quiet this long: heads back to the scene
     POINT_DIM = 0.3             # the heads not being aimed: dim white (over DmxOutput.BEAM_CUT)
     OV_IN_S, OV_OUT_S = 0.6, 1.5
@@ -6012,6 +6013,9 @@ class HeadMotion:
         v = (self.spots.get(name) or {}).get(str(start))
         if v:
             return float(v[0]), float(v[1])
+        return self._spot_default(name, side)
+
+    def _spot_default(self, name, side):
         if name == "disco":
             return self._aim, 0.0
         spec = self.HEAD_MOVES.get(name if name in ("audience", "background", "stage")
@@ -6563,6 +6567,11 @@ class HeadMotion:
                 # direction the other way round, inside the travel
                 c = spec["az"] * self._sign_lag(spec, k, n, side, d)[0] + aim
                 pan += -360.0 if c > 180.0 else 360.0 if c < -180.0 else 0.0
+            if name in self.SPOT_SCENES and str(start) in (self.spots.get(name) or {}):
+                # a saved spot: the scene's own sway, centred there instead
+                c = self._spot_default(name, side)
+                sp = self.spot(name, start, side)
+                pan, tilt = sp[0] + pan - c[0], sp[1] + tilt - c[1]
             if name == "siren":
                 tints[start] = self.SIREN_TINTS[(k + self._lap) % 2]
             if name in self.BEAM_TWINKLE:
