@@ -5694,6 +5694,10 @@ class HeadMotion:
     RING_TURN_S = 3.55
     RING_FLAT_SPEED = 70
     RING_TURN_FAST = (200, 1.15)
+    # ...but a colour switched after one timed turn cut it short: the user asked for "1/4 more
+    # time" watching the green -> red -> blue -> yellow cycle (2026-10-14). A new pattern seems
+    # to take a moment to get going, so a whole turn on the head is this much longer.
+    RING_TURN_HOLD = 1.25
     # Spin speed follows the scene: RING_SPEED_BASE x pace x tempo/120 x (0.5 + 0.8 x how lit
     # the head is), within RING_SPEED_RANGE, eased over RING_SPEED_EASE_S.
     RING_SPEED_BASE = 30.0
@@ -6273,7 +6277,7 @@ class HeadMotion:
         slow, flat = 1.0 / self.RING_TURN_S, self.RING_FLAT_SPEED
         v1, t1 = self.RING_TURN_FAST
         rate = slow + max(0.0, speed - flat) * (1.0 / t1 - slow) / (v1 - flat)
-        return 1.0 / rate
+        return self.RING_TURN_HOLD / rate
 
     def _ring_pattern(self, name, start, dmx, now, speed):
         """ch11 for every head's ring: the scene's fixed pattern, or the colour the scene paints
