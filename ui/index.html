@@ -3867,10 +3867,10 @@
   }
 
   // Shared dot painter (used by both the device-indexed pass and the per-segment circle pass).
-  // Moving heads, seen from above. Pan 0 = facing away from the audience (up on the map); tilt is
-  // how far the beam leans from straight up (max ~70). Negative tilt leans the other way.
-  // The beam's length shows the lean, its angle shows the direction, so a spinning pan reads
-  // as a turning pointer. Which way is really "pan 0" is a guess until the heads arrive.
+  // Moving heads, seen from above. Pan 0 = toward the audience (down the map), +90 = right;
+  // tilt is how far the beam leans from straight up (max ~85, 90 = level). Negative tilt leans
+  // the other way. The beam's length shows the lean, its angle shows the direction, so a
+  // spinning pan reads as a turning pointer. Checked on the first real head, 2026-10-13.
   function _paintHeadPose(pose) {
     document.querySelectorAll('.head-beam').forEach(b => {
       if (!(b.parentElement.id.slice(6) in pose)) {
@@ -3889,8 +3889,8 @@
       let rg = el.querySelector('.head-ring');
       if (!rg) { rg = document.createElement('div'); rg.className = 'head-ring'; el.appendChild(rg); }
       const [pan, tilt, beam = 1, color = '#ffffff', ring = false] = pt;
-      const lean = Math.min(1, Math.abs(tilt) / 70);
-      let dir = pan + (tilt < 0 ? 0 : 180);
+      const lean = Math.min(1, Math.abs(tilt) / 85);
+      let dir = -pan + (tilt < 0 ? 180 : 0);
       // A beam swinging through straight up flips 180; take the short way round so the
       // transition doesn't spin the stub a full turn.
       const prev = +(b.dataset.dir || dir);

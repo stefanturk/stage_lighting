@@ -4984,13 +4984,12 @@ class DmxOutput:
     #   ring/laser  0 = off, ring_on/laser_on when the engine turns them on
     #   fixed      strobe 0 (never used: flashes are software), auto/sound mode 0, reset 0
     HEAD_MAX = 4
-    full_white = False          # heads show white as all four LEDs (see set_rgb); Hollywood
     HEAD_DEFAULTS = {"count": 0, "start": 10, "spacing": 20, "footprint": 13,
                      "pan": 1, "tilt": 2, "speed": 3, "dimmer": 4, "rgbw": [6, 7, 8, 9],
                      "ring": 11, "laser": 10, "fixed": {"5": 0, "12": 0, "13": 0},
                      "motor_speed": 0, "ring_on": 128, "laser_on": 255,
                      "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180,
-                     "pan_sign": -1, "tilt_sign": -1}
+                     "pan_sign": 1, "tilt_sign": 1}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -5034,6 +5033,12 @@ class DmxOutput:
                             if hs + k * self.head_spacing + self.head_footprint - 1 <= 512]
         self._head_set = frozenset(self.head_starts)
         self.head_fixed = {int(k): max(0, min(255, int(v))) for k, v in (h["fixed"] or {}).items()}
+        # Set by HeadMotion every tick for the scene playing (see set_rgb): the white LED alone,
+        # hold the last lit colour through the scene's dark moments, a per-head tint override.
+        self.white_only = False
+        self.head_hold = False
+        self.head_tint = {}
+        self._head_last = {}        # head start -> last non-black colour the scene painted
         self._serial = None
         self._wire_free = 0.0       # monotonic time the last serial frame is off the wire
         self.buf = bytearray(512)
@@ -5116,11 +5121,14 @@ class DmxOutput:
             for key, val in (("pan", pan), ("tilt", tilt)):
                 if val is not None:
                     self.buf[base + int(h[key]) - 1] = max(0, min(255, int(round(val))))
+            # ring: True/False or a raw pattern value; laser: True/False or a 0..1 level
             for key, val in (("ring", ring), ("laser", laser)):
                 if val is None:
                     continue
                 if val is True or val is False:
                     val = int(h[key + "_on"]) if val else 0
+                elif key == "laser":
+                    val = round(float(val) * int(h["laser_on"]))
                 self.buf[base + int(h[key]) - 1] = max(0, min(255, int(val)))
             if dimmer is not None:
                 self.buf[base + int(h["dimmer"]) - 1] = max(0, min(255, int(round(dimmer * 255))))
@@ -5193,13 +5201,26 @@ class DmxOutput:
         if (not self.heads_on) if start in self._head_set else (not self.pars_on):
             return                      # that type is switched off in Devices: stay dark
         if start in self._head_set:
+            # A spin scene lights the head by its own turn (HeadMotion): hold the last lit
+            # colour through the scene's dark moments, and a tint (Siren) replaces the colour
+            # at the scene's brightness.
+            if max(r, g, b) > 0:
+                self._head_last[start] = (r, g, b)
+            elif self.head_hold:
+                r, g, b = self._head_last.get(start, (0, 0, 0))
+            tint = self.head_tint.get(start)
+            if tint:
+                lvl = max(r, g, b) / 255.0
+                r, g, b = (int(round(c * lvl)) for c in tint)
             # RGBW: the white LED takes the part all three share and red/green/blue keep only
             # what's left, so asked-for white is the white LED alone and a pastel is white plus
             # one tint (user, 2026-10-13: "if a user requests white, it will just go white
-            # without the 3 colors"). FULL WHITE -- all four LEDs at once, the head's brightest
-            # -- only while full_white is set (Hollywood).
-            w = min(r, g, b)
-            if not DmxOutput.full_white:
+            # without the 3 colors"). white_only (Hollywood, Stars): the white LED alone at the
+            # scene's brightness, whatever the colour.
+            if self.white_only:
+                r, g, b, w = 0, 0, 0, max(r, g, b)
+            else:
+                w = min(r, g, b)
                 r, g, b = r - w, g - w, b - w
             with self._lock:
                 for off, val in zip(self.head["rgbw"], (r, g, b, w)):
@@ -5443,29 +5464,40 @@ def dmx_configure(cfg):
 
 
 class HeadMotion:
-    """Where the moving heads point, and their ring/laser effects (2026-10-12, before the heads
-    arrived; nothing here has been seen on real hardware).
+    """Where the moving heads point, and their ring/laser effects.
 
-    What the user asked for: flowy, dance-like movement -- slow and easing faster and slower in
-    most scenes, a bit quick in Crazy, and as fast as the motors go only in the Hold row at the
-    top speed; never through straight up in a scene that should keep flowing; each scene its own
-    move but built from a few shared pieces. Rebuilt 2026-10-12 from the doc "Moving Heads:
-    Movement per Scene" after a 4-head sim showed Aurora "resetting" (its path crossed home every
-    loop) and Mirror not mirroring (heads alternated +1/-1 across the map).
+    What the user asked for: flowy, dance-like movement, each scene its own move but built from
+    a few shared pieces. Rebuilt 2026-10-12 from the doc "Moving Heads: Movement per Scene", and
+    again 2026-10-13 after watching the first real head:
+      - low angles (beams over the audience, not the ceiling) except Hollywood's sky;
+      - never still: heads ease faster and slower instead of stopping ("stops feel robotic");
+      - face the audience by default, the band only while spinning round;
+      - no "light on, jerk the head somewhere": light on, sweep, light off, wait until it is
+        fully dark, snap back dark, repeat;
+      - the laser fades on and off (except Strobe's blip).
 
     Every scene is one HEAD_MOVES row: a BLOCK and its dials.
-      orbit   a smooth loop: pan = az + pan*sin(w), tilt = lean + nod*sin(ratio*w); w advances at
-              the song's tempo. Nod, sway, cone, sweep, figure-8, the Siren beacon, cathedral.
-      wander  every step (beats) pick a new spot, glide there over `glide` of the step (eased),
-              wait out the rest. glide 1 = always drifting, small = a freeze-frame jump.
-              `gather`: every other step all heads meet instead of scattering.
-      hit     a kick on the beat: fast out, slow drift back (Fireworks, Heartbeat's lub-dub).
-      pose    a fixed spot. aim / saber: Everywhere's lit zone / Lightsabers' lit side.
-    Directions are degrees from home: pan 0 = toward the back of the map, +90 = right, 180 =
-    the audience (map rows top to bottom); tilt = lean away from straight up (negative leans
-    the other way). Checked on the first head 2026-10-13, base screen toward the audience and
-    cables at the back: raw pan 128 + tilt above 128 leans toward the screen and raw pan up
-    turns the lean the other way round, hence pan_sign = tilt_sign = -1 in HEAD_DEFAULTS.
+      orbit   a smooth loop: pan = az + pan*sin(w), tilt = lean + nod*cos(w) (ratio 2:
+              nod*sin(2w), a figure 8); w advances at the song's tempo.
+      drift   a smooth curve (Catmull-Rom) through random waypoints, one every `beats`: speed
+              rises and falls but never reaches zero. `gather`: every other waypoint all heads
+              meet in the middle.
+      spin    kind "reset": lit, a full turn from -pan to +pan at a steady speed, fade dark,
+              snap back dark the fastest way, repeat; the heads are 1/n of a cycle apart so one
+              is always lit. `lean` (lo, hi) with mode fixed / rise (lap by lap up, then again)
+              / vary (a new lean each lap). `beam_half`: lit only facing the audience half.
+              kind "pendulum": a full turn one way then back, easing at the ends, never dark.
+      stroke  Everywhere: light on, a curved arc through the zone being lit, fade dark, snap
+              back dark to the next arc's start.
+      hop     Checkers: hold lit, fade dark, move dark, light up, hold. Heads opposite.
+      hit     a kick on the beat: fast out, slow drift back (Fireworks).
+      follow  Split: lean toward the wipe front.
+      pose    a fixed spot (Heartbeat: the head stays still, only its lasers play).
+    Directions are degrees from home, since 2026-10-13: pan 0 = the audience, +90 = the
+    audience's right (map right), +-180 = the band; tilt = lean away from straight up (90 =
+    level; negative leans the other way). Checked on the first head 2026-10-13, base screen
+    toward the audience and cables at the back: raw pan 128 + tilt above 128 leans toward the
+    screen and raw pan up turns the lean right, hence pan_sign = tilt_sign = +1.
 
     TEAM says how the heads relate, from their left-to-right order on the map:
       together   all the same.     mirror   right half is the left half reflected (pan negated);
@@ -5476,93 +5508,101 @@ class HeadMotion:
 
     HZ = 25.0
     GLIDE_S = 2.5
-    MAX_TILT_DEG = 70.0
+    MAX_TILT_DEG = 85.0
     MAX_PAN_DEG = 220.0         # inside the 450 degree travel either side of home
     # speed knob -> how many times faster than the HEAD_MOVES row's own `beats`, per family.
-    # Most scenes stay slow; Crazy can be a bit fast; the Hold row goes all out at the top.
-    PACE = {"calm": [0.25, 0.5, 0.75, 1.0],
-            "crazy": [0.4, 0.8, 1.3, 2.0],
-            "hold": [0.5, 1.0, 2.0, 4.0]}
-    # Orbits speed up and slow down by +/-surge over SURGE_BEATS, so a loop never feels
-    # metronomic. Mirror leans on it hard ("fast and slow").
+    # Raised 2026-10-13 ("move faster ... just slowing down and speeding up").
+    PACE = {"calm": [0.5, 0.8, 1.2, 1.6],
+            "crazy": [0.6, 1.0, 1.5, 2.2],
+            "hold": [0.6, 1.0, 2.0, 4.0]}
+    # Orbits and drifts speed up and slow down by +/-surge over SURGE_BEATS, so a loop never
+    # feels metronomic. Spins, strokes and hops keep a steady clock (their heads are phased).
     SURGE = 0.3
     SURGE_BEATS = 32.0
     _HOME = dict(block="pose", team="together", pan=0, lean=0)
     HEAD_MOVES = {
-        # Dark: slow, moody
-        "ocean": dict(block="orbit", team="ripple", lag=0.12, beats=32, az=180, pan=0, lean=30,
-                      nod=18),
-        "sparkle": dict(block="wander", team="mirror", beats=8, glide=0.4, pan=(0, 120),
-                        lean=(25, 15)),
-        "chase": dict(block="orbit", team="mirror", lag=0.2, beats=24, az=0, pan=180, lean=35,
-                      nod=0),
-        "fireworks": dict(block="hit", team="mirror", lag=0.15, beats=2, az=-90, lean=12,
-                          kick=45),
+        # Dark
+        "ocean": dict(block="orbit", team="ripple", lag=0.12, beats=32, az=0, pan=45, lean=65,
+                      nod=12),
+        "sparkle": dict(block="drift", team="mirror", beats=4, pan=(0, 110), lean=(65, 15)),
+        "chase": dict(block="spin", kind="reset", team="mirror", beats=12, pan=MAX_PAN_DEG,
+                      lean=(70, 70), beam_half=True),
+        "fireworks": dict(block="hit", team="mirror", lag=0.15, beats=2, az=-60, lean=45,
+                          kick=35),
         # Normal
-        "aurora": dict(block="orbit", team="mirror", beats=48, az=0, pan=160, lean=22, nod=6,
+        "aurora": dict(block="orbit", team="mirror", beats=32, az=0, pan=90, lean=65, nod=10,
                        ratio=2),
-        "subdivide": dict(block="wander", team="mirror", beats=8, glide=0.5, pan=(0, 150),
-                          lean=(35, 20), gather=True),
-        "mirror": dict(block="orbit", team="mirror", beats=16, az=0, pan=200, lean=35, nod=10,
-                       ratio=2, surge=0.7),
-        "rainbow": dict(block="wander", team="together", beats=4, glide=1.0, pan=(0, 150),
-                        lean=(30, 15)),
-        # Crazy: a bit quick
+        "subdivide": dict(block="drift", team="mirror", beats=6, pan=(0, 120), lean=(62, 15),
+                          gather=True),
+        "mirror": dict(block="spin", kind="reset", team="mirror", beats=8, pan=MAX_PAN_DEG,
+                       lean=(55, 80), mode="vary"),
+        "rainbow": dict(block="drift", team="together", beats=4, pan=(0, 120), lean=(65, 12)),
+        # Crazy
         # Split: every head leans toward the wipe front, so the beams sweep left and right
         # with it (reach = the most it leans, gain = how sharply it turns as the front passes).
-        "split": dict(block="follow", team="together", az=90, reach=55, gain=2.5),
-        # Checkers: a calm hop every 2 bars, not a jump every beat or two.
-        "checkers": dict(block="wander", team="alternate", beats=8, glide=0.6, pan=(0, 90),
-                         lean=(30, 10)),
-        # Heartbeat: one lub-dub a bar, not on every flash.
-        "heartbeat": dict(block="hit", team="together", beats=4, az=180, lean=15, kick=25,
-                          double=True),
-        "disco": dict(block="wander", team="random", beats=2, glide=1.0, pan=(0, 120),
-                      lean=(0, 35)),
+        "split": dict(block="follow", team="together", az=90, reach=75, gain=2.5),
+        # Checkers: hold, dark, hop, lit -- every 2 bars, the heads opposite each other.
+        "checkers": dict(block="hop", team="alternate", beats=8, pan=(0, 90), lean=(65, 12)),
+        # Heartbeat: the head holds still; only its lasers beat (user, 2026-10-13).
+        "heartbeat": dict(block="pose", team="together", pan=0, lean=60),
+        # Disco: a full turn and back, low, never dark; the beam pulses with the hits.
+        "disco": dict(block="spin", kind="pendulum", team="random", beats=16, pan=MAX_PAN_DEG,
+                      lean=70, nod=8),
         # Hold: the fast ones at the top speed
-        "stage": dict(block="orbit", team="mirror", beats=16, az=90, pan=0, lean=22, nod=12),
-        "everywhereallatonce": dict(block="aim", team="together", glide_s=0.3),
-        "lightsabers": dict(block="saber", team="mirror", beats=8, az=90, pan=15),
-        "wave": dict(block="orbit", team="ripple", lag=0.15, beats=8, az=180, pan=0, lean=30,
-                     nod=20),
-        "audience": dict(block="orbit", team="together", beats=16, az=180, pan=15, lean=45, nod=5,
+        "stage": dict(block="orbit", team="mirror", beats=16, az=90, pan=25, lean=55, nod=12),
+        "everywhereallatonce": dict(block="stroke", team="mirror", beats=4),
+        # Lightsabers: slower big circles, rising lap by lap; left and right take turns (duel).
+        "lightsabers": dict(block="spin", kind="reset", team="mirror", beats=16,
+                            pan=MAX_PAN_DEG, lean=(50, 82), mode="rise"),
+        "wave": dict(block="orbit", team="ripple", lag=0.15, beats=8, az=0, pan=30, lean=65,
+                     nod=15),
+        "audience": dict(block="orbit", team="together", beats=16, az=0, pan=30, lean=70, nod=8,
                          ratio=2),
-        "background": dict(block="orbit", team="together", beats=16, az=0, pan=15, lean=45,
-                           nod=5, ratio=2),
-        "siren": dict(block="orbit", team="mirror", lag=0.25, beats=4, az=0, pan=180,
-                      lean=MAX_TILT_DEG, nod=0),
-        "stars": dict(block="wander", team="random", beats=8, glide=1.0, pan=(0, 90),
-                      lean=(0, 20)),
-        # Hollywood: searchlights in the sky -- mostly straight up, each head drifting slowly
-        # its own way around ~5-25 degrees off vertical. Slow even though it's a Hold scene.
-        "hollywood": dict(block="wander", team="random", beats=8, glide=1.0, pan=(0, 180),
-                          lean=(15, 10), pace="calm"),
+        "background": dict(block="orbit", team="together", beats=16, az=180, pan=30, lean=60,
+                           nod=8, ratio=2),
+        # Siren: dark, down to the lowest lean, then lit spinning round in alternating colours.
+        "siren": dict(block="spin", kind="reset", team="mirror", beats=12, pan=MAX_PAN_DEG,
+                      lean=(MAX_TILT_DEG, MAX_TILT_DEG)),
+        "stars": dict(block="drift", team="random", beats=6, pan=(0, 90), lean=(62, 15)),
+        # Hollywood: searchlights in the sky, sweeping down lower now and then. Slow even
+        # though it's a Hold scene.
+        "hollywood": dict(block="drift", team="random", beats=8, pan=(0, 180), lean=(30, 20),
+                          pace="calm"),
         # Dynamic
         "all": _HOME,
-        "pulse": dict(block="wander", team="random", beats=6, glide=1.0, pan=(0, 90),
-                      lean=(0, 20)),
-        "strobe": dict(block="wander", team="random", beats=0.5, glide=0.15, pan=(0, 180),
-                       lean=(30, 30)),
+        "pulse": dict(block="drift", team="random", beats=6, pan=(0, 90), lean=(62, 15)),
+        "strobe": dict(block="drift", team="random", beats=2, pan=(0, 150), lean=(60, 20)),
         "off": _HOME,
     }
-    # Holding a scene button (preview): the heads roll out through the X before dancing --
-    # from where they are up to straight up, down into crossed beams at ROLLOUT_X, bent on
-    # toward the audience at ROLLOUT_FWD, then eased into the scene's own move. Seconds per
-    # stage. NO_X scenes never do it, nor the frenzy X of holding the playing scene.
-    ROLLOUT_STAGES = (0.5, 1.5, 1.5, 1.5)
-    ROLLOUT_X = (90.0, 45.0)
-    ROLLOUT_FWD = (150.0, 60.0)
+    DRIFT_CIRCLE = (12.0, 6.0)  # drift: the little circle (pan, tilt degrees) it rides on
+    SPIN_LIT = 0.72             # reset spin: share of each cycle spent turning, lit
+    SPIN_BACK = 0.8             # ...of the rest, how much the snap back takes (then a dark wait)
+    BEAM_HALF_DEG = 120.0       # beam_half: lit while |pan| is under this (facing the audience)
+    STROKE_ARC = 0.65           # stroke: share of the cycle spent sweeping the arc, lit
+    STROKE_PAN = 35.0           # ...half its width
+    STROKE_LIFT = 15.0          # ...how far it curves up in the middle
+    # Holding a scene button (preview): the heads glide straight into crossed beams at
+    # ROLLOUT_X, bend on toward the audience at ROLLOUT_FWD, then ease into the scene's own move.
+    # Seconds per stage. (Was via straight up first: "the hold for X seems to go to straight up
+    # position before starting X", 2026-10-13.) NO_X scenes never do it.
+    ROLLOUT_STAGES = (0.7, 1.2, 1.2)
+    ROLLOUT_X = (90.0, 60.0)
+    ROLLOUT_FWD = (30.0, 70.0)
     NO_X = {"strobe", "off", "hollywood"}
-    # The beam switching itself on and off with the dance (the head's dimmer channel, over the
-    # scene's colour). Chase: lit only while it sweeps, dark at each turnaround -- searchlights.
-    # Sparkle: flicks on and off at random. Every other scene: always on. Faded over BEAM_FADE_S.
-    BEAM_SWEEP = {"chase"}
+    # Sparkle: the beam flicks on and off at random. Faded over BEAM_FADE_S; BEAM_FADE per scene.
     BEAM_TWINKLE = {"sparkle": 0.6}
     BEAM_FADE_S = 0.3
-    # Everywhere: where the heads aim for each zone its scene lights (_everywhere_loc).
-    SABER_S = 0.25              # Lightsabers: how quickly a head leans in when its side lights
+    BEAM_FADE = {"disco": 0.04, "fireworks": 0.05}
+    # Disco: the beam dips nearly to black between hits and jumps up on each one.
+    DISCO_FLOOR = 0.05
     FOLLOW_S = 0.3              # Split: how quickly a head turns after the wipe front
-    AIM = {"left": (-90, 45), "right": (90, 45), "front": (180, 45), "back": (0, 45)}
+    # Everywhere: where the heads aim for each zone its scene lights (_everywhere_loc).
+    AIM = {"left": (-90, 70), "right": (90, 70), "front": (0, 70), "back": (180, 60)}
+    # Scenes whose heads show the white LED alone (any colour, at the scene's brightness).
+    WHITE_LED = {"hollywood", "stars"}
+    # Spin scenes light the head by its own turn, so the scene's dark moments don't blank it
+    # (DmxOutput.head_hold). Siren paints them itself: alternating, swapping every lap.
+    SIREN_TINTS = ((255, 0, 0), (0, 0, 255))
     # The ring per scene: (ch11 pattern, ch12 spin speed) pairs, picked by the user at the ring
     # audition on the real head, 2026-10-13. Patterns come in bands 10 wide (0-9 off): 40 rainbow
     # spin, 50 full RGB, 90/100/110 a dot running round, 120/130/140 a growing green/red/blue
@@ -5582,8 +5622,7 @@ class HeadMotion:
     RING_SCENES = frozenset(RING_VALUE)
     RING_CYCLE_BEATS = 16.0
     RING_KICK = (120, 128)      # Beat Light's ring flash in a Normal scene without a ring
-    # How each scene plays the green laser, head by head (2026-10-12; the laser is taken to be
-    # on/off only, so every pattern is timing, never brightness). Unlisted scenes: off.
+    # How each scene plays the green laser, head by head. Unlisted scenes: off.
     #   follow    a head's laser is on while the scene lights that head's own beam
     #   twinkle   each head flicks on and off at random, on about LASER_TWINKLE_ON of the time
     #   blip      both on for the first LASER_BLIP of every step
@@ -5591,24 +5630,29 @@ class HeadMotion:
     #   together  both on one step, off the next
     #   solid     both on (never turns off)
     #   hit       on for LASER_MIN_S from each of the scene's beat hits (Fireworks)
+    #   recolor   a flash each time the scene gives that head a new colour (Disco)
     # A step is SPEED_BEATS / LASER_STEP_DIV beats, so the speed knob scales it like the scenes.
-    LASER_PATTERNS = {"lightsabers": "follow", "siren": "follow", "wave": "follow",
-                      "sparkle": "twinkle", "stars": "twinkle",
+    LASER_PATTERNS = {"lightsabers": "solid", "stars": "follow", "sparkle": "twinkle",
                       "strobe": "blip", "heartbeat": "blip", "disco": "recolor",
                       "fireworks": "hit"}
-    LASER_TWINKLE_ON = {"sparkle": 0.5, "stars": 0.75}
-    LASER_BLIP = 0.15
+    LASER_TWINKLE_ON = {"sparkle": 0.5}
+    LASER_BLIP = {"heartbeat": 0.3}
+    LASER_BLIP_DEFAULT = 0.15
     LASER_STEP_DIV = 2.0
     LASER_FOLLOW_V = 0.25       # a head's beam counts as lit above this (0-1 of full)
-    # recolor (Disco): a laser flash each time the scene gives that head a new colour, like the
-    # disco squares flipping. A change smaller than this (0-255, summed RGB) is a fade, not a flip.
-    LASER_RECOLOR_MIN = 90
-    # Scenes whose ring runs only while that head's own beam is lit, with the scene's dots
-    # (Chase: the ring chases along with them). Other RING_SCENES keep it on throughout.
+    # Stars: the laser goes off whenever its light is in the dim half of its twinkle.
+    LASER_FOLLOW_AT = {"stars": 0.5}
+    LASER_RECOLOR_MIN = 90      # a smaller change (0-255, summed RGB) is a fade, not a flip
+    LASER_RECOLOR_S = 1.0       # Disco's flash ("leave it on for more time", 2026-10-13)
+    # The laser fades in and out over LASER_FADE_S (the channel is dimmable; "it looks very
+    # binary", 2026-10-13); 0 = instant. A held button comes in over LASER_HELD_FADE_S.
+    LASER_FADE_S = 0.3
+    LASER_FADE = {"strobe": 0.0, "heartbeat": 0.1}
+    LASER_HELD_FADE_S = 0.1
+    # Scenes whose ring runs only while that head's own beam is lit (Chase).
     RING_FOLLOW = {"chase"}
     # A soft floor on how briefly the laser shows: once on, these patterns keep it on at least
-    # this long so a flicker doesn't read as a glitch. A goal, not a rule -- blip (Strobe,
-    # Heartbeat) stays short on purpose, and solid never turns off at all.
+    # this long so a flicker doesn't read as a glitch.
     LASER_MIN_S = 0.5
     LASER_SOFT_MIN = {"twinkle", "follow", "pingpong", "together"}
     # Auto Laser: in these (the dark row's moodier scenes) the laser comes on by itself for the
@@ -5636,14 +5680,11 @@ class HeadMotion:
         self.engine = engine
         self.scene = None
         self.spec = self._HOME
-        self.phase = 0.0            # orbit cycles; never reset, so a scene change cannot jump
+        self.phase = 0.0            # move cycles; never reset, so a scene change cannot jump
         self.pos = {}               # head start -> (pan_deg, tilt_deg) last written
         self.glide_from = {}        # head start -> position the current glide started at
         self.glide_t0 = 0.0
-        self._wander = {}           # head start -> (from, to, t0, glide_s) of the current hop
-        self._wander_k = None       # the step the current hops belong to
-        self._wander_loc = None     # Everywhere: the zone the current hops aim at
-        self._saber = {}            # head start -> eased 0..1 of how lit its beam is
+        self._stroke_c = {}         # Everywhere: stroke cycle -> the zone centre it sweeps
         self._follow = {}           # head start -> eased lean toward Split's wipe front
         self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.beam = {}              # head start -> 0..1 the beam's dimmer, as last written
@@ -5653,6 +5694,7 @@ class HeadMotion:
         self.beats = 0.0            # beats since start, for Auto Laser's bar cycle
         self.laser_on = False        # what the laser is showing now (for the UI)
         self.laser_starts = set()    # ...and on which heads (for the map's green glow)
+        self._laser_lv = {}          # head start -> 0..1 the laser's eased level
         self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
         self._recolor = {}           # head start -> (last scene colour, monotonic time it flipped)
         self._laser_t = {}           # head start -> monotonic time its laser last came on
@@ -5672,10 +5714,10 @@ class HeadMotion:
     @staticmethod
     def path(move, ph):
         """(pan_deg, tilt_deg) of a left head on a fixed path at phase ph (cycles). Only the
-        hands-on frenzy uses this now; scenes go through HEAD_MOVES."""
+        hands-on frenzy uses this; scenes go through HEAD_MOVES."""
         w = 2.0 * math.pi * ph
-        if move == "frenzy":                        # big fast loops; mirrored, the beams cross: an X
-            return 170.0 * math.sin(w), 50.0 * math.cos(w)
+        if move == "frenzy":        # big fast loops over the audience; mirrored, the beams cross
+            return 120.0 * math.sin(w), 65.0 + 15.0 * math.cos(w)
         return 0.0, 0.0                             # home: straight up
 
     @staticmethod
@@ -5689,6 +5731,19 @@ class HeadMotion:
         if on:
             return min(1.0, w + dt / in_s)
         return max(0.0, w - dt / out_s)
+
+    @staticmethod
+    def _rng(*key):
+        """A random source fixed by `key`: the same waypoint every time it is asked for, so the
+        moves need no memory of what they drew."""
+        return random.Random("|".join(str(k) for k in key))
+
+    @staticmethod
+    def _catmull(p0, p1, p2, p3, u):
+        u2, u3 = u * u, u * u * u
+        return tuple(0.5 * (2 * b + (c - a) * u + (2 * a - 5 * b + 4 * c - d) * u2
+                            + (3 * b - a - 3 * c + d) * u3)
+                     for a, b, c, d in zip(p0, p1, p2, p3))
 
     def _order(self, dmx):
         """Head starts left to right across the map (an unplaced head after, by address)."""
@@ -5724,8 +5779,8 @@ class HeadMotion:
         return {s: t[2] for s, t in self._team(dmx).items()}
 
     def _sign_lag(self, spec, k, n, side, d):
-        """How one head plays the scene's move: (pan sign, phase lag in cycles, wander key).
-        Heads with the same wander key share a target before the sign is applied."""
+        """How one head plays the scene's move: (pan sign, phase lag in cycles, random key).
+        Heads with the same key share their random waypoints before the sign is applied."""
         team = spec.get("team", "together")
         lag = float(spec.get("lag", 0.0))
         if team == "mirror":
@@ -5774,9 +5829,7 @@ class HeadMotion:
         self.spec = self.HEAD_MOVES.get(name, self._HOME)
         self.glide_from = dict(self.pos)
         self.glide_t0 = now
-        self._wander = {}
-        self._wander_k = None
-        self._wander_loc = None
+        self._stroke_c = {}
 
     def rollout(self, name):
         """A scene button was held: roll the heads out through the X into `name`."""
@@ -5792,8 +5845,8 @@ class HeadMotion:
         if ro is None or ro[0] != self.scene:
             return None
         u = now - ro[1]
-        a, b, c, e = self.ROLLOUT_STAGES
-        if u >= a + b + c + e:
+        a, b, e = self.ROLLOUT_STAGES
+        if u >= a + b + e:
             self._rollout = None
             return None
         x = (self.ROLLOUT_X[0] * side, self.ROLLOUT_X[1])
@@ -5804,27 +5857,19 @@ class HeadMotion:
             f = self._ease(f)
             return p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f
         if u < a:
-            return mix(p0, (0.0, 0.0), u / a), 1.0
+            return mix(p0, x, u / a), 1.0
         if u < a + b:
-            return mix((0.0, 0.0), x, (u - a) / b), 1.0
-        if u < a + b + c:
-            return mix(x, fwd, (u - a - b) / c), 1.0
-        return fwd, 1.0 - self._ease((u - a - b - c) / e)
+            return mix(x, fwd, (u - a) / b), 1.0
+        return fwd, 1.0 - self._ease((u - a - b) / e)
 
-    def _beam_target(self, start, k, n, side, d, now, beat_s):
-        """0 or 1: should this head's beam be lit right now (before the fade)?"""
-        name = self.scene
-        if name in self.BEAM_SWEEP and self.spec["block"] == "orbit":
-            _sign, lag, _key = self._sign_lag(self.spec, k, n, side, d)
-            return 1.0 if abs(math.cos(2.0 * math.pi * (self.phase - lag))) > 0.45 else 0.0
-        if name in self.BEAM_TWINKLE:
-            on, until = self._beam_tw.get(start, (True, 0.0))
-            if now >= until:
-                on = random.random() < self.BEAM_TWINKLE[name]
-                until = now + random.uniform(0.5, 2.0) * beat_s
-                self._beam_tw[start] = (on, until)
-            return 1.0 if on else 0.0
-        return 1.0
+    def _twinkle_beam(self, start, now, beat_s):
+        """Sparkle: 0 or 1, re-rolled at random every half to two beats."""
+        on, until = self._beam_tw.get(start, (True, 0.0))
+        if now >= until:
+            on = random.random() < self.BEAM_TWINKLE[self.scene]
+            until = now + random.uniform(0.5, 2.0) * beat_s
+            self._beam_tw[start] = (on, until)
+        return 1.0 if on else 0.0
 
     @property
     def laser_held(self):
@@ -5881,14 +5926,14 @@ class HeadMotion:
                 self._twinkle[start] = (on, until)
             return on
         if pattern == "follow":
-            return self._lit(start) >= self.LASER_FOLLOW_V
+            return self._lit(start) >= self.LASER_FOLLOW_AT.get(name, self.LASER_FOLLOW_V)
         if pattern == "recolor":
             rgb = self._rgb(start)
             last, t = self._recolor.get(start, (rgb, -1e9))
             if sum(abs(a - b) for a, b in zip(rgb, last)) >= self.LASER_RECOLOR_MIN:
                 t = now
             self._recolor[start] = (rgb, t)
-            return now - t < self.LASER_MIN_S
+            return now - t < self.LASER_RECOLOR_S
         if pattern == "hit":                # with each launch of the scene's hit
             spec = self.HEAD_MOVES.get(name, {})
             if spec.get("block") != "hit":
@@ -5901,7 +5946,7 @@ class HeadMotion:
         step_s = beat_s * SceneEngine.SPEED_BEATS[speed] / self.LASER_STEP_DIV
         k = eng._beat_index(step_s)
         if pattern == "blip":
-            return eng._beat_frac(step_s) < self.LASER_BLIP
+            return eng._beat_frac(step_s) < self.LASER_BLIP.get(name, self.LASER_BLIP_DEFAULT)
         if pattern == "pingpong":
             return (k % 2 == 0) == (side > 0)
         if pattern == "together":
@@ -5944,58 +5989,125 @@ class HeadMotion:
             e = max(e, 0.7 * one(frac - 0.2))
         return e
 
-    def _wander_targets(self, spec, team, step_k, eng):
-        """New hop targets for every head for step `step_k`: {start: (pan, tilt)}."""
+    def _waypoint(self, spec, key, i):
+        """Drift / hop: the i-th random spot (pan, tilt) for heads sharing `key`."""
         pc, ps = spec["pan"]
         lc, ls = spec["lean"]
-        gather = spec.get("gather") and step_k % 2 == 1
-        if gather:          # all meet: the left half leans in, the right mirrors it
-            meet = (90.0, lc + random.uniform(-0.5, 0.5) * ls)
-        drawn = {}
-        out = {}
-        for s, (sign, _lag, key) in team.items():
-            if key not in drawn:
-                drawn[key] = meet if gather else (pc + random.uniform(-ps, ps),
-                                                  lc + random.uniform(-ls, ls))
-            p, t = drawn[key]
-            out[s] = (p * sign, t)
-        return out
+        if spec.get("gather") and i % 2 == 1:   # all meet: the left half leans in, right mirrors
+            return 90.0, lc
+        r = self._rng(self.scene, key, i)
+        return pc + r.uniform(-ps, ps), lc + r.uniform(-ls, ls)
 
-    def _aim_targets(self, team, loc):
-        p, t = self.AIM.get(loc, (random.uniform(-180, 180), 12.0))
-        return {s: (p, t) for s in team}
+    def _spin_lean(self, spec, key, lap):
+        lo, hi = spec["lean"]
+        mode = spec.get("mode", "fixed")
+        if mode == "rise":          # starts low (a big lean) and rises lap by lap, 4 laps a round
+            return hi - (hi - lo) * (lap % 4) / 3.0
+        if mode == "vary":
+            return self._rng(self.scene, key, lap).uniform(lo, hi)
+        return hi
+
+    def _spin(self, spec, k, n, sign, key, lag, now, beat_s):
+        """(pan, tilt, beam, lap) of a spin."""
+        R = spec["pan"]
+        if spec.get("kind") == "pendulum":
+            u = (self.phase - lag) % 1.0
+            f = self._ease(1.0 - abs(2.0 * u - 1.0))
+            pan = sign * (-R + 2.0 * R * f)
+            tilt = spec["lean"] + spec.get("nod", 0) * math.sin(4.0 * math.pi * u)
+            e = (1.0 - self.engine._beat_frac(beat_s)) ** 2
+            return pan, tilt, self.DISCO_FLOOR + (1.0 - self.DISCO_FLOOR) * e, 0
+        cyc = self.phase - (k / float(max(1, n)))
+        lap = int(math.floor(cyc))
+        u = cyc - lap
+        S = self.SPIN_LIT
+        lean = self._spin_lean(spec, key, lap)
+        if u < S:
+            f = u / S
+            f -= 0.5 * math.sin(2.0 * math.pi * f) / (2.0 * math.pi)   # soft ends, never stopped
+            pan = sign * (-R + 2.0 * R * f)
+            tilt = lean
+            beam = 1.0 if 0.03 < u < S - 0.04 else 0.0
+            if spec.get("beam_half") and abs(pan) > self.BEAM_HALF_DEG:
+                beam = 0.0
+        else:
+            f = self._ease((u - S) / ((1.0 - S) * self.SPIN_BACK))
+            pan = sign * (R - 2.0 * R * f)
+            tilt = lean + (self._spin_lean(spec, key, lap + 1) - lean) * f
+            beam = 0.0
+        return pan, tilt, beam, lap
+
+    def _stroke(self, k, n, side, eng):
+        """Everywhere: (pan, tilt, beam) of the arc through the zone being lit. The heads are
+        1/n of a cycle apart so they don't all go dark at once."""
+        cyc = self.phase - k / float(max(1, n))
+        m = int(math.floor(cyc))
+        u = cyc - m
+
+        def centre(i):
+            if i not in self._stroke_c:
+                loc = getattr(eng, "_everywhere_loc", None)
+                self._stroke_c[i] = self.AIM.get(loc, self.AIM["front"])
+                for old in [j for j in self._stroke_c if j < i - 2]:
+                    del self._stroke_c[old]
+            return self._stroke_c[i]
+
+        def arc(i, f):
+            cp, ct = centre(i)
+            return (cp + side * self.STROKE_PAN * (2.0 * f - 1.0),
+                    ct - self.STROKE_LIFT * math.sin(math.pi * f))
+        A = self.STROKE_ARC
+        if u < A:
+            pan, tilt = arc(m, u / A)
+            return pan, tilt, 1.0 if 0.03 < u < A - 0.05 else 0.0
+        f = self._ease((u - A) / ((1.0 - A) * 0.8))
+        (p0, t0), (p1, t1) = arc(m, 1.0), arc(m + 1, 0.0)
+        return p0 + (p1 - p0) * f, t0 + (t1 - t0) * f, 0.0
 
     def _scene_pose(self, start, k, n, side, d, now, beat_s, eng):
-        """(pan, tilt) the scene's move wants for one head right now."""
+        """(pan, tilt, beam 0..1) the scene's move wants for one head right now."""
         spec = self.spec
-        sign, lag, _key = self._sign_lag(spec, k, n, side, d)
+        sign, lag, key = self._sign_lag(spec, k, n, side, d)
         block = spec["block"]
+        self._lap = 0
         if block == "orbit":
             w = 2.0 * math.pi * (self.phase - lag)
             pan = spec["az"] + spec["pan"] * math.sin(w)
-            tilt = spec["lean"] + spec["nod"] * math.sin(spec.get("ratio", 1) * w)
-            return pan * sign, tilt
+            ratio = spec.get("ratio", 1)     # 1: a circle; 2: a figure-8 (never both ends at once)
+            tilt = spec["lean"] + spec["nod"] * (math.cos(w) if ratio == 1 else math.sin(ratio * w))
+            return pan * sign, tilt, 1.0
+        if block == "drift":
+            cyc = self.phase - lag
+            j = int(math.floor(cyc))
+            pts = [self._waypoint(spec, key, i) for i in range(j - 1, j + 3)]
+            pan, tilt = self._catmull(*pts, cyc - j)
+            # plus a small circle on top, so even where the curve turns round it never stops
+            w = 2.0 * math.pi * cyc
+            pan += self.DRIFT_CIRCLE[0] * math.sin(w)
+            tilt += self.DRIFT_CIRCLE[1] * math.cos(w)
+            return pan * sign, max(5.0, tilt), 1.0
+        if block == "spin":
+            pan, tilt, beam, self._lap = self._spin(spec, k, n, sign, key, lag, now, beat_s)
+            return pan, tilt, beam
+        if block == "stroke":
+            return self._stroke(k, n, side, eng)
+        if block == "hop":              # hold lit, fade dark, move dark, light up
+            cyc = self.phase
+            m = int(math.floor(cyc))
+            u = cyc - m
+            p0, p1 = self._waypoint(spec, key, m), self._waypoint(spec, key, m + 1)
+            f = self._ease((u - 0.6) / 0.25)
+            pan, tilt = p0[0] + (p1[0] - p0[0]) * f, p0[1] + (p1[1] - p0[1]) * f
+            return pan * sign, tilt, 1.0 if (u < 0.5 or u >= 0.92) else 0.0
         if block == "hit":
             period = beat_s * spec["beats"] / self._pace(self.scene)
             frac = (eng._beat_frac(period) - lag) % 1.0
             e = self._hit(spec, frac)
-            return spec["az"] * sign, spec["lean"] + spec["kick"] * e
-        if block == "saber":            # the lit side leans in; eased, the scene snaps
-            lit = self._saber.get(start, 0.0)
-            lit += (self._lit(start) - lit) * min(1.0, 1.0 / (self.HZ * self.SABER_S))
-            self._saber[start] = lit
-            w = 2.0 * math.pi * (self.phase - lag)
-            return ((spec["az"] + spec["pan"] * math.sin(w)) * sign, 15.0 + 35.0 * lit)
+            # the kick is the fast part: launch it dark, light it for the slow fall back
+            return spec["az"] * sign, spec["lean"] + spec["kick"] * e, 0.0 if frac < 0.1 else 1.0
         if block == "follow":
-            return spec["az"], self._follow_tilt(start, spec)
-        if block in ("wander", "aim"):
-            hop = self._wander.get(start)
-            if hop is None:
-                return self.pos.get(start, (0.0, 0.0))
-            p0, p1, t0, gs = hop
-            u = self._ease((now - t0) / gs) if gs > 0 else 1.0
-            return p0[0] + (p1[0] - p0[0]) * u, p0[1] + (p1[1] - p0[1]) * u
-        return spec.get("pan", 0) * sign, spec.get("lean", 0)
+            return spec["az"], self._follow_tilt(start, spec), 1.0
+        return spec.get("pan", 0) * sign, spec.get("lean", 0), 1.0
 
     def _follow_tilt(self, start, spec):
         """Split: how far head `start` leans toward the wipe front (+ = right), eased so a
@@ -6015,46 +6127,26 @@ class HeadMotion:
         self._follow[start] = cur
         return cur
 
-    def _step_wander(self, sides_team, now, beat_s, eng):
-        """Start new hops when the wander step (or Everywhere's zone) moves on."""
-        spec = self.spec
-        if spec["block"] == "aim":
-            loc = getattr(eng, "_everywhere_loc", None)
-            if loc == self._wander_loc and self._wander:
-                return
-            self._wander_loc = loc
-            targets = self._aim_targets(sides_team, loc)
-            gs = spec.get("glide_s", 0.3)
-        elif spec["block"] == "wander":
-            step_s = beat_s * spec["beats"] / self._pace(self.scene)
-            kk = eng._beat_index(step_s)
-            if kk == self._wander_k and self._wander:
-                return
-            self._wander_k = kk
-            targets = self._wander_targets(spec, sides_team, kk, eng)
-            gs = max(0.05, spec["glide"] * step_s)
-        else:
-            return
-        for s, tgt in targets.items():
-            self._wander[s] = (self.pos.get(s, (0.0, 0.0)), tgt, now, gs)
-
     def _tick(self, dmx, now, dt):
         eng = self.engine
         name = getattr(eng, "current", None) or "off"     # None until the engine is built
         if name != self.scene:
             self._scene_changed(name, now)
         spec = self.spec
+        block = spec["block"]
         beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
         self.beats += dt / beat_s
-        if spec["block"] in ("orbit", "saber"):
-            surge = 1.0 + spec.get("surge", self.SURGE) * math.sin(
-                2.0 * math.pi * self.beats / self.SURGE_BEATS)
+        if "beats" in spec:
+            surge = spec.get("surge", self.SURGE if block in ("orbit", "drift") else 0.0)
+            surge = 1.0 + surge * math.sin(2.0 * math.pi * self.beats / self.SURGE_BEATS)
             self.phase += dt * self._pace(name) * surge / (spec["beats"] * beat_s)
         g = self._ease((now - self.glide_t0) / self.GLIDE_S)
         team = self._team(dmx)
         sides = {s: t[2] for s, t in team.items()}
-        self._step_wander({s: self._sign_lag(spec, *team[s]) for s in team}, now, beat_s, eng)
         ring, lasers = self.effects(name, sides, now)
+        laser_fade = self.LASER_FADE.get(name, self.LASER_FADE_S)
+        if self.laser_held:
+            laser_fade = self.LASER_HELD_FADE_S
         # Hands on: the tap chase (holding the playing scene) and a finger on a head's dot.
         frenzy = bool(getattr(eng, "_tapchase_active", False)) and name not in self.NO_X
         self._frenzy_w = self._approach(self._frenzy_w, frenzy, dt,
@@ -6074,24 +6166,34 @@ class HeadMotion:
             if frenzy:
                 k = eng._beat_index(beat_s)
                 lasers = {s: (k % 2 == 0) == (side > 0) for s, side in sides.items()}
+                laser_fade = 0.0
             kick = now - getattr(eng, "_beat_light_t", 0.0) < self.BEAT_FX_S and name != "off"
             groups = SceneEngine.SCENE_GROUPS
             if kick and name in groups["CRAZY"]:
                 lasers = {s: True for s in sides}
+                laser_fade = 0.0
             if kick and name in groups["NORMAL"]:
                 ring = kick_ring = True
             for s in hand:
                 lasers[s] = True
-        self.laser_starts = {s for s, on in lasers.items() if on}
-        self.laser_on = bool(self.laser_starts)
         if name in self.RING_VALUE:
             pairs = self.RING_VALUE[name]
             ring_val, ring_speed = pairs[int(self.beats // self.RING_CYCLE_BEATS) % len(pairs)]
         else:
             ring_val, ring_speed = self.RING_KICK
+        # What the wire shows for colour: the white LED alone, the spin's own lighting
+        # (the scene's dark moments ignored), Siren's alternating tints.
+        dmx.white_only = name in self.WHITE_LED
+        dmx.head_hold = block == "spin"
+        tints = {}
         h = dmx.head
+        levels = {}
         for start, (k, n, side, d) in team.items():
-            pan, tilt = self._scene_pose(start, k, n, side, d, now, beat_s, eng)
+            pan, tilt, want = self._scene_pose(start, k, n, side, d, now, beat_s, eng)
+            if name == "siren":
+                tints[start] = self.SIREN_TINTS[(k + self._lap) % 2]
+            if name in self.BEAM_TWINKLE:
+                want = self._twinkle_beam(start, now, beat_s)
             if g < 1.0 and start in self.glide_from:
                 p0, t0 = self.glide_from[start]
                 pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
@@ -6102,30 +6204,40 @@ class HeadMotion:
             fw = self._ease(self._frenzy_w)
             if fw > 0.0:
                 fp, ft = self.path("frenzy", self._frenzy_ph)
-                pan, tilt = pan + (fp * side - pan) * fw, tilt + (ft * side - tilt) * fw
+                pan, tilt = pan + (fp * side - pan) * fw, tilt + (ft - tilt) * fw
+                want = max(want, fw)
             hw = self._ease(self._hand_w.get(start, 0.0))
             pan, tilt = pan * (1.0 - hw), tilt * (1.0 - hw)     # held: glide straight up
             tilt = max(-self.MAX_TILT_DEG, min(self.MAX_TILT_DEG, tilt))
             pan = max(-self.MAX_PAN_DEG, min(self.MAX_PAN_DEG, pan))
             self.pos[start] = (pan, tilt)
-            want = 1.0 if start in hand else self._beam_target(start, k, n, side, d, now, beat_s)
+            if start in hand:
+                want = 1.0
             b = self.beam.get(start, 1.0)
-            step = dt / self.BEAM_FADE_S
+            step = dt / self.BEAM_FADE.get(name, self.BEAM_FADE_S)
             b = min(want, b + step) if want > b else max(want, b - step)
             self.beam[start] = b
+            lv = self._laser_lv.get(start, 0.0)
+            target = 1.0 if lasers[start] else 0.0
+            lv = target if laser_fade <= 0.0 else (
+                min(target, lv + dt / laser_fade) if target > lv else max(target, lv - dt / laser_fade))
+            self._laser_lv[start] = lv
+            levels[start] = lv
             dmx.set_head(start,
                          pan=h["home_pan"] + h["pan_sign"] * pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + h["tilt_sign"] * tilt / float(h["tilt_deg"]) * 255.0,
                          ring=ring_val if ring and (
-                             name not in self.RING_FOLLOW or kick_ring
-                             or (b > 0.5 and self._lit(start) >= self.LASER_FOLLOW_V)) else 0,
-                         laser=lasers[start], dimmer=b)
+                             name not in self.RING_FOLLOW or kick_ring or b > 0.5) else 0,
+                         laser=float(lv), dimmer=b)
             if self.ring_try is not None:
                 dmx.set_head(start, ring=self.ring_try)
                 ring_speed = self.ring_speed_try or 0
             elif self.ring_speed_try is not None:
                 ring_speed = self.ring_speed_try
             dmx.set_ring_speed(start, ring_speed)
+        dmx.head_tint = tints
+        self.laser_starts = {s for s, lv in levels.items() if lv > 0.3}
+        self.laser_on = bool(self.laser_starts)
 
 
 _PULSE_KEEP = object()
@@ -23910,7 +24022,7 @@ class SceneEngine:
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _hollywood_loop(self):
-        """Hollywood: the whole stage dark except the moving heads, full white, sweeping the sky
+        """Hollywood: the whole stage dark except the moving heads, white LED, sweeping the sky
         slowly (HeadMotion's "hollywood" row does the moving). Colour, speed and drift don't
         change the light; speed only paces the heads. Repainted every half second so nothing
         else (a stray flash, a late write) can leave a light on."""
@@ -23919,17 +24031,14 @@ class SceneEngine:
         for i, a in enumerate(self.light_map):
             if a and is_dmx(a) and dmx is not None and dmx.is_head(dmx_start(a)):
                 heads.update(self._dev_slot_list(i))
-        DmxOutput.full_white = True     # the heads' brightest: RGB and the white LED together
-        try:
-            while not self._tls.stop.is_set() and self._is_current():
-                for s_ in range(self._n_slots()):
-                    if s_ in heads:
-                        self._set_slot(s_, 255, 255, 255)
-                    else:
-                        self._set_slot(s_, 0, 0, 0)
-                self._tls.stop.wait(0.5)
-        finally:
-            DmxOutput.full_white = False
+        # The heads show the white LED alone (HeadMotion.WHITE_LED, user 2026-10-13).
+        while not self._tls.stop.is_set() and self._is_current():
+            for s_ in range(self._n_slots()):
+                if s_ in heads:
+                    self._set_slot(s_, 255, 255, 255)
+                else:
+                    self._set_slot(s_, 0, 0, 0)
+            self._tls.stop.wait(0.5)
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 

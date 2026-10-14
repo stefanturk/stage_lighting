@@ -175,29 +175,49 @@ def main():
         par = list(dmx.buf[109:116])
         check("the pars' layout is untouched", par[0] == 255 and par[4:] == [0, 0, 0], par)
 
-        print("9. heads move smoothly, mirror-image, ring on in Chase")
+        print("9. heads move smoothly, mirror-image; spins go dark to snap back")
         dmx.prime_heads()               # undo 8's hand-placed position
         time.sleep(1.2)                 # HeadMotion naps 1s while no head is set up
-        eng.set_scene("chase", instant=True, reason="test")
-        trace, rings = [], set()
-        for _ in range(100):
+        eng.set_scene("aurora", instant=True, reason="test")
+        time.sleep(2.8)                 # past the scene-change glide
+        trace = []
+        for _ in range(60):
             trace.append([(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts])
-            rings.add(dmx.buf[19] > 0)
             time.sleep(0.04)
         step = max(abs(a[k][j] - b[k][j]) for a, b in zip(trace, trace[1:])
                    for k in range(2) for j in range(2))
         check("they move", len({tuple(t[0]) for t in trace}) > 20,
               "%d positions" % len({tuple(t[0]) for t in trace}))
-        jumps = [(i, a, b) for i, (a, b) in enumerate(zip(trace, trace[1:]))
-                 if max(abs(a[k][j] - b[k][j]) for k in range(2) for j in range(2)) > 8]
-        check("no jumps (a glide, not a snap)", step <= 8, "biggest step %d %s" % (step, jumps[:2]))
-        # mirror = the right head's pan reflected; both lean the same way (2026-10-12 rework)
+        check("no jumps (a glide, not a snap)", step <= 8, "biggest step %d" % step)
+        # mirror = the right head's pan reflected; both lean the same way
         check("mirror-image", all(abs(t[0][0] + t[1][0] - 256) <= 1
                                   and abs(t[0][1] - t[1][1]) <= 1 for t in trace[-10:]),
               trace[-1])
-        # The ring chases with the dots: on while the head's beam is lit, off while it's dark.
-        check("ring comes and goes with the chase", rings == {True, False}, rings)
-        check("laser off (Chase has none without Auto Laser)", dmx.buf[18] == 0, dmx.buf[18])
+        check("low: leaning well over toward the audience",
+              all(t[0][1] > 128 + 40 for t in trace), trace[-1])
+        # Siren: lit while it turns, dark while it snaps back, never both dark at once.
+        hm = eng.heads
+        eng.set_scene("siren", instant=True, reason="test")
+        hm.phase = 0.0
+        time.sleep(2.8)
+        samples = []
+        t_end = time.monotonic() + 5.0
+        while time.monotonic() < t_end:
+            samples.append([(hm.pos[s][0], hm.beam[s]) for s in dmx.head_starts])
+            time.sleep(0.04)
+        both_dark = sum(1 for sm in samples if all(x[1] < 0.05 for x in sm))
+        check("Siren: never both heads dark", both_dark == 0, "%d samples" % both_dark)
+        # each head turns one way while lit; moving the other way is the snap back
+        fwd = [sum((b[k][0] - a[k][0]) > 0 for a, b in zip(samples, samples[1:]))
+               - sum((b[k][0] - a[k][0]) < 0 for a, b in zip(samples, samples[1:]))
+               for k in range(2)]
+        back_lit = [(a[k], b[k]) for a, b in zip(samples, samples[1:]) for k in range(2)
+                    if (b[k][0] - a[k][0]) * fwd[k] < 0 and abs(b[k][0] - a[k][0]) > 3
+                    and b[k][1] > 0.5]
+        check("Siren: dark whenever it snaps back", not back_lit, back_lit[:2])
+        check("Siren: no laser", all(dmx.buf[s + 8] == 0 for s in dmx.head_starts))
+        rings = {dmx.buf[19] for _ in range(1)}
+        check("Siren: the police ring (180)", rings == {180}, rings)
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
         check("Off glides home", [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts]
