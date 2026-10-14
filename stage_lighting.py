@@ -5612,7 +5612,7 @@ class HeadMotion:
         "stars": dict(block="drift", team="random", beats=6, pan=(0, 90), lean=(30, 10)),
         # Hollywood: searchlights in the sky, sweeping down lower now and then. Slow even
         # though it's a Hold scene.
-        "hollywood": dict(block="drift", team="random", beats=8, pan=(0, 170), lean=(30, 20),
+        "hollywood": dict(block="drift", team="random", beats=8, pan=(0, 160), lean=(30, 20),
                           pace="calm"),
         # Dynamic
         "all": _HOME,
@@ -5759,8 +5759,8 @@ class HeadMotion:
         self._stroke_c = {}         # Everywhere: stroke cycle -> the zone centre it sweeps
         self._cycle_s = 8.0         # seconds one move cycle takes right now (see _tick)
         self._lit_from = {}         # reset spin: head start -> first lap it may light (scene entry)
-        self._ring = {}             # head start -> (ring pattern, monotonic time it came on)
-        self._ring_spd = {}         # head start -> eased ring spin speed
+        self._ring = None           # (ring pattern, monotonic time it came on), every head
+        self._ring_spd = None       # the rings' eased spin speed, every head
         self._follow = {}           # head start -> eased lean toward Split's wipe front
         self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.beam = {}              # head start -> 0..1 the beam's dimmer, as last written
@@ -6256,8 +6256,9 @@ class HeadMotion:
         return "magenta"
 
     def _ring_pattern(self, name, start, dmx, now, speed):
-        """ch11 for a ring scene's head: its fixed pattern, or the colour the scene paints it
-        (white for a bright-white head), held for a whole turn before it may change."""
+        """ch11 for every head's ring: the scene's fixed pattern, or the colour the scene paints
+        the lead head `start` (white for bright white), held for a whole turn before it may
+        change."""
         if name in self.RING_FIXED:
             return self.RING_FIXED[name]
         if self.HEAD_FULL.get(name) == "white" or name in self.WHITE_LED:
@@ -6265,14 +6266,14 @@ class HeadMotion:
         else:
             rgb = self._rgb(start)          # the scene's colour now; its last lit one if dark
             hue = self._hue_name(rgb if max(rgb) >= 8 else dmx._head_last.get(start, rgb))
-            cur = self._ring.get(start)
+            cur = self._ring
             if hue is None:
                 return cur[0] if cur else self.RING_COLOUR["green"]
             want = self.RING_COLOUR[hue]
-        cur = self._ring.get(start)
+        cur = self._ring
         turn_s = self.RING_TURN_S * 30.0 / max(10.0, speed)
         if cur is None or (cur[0] != want and now - cur[1] >= turn_s):
-            self._ring[start] = cur = (want, now)
+            self._ring = cur = (want, now)
         return cur[0]
 
     def _follow_tilt(self, start, spec):
@@ -6373,6 +6374,7 @@ class HeadMotion:
         tempo = 60.0 / beat_s / 120.0
         tints = {}
         h = dmx.head
+        all_dark, lits = bool(team), []
         levels = {}
         for start, (k, n, side, d) in team.items():
             pan, tilt, want = self._scene_pose(start, k, n, side, d, now, beat_s, eng)
@@ -6426,27 +6428,35 @@ class HeadMotion:
                 min(target, lv + dt / fade) if target > lv else max(target, lv - dt / fade))
             self._laser_lv[start] = lv
             levels[start] = lv
-            # ring spin speed follows the scene: its pace, the tempo, how lit the head is
-            lit = 1.0 if dmx.head_full else self._lit(start)
-            spd_want = (self.RING_SPEED_BASE * self._pace(name) * tempo * (0.5 + 0.8 * lit))
-            lo, hi = self.RING_SPEED_RANGE
-            spd_want = max(lo, min(hi, spd_want))
-            spd = self._ring_spd.get(start, spd_want)
-            spd += (spd_want - spd) * min(1.0, dt / self.RING_SPEED_EASE_S)
-            self._ring_spd[start] = spd
-            ring_speed = int(round(spd))
-            ring_val = (self._ring_pattern(name, start, dmx, now, spd)
-                        if ring and not dark else 0)
+            all_dark = all_dark and dark
+            lits.append(1.0 if dmx.head_full else self._lit(start))
             dmx.set_head(start,
                          pan=h["home_pan"] + h["pan_sign"] * pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + h["tilt_sign"] * tilt / float(h["tilt_deg"]) * 255.0,
-                         ring=ring_val, laser=float(lv), dimmer=b)
+                         laser=float(lv), dimmer=b)
+        # The ring: one pattern, one speed, on and off together on every head ("I want the
+        # head's rings to always be in sync", 2026-10-14). Its colour is the first head's, its
+        # speed follows the scene's pace, the tempo and how lit the heads are on average. It
+        # goes out once every head is dark and travelling (Siren's heads take turns, so "any
+        # head dark" would leave its ring off for good).
+        if team:
+            lit = sum(lits) / len(lits)
+            spd_want = (self.RING_SPEED_BASE * self._pace(name) * tempo * (0.5 + 0.8 * lit))
+            lo, hi = self.RING_SPEED_RANGE
+            spd_want = max(lo, min(hi, spd_want))
+            spd = self._ring_spd if self._ring_spd is not None else spd_want
+            spd += (spd_want - spd) * min(1.0, dt / self.RING_SPEED_EASE_S)
+            self._ring_spd = spd
+            ring_speed = int(round(spd))
+            lead = min(team, key=lambda s: team[s][0])
+            ring_val = self._ring_pattern(name, lead, dmx, now, spd) if ring and not all_dark else 0
             if self.ring_try is not None:
-                dmx.set_head(start, ring=self.ring_try)
-                ring_speed = self.ring_speed_try or 0
+                ring_val, ring_speed = self.ring_try, self.ring_speed_try or 0
             elif self.ring_speed_try is not None:
                 ring_speed = self.ring_speed_try
-            dmx.set_ring_speed(start, ring_speed)
+            for start in team:
+                dmx.set_head(start, ring=ring_val)
+                dmx.set_ring_speed(start, ring_speed)
         dmx.head_tint = tints
         self.laser_starts = {s for s, lv in levels.items() if lv > 0.3}
         self.laser_on = bool(self.laser_starts)
