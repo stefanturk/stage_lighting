@@ -4989,7 +4989,7 @@ class DmxOutput:
                      "ring": 11, "laser": 10, "fixed": {"5": 0, "12": 0, "13": 0},
                      "motor_speed": 0, "ring_on": 128, "laser_on": 255,
                      "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180,
-                     "pan_sign": 1, "tilt_sign": 1, "aim_offset_deg": 45.0}
+                     "pan_sign": 1, "tilt_sign": 1, "aim_offset_deg": -45.0}
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -6367,8 +6367,8 @@ class HeadMotion:
         else:
             repaint = False
         dark_moves = block in ("spin", "stroke", "hop") and spec.get("kind") != "pendulum"
-        # The real audience is aim_offset_deg clockwise of the scene's pan 0 (user, 2026-10-14:
-        # "forward is actually 45 degrees to the right"). Every pose is turned by it, in the
+        # The real audience is aim_offset_deg from the scene's pan 0 (-45: the user saw +pan turn
+        # counter-clockwise, 2026-10-14, confirmed with pose_try). Every pose is turned by it, in the
         # head's own frame, so glides and the rollout start where the head really is. A full
         # reset lap is left alone: it looks the same turned, and the turn would only push it
         # into the travel stop. Home ("all", "off") is turned too: straight up, square to the
