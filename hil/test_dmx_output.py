@@ -170,7 +170,7 @@ def main():
         check("colour lands as RGBW, white = the shared part", c[:4] == [255, 200, 40, 40], c)
         dmx.set_head(10, pan=10, tilt=250, ring=True, laser=False)
         check("set_head writes position and the ring",
-              list(dmx.buf[9:11]) == [10, 250] and dmx.buf[18] > 0 and dmx.buf[19] == 0,
+              list(dmx.buf[9:11]) == [10, 250] and dmx.buf[19] > 0 and dmx.buf[18] == 0,
               list(dmx.buf[9:22]))
         par = list(dmx.buf[109:116])
         check("the pars' layout is untouched", par[0] == 255 and par[4:] == [0, 0, 0], par)
@@ -182,7 +182,7 @@ def main():
         trace, rings = [], set()
         for _ in range(100):
             trace.append([(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts])
-            rings.add(dmx.buf[18] > 0)
+            rings.add(dmx.buf[19] > 0)
             time.sleep(0.04)
         step = max(abs(a[k][j] - b[k][j]) for a, b in zip(trace, trace[1:])
                    for k in range(2) for j in range(2))
@@ -197,7 +197,7 @@ def main():
               trace[-1])
         # The ring chases with the dots: on while the head's beam is lit, off while it's dark.
         check("ring comes and goes with the chase", rings == {True, False}, rings)
-        check("laser off (Chase has none without Auto Laser)", dmx.buf[19] == 0, dmx.buf[19])
+        check("laser off (Chase has none without Auto Laser)", dmx.buf[18] == 0, dmx.buf[18])
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
         check("Off glides home", [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts]

@@ -4965,9 +4965,13 @@ class DmxOutput:
                 "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
                 "enabled": True}
     # Moving heads (settings "dmx" -> "heads"), a second fixture profile on the same universe.
-    # Written 2026-10-12 BEFORE the heads arrived: the 13-channel layout below is a GUESS from
-    # the listing (13CH, RGBW beam, a 12-LED "horse racing" ring, a green laser, 450/180 degrees).
-    # Confirming it means editing this block or the settings, nothing else -- same as the pars.
+    # 13-channel layout confirmed by eye on the first head, 2026-10-13 (address A010):
+    #   1 pan (0..255 = ~450 deg)   2 tilt (128 = straight up; lower leans toward the plug side)
+    #   3 motor speed (higher = SLOWER)   4 dimmer   5 strobe (untested, held 0)
+    #   6-9 R G B W (a real white LED)   10 green laser (dimmable: 10 = dim, 255 = full)
+    #   11 ring pattern (0 off; 20 red/green spin, 70 green/blue full, 128 green slow spin,
+    #      170 red+green counter-spin, 230+ fast multicolour flashing)   12 ring spin speed
+    #   13 the head's own auto show (held 0)
     # Addresses (layout 2, 2026-10-12): the heads own 1-100 -- 10, 30, 50, 70, at most
     # HEAD_MAX -- and the pars start above them at 110, 120, ... The heads are the rig's own;
     # pars are borrowed add-ons, so they take what's left. Was pars 10.. and heads 300..; see
@@ -4982,8 +4986,8 @@ class DmxOutput:
     HEAD_MAX = 4
     HEAD_DEFAULTS = {"count": 0, "start": 10, "spacing": 20, "footprint": 13,
                      "pan": 1, "tilt": 2, "speed": 3, "dimmer": 4, "rgbw": [6, 7, 8, 9],
-                     "ring": 10, "laser": 11, "fixed": {"5": 0, "12": 0, "13": 0},
-                     "motor_speed": 0, "ring_on": 128, "laser_on": 128,
+                     "ring": 11, "laser": 10, "fixed": {"5": 0, "12": 0, "13": 0},
+                     "motor_speed": 0, "ring_on": 128, "laser_on": 255,
                      "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180}
 
     def __init__(self, cfg=None):
