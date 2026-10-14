@@ -5563,7 +5563,25 @@ class HeadMotion:
     SABER_S = 0.25              # Lightsabers: how quickly a head leans in when its side lights
     FOLLOW_S = 0.3              # Split: how quickly a head turns after the wipe front
     AIM = {"left": (-90, 45), "right": (90, 45), "front": (180, 45), "back": (0, 45)}
-    RING_SCENES = {"chase", "rainbow", "wave", "disco", "siren", "lightsabers"}
+    # The ring per scene: (ch11 pattern, ch12 spin speed) pairs, picked by the user at the ring
+    # audition on the real head, 2026-10-13. Patterns come in bands 10 wide (0-9 off): 40 rainbow
+    # spin, 50 full RGB, 90/100/110 a dot running round, 120/130/140 a growing green/red/blue
+    # ring, 150 yellow ring, 170/180 red+green / blue+red spinning opposite ways, 190 "Venn
+    # diagram", 210/220 colour-changing; 230+ flashes everything (too much). Speed is smooth:
+    # 30 slow, 70 mid, 128 fast, 255 almost a strobe (good only briefly). A scene with several
+    # pairs moves on to the next every RING_CYCLE_BEATS.
+    RING_VALUE = {"rainbow": [(40, 70)],
+                  "siren": [(180, 128)],
+                  "aurora": [(120, 30), (190, 30)],
+                  "wave": [(120, 70), (130, 70), (140, 70)],
+                  "chase": [(90, 128), (100, 128), (110, 128)],
+                  "disco": [(50, 128), (210, 128), (220, 128)],
+                  "lightsabers": [(170, 70)],
+                  "stage": [(150, 30)], "audience": [(150, 30)],
+                  "strobe": [(40, 255)]}
+    RING_SCENES = frozenset(RING_VALUE)
+    RING_CYCLE_BEATS = 16.0
+    RING_KICK = (120, 128)      # Beat Light's ring flash in a Normal scene without a ring
     # How each scene plays the green laser, head by head (2026-10-12; the laser is taken to be
     # on/off only, so every pattern is timing, never brightness). Unlisted scenes: off.
     #   follow    a head's laser is on while the scene lights that head's own beam
@@ -6066,6 +6084,11 @@ class HeadMotion:
                 lasers[s] = True
         self.laser_starts = {s for s, on in lasers.items() if on}
         self.laser_on = bool(self.laser_starts)
+        if name in self.RING_VALUE:
+            pairs = self.RING_VALUE[name]
+            ring_val, ring_speed = pairs[int(self.beats // self.RING_CYCLE_BEATS) % len(pairs)]
+        else:
+            ring_val, ring_speed = self.RING_KICK
         h = dmx.head
         for start, (k, n, side, d) in team.items():
             pan, tilt = self._scene_pose(start, k, n, side, d, now, beat_s, eng)
@@ -6093,12 +6116,16 @@ class HeadMotion:
             dmx.set_head(start,
                          pan=h["home_pan"] + h["pan_sign"] * pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + h["tilt_sign"] * tilt / float(h["tilt_deg"]) * 255.0,
-                         ring=ring and (name not in self.RING_FOLLOW or kick_ring
-                                        or (b > 0.5 and self._lit(start) >= self.LASER_FOLLOW_V)),
+                         ring=ring_val if ring and (
+                             name not in self.RING_FOLLOW or kick_ring
+                             or (b > 0.5 and self._lit(start) >= self.LASER_FOLLOW_V)) else 0,
                          laser=lasers[start], dimmer=b)
             if self.ring_try is not None:
                 dmx.set_head(start, ring=self.ring_try)
-            dmx.set_ring_speed(start, self.ring_speed_try or 0)
+                ring_speed = self.ring_speed_try or 0
+            elif self.ring_speed_try is not None:
+                ring_speed = self.ring_speed_try
+            dmx.set_ring_speed(start, ring_speed)
 
 
 _PULSE_KEEP = object()
