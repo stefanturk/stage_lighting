@@ -199,7 +199,10 @@ def main():
         hm = eng.heads
         eng.set_scene("siren", instant=True, reason="test")
         hm.phase = 0.0
-        time.sleep(2.8)
+        time.sleep(0.2)
+        check("Siren: dark on the way in (no lit frame at the old lean)",
+              all(hm.beam[s] < 0.05 for s in dmx.head_starts), hm.beam)
+        time.sleep(2.6 + hm._cycle_s)   # past the glide and one lap, so both heads have lit
         samples = []
         t_end = time.monotonic() + 5.0
         while time.monotonic() < t_end:
@@ -227,25 +230,19 @@ def main():
         hm = eng.heads
         sides = {10: 1, 30: -1}
         las = lambda name: hm.effects(name, sides)[1]
-        check("Ocean: no laser", las("ocean") == {10: False, 30: False}, las("ocean"))
+        check("Fireworks: no laser", las("fireworks") == {10: False, 30: False}, las("fireworks"))
+        check("Disco: no laser (it has the ring)", not any(las("disco").values()))
         hm.laser_held = True
-        check("...held: both solid on", las("ocean") == {10: True, 30: True})
+        check("...held: both solid on", las("fireworks") == {10: True, 30: True})
         check("held wins in a patterned scene too", las("disco") == {10: True, 30: True})
+        check("...and turns the ring off (never all three)", hm.effects("disco", sides)[0] is False)
         hm.laser_held_t = time.monotonic() - hm.LASER_HOLD_MAX_S - 1
         check("a hold whose release never came lets go by itself", hm.laser_held is False)
         check("Off is always dark", las("off") == {10: False, 30: False})
-        cols = {10: (255, 0, 0), 30: (255, 0, 0)}
-        hm._rgb = lambda st: cols[st]
-        hm._recolor = {st: (c, -1e9) for st, c in cols.items()}
-        check("Disco: no laser while a head's colour holds", not any(las("disco").values()))
-        cols[10] = (0, 0, 255)
-        check("...a flash on the head whose colour flips", las("disco") == {10: True, 30: False},
-              las("disco"))
-        del hm._rgb
         hm.auto_laser, hm.beats = True, 60.0
-        check("Auto Laser: on in Ocean's last 4 bars of 16", las("ocean") == {10: True, 30: True})
+        check("Auto Laser: on in Chase's last 4 bars of 16", any(las("chase").values()))
         hm.beats = 10.0
-        check("...off for the rest", not any(las("ocean").values()))
+        check("...off for the rest", not any(las("chase").values()))
         hm.auto_laser = False
     finally:
         sw._sendto_safe = real_send
