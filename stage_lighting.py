@@ -5794,6 +5794,10 @@ class HeadMotion:
         # head lit and held at that pan/tilt in the scene frame (pan 0 = the audience, + =
         # clockwise; tilt = lean from straight up), to check by eye which way is which.
         self.pose_try = None
+        # Ring cycle audition (POST /heads {"ring_cycle": [120, 130, ...]}, null clears): the
+        # patterns one whole turn each, back to back, at ring_speed_try (default 30).
+        self.ring_cycle = None
+        self._cycle_t0 = None
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
 
@@ -6471,7 +6475,16 @@ class HeadMotion:
             ring_speed = int(round(spd))
             lead = min(team, key=lambda s: team[s][0])
             ring_val = self._ring_pattern(name, lead, dmx, now, spd) if ring and not all_dark else 0
-            if self.ring_try is not None:
+            if self.ring_cycle:
+                # one whole turn per pattern, back to back; a short blank first so the
+                # heads' own ring animations start the first turn with the clock
+                ring_speed = self.ring_speed_try if self.ring_speed_try is not None else 30
+                if self._cycle_t0 is None:
+                    self._cycle_t0 = now + 0.15
+                el = now - self._cycle_t0
+                ring_val = 0 if el < 0.0 else self.ring_cycle[
+                    int(el / self._ring_turn_s(ring_speed)) % len(self.ring_cycle)]
+            elif self.ring_try is not None:
                 ring_val, ring_speed = self.ring_try, self.ring_speed_try or 0
             elif self.ring_speed_try is not None:
                 ring_speed = self.ring_speed_try
@@ -27318,12 +27331,17 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if key in body:
                         v = body[key]
                         setattr(engine.heads, key, None if v is None else max(0, min(255, int(v))))
+                if "ring_cycle" in body:                        # ring cycle audition
+                    v = body["ring_cycle"]
+                    engine.heads.ring_cycle = [max(0, min(255, int(x))) for x in v] if v else None
+                    engine.heads._cycle_t0 = None
                 if "pose_try" in body:                          # pose audition; null clears
                     v = body["pose_try"]
                     engine.heads.pose_try = None if v is None else (float(v[0]), float(v[1]))
                 self._json({"auto_laser": engine.heads.auto_laser,
                             "laser_held": engine.heads.laser_held,
                             "pose_try": engine.heads.pose_try,
+                            "ring_cycle": engine.heads.ring_cycle,
                             "ring_try": engine.heads.ring_try,
                             "ring_speed_try": engine.heads.ring_speed_try})
             elif self.path == "/pulse_style":
