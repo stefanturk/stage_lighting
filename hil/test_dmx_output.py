@@ -178,7 +178,7 @@ def main():
         print("9. heads move smoothly, mirror-image; spins go dark to snap back")
         dmx.prime_heads()               # undo 8's hand-placed position
         time.sleep(1.2)                 # HeadMotion naps 1s while no head is set up
-        eng.set_scene("aurora", instant=True, reason="test")
+        eng.set_scene("audience", instant=True, reason="test")
         time.sleep(2.8)                 # past the scene-change glide
         trace = []
         for _ in range(60):
@@ -201,7 +201,7 @@ def main():
         hm = eng.heads
         eng.set_scene("siren", instant=True, reason="test")
         hm.phase = 0.0
-        time.sleep(0.2)
+        time.sleep(0.4)                 # past the 0.3 s beam fade from the lit Audience
         check("Siren: dark on the way in (no lit frame at the old lean)",
               all(hm.beam[s] < 0.05 for s in dmx.head_starts), hm.beam)
         time.sleep(2.6 + hm._cycle_s)   # past the glide and one lap, so both heads have lit
@@ -268,6 +268,22 @@ def main():
                                                 for s in dmx.head_starts))
         hm.disco = False
         hm.laser_held_t = None
+
+        print("12. Sparkle: lasers + green ring, beam black with the dimmer kept up")
+        eng.set_scene("sparkle", instant=True, reason="test")
+        time.sleep(1.5)
+        check("Sparkle: laser full, dimmer full, RGBW black, green ring",
+              all(dmx.buf[s + 8] == 255 and dmx.buf[s + 2] == 255
+                  and dmx.buf[s + 4:s + 8] == bytearray(4) and dmx.buf[s + 9] == 120
+                  for s in dmx.head_starts),
+              [chans(dmx, "dmx:%d" % s) for s in dmx.head_starts])
+        eng.set_scene("pulse", instant=True, reason="test")
+        hm.disco = True
+        time.sleep(1.5)
+        check("Dim: heads dark, no ring, Disco Ball ignored",
+              all(dmx.buf[s + 2] == 0 and dmx.buf[s + 9] == 0 for s in dmx.head_starts),
+              [chans(dmx, "dmx:%d" % s) for s in dmx.head_starts])
+        hm.disco = False
     finally:
         sw._sendto_safe = real_send
         sl.SETTINGS_PATH = real_path
