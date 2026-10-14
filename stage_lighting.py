@@ -5611,9 +5611,10 @@ class HeadMotion:
         "heartbeat": dict(block="orbit", team="together", beats=16, az=0, pan=10, lean=35, nod=5),
         # Disco: straight up, swinging all the way left then all the way right, fast ("lights
         # straight up but spinning left and then right all the way, pretty fast", 2026-10-14);
-        # `fast` lifts the lit speed cap. The beam pulses with the hits.
-        "disco": dict(block="spin", kind="pendulum", team="mirror", beats=6, pan=MAX_PAN_DEG,
-                      lean=0, nod=0, fast=True),
+        # `fast` lifts the lit speed cap. Then 4x slower and a steady beam ("Disco heads can
+        # spin 4x slower and not flash", 2026-10-14); `steady` skips the hit pulse.
+        "disco": dict(block="spin", kind="pendulum", team="mirror", beats=24, pan=MAX_PAN_DEG,
+                      lean=0, nod=0, fast=True, steady=True),
         # Hold: the fast ones at the top speed
         # Stage: every head on the one spot mid-stage, a little behind the speakers, white.
         "stage": dict(block="orbit", team="mirror", beats=16, az=115, pan=6, lean=55, nod=4),
@@ -6291,6 +6292,8 @@ class HeadMotion:
             f = self._ease(1.0 - abs(2.0 * u - 1.0))
             pan = sign * (-R + 2.0 * R * f)
             tilt = spec["lean"] + spec.get("nod", 0) * math.sin(4.0 * math.pi * u)
+            if spec.get("steady"):
+                return pan, tilt, 1.0, 0, u
             e = (1.0 - self.engine._beat_frac(beat_s)) ** 2
             return pan, tilt, self.DISCO_FLOOR + (1.0 - self.DISCO_FLOOR) * e, 0, u
         # heads take turns a lap apart; `sync` (Mirror): the same lap, reflected
