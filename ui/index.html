@@ -405,7 +405,7 @@
                        padding: 20px; pointer-events: none; }
     .pt-readout { color: #888; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
     #pt-edit.on { background: #3a2a10; color: #fc6; border-color: #a73 !important; }
-    #laser-btn.hidden, .auto-laser-block.hidden, .device-dmx-hint.hidden { display: none; }
+    #laser-btn.hidden, .head-only-block.hidden, .device-dmx-hint.hidden { display: none; }
     #tap-btn.auto-locked {
       opacity: 0.6;
     }
@@ -2595,17 +2595,9 @@
         </label>
         <div class="pulse-label">mic light</div>
       </div>
-      <div class="pulse-block auto-laser-block hidden" id="auto-laser-block"
-           title="The moving heads' green laser joins in by itself for 4 bars in every 16: solid in Ocean and Aurora, left/right in Chase, on the beat in Fireworks">
-        <label class="pulse-toggle">
-          <input type="checkbox" id="auto-laser-toggle" onchange="setAutoLaser(this.checked)">
-          <span class="pulse-slider"></span>
-        </label>
-        <div class="pulse-label">auto laser</div>
-      </div>
       <!-- Disco Ball (2026-10-14): every moving head throws bright white onto the ball (its
            spot is set in Admin > Pointing), ring and lasers hard off. The bulbs keep playing. -->
-      <div class="pulse-block auto-laser-block hidden" id="disco-block"
+      <div class="pulse-block head-only-block hidden" id="disco-block"
            title="Moving heads: bright white onto the disco ball, nothing else. Aim it in Admin > Pointing">
         <label class="pulse-toggle">
           <input type="checkbox" id="disco-toggle" onchange="setDisco(this.checked)">
@@ -4260,7 +4252,6 @@
       const has = data.heads > 0;
       document.getElementById('disco-block')?.classList.toggle('hidden', !has);
       document.getElementById('laser-btn')?.classList.toggle('hidden', !has);
-      document.getElementById('auto-laser-block')?.classList.toggle('hidden', !has);
       document.getElementById('laser-btn')?.classList.toggle('on', !!data.laser_on);
       const dots = new Set(data.laser_dots || []);
       document.querySelectorAll('.light.laser').forEach(el => {
@@ -4268,8 +4259,6 @@
       });
       dots.forEach(i => document.getElementById(`light-${i}`)?.classList.add('laser'));
       _paintHeadPose(data.head_pose || {});
-      const a = document.getElementById('auto-laser-toggle');
-      if (a && !cmdHeld('autolaser')) a.checked = !!data.auto_laser;
     }
     if (data.pulse_firing !== undefined && !!data.pulse_firing !== pulseFiring) {
       pulseFiring = !!data.pulse_firing;
@@ -5298,15 +5287,6 @@
   let pulseFiring  = false;   // mirrors the server's pulse_firing — ON is not the same as FLASHING
   let pulseFireSeq = null;    // mirrors pulse_fire_seq; null until the first poll, so a page load
                               // mid-set does not blink once for a flash that already happened
-
-  function setAutoLaser(on) {
-    holdCmd('autolaser');
-    fetch('/heads', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ auto_laser: on }),
-    }).catch(() => {});
-  }
 
   // The laser button is momentary: down = show, any kind of let-go = hide.
   (function wireLaserBtn() {

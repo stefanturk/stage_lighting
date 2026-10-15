@@ -231,7 +231,7 @@ def main():
                                      for s in dmx.head_starts) and dmx.buf[18] == 0,
               [(dmx.buf[s - 1], dmx.buf[s]) for s in dmx.head_starts])
 
-        print("10. the laser: per-head patterns, the button and Auto Laser")
+        print("10. the laser: per-head patterns and the button")
         hm = eng.heads
         sides = {10: 1, 30: -1}
         las = lambda name: hm.effects(name, sides)[1]
@@ -244,11 +244,7 @@ def main():
         hm.laser_held_t = time.monotonic() - hm.LASER_HOLD_MAX_S - 1
         check("a hold whose release never came lets go by itself", hm.laser_held is False)
         check("Off is always dark", las("off") == {10: False, 30: False})
-        hm.auto_laser, hm.beats = True, 60.0
-        check("Auto Laser: on in Chase's last 4 bars of 16", any(las("chase").values()))
-        hm.beats = 10.0
-        check("...off for the rest", not any(las("chase").values()))
-        hm.auto_laser = False
+        check("Chase: no laser of its own", not any(las("chase").values()))
 
         print("11. Disco Ball: the heads on their spot, full white, ring and laser hard off")
         hm.set_spot("disco", 10, 30.0, 40.0)

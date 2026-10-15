@@ -5807,12 +5807,8 @@ class HeadMotion:
     # this long so a flicker doesn't read as a glitch.
     LASER_MIN_S = 0.5
     LASER_SOFT_MIN = {"twinkle", "follow", "pingpong", "together"}
-    # Auto Laser: in these (beam-only scenes, so it never makes three effects at once) the laser
-    # comes on by itself for the last AUTO_LASER_ON of every AUTO_LASER_CYCLE beats -- 4 bars in
-    # every 16 -- in its pattern.
-    AUTO_LASER_SCENES = {"chase": "pingpong"}
-    AUTO_LASER_CYCLE = 64.0
-    AUTO_LASER_ON = 16.0
+    # (Auto Laser, the switch that added lasers to Chase now and then, was removed: "Remove
+    # auto laser. Not needed. Holding laser is good!", 2026-10-14.)
     # Beat Light on the heads: in Crazy scenes each flash blips the laser, in Normal scenes it
     # flashes the ring, for this long -- never adding the third effect to a scene with two.
     # Dark scenes: neither.
@@ -5851,8 +5847,7 @@ class HeadMotion:
         self._aim = 0.0             # aim_offset_deg this tick: the real audience vs scene pan 0
         self._beam_tw = {}          # head start -> (on, monotonic time to re-roll) for Sparkle
         self.laser_held_t = None     # the green laser button: monotonic time it went down
-        self.auto_laser = False
-        self.beats = 0.0            # beats since start, for Auto Laser's bar cycle
+        self.beats = 0.0            # beats since start (the surge's slow swell)
         self.laser_on = False        # what the laser is showing now (for the UI)
         self.laser_starts = set()    # ...and on which heads (for the map's green glow)
         self._laser_lv = {}          # head start -> 0..1 the laser's eased level
@@ -6194,7 +6189,7 @@ class HeadMotion:
     def effects(self, name, sides=None, now=None):
         """(ring on, {head start: laser on}) for scene `name`. `sides` is _sides()'s
         {start: +1/-1}; None reads the live DMX output. The scene's LASER_PATTERNS entry plays
-        the laser, Auto Laser adds its own pattern now and then in AUTO_LASER_SCENES, Off is
+        the laser, Off is
         always dark, and a held button wins over everything: both solid on."""
         ring = self.HEAD_ROLE.get(name) in ("ring", "ring_only", "laser_ring")
         if sides is None:
@@ -6203,9 +6198,6 @@ class HeadMotion:
         if self.laser_held:                 # the button's laser replaces the ring: never all 3
             return False, {s: True for s in sides}
         pattern = self.LASER_PATTERNS.get(name)
-        if (self.auto_laser and name in self.AUTO_LASER_SCENES
-                and self.beats % self.AUTO_LASER_CYCLE >= self.AUTO_LASER_CYCLE - self.AUTO_LASER_ON):
-            pattern = self.AUTO_LASER_SCENES[name]
         if name == "off" or pattern is None:
             return ring, {s: False for s in sides}
         now = time.monotonic() if now is None else now
@@ -27162,9 +27154,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         if (engine._scene_beat_off_t
                             and time.monotonic() - engine._scene_beat_off_t < 3.0) else None),
                     "pulse_enabled": engine.pulse_enabled,
-                    # Moving heads: the UI shows the laser button + Auto Laser only when > 0.
+                    # Moving heads: the UI shows the laser button + Disco Ball only when > 0.
                     "heads": (len(dmx_output().head_starts) if dmx_output().enabled else 0),
-                    "auto_laser": engine.heads.auto_laser,
                     "laser_on": engine.heads.laser_on,
                     "head_point": engine.heads.point_state(),
                     # Map positions of the heads lasering right now: the UI rings those dots green.
@@ -27648,14 +27639,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     save_settings_keys(pulse_enabled=on)
                 self._json({"pulse_enabled": engine.pulse_enabled})
             elif self.path == "/heads":
-                # Moving heads: the green laser button (laser: held or not) and Auto Laser.
+                # Moving heads: the green laser button (laser: held or not).
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
                 if "laser" in body:
                     engine.heads.laser_held = bool(body["laser"])
-                if "auto_laser" in body:
-                    engine.heads.auto_laser = bool(body["auto_laser"])
-                    save_settings_keys(auto_laser=engine.heads.auto_laser)
                 for key in ("ring_try", "ring_speed_try"):     # ring audition; null clears
                     if key in body:
                         v = body[key]
@@ -27685,8 +27673,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         hm.point_seen_t = time.monotonic()
                 if "disco" in body:
                     hm.disco = bool(body["disco"])
-                self._json({"auto_laser": engine.heads.auto_laser,
-                            "point": hm.point_state(),
+                self._json({"point": hm.point_state(),
                             "laser_held": engine.heads.laser_held,
                             "pose_try": engine.heads.pose_try,
                             "ring_cycle": engine.heads.ring_cycle,
@@ -28738,7 +28725,6 @@ def main():
         engine.tempo_source = "audio"
         print("[audio-tempo] Restoring audio tempo mode (waiting for USB audio device)")
 
-    engine.heads.auto_laser = bool(settings.get("auto_laser", settings.get("auto_stars", False)))
     try:
         engine.heads.spots = {str(n): {str(k): [float(a[0]), float(a[1])] for k, a in v.items()}
                               for n, v in (settings.get("head_spots") or {}).items()
