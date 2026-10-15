@@ -6538,7 +6538,8 @@
       const r = pad.getBoundingClientRect();
       // drag right = pan down (left/right were swapped on the rig, 2026-10-14)
       const pan = drag.base[0] - (e.clientX - drag.x) / r.width * PT_PAD_PAN;
-      const tilt = drag.base[1] + (e.clientY - drag.y) / r.height * PT_PAD_TILT;
+      // up/down reversed on the rig (user, 2026-10-14); left/right stays as above
+      const tilt = drag.base[1] - (e.clientY - drag.y) / r.height * PT_PAD_TILT;
       _ptSet(drag.head, pan, tilt, false);
       const now = Date.now();
       if (now - lastSend >= 50) { lastSend = now; _ptFlush(drag.head); }
