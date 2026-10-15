@@ -5731,13 +5731,21 @@ class HeadMotion:
                     "strobe": 10, "audience": 10, "stage": 10}
     RING_BREATHE_S = 16.0
     RING_BREATHE_RANGE = (30, 255)
+    # The A scenes breathe too, gentler ("include some (maybe not as much) speed variation on
+    # the circle lights", 2026-10-14): same cosine, a narrower band. ch12 below 70 all looks
+    # the same speed (RING_FLAT_SPEED), so the band starts there.
+    RING_BREATHE_SOFT = (70, 170)
+    # A circle stays at least this long before the colour match may change it ("Make circle
+    # lights last longer on a given scene before changing to another one", 2026-10-14).
+    RING_HOLD_MIN_S = 8.0
     # Counter-spin: a circle with a twin that spins the other way swaps to it every
-    # RING_TWIN_BEATS (2 bars), so it runs backwards half the time ("I want it to be counter
+    # RING_TWIN_BEATS (4 bars; was 2 until "last longer", 2026-10-14), so it runs backwards
+    # half the time ("I want it to be counter
     # spin for 1/2 the time ... Switch off every few bars", 2026-10-14). Only these have a twin:
     # R+G (20, 60) <-> 170, R+B 80 <-> B+R 180, rainbow 40 <-> colour-changing 200 (the
     # closest match -- check it by eye).
     RING_TWIN = {20: 170, 60: 170, 80: 180, 40: 200, 170: 60, 180: 80, 200: 40}
-    RING_TWIN_BEATS = 8
+    RING_TWIN_BEATS = 16
     RING_WHITE = 10
     RING_COLOUR = {"red": 130, "green": 120, "blue": 140, "yellow": 150,
                    "cyan": 70, "magenta": 80, "white": RING_WHITE}
@@ -6471,7 +6479,8 @@ class HeadMotion:
                 else:
                     want = fam[hue]
             cur = self._ring
-            if cur is None or (cur[0] != want and now - cur[1] >= self._ring_turn_s(speed)):
+            hold = max(self._ring_turn_s(speed), self.RING_HOLD_MIN_S)
+            if cur is None or (cur[0] != want and now - cur[1] >= hold):
                 self._ring = cur = (want, now)
             want = cur[0]
         if want in self.RING_TWIN and (self.engine._beat_index(beat_s)
@@ -6479,10 +6488,10 @@ class HeadMotion:
             want = self.RING_TWIN[want]
         return want
 
-    def _ring_breathe(self, now):
+    def _ring_breathe(self, now, band=None):
         """ch12 for a RING_BREATHE scene: fastest at the scene's start, slowest half a
-        RING_BREATHE_S later, back to fastest."""
-        lo, hi = self.RING_BREATHE_RANGE
+        RING_BREATHE_S later, back to fastest. `band` is (slowest, fastest)."""
+        lo, hi = band or self.RING_BREATHE_RANGE
         c = 0.5 + 0.5 * math.cos(2.0 * math.pi * (now - self.glide_t0) / self.RING_BREATHE_S)
         return int(round(lo + (hi - lo) * c))
 
@@ -6697,10 +6706,14 @@ class HeadMotion:
             spd = self._ring_spd if self._ring_spd is not None else spd_want
             spd += (spd_want - spd) * min(1.0, dt / self.RING_SPEED_EASE_S)
             self._ring_spd = spd
-            ring_speed = self._ring_breathe(now) if name in self.RING_BREATHE \
-                else int(round(spd))
+            if name in self.RING_BREATHE:
+                ring_speed = self._ring_breathe(now)
+            elif name in self.RING_MATCH:
+                ring_speed = self._ring_breathe(now, self.RING_BREATHE_SOFT)
+            else:
+                ring_speed = int(round(spd))
             lead = min(team, key=lambda s: team[s][0])
-            ring_val = self._ring_pattern(name, lead, dmx, now, spd, beat_s) \
+            ring_val = self._ring_pattern(name, lead, dmx, now, ring_speed, beat_s) \
                 if ring and not all_dark else 0
             if self.ring_cycle:
                 # one whole turn per pattern, back to back; a short blank first so the
