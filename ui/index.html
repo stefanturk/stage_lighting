@@ -2107,6 +2107,15 @@
       -webkit-tap-highlight-color: transparent;
     }
     .grid-config-stepper button:active { background: #2a2a2a; }
+    .sim-extra { display: flex; flex-direction: column; gap: 10px; align-items: center; }
+    .sim-extra.hidden { display: none; }
+    .sim-extra-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+                     justify-content: center; }
+    .sim-extra .grid-config-stepper button { width: 36px; height: 36px; font-size: 18px; }
+    .sim-seg-pick { display: flex; gap: 6px; }
+    .sim-seg-pick button { padding: 6px 10px; border-radius: 8px; border: 1px solid #444;
+                           background: #1a1a1a; color: #888; font-size: 12px; }
+    .sim-seg-pick button.on { color: #fff; border-color: #888; background: #2a2a2a; }
     .grid-config-rowsel {
       display: flex;
       flex-wrap: wrap;
@@ -2387,6 +2396,28 @@
         <button type="button" id="rowsel-4" onclick="setRowLayout(4,'audience')">4</button>
         <button type="button" id="rowsel-4a" onclick="setRowLayout(4,'aud2')">4 (2 audience)</button>
         <button type="button" id="rowsel-4b" onclick="setRowLayout(4,'bg2')">4 (2 background)</button>
+      </div>
+      <!-- Simulate only (2026-10-14): how many of the positions are light strips (the first
+           ones) and moving heads (the last ones); the rest are bulbs. -->
+      <div id="sim-extra" class="sim-extra hidden">
+        <div class="sim-extra-row"><span class="grid-config-label">Strips</span>
+          <div class="grid-config-stepper">
+            <button type="button" onclick="simExtraAdjust('strips', -1)">−</button>
+            <span id="sim-strips-val">0</span>
+            <button type="button" onclick="simExtraAdjust('strips', +1)">+</button>
+          </div>
+          <div class="sim-seg-pick">
+            <button type="button" id="sim-seg-15" onclick="simSegPick(15)">15 seg</button>
+            <button type="button" id="sim-seg-42" onclick="simSegPick(42)">42 seg</button>
+          </div>
+        </div>
+        <div class="sim-extra-row"><span class="grid-config-label">Moving heads</span>
+          <div class="grid-config-stepper">
+            <button type="button" onclick="simExtraAdjust('heads', -1)">−</button>
+            <span id="sim-heads-val">0</span>
+            <button type="button" onclick="simExtraAdjust('heads', +1)">+</button>
+          </div>
+        </div>
       </div>
       <div class="grid-config-hint" id="grid-config-hint"></div>
       <div id="grid-config-preview"></div>
@@ -5839,8 +5870,30 @@
     fetch('/mapping/rescan', { method: 'POST' }).catch(() => {});
   }
 
+  // Map's Simulate: how many positions are strips / moving heads (the rest are bulbs).
+  const _simExtra = { strips: 0, heads: 0, segments: 15 };
+  function _simExtraRender() {
+    const free = _gridSize - _disabledPositions.size;
+    _simExtra.heads = Math.max(0, Math.min(_simExtra.heads, 4, free));
+    _simExtra.strips = Math.max(0, Math.min(_simExtra.strips, free - _simExtra.heads));
+    document.getElementById('sim-strips-val').textContent = _simExtra.strips;
+    document.getElementById('sim-heads-val').textContent = _simExtra.heads;
+    for (const n of [15, 42]) {
+      document.getElementById('sim-seg-' + n).classList.toggle('on', _simExtra.segments === n);
+    }
+  }
+  function simExtraAdjust(kind, d) {
+    _simExtra[kind] += d;
+    _simExtraRender();
+  }
+  function simSegPick(n) {
+    _simExtra.segments = n;
+    _simExtraRender();
+  }
+
   function mappingSimulate() {
     simulateMode = true;
+    document.getElementById('sim-extra').classList.remove('hidden');
     _gridFoundCount = 0;
     // Always open the virtual stage at the default 2×4 (2 rows of 4 = 8 spots).
     _rowLayout = 2;
@@ -5856,6 +5909,7 @@
     document.getElementById('mapping-simulate-btn').classList.add('hidden');
     document.getElementById('grid-config-panel').classList.remove('hidden');
     renderGridPreview();
+    _simExtraRender();
   }
 
   // ── Device filter ─────────────────────────────────────────────────────
@@ -7105,6 +7159,7 @@
     _gridConfigOpen = false;
     _gridConfigConfirming = false;
     document.getElementById('grid-config-panel').classList.add('hidden');
+    document.getElementById('sim-extra').classList.add('hidden');
   }
 
   function _syncDisabledToSize() {
@@ -7263,7 +7318,7 @@
     applyCenterEdges(czCells);
 
     // Button is always enabled — disabled positions are auto-managed
-    document.getElementById('grid-config-confirm').disabled = false;
+    document.getElementById('grid-config-confirm').disabled = false;    if (simulateMode) _simExtraRender();   // re-clamp strips/heads to the new size
   }
 
   async function confirmGridConfig() {
@@ -7277,6 +7332,7 @@
           grid_size: _gridSize,
           disabled_positions: [..._disabledPositions],
           layout: _rowLayout, variant: _rowVariant, cols: _gridCols,
+          strips: _simExtra.strips, segments: _simExtra.segments, heads: _simExtra.heads,
         }),
       }).catch(() => {});
       return;

@@ -25257,7 +25257,7 @@ class SceneEngine:
             self.virtual.resize(len(self.light_map))
         self._resolve_seg_counts()
         self.requires_remap = False
-        self._simulated = False
+        self._end_virtual_stage()
         self.set_scene("off", reason="map-reset")
 
     # ------------------------------------------------------------------ Remap
@@ -25426,7 +25426,7 @@ class SceneEngine:
         self._resolve_seg_counts()
         self._build_slots()
         self.requires_remap = False
-        self._simulated = False
+        self._end_virtual_stage()
         if self._remap_prev_color:
             self._update_staged_color(*self._remap_prev_color)
         self.set_scene(self._remap_prev_scene or "pulse", reason="remap-back")
@@ -26168,7 +26168,7 @@ class SceneEngine:
         # refuses while it is set (it will not cut into a Map that is already placing lights), so a
         # stale True meant Remap worked exactly once per server start and then silently did nothing.
         self._mapping_touched_lights = False
-        self._simulated = False
+        self._end_virtual_stage()
         self._clear_remap()   # `retained` above is the local copy; the session is over
         # Resolve which mapped indices are strips (segment count > 1) and carry each strip's
         # chosen traveling-light direction onto its final stage index, then persist both so a
@@ -26632,8 +26632,25 @@ class SceneEngine:
             s.close()
         return {"hello": int(n)}
 
-    def simulate_mapping(self, grid_size, disabled_positions):
-        """Set up a virtual stage grid with no real lights — session only, not saved."""
+    def _end_virtual_stage(self):
+        """Leave Map's virtual stage. One with strips or heads in it ran on the --sim wire
+        (see simulate_mapping), so switch that off too."""
+        self._simulated = False
+        if getattr(self, "_sim_from_map", False):
+            self._sim_from_map = False
+            self._sim_devices = False
+            sw.sim_set(None, ())
+
+    def simulate_mapping(self, grid_size, disabled_positions, strips=0, segments=15, heads=0):
+        """Set up a virtual stage grid with no real lights — session only, not saved.
+
+        `strips` and `heads` (picked in Map's Simulate, 2026-10-14: "choose how many moving heads,
+        how many strips ... right now this seems like only able to be done in command line")
+        turn that many positions into `segments`-segment strips (the first ones) and moving heads
+        (the last ones). Those need real drivers -- a bulb grid with real=None can't make a strip
+        or move a head -- so a mixed stage is built the --sim way (sim_devices): fake 10.99.0.x
+        addresses on the diverted wire, and a null DMX output for the heads unless a real one is
+        plugged in, in which case its heads are used (and really move)."""
         self._abandon_mapping_scan()
         self._stop_mapping_loop()
         self._mapping_scanning = False
@@ -26647,20 +26664,52 @@ class SceneEngine:
         self._mapping_ips = []
 
         disabled = set(disabled_positions)
-        new_map = ["0.0.0.0"] * grid_size
-        for i in disabled:
-            if 0 <= i < grid_size:
-                new_map[i] = None
-
-        self.light_map = new_map
-        self.real = None  # no UDP sends — _set_light skips real driver when None
+        enabled = [i for i in range(grid_size) if i not in disabled]
+        heads = max(0, min(int(heads), len(enabled), DmxOutput.HEAD_MAX))
+        strips = max(0, min(int(strips), len(enabled) - heads))
+        segments = max(2, min(120, int(segments)))
+        if strips or heads:
+            dmx = _DMX[0]
+            if heads and (dmx is None or dmx.backend not in ("ola", "serial")
+                          or not dmx.heads_on or not dmx.head_starts):
+                dmx = dmx_configure({"backend": "null", "count": 0, "heads": {"count": heads}})
+            head_starts = list(dmx.head_starts)[:heads] if heads else []
+            heads = len(head_starts)
+            if segments == 15:
+                strip_sku = "H618F"
+            else:
+                strip_sku = "SIM%d" % segments
+                SKU_SEGMENTS[strip_sku] = segments
+            new_map, sim_ips = [None] * grid_size, set()
+            for n, i in enumerate(enabled):
+                if heads and n >= len(enabled) - heads:
+                    new_map[i] = "dmx:%d" % head_starts[n - (len(enabled) - heads)]
+                    continue
+                ip = "10.99.0.%d" % (i + 1)
+                _last_scan_devices[ip] = strip_sku if n < strips else "H14A1"
+                _last_scan_ids[ip] = "sim-%s" % ip
+                new_map[i] = ip
+                sim_ips.add(ip)
+            sw.sim_set("loopback", sim_ips)
+            self.light_map = new_map
+            self.real = GoveeDriver(new_map)
+            self._sim_devices = True
+            self._sim_from_map = True
+        else:
+            new_map = ["0.0.0.0"] * grid_size
+            for i in disabled:
+                if 0 <= i < grid_size:
+                    new_map[i] = None
+            self.light_map = new_map
+            self.real = None  # no UDP sends — _set_light skips real driver when None
         self.virtual.resize(grid_size)
         self._resolve_seg_counts()
         self.offline_indices = set()
         self.requires_remap = False
         self._simulated = True
         self._mapping_touched_lights = True   # left the pre-mapping map — cancel must restore it
-        print(f"[Simulate] Virtual grid: {grid_size} positions, {len(disabled)} disabled")
+        print(f"[Simulate] Virtual grid: {grid_size} positions, {len(disabled)} disabled, "
+              f"{strips} strip(s) x {segments} segments, {heads} moving head(s)")
 
         # Go straight to Pulse on a fresh map (no disco intro), starting on red.
         self._update_staged_color(255, 0, 0)
@@ -28104,7 +28153,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 disabled = body.get('disabled_positions', [])
                 if 'layout' in body:
                     apply_layout_from_body(engine, body, grid_size=grid_size)
-                engine.simulate_mapping(grid_size, disabled)
+                engine.simulate_mapping(grid_size, disabled, body.get('strips', 0),
+                                        body.get('segments', 15), body.get('heads', 0))
                 self._json({"ok": True})
             elif self.path.startswith("/deploy"):
                 # Unauthenticated code push = root RCE for anyone who can reach this port
