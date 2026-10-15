@@ -13726,15 +13726,21 @@ class SceneEngine:
             return cached
 
         devices, shapes = [], {}
-        n_strips = n_bulbs = n_segments = 0
+        n_strips = n_bulbs = n_segments = n_heads = n_pars = 0
+        dmx = dmx_output()
         for dev, ip in enumerate(self.light_map):
             if ip is None:
                 continue
             n = self._seg_counts.get(dev, 1)
             col, row, cols, rows = self._grid_pos(dev)
             sku = _last_scan_devices.get(ip, "")
+            # A DMX fixture is a moving head or a par, not a bulb (the mic picker and Map read
+            # `kind` for their labels).
+            kind = "strip" if n > 1 else "bulb"
+            if is_dmx(ip):
+                kind = "head" if dmx.is_head(dmx_start(ip)) else "par"
             entry = {"idx": dev, "col": col, "row": row,
-                     "kind": "strip" if n > 1 else "bulb", "segments": n, "sku": sku}
+                     "kind": kind, "segments": n, "sku": sku}
             if n > 1:
                 axis, direction = self._strip_arrow(dev)
                 entry["axis"] = axis
@@ -13750,6 +13756,10 @@ class SceneEngine:
                     entry["per_segment"] = False
                 n_strips += 1
                 n_segments += n
+            elif kind == "head":
+                n_heads += 1
+            elif kind == "par":
+                n_pars += 1
             else:
                 n_bulbs += 1
             shapes[n] = shapes.get(n, 0) + 1
@@ -13768,6 +13778,7 @@ class SceneEngine:
                      "layout": self.row_layout, "variant": self.row_variant,
                      "cols_configured": self.grid_cols},
             "counts": {"devices": len(devices), "strips": n_strips, "bulbs": n_bulbs,
+                       "heads": n_heads, "pars": n_pars,
                        "segments": n_segments, "slots": len(self._slots),
                        "cells": len(self.light_map),
                        "empty": len(self.light_map) - len(devices)},
