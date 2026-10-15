@@ -18388,8 +18388,8 @@ class SceneEngine:
         # of MIN_SEND_S plus however long it takes a surviving packet to get through. That is the
         # "sizable everything-off moment when the old scene comes back" from the 2026-09-07 report.
         # Only on the way OUT of strobe, so nothing else changes.
-        if self.current == "strobe" and name != "strobe":
-            self.real.clear_rate_cap()
+        if self.current == "strobe" and name != "strobe" and self.real is not None:
+            self.real.clear_rate_cap()      # (None: a bulbs-only Simulate has no real driver)
         self.current = name
         # Mic Light is gated on the Off scene, and its loop parks at MIC_IDLE_POLL_S (0.5s) when
         # it has nothing to watch. Waking it here is what makes leaving Off re-arm instantly
