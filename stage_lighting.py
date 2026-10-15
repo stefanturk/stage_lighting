@@ -5256,8 +5256,8 @@ class DmxOutput:
             # white LED alone, or the scene's own colour scaled up to full.
             ov = self.head_override.get(start)
             blank = ov is None and start in self.head_blank
-            if ov is not None:
-                r, g, b, w = 0, 0, 0, int(ov)
+            if ov is not None:          # all four LEDs (user, 2026-10-14: "all on (rgb and white)")
+                r = g = b = w = int(ov)
             elif blank:
                 r = g = b = w = 0
             elif self.head_full == "white":
@@ -5660,9 +5660,9 @@ class HeadMotion:
                  "rainbow": "ring", "disco": "ring", "wave": "ring", "siren": "ring",
                  "audience": "ring", "stage": "ring", "strobe": "ring"}
     # Location scenes: the heads join the zone at full brightness -- every LED flat out
-    # (Audience: "full blast white (ie all red/blue/green, not just white", 2026-10-14), the
-    # white LED (Stage) or the scene's own colour made full (Background).
-    HEAD_FULL = {"audience": "full", "stage": "white", "background": "colour"}
+    # (Audience, Stage: "full blast white (ie all red/blue/green, not just white", 2026-10-14)
+    # or the scene's own colour made full (Background).
+    HEAD_FULL = {"audience": "full", "stage": "full", "background": "colour"}
     MAX_LEAN_DEG = 90.0         # the hard limit (level); Rainbow's arc goes all the way down
     # Moves that go dark while they travel fast: how long the beam takes to fade out (still
     # moving), the fast dark move, then a still dark wait so the motor -- which lags the
@@ -6100,8 +6100,8 @@ class HeadMotion:
 
     def _override(self, start, side, name):
         """(target (pan, tilt), white 0..1) that takes this head over, or None: the Pointing
-        page, then the DISCO button, then a mic. Each one is the white LED alone, ring and
-        lasers hard off."""
+        page, then the DISCO button, then a mic. Each one is full white -- R, G, B and the white
+        LED all on -- ring and lasers hard off."""
         if self._pointing():
             lvl = 1.0 if self.point_edit in (None, start) else self.POINT_DIM
             return self.spot(self.point_preview, start, side), lvl

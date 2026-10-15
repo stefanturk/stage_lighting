@@ -250,7 +250,7 @@ def main():
         check("...off for the rest", not any(las("chase").values()))
         hm.auto_laser = False
 
-        print("11. Disco Ball: the heads on their spot, white only, ring and laser hard off")
+        print("11. Disco Ball: the heads on their spot, full white, ring and laser hard off")
         hm.set_spot("disco", 10, 30.0, 40.0)
         hm._spots_save_at = None                # (SETTINGS_PATH is a scratch file anyway)
         eng.set_scene("disco", instant=True, reason="test")
@@ -261,9 +261,9 @@ def main():
         check("Disco Ball: head 1 at its saved spot",
               abs(dmx.buf[9] - (128 + 30.0 / 450 * 255)) <= 1
               and abs(dmx.buf[10] - (128 + 40.0 / 180 * 255)) <= 1, a)
-        check("...white LED only at full, dimmer on",
-              all(dmx.buf[s + 2] == 255 and dmx.buf[s + 4:s + 7] == bytearray(3)
-                  and dmx.buf[s + 7] == 255 for s in dmx.head_starts),
+        check("...R, G, B and white all at full, dimmer on",
+              all(dmx.buf[s + 2] == 255 and dmx.buf[s + 4:s + 8] == bytearray([255] * 4)
+                  for s in dmx.head_starts),
               [chans(dmx, "dmx:%d" % s) for s in dmx.head_starts])
         check("...laser and ring hard off", all(dmx.buf[s + 8] == 0 and dmx.buf[s + 9] == 0
                                                 for s in dmx.head_starts))
