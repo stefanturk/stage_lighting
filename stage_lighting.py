@@ -5678,9 +5678,17 @@ class HeadMotion:
     DRIFT_CIRCLE = (12.0, 6.0)  # drift: the little circle (pan, tilt degrees) it rides on
     STROKE_PAN = 35.0           # ...half its width
     STROKE_LIFT = 15.0          # ...how far it curves up in the middle
-    # Holding a scene button goes straight into the scene's own move -- the X rollout is gone
-    # ("When going to hold scenes, they should NOT do the X, but instead go straight to their
-    # animation", 2026-10-14). NO_X: scenes the tap-chase frenzy leaves alone.
+    # Holding a scene button goes straight into the scene's own move -- no X ("When going to
+    # hold scenes, they should NOT do the X, but instead go straight to their animation",
+    # 2026-10-14). Waking from Auto Dim does the X: the heads glide lit into crossed beams at
+    # ROLLOUT_X, bend on toward the audience at ROLLOUT_FWD, then ease into the scene's own
+    # move ("I want the X when it comes out of autodim", 2026-10-14). Seconds per stage: into
+    # the X, hold it, turn to the audience, ease into the scene. NO_X scenes (and reset spins,
+    # which have their own dark entry) skip it; the tap-chase frenzy leaves NO_X alone too.
+    ROLLOUT_STAGES = (0.8, 0.6, 2.0, 1.5)
+    ROLLOUT_X = (125.0, 50.0)
+    ROLLOUT_FWD = (30.0, 70.0)
+    DIM_WAKE_S = 3.0            # a scene change this soon after Auto Dim lets go is its wake-up
     NO_X = {"strobe", "off", "hollywood"}
     # A held scene button: the heads stay lit at full brightness (the scene's colour turned all
     # the way up) the whole time it is held, whatever the move would do ("This is a big moment",
@@ -5836,6 +5844,7 @@ class HeadMotion:
         self._ring = None           # (ring pattern, monotonic time it came on), every head
         self._ring_spd = None       # the rings' eased spin speed, every head
         self._follow = {}           # head start -> eased lean toward Split's wipe front
+        self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.held = None            # (scene, monotonic time) while its button is held down
         self._entry = False         # a reset spin was just entered: set its clock (see ENTRY_S)
         self.beam = {}              # head start -> 0..1 the beam's dimmer, as last written
@@ -6000,6 +6009,8 @@ class HeadMotion:
         return max(d["r"], d["g"], d["b"]) / 255.0 if d["on"] else 0.0
 
     def _scene_changed(self, name, now):
+        woke = (self.scene == "pulse"
+                and now - getattr(self.engine, "_dim_exit_mono", -1e9) < self.DIM_WAKE_S)
         self.scene = name
         self.spec = self.HEAD_MOVES.get(name, self._HOME)
         self.glide_from = dict(self.pos)
@@ -6009,11 +6020,41 @@ class HeadMotion:
         if self.held is not None and self.held[0] != name:
             self.held = None            # let go: the scene changed back
         self._entry = self.spec.get("block") == "spin" and self.spec.get("kind") == "reset"
+        self._rollout = None
+        if woke and name not in self.NO_X and not self._entry:
+            self._rollout = (name, now, dict(self.pos))
 
     def rollout(self, name):
         """A scene button was held: keep the heads lit at full while it is held. They go
         straight into the scene's own move (no X)."""
         self.held = (name, time.monotonic())
+
+    def _rollout_pose(self, start, side, now):
+        """(pose, weight, lit) of the Auto Dim wake-up X for one head, or None when none is
+        running. Weight 1 = the rollout owns the head, easing to 0 as the scene's move takes
+        over; lit: the beam is on (through the X, its hold and the turn to the audience)."""
+        ro = self._rollout
+        if ro is None or ro[0] != self.scene:
+            return None
+        u = now - ro[1]
+        a, h, b, e = self.ROLLOUT_STAGES
+        if u >= a + h + b + e:
+            self._rollout = None
+            return None
+        x = (self.ROLLOUT_X[0] * side + self._aim, self.ROLLOUT_X[1])
+        fwd = (self.ROLLOUT_FWD[0] * side + self._aim, self.ROLLOUT_FWD[1])
+        p0 = ro[2].get(start, (0.0, 0.0))
+
+        def mix(p, q, f):
+            f = self._ease(f)
+            return p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f
+        if u < a:
+            return mix(p0, x, u / a), 1.0, True
+        if u < a + h:
+            return x, 1.0, True
+        if u < a + h + b:
+            return mix(x, fwd, (u - a - h) / b), 1.0, True
+        return fwd, 1.0 - self._ease((u - a - h - b) / e), True
 
     def _twinkle_beam(self, start, now, beat_s):
         """Sparkle: 0 or 1, re-rolled at random every half to two beats."""
@@ -6591,7 +6632,8 @@ class HeadMotion:
         # full-brightness white or colour.
         dmx.white_only = name in self.WHITE_LED
         dmx.head_hold = block == "spin"
-        dmx.head_full = "colour" if held and self.HEAD_FULL.get(name) not in ("white", "full") \
+        waking = self._rollout is not None and self._rollout[0] == name    # the X: full colour too
+        dmx.head_full = "colour" if (held or waking) and self.HEAD_FULL.get(name) not in ("white", "full") \
             else self.HEAD_FULL.get(name)
         looks = (dmx.white_only, dmx.head_hold, dmx.head_full)
         if looks != getattr(self, "_looks", None):
@@ -6641,6 +6683,12 @@ class HeadMotion:
                 want = 0.0                  # the ring (and lasers) alone: beam dark
             if dmx.head_full or repaint:    # full brightness even if the scene is dim
                 dmx.set_rgb(start, *self._rgb(start))
+            ro = self._rollout_pose(start, side, now)
+            if ro is not None:
+                (rp, rt), w, ro_lit = ro
+                pan, tilt = pan + (rp - pan) * w, tilt + (rt - tilt) * w
+                if ro_lit:
+                    want = 1.0
             fw = self._ease(self._frenzy_w)
             if fw > 0.0:
                 fp, ft = self.path("frenzy", self._frenzy_ph)
@@ -17313,6 +17361,7 @@ class SceneEngine:
             # controls its own wake-up behavior, it does not gate whether one happens at all.
             return
         # Committing to the exit now.
+        self._dim_exit_mono = time.monotonic()    # the heads' wake-up X (HeadMotion.DIM_WAKE_S)
         self._pulse_fallback_scene = None
         self._pulse_fallback_entered_at = None
         self._pulse_fallback_active = False
