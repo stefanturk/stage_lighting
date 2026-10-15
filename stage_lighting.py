@@ -11411,8 +11411,8 @@ class SceneEngine:
     # hil/test_auto_rotation.py cross-checks the two files, so drift fails a test rather than
     # rendering an empty Favorites grid on stage.
     SCENE_GROUPS = {
-        "DARK": ["ocean", "sparkle", "chase", "fireworks"],
-        "NORMAL": ["aurora", "subdivide", "mirror", "rainbow"],
+        "DARK": ["ocean", "sparkle", "chase", "aurora"],
+        "NORMAL": ["fireworks", "subdivide", "mirror", "rainbow"],
         "CRAZY": ["split", "checkers", "heartbeat", "disco"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["NORMAL"] + SCENE_GROUPS["CRAZY"]
