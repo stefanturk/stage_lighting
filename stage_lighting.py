@@ -6566,15 +6566,20 @@ class HeadMotion:
         if self._spots_save_at is not None and now >= self._spots_save_at:
             self._spots_save_at = None
             save_settings_keys(head_spots={n: dict(v) for n, v in self.spots.items()})
+        # A held button (or the tap chase) only lasers in a scene that has lasers of its own
+        # ("Holding a scene should only light lasers for scenes that alread have lasers",
+        # 2026-10-14).
+        hold_dark_laser = (held or frenzy) and name not in self.LASER_PATTERNS
         if not self.laser_held:
             if frenzy:                      # its lasers ping-pong, so no ring (never all three)
                 k = eng._beat_index(beat_s)
-                lasers = {s: (k % 2 == 0) == (side > 0) for s, side in sides.items()}
+                lasers = {s: (k % 2 == 0) == (side > 0) and not hold_dark_laser
+                          for s, side in sides.items()}
                 laser_fade = 0.0
                 ring = False
             kick = now - getattr(eng, "_beat_light_t", 0.0) < self.BEAT_FX_S and name != "off"
             groups = SceneEngine.SCENE_GROUPS
-            if kick and name in groups["CRAZY"] and not ring:
+            if kick and name in groups["CRAZY"] and not ring and not hold_dark_laser:
                 lasers = {s: True for s in sides}
                 laser_fade = 0.0
             if kick and name in groups["NORMAL"] and not any(lasers.values()):
