@@ -8177,8 +8177,8 @@ def _light_nickname(ip):
     Devices), or "" if it has none or its SKU is not known yet. The SKU comes from the last
     scan/probe that heard it. settings.json is re-read only when its mtime changes: the Health
     block asks for this on every /metrics build."""
-    if ip and is_dmx(ip):       # wired: named by type in Devices ("DMX PAR" / "DMX HEAD")
-        sku = "DMX HEAD" if dmx_output().is_head(dmx_start(ip)) else "DMX PAR"
+    if ip and is_dmx(ip):       # wired: fixed names, not renamable (user, 2026-10-16)
+        return "DMX Swivel" if dmx_output().is_head(dmx_start(ip)) else "DMX Fixed"
     else:
         sku = _last_scan_devices.get(ip) if ip else None
     if not sku:
@@ -25111,10 +25111,7 @@ class SceneEngine:
             return ""
         ip = self._mapping_ips[self._mapping_current]
         if is_dmx(ip):
-            name = _light_nickname(ip)
-            if dmx_output().is_head(dmx_start(ip)):
-                return "%s at %d" % (name or "Moving head", dmx_start(ip))
-            return "%s at %d" % (name or "Par", dmx_start(ip))
+            return "%s at %d" % (_light_nickname(ip), dmx_start(ip))
         return _last_scan_devices.get(ip, "")
 
     def _mapping_excluded_ips(self):

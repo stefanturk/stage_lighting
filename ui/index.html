@@ -2411,7 +2411,7 @@
             <button type="button" id="sim-seg-42" onclick="simSegPick(42)">42 seg</button>
           </div>
         </div>
-        <div class="sim-extra-row"><span class="grid-config-label">Moving heads</span>
+        <div class="sim-extra-row"><span class="grid-config-label">DMX Swivel</span>
           <div class="grid-config-stepper">
             <button type="button" onclick="simExtraAdjust('heads', -1)">−</button>
             <span id="sim-heads-val">0</span>
@@ -2598,7 +2598,7 @@
       <!-- Disco Ball (2026-10-14): every moving head throws bright white onto the ball (its
            spot is set in Admin > Pointing), ring and lasers hard off. The bulbs keep playing. -->
       <div class="pulse-block head-only-block hidden" id="disco-block"
-           title="Moving heads: bright white onto the disco ball, nothing else. Aim it in Admin > Pointing">
+           title="DMX Swivel lights: bright white onto the disco ball, nothing else. Aim it in Admin > Pointing">
         <label class="pulse-toggle">
           <input type="checkbox" id="disco-toggle" onchange="setDisco(this.checked)">
           <span class="pulse-slider"></span>
@@ -2636,7 +2636,7 @@
            pattern the scene plays with them; let go and the scene's pattern comes back. Only shown
            once heads are set up in Devices. -->
       <button id="laser-btn" class="status-side-btn hidden"
-              title="Hold: both moving heads' green lasers on, steady, over whatever the scene is doing with them">LASER</button>
+              title="Hold: the DMX Swivel lights' green lasers on, steady, over whatever the scene is doing with them">LASER</button>
       <button id="tap-btn" class="status-side-btn" onclick="tap()">TAP</button>
     </div>
 
@@ -2668,7 +2668,7 @@
     </div>
     <!-- Wired DMX pars: their own window (2026-10-10). Hidden while no DMX lights are set up. -->
     <div class="brightness-row hidden" id="bri-dmx-row">
-      <span class="drift-label">DMX<br>bright</span>
+      <span class="drift-label">fixed<br>bright</span>
       <div class="range-rail" id="bri-dmx-rail">
         <div class="range-track"></div>
         <div class="range-fill" id="bri-dmx-fill"></div>
@@ -2678,7 +2678,7 @@
     </div>
     <!-- Moving heads' beams: their own window (2026-10-12). Hidden while no heads are set up. -->
     <div class="brightness-row hidden" id="bri-head-row">
-      <span class="drift-label">head<br>bright</span>
+      <span class="drift-label">swivel<br>bright</span>
       <div class="range-rail" id="bri-head-rail">
         <div class="range-track"></div>
         <div class="range-fill" id="bri-head-fill"></div>
@@ -2713,7 +2713,7 @@
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
               title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
       <button class="map-btn" id="pointing-btn" onclick="openPointing()"
-              title="Aim the moving heads at real places: audience, stage, each singer, the disco ball">Pointing</button>
+              title="Aim the DMX Swivel lights at real places: audience, stage, each singer, the disco ball">Pointing</button>
     </div>
 
     <button class="admin-cancel" onclick="closeAdmin()">Cancel</button>
@@ -2734,11 +2734,11 @@
            count is kept). Addresses: heads 10, 30, 50, 70; pars 110, 120, ... (server
            DmxOutput). The line under each row says what to set on each light. -->
       <div class="device-item">
-        <label class="device-check" title="Switch the moving heads on/off. Off: dark, parked straight up, and Map skips them.">
+        <label class="device-check" title="Switch the DMX Swivel lights on/off. Off: dark, parked straight up, and Map skips them.">
           <input id="dmx-heads-on" type="checkbox" checked onchange="applyDmxTypeOn('heads', this)">
-          <span class="device-sku">DMX HEAD</span>
+          <span class="device-sku">DMX Swivel</span>
         </label>
-        <input type="text" class="device-name-input" data-sku="DMX HEAD" placeholder="Moving heads">
+        <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
           <input id="dmx-heads" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
@@ -2747,11 +2747,11 @@
       </div>
       <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
       <div class="device-item">
-        <label class="device-check" title="Switch the pars on/off. Off: dark, and Map skips them.">
+        <label class="device-check" title="Switch the DMX Fixed lights on/off. Off: dark, and Map skips them.">
           <input id="dmx-pars-on" type="checkbox" checked onchange="applyDmxTypeOn('pars', this)">
-          <span class="device-sku">DMX PAR</span>
+          <span class="device-sku">DMX Fixed</span>
         </label>
-        <input type="text" class="device-name-input" data-sku="DMX PAR" placeholder="Pars">
+        <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
           <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="40"
@@ -5926,10 +5926,6 @@
       headIn.disabled = !headsOn;
       headAddrs = setResp.dmx_head_addresses || [];
       showHeadAddrs(setResp.dmx_heads || 0);
-      const savedDmxNames = setResp.sku_names || {};
-      for (const inp of document.querySelectorAll('#device-filter-modal .device-name-input[data-sku^="DMX "]')) {
-        inp.value = savedDmxNames[inp.dataset.sku] || '';
-      }
       const whitelist = setResp.sku_whitelist || [];
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
@@ -6050,8 +6046,8 @@
   function dmxFoundText(total, heads) {
     const pars = Math.max(0, total - heads);
     const parts = [];
-    if (pars) parts.push(`${pars} wired DMX par${pars === 1 ? "" : "s"}`);
-    if (heads) parts.push(`${heads} moving head${heads === 1 ? '' : 's'}`);
+    if (pars) parts.push(`${pars} DMX Fixed`);
+    if (heads) parts.push(`${heads} DMX Swivel`);
     return parts.join(' + ');
   }
 
@@ -6536,7 +6532,7 @@
         b.onclick = () => pickPointHead(h);
         hb.appendChild(b);
       });
-      if (!heads.length) hb.textContent = 'No moving heads set up (Devices).';
+      if (!heads.length) hb.textContent = 'No DMX Swivel lights set up (Devices).';
     }
     document.getElementById('pt-edit').classList.toggle('on', _ptEdit);
     const live = _ptEdit && _ptHead != null;
@@ -6920,7 +6916,7 @@
         // Its own id prefix. buildStageMap() owns `light-<pos>` and a set of single-instance
         // diff caches, so a second map on the page has to keep out of its way entirely.
         html += `<div class="${cls.join(' ')}" id="micdot-${d.idx}" onclick="toggleMicLight(${d.idx})"
-                      title="${d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
+                      title="${({head: 'DMX Swivel', par: 'DMX Fixed'})[d.kind] || d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
       }
       html += '</div>';
     }
@@ -7927,14 +7923,14 @@
       const pars = (h.dmx_mapped || 0) + ' of ' + d.count + ' placed';
       const t = { key: 'dmx', name: 'DMX', dot: 'ok', main: 'connected',
                   sub: Math.round(d.hz) + ' /s · ' + pars,
-                  series: ['dmx_hz', 'frames per second to the pars', '/s'] };
+                  series: ['dmx_hz', 'frames per second to the DMX lights', '/s'] };
       if (d.state === 'off') { t.dot = ''; t.main = 'off'; t.sub = 'switched off in Devices'; }
       else if (d.state === 'sim') { t.main = 'pretend'; t.sub = 'no cable · ' + pars; }
       else if (d.state === 'down') {
         t.dot = 'bad';
         t.main = /no USB-DMX cable|No such file|could not open|Errno 2|Errno 6/i.test(d.err || '')
                  ? 'unplugged' : 'not working';
-        t.sub = 'pars dark ' + _fmtDur(d.down_s) + ' · retrying';
+        t.sub = 'DMX lights dark ' + _fmtDur(d.down_s) + ' · retrying';
       }
       else if (d.state === 'starting') { t.dot = 'warn'; t.main = 'starting'; t.sub = pars; }
       else if (d.hz < 20) { t.dot = 'warn'; t.sub = 'slow, may flicker · ' + Math.round(d.hz) + ' /s'; }
