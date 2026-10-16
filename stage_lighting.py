@@ -6004,7 +6004,7 @@ class HeadMotion:
         return max(d["r"], d["g"], d["b"]) / 255.0 if d["on"] else 0.0
 
     def _scene_changed(self, name, now):
-        woke = (self.scene == "pulse"
+        woke = (self.scene in ("pulse", "off")
                 and now - getattr(self.engine, "_dim_exit_mono", -1e9) < self.DIM_WAKE_S)
         self.scene = name
         self.spec = self.HEAD_MOVES.get(name, self._HOME)
@@ -17284,10 +17284,9 @@ class SceneEngine:
             # auto_on still governs what Auto Scene's own machinery DOES on the way out (the
             # colour pick, and which pool the wake-up scene comes from) — see _exit_pulse_fallback.
             # It no longer governs whether a wake-up can happen at all.
-            if self.current == "off":
-                if not self.silence_fallback_enabled:
-                    return
-            elif not (self.silence_fallback_enabled or self.auto_on):
+            # Off arms on exactly the same terms as Pulse since 2026-10-16 (user: "treat Off in
+            # the same way we treat Dim ... with regards to auto-un-dim").
+            if not (self.silence_fallback_enabled or self.auto_on):
                 return
             # No restore target: there was no scene here before, so the exit takes its
             # resumed path from the full rotation instead of excluding one.
@@ -18006,7 +18005,7 @@ class SceneEngine:
                 quiet_since, loud_since = (quiet_since or now), None
             elif sound:
                 quiet_since, loud_since = None, (loud_since or now)
-            # `or self.current == "pulse"`: arming the operator's OWN Pulse for a wake-up is a
+            # `or self.current in ("pulse", "off")`: arming the operator's OWN Pulse/Off is a
             # scene choice, not a dim, so it is gated on Auto Scene (checked inside
             # _enter_pulse_fallback) rather than on Auto Dim. Folded into this condition rather
             # than added as a fourth branch so the disable path below keeps working — with Auto
@@ -18021,7 +18020,7 @@ class SceneEngine:
             # would fight the mapper exactly as hard as the enter, hence skipping the lot.
             if self._mapping_active or self._remap_active:
                 pass
-            elif ((self.silence_fallback_enabled or self.current == "pulse")
+            elif ((self.silence_fallback_enabled or self.current in ("pulse", "off"))
                     and quiet_since is not None
                     and now - quiet_since >= AUDIO_DIM_ENTER_S
                     and now - self._dim_resumed_t >= AUDIO_DIM_REENTER_COOLDOWN_S
