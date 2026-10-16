@@ -28614,6 +28614,18 @@ def main():
             print("[settings] DMX addresses moved: heads 10, 30, 50, 70; pars from 110")
     except (OSError, ValueError, TypeError) as e:
         print(f"[settings] DMX layout migration failed: {e}")
+    # Talk to the wired lights straight away. A moving head with no DMX coming in runs its own
+    # built-in show (user, 2026-10-16: "come on in annoying auto mode every time"), and the
+    # sender otherwise starts on the first paint, after the Govee scan. prime_heads already
+    # parked them straight up and dark.
+    if not args.sim:
+        try:
+            _d = dmx_output()
+            if _d.count or _d.head_starts:
+                _d._ensure_thread()
+                print("[DMX] sending from startup (heads parked up, dark)")
+        except Exception as e:
+            print(f"[DMX] early start failed (the first paint starts it instead): {e}")
     settings = load_settings()
     saved_map = settings.get("light_map", [])
 
