@@ -401,11 +401,12 @@
                                 linear-gradient(90deg, #222 1px, transparent 1px);
               background-size: 25% 25%; }
     .pt-pad.off { opacity: 0.35; }
+    .pt-pad .pt-arrow { position: absolute; color: #777; font-size: 26px; line-height: 1;
+                        padding: 10px; pointer-events: none; }
     .pt-pad .pt-hint { position: absolute; inset: 0; display: flex; align-items: center;
                        justify-content: center; text-align: center; color: #666; font-size: 13px;
                        padding: 20px; pointer-events: none; }
     .pt-readout { color: #888; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
-    #pt-edit.on { background: #3a2a10; color: #fc6; border-color: #a73 !important; }
     #laser-btn.hidden, .head-only-block.hidden, .device-dmx-hint.hidden { display: none; }
     #tap-btn.auto-locked {
       opacity: 0.6;
@@ -2955,13 +2956,18 @@
       <div class="pt-label">Head</div>
       <div class="pt-row" id="pt-heads"></div>
       <div class="pt-aim">
-        <div class="pt-pad off" id="pt-pad"><div class="pt-hint" id="pt-hint">Tap Edit to aim a head</div></div>
+        <div class="pt-pad off" id="pt-pad"><div class="pt-hint" id="pt-hint"></div>
+          <!-- Arrows: a tap (no drag) nudges PT_STEP degrees that way (2026-10-16) -->
+          <div class="pt-arrow" style="left:6px;top:50%;transform:translateY(-50%)">&#9664;</div>
+          <div class="pt-arrow" style="right:6px;top:50%;transform:translateY(-50%)">&#9654;</div>
+          <div class="pt-arrow" style="top:6px;left:50%;transform:translateX(-50%)">&#9650;</div>
+          <div class="pt-arrow" style="bottom:6px;left:50%;transform:translateX(-50%)">&#9660;</div>
+        </div>
         <div>
           <div class="pt-readout" id="pt-readout"></div>
         </div>
       </div>
       <div class="device-filter-actions page-actions">
-        <button id="pt-edit" class="audio-tab" onclick="togglePointEdit()">Edit</button>
         <button class="audio-tab" onclick="pointUndo()">Undo</button>
         <button class="device-filter-cancel" onclick="closePointing()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closePointing)">Exit</button>
@@ -6451,6 +6457,7 @@
                     ['background', 'Background'], ['mic1', 'Mic 1'], ['mic2', 'Mic 2'],
                     ['mic3', 'Mic 3'], ['mic4', 'Mic 4']];
   const PT_PAD_PAN = 120, PT_PAD_TILT = 90;      // degrees across the whole pad
+  const PT_STEP = 10;                            // an arrow tap: a medium nudge, degrees
   const _postHeads = (body) => fetch('/heads', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }).then(r => r.json()).then(j => { if (j && j.point) { headPoint = j.point; if (_ptOpen) _renderPointing(); } })
@@ -6488,7 +6495,10 @@
 
   function openPointing() {
     _ptOpen = true;
-    _ptEdit = false;
+    // No Edit button any more (2026-10-16: "If the user is there, just make it editable"): the
+    // page is always aiming the picked head, the others dim.
+    _ptEdit = true;
+    if (_ptHead == null) _ptHead = _ptHeads()[0] ?? null;
     _ptUndo = [];
     _ptLocal = {};
     document.getElementById('pointing-modal').classList.remove('hidden');
@@ -6506,12 +6516,6 @@
   }
   function pickPointSpot(spot) { _ptSpot = spot; _renderPointing(); _ptSendMode(); }
   function pickPointHead(head) { _ptHead = head; _renderPointing(); _ptSendMode(); }
-  function togglePointEdit() {
-    _ptEdit = !_ptEdit;
-    if (_ptEdit && _ptHead == null) _ptHead = _ptHeads()[0] ?? null;
-    _renderPointing();
-    _ptSendMode();
-  }
   function pointUndo() {
     const u = _ptUndo.pop();
     if (!u) return;
@@ -6542,6 +6546,10 @@
     }
     const heads = _ptHeads();
     if (_ptHead != null && !heads.includes(_ptHead)) _ptHead = null;
+    if (_ptHead == null && heads.length) {       // heads only known after the first poll
+      _ptHead = heads[0];
+      if (_ptOpen) setTimeout(_ptSendMode, 0);
+    }
     const hb = document.getElementById('pt-heads');
     const hk = heads.join() + '|' + _ptHead + '|' + (saved[_ptSpot] || []).join();
     if (hb.dataset.k !== hk) {
@@ -6558,12 +6566,11 @@
       });
       if (!heads.length) hb.textContent = 'No DMX Swivel lights set up (Devices).';
     }
-    document.getElementById('pt-edit').classList.toggle('on', _ptEdit);
     const live = _ptEdit && _ptHead != null;
     document.getElementById('pt-pad').classList.toggle('off', !live);
     document.getElementById('pt-hint').textContent = live
-      ? 'Drag to aim. Left/right turns, up/down raises and lowers.'
-      : 'Tap Edit to aim a head';
+      ? ''
+      : 'No head to aim';
     const ro = document.getElementById('pt-readout');
     if (live) {
       const [p, t] = _ptAngle(_ptSpot, _ptHead);
@@ -6585,10 +6592,20 @@
       try { pad.setPointerCapture(e.pointerId); } catch (_) {}
       const base = _ptAngle(_ptSpot, _ptHead);
       _ptUndo.push({ spot: _ptSpot, head: _ptHead, prev: base });
-      drag = { x: e.clientX, y: e.clientY, base, head: _ptHead };
+      drag = { x: e.clientX, y: e.clientY, base, head: _ptHead, moved: false };
     });
+    // Which arrow a tap at (x, y) is on: the nearest edge, within the outer 30% of the pad.
+    function arrowAt(x, y) {
+      const r = pad.getBoundingClientRect();
+      const u = (x - r.left) / r.width, v = (y - r.top) / r.height;
+      const d = { l: u, r: 1 - u, u: v, d: 1 - v };
+      const k = Object.keys(d).reduce((a, b) => (d[a] <= d[b] ? a : b));
+      return d[k] < 0.3 ? k : null;
+    }
     pad.addEventListener('pointermove', (e) => {
       if (!drag) return;
+      if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
+      drag.moved = true;
       const r = pad.getBoundingClientRect();
       // drag right = pan down (left/right were swapped on the rig, 2026-10-14)
       const pan = drag.base[0] - (e.clientX - drag.x) / r.width * PT_PAD_PAN;
@@ -6599,9 +6616,17 @@
       if (now - lastSend >= 50) { lastSend = now; _ptFlush(drag.head); }
       else { clearTimeout(pending); pending = setTimeout(() => _ptFlush(drag ? drag.head : _ptHead), 60); }
     });
-    const up = () => {
+    const up = (e) => {
       if (!drag) return;
       clearTimeout(pending);
+      if (!drag.moved) {
+        // a tap: an arrow nudges the same way a drag toward it would; elsewhere, nothing
+        const k = e && e.type === 'pointerup' ? arrowAt(e.clientX, e.clientY) : null;
+        if (!k) { _ptUndo.pop(); drag = null; return; }
+        const [p, t] = drag.base;
+        const step = { l: [PT_STEP, 0], r: [-PT_STEP, 0], u: [0, PT_STEP], d: [0, -PT_STEP] }[k];
+        _ptSet(drag.head, p + step[0], t + step[1], false);
+      }
       _ptFlush(drag.head);
       drag = null;
     };
