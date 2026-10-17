@@ -5579,14 +5579,16 @@ class HeadMotion:
     _HOME = dict(block="pose", team="together", pan=0, lean=0)
     HEAD_MOVES = {
         # Dark
-        "ocean": dict(block="orbit", team="ripple", lag=0.12, beats=24, az=0, pan=45, lean=35,
+        "ocean": dict(block="orbit", team="mirror", lag=0.12, beats=24, az=0, pan=45, lean=35,
                       nod=10),
-        # Sparkle: lasers only, high, each head swaying gently its own way (2026-10-14).
-        "sparkle": dict(block="drift", team="random", beats=8, pan=(0, 70), lean=(30, 8),
+        # Sparkle: lasers only, high, swaying gently (2026-10-14). Mirrored since 2026-10-16, like
+        # Ocean, Wave, Heartbeat, Checkers, Stars, Hollywood and Strobe ("If no reason not to,
+        # might as well mirror"); Split follows its wipe front and Aurora is a still pose.
+        "sparkle": dict(block="drift", team="mirror", beats=8, pan=(0, 70), lean=(30, 8),
                         pace="calm"),
         # Chase: lit for the whole slow turn, ends included (2026-10-13).
-        "chase": dict(block="spin", kind="reset", team="mirror", beats=12, pan=MAX_PAN_DEG,
-                      lean=(70, 70)),
+        "chase": dict(block="spin", kind="reset", team="mirror", sync=True, beats=12,
+                      pan=MAX_PAN_DEG, lean=(70, 70)),
         # Fireworks: nearly straight up, tipped a little toward the middle of the audience, very
         # slow ("very slow movements instead of the boom movements", 2026-10-13).
         "fireworks": dict(block="drift", team="mirror", beats=12, pan=(0, 20), lean=(18, 8),
@@ -5608,9 +5610,9 @@ class HeadMotion:
         # with it (reach = the most it leans, gain = how sharply it turns as the front passes).
         "split": dict(block="follow", team="together", az=90, reach=75, gain=2.5),
         # Checkers: hold, dark, hop, lit -- every 2 bars, the heads opposite each other.
-        "checkers": dict(block="hop", team="alternate", beats=8, pan=(0, 90), lean=(65, 12)),
+        "checkers": dict(block="hop", team="mirror", beats=8, pan=(0, 90), lean=(65, 12)),
         # Heartbeat: a small sway, high (it lasers).
-        "heartbeat": dict(block="orbit", team="together", beats=16, az=0, pan=10, lean=35, nod=5),
+        "heartbeat": dict(block="orbit", team="mirror", beats=16, az=0, pan=10, lean=35, nod=5),
         # Disco: straight up, swinging all the way left then all the way right, fast ("lights
         # straight up but spinning left and then right all the way, pretty fast", 2026-10-14);
         # `fast` lifts the lit speed cap. Then 4x slower and a steady beam ("Disco heads can
@@ -5621,10 +5623,12 @@ class HeadMotion:
         # Stage: every head on the one spot mid-stage, a little behind the speakers, white.
         "stage": dict(block="orbit", team="mirror", beats=16, az=115, pan=6, lean=55, nod=4),
         "everywhereallatonce": dict(block="stroke", team="mirror", beats=4),
-        # Lightsabers: slower big circles, rising lap by lap; left and right take turns (duel).
-        "lightsabers": dict(block="spin", kind="reset", team="mirror", beats=16,
+        # Lightsabers: slower big circles, rising lap by lap. Left and right took turns (a duel)
+        # until 2026-10-16; now on the same lap, mirrored, like Chase ("If no reason not to,
+        # might as well mirror").
+        "lightsabers": dict(block="spin", kind="reset", team="mirror", sync=True, beats=16,
                             pan=MAX_PAN_DEG, lean=(50, 82), mode="rise"),
-        "wave": dict(block="orbit", team="ripple", lag=0.15, beats=8, az=0, pan=30, lean=65,
+        "wave": dict(block="orbit", team="mirror", lag=0.15, beats=8, az=0, pan=30, lean=65,
                      nod=15),
         # Audience / Background: bright beams sweeping back and forth over that zone.
         "audience": dict(block="orbit", team="mirror", beats=16, az=0, pan=60, lean=65, nod=6),
@@ -5633,17 +5637,17 @@ class HeadMotion:
         # Siren: dark, down to the lowest lean, then lit spinning round in alternating colours.
         "siren": dict(block="spin", kind="reset", team="mirror", beats=12, pan=MAX_PAN_DEG,
                       lean=(MAX_TILT_DEG, MAX_TILT_DEG)),
-        "stars": dict(block="drift", team="random", beats=6, pan=(0, 90), lean=(30, 10)),
+        "stars": dict(block="drift", team="mirror", beats=6, pan=(0, 90), lean=(30, 10)),
         # Hollywood: searchlights in the sky, sweeping down lower now and then. Slow even
         # though it's a Hold scene.
-        "hollywood": dict(block="drift", team="random", beats=8, pan=(0, 160), lean=(30, 20),
+        "hollywood": dict(block="drift", team="mirror", beats=8, pan=(0, 150), lean=(30, 20),
                           pace="calm"),
         # Dynamic
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
         # how off does", 2026-10-14).
         "pulse": _HOME,
-        "strobe": dict(block="drift", team="random", beats=2, pan=(0, 150), lean=(60, 20)),
+        "strobe": dict(block="drift", team="mirror", beats=2, pan=(0, 150), lean=(60, 20)),
         "off": _HOME,
     }
     # What each scene shows on its heads (user, 2026-10-13: "minimal and intentional", never
@@ -6327,8 +6331,8 @@ class HeadMotion:
             return 2.0 * math.pi * spec["amp"] / v
         if block == "spin":
             if spec.get("kind") == "pendulum":
-                return 6.0 * spec["pan"] / v
-            return 4.0 * spec["pan"] / v + self._dark_s("spin")
+                return 6.0 * self._spin_r(spec) / v
+            return 4.0 * self._spin_r(spec) / v + self._dark_s("spin")
         if block in ("stroke", "hop"):
             return self.LIT_MIN_S + self._dark_s(block)
         return 0.0
@@ -6341,9 +6345,15 @@ class HeadMotion:
         """Share of the current cycle (self._cycle_s) a dark-moving block spends lit."""
         return max(0.3, 1.0 - (self.DARK_MOVE_S[block] + self.DARK_WAIT_S) / self._cycle_s)
 
+    def _spin_r(self, spec):
+        """How far a spin swings either side of the audience: its row's `pan`, but no further
+        than the travel left on the short side once the aim is added, so a mirrored pair turns
+        opposite and equal round the audience line and neither reaches its end stop."""
+        return min(float(spec["pan"]), self.MAX_PAN_DEG - abs(self._aim))
+
     def _spin(self, spec, k, n, sign, key, lag, now, beat_s):
         """(pan, tilt, beam, lap, u) of a spin; u = how far through its lap (0..1)."""
-        R = spec["pan"]
+        R = self._spin_r(spec)
         if spec.get("kind") == "pendulum":
             u = (self.phase - lag) % 1.0
             f = self._ease(1.0 - abs(2.0 * u - 1.0))
@@ -6439,7 +6449,7 @@ class HeadMotion:
                 else:
                     nxt = first
                 if self._lap < nxt or first is None:
-                    pan, tilt, beam = -spec["pan"] * sign, self._spin_lean(spec, key, nxt), 0.0
+                    pan, tilt, beam = -self._spin_r(spec) * sign, self._spin_lean(spec, key, nxt), 0.0
             return pan, tilt, beam
         if block == "stroke":
             return self._stroke(k, n, side, eng)
@@ -6638,14 +6648,14 @@ class HeadMotion:
         dark_moves = block in ("spin", "stroke", "hop") and spec.get("kind") != "pendulum"
         # The real audience is aim_offset_deg from the scene's pan 0 (-45: the user saw +pan turn
         # counter-clockwise, 2026-10-14, confirmed with pose_try). Every pose is turned by it, in the
-        # head's own frame, so glides and the rollout start where the head really is. A full
-        # reset lap is left alone: it looks the same turned, and the turn would only push it
-        # into the travel stop. Home ("all", "off") is turned too: straight up, square to the
-        # audience ("When I go to all ... I expected this to be 0 degrees", 2026-10-14).
+        # head's own frame, so glides and the rollout start where the head really is. Home
+        # ("all", "off") is turned too: straight up, square to the audience ("When I go to all
+        # ... I expected this to be 0 degrees", 2026-10-14). Spins are turned as well since
+        # 2026-10-16: left at raw 0 they mirrored round a line 45 degrees off the audience
+        # ("Mirror is not actually making the swivels rotate in opposite and equal ways");
+        # _spin_r shortens their reach instead so the turn can't push them into the stop.
         self._aim = float(dmx.head.get("aim_offset_deg", 0.0) or 0.0)
         aim = self._aim
-        if block == "spin" and (spec.get("kind") == "reset" or spec.get("fast")):
-            aim = 0.0           # (Disco's full swing too: turned, it would hit the travel stop)
         tempo = 60.0 / beat_s / 120.0
         tints = {}
         h = dmx.head
