@@ -5988,6 +5988,8 @@ class HeadMotion:
         self._laser_lv = {}          # head start -> 0..1 the laser's eased level
         self._amki_gate = 0.0        # 0..1 the AMKI's lasers, eased toward "swivel lasers on"
         self._amki_ph = 0.0          # cycles of its red/red/green breathing (see _tick_amki)
+        self._amki_scene = None      # the scene its motor breathing started with...
+        self._amki_t0 = 0.0          # ...and when (monotonic)
         self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
         self._recolor = {}           # head start -> (last scene colour, monotonic time it flipped)
         self._laser_t = {}           # head start -> monotonic time its laser last came on
@@ -6426,6 +6428,11 @@ class HeadMotion:
     AMKI_LASER_SLOW = (3.0, 2.0, 1.5, 1.0)     # by scene speed 0..3
     AMKI_LASER_DMX = (40, 255)
     AMKI_BLUE_PHASE = 2.5
+    # Its laser motor (ch6) breathes like the swivels' circles (RING_BREATHE_S): fastest at the
+    # scene change, slowest half a breath later, back up ("Fast, slower, slowest (still moving,
+    # never line), back up and repeat ... always start with fast", 2026-10-17). By eye: 26 is
+    # the slowest that still moves (22 stops), ~50 already looks like 255.
+    AMKI_SPIN = (26, 50)
 
     def _amki_breath(self, u):
         """0..1 one of the AMKI's red/red/green lasers at `u` (0..1) through its cycle: out for
@@ -6457,7 +6464,14 @@ class HeadMotion:
             lv *= g
             return 0 if lv < 0.02 else int(round(lo + (hi - lo) * min(1.0, lv)))
 
-        dmx.set_amki(red_l=out(red_l), red_r=out(red_r), green=out(green), blue=out(blue))
+        if name != self._amki_scene:
+            self._amki_scene, self._amki_t0 = name, now
+        slow, fast = self.AMKI_SPIN
+        c = 0.5 + 0.5 * math.cos(2.0 * math.pi * (now - self._amki_t0) / self.RING_BREATHE_S)
+        motor = int(round(slow + (fast - slow) * c))
+
+        dmx.set_amki(red_l=out(red_l), red_r=out(red_r), green=out(green), blue=out(blue),
+                     motor=motor)
 
     def _laser(self, pattern, name, start, side, now):
         """Is head `start` (on side +1/-1) lasering right now under `pattern`?"""
