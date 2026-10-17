@@ -138,7 +138,7 @@ def main():
         lit = [chans(dmx, a)[1:4] for a in ("dmx:110", "dmx:120", "dmx:130")]
         check("the one being placed is white, the others dark",
               min(lit[0]) > 100 and lit[1] == [0, 0, 0] and lit[2] == [0, 0, 0], lit)
-        check("labelled by channel", eng._mapping_current_sku() == "Par at 110",
+        check("labelled by channel", eng._mapping_current_sku() == "DMX Fixed at 110",
               eng._mapping_current_sku())
         eng.set_mapping_segments(delta=3)
         check("no segment count on a DMX light", eng._mapping_seg == 1, eng._mapping_seg)
@@ -197,14 +197,11 @@ def main():
               trace[-1])
         check("low: leaning well over toward the audience",
               all(t[0][1] > 128 + 40 for t in trace), trace[-1])
-        # Siren: lit while it turns, dark while it snaps back, never both dark at once.
+        # Siren (2026-10-16): swings round and back lit both ways, never dark, the two heads on
+        # opposite colours.
         hm = eng.heads
         eng.set_scene("siren", instant=True, reason="test")
-        hm.phase = 0.0
-        time.sleep(0.4)                 # past the 0.3 s beam fade from the lit Audience
-        check("Siren: dark on the way in (no lit frame at the old lean)",
-              all(hm.beam[s] < 0.05 for s in dmx.head_starts), hm.beam)
-        time.sleep(2.6 + hm._cycle_s)   # past the glide and one lap, so both heads have lit
+        time.sleep(3.0)                 # past the glide
         samples = []
         t_end = time.monotonic() + 5.0
         while time.monotonic() < t_end:
@@ -212,14 +209,9 @@ def main():
             time.sleep(0.04)
         both_dark = sum(1 for sm in samples if all(x[1] < 0.05 for x in sm))
         check("Siren: never both heads dark", both_dark == 0, "%d samples" % both_dark)
-        # each head turns one way while lit; moving the other way is the snap back
-        fwd = [sum((b[k][0] - a[k][0]) > 0 for a, b in zip(samples, samples[1:]))
-               - sum((b[k][0] - a[k][0]) < 0 for a, b in zip(samples, samples[1:]))
-               for k in range(2)]
-        back_lit = [(a[k], b[k]) for a, b in zip(samples, samples[1:]) for k in range(2)
-                    if (b[k][0] - a[k][0]) * fwd[k] < 0 and abs(b[k][0] - a[k][0]) > 3
-                    and b[k][1] > 0.5]
-        check("Siren: dark whenever it snaps back", not back_lit, back_lit[:2])
+        lit_all = all(x[1] > 0.95 for sm in samples for x in sm)
+        check("Siren: lit the whole time, both ways", lit_all,
+              min(x[1] for sm in samples for x in sm))
         check("Siren: no laser", all(dmx.buf[s + 8] == 0 for s in dmx.head_starts))
         rings = {dmx.buf[19] for _ in range(1)}
         check("Siren: the police ring (180, or its twin 80 every other 2 bars)",
@@ -268,7 +260,7 @@ def main():
 
         print("12. Sparkle: lasers + green ring, beam black with the dimmer kept up")
         eng.set_scene("sparkle", instant=True, reason="test")
-        time.sleep(1.5)
+        time.sleep(3.0)                 # the laser waits out Disco Ball's 1.5 s glide back
         check("Sparkle: laser full, dimmer full, RGBW black, green ring",
               all(dmx.buf[s + 8] == 255 and dmx.buf[s + 2] == 255
                   and dmx.buf[s + 4:s + 8] == bytearray(4) and dmx.buf[s + 9] == 120
