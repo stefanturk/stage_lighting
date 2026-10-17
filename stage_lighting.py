@@ -17241,9 +17241,8 @@ class SceneEngine:
           all — never parked over. The operator pinned the stage there.
 
           pulse / off — the operator may already be sitting there, in which case there is no scene
-            to park over and nothing to restore. It still ARMS the fallback (pulse on Auto Dim OR
-            Auto Scene; off on Auto Dim itself — silence_fallback_enabled — since parking there in
-            the first place already required it, see _beat_pulse_loop), so
+            to park over and nothing to restore. It still ARMS the fallback (on Auto Dim alone, since
+            2026-10-16 -- Auto Scene used to arm Pulse too), so
             that the room coming back lifts them out of it into a real scene. Without this,
             choosing Pulse in a quiet room, or sitting on Off, was a one-way door: the enter bailed
             on "already there", so the exit never had an armed state to act on and the stage sat
@@ -17295,8 +17294,11 @@ class SceneEngine:
             # colour pick, and which pool the wake-up scene comes from) — see _exit_pulse_fallback.
             # It no longer governs whether a wake-up can happen at all.
             # Off arms on exactly the same terms as Pulse since 2026-10-16 (user: "treat Off in
-            # the same way we treat Dim ... with regards to auto-un-dim").
-            if not (self.silence_fallback_enabled or self.auto_on):
+            # the same way we treat Dim ... with regards to auto-un-dim"). And both arm on Auto
+            # Dim ONLY since later that day: with Auto Scene on and Auto Dim off, a parked Dim
+            # still woke on music ("The Auto Dim switch needs to control both dim and undim
+            # functions"). auto_on no longer arms anything.
+            if not self.silence_fallback_enabled:
                 return
             # No restore target: there was no scene here before, so the exit takes its
             # resumed path from the full rotation instead of excluding one.
@@ -18015,12 +18017,10 @@ class SceneEngine:
                 quiet_since, loud_since = (quiet_since or now), None
             elif sound:
                 quiet_since, loud_since = None, (loud_since or now)
-            # `or self.current in ("pulse", "off")`: arming the operator's OWN Pulse/Off is a
-            # scene choice, not a dim, so it is gated on Auto Scene (checked inside
-            # _enter_pulse_fallback) rather than on Auto Dim. Folded into this condition rather
-            # than added as a fourth branch so the disable path below keeps working — with Auto
-            # Dim switched off mid-silence on any OTHER scene this is still False, and the
-            # un-park branch still runs.
+            # Every branch that dims or undims is gated on Auto Dim itself (2026-10-16: "The
+            # Auto Dim switch needs to control both dim and undim functions"). Arming the
+            # operator's own Pulse/Off used to ride on Auto Scene too, so with Auto Dim off a
+            # parked Dim still woke on music. With it off, the last branch just disarms (no jump).
             # A Map/Remap owns the stage outright: it blacks it out on purpose and then drives
             # bulbs with direct UDP sends that bypass the normal write path. Auto Dim must make
             # NO decision at all here — not just skip the enter. Live 2026-09-13 it read the
@@ -18030,7 +18030,7 @@ class SceneEngine:
             # would fight the mapper exactly as hard as the enter, hence skipping the lot.
             if self._mapping_active or self._remap_active:
                 pass
-            elif ((self.silence_fallback_enabled or self.current in ("pulse", "off"))
+            elif (self.silence_fallback_enabled
                     and quiet_since is not None
                     and now - quiet_since >= AUDIO_DIM_ENTER_S
                     and now - self._dim_resumed_t >= AUDIO_DIM_REENTER_COOLDOWN_S
@@ -18046,7 +18046,8 @@ class SceneEngine:
                                  f"dim-enter fired, quiet_since age={now - quiet_since:.3f}s "
                                  f"silent_for={at.silent_for:.3f}s")
                 self._enter_pulse_fallback()
-            elif (loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S
+            elif (self.silence_fallback_enabled
+                    and loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S
                     and now - self._manual_park_at >= AUTO_MANUAL_PARK_HOLD_S):
                 if self._pulse_fallback_active:
                     _diag_record("AUDIO-DIM-DECIDE",
@@ -19341,7 +19342,10 @@ class SceneEngine:
                     # identify flash. Same gate the stall watchdog, the health monitor and the
                     # strip re-arm probe already use, and for the same reason.
                     parked = self._pulse_fallback_active
-                    held = (self.current in self.MANUAL_HOLD_SCENES
+                    # Dim (pulse) is held too: only Auto Dim may lift it, and with Auto Dim off
+                    # Auto Scene's rotation was waking a hand-picked Dim on the next window
+                    # (2026-10-16). With Auto Dim on, Dim is always `parked` anyway.
+                    held = (self.current in self.MANUAL_HOLD_SCENES or self.current == "pulse"
                             or self._mapping_active or self._remap_active)
                     if parked or held:
                         self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
