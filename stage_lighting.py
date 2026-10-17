@@ -1022,6 +1022,12 @@ AUDIO_CONF_FLASH_DROP = 0.5    # reported BPM is still wandering is a lock we sh
                                # sustains the flashing instead of killing it. And since the flash
                                # DEPTH is the confidence itself (see _pulse_depth), a lock decaying
                                # through this band fades out rather than cutting off.
+UNDIM_BEAT_HOLD_S = 8.0        # Auto Tap: no Beat Light for this long after Auto Dim wakes on music.
+                               # The dim means something changed -- the song may have ended and the
+                               # next one started -- so even a confident lock may be the OLD song's
+                               # tempo ("After coming back from auto dim ... dont let the beat light
+                               # flash, because we cant trust the BPM confidence", 2026-10-17).
+                               # 8 s is a GUESS (about 4 bars at 120); tune by eye.
 AUDIO_CONF_LOW = 0.1           # at/above this: worth showing a confidence tint in the UI at all
 AUDIO_CAPTURE_CHUNK = 256      # frames per /dev/dsp read
 AUDIO_CAPTURE_LAG_S = 0.20     # how far behind the room the capture may fall before samples are
@@ -18191,7 +18197,8 @@ class SceneEngine:
         if audio_active:
             at = self.audio_tempo
             floor = AUDIO_CONF_FLASH_DROP if self._pulse_flash_on else AUDIO_CONF_FLASH_MIN
-            if not (at.locked and at.audible and at.confidence >= floor):
+            if (not (at.locked and at.audible and at.confidence >= floor)
+                    or time.time() - self._dim_resumed_t < UNDIM_BEAT_HOLD_S):
                 self._pulse_flash_on = False
                 return 0
             self._pulse_flash_on = True
