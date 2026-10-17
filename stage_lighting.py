@@ -5964,9 +5964,9 @@ class HeadMotion:
     LASER_SOFT_MIN = {"twinkle", "follow", "pingpong", "together"}
     # (Auto Laser, the switch that added lasers to Chase now and then, was removed: "Remove
     # auto laser. Not needed. Holding laser is good!", 2026-10-14.)
-    # Beat Light on the heads: in Crazy scenes each flash blips the laser, in Normal scenes it
-    # flashes the ring, for this long -- never adding the third effect to a scene with two.
-    # Dark scenes: neither.
+    # Beat Light on the heads: in Crazy scenes each flash blips the laser for this long -- never
+    # adding the third effect to a scene with two. Normal and Dark scenes: nothing (the ring
+    # flash was removed 2026-10-17).
     BEAT_FX_S = 0.15
     # Holding a head's dot on the map: that head glides straight up (home) and lasers, over
     # HAND_IN_S, and back into the dance over HAND_OUT_S when let go.
@@ -6949,8 +6949,9 @@ class HeadMotion:
             if kick and name in groups["CRAZY"] and not ring and not hold_dark_laser:
                 lasers = {s: True for s in sides}
                 laser_fade = 0.0
-            if kick and name in groups["NORMAL"] and not any(lasers.values()):
-                ring = True
+            # (Normal scenes used to flash the ring on a kick too. Dropped: the ring takes a
+            # moment to spin up, so it never landed on the beat -- "Circle light animations on
+            # swivels are not necessary to react to beat light", 2026-10-17.)
             for s in hand:
                 lasers[s] = True
         # What the wire shows for colour: the white LED alone, the spin's own lighting
