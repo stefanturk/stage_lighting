@@ -223,6 +223,22 @@ def main():
         rings = {dmx.buf[19] for _ in range(1)}
         check("Siren: the police ring (180, or its twin 80 every other 2 bars)",
               rings <= {180, 80} and len(rings) == 1, rings)
+        # Heartbeat (2026-10-17): laser and light take clean turns, never both, gaps between
+        eng.set_scene("heartbeat", instant=True, reason="test")
+        time.sleep(3.0)
+        samples = []
+        t_end = time.monotonic() + 5.0
+        while time.monotonic() < t_end:
+            samples.append([(hm._laser_lv.get(s, 0.0), hm.beam.get(s, 0.0)) for s in dmx.head_starts])
+            time.sleep(0.02)
+        both = sum(1 for sm in samples for lv, b in sm if lv > 0.5 and b > 0.5)
+        las_n = sum(1 for sm in samples if sm[0][0] > 0.5)
+        lit_n = sum(1 for sm in samples if sm[0][1] > 0.5)
+        dark_n = sum(1 for sm in samples if sm[0][0] < 0.05 and sm[0][1] < 0.05)
+        check("Heartbeat: laser and light never on together", both == 0, both)
+        check("Heartbeat: both take turns, with dark gaps between",
+              las_n > 0 and lit_n > 0 and dark_n > 0
+              and lit_n < 0.5 * len(samples), (las_n, lit_n, dark_n, len(samples)))
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
         home = 128 - 45.0 / 450 * 255           # straight up, turned to the real audience
@@ -298,7 +314,9 @@ def main():
             time.sleep(0.05)
         swaps = sum(1 for (p, q), (r, t) in zip(lv, lv[1:]) if (p > q) != (r > t))
         check("Sparkle: lasers swell and fade, the brighter side swapping",
-              min(min(x) for x in lv) >= 0.3 * 255 and max(max(x) for x in lv) > 0.8 * 255
+              # (floor 0 since 2026-10-17: a side may swell all the way out)
+              max(max(x) for x in lv) > 0.8 * 255
+              and max(max(x) for x in lv) - min(min(x) for x in lv) > 0.3 * 255
               and swaps >= 1, "range %d..%d, %d swaps in 8 s"
               % (min(min(x) for x in lv), max(max(x) for x in lv), swaps))
         eng.set_scene("pulse", instant=True, reason="test")

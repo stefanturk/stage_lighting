@@ -5884,7 +5884,7 @@ class HeadMotion:
     # Sparkle: the beam flicks on and off at random. Faded over BEAM_FADE_S; BEAM_FADE per scene.
     BEAM_TWINKLE = {}
     BEAM_FADE_S = 0.3
-    BEAM_FADE = {"disco": 0.04}
+    BEAM_FADE = {"disco": 0.04, "heartbeat": 0.08}   # Heartbeat: crisp turns (see TURNS)
     # Disco: the beam dips nearly to black between hits and jumps up on each one.
     DISCO_FLOOR = 0.05
     FOLLOW_S = 0.3              # Split: how quickly a head turns after the wipe front
@@ -5984,6 +5984,13 @@ class HeadMotion:
     # Floor 0 (was 0.35) so each side swells all the way out and back (2026-10-17).
     LASER_WAVE = {"sparkle": (0.0, 12.0, 19.4)}
     LASER_BLIP = {"heartbeat": 0.3}
+    # Scenes whose swivels take clean turns, laser then light, every head (and the DMX Laser) on
+    # one shared step clock: (laser ends, light starts, light ends) as fractions of the step;
+    # the gaps between are dark. Heartbeat's light used to show whenever its laser was off,
+    # following its bulb's own randomly dealt flash, so it stayed on far longer than the laser
+    # and out of step with it ("we need to end the lights a little sooner, and start them later
+    # ... they seem spoaradic", 2026-10-17). The figures are a GUESS; tune by eye.
+    TURNS = {"heartbeat": (0.35, 0.45, 0.80)}
     LASER_BLIP_DEFAULT = 0.15
     LASER_STEP_DIV = 2.0
     LASER_FOLLOW_V = 0.25       # a head's beam counts as lit above this (0-1 of full)
@@ -6538,15 +6545,34 @@ class HeadMotion:
         motor = int(round(slow + (fast - slow) * c))
 
         uv = 255 if (name in SceneEngine.SCENE_GROUPS["DARK"] or name in self.AMKI_UV_EXTRA) else 0
+        # A TURNS scene: every laser on the swivels' laser turn, the LEDs on their light turn,
+        # instead of the slow rotation (no gate ease either -- it would smear each turn).
+        turn = self._turn(name)
+        if turn is not None:
+            on = 1.0 if ((turn[0] or self.laser_held) and dmx.lasers_on) else 0.0
+            lv = {key: on for key in self.AMKI_LASER_ORDER}
+            g = 1.0
         # Dark scenes: UV and lasers only, no LEDs ("For the dark scenes (ocean through aurora),
         # make the background NOT do LEDs, only UV and Lasers", 2026-10-17).
-        led_on = name not in SceneEngine.SCENE_GROUPS["DARK"]
+        led_on = name not in SceneEngine.SCENE_GROUPS["DARK"] and (turn is None or turn[1])
         if led_on != dmx.amki_led_on:
             dmx.amki_led_on = led_on
             dmx.set_rgb(dmx.amki_start, *dmx._amki_rgb)
 
         dmx.set_amki(**{key: out(v) for key, v in lv.items()},
                      motor=motor, uv=uv)
+
+    def _turn(self, name):
+        """(laser on, light on) right now for a TURNS scene, or None for any other scene. The
+        step is the laser patterns' own (SPEED_BEATS / LASER_STEP_DIV beats), on the beat grid."""
+        split = self.TURNS.get(name)
+        if split is None:
+            return None
+        eng = self.engine
+        beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
+        speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
+        f = eng._beat_frac(beat_s * SceneEngine.SPEED_BEATS[speed] / self.LASER_STEP_DIV)
+        return f < split[0], split[1] <= f < split[2]
 
     def _laser(self, pattern, name, start, side, now):
         """Is head `start` (on side +1/-1) lasering right now under `pattern`?"""
@@ -6582,6 +6608,9 @@ class HeadMotion:
         step_s = beat_s * SceneEngine.SPEED_BEATS[speed] / self.LASER_STEP_DIV
         k = eng._beat_index(step_s)
         if pattern == "blip":
+            turn = self._turn(name)
+            if turn is not None:
+                return turn[0]
             return eng._beat_frac(step_s) < self.LASER_BLIP.get(name, self.LASER_BLIP_DEFAULT)
         if pattern == "pingpong":
             return (k % 2 == 0) == (side > 0)
@@ -7038,6 +7067,7 @@ class HeadMotion:
             per = self.SIREN_FLIPS[max(0, min(3, eng.scene_speeds.get("siren", 1)))]
             flip = eng._beat_index(beat_s / per) % 2
         h = dmx.head
+        turn = self._turn(name)
         all_dark, lits = bool(team), []
         levels = {}
         for start, (k, n, side, d) in team.items():
@@ -7057,6 +7087,8 @@ class HeadMotion:
                 tints[start] = siren[(k + flip) % 2]
             if name in self.BEAM_TWINKLE:
                 want = self._twinkle_beam(start, now, beat_s)
+            if turn is not None:
+                want = want if turn[1] else 0.0     # the light's own turn only
             if g < 1.0 and start in self.glide_from:
                 p0, t0 = self.glide_from[start]
                 pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
