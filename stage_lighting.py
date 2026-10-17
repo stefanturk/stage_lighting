@@ -6108,6 +6108,15 @@ class HeadMotion:
         self._spots_save_at = time.monotonic() + self.SPOT_SAVE_S
         return pan, tilt
 
+    def swap_spots(self, a, b):
+        """Trade two saved spots on every head (Mic Light's Swap: a singer changed mics)."""
+        va, vb = self.spots.pop(a, None), self.spots.pop(b, None)
+        if vb:
+            self.spots[a] = vb
+        if va:
+            self.spots[b] = va
+        self._spots_save_at = time.monotonic() + self.SPOT_SAVE_S
+
     def point_state(self):
         """For /state: every head's angle on every spot (saved or default), what is saved, and
         what the Pointing page / DISCO button are doing."""
@@ -6748,7 +6757,10 @@ class HeadMotion:
             lv = self._laser_lv.get(start, 0.0)
             target = 1.0 if lasers[start] and not dark else 0.0
             fade = laser_fade if not dark else min(laser_fade, self.LASER_HELD_FADE_S)
-            if ovr:                     # pointing: lasers HARD off, whoever holds LASER
+            if ovr or self._ov_w.get(start, 0.0) > 0.0:
+                # pointing / Disco Ball / a mic: lasers HARD off, whoever holds LASER -- and
+                # still off while the head glides back out ("Make sure mic light on a swivel
+                # always turns the laser off", 2026-10-16)
                 target, fade = 0.0, 0.0
             lv = target if fade <= 0.0 else (
                 min(target, lv + dt / fade) if target > lv else max(target, lv - dt / fade))
@@ -19718,6 +19730,21 @@ class SceneEngine:
             self._mic_wake.wait(MIC_POLL_S if armed else MIC_IDLE_POLL_S)
             self._mic_wake.clear()
 
+    def _clear_mic_light_picks(self):
+        """A Map or Remap renumbers the lights, so every mic slot's picked lights would now
+        point at the wrong ones: empty them (2026-10-16: "Every time you remap, it should clear
+        mic lights selection"). Each slot keeps its channel, threshold and filter."""
+        cleared = [dict(sl, lights=[]) for sl in (self._mic_lights_cfg or [])]
+
+        def _m(data):
+            u = dict(data.get("ui24") or {})
+            slots = _migrate_mic_lights(u)
+            if any(sl.get("lights") for sl in slots):
+                u["mic_lights"] = [dict(sl, lights=[]) for sl in slots]
+                data["ui24"] = u
+        mutate_settings(_m)
+        self.set_mic_lights(cleared)
+
     def set_mic_lights(self, slots_cfg):
         """Rebuild the device -> mic-slot table from a list of up to 4 {channel, threshold,
         lights, enabled} dicts (one per slot, positionally).
@@ -26293,6 +26320,7 @@ class SceneEngine:
             elif i < len(prev_map) and prev_map[i] == ip and str(i) in prev_ids:
                 device_id_map[str(i)] = prev_ids[str(i)]
         save_settings(new_map)
+        self._clear_mic_light_picks()
         save_settings_keys(strip_dir={str(k): v for k, v in self._strip_dir.items()},
                            device_id_map=device_id_map,
                            seg_placements=seg_placements,
@@ -28019,6 +28047,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         [{"channel": sl["channel"], "threshold": sl["threshold"],
                           "filter": sl["filter"]}
                          for sl in slots])
+                if "spot_swap" in body:
+                    # Mic Light's "Swap with...": the singer's swivel spot follows their lights
+                    # to the other slot (spots are keyed mic1..mic4 by slot).
+                    try:
+                        _a, _b = (int(x) for x in body["spot_swap"])
+                        engine.heads.swap_spots("mic%d" % _a, "mic%d" % _b)
+                    except (TypeError, ValueError):
+                        pass
                 # The silence threshold. Top-level, not inside the ui24 block: it gates BOTH
                 # sources, and the aux dongle has nothing to do with the desk's config.
                 if "sound_floor" in body:

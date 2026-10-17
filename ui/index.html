@@ -2892,6 +2892,10 @@
                       onclick="toggleMicSlotEnabled()"
                       title="Keep this channel's lights and threshold, but stop it firing">Enabled</button>
               <button onclick="clearMicSlot()">Clear this channel</button>
+              <!-- A singer moved to another mic: their lights and their swivel spot follow
+                   (2026-10-16). Thresholds stay with each channel -- they belong to the mic. -->
+              <button id="mic-swap-btn" onclick="startMicSwap()"
+                      title="A singer moved mics: tap this, then tap their new channel. Lights and swivel aim swap over.">Swap with…</button>
             </div>
           </div>
           <div id="mic-detail-stage" class="mic-stage"></div>
@@ -6611,7 +6615,42 @@
     return micSlots.findIndex(sl => sl && sl.channel === ch);
   }
 
+  // Swap: the next channel tapped trades lights (and the swivels' mic spot) with this one.
+  let _micSwapFrom = null;
+  function startMicSwap() {
+    const slot = _micSlotForChannel(_micSel);
+    if (slot < 0 || _micSlotFree(micSlots[slot])) { _micNote('pick lights for this channel first'); return; }
+    _micSwapFrom = _micSel;
+    _micNote(`now tap the channel Ch ${_micSel}'s singer moved to`);
+  }
+  function _doMicSwap(a, b) {
+    const ia = _micSlotForChannel(a);
+    const keep = _micSel;
+    _micSel = b;
+    const ib = _ensureMicSlot();           // the new channel gets a slot if it has none
+    _micSel = keep;
+    if (ia < 0 || ib < 0) return false;
+    const A = micSlots[ia], B = micSlots[ib];
+    [A.lights, B.lights] = [B.lights || [], A.lights || []];
+    [A.enabled, B.enabled] = [B.enabled !== false, A.enabled !== false];
+    _postMic({ slots: micSlots, spot_swap: [ia + 1, ib + 1] });
+    return true;
+  }
+
   function selectInputChannel(ch) {
+    if (_micSwapFrom !== null) {
+      const from = _micSwapFrom;
+      _micSwapFrom = null;
+      if (ch !== from && _doMicSwap(from, ch)) {
+        _micSel = ch;                          // show where the lights went
+        _micLearnNote = '';
+        _buildInputsPanel();
+        _updateInputsPanel();
+        _renderMicDetail();
+        return;
+      }
+      _micNote('');
+    }
     _micSel = (_micSel === ch) ? null : ch;      // tapping the same cell again closes it
     _micLearnNote = '';
     _buildInputsPanel();
