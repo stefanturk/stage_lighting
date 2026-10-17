@@ -5802,15 +5802,16 @@ class HeadMotion:
     #   recolor   a flash each time the scene gives that head a new colour (Disco)
     # A step is SPEED_BEATS / LASER_STEP_DIV beats, so the speed knob scales it like the scenes.
     # Only HEAD_ROLE "laser" scenes play one (2026-10-13).
-    LASER_PATTERNS = {"ocean": "pingpong", "stars": "follow", "sparkle": "solid",
+    LASER_PATTERNS = {"ocean": "pingpong", "stars": "solid", "sparkle": "solid",
                       "heartbeat": "blip"}
     LASER_TWINKLE_ON = {}
     LASER_BLIP = {"heartbeat": 0.3}
     LASER_BLIP_DEFAULT = 0.15
     LASER_STEP_DIV = 2.0
     LASER_FOLLOW_V = 0.25       # a head's beam counts as lit above this (0-1 of full)
-    # Stars: the laser goes off whenever its light is in the dim half of its twinkle.
-    LASER_FOLLOW_AT = {"stars": 0.5}
+    # (Stars' laser followed its light's twinkle until 2026-10-16: "Lets keep the laser on the
+    # whole time" -- solid now, so its swivels are lasers only.)
+    LASER_FOLLOW_AT = {}
     LASER_RECOLOR_MIN = 90      # a smaller change (0-255, summed RGB) is a fade, not a flip
     LASER_RECOLOR_S = 1.0       # Disco's flash ("leave it on for more time", 2026-10-13)
     # The laser fades in and out over LASER_FADE_S (the channel is dimmable; "it looks very
@@ -24600,6 +24601,9 @@ class SceneEngine:
         STAR_FRACTION = 0.75         # roughly this share of the lights glowing at once
         STAR_PEAK = 0.6
         units = self._hold_units()
+        # Strips don't twinkle: they play the collide show (_stars_strips, 2026-10-16).
+        ropes = [u for u in units if len(u[0]) >= self.STARS_ROPE_MIN]
+        units = [u for u in units if len(u[0]) < self.STARS_ROPE_MIN]
         n_slots = self._n_slots()
         for s_ in range(n_slots):
             self._set_slot(s_, 0, 0, 0)
@@ -24632,7 +24636,73 @@ class SceneEngine:
                 col = self._hue_rgb(h + ofs * spread, sat, STAR_PEAK * math.sin(math.pi * f))
                 for s_ in sl:
                     self._set_slot(s_, *col)
+            if ropes:
+                round_s = max(1.2, self.tap.beat_seconds * self.SPEED_STARS[speed] * 1.5)
+                self._stars_strips(ropes, now - t0, round_s, h, sat)
             self._tls.stop.wait(self._frame_wait_dt())
+
+    # Stars' strips (2026-10-16: "like fireworks but different somehow, maybe going from both
+    # sides inward and exploding again or other weird combos"): each round, sparks race in from
+    # both ends of every strip, meet, and burst outward in the opposite colour. The round picks
+    # one of STARS_ROPE_PLAYS, the same on every strip:
+    #   middle   meet in the middle
+    #   off      meet off centre (the sparks run at different speeds to arrive together)
+    #   through  pass through each other and burst at the far ends
+    #   pairs    two collisions at once, a quarter in from each end
+    STARS_ROPE_MIN = 4               # a light with this many segments is a strip
+    STARS_ROPE_PLAYS = ("middle", "off", "through", "pairs")
+    STARS_FLIGHT = 0.45              # of a round: the sparks fly
+    STARS_BURST = 0.45               # ...then the burst spreads and fades; the rest is dark
+    STARS_TAIL = 0.12                # a spark's tail, in strip lengths
+    STARS_SHELL = 0.06               # the burst's bright rim, in strip lengths
+
+    def _stars_strips(self, ropes, t, round_s, h, sat):
+        k = int(t // round_s)
+        u = (t % round_s) / round_s
+        rng = random.Random("stars-rope|%d" % k)
+        play = rng.choice(self.STARS_ROPE_PLAYS)
+        m = rng.uniform(0.25, 0.4) * rng.choice((-1, 1)) + 0.5 if play == "off" else 0.5
+        # (spark start, meeting point) pairs, and where the bursts happen
+        if play == "pairs":
+            sparks = [(0.0, 0.25), (0.5, 0.25), (0.5, 0.75), (1.0, 0.75)]
+            bursts = [0.25, 0.75]
+        elif play == "through":
+            sparks = [(0.0, 1.0), (1.0, 0.0)]
+            bursts = [0.0, 1.0]
+        else:
+            sparks = [(0.0, m), (1.0, m)]
+            bursts = [m]
+        for slots, _x, _row in ropes:
+            n = len(slots)
+            for i, s_ in enumerate(slots):
+                x = i / float(n - 1)
+                lvl, hue = 0.0, h
+                if u < self.STARS_FLIGHT:
+                    f = self._ease_io(u / self.STARS_FLIGHT)
+                    for a, b in sparks:
+                        head = a + (b - a) * f
+                        behind = (x - head) * (1.0 if a < b else -1.0) * -1.0   # >0 behind it
+                        if -0.5 / n <= behind <= self.STARS_TAIL and min(a, b) - 1e-9 <= x <= max(a, b) + 1e-9:
+                            lvl = max(lvl, 1.0 - max(0.0, behind) / self.STARS_TAIL)
+                elif u < self.STARS_FLIGHT + self.STARS_BURST:
+                    g = (u - self.STARS_FLIGHT) / self.STARS_BURST
+                    r = 0.35 * (1.0 - (1.0 - g) ** 2)           # fast out, slowing
+                    fade = (1.0 - g) ** 1.5
+                    for c in bursts:
+                        d = abs(abs(x - c) - r)
+                        rim = math.exp(-(d / self.STARS_SHELL) ** 2)
+                        glow = 0.35 * max(0.0, 1.0 - abs(x - c) / max(r, 1e-3)) if abs(x - c) <= r else 0.0
+                        lvl = max(lvl, fade * max(rim, glow))
+                    hue = h + 0.5
+                if lvl < 0.03:
+                    self._set_slot(s_, 0, 0, 0)
+                else:
+                    self._set_slot(s_, *self._hue_rgb(hue, sat, min(1.0, lvl)))
+
+    @staticmethod
+    def _ease_io(u):
+        u = max(0.0, min(1.0, u))
+        return u * u * (3.0 - 2.0 * u)
 
     def _hollywood_loop(self):
         """Hollywood: the whole stage dark except the moving heads, white LED, sweeping the sky
