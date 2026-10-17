@@ -5806,6 +5806,10 @@ class HeadMotion:
     DARK_FADE_S = 0.25
     DARK_MOVE_S = {"spin": 1.0, "stroke": 0.7, "hop": 0.6}
     DARK_WAIT_S = 1.2
+    # Disco Ball's own wait once the last head has arrived: none ("You can remove the wait time
+    # on the disco ball light. I recommended 0.2 secs but seems good already without that",
+    # 2026-10-17). It used DARK_WAIT_S until then.
+    DISCO_WAIT_S = 0.0
     LIT_MIN_S = 1.2             # stroke / hop: lit at least this long a cycle
     # The fastest a lit beam is asked to travel ("We dont want super fast movement with light
     # on"); a scene whose move would go faster at this tempo and speed is slowed to it.
@@ -6332,7 +6336,7 @@ class HeadMotion:
 
     def _disco_reveal(self, name, team, now):
         """Disco Ball: the heads travel to their spots dark and light all at once when the last
-        one has arrived and sat still DARK_WAIT_S -- the motor lags the command ("turn those
+        one has arrived and sat still DISCO_WAIT_S -- the motor lags the command ("turn those
         lights off for the time that they are moving, and just turn the lights on when both have
         gotten to the position, plus 0.2 seconds for settle or similar, if we have used a
         constant in the past, use the same. The idea is to turn the thing on all at once, for a
@@ -6344,7 +6348,7 @@ class HeadMotion:
         if self._disco_show:
             return True, False
         if team and all(s in self._disco_arr for s in team) \
-                and now - max(self._disco_arr.values()) >= self.DARK_WAIT_S:
+                and now - max(self._disco_arr.values()) >= self.DISCO_WAIT_S:
             self._disco_show = True
             return True, True
         return True, False

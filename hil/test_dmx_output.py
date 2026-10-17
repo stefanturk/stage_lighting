@@ -268,7 +268,7 @@ def main():
         check("Disco Ball: dark while travelling, then all on together",
               len(first_lit) == len(dmx.head_starts) and not moved_lit
               and max(first_lit.values()) - min(first_lit.values()) < 0.05
-              and min(first_lit.values()) >= hm.DARK_WAIT_S, first_lit)
+              and min(first_lit.values()) >= hm.DISCO_WAIT_S, first_lit)
         a = chans(dmx, "dmx:10")
         check("Disco Ball: head 1 at its saved spot",
               abs(dmx.buf[9] - (128 + 30.0 / 450 * 255)) <= 1
