@@ -6416,18 +6416,22 @@ class HeadMotion:
     # The AMKI laser light's lasers (DmxOutput.AMKI_CH). They only play while the swivels' lasers
     # do, and the Devices "Lasers" box rules them too ("I only want to use lasers when the other
     # lasers are on", 2026-10-17); AMKI_GATE_S eases them in and out with the swivels'.
-    # Blue swells and fades like the swivels in Sparkle (its own LASER_WAVE phase). The two reds
-    # and the green breathe on their own clock: one at a time fades out, stays off, fades back
-    # in, so two are on at almost any moment ("only 2 of the lasers are on, and they are
-    # constantly fading on and off ... a laser is off for 1-2 seconds at a time, at fast
-    # speed"): off AMKI_LASER_OFF_S at the fastest scene speed, times AMKI_LASER_SLOW[speed].
-    # Wall clock, not beats, so it stays slow. A level goes out as AMKI_LASER_DMX[0] + the rest
-    # x level: below ~25 the laser is off, 40 is the faintest that shows (by eye, 2026-10-17).
+    # All four lasers (red L, green, red R, blue) breathe on their own clock, a quarter of a cycle
+    # apart: each fades out over AMKI_LASER_FADE_S, stays off AMKI_LASER_OFF_S, fades back in, and
+    # stays on AMKI_LASER_ON_S, so about two are bright at any moment and one is always on its
+    # way out or in ("Include blue in the rotation of lasers, and make only about 2 of them on at
+    # any time, or a little more", 2026-10-17). The fades are long because 0.75 s ones looked
+    # binary ("I cant see the swells very well"). Seconds are at the fastest scene speed, times
+    # AMKI_LASER_SLOW[speed]; wall clock, not beats, so it stays slow. Reds sit opposite each
+    # other in the order, so one red is always up. A level goes out as AMKI_LASER_DMX[0] + the
+    # rest x level: below ~25 the laser is off, 40 is the faintest that shows (by eye, 2026-10-17).
     AMKI_GATE_S = 0.3
+    AMKI_LASER_FADE_S = 2.0
     AMKI_LASER_OFF_S = 1.5
+    AMKI_LASER_ON_S = 2.75
+    AMKI_LASER_ORDER = ("red_l", "green", "red_r", "blue")
     AMKI_LASER_SLOW = (3.0, 2.0, 1.5, 1.0)     # by scene speed 0..3
     AMKI_LASER_DMX = (40, 255)
-    AMKI_BLUE_PHASE = 2.5
     # Its laser motor (ch6) breathes like the swivels' circles (RING_BREATHE_S): fastest at the
     # scene change, slowest half a breath later, back up ("Fast, slower, slowest (still moving,
     # never line), back up and repeat ... always start with fast", 2026-10-17). By eye: 26 is
@@ -6439,16 +6443,17 @@ class HeadMotion:
     AMKI_UV_EXTRA = ("stars",)
 
     def _amki_breath(self, u):
-        """0..1 one of the AMKI's red/red/green lasers at `u` (0..1) through its cycle: out for
-        the first third (fade out a quarter of it, off half, fade in a quarter), on the rest."""
-        v = u * 3.0
-        if v >= 1.0:
-            return 1.0
-        if v < 0.25:
-            return 1.0 - self._ease(v / 0.25)
-        if v < 0.75:
+        """0..1 one of the AMKI's lasers at `u` (0..1) through its cycle: fade out, off, fade in,
+        then on for the rest (AMKI_LASER_FADE_S / OFF_S / ON_S as shares of the cycle)."""
+        f, o, n = self.AMKI_LASER_FADE_S, self.AMKI_LASER_OFF_S, self.AMKI_LASER_ON_S
+        t = u * (2.0 * f + o + n)
+        if t < f:
+            return 1.0 - self._ease(t / f)
+        if t < f + o:
             return 0.0
-        return self._ease((v - 0.75) / 0.25)
+        if t < 2.0 * f + o:
+            return self._ease((t - f - o) / f)
+        return 1.0
 
     def _tick_amki(self, dmx, now, dt):
         eng = self.engine
@@ -6457,16 +6462,17 @@ class HeadMotion:
         self._amki_gate += (want - self._amki_gate) * min(1.0, dt / self.AMKI_GATE_S)
         g = self._amki_gate
         speed = max(0, min(3, int(getattr(eng, "scene_speeds", {}).get(name, 1))))
-        off_s = self.AMKI_LASER_OFF_S * self.AMKI_LASER_SLOW[speed]
-        self._amki_ph = (self._amki_ph + dt / (6.0 * off_s)) % 1.0  # off = 1/6 of a cycle
-        red_l, green, red_r = (self._amki_breath((self._amki_ph + k / 3.0) % 1.0)
-                               for k in range(3))
-        blue = self._laser_wave("sparkle", 1, self.AMKI_BLUE_PHASE)
+        cycle_s = (2.0 * self.AMKI_LASER_FADE_S + self.AMKI_LASER_OFF_S
+                   + self.AMKI_LASER_ON_S) * self.AMKI_LASER_SLOW[speed]
+        self._amki_ph = (self._amki_ph + dt / cycle_s) % 1.0
+        n = len(self.AMKI_LASER_ORDER)
+        lv = {key: self._amki_breath((self._amki_ph + k / n) % 1.0)
+              for k, key in enumerate(self.AMKI_LASER_ORDER)}
         lo, hi = self.AMKI_LASER_DMX
 
-        def out(lv):
-            lv *= g
-            return 0 if lv < 0.02 else int(round(lo + (hi - lo) * min(1.0, lv)))
+        def out(v):
+            v *= g
+            return 0 if v < 0.02 else int(round(lo + (hi - lo) * min(1.0, v)))
 
         if name != self._amki_scene:
             self._amki_scene, self._amki_t0 = name, now
@@ -6476,7 +6482,7 @@ class HeadMotion:
 
         uv = 255 if (name in SceneEngine.SCENE_GROUPS["DARK"] or name in self.AMKI_UV_EXTRA) else 0
 
-        dmx.set_amki(red_l=out(red_l), red_r=out(red_r), green=out(green), blue=out(blue),
+        dmx.set_amki(**{key: out(v) for key, v in lv.items()},
                      motor=motor, uv=uv)
 
     def _laser(self, pattern, name, start, side, now):
