@@ -5640,10 +5640,14 @@ class HeadMotion:
         "aurora": dict(block="pose", team="together", pan=0, lean=60),
         "subdivide": dict(block="drift", team="mirror", beats=6, pan=(0, 120), lean=(62, 15),
                           gather=True),
-        # Mirror: half the speed; the heads turn opposite ways on the same lap, reflected
-        # ("Mirror doesnt seem to be mirroring position at all", 2026-10-14; was a turn apart).
-        "mirror": dict(block="spin", kind="reset", team="mirror", sync=True, beats=16,
-                       pan=MAX_PAN_DEG, lean=(55, 80), mode="vary"),
+        # Mirror: the heads swing opposite ways at once, reflected ("Mirror doesnt seem to be
+        # mirroring position at all", 2026-10-14). Lit both ways and never dark, like Siren --
+        # it was a lit lap and a dark snap back ("Mirror turns the swivel lights on and off but
+        # mostly off. Need to make it the opposite", 2026-10-17; the sim measured it lit ~85% of
+        # the time at normal speed, so what the user saw may be more than the dark snap). The
+        # lean steps each pass (_lean_drift, ~42-82).
+        "mirror": dict(block="spin", kind="pendulum", team="mirror", beats=16, pan=MAX_PAN_DEG,
+                       lean=62, nod=0, steady=True),
         # Rainbow: an arc across the stage plane, one horizon to the other.
         "rainbow": dict(block="swing", team="mirror", beats=8, az=90, amp=90),
         # Crazy
