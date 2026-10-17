@@ -6743,16 +6743,6 @@ class HeadMotion:
                 want = 1.0                  # a held button: lit at full the whole time
             # beam dark by design under a laser/ring: black colour, dimmer kept up (see
             # DmxOutput.head_blank)
-            blank = (role in ("ring_only", "laser_ring") and not ovr and not held
-                     and fw <= 0.0 and start not in hand and self.pose_try is None)
-            # (self.beam stays the beam as seen -- dark -- so the next scene fades up from black)
-            if blank != (start in dmx.head_blank):
-                if blank:
-                    dmx.head_blank.add(start)
-                else:                   # the dimmer back down before the colour returns
-                    dmx.set_head(start, dimmer=self.beam.get(start, 0.0))
-                    dmx.head_blank.discard(start)
-                dmx.set_rgb(start, *self._rgb(start))
             if ovr:
                 want = 1.0
                 self._ov_now.add(start)
@@ -6784,6 +6774,21 @@ class HeadMotion:
                 min(target, lv + dt / fade) if target > lv else max(target, lv - dt / fade))
             self._laser_lv[start] = lv
             levels[start] = lv
+            # Laser and light take turns: while a head's laser is on, its beam is dark
+            # ("In scenes with both lights and lasers on the swivel, need to alternate lasers and
+            # lights", 2026-10-16) -- the same blank as a laser/ring role, since the head's
+            # dimmer gates its laser.
+            blank = ((role in ("ring_only", "laser_ring") and not held and fw <= 0.0
+                      and start not in hand) or lv > 0.5) \
+                and not ovr and self.pose_try is None
+            # (self.beam stays the beam as seen -- dark -- so the next scene fades up from black)
+            if blank != (start in dmx.head_blank):
+                if blank:
+                    dmx.head_blank.add(start)
+                else:                   # the dimmer back down before the colour returns
+                    dmx.set_head(start, dimmer=self.beam.get(start, 0.0))
+                    dmx.head_blank.discard(start)
+                dmx.set_rgb(start, *self._rgb(start))
             all_dark = all_dark and dark
             lits.append(1.0 if dmx.head_full else self._lit(start))
             dmx.set_head(start,
