@@ -251,7 +251,24 @@ def main():
         eng.set_scene("disco", instant=True, reason="test")
         hm.laser_held = True                    # someone holding LASER must not win
         hm.disco = True
-        time.sleep(3.0)
+        # dark while they travel, then every head on in the same frame once the last has
+        # arrived and settled (2026-10-17)
+        t0, first_lit, moved_lit, prev, went_dark = time.monotonic(), {}, False, None, set()
+        while time.monotonic() - t0 < 4.0:
+            pos = [bytes(dmx.buf[s:s + 2]) for s in dmx.head_starts]
+            for s in dmx.head_starts:
+                if dmx.buf[s + 2] == 0:
+                    went_dark.add(s)
+                elif s in went_dark and s not in first_lit:
+                    first_lit[s] = time.monotonic() - t0
+            if first_lit and prev is not None and pos != prev:
+                moved_lit = True
+            prev = pos
+            time.sleep(0.01)
+        check("Disco Ball: dark while travelling, then all on together",
+              len(first_lit) == len(dmx.head_starts) and not moved_lit
+              and max(first_lit.values()) - min(first_lit.values()) < 0.05
+              and min(first_lit.values()) >= hm.DARK_WAIT_S, first_lit)
         a = chans(dmx, "dmx:10")
         check("Disco Ball: head 1 at its saved spot",
               abs(dmx.buf[9] - (128 + 30.0 / 450 * 255)) <= 1

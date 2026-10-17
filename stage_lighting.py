@@ -5941,6 +5941,8 @@ class HeadMotion:
         self._ov_pos = {}           # head start -> (pan, tilt) the override is at (slewed)
         self._ov_tgt = {}           # head start -> its last override target (to glide out from)
         self._ov_now = set()        # heads overridden this tick (ring/laser hard off)
+        self._disco_arr = {}        # head start -> monotonic time it reached its Disco Ball spot
+        self._disco_show = False    # Disco Ball revealed: every head there and settled
         self._mic_on = {}           # mic slot -> monotonic time it went live
         self._mic_slot = {}         # head start -> the mic slot whose spot it shows
         self._spots_save_at = None  # monotonic time to write head_spots (debounced)
@@ -6222,11 +6224,31 @@ class HeadMotion:
             lvl = 1.0 if self.point_edit in (None, start) else self.POINT_DIM
             return self.spot(self.point_preview, start, side), lvl, "point"
         if self.disco and name not in ("off", "pulse"):
-            return self.spot("disco", start, side), 1.0, "disco"
+            # dark until every head is there (see _disco_reveal)
+            return self.spot("disco", start, side), 1.0 if self._disco_show else 0.0, "disco"
         sl = self._mic_slot.get(start)
         if sl is not None:
             return self.spot("mic%d" % (sl + 1), start, side), 1.0, "mic"
         return None
+
+    def _disco_reveal(self, name, team, now):
+        """Disco Ball: the heads travel to their spots dark and light all at once when the last
+        one has arrived and sat still DARK_WAIT_S -- the motor lags the command ("turn those
+        lights off for the time that they are moving, and just turn the lights on when both have
+        gotten to the position, plus 0.2 seconds for settle or similar, if we have used a
+        constant in the past, use the same. The idea is to turn the thing on all at once, for a
+        nice surprise", 2026-10-17). (active, revealed this tick)."""
+        if not (self.disco and name not in ("off", "pulse") and not self._pointing()):
+            self._disco_arr.clear()
+            self._disco_show = False
+            return False, False
+        if self._disco_show:
+            return True, False
+        if team and all(s in self._disco_arr for s in team) \
+                and now - max(self._disco_arr.values()) >= self.DARK_WAIT_S:
+            self._disco_show = True
+            return True, True
+        return True, False
 
     def _apply_override(self, dmx, start, side, name, pan, tilt, dt):
         """Blend the head's scene pose toward its override; returns (pan, tilt, overridden)."""
@@ -6254,6 +6276,11 @@ class HeadMotion:
             step = self.OV_SLEW_DEG_S * dt
             cur = tuple(c + max(-step, min(step, t - c)) for c, t in zip(cur, tgt))
         self._ov_pos[start] = cur
+        if ov is not None and ov[2] == "disco":
+            if w >= 1.0 and max(abs(c - t) for c, t in zip(cur, tgt)) < 1.0:
+                self._disco_arr.setdefault(start, time.monotonic())
+            else:
+                self._disco_arr.pop(start, None)
         e = self._ease(w)
         return pan + (cur[0] - pan) * e, tilt + (cur[1] - tilt) * e, ov is not None
 
@@ -6713,6 +6740,7 @@ class HeadMotion:
             self.held = None
         held = self.held is not None and name not in self.HELD_UNLIT
         self._mic_slots(eng, sides, now)
+        disco, disco_lit_now = self._disco_reveal(name, team, now)
         self._ov_now = set()
         if self._spots_save_at is not None and now >= self._spots_save_at:
             self._spots_save_at = None
@@ -6820,8 +6848,10 @@ class HeadMotion:
                 want = 1.0                  # a held button: lit at full the whole time
             # beam dark by design under a laser/ring: black colour, dimmer kept up (see
             # DmxOutput.head_blank)
+            # Disco Ball: dark and travelling, or all on at once (no fade either way)
+            snap = ovr and disco and (not self._disco_show or disco_lit_now)
             if ovr:
-                want = 1.0
+                want = 1.0 if not snap or self._disco_show else 0.0
                 self._ov_now.add(start)
             if self.pose_try is not None:       # pose audition: every head, scene frame
                 pan, tilt = self.pose_try[0] + self._aim, self.pose_try[1]
@@ -6833,7 +6863,7 @@ class HeadMotion:
                 want = 1.0
             b = self.beam.get(start, 1.0)
             step = dt / self.BEAM_FADE.get(name, self.BEAM_FADE_S)
-            b = min(want, b + step) if want > b else max(want, b - step)
+            b = want if snap else min(want, b + step) if want > b else max(want, b - step)
             self.beam[start] = b
             # Dark and travelling: ring and laser off too, whatever the scene wants ("When
             # things are supposed to be dark and spinning, turn off the ring light (and lasers
