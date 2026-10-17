@@ -2760,6 +2760,18 @@
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
+      <!-- The AMKI laser light (2026-10-17): just one, so a tick box and no qty. On: Remap
+           offers it as a new light; its LEDs paint like a Fixed light, its lasers follow the
+           swivels' (and the Lasers box above). -->
+      <div class="device-item">
+        <label class="device-check" title="Switch the DMX Laser light on/off. Off: dark, and Map skips it.">
+          <input id="dmx-amki-on" type="checkbox" onchange="applyDmxAmkiOn(this)">
+          <span class="device-sku">DMX Laser</span>
+        </label>
+        <span style="flex:1"></span>
+        <span class="device-net">Wired</span>
+      </div>
+      <div id="dmx-amki-hint" class="device-dmx-hint hidden"></div>
       <div class="device-item">
         <label class="device-check" title="Switch the DMX Fixed lights on/off. Off: dark, and Map skips them.">
           <input id="dmx-pars-on" type="checkbox" checked onchange="applyDmxTypeOn('pars', this)">
@@ -5954,6 +5966,9 @@
       document.getElementById('dmx-heads-on').checked = headsOn;
       headIn.disabled = !headsOn;
       document.getElementById('dmx-lasers-on').checked = setResp.dmx_lasers_on !== false;
+      document.getElementById('dmx-amki-on').checked = !!setResp.dmx_amki_on;
+      amkiStart = setResp.dmx_amki_start || 85;
+      showAmkiAddr(!!setResp.dmx_amki_on);
       headAddrs = setResp.dmx_head_addresses || [];
       showHeadAddrs(setResp.dmx_heads || 0);
       const whitelist = setResp.sku_whitelist || [];
@@ -6128,6 +6143,24 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dmx_lasers_on: box.checked }),
+      });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  let amkiStart = 85;
+  function showAmkiAddr(on) {
+    const el = document.getElementById('dmx-amki-hint');
+    el.classList.toggle('hidden', !on);
+    el.textContent = on ? 'Address ' + String(amkiStart).padStart(3, '0') + ', then Remap to place it' : '';
+  }
+
+  async function applyDmxAmkiOn(box) {
+    showAmkiAddr(box.checked);
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_enabled: true, dmx_amki_on: box.checked }),
       });
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }

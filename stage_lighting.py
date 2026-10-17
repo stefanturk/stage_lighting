@@ -4973,7 +4973,8 @@ class DmxOutput:
     #      170 red+green counter-spin, 230+ fast multicolour flashing)   12 ring spin speed
     #   13 the head's own auto show (held 0)
     # Addresses (layout 3, 2026-10-17): the heads own 1-99 -- 10, 30, 50, 70, at most
-    # HEAD_MAX -- and the pars start above them at 100, 110, ... The heads are the rig's own;
+    # HEAD_MAX -- the AMKI laser light sits at 85 (see AMKI_DEFAULTS), and the pars start
+    # above them at 100, 110, ... The heads are the rig's own;
     # pars are borrowed add-ons, so they take what's left. Was pars 10.. and heads 300.., then
     # pars 110.. (layout 2); see _migrate_dmx_layout.
     #   pan/tilt   8-bit position; home_* is straight up (calibrated later on the rig)
@@ -4990,6 +4991,20 @@ class DmxOutput:
                      "motor_speed": 0, "ring_on": 128, "laser_on": 255,
                      "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180,
                      "pan_sign": 1, "tilt_sign": 1, "aim_offset_deg": -45.0}
+    # The AMKI "15 Eyes" laser/LED party light (YSH-502), one of it, settings "dmx" -> "amki".
+    # 11 channels, confirmed by eye 2026-10-17 (manual + poking, rig paused):
+    #   1 mode (0 = DMX; higher = its own sound/auto shows)   2/3 red laser left/right
+    #   4 green laser   5 blue laser   6 laser motor speed   7 UV LEDs   8-10 LED red/green/blue
+    #   11 LED flash (0 = LEDs OFF, 1-4 steady, 5-29 random, 30+ strobe slow->fast)
+    # Lasers and UV dim (laser: 255 full, 128 mid, 40 barely, 20 off). Motor: 0-22 stopped, 26
+    # slowest moving, ~50 already as fast as 255; the line <-> circle switching is the light's own.
+    # Address 85 (user's pick, 2026-10-17): the gap between the last swivel (70-82) and the
+    # first par (100). A 5th swivel or a second special light would not fit there.
+    AMKI_DEFAULTS = {"on": False, "start": 85}
+    AMKI_FOOTPRINT = 11
+    AMKI_CH = {"mode": 1, "red_l": 2, "red_r": 3, "green": 4, "blue": 5, "motor": 6, "uv": 7,
+               "rgb": (8, 9, 10), "flash": 11}
+    AMKI_STEADY = 2                 # ch11: LEDs on, no flashing
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -5044,6 +5059,10 @@ class DmxOutput:
                             if hs + k * self.head_spacing + self.head_footprint - 1 <= 512]
         self._head_set = frozenset(self.head_starts)
         self.head_fixed = {int(k): max(0, min(255, int(v))) for k, v in (h["fixed"] or {}).items()}
+        a = dict(self.AMKI_DEFAULTS)
+        a.update(c.get("amki") or {})
+        st = max(1, min(512 - self.AMKI_FOOTPRINT + 1, int(a["start"])))
+        self.amki_start = st if bool(a["on"]) else None
         # Set by HeadMotion every tick for the scene playing (see set_rgb): the white LED alone,
         # hold the last lit colour through the scene's dark moments, a per-head tint override.
         self.white_only = False
@@ -5074,6 +5093,10 @@ class DmxOutput:
         in_head = {s - 1 + k for s in self.head_starts for k in range(self.head_footprint)}
         ease -= in_head
         ease |= {s - 1 + int(off) - 1 for s in self.head_starts for off in h["rgbw"]}
+        if self.amki_start:         # the AMKI's LEDs ease like a par; its lasers/UV/motor don't
+            am = set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
+            ease -= am
+            ease |= {self.amki_start - 1 + off - 1 for off in self.AMKI_CH["rgb"]}
         self._ease = sorted(i for i in ease if 0 <= i < 512)
         self._lock = threading.Lock()
         self._dirty = False
@@ -5103,11 +5126,18 @@ class DmxOutput:
 
     def addresses(self):
         """The light_map addresses of the configured fixtures: the pars at dmx:110, dmx:120, ...
-        then the moving heads: dmx:10, dmx:30, ..."""
+        then the moving heads: dmx:10, dmx:30, ..., then the AMKI (dmx:85) when it's on."""
         if not self.enabled:
             return []
         return (["dmx:%d" % self.par_start(k) for k in range(self.live_pars())]
-                + (["dmx:%d" % s for s in self.head_starts] if self.heads_on else []))
+                + (["dmx:%d" % s for s in self.head_starts] if self.heads_on else [])
+                + (["dmx:%d" % self.amki_start] if self.amki_start else []))
+
+    def amki_owned(self):
+        """0-based universe slots the AMKI owns (empty when it's off)."""
+        if not self.amki_start:
+            return set()
+        return set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
 
     def live_pars(self):
         """How many pars are actually driven (0 while the Pars row is switched off)."""
@@ -5232,7 +5262,7 @@ class DmxOutput:
         else:
             state = "starting"
         return {"state": state, "backend": self.backend,
-                "count": self.count + len(self.head_starts),
+                "count": self.count + len(self.head_starts) + (1 if self.amki_start else 0),
                 "hz": round(self.rate, 1), "err": self._err,
                 "down_s": round(now - self._down_since, 1) if self._down_since else 0.0}
 
@@ -5249,6 +5279,19 @@ class DmxOutput:
 
     def set_rgb(self, start, r, g, b):
         base = start - 1
+        if self.amki_start and start == self.amki_start:
+            # The AMKI's LEDs, painted like a par (user, 2026-10-17: "Keep the LED for this guy
+            # following like its a par"). Mode held at DMX and the flash channel at steady: at
+            # 0 the LEDs show nothing whatever the colour. Lasers/UV/motor are HeadMotion's.
+            ch = self.AMKI_CH
+            with self._lock:
+                self.buf[base + ch["mode"] - 1] = 0
+                self.buf[base + ch["flash"] - 1] = self.AMKI_STEADY
+                for off, val in zip(ch["rgb"], (r, g, b)):
+                    self.buf[base + off - 1] = self._gamma_lut[max(0, min(255, int(val)))]
+                self._dirty = True
+            self._ensure_thread()
+            return
         if (not self.heads_on) if start in self._head_set else (not self.pars_on):
             return                      # that type is switched off in Devices: stay dark
         if start in self._head_set:
@@ -5539,6 +5582,7 @@ def dmx_configure(cfg):
         owned = {new.par_start(k) - 1 + j
                  for k in range(new.live_pars()) for j in range(new.footprint)}
         owned |= {s - 1 + j for s in new.head_starts for j in range(new.head_footprint)}
+        owned |= new.amki_owned()
         for s in old.head_starts:
             if s not in new._head_set:
                 owned |= {s - 1 + int(old.head[k]) - 1 for k in ("pan", "tilt")}
@@ -8366,7 +8410,10 @@ def _light_nickname(ip):
     scan/probe that heard it. settings.json is re-read only when its mtime changes: the Health
     block asks for this on every /metrics build."""
     if ip and is_dmx(ip):       # wired: fixed names, not renamable (user, 2026-10-16)
-        return "DMX Swivel" if dmx_output().is_head(dmx_start(ip)) else "DMX Fixed"
+        d = dmx_output()
+        if d.amki_start and dmx_start(ip) == d.amki_start:
+            return "DMX Laser"
+        return "DMX Swivel" if d.is_head(dmx_start(ip)) else "DMX Fixed"
     else:
         sku = _last_scan_devices.get(ip) if ip else None
     if not sku:
@@ -27208,6 +27255,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_pars_on": dmx_output().pars_on,
                             "dmx_heads_on": dmx_output().heads_on,
                             "dmx_lasers_on": dmx_output().lasers_on,
+                            "dmx_amki_on": dmx_output().amki_start is not None,
+                            "dmx_amki_start": DmxOutput(dict(
+                                s.get("dmx") or {}, amki=dict(
+                                    (s.get("dmx") or {}).get("amki") or {}, on=True))
+                            ).amki_start,
                             "strip_auto_rearm": engine.strip_auto_rearm,
                             "dmx_max": dmx_output().max_count(),
                             # So the panel can say what to set each fixture's address to.
@@ -28065,7 +28117,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     mutate_settings(_merge_dmx_on)
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
-                if "dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body:
+                if ("dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body
+                        or "dmx_amki_on" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -28076,6 +28129,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         if "dmx_lasers_on" in body:
                             d["heads"] = dict(d.get("heads") or {},
                                               lasers_on=bool(body["dmx_lasers_on"]))
+                        if "dmx_amki_on" in body:
+                            d["amki"] = dict(d.get("amki") or {}, on=bool(body["dmx_amki_on"]))
                         data["dmx"] = d
                     mutate_settings(_merge_dmx_types)
                     if not engine._sim_devices and "dmx_count" not in body:
