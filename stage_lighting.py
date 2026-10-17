@@ -19780,6 +19780,13 @@ class SceneEngine:
         self.set_highlight(sorted(self._ui_highlight | self._mic_held),
                            mic_devs=set(mic_touched) - self._ui_highlight)
 
+    def mic_desk(self):
+        """Is the mixer feeding us over USB? Mic lights hear its per-channel levels and
+        nothing else, so without it the switch is off and red and can't be tapped ("Make mic
+        light not selectable when USB mixer is not connected", 2026-10-17). The saved
+        setting is left alone, so it comes back as it was when the desk is plugged in."""
+        return getattr(self.audio_tempo, "source_name", None) == "mixer"
+
     def mic_state(self):
         """(armed, lit) for the Mic Light switch, decided HERE rather than in the browser.
 
@@ -19792,7 +19799,7 @@ class SceneEngine:
         `lit` is "there is mic-driven light on stage at this instant", and that INCLUDES the
         fade tail. A switch going dark half a second before the lights do would be contradicting
         the stage, which is the one thing an indicator must never do."""
-        armed = bool(self.mic_light_enabled and self.current != "off"
+        armed = bool(self.mic_light_enabled and self.current != "off" and self.mic_desk()
                      and any(sl.get("enabled", True) and sl.get("channel") is not None
                              and sl.get("lights")
                              for sl in (self._mic_lights_cfg or [])))
@@ -27537,6 +27544,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # — see SceneEngine.mic_state — so the knob cannot drift from what the rig
                     # is actually doing.
                     "mic_armed": _mic_armed,
+                    "mic_desk": engine.mic_desk(),
                     "mic_lit": _mic_lit,
                     # Which devices a live mic is holding RIGHT NOW. Published because the
                     # alternative way to answer "is the mic light actually working" is to look

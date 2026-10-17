@@ -620,6 +620,12 @@
     .mic-light-block.not-armed .pulse-toggle input:checked + .pulse-slider::before {
       background: #e0475f;
     }
+    /* No mixer on USB: mic lights have nothing to hear. The switch shows OFF with a red
+       knob and can't be tapped; the saved setting comes back when the desk is plugged in
+       (2026-10-17). */
+    .mic-light-block.no-desk .pulse-slider { background: #3a1a1e; border-color: #8a2a3a; }
+    .mic-light-block.no-desk .pulse-slider::before { background: #e0475f; }
+    .mic-light-block.no-desk .pulse-toggle { pointer-events: none; }
     .mic-light-block.lit .pulse-toggle input:checked + .pulse-slider {
       background: #1a3a22; border-color: #2a8a4a;
     }
@@ -2590,7 +2596,7 @@
            exactly the same size and shape as the four beside it; only the knob COLOURS below are
            its own. -->
       <div class="pulse-block mic-light-block" id="mic-light-block"
-           title="Light the assigned lights whenever a mic goes over its threshold. red: switched on but nothing can fire (nothing mapped, every slot switched off, or the stage is on Off) · purple: armed and waiting · green: lights are on stage right now">
+           title="Light the assigned lights whenever a mic goes over its threshold. red and off: no mixer plugged in over USB · red: switched on but nothing can fire (nothing mapped, every slot switched off, or the stage is on Off) · purple: armed and waiting · green: lights are on stage right now">
         <label class="pulse-toggle">
           <input type="checkbox" id="mic-light-toggle" onchange="setMicLightEnabled(this.checked)">
           <span class="pulse-slider"></span>
@@ -4231,6 +4237,7 @@
       micThresholdScale = data.mic_threshold_scale ?? 1;
       micEnv = data.mic_env ?? micEnv;
       micArmed = data.mic_armed ?? micArmed;
+      micDesk = data.mic_desk ?? micDesk;
       micLit = data.mic_lit ?? micLit;
       micLightEnabled = data.mic_light_enabled ?? micLightEnabled;
       _updateMicLightSwitch();
@@ -4942,7 +4949,7 @@
   // Post-filter, short peak-held — the number the gate actually decides on. Separate from
   // micLevelRaw on purpose; see the mic_live_raw comment in stage_lighting.py.
   let micLiveRaw = [];
-  let micLightEnabled = true, micArmed = false, micLit = false;
+  let micLightEnabled = true, micArmed = false, micLit = false, micDesk = true;
   let channelLevels = [], beatChannels = [];
   // Fixed scale for the level meter bars, in the same raw int16-peak units as AUDIO_SOUND_FLOOR —
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
@@ -5272,9 +5279,12 @@
   function _updateMicLightSwitch() {
     const el = document.getElementById('mic-light-block');
     if (!el) return;
-    document.getElementById('mic-light-toggle').checked = micLightEnabled;
-    el.classList.toggle('not-armed', micLightEnabled && !micArmed);
-    el.classList.toggle('lit', micLightEnabled && micLit);
+    const input = document.getElementById('mic-light-toggle');
+    input.checked = micDesk && micLightEnabled;   // no desk: shows off, the setting is kept
+    input.disabled = !micDesk;
+    el.classList.toggle('no-desk', !micDesk);
+    el.classList.toggle('not-armed', micDesk && micLightEnabled && !micArmed);
+    el.classList.toggle('lit', micDesk && micLightEnabled && micLit);
   }
 
   async function setMicLightEnabled(on) {
