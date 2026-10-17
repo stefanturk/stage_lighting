@@ -145,7 +145,7 @@ def main():
         lit = [chans(dmx, a)[1:4] for a in ("dmx:100", "dmx:110", "dmx:120")]
         check("the one being placed is white, the others dark",
               min(lit[0]) > 100 and lit[1] == [0, 0, 0] and lit[2] == [0, 0, 0], lit)
-        check("labelled by channel", eng._mapping_current_sku() == "DMX Fixed at 100",
+        check("labelled by channel", eng._mapping_current_sku() == "DMX Fixed at A100",
               eng._mapping_current_sku())
         eng.set_mapping_segments(delta=3)
         check("no segment count on a DMX light", eng._mapping_seg == 1, eng._mapping_seg)

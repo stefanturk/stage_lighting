@@ -6076,6 +6076,10 @@
   // The server re-resolves segment counts on receipt (_resolve_seg_counts), which re-attaches
   // the strip to the output bus at its new width and re-arms it, so the next rendered frame is
   // already the new shape. No restart, no re-map.
+  // A DMX start channel as the fixture's own menu shows it: 10 -> "A010" (2026-10-17: "mention
+  // all DMX with address A (like A010) ... helpful for people mapping"). Server twin: dmx_label.
+  function dmxA(n) { return 'A' + String(n).padStart(3, '0'); }
+
   // Start addresses the server will use, in order (GET /settings dmx_addresses).
   let dmxAddrs = [];
   function showDmxAddrs(n) {
@@ -6083,7 +6087,7 @@
     const list = dmxAddrs.slice(0, n);
     el.classList.toggle('hidden', !list.length);
     el.textContent = list.length
-      ? 'Addresses ' + list.join(', ')
+      ? 'Addresses ' + list.map(dmxA).join(', ')
       : '';
   }
 
@@ -6102,7 +6106,7 @@
     const list = headAddrs.slice(0, n);
     el.classList.toggle('hidden', !list.length);
     el.textContent = list.length
-      ? 'Addresses ' + list.join(', ')
+      ? 'Addresses ' + list.map(dmxA).join(', ')
       : '';
   }
 
@@ -6151,7 +6155,7 @@
   function showAmkiAddr(on) {
     const el = document.getElementById('dmx-amki-hint');
     el.classList.toggle('hidden', !on);
-    el.textContent = on ? 'Address ' + String(amkiStart).padStart(3, '0') + ', then Remap to place it' : '';
+    el.textContent = on ? 'Address ' + dmxA(amkiStart) + ', then Remap to place it' : '';
   }
 
   async function applyDmxAmkiOn(box) {
@@ -6601,7 +6605,7 @@
       heads.forEach((h, i) => {
         const b = document.createElement('button');
         b.textContent = `Head ${i + 1}`;
-        b.title = `DMX address ${h}`;
+        b.title = `DMX address ${dmxA(h)}`;
         b.classList.toggle('on', _ptHead === h);
         b.classList.toggle('saved', (saved[_ptSpot] || []).includes(String(h)));
         b.onclick = () => pickPointHead(h);

@@ -4914,6 +4914,13 @@ def dmx_start(addr):
     return int(addr[4:])
 
 
+def dmx_label(start):
+    """A DMX start channel the way a fixture's own menu shows it: 10 -> "A010" ("mention all
+    DMX with address A (like A010) for address 10 ... This is helpful for people mapping",
+    2026-10-17). For anything a person reads; light_map keys stay "dmx:N"."""
+    return "A%03d" % int(start)
+
+
 class DmxOutput:
     """One DMX universe, pushed to OLA (or held in memory).
 
@@ -15393,7 +15400,8 @@ class SceneEngine:
             problems.append({
                 "light": i + 1,
                 "name": _light_nickname(ip),
-                "ip": ("…." + ip.rsplit(".", 1)[-1]) if ip else "",
+                "ip": (dmx_label(dmx_start(ip)) if is_dmx(ip)
+                       else ("…." + ip.rsplit(".", 1)[-1])) if ip else "",
                 "drops": t["drops"],
                 "down_s": round(t["down_s"] + ((now - t["down_since"]) if down_now else 0.0), 1),
                 "last_t": t["last_t"],
@@ -25582,7 +25590,7 @@ class SceneEngine:
             return ""
         ip = self._mapping_ips[self._mapping_current]
         if is_dmx(ip):
-            return "%s at %d" % (_light_nickname(ip), dmx_start(ip))
+            return "%s at %s" % (_light_nickname(ip), dmx_label(dmx_start(ip)))
         return _last_scan_devices.get(ip, "")
 
     def _mapping_excluded_ips(self):
