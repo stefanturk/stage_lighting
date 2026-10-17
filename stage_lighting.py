@@ -5644,9 +5644,11 @@ class HeadMotion:
         "audience": dict(block="orbit", team="mirror", beats=16, az=0, pan=60, lean=65, nod=6),
         "background": dict(block="orbit", team="mirror", beats=16, az=180, pan=35, lean=60,
                            nod=6),
-        # Siren: dark, down to the lowest lean, then lit spinning round in alternating colours.
-        "siren": dict(block="spin", kind="reset", team="mirror", beats=12, pan=MAX_PAN_DEG,
-                      lean=(MAX_TILT_DEG, MAX_TILT_DEG)),
+        # Siren: low, swinging all the way round and back, lit both ways and never dark, flashing
+        # between the colour and its opposite (2026-10-16: "keep flashing even when going to
+        # the other way"; was a lit lap and a dark snap back in red / blue). SIREN_FLIPS.
+        "siren": dict(block="spin", kind="pendulum", team="mirror", beats=12, pan=MAX_PAN_DEG,
+                      lean=MAX_TILT_DEG, nod=0, steady=True),
         "stars": dict(block="drift", team="mirror", beats=6, pan=(0, 90), lean=(30, 10)),
         # Hollywood: searchlights in the sky, sweeping down lower now and then. Slow even
         # though it's a Hold scene.
@@ -5676,7 +5678,7 @@ class HeadMotion:
     # Location scenes: the heads join the zone at full brightness -- every LED flat out
     # (Audience, Stage: "full blast white (ie all red/blue/green, not just white", 2026-10-14)
     # or the scene's own colour made full (Background).
-    HEAD_FULL = {"audience": "full", "stage": "full", "background": "colour"}
+    HEAD_FULL = {"audience": "full", "stage": "full", "background": "colour", "siren": "colour"}
     MAX_LEAN_DEG = 90.0         # the hard limit (level); Rainbow's arc goes all the way down
     # Moves that go dark while they travel fast: how long the beam takes to fade out (still
     # moving), the fast dark move, then a still dark wait so the motor -- which lags the
@@ -5728,8 +5730,11 @@ class HeadMotion:
     # Scenes whose heads show the white LED alone (any colour, at the scene's brightness).
     WHITE_LED = {"hollywood", "stars"}
     # Spin scenes light the head by its own turn, so the scene's dark moments don't blank it
-    # (DmxOutput.head_hold). Siren paints them itself: alternating, swapping every lap.
-    SIREN_TINTS = ((255, 0, 0), (0, 0, 255))
+    # (DmxOutput.head_hold). Siren paints them itself: the scene's colour and its opposite
+    # (the hue Siren's own loop is on, SceneEngine._siren_hs), the two heads always opposite,
+    # flipping this many times a beat by the speed knob, slow .. ultra ("Slow would be once
+    # every beat, ultra would be 8x faster", 2026-10-16).
+    SIREN_FLIPS = (1, 2, 4, 8)
     # The ring (ch11 pattern, ch12 spin speed). Patterns come in bands 10 wide (0-9 off): 10
     # white spin, 40 rainbow spin, 60/70/80 full R+G / G+B / R+B spinning, 120/130/140/150 a
     # growing green/red/blue/yellow ring, 180 blue+red spinning opposite ways. A single-step sweep
@@ -6728,6 +6733,14 @@ class HeadMotion:
         aim = self._aim
         tempo = 60.0 / beat_s / 120.0
         tints = {}
+        if name == "siren":
+            hs = getattr(eng, "_siren_hs", None)
+            if hs is None:
+                rgb = tuple(c / 255.0 for c in getattr(eng, "live_color", (255, 0, 0)))
+                hs = colorsys.rgb_to_hsv(*rgb)[:2]
+            siren = (SceneEngine._hue_rgb(hs[0], hs[1]), SceneEngine._hue_rgb(hs[0] + 0.5, hs[1]))
+            per = self.SIREN_FLIPS[max(0, min(3, eng.scene_speeds.get("siren", 1)))]
+            flip = eng._beat_index(beat_s / per) % 2
         h = dmx.head
         all_dark, lits = bool(team), []
         levels = {}
@@ -6745,7 +6758,7 @@ class HeadMotion:
                 sp = self.spot(name, start, side)
                 pan, tilt = sp[0] + pan - c[0], sp[1] + tilt - c[1]
             if name == "siren":
-                tints[start] = self.SIREN_TINTS[(k + self._lap) % 2]
+                tints[start] = siren[(k + flip) % 2]
             if name in self.BEAM_TWINKLE:
                 want = self._twinkle_beam(start, now, beat_s)
             if g < 1.0 and start in self.glide_from:
@@ -24606,6 +24619,7 @@ class SceneEngine:
             burst = max(0.1, self.tap.beat_seconds * self.SPEED_SIREN[speed] / 2.0)
             u = self._beat_index(burst) + self._beat_frac(burst)    # bursts since the grid's origin
             h, sat = self._hold_hue(t0)
+            self._siren_hs = (h, sat)        # the swivels flash this hue and its opposite
             for i, (sl, _x, _row) in enumerate(units):
                 best, col = 0.0, None
                 for side, k, n in legs.get(i, ()):
