@@ -5049,9 +5049,10 @@ class DmxOutput:
         self.white_only = False
         self.head_hold = False
         self.head_tint = {}
-        # head start -> 0..255: that head shows the white LED alone at this level, whatever the
-        # scene paints (HeadMotion's pointing overrides: Disco Ball, a mic's spot, the Pointing
-        # page). Per head, which the global flags here can't say.
+        # head start -> (0..255, white LED alone?): that head shows this level whatever the scene
+        # paints (HeadMotion's pointing overrides: Disco Ball, a mic's spot, the Pointing page).
+        # All four LEDs, or the white LED alone for a mic ("Make mic light just be white light,
+        # no RGB, for the swivel", 2026-10-17). Per head, which the global flags here can't say.
         self.head_override = {}
         # Heads whose beam is dark by design while their laser/ring play (Sparkle, Aurora): the
         # colour goes to black but the dimmer stays at full. The head's master dimmer seems to
@@ -5272,7 +5273,9 @@ class DmxOutput:
             ov = self.head_override.get(start)
             blank = ov is None and start in self.head_blank
             if ov is not None:          # all four LEDs (user, 2026-10-14: "all on (rgb and white)")
-                r = g = b = w = int(ov)
+                r = g = b = w = int(ov[0])
+                if ov[1]:               # ...or a mic's: the white LED alone
+                    r = g = b = 0
             elif blank:
                 r = g = b = w = 0
             elif self.head_full == "white":
@@ -6211,17 +6214,18 @@ class HeadMotion:
                 self._mic_slot[s] = max(live, key=lambda sl: self._mic_on[sl])
 
     def _override(self, start, side, name):
-        """(target (pan, tilt), white 0..1) that takes this head over, or None: the Pointing
-        page, then the DISCO button, then a mic. Each one is full white -- R, G, B and the white
-        LED all on -- ring and lasers hard off."""
+        """(target (pan, tilt), white 0..1, kind) that takes this head over, or None: the
+        Pointing page ("point"), then the DISCO button ("disco"), then a mic ("mic"). Each one is
+        full white -- R, G, B and the white LED all on, or the white LED alone for a mic -- ring
+        and lasers hard off."""
         if self._pointing():
             lvl = 1.0 if self.point_edit in (None, start) else self.POINT_DIM
-            return self.spot(self.point_preview, start, side), lvl
+            return self.spot(self.point_preview, start, side), lvl, "point"
         if self.disco and name not in ("off", "pulse"):
-            return self.spot("disco", start, side), 1.0
+            return self.spot("disco", start, side), 1.0, "disco"
         sl = self._mic_slot.get(start)
         if sl is not None:
-            return self.spot("mic%d" % (sl + 1), start, side), 1.0
+            return self.spot("mic%d" % (sl + 1), start, side), 1.0, "mic"
         return None
 
     def _apply_override(self, dmx, start, side, name, pan, tilt, dt):
@@ -6230,7 +6234,7 @@ class HeadMotion:
         w = self._approach(self._ov_w.get(start, 0.0), ov is not None, dt,
                            self.OV_IN_S, self.OV_OUT_S)
         self._ov_w[start] = w
-        white = int(round(255 * ov[1])) if ov is not None else None
+        white = (int(round(255 * ov[1])), ov[2] == "mic") if ov is not None else None
         if dmx.head_override.get(start) != white:      # (a rebuilt DmxOutput starts empty)
             if white is None:
                 dmx.head_override.pop(start, None)
