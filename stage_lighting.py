@@ -5769,6 +5769,9 @@ class HeadMotion:
     # closest match -- check it by eye).
     RING_TWIN = {20: 170, 60: 170, 80: 180, 40: 200, 170: 60, 180: 80, 200: 40}
     RING_TWIN_BEATS = 16
+    # ...except these, which keep their one circle and only vary its speed (Rainbow: "keep the
+    # single rainbow circle animation and just change the speed", 2026-10-16).
+    RING_NO_TWIN = {"rainbow"}
     RING_WHITE = 10
     RING_COLOUR = {"red": 130, "green": 120, "blue": 140, "yellow": 150,
                    "cyan": 70, "magenta": 80, "white": RING_WHITE}
@@ -6588,7 +6591,7 @@ class HeadMotion:
             if cur is None or (cur[0] != want and now - cur[1] >= hold):
                 self._ring = cur = (want, now)
             want = cur[0]
-        if want in self.RING_TWIN and (self.engine._beat_index(beat_s)
+        if want in self.RING_TWIN and name not in self.RING_NO_TWIN and (self.engine._beat_index(beat_s)
                                        // self.RING_TWIN_BEATS) % 2:
             want = self.RING_TWIN[want]
         return want
