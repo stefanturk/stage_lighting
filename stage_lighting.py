@@ -5214,6 +5214,24 @@ class DmxOutput:
             self._dirty = True
         self._ensure_thread()
 
+    def set_amki(self, **vals):
+        """Raw 0..255 values on the AMKI's named channels (AMKI_CH: red_l, red_r, green, blue,
+        motor, uv); mode is held at DMX. Lasers are held 0 while Devices' Lasers box is off."""
+        if not self.amki_start:
+            return
+        base = self.amki_start - 1
+        with self._lock:
+            self.buf[base + self.AMKI_CH["mode"] - 1] = 0
+            for key, val in vals.items():
+                if key in ("red_l", "red_r", "green", "blue") and not self.lasers_on:
+                    val = 0
+                i = base + self.AMKI_CH[key] - 1
+                v = max(0, min(255, int(val)))
+                if self.buf[i] != v:
+                    self.buf[i] = v
+                    self._dirty = True
+        self._ensure_thread()
+
     def set_ring_speed(self, start, val):
         """The ring's spin speed (ch12, 0..255) on one head; normally held 0 as a fixed channel."""
         if start not in self._head_set or "12" not in {str(k) for k in self.head["fixed"]}:
@@ -5601,6 +5619,9 @@ def dmx_configure(cfg):
         with new._lock:
             for s in new.head_starts:
                 new.buf[s - 1 + int(new.head["laser"]) - 1] = 0
+            if new.amki_start:
+                for key in ("red_l", "red_r", "green", "blue"):
+                    new.buf[new.amki_start - 1 + new.AMKI_CH[key] - 1] = 0
     _DMX[0] = new
     return _DMX[0]
 
@@ -5965,6 +5986,8 @@ class HeadMotion:
         self.laser_on = False        # what the laser is showing now (for the UI)
         self.laser_starts = set()    # ...and on which heads (for the map's green glow)
         self._laser_lv = {}          # head start -> 0..1 the laser's eased level
+        self._amki_gate = 0.0        # 0..1 the AMKI's lasers, eased toward "swivel lasers on"
+        self._amki_ph = 0.0          # cycles of its red/red/green breathing (see _tick_amki)
         self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
         self._recolor = {}           # head start -> (last scene colour, monotonic time it flipped)
         self._laser_t = {}           # head start -> monotonic time its laser last came on
@@ -6388,6 +6411,54 @@ class HeadMotion:
                     + 0.4 * math.sin(2.0 * math.pi * self.beats / p2 + 1.7 * ph))
         return lo + (1.0 - lo) * (0.5 + 0.5 * x)
 
+    # The AMKI laser light's lasers (DmxOutput.AMKI_CH). They only play while the swivels' lasers
+    # do, and the Devices "Lasers" box rules them too ("I only want to use lasers when the other
+    # lasers are on", 2026-10-17); AMKI_GATE_S eases them in and out with the swivels'.
+    # Blue swells and fades like the swivels in Sparkle (its own LASER_WAVE phase). The two reds
+    # and the green breathe on their own clock: one at a time fades out, stays off, fades back
+    # in, so two are on at almost any moment ("only 2 of the lasers are on, and they are
+    # constantly fading on and off ... a laser is off for 1-2 seconds at a time, at fast
+    # speed"): off AMKI_LASER_OFF_S at the fastest scene speed, times AMKI_LASER_SLOW[speed].
+    # Wall clock, not beats, so it stays slow. A level goes out as AMKI_LASER_DMX[0] + the rest
+    # x level: below ~25 the laser is off, 40 is the faintest that shows (by eye, 2026-10-17).
+    AMKI_GATE_S = 0.3
+    AMKI_LASER_OFF_S = 1.5
+    AMKI_LASER_SLOW = (3.0, 2.0, 1.5, 1.0)     # by scene speed 0..3
+    AMKI_LASER_DMX = (40, 255)
+    AMKI_BLUE_PHASE = 2.5
+
+    def _amki_breath(self, u):
+        """0..1 one of the AMKI's red/red/green lasers at `u` (0..1) through its cycle: out for
+        the first third (fade out a quarter of it, off half, fade in a quarter), on the rest."""
+        v = u * 3.0
+        if v >= 1.0:
+            return 1.0
+        if v < 0.25:
+            return 1.0 - self._ease(v / 0.25)
+        if v < 0.75:
+            return 0.0
+        return self._ease((v - 0.75) / 0.25)
+
+    def _tick_amki(self, dmx, now, dt):
+        eng = self.engine
+        name = getattr(eng, "current", None) or "off"
+        want = 1.0 if (self.laser_on and dmx.lasers_on) else 0.0
+        self._amki_gate += (want - self._amki_gate) * min(1.0, dt / self.AMKI_GATE_S)
+        g = self._amki_gate
+        speed = max(0, min(3, int(getattr(eng, "scene_speeds", {}).get(name, 1))))
+        off_s = self.AMKI_LASER_OFF_S * self.AMKI_LASER_SLOW[speed]
+        self._amki_ph = (self._amki_ph + dt / (6.0 * off_s)) % 1.0  # off = 1/6 of a cycle
+        red_l, green, red_r = (self._amki_breath((self._amki_ph + k / 3.0) % 1.0)
+                               for k in range(3))
+        blue = self._laser_wave("sparkle", 1, self.AMKI_BLUE_PHASE)
+        lo, hi = self.AMKI_LASER_DMX
+
+        def out(lv):
+            lv *= g
+            return 0 if lv < 0.02 else int(round(lo + (hi - lo) * min(1.0, lv)))
+
+        dmx.set_amki(red_l=out(red_l), red_r=out(red_r), green=out(green), blue=out(blue))
+
     def _laser(self, pattern, name, start, side, now):
         """Is head `start` (on side +1/-1) lasering right now under `pattern`?"""
         eng = self.engine
@@ -6433,8 +6504,13 @@ class HeadMotion:
         last = time.monotonic()
         while True:
             dmx = _DMX[0]
-            if dmx is None or not dmx.head_starts or not dmx.enabled or not dmx.heads_on:
+            heads = bool(dmx is not None and dmx.head_starts and dmx.enabled and dmx.heads_on)
+            amki = bool(dmx is not None and dmx.amki_start and dmx.enabled)
+            if not heads:
                 self.pos = {}
+                self.laser_on = False
+                self.laser_starts = set()
+            if not heads and not amki:
                 time.sleep(1.0)
                 last = time.monotonic()
                 continue
@@ -6443,7 +6519,10 @@ class HeadMotion:
             dt = min(0.2, now - last)
             last = now
             try:
-                self._tick(dmx, now, dt)
+                if heads:
+                    self._tick(dmx, now, dt)
+                if amki:
+                    self._tick_amki(dmx, now, dt)
             except Exception as e:      # noqa: BLE001 -- one bad tick must not stop the heads
                 if not self._warned:
                     self._warned = True
