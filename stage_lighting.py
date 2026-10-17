@@ -5025,6 +5025,10 @@ class DmxOutput:
         h.update(c.get("heads") or {})
         self.head = h
         self.heads_on = bool(h.get("on", True))
+        # The swivels' green lasers, all of them (Devices, a tick box on the DMX Swivel row): off
+        # holds the laser channel at 0 whatever asks for it -- a venue that says no lasers
+        # (2026-10-16). Enforced in set_head, the one place a laser level reaches the wire.
+        self.lasers_on = bool(h.get("lasers_on", True))
         self.head_footprint = max(1, int(h["footprint"]))
         self.head_spacing = max(self.head_footprint, int(h["spacing"]))
         hs = max(1, int(h["start"]))
@@ -5163,6 +5167,8 @@ class DmxOutput:
                     val = int(h[key + "_on"]) if val else 0
                 elif key == "laser":
                     val = round(float(val) * int(h["laser_on"]))
+                if key == "laser" and not self.lasers_on:
+                    val = 0
                 self.buf[base + int(h[key]) - 1] = max(0, min(255, int(val)))
             if dimmer is not None:
                 self._head_dim[start] = float(dimmer)
@@ -5516,6 +5522,10 @@ def dmx_configure(cfg):
                 for s in new.head_starts:
                     for off in new.head["rgbw"]:
                         new.buf[s - 1 + int(off) - 1] = 0
+    if not new.lasers_on:               # lasers switched off: out at once, not on the next tick
+        with new._lock:
+            for s in new.head_starts:
+                new.buf[s - 1 + int(new.head["laser"]) - 1] = 0
     _DMX[0] = new
     return _DMX[0]
 
@@ -6582,6 +6592,8 @@ class HeadMotion:
         team = self._team(dmx)
         sides = {s: t[2] for s, t in team.items()}
         ring, lasers = self.effects(name, sides, now)
+        if not dmx.lasers_on:           # Devices: lasers switched off (set_head enforces it too)
+            lasers = {s: False for s in sides}
         laser_fade = self.LASER_FADE.get(name, self.LASER_FADE_S)
         if self.laser_held:
             laser_fade = self.LASER_HELD_FADE_S
@@ -26936,6 +26948,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_head_max": DmxOutput.HEAD_MAX,
                             "dmx_pars_on": dmx_output().pars_on,
                             "dmx_heads_on": dmx_output().heads_on,
+                            "dmx_lasers_on": dmx_output().lasers_on,
                             "strip_auto_rearm": engine.strip_auto_rearm,
                             "dmx_max": dmx_output().max_count(),
                             # So the panel can say what to set each fixture's address to.
@@ -27178,6 +27191,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Moving heads: the UI shows the laser button + Disco Ball only when > 0.
                     "heads": (len(dmx_output().head_starts) if dmx_output().enabled else 0),
                     "laser_on": engine.heads.laser_on,
+                    "lasers_allowed": dmx_output().lasers_on,
                     "head_point": engine.heads.point_state(),
                     # Map positions of the heads lasering right now: the UI rings those dots green.
                     "laser_dots": [engine.light_map.index("dmx:%d" % st)
@@ -27791,7 +27805,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     mutate_settings(_merge_dmx_on)
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
-                if "dmx_pars_on" in body or "dmx_heads_on" in body:
+                if "dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body:
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -27799,6 +27813,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             d["pars_on"] = bool(body["dmx_pars_on"])
                         if "dmx_heads_on" in body:
                             d["heads"] = dict(d.get("heads") or {}, on=bool(body["dmx_heads_on"]))
+                        if "dmx_lasers_on" in body:
+                            d["heads"] = dict(d.get("heads") or {},
+                                              lasers_on=bool(body["dmx_lasers_on"]))
                         data["dmx"] = d
                     mutate_settings(_merge_dmx_types)
                     if not engine._sim_devices and "dmx_count" not in body:

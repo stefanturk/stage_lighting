@@ -356,6 +356,7 @@
        is a "something else is driving this" hint only, never a disable. */
     /* the green laser is showing on the heads right now */
     #laser-btn.on { color: #6f6; border-color: #3a3; box-shadow: 0 0 10px #2a2 inset; }
+    #laser-btn.blocked { opacity: 0.35; text-decoration: line-through; }
     /* ...and on which head: a green ring around that head's dot on the map. outline + filter,
        not box-shadow/border, which _paintDot writes inline on every poll. */
     .light.laser { outline: 3px solid #4f4; outline-offset: 3px;
@@ -2738,6 +2739,12 @@
           <input id="dmx-heads-on" type="checkbox" checked onchange="applyDmxTypeOn('heads', this)">
           <span class="device-sku">DMX Swivel</span>
         </label>
+        <!-- Lasers on/off for every swivel (2026-10-16: "a way to turn off lasers entirely, if
+             someone told us not to"). The server holds the laser channel at 0 while it's off. -->
+        <label class="device-check" title="Allow the green lasers on the DMX Swivel lights. Off: lasers never come on, LASER button included.">
+          <input id="dmx-lasers-on" type="checkbox" checked onchange="applyDmxLasersOn(this)">
+          <span class="device-sku">Lasers</span>
+        </label>
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
@@ -4253,6 +4260,8 @@
       document.getElementById('disco-block')?.classList.toggle('hidden', !has);
       document.getElementById('laser-btn')?.classList.toggle('hidden', !has);
       document.getElementById('laser-btn')?.classList.toggle('on', !!data.laser_on);
+      // Lasers switched off in Devices: the button stays but greys out (it does nothing).
+      document.getElementById('laser-btn')?.classList.toggle('blocked', data.lasers_allowed === false);
       const dots = new Set(data.laser_dots || []);
       document.querySelectorAll('.light.laser').forEach(el => {
         if (!dots.has(+el.id.slice(6))) el.classList.remove('laser');
@@ -5924,6 +5933,7 @@
       const headsOn = allOn && setResp.dmx_heads_on !== false;
       document.getElementById('dmx-heads-on').checked = headsOn;
       headIn.disabled = !headsOn;
+      document.getElementById('dmx-lasers-on').checked = setResp.dmx_lasers_on !== false;
       headAddrs = setResp.dmx_head_addresses || [];
       showHeadAddrs(setResp.dmx_heads || 0);
       const whitelist = setResp.sku_whitelist || [];
@@ -6092,6 +6102,16 @@
 
   // A row's tick box: that type on/off, live. Also lifts the old all-DMX switch (dmx_enabled)
   // in case an earlier build left it off -- there's no separate control for it any more.
+  async function applyDmxLasersOn(box) {
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_lasers_on: box.checked }),
+      });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
   async function applyDmxTypeOn(kind, box) {
     document.getElementById(kind === 'pars' ? 'dmx-count' : 'dmx-heads').disabled = !box.checked;
     const body = { dmx_enabled: true };
