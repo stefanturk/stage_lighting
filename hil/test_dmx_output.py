@@ -285,11 +285,22 @@ def main():
         print("12. Sparkle: lasers + green ring, beam black with the dimmer kept up")
         eng.set_scene("sparkle", instant=True, reason="test")
         time.sleep(3.0)                 # the laser waits out Disco Ball's 1.5 s glide back
-        check("Sparkle: laser full, dimmer full, RGBW black, green ring",
-              all(dmx.buf[s + 8] == 255 and dmx.buf[s + 2] == 255
+        check("Sparkle: laser on, dimmer full, RGBW black, green ring",
+              all(dmx.buf[s + 8] >= 0.3 * 255 and dmx.buf[s + 2] == 255
                   and dmx.buf[s + 4:s + 8] == bytearray(4) and dmx.buf[s + 9] == 120
                   for s in dmx.head_starts),
               [chans(dmx, "dmx:%d" % s) for s in dmx.head_starts])
+        # the two sides take turns being the brighter laser (2026-10-17)
+        a, b = dmx.head_starts[:2]
+        lv = []
+        for _ in range(160):
+            lv.append((dmx.buf[a + 8], dmx.buf[b + 8]))
+            time.sleep(0.05)
+        swaps = sum(1 for (p, q), (r, t) in zip(lv, lv[1:]) if (p > q) != (r > t))
+        check("Sparkle: lasers swell and fade, the brighter side swapping",
+              min(min(x) for x in lv) >= 0.3 * 255 and max(max(x) for x in lv) > 0.8 * 255
+              and swaps >= 1, "range %d..%d, %d swaps in 8 s"
+              % (min(min(x) for x in lv), max(max(x) for x in lv), swaps))
         eng.set_scene("pulse", instant=True, reason="test")
         hm.disco = True
         time.sleep(1.5)

@@ -5622,10 +5622,14 @@ class HeadMotion:
         # Dark
         "ocean": dict(block="orbit", team="mirror", lag=0.12, beats=24, az=0, pan=45, lean=35,
                       nod=10),
-        # Sparkle: lasers only, high, swaying gently (2026-10-14). Mirrored since 2026-10-16, like
+        # Sparkle: lasers only, swaying gently (2026-10-14). Mirrored since 2026-10-16, like
         # Ocean, Wave, Heartbeat, Checkers, Stars, Hollywood and Strobe ("If no reason not to,
         # might as well mirror"); Split follows its wipe front and Aurora is a still pose.
-        "sparkle": dict(block="drift", team="mirror", beats=8, pan=(0, 70), lean=(30, 8),
+        # Leaning in toward the centre and a little back toward the band, more upright ("point
+        # the heads more toward the center than the outside ... biased for center and otherwise
+        # upright. Can face the band slightly too", 2026-10-17; was the audience +/- 70, lean 30):
+        # pan +90 is inward (as Subdivide's gather), 180 the band.
+        "sparkle": dict(block="drift", team="mirror", beats=8, pan=(100, 40), lean=(20, 8),
                         pace="calm"),
         # Chase: lit for the whole slow turn, ends included (2026-10-13).
         "chase": dict(block="spin", kind="reset", team="mirror", sync=True, beats=12,
@@ -5849,6 +5853,11 @@ class HeadMotion:
     LASER_PATTERNS = {"ocean": "pingpong", "stars": "solid", "sparkle": "solid",
                       "heartbeat": "blip"}
     LASER_TWINKLE_ON = {}
+    # Scenes whose lasers swell and fade, the two sides of each mirrored pair taking turns being
+    # the brighter, on two slow sines that never line up ("vary the brightness of the lasers over
+    # time, make all of the heads kind of randomly or quasi-randomly alternate which is
+    # brighter", 2026-10-17): (floor 0..1, period 1, period 2 in beats). See _laser_wave.
+    LASER_WAVE = {"sparkle": (0.35, 12.0, 19.4)}
     LASER_BLIP = {"heartbeat": 0.3}
     LASER_BLIP_DEFAULT = 0.15
     LASER_STEP_DIV = 2.0
@@ -6325,6 +6334,15 @@ class HeadMotion:
                     self._laser_t.pop(s, None)
             out[s] = on
         return ring, out
+
+    def _laser_wave(self, name, side, d):
+        """0..1 laser level for a LASER_WAVE scene: one side of pair `d` up while the other is
+        down; each pair on its own phase."""
+        lo, p1, p2 = self.LASER_WAVE[name]
+        ph = 2.0 * math.pi * 0.37 * d
+        x = side * (0.6 * math.sin(2.0 * math.pi * self.beats / p1 + ph)
+                    + 0.4 * math.sin(2.0 * math.pi * self.beats / p2 + 1.7 * ph))
+        return lo + (1.0 - lo) * (0.5 + 0.5 * x)
 
     def _laser(self, pattern, name, start, side, now):
         """Is head `start` (on side +1/-1) lasering right now under `pattern`?"""
@@ -6875,6 +6893,8 @@ class HeadMotion:
             dark = dark_moves and b < 0.5 and start not in hand and not ovr and not held
             lv = self._laser_lv.get(start, 0.0)
             target = 1.0 if lasers[start] and not dark else 0.0
+            if name in self.LASER_WAVE and not self.laser_held and fw <= 0.0:
+                target *= self._laser_wave(name, team[start][2], team[start][3])
             fade = laser_fade if not dark else min(laser_fade, self.LASER_HELD_FADE_S)
             if ovr or self._ov_w.get(start, 0.0) > 0.0:
                 # pointing / Disco Ball / a mic: lasers HARD off, whoever holds LASER -- and
