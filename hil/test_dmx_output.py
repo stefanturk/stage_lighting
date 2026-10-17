@@ -239,6 +239,24 @@ def main():
         check("Heartbeat: both take turns, with dark gaps between",
               las_n > 0 and lit_n > 0 and dark_n > 0
               and lit_n < 0.5 * len(samples), (las_n, lit_n, dark_n, len(samples)))
+        # Holding the playing scene strobes it (2026-10-17): the Beat Light transform and the
+        # DMX mask flip together, and both let go on release
+        eng.set_scene("rainbow", instant=True, reason="test")
+        time.sleep(0.5)
+        eng.tapchase_start()
+        flips, darks, prev = 0, 0, None
+        t_end = time.monotonic() + 2.0
+        while time.monotonic() < t_end:
+            d = (eng.real.pulse_blend == 0.0, dmx.strobe_dark)
+            darks += d[0] and d[1]
+            flips += prev is not None and d != prev
+            prev = d
+            time.sleep(0.01)
+        eng.tapchase_stop()
+        check("held scene strobes: bulbs and DMX dark together, flipping",
+              flips >= 6 and darks > 0, (flips, darks))
+        check("...and lets go on release",
+              eng.real.pulse_blend == 1.0 and not dmx.strobe_dark and eng._hold_strobe is None)
         eng.set_scene("off", instant=True, reason="test")
         time.sleep(3.0)
         home = 128 - 45.0 / 450 * 255           # straight up, turned to the real audience

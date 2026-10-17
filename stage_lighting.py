@@ -5084,6 +5084,10 @@ class DmxOutput:
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
         self._amki_rgb = (0, 0, 0)
+        # Held scene button (SceneEngine._hold_strobe_edge): True on the strobe's dark half. The
+        # wire frame then has every colour dark -- pars, the swivels' dimmers, the DMX Laser's
+        # LEDs -- while lasers, motors and positions carry on. DMX has no Beat Light path.
+        self.strobe_dark = False
         # Set by HeadMotion every tick for the scene playing (see set_rgb): the white LED alone,
         # hold the last lit colour through the scene's dark moments, a per-head tint override.
         self.white_only = False
@@ -5465,6 +5469,8 @@ class DmxOutput:
             with self._lock:
                 snap = bytes(self.buf) if self.enabled else self._off
                 dirty, self._dirty = self._dirty, False
+            if self.strobe_dark and self.enabled:
+                snap = self._strobe_masked(snap)
             # Delay line (see delay_s): the frame from delay_s ago, or what was already playing
             # until the line has caught up.
             hist.append((now, snap))
@@ -5489,6 +5495,22 @@ class DmxOutput:
                 self._rate_mark = (now, self.sent)
             # a full serial frame takes ~23ms to drain, so wait out only what's left of the tick
             self._stop.wait(max(0.002, dt - (time.monotonic() - now)))
+
+    def _strobe_masked(self, snap):
+        """`snap` with every colour channel dark (see strobe_dark)."""
+        f = bytearray(snap)
+        for k in range(self.live_pars()):
+            base = self.par_start(k) - 1
+            for off in self.rgb:
+                if 1 <= off <= self.footprint and base + off - 1 < 512:
+                    f[base + off - 1] = 0
+        off = int(self.head["dimmer"])
+        for st in self.head_starts:
+            f[st - 1 + off - 1] = 0
+        if self.amki_start:
+            for off in self.AMKI_CH["rgb"]:
+                f[self.amki_start - 1 + off - 1] = 0
+        return bytes(f)
 
     def _serial_port(self):
         if self.port != "auto":
@@ -12555,6 +12577,9 @@ class SceneEngine:
         # whatever scene is already running — never kills/restarts it. Direction is chosen fresh
         # each time the hold starts and held constant for the whole press.
         self._tapchase_active = False
+        # The hold also strobes the scene (see _hold_strobe_tick): None = not strobing, else
+        # [lit parity, last half-tick index, dark now].
+        self._hold_strobe = None
         # Set by tapchase_start(). Lets the loop park on a long wait while no hold is engaged
         # instead of waking 50x/second to read one boolean — see _tapchase_loop.
         self._tapchase_wake = threading.Event()
@@ -18246,6 +18271,8 @@ class SceneEngine:
         The FLOOR (AUDIO_CONF_FLASH_MIN/_FLASH_DROP) gets hysteresis: at that threshold the
         alternative to flashing is not flashing, so chatter there is a light switching on and off
         rather than a cadence changing."""
+        if self._hold_strobe is not None:
+            return 0                     # a held scene button is strobing (see _hold_strobe_tick)
         if audio_active:
             at = self.audio_tempo
             floor = AUDIO_CONF_FLASH_DROP if self._pulse_flash_on else AUDIO_CONF_FLASH_MIN
@@ -19846,6 +19873,12 @@ class SceneEngine:
         self._tapchase_pos = 0
         self._tapchase_last_half = None
         self._tapchase_active = True
+        if self.current != "off":           # Off's hold is the comets alone
+            # Beat Light steps aside: the strobe owns the same wire transform. Any flash in
+            # flight is abandoned (its gen goes stale), and the cycle is closed for it.
+            self._pulse_gen += 1
+            self._pulse_cycle_open = False
+            self._hold_strobe = [None, None, False]
         self._tapchase_wake.set()          # AFTER the flag, so the loop can never see a stale False
         # An interval, not a point: holding the scene button is a gesture with a duration, and
         # the whole reason it's on the timeline is to line it up against what happened during it.
@@ -19857,8 +19890,51 @@ class SceneEngine:
         """Stop advancing. The in-flight tap (bulb fade-out / strip release wave) is left to
         finish on its own — no need to force-clear it, it's short and self-cleaning."""
         self._tapchase_active = False
+        if self._hold_strobe is not None:
+            self._hold_strobe = None
+            self._hold_strobe_edge(False)
         _tm_close(self._tm_tapchase)
         self._tm_tapchase = None
+
+    # Holding the playing scene strobes it at Strobe's Fast rate, on top of the tap wave ("Make
+    # holding the current scene also stobe that scene! ... we can just strobe at the speed the
+    # Strobe Fast does", 2026-10-17; "Strobe + wave"). Done with Beat Light's own wire transform
+    # (blend 0 at cap 0 is black, see _pulse_peak), so it reaches bulbs, strips in every worker
+    # and the iPad map without any scene knowing; DmxOutput.strobe_dark does the wired lights.
+    HOLD_STROBE_SPEED = 2               # an index into SPEED_STROBE: Fast
+
+    def _hold_strobe_tick(self):
+        st = self._hold_strobe
+        if st is None:
+            return
+        beat_s = max(0.05, self.tap.beat_seconds)
+        half = max(0.03, beat_s * self.SPEED_STROBE[self.HOLD_STROBE_SPEED] / 2)
+        tick = self._beat_index(half)
+        if st[0] is None:
+            st[0] = tick % 2             # open on a lit half, like Strobe itself
+        if tick != st[1]:
+            st[1] = tick
+            st[2] = tick % 2 != st[0]
+            self._hold_strobe_edge(st[2])
+        elif st[2] and self.real is not None and (self.real.pulse_blend != 0.0
+                                                  or self.real.pulse_cap != 0.0):
+            # a Beat Light step that was already in flight wrote over the dark half: take it back
+            self._set_pulse_cap(0.0, strips=False)
+            self._set_pulse_blend(0.0, strips=False)
+            self.real.pulse_reassert(final=True)
+
+    def _hold_strobe_edge(self, dark):
+        if dark:
+            self._set_pulse_cap(0.0)
+            self._set_pulse_blend(0.0, force=True)
+        else:
+            self._set_pulse_cap(5.0)
+            self._set_pulse_blend(1.0, force=True)
+        if self.real is not None:
+            self.real.pulse_reassert(final=True)
+        d = _DMX[0]
+        if d is not None:
+            d.strobe_dark = dark
 
     def _tapchase_order(self):
         """Stage positions to sweep, in light_map's authoritative left-to-right order (or its
@@ -19993,6 +20069,7 @@ class SceneEngine:
             _loop_cpu("tapchase")
             try:
                 if self._tapchase_active:
+                    self._hold_strobe_tick()
                     beat_s = max(0.05, self.tap.beat_seconds)
                     step_s = (beat_s / 2.0) / self._tapchase_off_mult()
                     hi = self._beat_index(step_s)
