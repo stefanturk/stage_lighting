@@ -7053,11 +7053,15 @@ class HeadMotion:
             # things are supposed to be dark and spinning, turn off the ring light (and lasers
             # even if they are supposed to be on)", 2026-10-13).
             dark = dark_moves and b < 0.5 and start not in hand and not ovr and not held
+            # ...but a held LASER button beats it: Checkers' dark hops cut the held laser out
+            # every few beats ("Holding the laser button on scenes that turn laser on and off
+            # seems to make it glitch ... Checkers is a good example", 2026-10-17).
+            laser_dark = dark and not self.laser_held
             lv = self._laser_lv.get(start, 0.0)
-            target = 1.0 if lasers[start] and not dark else 0.0
+            target = 1.0 if lasers[start] and not laser_dark else 0.0
             if name in self.LASER_WAVE and not self.laser_held and fw <= 0.0:
                 target *= self._laser_wave(name, team[start][2], team[start][3])
-            fade = laser_fade if not dark else min(laser_fade, self.LASER_HELD_FADE_S)
+            fade = laser_fade if not laser_dark else min(laser_fade, self.LASER_HELD_FADE_S)
             if ovr or self._ov_w.get(start, 0.0) > 0.0:
                 # pointing / Disco Ball / a mic: lasers HARD off, whoever holds LASER -- and
                 # still off while the head glides back out ("Make sure mic light on a swivel
