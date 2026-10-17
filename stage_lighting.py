@@ -4962,7 +4962,7 @@ class DmxOutput:
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "start": 110,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
-                "smooth_s": 0.1, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
+                "smooth_s": 0.1, "gamma": 2.2, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
                 "enabled": True}
     # Moving heads (settings "dmx" -> "heads"), a second fixture profile on the same universe.
     # 13-channel layout confirmed by eye on the first head, 2026-10-13 (address A010):
@@ -5004,6 +5004,13 @@ class DmxOutput:
         self.fixed = {int(k): max(0, min(255, int(v))) for k, v in (c["fixed"] or {}).items()}
         self.port = str(c["port"])
         self.smooth_s = max(0.0, float(c["smooth_s"]))
+        # Brightness curve for every colour channel (pars and heads). A par or head is linear --
+        # half the number is half the power, which the eye sees as nearly full -- while a Govee
+        # bulb curves its own dimming, so at the same scene level the DMX lights looked brighter
+        # than the bulbs beside them and Beat Light's dips barely showed (user, 2026-10-16:
+        # "curve them differently so they are actually darker more of the time"). 1.0 = linear.
+        self.gamma = max(0.2, min(5.0, float(c["gamma"])))
+        self._gamma_lut = bytes(int(round(255 * (v / 255.0) ** self.gamma)) for v in range(256))
         self.delay_s = max(0.0, min(2.0, float(c["delay_s"])))
         # Quiet time after each serial frame before the next BREAK (see _send_serial). Bigger is
         # fewer frames a second but more room for USB/Pi timing jitter. Tried 20 on 2026-10-11
@@ -5198,6 +5205,8 @@ class DmxOutput:
             r, g, b, w = (self.buf[base + int(c) - 1] for c in h["rgbw"])
             dim = self.buf[base + int(h["dimmer"]) - 1] / 255.0
             ring = self.buf[base + int(h["ring"]) - 1] > 0
+        # undo the brightness curve: the dot shows the colour the scene asked for
+        r, g, b, w = (255 * (x / 255.0) ** (1.0 / self.gamma) for x in (r, g, b, w))
         r, g, b = (min(255, int(round((x + w) * dim))) for x in (r, g, b))
         return "#%02x%02x%02x" % (r, g, b), ring
 
@@ -5286,7 +5295,7 @@ class DmxOutput:
                 for off, val in zip(self.head["rgbw"], (r, g, b, w)):
                     off = int(off)
                     if 1 <= off <= self.head_footprint:
-                        self.buf[base + off - 1] = max(0, min(255, int(val)))
+                        self.buf[base + off - 1] = self._gamma_lut[max(0, min(255, int(val)))]
                 # blank: black on purpose, so the near-black cut must not take the dimmer
                 self._head_lvl[start] = 1.0 if blank else max(r, g, b, w) / 255.0
                 self._write_head_dimmer(start)
@@ -5301,7 +5310,7 @@ class DmxOutput:
                     self.buf[base + off - 1] = val
             for off, val in zip(self.rgb, (r, g, b)):
                 if 1 <= off <= self.footprint:
-                    self.buf[base + off - 1] = max(0, min(255, int(val)))
+                    self.buf[base + off - 1] = self._gamma_lut[max(0, min(255, int(val)))]
             self._dirty = True
         self._ensure_thread()
 

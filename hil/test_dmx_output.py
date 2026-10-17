@@ -44,6 +44,13 @@ def main():
     real_path = sl.SETTINGS_PATH
     sl.SETTINGS_PATH = Path(tempfile.mkdtemp()) / "settings.json"
     sl.SETTINGS_PATH.write_text("{}")
+    print("0. brightness curve: DMX colour is curved like a Govee bulb's dimming")
+    curved = sl.DmxOutput({"backend": "null"})
+    check("default curve darkens the middle, keeps the ends",
+          curved._gamma_lut[0] == 0 and curved._gamma_lut[255] == 255 and curved._gamma_lut[128] < 64,
+          (curved.gamma, curved._gamma_lut[128]))
+    # the rest of this file checks exact channel values: run it linear
+    sl.DmxOutput.DEFAULTS["gamma"] = 1.0
     leaked = []
     real_send = sw._sendto_safe
 
