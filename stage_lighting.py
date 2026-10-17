@@ -5697,8 +5697,9 @@ class HeadMotion:
     # 2026-10-14). Waking from Auto Dim does the X: the heads glide lit into crossed beams at
     # ROLLOUT_X, bend on toward the audience at ROLLOUT_FWD, then ease into the scene's own
     # move ("I want the X when it comes out of autodim", 2026-10-14). Seconds per stage: into
-    # the X, hold it, turn to the audience, ease into the scene. NO_X scenes (and reset spins,
-    # which have their own dark entry) skip it; the tap-chase frenzy leaves NO_X alone too.
+    # the X, hold it, turn to the audience, ease into the scene. A held button for a scene
+    # outside the Hold row does it too (2026-10-16). NO_X scenes skip it; a reset spin's first
+    # lit lap waits until it is done. The tap-chase frenzy leaves NO_X alone too.
     ROLLOUT_STAGES = (0.8, 0.6, 2.0, 1.5)
     ROLLOUT_X = (125.0, 50.0)
     ROLLOUT_FWD = (30.0, 70.0)
@@ -5856,6 +5857,7 @@ class HeadMotion:
         self._follow = {}           # head start -> eased lean toward Split's wipe front
         self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.held = None            # (scene, monotonic time) while its button is held down
+        self._x_want = None         # (scene, monotonic time): a held button asked for the X
         self._entry = False         # a reset spin was just entered: set its clock (see ENTRY_S)
         self.beam = {}              # head start -> 0..1 the beam's dimmer, as last written
         self._aim = 0.0             # aim_offset_deg this tick: the real audience vs scene pan 0
@@ -6020,6 +6022,13 @@ class HeadMotion:
     def _scene_changed(self, name, now):
         woke = (self.scene in ("pulse", "off")
                 and now - getattr(self.engine, "_dim_exit_mono", -1e9) < self.DIM_WAKE_S)
+        # A held button for a normal (not Hold-row) scene does the X too (2026-10-16: "Im still
+        # not seeing the X happen when all scenes (except Hold Scenes) are held down").
+        # rollout() runs just before the switch, so its mark is recent.
+        xw = self._x_want
+        self._x_want = None
+        if xw is not None and xw[0] == name and now - xw[1] < self.DIM_WAKE_S:
+            woke = True
         self.scene = name
         self.spec = self.HEAD_MOVES.get(name, self._HOME)
         self.glide_from = dict(self.pos)
@@ -6030,13 +6039,16 @@ class HeadMotion:
             self.held = None            # let go: the scene changed back
         self._entry = self.spec.get("block") == "spin" and self.spec.get("kind") == "reset"
         self._rollout = None
-        if woke and name not in self.NO_X and not self._entry:
+        if woke and name not in self.NO_X:
             self._rollout = (name, now, dict(self.pos))
 
     def rollout(self, name):
-        """A scene button was held: keep the heads lit at full while it is held. They go
-        straight into the scene's own move (no X)."""
-        self.held = (name, time.monotonic())
+        """A scene button was held: keep the heads lit at full while it is held. A Hold-row
+        scene goes straight into its own move; any other scene opens with the X."""
+        now = time.monotonic()
+        self.held = (name, now)
+        if name not in SceneEngine.HOLD_SCENES and name not in self.NO_X:
+            self._x_want = (name, now)
 
     def _rollout_pose(self, start, side, now):
         """(pose, weight, lit) of the Auto Dim wake-up X for one head, or None when none is
@@ -6063,7 +6075,10 @@ class HeadMotion:
             return x, 1.0, True
         if u < a + h + b:
             return mix(x, fwd, (u - a - h) / b), 1.0, True
-        return fwd, 1.0 - self._ease((u - a - h - b) / e), True
+        # easing into a reset spin, the head heads dark for its lap's start (lit, it would be
+        # a lit jerk across the stage)
+        reset = self.spec.get("block") == "spin" and self.spec.get("kind") == "reset"
+        return fwd, 1.0 - self._ease((u - a - h - b) / e), not reset
 
     def _twinkle_beam(self, start, now, beat_s):
         """Sparkle: 0 or 1, re-rolled at random every half to two beats."""
@@ -6594,7 +6609,10 @@ class HeadMotion:
             if self._entry:
                 # a reset spin just started: its first lap begins ENTRY_S from now
                 self._entry = False
-                self.phase = math.floor(self.phase) + 1.0 - min(1.0, self.ENTRY_S * rate)
+                entry_s = self.ENTRY_S
+                if self._rollout is not None:       # the X first, then the first lit lap
+                    entry_s += sum(self.ROLLOUT_STAGES)
+                self.phase = math.floor(self.phase) + 1.0 - min(1.0, entry_s * rate)
         glide_s = self.ENTRY_GLIDE_S if (block == "spin" and spec.get("kind") == "reset") \
             else self.GLIDE_S
         g = self._ease((now - self.glide_t0) / glide_s)
