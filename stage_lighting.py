@@ -4960,7 +4960,7 @@ class DmxOutput:
     SEND_HZ = 40.0
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
-                "start": 110,
+                "start": 100,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
                 "smooth_s": 0.1, "gamma": 2.2, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
                 "enabled": True}
@@ -4972,10 +4972,10 @@ class DmxOutput:
     #   11 ring pattern (0 off; 20 red/green spin, 70 green/blue full, 128 green slow spin,
     #      170 red+green counter-spin, 230+ fast multicolour flashing)   12 ring spin speed
     #   13 the head's own auto show (held 0)
-    # Addresses (layout 2, 2026-10-12): the heads own 1-100 -- 10, 30, 50, 70, at most
-    # HEAD_MAX -- and the pars start above them at 110, 120, ... The heads are the rig's own;
-    # pars are borrowed add-ons, so they take what's left. Was pars 10.. and heads 300..; see
-    # _migrate_dmx_layout.
+    # Addresses (layout 3, 2026-10-17): the heads own 1-99 -- 10, 30, 50, 70, at most
+    # HEAD_MAX -- and the pars start above them at 100, 110, ... The heads are the rig's own;
+    # pars are borrowed add-ons, so they take what's left. Was pars 10.. and heads 300.., then
+    # pars 110.. (layout 2); see _migrate_dmx_layout.
     #   pan/tilt   8-bit position; home_* is straight up (calibrated later on the rig)
     #   speed      the head's own motor speed; 0 is usually fastest. The engine glides the
     #              position itself at frame rate, so the motor only has to follow.
@@ -5461,15 +5461,34 @@ _DMX = [None]
 
 
 def _migrate_dmx_layout():
-    """Move a settings.json written with the old DMX addresses (pars 10, 20, ...; heads 300,
-    320, ...) to layout 2 (heads 10, 30, 50, 70; pars 110, 120, ...): the saved map's dmx:
-    entries are renamed so every light keeps its place, and an explicit old head start/spacing
-    is dropped so the new defaults apply. Runs once; returns True when it changed anything."""
+    """Move a settings.json written with old DMX addresses to layout 3 (heads 10, 30, 50, 70;
+    pars 100, 110, ...). Layout 1 was pars 10, 20, ...; heads 300, 320, ...; layout 2 had the
+    pars from 110. The saved map's dmx: entries are renamed so every light keeps its place, and
+    an explicit old head start/spacing is dropped so the new defaults apply. Runs once per
+    step; returns True when it changed anything."""
     changed = []
 
     def _mig(data):
         d = dict(data.get("dmx") or {})
-        if int(d.get("layout", 1)) >= 2:
+        if int(d.get("layout", 1)) >= 3:
+            return
+        if int(d.get("layout", 1)) == 2:
+            # Pars 110.. -> 100.. (user, 2026-10-17: "first par on channel 100 instead of
+            # 110"). An explicit par start is the user's own and stays.
+            d["layout"] = 3
+            data["dmx"] = d
+            if "start" in d:
+                changed.append(True)
+                return
+            new = DmxOutput(dict(d, backend="null"))
+            lm = list(data.get("light_map") or [])
+            for i, a in enumerate(lm):
+                if isinstance(a, str) and is_dmx(a):
+                    st = dmx_start(a)
+                    if not new.is_head(st) and st >= 110 and st % 10 == 0:
+                        lm[i] = "dmx:%d" % (st - 10)
+            data["light_map"] = lm
+            changed.append(True)
             return
         h = dict(d.get("heads") or {})
         old_hs, old_hsp = int(h.get("start", 300)), int(h.get("spacing", 20))
@@ -5478,7 +5497,7 @@ def _migrate_dmx_layout():
             h.pop(k, None)
         d.pop("start", None)
         d["heads"] = h
-        d["layout"] = 2
+        d["layout"] = 3
         data["dmx"] = d
         new = DmxOutput(dict(d, backend="null"))
         lm = list(data.get("light_map") or [])
@@ -28821,7 +28840,7 @@ def main():
         print(f"[settings] Prune failed (harmless, keys are ignored anyway): {e}")
     try:
         if _migrate_dmx_layout():
-            print("[settings] DMX addresses moved: heads 10, 30, 50, 70; pars from 110")
+            print("[settings] DMX addresses moved: heads 10, 30, 50, 70; pars from 100")
     except (OSError, ValueError, TypeError) as e:
         print(f"[settings] DMX layout migration failed: {e}")
     # Talk to the wired lights straight away. A moving head with no DMX coming in runs its own

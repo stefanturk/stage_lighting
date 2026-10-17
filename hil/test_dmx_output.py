@@ -71,8 +71,8 @@ def main():
         idx = [eng.light_map.index(a) for a in addrs]
 
         print("1. plain 1-segment lights")
-        check("four fixtures at 110, 120, 130, 140",
-              addrs == ["dmx:110", "dmx:120", "dmx:130", "dmx:140"],
+        check("four fixtures at 100, 110, 120, 130",
+              addrs == ["dmx:100", "dmx:110", "dmx:120", "dmx:130"],
               addrs)
         check("none of them is a strip", not (set(idx) & set(eng._strip_indices)),
               "strips %s" % sorted(eng._strip_indices))
@@ -138,34 +138,34 @@ def main():
         eng._mapping_disabled_positions, eng._mapping_grid_size = set(), 5
         eng._mapping_seed_queue()
         line = [eng._mapping_ips[i] for i in eng._mapping_queue]
-        check("DMX fixtures lead the line", line[:3] == ["dmx:110", "dmx:120", "dmx:130"], line)
+        check("DMX fixtures lead the line", line[:3] == ["dmx:100", "dmx:110", "dmx:120"], line)
         eng._mapping_active = True
         eng._light_mapping_bulb(eng._mapping_queue[0])
         time.sleep(0.8)
-        lit = [chans(dmx, a)[1:4] for a in ("dmx:110", "dmx:120", "dmx:130")]
+        lit = [chans(dmx, a)[1:4] for a in ("dmx:100", "dmx:110", "dmx:120")]
         check("the one being placed is white, the others dark",
               min(lit[0]) > 100 and lit[1] == [0, 0, 0] and lit[2] == [0, 0, 0], lit)
-        check("labelled by channel", eng._mapping_current_sku() == "DMX Fixed at 110",
+        check("labelled by channel", eng._mapping_current_sku() == "DMX Fixed at 100",
               eng._mapping_current_sku())
         eng.set_mapping_segments(delta=3)
         check("no segment count on a DMX light", eng._mapping_seg == 1, eng._mapping_seg)
         for pos in range(5):
             eng.assign_mapping_position(pos)
-        check("the live map has them in place", eng.light_map[:3] == ["dmx:110", "dmx:120", "dmx:130"],
+        check("the live map has them in place", eng.light_map[:3] == ["dmx:100", "dmx:110", "dmx:120"],
               eng.light_map)
         time.sleep(1.0)                 # save_settings writes on a background thread
         lm = sl.load_settings().get("light_map")
-        check("the saved map keeps the fixtures", lm and lm[:3] == ["dmx:110", "dmx:120", "dmx:130"], lm)
+        check("the saved map keeps the fixtures", lm and lm[:3] == ["dmx:100", "dmx:110", "dmx:120"], lm)
         ids = sl.load_settings().get("device_id_map", {})
         check("no serial is invented for them", all(k not in ids for k in ("0", "1", "2")), ids)
 
-        print("8. moving heads: their own 13-channel profile at 10, 30; pars from 110")
+        print("8. moving heads: their own 13-channel profile at 10, 30; pars from 100")
         eng.set_scene("off", instant=True, reason="test")
         eng.sim_devices("2x1,2xdmx,2xhead", "drop")
         dmx = sl.dmx_output()
         heads = [a for a in eng.light_map if sl.is_dmx(a) and dmx.is_head(sl.dmx_start(a))]
         check("two heads at 10 and 30", heads == ["dmx:10", "dmx:30"], eng.light_map)
-        check("pars fill 110 up to the end of the universe", dmx.max_count() == 40,
+        check("pars fill 100 up to the end of the universe", dmx.max_count() == 41,
               dmx.max_count())
         h = list(dmx.buf[9:22])
         check("parked: home pan/tilt, dimmer full, strobe/ring/laser off",
