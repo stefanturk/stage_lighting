@@ -5064,6 +5064,10 @@ class DmxOutput:
         # holds the laser channel at 0 whatever asks for it -- a venue that says no lasers
         # (2026-10-16). Enforced in set_head, the one place a laser level reaches the wire.
         self.lasers_on = bool(h.get("lasers_on", True))
+        # Devices' "Off when dim" box for the swivels (BEAM_CUT). On by default, as before; off
+        # lets a dim swivel glow faintly like everything else ("Perhaps we dont even need for the
+        # swivals now that we fixed the curve. Id like to try it back out", 2026-10-17).
+        self.beam_cut = bool(h.get("beam_cut", True))
         self.head_footprint = max(1, int(h["footprint"]))
         self.head_spacing = max(self.head_footprint, int(h["spacing"]))
         hs = max(1, int(h["start"]))
@@ -5191,12 +5195,17 @@ class DmxOutput:
     # the first figure the dimmer goes to 0, and it comes back above the second, so a level
     # resting on the line can't flicker.
     BEAM_CUT = (0.15, 0.20)
+    # The pars' lowest lit level on the wire (see set_rgb). A GUESS that 3 of 255 shows as a
+    # faint glow on these pars; raise it if they still read as off.
+    PAR_DMX_MIN = 3
 
     def _write_head_dimmer(self, start):
         """Under self._lock: the dimmer channel from the asked-for dimmer, cut near black."""
         dim = self._head_dim.get(start, 1.0)
         lvl = dim * self._head_lvl.get(start, 1.0)
-        if lvl < self.BEAM_CUT[0]:
+        if not self.beam_cut:
+            self._head_cut.discard(start)
+        elif lvl < self.BEAM_CUT[0]:
             self._head_cut.add(start)
         elif lvl > self.BEAM_CUT[1]:
             self._head_cut.discard(start)
@@ -5403,13 +5412,24 @@ class DmxOutput:
             return
         if base < 0 or base + self.footprint > 512:
             return
+        rgb = [max(0, min(255, int(v))) for v in (r, g, b)]
+        lut = self._gamma_lut
+        m = max(rgb)
+        if 0 < m and lut[m] < self.PAR_DMX_MIN:
+            # A dim par stays dimly lit instead of rounding to off: the curve sends everything
+            # under about 7% to 0 (5% -> 0.35), so the dim floor every scene rests at went
+            # black on the pars (user, 2026-10-17: the fixed ones "can simply go to lower
+            # brightness"). The brightest channel is lifted to the floor, the rest in proportion.
+            out = [int(round(self.PAR_DMX_MIN * v / m)) for v in rgb]
+        else:
+            out = [lut[v] for v in rgb]
         with self._lock:
             for off, val in self.fixed.items():
                 if 1 <= off <= self.footprint:
                     self.buf[base + off - 1] = val
-            for off, val in zip(self.rgb, (r, g, b)):
+            for off, val in zip(self.rgb, out):
                 if 1 <= off <= self.footprint:
-                    self.buf[base + off - 1] = self._gamma_lut[max(0, min(255, int(val)))]
+                    self.buf[base + off - 1] = val
             self._dirty = True
         self._ensure_thread()
 
@@ -27410,6 +27430,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_pars_on": dmx_output().pars_on,
                             "dmx_heads_on": dmx_output().heads_on,
                             "dmx_lasers_on": dmx_output().lasers_on,
+                            "dmx_beam_cut": dmx_output().beam_cut,
                             "dmx_amki_on": dmx_output().amki_start is not None,
                             "dmx_amki_start": DmxOutput(dict(
                                 s.get("dmx") or {}, amki=dict(
@@ -28281,7 +28302,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
                 if ("dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body
-                        or "dmx_amki_on" in body):
+                        or "dmx_amki_on" in body or "dmx_beam_cut" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -28292,6 +28313,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         if "dmx_lasers_on" in body:
                             d["heads"] = dict(d.get("heads") or {},
                                               lasers_on=bool(body["dmx_lasers_on"]))
+                        if "dmx_beam_cut" in body:
+                            d["heads"] = dict(d.get("heads") or {},
+                                              beam_cut=bool(body["dmx_beam_cut"]))
                         if "dmx_amki_on" in body:
                             d["amki"] = dict(d.get("amki") or {}, on=bool(body["dmx_amki_on"]))
                         data["dmx"] = d

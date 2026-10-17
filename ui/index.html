@@ -2756,6 +2756,11 @@
           <input id="dmx-lasers-on" type="checkbox" checked onchange="applyDmxLasersOn(this)">
           <span class="device-sku">Lasers</span>
         </label>
+        <!-- 2026-10-17: the swivels' "fully off when dim" rule, now switchable to try without. -->
+        <label class="device-check" title="On: a swivel whose light falls low switches fully off. Off: it glows faintly instead, like the other lights.">
+          <input id="dmx-beam-cut" type="checkbox" checked onchange="applyDmxBeamCut(this)">
+          <span class="device-sku">Off when dim</span>
+        </label>
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
@@ -5984,6 +5989,7 @@
       document.getElementById('dmx-heads-on').checked = headsOn;
       headIn.disabled = !headsOn;
       document.getElementById('dmx-lasers-on').checked = setResp.dmx_lasers_on !== false;
+      document.getElementById('dmx-beam-cut').checked = setResp.dmx_beam_cut !== false;
       document.getElementById('dmx-amki-on').checked = !!setResp.dmx_amki_on;
       amkiStart = setResp.dmx_amki_start || 85;
       showAmkiAddr(!!setResp.dmx_amki_on);
@@ -6165,6 +6171,16 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dmx_lasers_on: box.checked }),
+      });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  async function applyDmxBeamCut(box) {
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_beam_cut: box.checked }),
       });
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }
