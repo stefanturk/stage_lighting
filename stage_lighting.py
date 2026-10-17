@@ -27652,6 +27652,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "laser_on": engine.heads.laser_on,
                     "lasers_allowed": dmx_output().lasers_on,
                     "head_point": engine.heads.point_state(),
+                    # Map positions drawn as a shape other than a circle: the DMX Laser is a
+                    # pentagon ("can we make it a Pentagon? in the future we may want to add an
+                    # octogon", 2026-10-17). The UI keeps the outlines in LIGHT_SHAPES.
+                    "light_shapes": ({str(engine.light_map.index("dmx:%d" % dmx_output().amki_start)):
+                                      "pentagon"}
+                                     if dmx_output().amki_start
+                                     and "dmx:%d" % dmx_output().amki_start in engine.light_map
+                                     else {}),
                     # Map positions of the heads lasering right now: the UI rings those dots green.
                     "laser_dots": [engine.light_map.index("dmx:%d" % st)
                                    for st in sorted(engine.heads.laser_starts)

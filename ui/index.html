@@ -240,6 +240,10 @@
       justify-content: center;
       touch-action: none;   /* hold-to-highlight: don't scroll/zoom on a press */
     }
+    /* Lights that aren't round (/state light_shapes): the DMX Laser is a pentagon. Add a shape
+       here and in LIGHT_SHAPES. The clip trims the glow to the outline. */
+    .light.shape-pentagon { border-radius: 0;
+      clip-path: polygon(50% 0%, 100% 38%, 81% 100%, 19% 100%, 0% 38%); }
     /* Held for the full-brightness spotlight — bright ring so you can see what you grabbed.
        !important so the ring survives applyLights(), which writes inline box-shadow/border
        on every poll and would otherwise clobber it (ring would flash once then vanish). */
@@ -3984,6 +3988,19 @@
     });
   }
 
+  // Non-round lights, by map position -> shape name (see .light.shape-*). The grid can rebuild,
+  // so this re-applies every poll; it only touches the DOM when a class is missing or stale.
+  const LIGHT_SHAPES = ['pentagon'];
+  function _paintShapes(shapes) {
+    LIGHT_SHAPES.forEach(sh => document.querySelectorAll(`.light.shape-${sh}`).forEach(el => {
+      if (shapes[el.id.slice(6)] !== sh) el.classList.remove(`shape-${sh}`);
+    }));
+    for (const [i, sh] of Object.entries(shapes)) {
+      if (!LIGHT_SHAPES.includes(sh)) continue;
+      document.getElementById(`light-${i}`)?.classList.add(`shape-${sh}`);
+    }
+  }
+
   // Shared dot painter (used by both the device-indexed pass and the per-segment circle pass).
   // Moving heads, seen from above. Pan 0 = toward the audience (down the map), +90 = right;
   // tilt is how far the beam leans from straight up (max ~85, 90 = level). Negative tilt leans
@@ -4298,6 +4315,7 @@
       dots.forEach(i => document.getElementById(`light-${i}`)?.classList.add('laser'));
       _paintHeadPose(data.head_pose || {});
     }
+    if (data.light_shapes !== undefined) _paintShapes(data.light_shapes || {});
     if (data.pulse_firing !== undefined && !!data.pulse_firing !== pulseFiring) {
       pulseFiring = !!data.pulse_firing;
       _updateBeatLightColor();
