@@ -5186,6 +5186,21 @@ class DmxOutput:
         out = 0.0 if start in self._head_cut else dim
         self.buf[start - 1 + int(self.head["dimmer"]) - 1] = max(0, min(255, int(round(out * 255))))
 
+    # A laser level 0..1 on the wire: off below LASER_OFF_LV, else from LASER_DMX_LO (the
+    # faintest step that shows: 40 by eye on the AMKI, 20 is off; GUESSED the same for the
+    # swivels) up a "fat" curve, 1-(1-v)^2, that climbs fast and lingers near full, so a swell
+    # is seen for its whole length ("Lasers need a fatty curve and long on off swell for us to
+    # see it better", 2026-10-17). A straight 0..255 spent its bottom sixth invisible.
+    LASER_DMX_LO = 40
+    LASER_OFF_LV = 0.02
+
+    @classmethod
+    def laser_dmx(cls, v, hi=255):
+        if v < cls.LASER_OFF_LV:
+            return 0
+        v = min(1.0, v)
+        return int(round(cls.LASER_DMX_LO + (hi - cls.LASER_DMX_LO) * (1.0 - (1.0 - v) ** 2)))
+
     def set_head(self, start, pan=None, tilt=None, ring=None, laser=None, dimmer=None):
         """Position (0-255 each), the ring/laser effects (bool) and the beam's dimmer (0..1) of
         one head; None = leave."""
@@ -5204,7 +5219,7 @@ class DmxOutput:
                 if val is True or val is False:
                     val = int(h[key + "_on"]) if val else 0
                 elif key == "laser":
-                    val = round(float(val) * int(h["laser_on"]))
+                    val = self.laser_dmx(float(val), int(h["laser_on"]))
                 if key == "laser" and not self.lasers_on:
                     val = 0
                 self.buf[base + int(h[key]) - 1] = max(0, min(255, int(val)))
@@ -5922,7 +5937,8 @@ class HeadMotion:
     # the brighter, on two slow sines that never line up ("vary the brightness of the lasers over
     # time, make all of the heads kind of randomly or quasi-randomly alternate which is
     # brighter", 2026-10-17): (floor 0..1, period 1, period 2 in beats). See _laser_wave.
-    LASER_WAVE = {"sparkle": (0.35, 12.0, 19.4)}
+    # Floor 0 (was 0.35) so each side swells all the way out and back (2026-10-17).
+    LASER_WAVE = {"sparkle": (0.0, 12.0, 19.4)}
     LASER_BLIP = {"heartbeat": 0.3}
     LASER_BLIP_DEFAULT = 0.15
     LASER_STEP_DIV = 2.0
@@ -5934,7 +5950,8 @@ class HeadMotion:
     LASER_RECOLOR_S = 1.0       # Disco's flash ("leave it on for more time", 2026-10-13)
     # The laser fades in and out over LASER_FADE_S (the channel is dimmable; "it looks very
     # binary", 2026-10-13); 0 = instant. A held button comes in over LASER_HELD_FADE_S.
-    LASER_FADE_S = 0.3
+    # 0.3 s still read as on/off; 1.0 s from "long on off swell", 2026-10-17 (a guess, tune by eye).
+    LASER_FADE_S = 1.0
     LASER_FADE = {"heartbeat": 0.1}
     LASER_HELD_FADE_S = 0.1
     # A soft floor on how briefly the laser shows: once on, these patterns keep it on at least
@@ -6423,15 +6440,13 @@ class HeadMotion:
     # any time, or a little more", 2026-10-17). The fades are long because 0.75 s ones looked
     # binary ("I cant see the swells very well"). Seconds are at the fastest scene speed, times
     # AMKI_LASER_SLOW[speed]; wall clock, not beats, so it stays slow. Reds sit opposite each
-    # other in the order, so one red is always up. A level goes out as AMKI_LASER_DMX[0] + the
-    # rest x level: below ~25 the laser is off, 40 is the faintest that shows (by eye, 2026-10-17).
+    # other in the order, so one red is always up. A level goes out through DmxOutput.laser_dmx.
     AMKI_GATE_S = 0.3
     AMKI_LASER_FADE_S = 2.0
     AMKI_LASER_OFF_S = 1.5
     AMKI_LASER_ON_S = 2.75
     AMKI_LASER_ORDER = ("red_l", "green", "red_r", "blue")
     AMKI_LASER_SLOW = (3.0, 2.0, 1.5, 1.0)     # by scene speed 0..3
-    AMKI_LASER_DMX = (40, 255)
     # Its laser motor (ch6) breathes like the swivels' circles (RING_BREATHE_S): fastest at the
     # scene change, slowest half a breath later, back up ("Fast, slower, slowest (still moving,
     # never line), back up and repeat ... always start with fast", 2026-10-17). By eye: 26 is
@@ -6468,11 +6483,9 @@ class HeadMotion:
         n = len(self.AMKI_LASER_ORDER)
         lv = {key: self._amki_breath((self._amki_ph + k / n) % 1.0)
               for k, key in enumerate(self.AMKI_LASER_ORDER)}
-        lo, hi = self.AMKI_LASER_DMX
 
         def out(v):
-            v *= g
-            return 0 if v < 0.02 else int(round(lo + (hi - lo) * min(1.0, v)))
+            return DmxOutput.laser_dmx(v * g)
 
         if name != self._amki_scene:
             self._amki_scene, self._amki_t0 = name, now
@@ -7059,7 +7072,7 @@ class HeadMotion:
             # lights", 2026-10-16) -- the same blank as a laser/ring role, since the head's
             # dimmer gates its laser.
             blank = ((role in ("ring_only", "laser_ring") and not held and fw <= 0.0
-                      and start not in hand) or lv > 0.5) \
+                      and start not in hand) or lv >= DmxOutput.LASER_OFF_LV) \
                 and not ovr and self.pose_try is None
             # (self.beam stays the beam as seen -- dark -- so the next scene fades up from black)
             if blank != (start in dmx.head_blank):
