@@ -2617,6 +2617,15 @@
         </label>
         <div class="pulse-label">disco ball</div>
       </div>
+      <!-- Front White (2026-10-17): the Stage Front row mixed toward white in the 12 rotation
+           scenes, at the scene's own brightness. How much: Admin > front white. -->
+      <div class="pulse-block" id="front-white-block" title="Stage Front row whiter, at the scene's own brightness, in the rotation scenes (not the Hold row). How white: Admin > front white">
+        <label class="pulse-toggle">
+          <input type="checkbox" id="front-white-toggle" onchange="setFrontWhite(this.checked)">
+          <span class="pulse-slider"></span>
+        </label>
+        <div class="pulse-label">front white</div>
+      </div>
       <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
         <label class="pulse-toggle">
           <input type="checkbox" id="pulse-toggle" onchange="setPulseEnabled(this.checked)">
@@ -2706,6 +2715,14 @@
       <div class="range-rail warmth-rail" id="warmth-rail">
         <div class="range-track"></div>
         <input type="range" id="warmth-slider" class="range-input warmth-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
+    <!-- How white the Stage Front row goes while Front White is on (2026-10-17). -->
+    <div class="brightness-row">
+      <span class="drift-label">front<br>white</span>
+      <div class="range-rail" id="front-white-rail">
+        <div class="range-track"></div>
+        <input type="range" id="front-white-slider" class="range-input warmth-thumb" min="0" max="100" value="50" step="1">
       </div>
     </div>
 
@@ -4292,6 +4309,14 @@
       document.getElementById('silence-fallback-label')?.classList.toggle('held', held);
       document.getElementById('silence-fallback-block')?.classList.toggle('manual-hold', held);
     }
+    if (data.front_white_on !== undefined && !cmdHeld('front_white_on')) {
+      const t = document.getElementById('front-white-toggle');
+      if (t) t.checked = !!data.front_white_on;
+    }
+    if (data.front_white !== undefined && !cmdHeld('front_white')
+        && Math.round(data.front_white * 100) !== +frontWhite.slider.value) {
+      frontWhite.slider.value = Math.round(data.front_white * 100);
+    }
     if (data.pulse_enabled !== undefined && data.pulse_enabled !== pulseEnabled && !cmdHeld('pulse')) {
       pulseEnabled = data.pulse_enabled;
       const p = document.getElementById('pulse-toggle');
@@ -4877,6 +4902,30 @@
     return { slider, state };
   }
   const warmth = makeWarmthControl();
+
+  // Front White: the main-page switch and Admin's amount, one endpoint (/front_white).
+  function setFrontWhite(on) {
+    holdCmd('front_white_on');
+    fetch('/front_white', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on }),
+    }).catch(() => {});
+  }
+  const frontWhite = (() => {
+    const slider = document.getElementById('front-white-slider');
+    let timer = null;
+    slider.addEventListener('input', () => {
+      holdCmd('front_white');
+      clearTimeout(timer);
+      timer = setTimeout(() => fetch('/front_white', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value: +slider.value }),
+      }).catch(() => {}), 120);
+    });
+    return { slider };
+  })();
 
   const briStrip = makeBrightnessControl('strip', 'bri-strip-min', 'bri-strip-max', 'bri-strip-fill');
   const briBulb  = makeBrightnessControl('bulb',  'bri-bulb-min',  'bri-bulb-max',  'bri-bulb-fill');
