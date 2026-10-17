@@ -5761,8 +5761,9 @@ class HeadMotion:
     # (DmxOutput.head_hold). Siren paints them itself: the scene's colour and its opposite
     # (the hue Siren's own loop is on, SceneEngine._siren_hs), the two heads always opposite,
     # flipping this many times a beat by the speed knob, slow .. ultra ("Slow would be once
-    # every beat, ultra would be 8x faster", 2026-10-16).
-    SIREN_FLIPS = (1, 2, 4, 8)
+    # every beat, ultra would be 8x faster", 2026-10-16; then halved, "Sirens light flashing on
+    # the swivels can be 1/2 the rate it currently is", 2026-10-17).
+    SIREN_FLIPS = (0.5, 1, 2, 4)
     # The ring (ch11 pattern, ch12 spin speed). Patterns come in bands 10 wide (0-9 off): 10
     # white spin, 40 rainbow spin, 60/70/80 full R+G / G+B / R+B spinning, 120/130/140/150 a
     # growing green/red/blue/yellow ring, 180 blue+red spinning opposite ways. A single-step sweep
