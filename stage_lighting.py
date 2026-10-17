@@ -5063,6 +5063,10 @@ class DmxOutput:
         a.update(c.get("amki") or {})
         st = max(1, min(512 - self.AMKI_FOOTPRINT + 1, int(a["start"])))
         self.amki_start = st if bool(a["on"]) else None
+        # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
+        # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
+        self.amki_led_on = True
+        self._amki_rgb = (0, 0, 0)
         # Set by HeadMotion every tick for the scene playing (see set_rgb): the white LED alone,
         # hold the last lit colour through the scene's dark moments, a per-head tint override.
         self.white_only = False
@@ -5317,6 +5321,9 @@ class DmxOutput:
             # following like its a par"). Mode held at DMX and the flash channel at steady: at
             # 0 the LEDs show nothing whatever the colour. Lasers/UV/motor are HeadMotion's.
             ch = self.AMKI_CH
+            self._amki_rgb = (r, g, b)
+            if not self.amki_led_on:
+                r = g = b = 0
             with self._lock:
                 self.buf[base + ch["mode"] - 1] = 0
                 self.buf[base + ch["flash"] - 1] = self.AMKI_STEADY
@@ -6498,6 +6505,12 @@ class HeadMotion:
         motor = int(round(slow + (fast - slow) * c))
 
         uv = 255 if (name in SceneEngine.SCENE_GROUPS["DARK"] or name in self.AMKI_UV_EXTRA) else 0
+        # Dark scenes: UV and lasers only, no LEDs ("For the dark scenes (ocean through aurora),
+        # make the background NOT do LEDs, only UV and Lasers", 2026-10-17).
+        led_on = name not in SceneEngine.SCENE_GROUPS["DARK"]
+        if led_on != dmx.amki_led_on:
+            dmx.amki_led_on = led_on
+            dmx.set_rgb(dmx.amki_start, *dmx._amki_rgb)
 
         dmx.set_amki(**{key: out(v) for key, v in lv.items()},
                      motor=motor, uv=uv)
