@@ -6340,6 +6340,31 @@ class HeadMotion:
         r = self._rng(self.scene, key, i)
         return pc + r.uniform(-ps, ps), lc + r.uniform(-ls, ls)
 
+    # Each pass of a repeating move leans a little differently -- higher, lower, back -- so a
+    # scene evolves without changing what it is ("change a parameter on the next pass, such as
+    # scanning higher or scanning lower ... not rotational changes, just angle up", 2026-10-16).
+    # Degrees added to the lean, one entry per pass. A move near either end of the tilt range
+    # only goes the way it has room for. Fixed-lean spins, the pendulum and orbits; not the
+    # spins that already vary (rise / vary) nor the saved-spot scenes.
+    LEAN_STEPS = (0.0, 10.0, 20.0, 10.0, 0.0, -10.0, -20.0, -10.0)
+
+    def _lean_step(self, base, i):
+        if self.scene in self.SPOT_SCENES:
+            return 0.0
+        o = self.LEAN_STEPS[i % len(self.LEAN_STEPS)]
+        top = max(abs(x) for x in self.LEAN_STEPS)
+        if base + top > self.MAX_TILT_DEG:
+            return -abs(o)
+        if base - top < 0.0:
+            return abs(o)
+        return o
+
+    def _lean_drift(self, base, cyc):
+        """_lean_step eased from one pass to the next (cyc = passes, fractional)."""
+        j = int(math.floor(cyc))
+        a, b = self._lean_step(base, j), self._lean_step(base, j + 1)
+        return a + (b - a) * self._ease(cyc - j)
+
     def _spin_lean(self, spec, key, lap):
         lo, hi = spec["lean"]
         mode = spec.get("mode", "fixed")
@@ -6347,7 +6372,7 @@ class HeadMotion:
             return hi - (hi - lo) * (lap % 4) / 3.0
         if mode == "vary":
             return self._rng(self.scene, key, lap).uniform(lo, hi)
-        return hi
+        return hi + self._lean_step(hi, lap)      # changes in the dark snap back
 
     def _min_cycle_s(self, spec):
         """The shortest a cycle of `spec` may take so its lit beam never travels faster than
@@ -6393,7 +6418,8 @@ class HeadMotion:
             u = (self.phase - lag) % 1.0
             f = self._ease(1.0 - abs(2.0 * u - 1.0))
             pan = sign * (-R + 2.0 * R * f)
-            tilt = spec["lean"] + spec.get("nod", 0) * math.sin(4.0 * math.pi * u)
+            tilt = (spec["lean"] + self._lean_drift(spec["lean"], self.phase - lag)
+                    + spec.get("nod", 0) * math.sin(4.0 * math.pi * u))
             if spec.get("steady"):
                 return pan, tilt, 1.0, 0, u
             e = (1.0 - self.engine._beat_frac(beat_s)) ** 2
@@ -6455,6 +6481,7 @@ class HeadMotion:
             pan = spec["az"] + spec["pan"] * math.sin(w)
             ratio = spec.get("ratio", 1)     # 1: a circle; 2: a figure-8 (never both ends at once)
             tilt = spec["lean"] + spec["nod"] * (math.cos(w) if ratio == 1 else math.sin(ratio * w))
+            tilt += self._lean_drift(spec["lean"], self.phase - lag)
             return pan * sign, tilt, 1.0
         if block == "swing":            # Rainbow: a pendulum arc in one upright plane
             w = 2.0 * math.pi * (self.phase - lag)
