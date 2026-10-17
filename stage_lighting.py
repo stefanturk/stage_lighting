@@ -6433,6 +6433,10 @@ class HeadMotion:
     # never line), back up and repeat ... always start with fast", 2026-10-17). By eye: 26 is
     # the slowest that still moves (22 stops), ~50 already looks like 255.
     AMKI_SPIN = (26, 50)
+    # Its UV LEDs: full in the dark scenes (Auto's DARK group: Ocean, Sparkle, Chase, Aurora)
+    # plus these, off elsewhere ("UV on max because its pretty dark ... Add UV to Chase and
+    # Ocean and Aurora too, everything in the dark scenes", 2026-10-17).
+    AMKI_UV_EXTRA = ("stars",)
 
     def _amki_breath(self, u):
         """0..1 one of the AMKI's red/red/green lasers at `u` (0..1) through its cycle: out for
@@ -6470,8 +6474,10 @@ class HeadMotion:
         c = 0.5 + 0.5 * math.cos(2.0 * math.pi * (now - self._amki_t0) / self.RING_BREATHE_S)
         motor = int(round(slow + (fast - slow) * c))
 
+        uv = 255 if (name in SceneEngine.SCENE_GROUPS["DARK"] or name in self.AMKI_UV_EXTRA) else 0
+
         dmx.set_amki(red_l=out(red_l), red_r=out(red_r), green=out(green), blue=out(blue),
-                     motor=motor)
+                     motor=motor, uv=uv)
 
     def _laser(self, pattern, name, start, side, now):
         """Is head `start` (on side +1/-1) lasering right now under `pattern`?"""
