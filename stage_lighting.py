@@ -5762,7 +5762,10 @@ class HeadMotion:
     MAX_PAN_DEG = 220.0         # inside the 450 degree travel either side of home
     # speed knob -> how many times faster than the HEAD_MOVES row's own `beats`, per family.
     # Raised 2026-10-13 ("move faster ... just slowing down and speeding up").
-    PACE = {"calm": [0.5, 0.8, 1.2, 1.6],
+    # 2026-10-18: calm Ultra 1.6 -> 2.4 ("look for other scenes that may use an ultra speed that
+    # is still pretty slow"): Ocean, Stars, Mirror and the other calm rows were barely faster
+    # at Ultra than at Fast.
+    PACE = {"calm": [0.5, 0.8, 1.2, 2.4],
             "crazy": [0.6, 1.0, 1.5, 2.2],
             "hold": [0.6, 1.0, 2.0, 4.0]}
     # Orbits and drifts speed up and slow down by +/-surge over SURGE_BEATS, so a loop never
@@ -5817,8 +5820,10 @@ class HeadMotion:
         # Disco: straight up, swinging all the way left then all the way right, fast ("lights
         # straight up but spinning left and then right all the way, pretty fast", 2026-10-14);
         # `fast` lifts the lit speed cap. Then 4x slower and a steady beam ("Disco heads can
-        # spin 4x slower and not flash", 2026-10-14); `steady` skips the hit pulse.
-        "disco": dict(block="spin", kind="pendulum", team="mirror", beats=24, pan=MAX_PAN_DEG,
+        # spin 4x slower and not flash", 2026-10-14); `steady` skips the hit pulse. 2026-10-18:
+        # twice as fast again, beats 24 -> 12 ("Speed of swivels on Disco is too slow"; Ultra
+        # ~2.7 s there and back at 120 BPM).
+        "disco": dict(block="spin", kind="pendulum", team="mirror", beats=12, pan=MAX_PAN_DEG,
                       lean=0, nod=0, fast=True, steady=True),
         # Hold: the fast ones at the top speed
         # Stage: every head on the one spot mid-stage, a little behind the speakers, white.
@@ -5908,6 +5913,10 @@ class HeadMotion:
     # The fastest a lit beam is asked to travel ("We dont want super fast movement with light
     # on"); a scene whose move would go faster at this tempo and speed is slowed to it.
     LIT_MAX_DEG_S = 180.0
+    # ...raised at the top two speeds (2026-10-18), so Ultra is not held back to Fast's pace by
+    # the cap: Chase 6.3 -> ~4.6 s a cycle at Ultra, Siren 5.8 -> ~3.2, Lightsabers 5.1 -> ~4.0.
+    # What the motor really follows is a GUESS (as Lightsabers' 260 is).
+    LIT_MAX_SPEED_MULT = (1.0, 1.0, 1.3, 1.8)       # Slow, Normal, Fast, Ultra
     SWAY_RATE = (0.75, 1.25)    # sway: each head's own speed, x the scene's (so they drift apart)
     DRIFT_CIRCLE = (12.0, 6.0)  # drift: the little circle (pan, tilt degrees) it rides on
     STROKE_PAN = 35.0           # ...half its width
@@ -6793,7 +6802,8 @@ class HeadMotion:
         """The shortest a cycle of `spec` may take so its lit beam never travels faster than
         LIT_MAX_DEG_S (the peak speed of each block, worked out from its shape), and so a
         dark move still gets its fade, move and wait."""
-        v = float(spec.get("lit_max", self.LIT_MAX_DEG_S))
+        speed = max(0, min(3, getattr(self.engine, "scene_speeds", {}).get(self.scene, 1)))
+        v = float(spec.get("lit_max", self.LIT_MAX_DEG_S)) * self.LIT_MAX_SPEED_MULT[speed]
         block = spec["block"]
         if spec.get("fast"):            # Disco: straight up, so a fast swing is the look
             return 0.0
