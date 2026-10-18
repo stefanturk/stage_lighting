@@ -17170,6 +17170,12 @@ class SceneEngine:
         Keyed off the BULB brightness window: location scenes (front/back/left/right/center) are
         a bulb concept and LOCATION_REST_MIN was tuned against BRI_REF_MIN's bulb curve, from
         back when there was only one shared bri_min — simplification, not re-verified per-type."""
+        if self.current in self.LOCATION_SCENES:
+            # Stage / Audience / Background (2026-10-18): the lights outside the zone go fully
+            # off, the same as the Off button ("Right now they seem to be at zero brightness but
+            # not off"). (0, 0, 0) makes the callers write on=False: bulbs near-black, strips
+            # and pars true black. Everywhere keeps the dim floor.
+            return 0, 0, 0
         level = self.LOCATION_REST_MIN * frac
         r, g, b = self.live_color
         return int(r * level), int(g * level), int(b * level)
