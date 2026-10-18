@@ -8685,7 +8685,7 @@ def _light_nickname(ip):
     if ip and is_dmx(ip):       # wired: fixed names, not renamable (user, 2026-10-16)
         d = dmx_output()
         if d.amki_start and dmx_start(ip) == d.amki_start:
-            return "DMX Laser"
+            return "DMX Background"
         return "DMX Swivel" if d.is_head(dmx_start(ip)) else "DMX Fixed"
     else:
         sku = _last_scan_devices.get(ip) if ip else None
@@ -28242,6 +28242,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # ...of which moving heads, so the readout can name them apart
                         "found_heads": (len(dmx_output().head_starts)
                                         if dmx_output().enabled else 0),
+                        # ...and the DMX Background (the AMKI laser), listed on its own
+                        "found_amki": (1 if dmx_output().enabled and dmx_output().amki_start
+                                       else 0),
                         # Cells the found devices need (per-segment strips count each segment).
                         # The grid panel's minimum/default/auto-disable math runs on THIS.
                         "cells_needed": engine._mapping_cells_needed(),
