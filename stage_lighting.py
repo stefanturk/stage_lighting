@@ -5835,7 +5835,7 @@ class HeadMotion:
         # though it's a Hold scene.
         "hollywood": dict(block="drift", team="mirror", beats=8, pan=(0, 150), lean=(30, 20),
                           pace="calm"),
-        # Dynamic
+        # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
         # how off does", 2026-10-14).
@@ -11918,9 +11918,9 @@ class SceneEngine:
     # changes nobody could see = "phantom" changes.) Lists mirror the UI's SCENE_GROUPS
     # and the non-noDrift swatch PRESETS — keep in sync with ui/index.html.
     # Energy-level groupings for the 16-bar confidence state machine (see _auto_choose_group /
-    # _auto_loop): DARK/NORMAL/CRAZY are picked from based on how confidently the PLL has been
+    # _auto_loop): DARK/STANDARD/CRAZY are picked from based on how confidently the PLL has been
     # tracking a beat over the last 16 bars, not by blind rotation. AUTO_SCENES is the flat union,
-    # kept for code that just needs "any auto-eligible scene" (SONG_START's NORMAL pick below is
+    # kept for code that just needs "any auto-eligible scene" (SONG_START's STANDARD pick below is
     # the only place group matters).
     # Membership regrouped 2026-09-19 at the owner's request (rows were Chill/Solid/Crazy, grouped
     # by how busy a scene looks; they are now grouped by how DARK it leaves the stage). The
@@ -11931,18 +11931,20 @@ class SceneEngine:
     # hil/test_auto_rotation.py cross-checks the two files, so drift fails a test rather than
     # rendering an empty Favorites grid on stage.
     SCENE_GROUPS = {
-        "DARK": ["ocean", "sparkle", "chase", "aurora"],
-        "NORMAL": ["fireworks", "subdivide", "mirror", "rainbow"],
+        # Stars moved here from Hold 2026-10-17 ("Stars doesnt need to be hold, should be dark").
+        "DARK": ["ocean", "sparkle", "chase", "aurora", "stars"],
+        "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow"],
         "CRAZY": ["split", "checkers", "heartbeat", "disco"],
     }
-    AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["NORMAL"] + SCENE_GROUPS["CRAZY"]
+    AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"] + SCENE_GROUPS["CRAZY"]
     # The Hold row (2026-10-12, replaced Location; sits below Crazy): made-to-hold scenes, in
     # board order. NEVER auto-picked -- deliberately not in SCENE_GROUPS, which
     # _auto_choose_group draws from. With no saved favorites the first FAVORITE_ROW_MAX show.
-    # Strobe went back to the fixed Dynamic row. KEEP IN SYNC with the Hold section of SCENES in
+    # Strobe came here from the fixed row 2026-10-17 ("Need to move strobe to the hold
+    # category"), and Stars went to Dark. KEEP IN SYNC with the Hold section of SCENES in
     # ui/index.html.
     HOLD_SCENES = ["stage", "everywhereallatonce", "lightsabers", "wave",
-                   "audience", "background", "siren", "stars", "hollywood"]
+                   "audience", "background", "siren", "hollywood", "strobe"]
     # Favorites decide what the board SHOWS (and, for SCENE_GROUPS rows, what Auto Scene may
     # pick). A row shows at most this many, so favoriting a 5th is refused.
     FAVORITE_ROW_MAX = 4
@@ -12235,10 +12237,10 @@ class SceneEngine:
     # almost all the time, so DARK had effectively stopped firing. Shifted the whole scheme up:
     # DARK now needs genuinely uncertain tracking (<0.70) to fire, and CRAZY only becomes
     # reachable once tracking is quite confident (>=0.85 first-decision-guaranteed; 0.70-0.85 is
-    # a coin flip between NORMAL/CRAZY, giving CRAZY a real chance starting right at ~70%).
+    # a coin flip between STANDARD/CRAZY, giving CRAZY a real chance starting right at ~70%).
     AUTO_CONF_DARK_MAX = 0.70   # window average below this -> DARK
-    AUTO_CONF_NORMAL_MAX = 0.85  # below this -> NORMAL; at/above -> CRAZY (first decision after a
-                                 # song start) or random(NORMAL, CRAZY) (every decision after that)
+    AUTO_CONF_NORMAL_MAX = 0.85  # below this -> STANDARD; at/above -> CRAZY (first decision after a
+                                 # song start) or random(STANDARD, CRAZY) (every decision after that)
     # How long a gap after the last tap means "that was the final tap of the sequence" (see
     # note_tap_tempo_tap). Well under TapTempo.RESET_AFTER (4.0s, which starts a whole new tap
     # window) — this only needs to outlast the operator's own tapping rhythm, not their patience.
@@ -12542,10 +12544,10 @@ class SceneEngine:
         self._auto_window_conf_n = 0
         # True from a song start (SONG_START, Auto-Dim resume) or an Auto Scene enable until the
         # FIRST window-boundary decision fires; only changes which branch a high-confidence
-        # average takes (CRAZY outright vs random(NORMAL, CRAZY) on every decision after). See
+        # average takes (CRAZY outright vs random(STANDARD, CRAZY) on every decision after). See
         # _auto_choose_group.
         self._auto_first_decision = True
-        # Last group a window boundary actually decided on ("DARK"/"NORMAL"/"CRAZY"), None before
+        # Last group a window boundary actually decided on ("DARK"/"STANDARD"/"CRAZY"), None before
         # the first decision. Published in /state (see _auto_state_readout) so the UI can show
         # what Auto Scene is doing, not just that it's on.
         self._auto_current_group = None
@@ -12561,7 +12563,10 @@ class SceneEngine:
         # pick — every other AUTO_SCENES member stays manually selectable, just excluded from the
         # random rotation. Defaults to everything favorited so a fresh install behaves exactly like
         # today until the operator un-favorites something. See _set_favorite/_auto_pick_scene.
-        self.favorite_scenes = set(load_settings().get("favorite_scenes", list(self.AUTO_SCENES)))
+        # (Each row's first FAVORITE_ROW_MAX: rows hold 5 since 2026-10-17 and the board shows 4.)
+        self.favorite_scenes = set(load_settings().get(
+            "favorite_scenes", [n for names in self.SCENE_GROUPS.values()
+                                for n in names[:self.FAVORITE_ROW_MAX]]))
         # Safety net for a SCENE_GROUPS reshuffle (2026-09-19 moved every scene to a different
         # row). favorite_scenes is a flat set of scene NAMES, so it survives a regrouping intact
         # -- but a row can come out of it with zero favorites, and that row then silently never
@@ -12570,10 +12575,14 @@ class SceneEngine:
         # Re-favorite a row we find empty rather than leaving it dead.
         for _names in self.SCENE_GROUPS.values():
             if not any(_s in self.favorite_scenes for _s in _names):
-                self.favorite_scenes.update(_names)
+                self.favorite_scenes.update(_names[:self.FAVORITE_ROW_MAX])
         # Hold favorites live under their own key: favorite_scenes predates the Hold row, so a
         # missing key must mean "never chosen" (show the first 4), not "none".
         _hold = load_settings().get("favorite_hold")
+        # Stars left the Hold row for Dark (2026-10-17) and Strobe joined it: a saved Hold pick
+        # of Stars becomes Strobe, so the row keeps the same number of buttons.
+        if _hold is not None and "stars" in _hold and "strobe" not in _hold:
+            _hold = [("strobe" if s == "stars" else s) for s in _hold]
         self.favorite_hold = set(s for s in (_hold if _hold is not None
                                              else self.HOLD_SCENES[:self.FAVORITE_ROW_MAX])
                                  if s in self.HOLD_SCENES)
@@ -17896,13 +17905,13 @@ class SceneEngine:
                 return
             # Every resume — a brief dip or a long pause — is a potential change point in the
             # song (a breakdown lifting, a drop landing): pick a NEW scene, and reset to the
-            # middle (NORMAL) energy tier rather than staying wherever the window average left
+            # middle (STANDARD) energy tier rather than staying wherever the window average left
             # off — explicit user call 2026-08-25: any length of silence defaults back to
             # normal, not just the momentum from before the gap — and restart the 16-bar
             # confidence window fresh from here.
             if self.auto_on:
                 self._auto_pick_color()
-            group = "NORMAL"
+            group = "STANDARD"
             pool = self._favorite_pool(group)
             candidates = [s for s in pool if s != restore] or pool
             bi = self._beat_index(max(0.05, self.tap.beat_seconds))
@@ -18541,12 +18550,12 @@ class SceneEngine:
             elif self._auto_silent_active and loud_since is not None \
                     and now - loud_since >= AUDIO_DIM_EXIT_S:
                 self._auto_silent_active = False
-                # Any length of silence -> the next pick defaults back to the middle (NORMAL)
+                # Any length of silence -> the next pick defaults back to the middle (STANDARD)
                 # energy tier rather than resuming wherever the window average left off. When
                 # Auto Dim is managing this same edge, _exit_pulse_fallback(resumed=True) above
                 # already did this and picked the actual scene; this just makes the same reset
                 # happen unconditionally, including with Auto Dim off (where nothing else does).
-                self._auto_current_group = "NORMAL"
+                self._auto_current_group = "STANDARD"
                 self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
                 self._auto_window_conf_sum = 0.0
                 self._auto_window_conf_n = 0
@@ -19644,18 +19653,18 @@ class SceneEngine:
     def _auto_choose_group(self):
         """Which scene GROUP the just-finished 16-bar window earns, per the auto-scene state
         machine spec: a low average confidence (PLL mostly unlocked) means DARK, a middling
-        one means NORMAL, and a confidently-tracked window means CRAZY on the very first
-        decision after a song start — but only a coin flip between NORMAL and CRAZY on every
+        one means STANDARD, and a confidently-tracked window means CRAZY on the very first
+        decision after a song start — but only a coin flip between STANDARD and CRAZY on every
         decision after that, so a confident song doesn't get stuck rotating CRAZY forever."""
         n = self._auto_window_conf_n
         avg = (self._auto_window_conf_sum / n) if n else 0.0
         if avg < self.AUTO_CONF_DARK_MAX:
             return "DARK"
         if avg < self.AUTO_CONF_NORMAL_MAX:
-            return "NORMAL"
+            return "STANDARD"
         if self._auto_first_decision:
             return "CRAZY"
-        return random.choice(("NORMAL", "CRAZY"))
+        return random.choice(("STANDARD", "CRAZY"))
 
     def _auto_state_readout(self):
         """Compact snapshot of the 16-bar state machine for the UI's readout under Auto Tap's
@@ -19671,8 +19680,8 @@ class SceneEngine:
         works with Auto Dim switched off — reported live 2026-08-25: with Auto Dim off, this kept
         showing a stale "DARK n/16" through a genuinely quiet room instead of SILENCE. There is
         deliberately no separate "NEW SONG" state here — coming back from any length of silence
-        forces the group to NORMAL (see _exit_pulse_fallback and _beat_pulse_loop) exactly like a
-        real NORMAL decision would, and behaves identically from here on (same scene pool, same
+        forces the group to STANDARD (see _exit_pulse_fallback and _beat_pulse_loop) exactly like a
+        real STANDARD decision would, and behaves identically from here on (same scene pool, same
         _auto_first_decision-gated CRAZY-outright rule in _auto_choose_group); the only thing a
         resume does differently is already done by the time this reads _auto_current_group, so
         there's nothing distinct left to show the operator."""
@@ -19695,12 +19704,12 @@ class SceneEngine:
             # Preview which tier the average is currently sitting in rather than showing nothing —
             # but CRAZY is a random bonus _auto_choose_group only grants at the actual boundary
             # (first-decision-outright, or a coin flip after that), so a live preview would flicker
-            # between NORMAL and CRAZY every poll if it called that logic early. Collapse the top
-            # tier to NORMAL here — CRAZY only ever appears once really earned at the boundary.
+            # between STANDARD and CRAZY every poll if it called that logic early. Collapse the top
+            # tier to STANDARD here — CRAZY only ever appears once really earned at the boundary.
             # On a hand-tapped tempo there are no tiers at all — the pick is random across
             # every favourited scene — so previewing one would be a lie. Say so instead.
             group = ("RANDOM" if self.tempo_source != "audio"
-                     else ("DARK" if avg < self.AUTO_CONF_DARK_MAX else "NORMAL"))
+                     else ("DARK" if avg < self.AUTO_CONF_DARK_MAX else "STANDARD"))
         return {
             "auto_group": group,
             "auto_window_bar": bar,
@@ -19794,7 +19803,7 @@ class SceneEngine:
                     # treated as a potential change point), but this usage was missed, left
                     # referencing a deleted constant — NameError on every tick Auto Dim was
                     # parked, since 2026-08-23, silently skipping this push (caught by the loop's
-                    # blanket try/except) and letting the exact "stuck on NORMAL forever" class of
+                    # blanket try/except) and letting the exact "stuck on STANDARD forever" class of
                     # bug that commit fixed creep back in for the Auto-Dim-parked case specifically.
                     #
                     # A MANUAL HOLD (Off / All) stands the whole cycler down the same way, and for
@@ -20670,7 +20679,7 @@ class SceneEngine:
         cr, cg, cb = self.COOL_WHITE_RGB
         return (round(wr + (cr - wr) * t), round(wg + (cg - wg) * t), round(wb + (cb - wb) * t))
 
-    FRONT_WHITE_SCENES = frozenset(SCENE_GROUPS["DARK"] + SCENE_GROUPS["NORMAL"]
+    FRONT_WHITE_SCENES = frozenset(SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"]
                                    + SCENE_GROUPS["CRAZY"])
     FRONT_WHITE_REFRESH_S = 1.0         # how stale the Stage Front set may be (map edits)
 

@@ -1166,9 +1166,9 @@
       display: grid;
       grid-template-columns: repeat(4, 90px);
       /* One (header, buttons) pair per section, and SCENES in the script below declares five of
-         them — Dark, Normal, Crazy, Hold, Dynamic. The list used to name four pairs
+         them — Dark, Standard, Crazy, Hold, Normal. The list used to name four pairs
          and stop, so when a fifth section was added the last two tracks fell through to implicit
-         auto-sizing and the Dynamic row (All/Strobe/Pulse/Off) shrank to fit its content while
+         auto-sizing and the fixed row (All/Strobe/Pulse/Off) shrank to fit its content while
          every row above it stayed 72px. repeat() ties the count to the sections; grid-auto-rows
          is the backstop so the NEXT section added is merely wrong-by-default rather than short.
          Buttons are deliberately RECTANGLES (90 wide x 72 tall, 80% of the old square) —
@@ -1184,8 +1184,8 @@
       border-color: #8a7a3a;
       color: #e0c866;
     }
-    /* Same grid look as .scenes, just four section-pairs (Dark/Normal/Crazy/Hold) instead of five —
-       the fixed Dynamic row has nothing to favorite. The columns are a
+    /* Same grid look as .scenes, just four section-pairs (Dark/Standard/Crazy/Hold) instead of five —
+       the fixed Normal row has nothing to favorite. The columns are a
        fixed 4 x 90px inherited from .scenes, so inside the Favorites window (which is a centred
        card, not a column) it has to be centred explicitly or it hugs the left edge. */
     /* The Favorites window shows each row's WHOLE pool, so a row can wrap past 4 (Hold has 8):
@@ -3139,7 +3139,9 @@
     { id: 'sparkle',   cls: 's-sparkle',  label: 'Sparkle',    icon: '✦' },
     { id: 'chase',     cls: 's-chase',    label: 'Chase',      icon: '⟳' },
     { id: 'aurora',    cls: 's-aurora',   label: 'Aurora',     icon: '🌌' },
-    { section: 'Normal' },
+    { id: 'stars',     cls: 's-stars',    label: 'Stars',      icon: '✨' },
+    // Standard was "Normal" until 2026-10-17; that name went to the fixed row below.
+    { section: 'Standard' },
     { id: 'fireworks', cls: 's-explode',  label: 'Fireworks',  icon: '💥' },
     { id: 'subdivide', cls: 's-subdivide',label: 'Subdivide',  icon: '▦' },
     { id: 'mirror',    cls: 's-mirror',   label: 'Mirror',     icon: '⇋' },
@@ -3161,11 +3163,11 @@
     { id: 'audience',  cls: 's-audience', label: 'Audience',   icon: '👥' },
     { id: 'background', cls: 's-background', label: 'Background', icon: '🌄' },
     { id: 'siren',     cls: 's-siren',    label: 'Siren',      icon: '🚨' },
-    { id: 'stars',     cls: 's-stars',    label: 'Stars',      icon: '✨' },
     { id: 'hollywood', cls: 's-hollywood', label: 'Hollywood', icon: '🎬' },
-    { section: 'Dynamic' },
-    { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
     { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
+    // The fixed row, never favorited (was "Dynamic" until 2026-10-17).
+    { section: 'Normal' },
+    { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
     { id: 'pulse',     cls: 's-pulse',    label: 'Dim',        icon: '◉' },
     { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
   ];
@@ -3774,9 +3776,9 @@
   }
 
   // Rows whose buttons are a POOL that Favorites trims to what's in use (2026-10-12). Every
-  // other section (Dynamic) is fixed and always shows everything. A row never shows more than
+  // other section (Normal) is fixed and always shows everything. A row never shows more than
   // ROW_SLOTS; empty slots are padded with invisible placeholders so the board stays 5 x 4.
-  const FAV_SECTIONS = ['Dark', 'Normal', 'Crazy', 'Hold'];
+  const FAV_SECTIONS = ['Dark', 'Standard', 'Crazy', 'Hold'];
   const ROW_SLOTS = 4;
   // The id a SCENES entry is favorited by: a pair uses its `fav`, a single button its own id.
   const _favKey = s => s.fav || s.id;

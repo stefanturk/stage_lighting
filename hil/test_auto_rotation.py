@@ -125,7 +125,7 @@ def main():
     pool = e._favorite_pool(None)
     check("the pool is the union of every group", sorted(pool) == sorted(sl.SceneEngine.AUTO_SCENES),
           "%d scenes" % len(pool))
-    for g in ("DARK", "NORMAL", "CRAZY"):
+    for g in ("DARK", "STANDARD", "CRAZY"):
         check("...it includes the %s row" % g,
               all(s in pool for s in sl.SceneEngine.SCENE_GROUPS[g]))
     # The old behaviour, pinned as the thing that must NOT come back: an absent signal scores
@@ -184,7 +184,7 @@ def main():
           "%s" % e._auto_state_readout())
     e = _Eng(tempo_source="audio")
     check("Auto Tap still previews a real tier",
-          e._auto_state_readout()["auto_group"] in ("DARK", "NORMAL"),
+          e._auto_state_readout()["auto_group"] in ("DARK", "STANDARD"),
           "%s" % e._auto_state_readout())
 
     print("no confidence is sampled when there is no audio to sample")
