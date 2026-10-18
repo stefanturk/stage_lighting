@@ -6068,6 +6068,14 @@ class HeadMotion:
     # spotlight).
     HAND_IN_S = 0.6
     HAND_OUT_S = 1.5
+    # Holding the LASER button: the swivels keep dancing, but every lean away from straight up
+    # is scaled by LASER_LIFT, so the whole move rides higher -- the shape squeezed upward, not
+    # cut off at a line ("the swivels aim up more and continue their animation otherwise,
+    # ideally in a "continuous" way, not just cutting off ability to go low", 2026-10-18).
+    # Eases in over LASER_LIFT_IN_S and back over LASER_LIFT_OUT_S. 0.5 is a GUESS.
+    LASER_LIFT = 0.5
+    LASER_LIFT_IN_S = 0.5
+    LASER_LIFT_OUT_S = 1.0
     # Holding the playing scene (the tap chase): both heads swing big, fast, mirrored loops whose
     # beams cross in an X, one loop every FRENZY_BEATS, lasers left/right on every beat.
     FRENZY_BEATS = 2.0
@@ -6111,6 +6119,7 @@ class HeadMotion:
         self._recolor = {}           # head start -> (last scene colour, monotonic time it flipped)
         self._laser_t = {}           # head start -> monotonic time its laser last came on
         self._hand_w = {}            # head start -> 0..1 how far into "held on the map" (up)
+        self._lift_w = 0.0           # 0..1 how far into the LASER button's lift (LASER_LIFT)
         self._frenzy_w = 0.0         # 0..1 how far into the tap-chase frenzy
         self._frenzy_ph = 0.0
         self._warned = False        # logged a failed tick once already
@@ -7051,6 +7060,9 @@ class HeadMotion:
         for s in sides:
             self._hand_w[s] = self._approach(self._hand_w.get(s, 0.0), s in hand, dt,
                                              self.HAND_IN_S, self.HAND_OUT_S)
+        self._lift_w = self._approach(self._lift_w, self.laser_held, dt,
+                                      self.LASER_LIFT_IN_S, self.LASER_LIFT_OUT_S)
+        lift = 1.0 - (1.0 - self.LASER_LIFT) * self._ease(self._lift_w)
         role = self.HEAD_ROLE.get(name, "light")
         if self.held is not None and (self.held[0] != name
                                       or now - self.held[1] > self.HELD_MAX_S):
@@ -7173,6 +7185,8 @@ class HeadMotion:
             if ovr:
                 want = 1.0 if not snap or self._disco_show else 0.0
                 self._ov_now.add(start)
+            if lift < 1.0 and not ovr and hw <= 0.0:
+                tilt *= lift                # the LASER button: the same move, higher
             if self.pose_try is not None:       # pose audition: every head, scene frame
                 pan, tilt = self.pose_try[0] + self._aim, self.pose_try[1]
                 want = 1.0
