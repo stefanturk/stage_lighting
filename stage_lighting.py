@@ -12401,6 +12401,16 @@ class SceneEngine:
     # Checkers builds its from its own entry schedule at its next flip, Split carries the colour
     # on its moving front, and the location scenes/All wash via _repaint_or_sweep.
     GATE_WASH_SCENES = frozenset({"ocean", "mirror", "subdivide"})
+    # Every OTHER scene washes a colour press across the stage too (2026-10-18, "Tapping a new
+    # color seems to wait and then suddenly change the color everywhere. I want it to rollout as
+    # the scene rolls out"): in its entry order, by turning each not-yet-reached pixel's hue back
+    # to the old colour in _set_slot (_wash_remap). These carry a press themselves (a gate wash,
+    # their own schedule, a moving front, their own blast colour) or paint around _set_slot
+    # (Pulse writes its bulbs with _set_light and fades its strips on its own thread).
+    OWN_COLOR_WASH = frozenset({"ocean", "mirror", "subdivide", "checkers", "split", "stage",
+                                "audience", "background", "all", "everywhereallatonce",
+                                "fireworks", "pulse", "off"})
+    REMAP_FADE_BLEND_S = 0.6    # per-light blend for FADE_COLOR_SCENES (they used to melt over 2s)
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
     # Chase/Sparkle-only entry blend (2026-09): both scenes skip the generic ~2s
     # STRIP_ENTRY_FADE_S rollout (see _set_scene_locked) — a separate STRIP-only mechanism (never
@@ -13252,6 +13262,16 @@ class SceneEngine:
         if flow and self.current in self.GATE_WASH_SCENES and self._n_slots() > 1:
             gate = self._build_entry_gate(self.SCENE_ENTRY[self.current])
             self._start_color_wash(gate["reveal"], gate["until"], self._prev_live)
+        elif (flow and self.current not in self.OWN_COLOR_WASH and self._n_slots() > 1
+              and self._entry_gate is None and time.monotonic() >= self._outgoing_deadline):
+            # Not while the scene is still rolling in: Auto picks a scene and then a colour, so
+            # the colour often lands mid-entry, and the entry already carries it.
+            gate = self._build_entry_gate(self.SCENE_ENTRY.get(self.current, "bloom"),
+                                          all_slots=True)
+            blend = (self.REMAP_FADE_BLEND_S if self.current in self.FADE_COLOR_SCENES
+                     else self.BLEND_S)
+            self._start_color_wash(gate["reveal"], gate["until"], self._prev_live,
+                                   remap=True, to=self.live_color, blend=blend)
 
     def _color_fade_s(self):
         """How long a colour press takes to melt in for the running scene: COLOR_FADE_S (~2s)
@@ -13260,14 +13280,19 @@ class SceneEngine:
             return self.COLOR_FADE_S
         return self.COLOR_REAPPLY_FADE_S
 
-    def _start_color_wash(self, reveal, until, frm):
+    def _start_color_wash(self, reveal, until, frm, remap=False, to=None, blend=None):
         """Begin a colour wash: `reveal` maps slot -> monotonic time it turns to the new colour
         (blending over BLEND_S); slots not in it change at once. `frm` is the colour it leaves.
         Drift holds still until it has finished (see _rollout_until)."""
         frm = tuple(int(c) for c in frm[:3])
-        self._color_wash = {"reveal": reveal, "until": until, "from": frm,
-                            "from_hsv": colorsys.rgb_to_hsv(*(c / 255.0 for c in frm))}
-        self._rollout_until = max(self._rollout_until, until + self.BLEND_S)
+        blend = self.BLEND_S if blend is None else float(blend)
+        w = {"reveal": reveal, "until": until, "from": frm, "blend": blend,
+             "from_hsv": colorsys.rgb_to_hsv(*(c / 255.0 for c in frm))}
+        if remap:
+            w["remap"] = True
+            w["to_hsv"] = colorsys.rgb_to_hsv(*(c / 255.0 for c in to[:3]))
+        self._color_wash = w
+        self._rollout_until = max(self._rollout_until, until + blend)
 
     def _wash_frac(self, slot, now=None):
         """How far `slot` is into the running colour wash: 0 = still the old colour, 1 = the new
@@ -13276,13 +13301,14 @@ class SceneEngine:
         if w is None:
             return 1.0
         now = time.monotonic() if now is None else now
-        if now >= w["until"] + self.BLEND_S:
+        blend = w.get("blend", self.BLEND_S)
+        if now >= w["until"] + blend:
             self._color_wash = None
             return 1.0
         t = w["reveal"].get(slot)
         if t is None:
             return 1.0
-        e = (now - t) / self.BLEND_S
+        e = (now - t) / blend
         return 0.0 if e <= 0.0 else (1.0 if e >= 1.0 else e)
 
     def _wash_hsv(self, slot, h, s, v):
@@ -13308,6 +13334,35 @@ class SceneEngine:
         if f <= 0.0:
             return old
         return tuple(int(o + (n - o) * f) for o, n in zip(old[:3], new[:3]))
+
+    def _wash_remap(self, slot, r, g, b):
+        """The generic wash (OWN_COLOR_WASH): until the wash reaches `slot`, show the frame the
+        scene WOULD have drawn in the old colour -- its hue turned back by (old - new), its
+        saturation rescaled -- blending into the real frame over the wash's blend. Works because
+        nearly every scene's colour maths only turns and scales the live colour's hue. A press to
+        White has no hue to turn back from, so those pixels hold the old colour itself."""
+        w = self._color_wash
+        if w is None or not w.get("remap"):
+            return r, g, b
+        f = self._wash_frac(slot)
+        if f >= 1.0 or not (r or g or b):
+            return r, g, b
+        h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+        oh, os_, _ = w["from_hsv"]
+        nh, ns, _ = w["to_hsv"]
+        k = 1.0 - f                 # 1 = all old
+        if ns > 0.05:
+            # Turned in the warm wheel's own units: the scenes step hues with hue_add, i.e.
+            # warm_hue(cold_u(h) + d), so turning back there lands exactly on the hue the old
+            # colour would have given (a plain-wheel turn missed by up to half on Rainbow).
+            du = ((cold_u(oh) - cold_u(nh) + 0.5) % 1.0) - 0.5
+            hk = warm_hue(cold_u(h) + du * k)
+            s0 = min(1.0, s * os_ / ns)
+        else:                       # a press to White: no hue to turn back from
+            dh = ((oh - h + 0.5) % 1.0) - 0.5
+            hk, s0 = (h + dh * k) % 1.0, os_
+        fr, fg, fb = colorsys.hsv_to_rgb(hk, s + (s0 - s) * k, v)
+        return int(fr * 255), int(fg * 255), int(fb * 255)
 
     def _live_color_eased(self):
         """live_color, eased from the color that was showing at the moment of the last color
@@ -13646,14 +13701,17 @@ class SceneEngine:
             return list(range(len(self._slots)))
         return [i for i, (dev, seg) in enumerate(self._slots) if seg == 0]
 
-    def _build_entry_gate(self, kind):
+    def _build_entry_gate(self, kind, all_slots=False):
         """Build the reveal gate for a SCENE_ENTRY kind: every GATEABLE render slot (see
         _gateable_slots) gets a reveal time, and _set_slot silently drops writes to a slot before
         its time — so the previous displayed state (bulb color / strip wire) persists there until
         the new scene "reaches" it. Timing rides _cascade_plan, so the reveal paces exactly like
         the location cascades (beat-synced, √count-budgeted). Returns {'reveal': {slot: t_mono},
         'until': t_mono}."""
-        order = self._gateable_slots()
+        # all_slots: a colour wash takes every slot, strips too, whether or not the scene gates
+        # its strips on entry (Heartbeat's change at once otherwise).
+        order = (list(range(len(self._slots))) if (all_slots and self._slots)
+                 else self._gateable_slots())
         n = len(order)
         strips = {}         # dev -> its continuous-strip segment slots (bloom/converge only)
         if kind == "dissolve":
@@ -16446,6 +16504,9 @@ class SceneEngine:
                         self._entry_gate = None
                 elif not force and g_now < gate["reveal"].get(slot, 0.0):
                     return
+        if (self._color_wash is not None and on and not raw and my_gen == self._gen
+                and self._color_wash.get("remap")):
+            r, g, b = self._wash_remap(slot, r, g, b)
         if my_gen == self._gen and my_gen == self._handoff_gen and not force:
             t0 = self._reveal_claimed_at.get(slot)
             if t0 is None:
@@ -16628,6 +16689,12 @@ class SceneEngine:
         if self._entry_gate is not None:
             self._desc_veto = "entry-gate"
             return False                    # scene-entry reveal is still pacing writes
+        w = self._color_wash
+        if w is not None and time.monotonic() < w["until"] + w.get("blend", self.BLEND_S):
+            # A colour press is washing across: strips paint through _set_slot (and its remap)
+            # until it has passed, as they do during an entry.
+            self._desc_veto = "wash"
+            return False
         if time.monotonic() < self._outgoing_deadline:
             self._desc_veto = "crossfade"
             return False                    # a crossfade has two writers
@@ -21832,6 +21899,12 @@ class SceneEngine:
         prev_t = time.time()
         glide = None   # (from_h, signed delta, t0) while a colour press glides the anchor
         while not self._tls.stop.is_set() and self._is_current():
+            cw = self._color_wash
+            if cw is not None and cw.get("remap"):
+                # The generic wash (_wash_remap) turns each not-yet-reached light back from the
+                # NEW anchor, so the anchor must be the new colour from the very first frame of
+                # it -- waiting for _color_dirty left one frame turned back twice.
+                start_h, glide = colorsys.rgb_to_hsv(*(c / 255 for c in self.live_color))[0], None
             if self._color_dirty:
                 # A color change was otherwise invisible here: start_h was captured once at
                 # scene entry and never re-read, so a swatch press while Rainbow was running had
@@ -21841,6 +21914,10 @@ class SceneEngine:
                 # snapped while the other FADE scenes melt over ~2s).
                 h_to, _, _ = colorsys.rgb_to_hsv(*(c / 255 for c in self.live_color))
                 glide = (start_h, ((h_to - start_h + 0.5) % 1.0) - 0.5, time.monotonic())
+                if self._color_wash is not None and self._color_wash.get("remap"):
+                    # The generic wash (_wash_remap) carries the press light by light from the
+                    # old anchor; gliding as well would turn the hue twice.
+                    start_h, glide = h_to, None
                 self._color_dirty = False
             if glide is not None:
                 g_from, g_delta, g_t0 = glide

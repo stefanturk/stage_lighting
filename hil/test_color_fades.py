@@ -107,27 +107,33 @@ def chase(eng):
           repr(eng._color_fade_s()))
 
 
-def _hue_jump(eng, scene, slot=0):
-    """Biggest frame-to-frame hue step of one slot across a red -> green press."""
+def _hue_jump(eng, scene):
+    """Biggest frame-to-frame hue step of one bulb across a red -> green press."""
     eng.scene_drifts[scene] = 0.0
     eng._update_staged_color(255, 0, 0)
     eng.set_scene(scene, instant=True, reason="test")
     time.sleep(1.5)
     hues = []
-    orig = eng._set_slot
+    # Spied on _set_light (what a bulb is actually sent), not _set_slot's input: since
+    # 2026-10-18 _set_slot turns a not-yet-reached light back to the old colour during a press
+    # (_wash_remap), so its input jumps by design and the light does not.
+    orig = eng._set_light
 
-    def spy(s, r, g, b, on=True, force=False, raw=False):
-        if s == slot and max(r, g, b) > 20:
+    bulb = next(i for i, ip in enumerate(eng.light_map)
+                if ip is not None and i not in eng._strip_indices)
+
+    def spy(dev, r, g, b, *a, **k):
+        if dev == bulb and max(r, g, b) > 20:
             hues.append(colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[0])
-        return orig(s, r, g, b, on=on, force=force, raw=raw)
+        return orig(dev, r, g, b, *a, **k)
 
-    eng._set_slot = spy
+    eng._set_light = spy
     try:
         time.sleep(0.5)
         eng._update_staged_color(0, 255, 0)    # a third of the wheel away
         time.sleep(3.0)
     finally:
-        eng._set_slot = orig
+        eng._set_light = orig
     steps = [min(abs(a - b), 1 - abs(a - b)) for a, b in zip(hues, hues[1:])]
     return max(steps) if steps else 1.0, len(hues)
 
