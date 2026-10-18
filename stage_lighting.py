@@ -5839,6 +5839,8 @@ class HeadMotion:
         # 2026-10-17).
         "hollywood": dict(block="drift", team="alternate", beats=8, pan=(0, 150), lean=(16, 9),
                           pace="calm"),
+        # The row scenes (2026-10-17). Shift: a quick mirrored sway, high.
+        "shift": dict(block="orbit", team="mirror", beats=8, az=0, pan=40, lean=40, nod=10),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -11940,8 +11942,9 @@ class SceneEngine:
     SCENE_GROUPS = {
         # Stars moved here from Hold 2026-10-17 ("Stars doesnt need to be hold, should be dark").
         "DARK": ["ocean", "sparkle", "chase", "aurora", "stars"],
+        # Layers and Shift (2026-10-17): the row scenes, a 5th option each (_row_bands).
         "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow"],
-        "CRAZY": ["split", "checkers", "heartbeat", "disco"],
+        "CRAZY": ["split", "checkers", "heartbeat", "disco", "shift"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"] + SCENE_GROUPS["CRAZY"]
     # The Hold row (2026-10-12, replaced Location; sits below Crazy): made-to-hold scenes, in
@@ -11977,7 +11980,7 @@ class SceneEngine:
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
-        "shift",          # engine-only: no UI button
+        "shift",
     })
     # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
     # park over them: picking one of these is an explicit statement that the rig should stop
@@ -12120,6 +12123,8 @@ class SceneEngine:
         "rainbow":     {"kind": "bloom", "gate_strips": True},
         "aurora":      {"kind": "bloom", "gate_strips": True},
         "heartbeat":   {"kind": "bloom"},
+        # The row scenes (2026-10-17) paint every slot every frame, so the gate is all they need.
+        "shift":       {"kind": "bloom", "gate_strips": True},
         # Front/Back/Left/Right/Center were retired 2026-10-12 for the Hold row. Stage (was
         # Center Front) is the one location scene left.
         "stage":       {"kind": "location", "direction": "converge"},
@@ -24516,125 +24521,68 @@ class SceneEngine:
                     self._set_slot(slot, int(cr * x), int(cg * x), int(cb * x))
             self._tls.stop.wait(self._frame_wait_dt(stride_s))
 
+    # ── Row scenes (2026-10-17): Shift ──────────────────────────────────────
+    # "We need a new scene with more row to row discrepancies, for example front row is one color
+    # and every other row is opposite". They paint whole lights (_hold_units) by map ROW, back to
+    # front, every frame, and enter through the bloom gate (SCENE_ROLLOUT) like Ocean.
+
+    def _row_bands(self, units):
+        """[(unit indices, is the Stage Front row)] for every map row, back to front. On a map
+        without named rows the front-most row stands in for Stage Front (2+ rows), or none."""
+        try:
+            front = set(self._slot_zone(SLOT_STAGE_FRONT)) if self._multi_row() else set()
+        except Exception:
+            front = set()
+        rows = {}
+        for i, (_sl, _x, row) in enumerate(units):
+            rows.setdefault(row, []).append(i)
+
+        def dev(i):
+            s0 = units[i][0][0]
+            return self._slots[s0][0] if self._slots else s0
+        out = [(rows[r], any(dev(i) in front for i in rows[r])) for r in sorted(rows)]
+        if len(out) > 1 and not any(f for _m, f in out):
+            out[-1] = (out[-1][0], True)
+        return out
+
+    def _paint_unit(self, units, i, rgb):
+        for s_ in units[i][0]:
+            self._set_slot(s_, *rgb)
+
     def _shift_loop(self, r, g, b):
-        front = self._front()
-        back  = self._back()
-        r, g, b = self.staged_color
-        step = 0
-
-        if self._multi_row():
-            # Diagonal stripes across the whole grid: a cell is bright when (col + row + step) is
-            # even, so the bright/dim bands run diagonally and slide one column per beat.
-            rows = self._rows()
-            C = self._cols()
-            col_step_beats, col_k = self._cascade_plan(C, self._rollout_step_beats())
-            col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
-
-            def paint(stp, cascade=False, dim_color=None):
-                rr, gg, bb = (self.staged_color if cascade else self.live_color)
-                # A mid-scene color change holds the OLD color on the dim ("secondary") band for
-                # this one step while the bright ("primary") band already shows the new color —
-                # so the new color visibly takes over a full band before it rolls to the other,
-                # instead of both bands snapping together. See _color_dirty handling below.
-                ddr, ddg, ddb = dim_color if dim_color is not None else (rr, gg, bb)
-                dr, dg, db = max(1, int(ddr * 0.30)), max(1, int(ddg * 0.30)), max(1, int(ddb * 0.30))
-                for ci in range(C):
-                    for ri, row in enumerate(rows):
-                        if ci < len(row):
-                            bright = (ci + ri + stp) % 2 == 0
-                            self._set_light(row[ci], rr if bright else dr, gg if bright else dg, bb if bright else db)
-                    # Reveal col_k columns per beat-step so a wide grid doesn't crawl on entry.
-                    if cascade and (ci % col_k == col_k - 1 or ci == C - 1):
-                        if self._tls.stop.is_set():
-                            return False
-                        self._entry_wait(col_step_t)
-                return True
-
-            if not paint(0, cascade=True):
-                return
-            while not self._tls.stop.is_set() and self._is_current():
-                speed = self.scene_speeds.get('shift', 1)
-                step += 1
-                dim_color = None
-                if self._color_dirty:
-                    dim_color = self._prev_staged or self.live_color
-                    self._color_dirty = False
-                paint(step, dim_color=dim_color)
-                # Size-aware: stripes slide faster as the grid grows (power-of-2 tier), floored so a
-                # huge grid never outruns the send cap. ≤15 columns → unchanged.
-                self._next_beat_wait(max(0.03,
-                    self.tap.beat_seconds * self.SPEED_BEATS[speed] / self._speed_tier(C)))
-            return
-
-        if back:
-            # Vertical column stripes across the stage.
-            # Use max so asymmetric rows (9 lights: 5 front, 4 back) are all covered.
-            n_cols = max(len(front), len(back))
-            dr, dg, db = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))
-            # Cascade entry: set columns at step=0 state, col_k columns per beat-step at scale.
-            col_step_beats, col_k = self._cascade_plan(n_cols, self._rollout_step_beats())
-            col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
-            for s in range(0, n_cols, col_k):
-                if self._tls.stop.is_set():
-                    return
-                for ci in range(s, min(s + col_k, n_cols)):
-                    bright = ci % 2 == 0
-                    if ci < len(front):
-                        self._set_light(front[ci], r if bright else dr, g if bright else dg, b if bright else db)
-                    if ci < len(back):
-                        self._set_light(back[ci],  r if bright else dr, g if bright else dg, b if bright else db)
-                self._entry_wait(col_step_t)
-            while not self._tls.stop.is_set() and self._is_current():
-                r, g, b = self.live_color
-                # Hold the OLD color on the dim band for one step after a mid-scene color change —
-                # see the matching comment in the multi-row paint() above.
-                if self._color_dirty:
-                    dr0, dg0, db0 = self._prev_staged or self.live_color
-                    self._color_dirty = False
-                else:
-                    dr0, dg0, db0 = r, g, b
-                dr, dg, db = max(1, int(dr0 * 0.30)), max(1, int(dg0 * 0.30)), max(1, int(db0 * 0.30))
-                speed = self.scene_speeds.get('shift', 1)
-                step += 1
-                # (ci + step) % 2 always gives clean alternation regardless of column count
-                for ci in range(n_cols):
-                    bright = (ci + step) % 2 == 0
-                    if ci < len(front):
-                        self._set_light(front[ci], r if bright else dr, g if bright else dg, b if bright else db)
-                    if ci < len(back):
-                        self._set_light(back[ci],  r if bright else dr, g if bright else dg, b if bright else db)
-                self._next_beat_wait(max(0.03,
-                    self.tap.beat_seconds * self.SPEED_BEATS[speed] / self._speed_tier(n_cols)))
+        """Shift, revamped for the Crazy row 2026-10-17 (was diagonal bright/dim stripes, with no
+        button since August): the rows take turns -- the colour, its opposite, nearly dark --
+        and the pattern steps back one row every step, front to back, so bands of colour march
+        away from the audience. Each light snaps full on its step and sags to SAG before the
+        next. One row on the map: the lights along it take the turns instead. Speed = beats per
+        step (Slow 2 .. Ultra 1/4); drift walks the colour."""
+        PATTERN = (0, 1, None)       # colour, opposite, dark -- one row each
+        DARK_LV, SAG = 0.06, 0.55
+        units = self._hold_units()
+        bands = self._row_bands(units)
+        place = {}                   # unit -> its place counted from the front
+        if len(bands) > 1:
+            for q, (members, _f) in enumerate(reversed(bands)):
+                for i in members:
+                    place[i] = q
         else:
-            # Single row: same modular approach
-            n = self._n()
-            dr, dg, db = max(1, int(r * 0.30)), max(1, int(g * 0.30)), max(1, int(b * 0.30))
-            col_step_beats, col_k = self._cascade_plan(n, self._rollout_step_beats())
-            col_step_t = max(0.03, col_step_beats * self.tap.beat_seconds)
-            for s in range(0, n, col_k):
-                if self._tls.stop.is_set():
-                    return
-                for i in range(s, min(s + col_k, n)):
-                    bright = i % 2 == 0
-                    self._set_light(i, r if bright else dr, g if bright else dg, b if bright else db)
-                self._entry_wait(col_step_t)
-            while not self._tls.stop.is_set() and self._is_current():
-                r, g, b = self.live_color
-                # Hold the OLD color on the dim band for one step after a mid-scene color change —
-                # see the matching comment in the multi-row paint() above.
-                if self._color_dirty:
-                    dr0, dg0, db0 = self._prev_staged or self.live_color
-                    self._color_dirty = False
+            for i, (rk, _n) in self._row_ranks(units).items():
+                place[i] = rk
+        t0 = time.monotonic()
+        while not self._tls.stop.is_set() and self._is_current():
+            speed = self.scene_speeds.get('shift', 1)
+            step_s = max(0.05, self.tap.beat_seconds * self.SPEED_BEATS[speed] / 4.0)
+            k, f = self._beat_index(step_s), self._beat_frac(step_s)
+            h, sat = self._hold_hue(t0, cycle_s=32.0)
+            lv = 1.0 - (1.0 - SAG) * f
+            for i in range(len(units)):
+                which = PATTERN[(place.get(i, 0) - k) % len(PATTERN)]
+                if which is None:
+                    rgb = self._hue_rgb(h, sat, DARK_LV)
                 else:
-                    dr0, dg0, db0 = r, g, b
-                dr, dg, db = max(1, int(dr0 * 0.30)), max(1, int(dg0 * 0.30)), max(1, int(db0 * 0.30))
-                speed = self.scene_speeds.get('shift', 1)
-                step += 1
-                for i in range(n):
-                    bright = (i + step) % 2 == 0
-                    self._set_light(i, r if bright else dr, g if bright else dg, b if bright else db)
-                self._next_beat_wait(max(0.03,
-                    self.tap.beat_seconds * self.SPEED_BEATS[speed] / self._speed_tier(n)))
+                    rgb = self._hue_rgb(h + 0.5 * which, sat, lv)
+                self._paint_unit(units, i, rgb)
+            self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
     def _hue_gap(hue, avoid):
