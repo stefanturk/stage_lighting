@@ -24795,16 +24795,22 @@ class SceneEngine:
 
     def _core_loop(self, r, g, b):
         """Core (Standard row, 2026-10-18): the stage rows in the colour, the rows outside them
-        (background behind, audience in front) in its opposite, and on every beat a wave rolls
-        out from the stage turning the outer rows the stage colour too, then lets them ease back
-        ("middle rows having one color and outer lights having another color, and everything
-        turns same color (middle color) on beats or in waves, even when beat light is not on").
-        On the beat grid, so it runs whether Beat Light is on or not. On a map without
-        background/audience rows the middle half of the stage left to right is the core and the
-        two ends are the outside. Speed = beats per wave (Slow 2 .. Ultra 1/4); drift walks the
-        colour. CORE_STEP (how far the wave gets per row) and CORE_HOLD are GUESSES."""
+        (background behind, audience in front) in its opposite, and on every wave the outer
+        rows swell softly over to the stage colour and ease back ("middle rows having one color
+        and outer lights having another color, and everything turns same color (middle color)
+        on beats or in waves, even when beat light is not on"). On the beat grid, so it runs
+        whether Beat Light is on or not. The left-most and right-most lights count as outside
+        too ("Core should include the side-most lights as part of the outside"). On a map
+        without background/audience rows the middle half of the stage left to right is the
+        core and the two ends are the outside.
+        Reworked the same day: the take-over is a soft swell -- a smooth rise, a long cosine
+        fall -- not a hit and decay ("a much longer fade in and out like a soft flash style,
+        still with the changing colors"), over twice as many beats; and on a strip the swell
+        pours along it from the inner end out. Speed = beats per wave (Slow 8 .. Ultra 1);
+        drift walks the colour. CORE_STEP, the swell shape and SEG_LAG are GUESSES."""
         CORE_STEP = 0.15             # of a wave, per row outward
-        CORE_HOLD = 0.35             # of a wave: how long an outer row stays taken over
+        RISE, FALL = 0.25, 0.6       # of a wave: the swell's smooth rise, then its cosine fall
+        SEG_LAG = 0.15               # of a wave, inner end to outer end of a strip
         OUTER_LV = 0.8
         units = self._hold_units()
         bands = self._row_bands(units)
@@ -24824,29 +24830,47 @@ class SceneEngine:
                 dq = min(abs(q - m) for m in mid_q)
                 for i in members:
                     out[i] = dq
+            # the side columns are outside too (a 3+ column map, so a middle is left)
+            xs_ = sorted(set(round(x, 6) for _sl, x, _row in units))
+            if len(xs_) >= 3:
+                for i, (_sl, x, _row) in enumerate(units):
+                    if out[i] == 0 and round(x, 6) in (xs_[0], xs_[-1]):
+                        out[i] = 1
         else:
             for i, (_sl, x, _row) in enumerate(units):
                 e = abs(x - 0.5)
                 out[i] = 0 if e < 0.25 else (1 if e < 0.375 else 2)
+        us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
+
+        def swell(since):
+            since %= 1.0
+            if since < RISE:
+                return self._smooth(since / RISE)
+            if since < RISE + FALL:
+                return 0.5 + 0.5 * math.cos(math.pi * (since - RISE) / FALL)
+            return 0.0
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = self.scene_speeds.get('core', 1)
-            wave_b = self.SPEED_BEATS[speed] / 4.0
+            wave_b = self.SPEED_BEATS[speed]
             beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
             f = (beats / wave_b) % 1.0
             h, sat = self._hold_hue(t0, cycle_s=32.0)
             core = self._hue_rgb(h, sat, 1.0)
-            outer = self._hue_rgb(hue_add(h, 0.5), sat, OUTER_LV)
-            for i in range(len(units)):
+            outer = self._hue_rgb(hue_add(h, 0.5), sat, 1.0)
+            for i, (sl, _x, _row) in enumerate(units):
                 d = out.get(i, 0)
-                if d == 0:
-                    lv = 0.85 + 0.15 * (1.0 - f) ** 2      # the core kicks on each wave
-                    self._paint_unit(units, i, self._hue_rgb(h, sat, lv))
-                    continue
-                since = f - CORE_STEP * (d - 1)
-                w = 0.0 if since < 0.0 else max(0.0, 1.0 - since / CORE_HOLD) ** 0.6
-                self._paint_unit(units, i, tuple(int(c) for c in _hsv_lerp_rgb(outer, core, w)))
+                for s_, u in zip(sl, us[i]):
+                    if d == 0:              # the core breathes gently with each wave
+                        lv = 0.9 + 0.1 * swell(f - u * SEG_LAG)
+                        self._set_slot(s_, *self._hue_rgb(h, sat, lv))
+                        continue
+                    w = swell(f - CORE_STEP * (d - 1) - u * SEG_LAG)
+                    # straight RGB through a pale middle: an exact opposite has no shorter way
+                    # round the wheel, so a hue lerp could flip direction frame to frame
+                    self._set_slot(s_, *self._crossfade_rgb(outer, core, w,
+                                                             OUTER_LV + (1.0 - OUTER_LV) * w))
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _normie_loop(self, r, g, b):
