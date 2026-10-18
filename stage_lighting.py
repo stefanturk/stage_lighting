@@ -12436,9 +12436,13 @@ class SceneEngine:
     # WARM_WHEEL), 2026-10-18: four reds/ambers, four purples/pinks, two blues, one green. If these
     # two lists drift apart, Auto lands on colors that appear nowhere on the swatch row, and the
     # UI's swatch-match (PRESETS.findIndex on exact RGB) silently highlights nothing.
+    # 2026-10-18 (later): the green went from a mint 146 deg to a deep 129 deg ("make the color
+    # palet green a dark green") and the sky blue beside it from 195 to 185 ("slightly greener").
+    # Both stay at full value: most scenes keep only a colour's hue and saturation, so a dimmer
+    # RGB here would play dim in some scenes and full in others.
     # White is deliberately NOT here: it is the warmth knob's color, not a hue Auto should roll.
     AUTO_COLORS = [(255, 0, 0), (255, 70, 0), (255, 139, 0), (255, 209, 0),
-                   (0, 255, 109), (0, 192, 255), (0, 58, 255), (71, 0, 255),
+                   (0, 255, 40), (0, 234, 255), (0, 58, 255), (71, 0, 255),
                    (181, 0, 255), (255, 0, 220), (255, 0, 110)]
     # Color used to change on its OWN 32-beat cadence, independent of the 64-beat scene-switch
     # window — so a color change could land mid-scene instead of alongside a scene change. User
