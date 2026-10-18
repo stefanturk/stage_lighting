@@ -25416,7 +25416,8 @@ class SceneEngine:
         for s_ in range(n_slots):
             self._set_slot(s_, 0, 0, 0)
         stars = {}                   # unit -> (t_start, dur, hue offset)
-        t0 = time.monotonic()
+        t0 = last = time.monotonic()
+        rope_ph = 0.0                # strip rounds so far, integrated (see _stars_strips)
         while not self._tls.stop.is_set() and self._is_current():
             now = time.monotonic()
             speed = self.scene_speeds.get('stars', 1)
@@ -25444,9 +25445,11 @@ class SceneEngine:
                 col = self._hue_rgb(hue_add(h, ofs * spread), sat, STAR_PEAK * math.sin(math.pi * f))
                 for s_ in sl:
                     self._set_slot(s_, *col)
+            round_s = max(1.2, self.tap.beat_seconds * self.SPEED_STARS[speed] * 1.5)
+            rope_ph += (now - last) / round_s
+            last = now
             if ropes:
-                round_s = max(1.2, self.tap.beat_seconds * self.SPEED_STARS[speed] * 1.5)
-                self._stars_strips(ropes, now - t0, round_s, h, sat)
+                self._stars_strips(ropes, rope_ph, h, sat)
             self._tls.stop.wait(self._frame_wait_dt())
 
     # Stars' strips (2026-10-16: "like fireworks but different somehow, maybe going from both
@@ -25464,9 +25467,14 @@ class SceneEngine:
     STARS_TAIL = 0.12                # a spark's tail, in strip lengths
     STARS_SHELL = 0.06               # the burst's bright rim, in strip lengths
 
-    def _stars_strips(self, ropes, t, round_s, h, sat):
-        k = int(t // round_s)
-        u = (t % round_s) / round_s
+    STARS_TURN = 0.3                 # of the burst: the spark colour fades into the opposite
+
+    def _stars_strips(self, ropes, ph, h, sat):
+        # ph counts rounds, integrated by the caller: k and u used to come from wall time over
+        # the CURRENT round length, so any tempo or speed change jumped every strip into another
+        # round mid-show (2026-10-18 audit: "lights fade instead of having harsh discontinuity").
+        k = int(ph)
+        u = ph - k
         rng = random.Random("stars-rope|%d" % k)
         play = rng.choice(self.STARS_ROPE_PLAYS)
         m = rng.uniform(0.25, 0.4) * rng.choice((-1, 1)) + 0.5 if play == "off" else 0.5
@@ -25484,14 +25492,17 @@ class SceneEngine:
             n = len(slots)
             for i, s_ in enumerate(slots):
                 x = i / float(n - 1)
-                lvl, hue = 0.0, h
+                lvl, turn = 0.0, 0.0
                 if u < self.STARS_FLIGHT:
                     f = self._ease_io(u / self.STARS_FLIGHT)
                     for a, b in sparks:
                         head = a + (b - a) * f
                         behind = (x - head) * (1.0 if a < b else -1.0) * -1.0   # >0 behind it
-                        if -0.5 / n <= behind <= self.STARS_TAIL and min(a, b) - 1e-9 <= x <= max(a, b) + 1e-9:
-                            lvl = max(lvl, 1.0 - max(0.0, behind) / self.STARS_TAIL)
+                        lead = max(1.5 / n, 0.1)      # a soft nose, not a hard front
+                        if -lead <= behind <= self.STARS_TAIL and min(a, b) - 1e-9 <= x <= max(a, b) + 1e-9:
+                            lvl = max(lvl, (1.0 - max(0.0, behind) / self.STARS_TAIL)
+                                      * self._smooth(1.0 + behind / lead)
+                                      * self._smooth(u / (0.15 * self.STARS_FLIGHT)))  # lit up, not popped on
                 elif u < self.STARS_FLIGHT + self.STARS_BURST:
                     g = (u - self.STARS_FLIGHT) / self.STARS_BURST
                     r = 0.35 * (1.0 - (1.0 - g) ** 2)           # fast out, slowing
@@ -25501,11 +25512,16 @@ class SceneEngine:
                         rim = math.exp(-(d / self.STARS_SHELL) ** 2)
                         glow = 0.35 * max(0.0, 1.0 - abs(x - c) / max(r, 1e-3)) if abs(x - c) <= r else 0.0
                         lvl = max(lvl, fade * max(rim, glow))
-                    hue = hue_add(h, 0.5)
+                    # the burst's opposite colour fades in rather than flipping at full
+                    turn = self._smooth(g / self.STARS_TURN)
                 if lvl < 0.03:
                     self._set_slot(s_, 0, 0, 0)
+                elif turn <= 0.0:
+                    self._set_slot(s_, *self._hue_rgb(h, sat, min(1.0, lvl)))
                 else:
-                    self._set_slot(s_, *self._hue_rgb(hue, sat, min(1.0, lvl)))
+                    self._set_slot(s_, *self._crossfade_rgb(self._hue_rgb(h, sat),
+                                                            self._hue_rgb(hue_add(h, 0.5), sat),
+                                                            turn, min(1.0, lvl)))
 
     @staticmethod
     def _ease_io(u):
