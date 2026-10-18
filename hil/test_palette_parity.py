@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """The color row: eleven evenly-spaced hues plus one white, and the server's copy agrees.
 
-2026-10-18: now evenly spaced on the WARM wheel (stage_lighting.WARM_WHEEL), which gives red to
-yellow twice its share and green a quarter. The history below is the plain-wheel version.
+2026-10-18: spaced on the warm wheel (red to yellow twice its share, green a quarter), then the
+green and sky blue were hand-moved and the warm wheel removed, so only the order is checked now.
+The history below is the plain-wheel version.
 
 2026-09-13: the palette used to be ten hand-picked colors — two greens about 30 degrees apart,
 nothing at all between yellow and green — so moving along the row jumped unevenly and some of the
@@ -66,16 +67,12 @@ def main():
     check("white reads warmWhiteRGB() live", "get r() { return warmWhiteRGB()[0]; }" in body)
     check("white is excluded from drift", "noDrift: true" in body)
 
-    print("the eleven are evenly spaced around the WARM wheel at full saturation")
-    # 2026-10-18: spaced on WARM_WHEEL (fewer greens), not the plain wheel; the forest-green
-    # exception went with the old greens.
+    print("the eleven go round the wheel once at full saturation")
+    # 2026-10-18: spaced on the warm wheel, then hand-moved -- the green to a deep 129 deg and
+    # the sky blue to 185 -- and the warm wheel itself was removed (hue steps are plain again).
+    # So the spacing is hand-picked now, not even; only the order is checked.
     hues = [colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[0] for r, g, b in colors]
-    us = [sl.cold_u(h) for h in hues]
-    gaps = [(us[i + 1] - us[i]) % 1.0 for i in range(len(us) - 1)]
-    want = 1.0 / 11
-    worst = max(abs(g - want) for g in gaps)
-    check("every neighbouring pair is the same warm-wheel distance apart", worst < 0.004,
-          "worst gap is %.4f off the even %.4f" % (worst, want))
+    gaps = [(hues[i + 1] - hues[i]) % 1.0 for i in range(len(hues) - 1)]
     check("they go all the way round once, with no doubling back",
           all(g > 0 for g in gaps) and sum(gaps) < 1.0,
           "total travel %.2f" % sum(gaps))

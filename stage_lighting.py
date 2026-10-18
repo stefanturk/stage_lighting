@@ -11339,15 +11339,13 @@ def ocean_ripple_span(drift):
     return OCEAN_HUE_RIPPLE_BASE + OCEAN_HUE_RIPPLE_DRIFT * max(0.0, min(1.0, float(drift)))
 
 
-# The warm wheel (2026-10-18: "less greens and more red yellows. Choose better colors for on
-# people"). Every hue the scenes STEP to -- a drift walk, a variance spread, an opposite, a
-# rainbow -- is taken in this wheel's own units: a step from hue h by d lands on
-# warm_hue(cold_u(h) + d), so the start colour is exact and only the travel changes. Red to
-# yellow gets twice its share of the wheel and yellow -> lime -> green -> cyan a quarter, so walks
-# linger on reds, ambers, pinks and purples (kind to skin) and pass through green quickly, and an
-# "opposite" of magenta is amber instead of green. Knots (wheel unit, real hue) are a GUESS by
-# colour theory, not by eye yet.
-WARM_WHEEL = ((0.00, 0.000), (0.30, 0.150), (0.38, 0.470), (0.62, 0.700), (1.00, 1.000))
+# The warm wheel (2026-10-18: "less greens and more red yellows"). Every hue the scenes STEP to --
+# a drift walk, a variance spread, an opposite, a rainbow -- goes through hue_add, which steps in
+# this wheel's units: warm_hue(cold_u(h) + d). It used to give red -> yellow twice its share and
+# yellow -> green -> cyan a quarter, so walks rushed past green. Removed later the same day
+# ("Remove the 'avoid green' logic in random colors"): the knots are now the identity, so every
+# step is a plain hue step again. Kept as a table (not deleted) so a future bias is one line.
+WARM_WHEEL = ((0.00, 0.000), (1.00, 1.000))
 
 
 def warm_hue(u):
@@ -11388,9 +11386,8 @@ def ocean_hue_at(base_h, u, ripple, hue_t):
     physically adjacent segments have adjacent `u`, so they cannot disagree.
 
     Both render paths call this, and only this, so they cannot drift apart."""
-    # Plain wheel, not the warm one (WARM_WHEEL): the warm wheel stretches green, and this field
-    # must stay smooth segment to segment (hil/test_ocean_continuity). base_h itself still comes
-    # off the warm drift walk.
+    # Plain wheel steps, not hue_add: this field must stay smooth segment to segment
+    # (hil/test_ocean_continuity) whatever WARM_WHEEL is set to.
     return (base_h + (u - 0.5) * OCEAN_HUE_SPREAD + ripple * ocean_hue_ripple(u, hue_t)) % 1.0
 
 

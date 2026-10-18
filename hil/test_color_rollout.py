@@ -31,8 +31,22 @@ def _engine():
     return eng
 
 
+def _hue(r, g, b):
+    return colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[0]
+
+
+def _moved(h0, r, g, b):
+    # Turned well away from this light's own hue just before the press. (A fixed "is it green
+    # yet" test broke once hue steps went plain: Core's outer lights sit on red's opposite,
+    # cyan, which already reads green before the press.)
+    if max(r, g, b) < 30:
+        return False
+    d = abs(_hue(r, g, b) - h0) % 1.0
+    return min(d, 1.0 - d) > 0.15
+
+
 def _greenish(r, g, b):
-    return g > 40 and g > r            # red -> green press: "has crossed over"
+    return g > 40 and g > r            # strips: red -> green press, "has crossed over"
 
 
 def _press(scene):
@@ -43,21 +57,27 @@ def _press(scene):
     time.sleep(2.0)
     bulbs = [i for i, ip in enumerate(eng.light_map)
              if ip is not None and i not in eng._strip_indices]
-    seen = {}
+    seen, base = {}, {}
+    pressed = [False]
     orig = eng._set_light
 
     def spy(dev, r, g, b, *a, **k):
-        if dev in bulbs and dev not in seen and _greenish(r, g, b):
-            seen[dev] = time.monotonic()
+        if dev in bulbs and max(r, g, b) >= 30:
+            if not pressed[0]:
+                base[dev] = _hue(r, g, b)
+            elif dev not in seen and dev in base and _moved(base[dev], r, g, b):
+                seen[dev] = time.monotonic()
         return orig(dev, r, g, b, *a, **k)
 
     eng._set_light = spy
     strip_seen = {}
     vetoes = set()
     try:
+        time.sleep(0.5)                   # each bulb's own hue before the press
+        pressed[0] = True
         t0 = time.monotonic()
         eng._update_staged_color(0, 255, 0)
-        while time.monotonic() - t0 < 6.0:
+        while time.monotonic() - t0 < 9.0:
             vetoes.add(eng._desc_veto)
             for s_, c in list(eng._strip_raw_buf.items()):
                 if s_ not in strip_seen and _greenish(*c[:3]):
