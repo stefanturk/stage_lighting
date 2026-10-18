@@ -12797,6 +12797,8 @@ class SceneEngine:
         self.favorite_hold = set(s for s in (_hold if _hold is not None
                                              else self.HOLD_SCENES[:self.FAVORITE_ROW_MAX])
                                  if s in self.HOLD_SCENES)
+        if not self.favorite_hold:      # saved empty before the Hold row kept one (2026-10-18)
+            self.favorite_hold = set(self.HOLD_SCENES[:self.FAVORITE_ROW_MAX])
         self._auto_thread = threading.Thread(target=self._auto_loop, daemon=True)
         self._auto_thread.start()
 
@@ -20012,6 +20014,10 @@ class SceneEngine:
             if favorite and scene not in self.favorite_hold \
                     and len(self.favorite_hold) >= self.FAVORITE_ROW_MAX:
                 return False, "a row shows at most %d scenes" % self.FAVORITE_ROW_MAX
+            # The Hold row keeps at least one too (2026-10-18: "It allowed me to have 0 hold
+            # scenes selected, which shouldnt be possible").
+            if not favorite and self.favorite_hold <= {scene}:
+                return False, "at least one favorite per category is required"
             (self.favorite_hold.add if favorite else self.favorite_hold.discard)(scene)
             mutate_settings(lambda data: data.__setitem__("favorite_hold", sorted(self.favorite_hold)))
             return True, None
