@@ -25016,12 +25016,21 @@ class SceneEngine:
         NORMIE_ROW_LAG = 1.0
         SEG_LAG = 0.5                    # steps, inner end to outer end of a strip (a GUESS)
         REST = 0.75
+        # Halfway to white on every light (2026-10-18, "there is generally less color on the
+        # stage"): each pixel is mixed this far toward the warmth-knob white, scaled to its own
+        # brightness so the swell still reads.
+        NORMIE_WHITE = 0.5
         units = self._hold_units()
         bands = self._row_bands(units)
         row_of = {i: q for q, (members, _f) in enumerate(bands) for i in members}
         us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
         t0 = last = time.monotonic()
         ph = 0.0                         # steps so far, integrated so a tempo change can't jump it
+
+        def _whiten(rgb, ww):
+            pm = max(rgb)
+            k = pm / float(max(ww[0], ww[1], ww[2], 1))
+            return tuple(int(round(c + (w * k - c) * NORMIE_WHITE)) for c, w in zip(rgb, ww))
         while not self._tls.stop.is_set() and self._is_current():
             now = time.monotonic()
             beat_s = max(0.1, self.tap.beat_seconds)
@@ -25030,6 +25039,7 @@ class SceneEngine:
             last = now
             h, sat = self._hold_hue(t0, cycle_s=128.0)
             step = NORMIE_STEP * (1.0 + self.drift_amount)
+            ww = self._warm_white()
             for i, (sl, _x, _row) in enumerate(units):
                 # along a strip the shade and the swell trail from the inner end out
                 # (2026-10-18: strips must move, not change as one block)
@@ -25037,7 +25047,7 @@ class SceneEngine:
                     local = ph - row_of.get(i, 0) * NORMIE_ROW_LAG - u * SEG_LAG
                     swell = 0.5 - 0.5 * math.cos(2 * math.pi * local)
                     lv = REST + (1.0 - REST) * swell
-                    self._set_slot(s_, *self._hue_rgb(hue_add(h, local * step), sat, lv))
+                    self._set_slot(s_, *_whiten(self._hue_rgb(hue_add(h, local * step), sat, lv), ww))
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
