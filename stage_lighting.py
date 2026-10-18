@@ -6041,8 +6041,12 @@ class HeadMotion:
     # adding the third effect to a scene with two. Normal and Dark scenes: nothing (the ring
     # flash was removed 2026-10-17).
     BEAT_FX_S = 0.15
-    # Holding a head's dot on the map: that head glides straight up (home) and lasers, over
-    # HAND_IN_S, and back into the dance over HAND_OUT_S when let go.
+    # Holding a head's dot on the map: a spotlight. That head glides to the saved Stage spot
+    # in the scene's colour at full brightness, laser off, over HAND_IN_S, and back into the
+    # dance over HAND_OUT_S when let go. A singer on a mic light that uses the head still wins
+    # (the mic override). It used to glide straight up and laser, in every scene ("when on All
+    # and I hold down on a swivel, it turns on the laser", 2026-10-17; the user picked the
+    # spotlight).
     HAND_IN_S = 0.6
     HAND_OUT_S = 1.5
     # Holding the playing scene (the tap chase): both heads swing big, fast, mirrored loops whose
@@ -7053,8 +7057,6 @@ class HeadMotion:
             # (Normal scenes used to flash the ring on a kick too. Dropped: the ring takes a
             # moment to spin up, so it never landed on the beat -- "Circle light animations on
             # swivels are not necessary to react to beat light", 2026-10-17.)
-            for s in hand:
-                lasers[s] = True
         # What the wire shows for colour: the white LED alone, the spin's own lighting
         # (the scene's dark moments ignored), Siren's alternating tints, a location scene's
         # full-brightness white or colour.
@@ -7134,8 +7136,9 @@ class HeadMotion:
                 pan, tilt = pan + (fp * side + self._aim - pan) * fw, tilt + (ft - tilt) * fw
                 want = max(want, fw)
             hw = self._ease(self._hand_w.get(start, 0.0))
-            pan = self._aim + (pan - self._aim) * (1.0 - hw)    # held: glide straight up,
-            tilt = tilt * (1.0 - hw)                            # square to the audience
+            if hw > 0.0:                    # held on the map: glide to the Stage spot
+                sp = self.spot("stage", start, side)
+                pan, tilt = pan + (sp[0] - pan) * hw, tilt + (sp[1] - tilt) * hw
             pan, tilt, ovr = self._apply_override(dmx, start, team[start][2], name, pan, tilt, dt)
             if held and not ovr:
                 want = 1.0                  # a held button: lit at full the whole time
@@ -7171,10 +7174,10 @@ class HeadMotion:
             if name in self.LASER_WAVE and not self.laser_held and fw <= 0.0:
                 target *= self._laser_wave(name, team[start][2], team[start][3])
             fade = laser_fade if not laser_dark else min(laser_fade, self.LASER_HELD_FADE_S)
-            if ovr or self._ov_w.get(start, 0.0) > 0.0:
-                # pointing / Disco Ball / a mic: lasers HARD off, whoever holds LASER -- and
-                # still off while the head glides back out ("Make sure mic light on a swivel
-                # always turns the laser off", 2026-10-16)
+            if ovr or self._ov_w.get(start, 0.0) > 0.0 or self._hand_w.get(start, 0.0) > 0.0:
+                # pointing / Disco Ball / a mic / a finger: lasers HARD off, whoever holds LASER
+                # -- and still off while the head glides back out ("Make sure mic light on a
+                # swivel always turns the laser off", 2026-10-16)
                 target, fade = 0.0, 0.0
             lv = target if fade <= 0.0 else (
                 min(target, lv + dt / fade) if target > lv else max(target, lv - dt / fade))
@@ -17046,7 +17049,7 @@ class SceneEngine:
                     # (and the drift thread painting it) whenever a light was held or fading —
                     # a tap, a mic light, a release fade. Seen on the rig 2026-09-24 in Front.
                     base = (r, g, b, on) if i in on_set else (rr, rg, rb, rest_on)
-                    hr, hg, hb, hon = self._highlight_blend(i, *base, warm=i not in self._strip_indices)
+                    hr, hg, hb, hon = self._highlight_blend(i, *base, warm=self._warm_hold(i))
                     new_frame[i] = {"r": hr, "g": hg, "b": hb, "on": hon}
         self.virtual.apply_frame(new_frame)
         if self.real:
@@ -17067,7 +17070,7 @@ class SceneEngine:
                 held = i in held_or_fading
                 if held:
                     base = (r, g, b, on) if i in on_set else (rr, rg, rb, rest_on)   # see above
-                    cr, cg, cb, con = self._highlight_blend(i, *base, warm=i not in self._strip_indices)
+                    cr, cg, cb, con = self._highlight_blend(i, *base, warm=self._warm_hold(i))
                 elif _gap(i):
                     cr, cg, cb, con = 0, 0, 0, False
                 elif i in on_set:
@@ -17109,7 +17112,7 @@ class SceneEngine:
         if held:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
-            r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
+            r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=self._warm_hold(index))
         # There is no separate "singer overlay" any more. A mic light IS a hold now, delivered
         # through _highlight above with its own envelope (MIC_ATTACK_S / MIC_HOLD_S /
         # MIC_FADE_S) — see _mic_light_loop. The old continuous blend-toward-white sat right
@@ -20314,7 +20317,7 @@ class SceneEngine:
         if held:
             # warm=True only for a genuine single bulb (not a strip/segment device) — see
             # HIGHLIGHT_BULB_WARM_WHITE/_highlight_color.
-            r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=index not in self._strip_indices)
+            r, g, b, on = self._highlight_blend(index, r, g, b, on, warm=self._warm_hold(index))
         # There is no separate "singer overlay" any more. A mic light IS a hold now, delivered
         # through _highlight above with its own envelope (MIC_ATTACK_S / MIC_HOLD_S /
         # MIC_FADE_S) — see _mic_light_loop. The old continuous blend-toward-white sat right
@@ -20351,6 +20354,21 @@ class SceneEngine:
                     self._strip_fill(self.light_map[index], rr, rg, rb, ron, resting=rrest)
             else:
                 self._dispatch_real(index, rr, rg, rb, ron, force=force, resting=rrest)
+
+    def _warm_hold(self, dev):
+        """Does a finger on this light show the warm work-light white? A single bulb or par yes;
+        a strip keeps its colour, and so does a swivel: holding one is a spotlight in the
+        scene's colour (HeadMotion.HAND_IN_S), not an identify flash."""
+        if dev in self._strip_indices:
+            return False
+        key = self.light_map[dev] if dev < len(self.light_map) else None
+        if isinstance(key, str) and key.startswith("dmx:"):
+            d = _DMX[0]
+            try:
+                return not (d is not None and d.is_head(int(key[4:])))
+            except ValueError:
+                return True
+        return True
 
     def _highlight_color(self, r, g, b, warm=False):
         """Full-brightness version of a frame's color: hue/saturation preserved, value
@@ -20887,7 +20905,7 @@ class SceneEngine:
             if i in self._strip_roll:
                 continue
             # warm= must match how _set_light actually RENDERED this device while it was held
-            # (`warm=index not in self._strip_indices`), because that is the colour genuinely on
+            # (`warm=self._warm_hold(index)`), because that is the colour genuinely on
             # stage and therefore the colour the release has to fade down FROM. Without it a
             # bulb recorded the scene colour maxed out instead of its warm white — so the white
             # vanished in a single frame and the 0.5s fade ran scene-colour-to-scene-colour,
@@ -20896,7 +20914,7 @@ class SceneEngine:
             # (255,0,110). Wrong since 2026-07-09; mic lights just made releases frequent
             # enough to notice.
             hr, hg, hb, _ = self._highlight_color(*self.live_color,
-                                                  warm=i not in self._strip_indices)
+                                                  warm=self._warm_hold(i))
             _is_mic = i in mic_devs
             self._highlight_fade[i] = {'mode': 'out', 't0': now, 'from': (hr, hg, hb),
                                        'dur': (self.MIC_FADE_S if _is_mic
@@ -21108,7 +21126,7 @@ class SceneEngine:
         if held_or_fading:
             for i in held_or_fading:
                 if i < len(self.light_map) and self.light_map[i] is not None:
-                    hr, hg, hb, hon = self._highlight_blend(i, r, g, b, on, warm=i not in self._strip_indices)
+                    hr, hg, hb, hon = self._highlight_blend(i, r, g, b, on, warm=self._warm_hold(i))
                     self.virtual.set_light(i, hr, hg, hb, hon)
         if self.real:
             self._last_frame_t = time.monotonic()
@@ -21132,7 +21150,7 @@ class SceneEngine:
                     held = i in held_or_fading
                     if held:
                         cr, cg, cb, con = self._highlight_blend(i, r, g, b, on,   # bypass cap
-                                                                 warm=i not in self._strip_indices)
+                                                                 warm=self._warm_hold(i))
                     elif i in self._strip_indices and i not in self._bulb_string_indices:
                         cr, cg, cb, con = sr, sg, sb, son
                     elif i in head_idx:
