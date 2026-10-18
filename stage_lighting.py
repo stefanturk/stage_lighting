@@ -29214,6 +29214,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length) or b"{}") if length else {}
                 GoveeDriver.hushed = bool(body.get("on", True))
                 self._json({"hushed": GoveeDriver.hushed})
+            elif self.path == "/bulbs/rate":
+                # Test-only, for the same power-off investigation as /bulbs/hush: body {"hz": 4}
+                # caps every bulb at that many colour changes a second (1-20; 20 is the shipped
+                # MIN_SEND_S). ~4 is what the router era actually managed. Set on the class too so
+                # a rebuilt driver keeps it; never persisted, so a restart returns to 20.
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+                hz = max(1.0, min(20.0, float(body.get("hz", 20.0))))
+                GoveeDriver.MIN_SEND_S = 1.0 / hz
+                if engine.real is not None:
+                    engine.real.min_send_s = GoveeDriver.MIN_SEND_S
+                self._json({"hz": hz})
             elif self.path == "/restart":
                 # The Health panel's "Restart" button (5-second hold to fire). Same sequence a
                 # code deploy uses, minus the file write -- see _restart_for_supervisor.
