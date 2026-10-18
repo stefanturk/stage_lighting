@@ -5901,8 +5901,9 @@ class HeadMotion:
     DARK_WAIT_S = 1.2
     # Disco Ball's own wait once the last head has arrived: none ("You can remove the wait time
     # on the disco ball light. I recommended 0.2 secs but seems good already without that",
-    # 2026-10-17). It used DARK_WAIT_S until then.
-    DISCO_WAIT_S = 0.0
+    # 2026-10-17). It used DARK_WAIT_S until then. Back to 0.1 s 2026-10-18 ("actually need to
+    # wait 0.1 second longer than we are currently").
+    DISCO_WAIT_S = 0.1
     LIT_MIN_S = 1.2             # stroke / hop: lit at least this long a cycle
     # The fastest a lit beam is asked to travel ("We dont want super fast movement with light
     # on"); a scene whose move would go faster at this tempo and speed is slowed to it.
