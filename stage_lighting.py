@@ -5822,10 +5822,14 @@ class HeadMotion:
         # Stage: every head on the one spot mid-stage, a little behind the speakers, white.
         "stage": dict(block="orbit", team="mirror", beats=16, az=115, pan=6, lean=55, nod=4),
         "everywhereallatonce": dict(block="stroke", team="mirror", beats=4),
-        # Lightsabers: slower big circles, rising lap by lap. Left and right took turns (a duel)
-        # until 2026-10-16; now on the same lap, mirrored, like Chase ("If no reason not to,
-        # might as well mirror").
-        "lightsabers": dict(block="spin", kind="reset", team="mirror", sync=True, beats=16,
+        # Lightsabers: big circles, rising lap by lap. Left and right took turns (a duel) until
+        # 2026-10-16, then the same lap, mirrored, like Chase. 2026-10-18: "Increase speed of
+        # lightsaber rotation on swivels x2, reverse the direction, and alternate each in 180
+        # degree phase" -- beats 16 -> 8, `reverse`, `half` (every other head half a lap on),
+        # and a higher lit speed cap (`lit_max`, a GUESS at what the motor follows; the 180
+        # default held it to ~1.3x at 120 BPM).
+        "lightsabers": dict(block="spin", kind="reset", team="mirror", sync=True, half=True,
+                            reverse=True, beats=8, lit_max=260.0,
                             pan=MAX_PAN_DEG, lean=(50, 82), mode="rise"),
         "wave": dict(block="orbit", team="mirror", lag=0.15, beats=8, az=0, pan=30, lean=65,
                      nod=15),
@@ -6754,7 +6758,7 @@ class HeadMotion:
         """The shortest a cycle of `spec` may take so its lit beam never travels faster than
         LIT_MAX_DEG_S (the peak speed of each block, worked out from its shape), and so a
         dark move still gets its fade, move and wait."""
-        v = self.LIT_MAX_DEG_S
+        v = float(spec.get("lit_max", self.LIT_MAX_DEG_S))
         block = spec["block"]
         if spec.get("fast"):            # Disco: straight up, so a fast swing is the look
             return 0.0
@@ -6800,8 +6804,13 @@ class HeadMotion:
                 return pan, tilt, 1.0, 0, u
             e = (1.0 - self.engine._beat_frac(beat_s)) ** 2
             return pan, tilt, self.DISCO_FLOOR + (1.0 - self.DISCO_FLOOR) * e, 0, u
-        # heads take turns a lap apart; `sync` (Mirror): the same lap, reflected
+        # heads take turns a lap apart; `sync` (Mirror): the same lap, reflected; `half`: every
+        # other head half a lap on; `reverse`: each lit turn the other way round
         cyc = self.phase - (lag if spec.get("sync") else k / float(max(1, n)))
+        if spec.get("half"):
+            cyc -= 0.5 * (k % 2)
+        if spec.get("reverse"):
+            sign = -sign
         lap = int(math.floor(cyc))
         u = cyc - lap
         S = self._lit_share("spin")
