@@ -24799,10 +24799,12 @@ class SceneEngine:
         FADE of the step instead of snapping full and sagging, steps are twice as long, and on a
         strip the change runs along it from the inner end out (SEG_LAG of a step), so the bands
         visibly march. Speed = beats per step (Slow 4 .. Ultra 1/2); drift walks the colour.
-        FADE and SEG_LAG are GUESSES."""
+        FADE and SEG_LAG are GUESSES. 2026-10-18: SEG_LAG 0.35 -> 1.4 ("slow down the rope
+        animation speed of shift by 4x"), so a turn now takes 1.4 steps to travel a strip and a
+        long rope shows more than one band at once."""
         PATTERN = (0, 1, None)       # colour, opposite, dark -- one row each
         DARK_LV = 0.06
-        FADE, SEG_LAG = 0.6, 0.35    # of a step
+        FADE, SEG_LAG = 0.6, 1.4     # of a step
         units = self._hold_units()
         bands = self._row_bands(units)
         place = {}                   # unit -> its place counted from the front
