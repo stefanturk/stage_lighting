@@ -5860,6 +5860,8 @@ class HeadMotion:
                        pace="calm"),
         "normie": dict(block="drift", team="mirror", beats=12, pan=(0, 40), lean=(25, 10),
                        pace="calm"),
+        # Core (2026-10-18): a gentle mirrored sway over the band, like Shift but calmer.
+        "core": dict(block="orbit", team="mirror", beats=8, az=0, pan=50, lean=45, nod=10),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -12021,7 +12023,7 @@ class SceneEngine:
         # Stars moved here from Hold 2026-10-17 ("Stars doesnt need to be hold, should be dark").
         "DARK": ["ocean", "sparkle", "chase", "aurora", "stars"],
         # Layers and Shift (2026-10-17): the row scenes, a 5th option each (_row_bands).
-        "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow", "layers"],
+        "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow", "layers", "core"],
         "CRAZY": ["split", "checkers", "heartbeat", "disco", "shift"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"] + SCENE_GROUPS["CRAZY"]
@@ -12058,7 +12060,7 @@ class SceneEngine:
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
-        "shift", "layers", "normie",
+        "shift", "layers", "normie", "core",
     })
     # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
     # park over them: picking one of these is an explicit statement that the rig should stop
@@ -12205,6 +12207,7 @@ class SceneEngine:
         "shift":       {"kind": "bloom", "gate_strips": True},
         "layers":      {"kind": "bloom", "gate_strips": True},
         "normie":      {"kind": "bloom", "gate_strips": True},
+        "core":        {"kind": "bloom", "gate_strips": True},
         # Front/Back/Left/Right/Center were retired 2026-10-12 for the Hold row. Stage (was
         # Center Front) is the one location scene left.
         "stage":       {"kind": "location", "direction": "converge"},
@@ -19634,6 +19637,8 @@ class SceneEngine:
             self._start(lambda: self._shift_loop(r, g, b))
         elif name == "layers":
             self._start(lambda: self._layers_loop(r, g, b))
+        elif name == "core":
+            self._start(lambda: self._core_loop(r, g, b))
         elif name == "normie":
             self._start(lambda: self._normie_loop(r, g, b))
         elif name == "disco":
@@ -24727,6 +24732,62 @@ class SceneEngine:
                 w = 0.5 + 0.5 * math.sin(2 * math.pi * (xs[i] * 1.2 - way * wave_ph))
                 lv = (FLOOR + (1.0 - FLOOR) * w) * dip
                 self._paint_unit(units, i, self._hue_rgb(hue_add(h, 0.5 * which), sat, lv))
+            self._tls.stop.wait(self._frame_wait_dt())
+
+    def _core_loop(self, r, g, b):
+        """Core (Standard row, 2026-10-18): the stage rows in the colour, the rows outside them
+        (background behind, audience in front) in its opposite, and on every beat a wave rolls
+        out from the stage turning the outer rows the stage colour too, then lets them ease back
+        ("middle rows having one color and outer lights having another color, and everything
+        turns same color (middle color) on beats or in waves, even when beat light is not on").
+        On the beat grid, so it runs whether Beat Light is on or not. On a map without
+        background/audience rows the middle half of the stage left to right is the core and the
+        two ends are the outside. Speed = beats per wave (Slow 2 .. Ultra 1/4); drift walks the
+        colour. CORE_STEP (how far the wave gets per row) and CORE_HOLD are GUESSES."""
+        CORE_STEP = 0.15             # of a wave, per row outward
+        CORE_HOLD = 0.35             # of a wave: how long an outer row stays taken over
+        OUTER_LV = 0.8
+        units = self._hold_units()
+        bands = self._row_bands(units)
+        try:
+            stage = set(self._slot_zone(SLOT_STAGE_BACK)) | set(self._slot_zone(SLOT_STAGE_FRONT)) \
+                if self._multi_row() else set()
+        except Exception:
+            stage = set()
+
+        def dev(i):
+            s0 = units[i][0][0]
+            return self._slots[s0][0] if self._slots else s0
+        mid_q = [q for q, (members, _f) in enumerate(bands) if any(dev(i) in stage for i in members)]
+        out = {}                     # unit -> how many rows outside the core (0 = core)
+        if mid_q and len(mid_q) < len(bands):
+            for q, (members, _f) in enumerate(bands):
+                dq = min(abs(q - m) for m in mid_q)
+                for i in members:
+                    out[i] = dq
+        else:
+            for i, (_sl, x, _row) in enumerate(units):
+                e = abs(x - 0.5)
+                out[i] = 0 if e < 0.25 else (1 if e < 0.375 else 2)
+        t0 = time.monotonic()
+        while not self._tls.stop.is_set() and self._is_current():
+            beat_s = max(0.1, self.tap.beat_seconds)
+            speed = self.scene_speeds.get('core', 1)
+            wave_b = self.SPEED_BEATS[speed] / 4.0
+            beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
+            f = (beats / wave_b) % 1.0
+            h, sat = self._hold_hue(t0, cycle_s=32.0)
+            core = self._hue_rgb(h, sat, 1.0)
+            outer = self._hue_rgb(hue_add(h, 0.5), sat, OUTER_LV)
+            for i in range(len(units)):
+                d = out.get(i, 0)
+                if d == 0:
+                    lv = 0.85 + 0.15 * (1.0 - f) ** 2      # the core kicks on each wave
+                    self._paint_unit(units, i, self._hue_rgb(h, sat, lv))
+                    continue
+                since = f - CORE_STEP * (d - 1)
+                w = 0.0 if since < 0.0 else max(0.0, 1.0 - since / CORE_HOLD) ** 0.6
+                self._paint_unit(units, i, tuple(int(c) for c in _hsv_lerp_rgb(outer, core, w)))
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _normie_loop(self, r, g, b):
