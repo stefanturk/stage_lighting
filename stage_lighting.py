@@ -6037,13 +6037,19 @@ class HeadMotion:
     # Floor 0 (was 0.35) so each side swells all the way out and back (2026-10-17).
     LASER_WAVE = {"sparkle": (0.0, 12.0, 19.4)}
     LASER_BLIP = {"heartbeat": 0.3}
-    # Scenes whose swivels take clean turns, laser then light, every head (and the DMX Laser) on
-    # one shared step clock: (laser ends, light starts, light ends) as fractions of the step;
-    # the gaps between are dark. Heartbeat's light used to show whenever its laser was off,
-    # following its bulb's own randomly dealt flash, so it stayed on far longer than the laser
-    # and out of step with it ("we need to end the lights a little sooner, and start them later
-    # ... they seem spoaradic", 2026-10-17). The figures are a GUESS; tune by eye.
-    TURNS = {"heartbeat": (0.35, 0.45, 0.80)}
+    # Scenes whose swivels take clean turns, light then laser, every head (and the DMX
+    # Background) on one shared step clock: (light ends, laser starts, laser ends) as fractions
+    # of the step; the gaps between are dark. Heartbeat's light used to show whenever its laser
+    # was off, following its bulb's own randomly dealt flash, so it stayed on far longer than the
+    # laser and out of step with it ("we need to end the lights a little sooner, and start them
+    # later ... they seem spoaradic", 2026-10-17). Then the step itself was the laser patterns'
+    # (SPEED_BEATS / LASER_STEP_DIV, Med 2 beats) while the bulbs flash every
+    # HEARTBEAT_STRIDE_BEATS (Med 4), so the turns ran twice per flash ("Lasers and light is not
+    # completely happening in sync and opposite (on heartbeat for example)", 2026-10-18). Now
+    # TURN_STEP_BEATS puts the step on the bulbs' own flash clock, and the light turn opens on the
+    # flash with the laser in the other half. The fractions are a GUESS; tune by eye.
+    TURNS = {"heartbeat": (0.45, 0.55, 0.95)}
+    TURN_STEP_BEATS = {"heartbeat": "HEARTBEAT_STRIDE_BEATS"}   # a SceneEngine constant (defined later)
     LASER_BLIP_DEFAULT = 0.15
     LASER_STEP_DIV = 2.0
     LASER_FOLLOW_V = 0.25       # a head's beam counts as lit above this (0-1 of full)
@@ -6639,15 +6645,18 @@ class HeadMotion:
 
     def _turn(self, name):
         """(laser on, light on) right now for a TURNS scene, or None for any other scene. The
-        step is the laser patterns' own (SPEED_BEATS / LASER_STEP_DIV beats), on the beat grid."""
+        step is the scene's TURN_STEP_BEATS (its own flash clock), else the laser patterns' own
+        (SPEED_BEATS / LASER_STEP_DIV beats), on the beat grid."""
         split = self.TURNS.get(name)
         if split is None:
             return None
         eng = self.engine
         beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
         speed = max(0, min(3, eng.scene_speeds.get(name, 1)))
-        f = eng._beat_frac(beat_s * SceneEngine.SPEED_BEATS[speed] / self.LASER_STEP_DIV)
-        return f < split[0], split[1] <= f < split[2]
+        steps = self.TURN_STEP_BEATS.get(name)
+        step_b = getattr(SceneEngine, steps)[speed] if steps else SceneEngine.SPEED_BEATS[speed] / self.LASER_STEP_DIV
+        f = eng._beat_frac(beat_s * step_b)
+        return split[1] <= f < split[2], f < split[0]
 
     def _laser(self, pattern, name, start, side, now):
         """Is head `start` (on side +1/-1) lasering right now under `pattern`?"""
@@ -24014,6 +24023,11 @@ class SceneEngine:
     HB_COLOR_HOLD = 0.80     # the complement stays until here, then melts back to the base hue
     HB_PULSE_TRAVEL_S = 14.0  # a strip's centre-out pulse reaches its ends in this long, at Slow
     # ...and 2x/4x/8x faster at Medium/Fast/Ultra (user 2026-09-23; 0.35s everywhere was far too fast)
+    # Heartbeat, Slow/Med/Fast/Ultra: beats per flash. Doubled from [4, 2, 1, 0.5] on 2026-09-10
+    # (user request: "Slow down Heartbeat by 2x, all speed levels, slow-ultra"). decay_s is
+    # derived from stride_s, so every fade lengthens to match automatically. A class constant
+    # since 2026-10-18: the swivels' and DMX Background's turns step on it too (HeadMotion._turn).
+    HEARTBEAT_STRIDE_BEATS = [8.0, 4.0, 2.0, 1.0]
     HB_PULSE_TRAVEL_BY_SPEED = [14.0, 7.0, 3.5, 1.75]   # all halved in speed again 2026-09-23
 
     @staticmethod
@@ -24559,10 +24573,7 @@ class SceneEngine:
         # what's showing" — survives the spread instead of being scrambled by it.
         HEARTBEAT_HUE_VARIANCE_BASE, HEARTBEAT_HUE_VARIANCE_MAX = 0.03, 0.30
         HEARTBEAT_DECAY_FRACTION = 0.92   # of the flash interval — same margin as medium Beat Light pulse
-        # Slow/Med/Fast/Ultra: beats per flash. Doubled from [4, 2, 1, 0.5] on 2026-09-10 (user
-        # request: "Slow down Heartbeat by 2x, all speed levels, slow-ultra"). decay_s is derived
-        # from stride_s below, so every fade lengthens to match automatically.
-        HEARTBEAT_STRIDE_BEATS = [8.0, 4.0, 2.0, 1.0]
+        HEARTBEAT_STRIDE_BEATS = self.HEARTBEAT_STRIDE_BEATS
         active = {}   # slot -> fire_time
         cur_bi = -1
         cur_cluster = []
