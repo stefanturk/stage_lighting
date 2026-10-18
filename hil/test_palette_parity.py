@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """The color row: eleven evenly-spaced hues plus one white, and the server's copy agrees.
 
+2026-10-18: now evenly spaced on the WARM wheel (stage_lighting.WARM_WHEEL), which gives red to
+yellow twice its share and green a quarter. The history below is the plain-wheel version.
+
 2026-09-13: the palette used to be ten hand-picked colors — two greens about 30 degrees apart,
 nothing at all between yellow and green — so moving along the row jumped unevenly and some of the
 wheel was unreachable from the swatches. It is now eleven hues at i/11, which are exactly evenly
@@ -63,41 +66,26 @@ def main():
     check("white reads warmWhiteRGB() live", "get r() { return warmWhiteRGB()[0]; }" in body)
     check("white is excluded from drift", "noDrift: true" in body)
 
-    print("the eleven are evenly spaced around the wheel at full saturation")
+    print("the eleven are evenly spaced around the WARM wheel at full saturation")
+    # 2026-10-18: spaced on WARM_WHEEL (fewer greens), not the plain wheel; the forest-green
+    # exception went with the old greens.
     hues = [colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[0] for r, g, b in colors]
-    gaps = [(hues[i + 1] - hues[i]) % 1.0 for i in range(len(hues) - 1)]
+    us = [sl.cold_u(h) for h in hues]
+    gaps = [(us[i + 1] - us[i]) % 1.0 for i in range(len(us) - 1)]
     want = 1.0 / 11
     worst = max(abs(g - want) for g in gaps)
-    check("every neighbouring pair is the same distance apart", worst < 0.004,
-          "worst gap is %.1f deg off the even %.1f deg" % (worst * 360, want * 360))
+    check("every neighbouring pair is the same warm-wheel distance apart", worst < 0.004,
+          "worst gap is %.4f off the even %.4f" % (worst, want))
     check("they go all the way round once, with no doubling back",
           all(g > 0 for g in gaps) and sum(gaps) < 1.0,
-          "total travel %.0f deg" % (sum(gaps) * 360))
+          "total travel %.2f" % sum(gaps))
     sats = [colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[1] for r, g, b in colors]
     vals = [colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)[2] for r, g, b in colors]
-    # Hue 4/11 is the one deliberate exception (2026-09-13): at full value it was a second plain
-    # green, near-indistinguishable on a bulb from hue 3/11 beside it, so it was taken down to a
-    # forest green. Exempted BY INDEX, not by lowering the threshold for everyone — the moment a
-    # second swatch drifts off full saturation this still fails, which is the point. Its own
-    # darkness is asserted separately below, so the exemption can never quietly become "any value".
-    FOREST = 4
-    others = [i for i in range(len(colors)) if i != FOREST]
-    check("all fully saturated except the forest green",
-          min(sats[i] for i in others) > 0.99,
-          "lowest saturation %.3f" % min(sats[i] for i in others))
-    check("all at full value except the forest green — Brightness is what dims them",
-          min(vals[i] for i in others) > 0.99,
-          "lowest value %.3f" % min(vals[i] for i in others))
-    # The exemption has to be spent on an actually-dark green, not on a swatch that drifted. Its
-    # hue is NOT exempted anywhere — the even-spacing check above still covers all eleven.
-    check("the forest green is genuinely dark and still green",
-          0.3 < vals[FOREST] < 0.7 and 0.7 < sats[FOREST] < 0.95
-          and 0.30 < hues[FOREST] < 0.42,
-          "hue %.0f deg, sat %.2f, val %.2f"
-          % (hues[FOREST] * 360, sats[FOREST], vals[FOREST]))
-    check("it is clearly darker than the green next to it",
-          vals[FOREST] < vals[FOREST - 1] - 0.25,
-          "forest val %.2f vs neighbour %.2f" % (vals[FOREST], vals[FOREST - 1]))
+    check("all fully saturated", min(sats) > 0.99, "lowest saturation %.3f" % min(sats))
+    check("all at full value -- Brightness is what dims them", min(vals) > 0.99,
+          "lowest value %.3f" % min(vals))
+    greens = sum(1 for h in hues if 75 / 360 <= h <= 160 / 360)
+    check("at most one green", greens <= 1, "%d greens" % greens)
 
     print("the server's copy is the same list")
     auto = [tuple(c) for c in sl.SceneEngine.AUTO_COLORS]

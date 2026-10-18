@@ -7098,7 +7098,7 @@ class HeadMotion:
             if hs is None:
                 rgb = tuple(c / 255.0 for c in getattr(eng, "live_color", (255, 0, 0)))
                 hs = colorsys.rgb_to_hsv(*rgb)[:2]
-            siren = (SceneEngine._hue_rgb(hs[0], hs[1]), SceneEngine._hue_rgb(hs[0] + 0.5, hs[1]))
+            siren = (SceneEngine._hue_rgb(hs[0], hs[1]), SceneEngine._hue_rgb(hue_add(hs[0], 0.5), hs[1]))
             per = self.SIREN_FLIPS[max(0, min(3, eng.scene_speeds.get("siren", 1)))]
             flip = eng._beat_index(beat_s / per) % 2
         h = dmx.head
@@ -11197,6 +11197,42 @@ def ocean_ripple_span(drift):
     return OCEAN_HUE_RIPPLE_BASE + OCEAN_HUE_RIPPLE_DRIFT * max(0.0, min(1.0, float(drift)))
 
 
+# The warm wheel (2026-10-18: "less greens and more red yellows. Choose better colors for on
+# people"). Every hue the scenes STEP to -- a drift walk, a variance spread, an opposite, a
+# rainbow -- is taken in this wheel's own units: a step from hue h by d lands on
+# warm_hue(cold_u(h) + d), so the start colour is exact and only the travel changes. Red to
+# yellow gets twice its share of the wheel and yellow -> lime -> green -> cyan a quarter, so walks
+# linger on reds, ambers, pinks and purples (kind to skin) and pass through green quickly, and an
+# "opposite" of magenta is amber instead of green. Knots (wheel unit, real hue) are a GUESS by
+# colour theory, not by eye yet.
+WARM_WHEEL = ((0.00, 0.000), (0.30, 0.150), (0.38, 0.470), (0.62, 0.700), (1.00, 1.000))
+
+
+def warm_hue(u):
+    """Real hue (0..1) at warm-wheel position u."""
+    u %= 1.0
+    for (u0, h0), (u1, h1) in zip(WARM_WHEEL, WARM_WHEEL[1:]):
+        if u <= u1:
+            return (h0 + (h1 - h0) * (u - u0) / (u1 - u0)) % 1.0
+    return u
+
+
+def cold_u(h):
+    """Warm-wheel position of real hue h (warm_hue's inverse)."""
+    h %= 1.0
+    for (u0, h0), (u1, h1) in zip(WARM_WHEEL, WARM_WHEEL[1:]):
+        if h <= h1:
+            return u0 + (u1 - u0) * (h - h0) / (h1 - h0)
+    return h
+
+
+def hue_add(h, d):
+    """Hue h stepped by d around the warm wheel (see WARM_WHEEL)."""
+    if d == 0:
+        return h % 1.0
+    return warm_hue(cold_u(h) + d)
+
+
 def ocean_hue_at(base_h, u, ripple, hue_t):
     """Ocean's hue for a light at normalized field position `u`, 0..1 across the WHOLE stage.
 
@@ -11210,6 +11246,9 @@ def ocean_hue_at(base_h, u, ripple, hue_t):
     physically adjacent segments have adjacent `u`, so they cannot disagree.
 
     Both render paths call this, and only this, so they cannot drift apart."""
+    # Plain wheel, not the warm one (WARM_WHEEL): the warm wheel stretches green, and this field
+    # must stay smooth segment to segment (hil/test_ocean_continuity). base_h itself still comes
+    # off the warm drift walk.
     return (base_h + (u - 0.5) * OCEAN_HUE_SPREAD + ripple * ocean_hue_ripple(u, hue_t)) % 1.0
 
 
@@ -12235,13 +12274,14 @@ class SceneEngine:
     # flash hits the max thumb and the floor hits the min thumb). Always on.
     SAWTOOTH_SCENES = {"split", "checkers", "disco"}
     # The colors Auto Scene picks from. Kept byte-for-byte identical to the UI's PRESETS row
-    # (ui/index.html) — eleven hues evenly spaced at i/11 around the wheel, 2026-09-13. If these
+    # (ui/index.html) -- eleven hues evenly spaced around the WARM wheel (warm_hue(i/11), see
+    # WARM_WHEEL), 2026-10-18: four reds/ambers, four purples/pinks, two blues, one green. If these
     # two lists drift apart, Auto lands on colors that appear nowhere on the swatch row, and the
     # UI's swatch-match (PRESETS.findIndex on exact RGB) silently highlights nothing.
     # White is deliberately NOT here: it is the warmth knob's color, not a hue Auto should roll.
-    AUTO_COLORS = [(255, 0, 0), (255, 139, 0), (232, 255, 0), (93, 255, 0),
-                   (21, 140, 43), (0, 255, 185), (0, 185, 255), (0, 46, 255),
-                   (93, 0, 255), (232, 0, 255), (255, 0, 139)]
+    AUTO_COLORS = [(255, 0, 0), (255, 70, 0), (255, 139, 0), (255, 209, 0),
+                   (0, 255, 109), (0, 192, 255), (0, 58, 255), (71, 0, 255),
+                   (181, 0, 255), (255, 0, 220), (255, 0, 110)]
     # Color used to change on its OWN 32-beat cadence, independent of the 64-beat scene-switch
     # window — so a color change could land mid-scene instead of alongside a scene change. User
     # asked (2026-08-26) for color to change only when the scene does; _auto_pick_color() is now
@@ -13218,7 +13258,7 @@ class SceneEngine:
             if abs(offset) >= max_dev:
                 offset = max_dev * (1.0 if offset > 0 else -1.0)
                 direction *= -1
-            new_h = (self._drift_anchor_h + offset) % 1.0
+            new_h = hue_add(self._drift_anchor_h, offset)
             # Preserve staged_color's saturation and value — only drift the hue
             _, s0, v0 = colorsys.rgb_to_hsv(
                 self.staged_color[0] / 255,
@@ -21537,7 +21577,7 @@ class SceneEngine:
             else:
                 light_phase = (phase + i / max(n, 1) * SPREAD) % 1.0
                 x = i / max(n - 1, 1)
-            hue = (start_h + light_phase) % 1.0
+            hue = hue_add(start_h, light_phase)
             rv, gv, bv = colorsys.hsv_to_rgb(hue, 1.0, 1.0)
             dist = abs(x - wp)
             wb = max(0.0, math.cos(math.pi * min(dist, 0.5) * 2))
@@ -21604,7 +21644,7 @@ class SceneEngine:
         rest of the band."""
         r, g, b = base
         h, s, _ = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
-        cr, cg, cb = colorsys.hsv_to_rgb((h + 0.5) % 1.0, s, 1.0)   # complement at full value
+        cr, cg, cb = colorsys.hsv_to_rgb(hue_add(h, 0.5), s, 1.0)   # complement at full value
         FADE = 0.50             # pull 50% toward dim white (was 0.75 — read too close to plain
                                  # white/off-white; still softened, but the complement hue reads
                                  # clearly now) — shared by Split and Checkers
@@ -22365,7 +22405,7 @@ class SceneEngine:
             wspark_glow = _spark_glow(wspark_lit, prim_set, now)
             if spark_lit:
                 ph, ps, _ = colorsys.rgb_to_hsv(rv / 255.0, gv / 255.0, bv / 255.0)
-                spark_hue = (ph + 0.5) % 1.0
+                spark_hue = hue_add(ph, 0.5)
                 spark_var = SPLIT_SPARK_HUE_BASE + self.drift_amount * (
                     SPLIT_SPARK_HUE_MAX - SPLIT_SPARK_HUE_BASE)
 
@@ -22480,7 +22520,7 @@ class SceneEngine:
                     glow = spark_glow.get(light_idx)
                     if glow is not None:
                         env, spark = glow
-                        sr, sg, sb = colorsys.hsv_to_rgb((spark_hue + spark[2] * spark_var) % 1.0,
+                        sr, sg, sb = colorsys.hsv_to_rgb(hue_add(spark_hue, spark[2] * spark_var),
                                                          ps, 1.0)
                         env *= SPLIT_SPARK_PEAK
                         self._set_slot(light_idx, *_mix(bulb_sec.get(light_idx, sec),
@@ -22936,7 +22976,7 @@ class SceneEngine:
             # half-blended mix of the old and new colours until the next one (up to 16 beats).
             rv, gv, bv = self.live_color
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
-            h = (h + random.uniform(-BLAST_HUE_JITTER, BLAST_HUE_JITTER)) % 1.0
+            h = hue_add(h, random.uniform(-BLAST_HUE_JITTER, BLAST_HUE_JITTER))
             nr, ng, nb = colorsys.hsv_to_rgb(h, s, v)
             return (int(nr * 255), int(ng * 255), int(nb * 255))
 
@@ -23037,7 +23077,7 @@ class SceneEngine:
                         inten = _fall2(phase - arrival, linger)
                         cap = 1.0 - (1.0 - EDGE_MAX) * d
                         inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten
-                        h = (base_h + sweep * d) % 1.0
+                        h = hue_add(base_h, sweep * d)
                         rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                         self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
                 self._fireworks_strips(phase, wrapped)
@@ -23133,7 +23173,7 @@ class SceneEngine:
                     inten = _fall(row_phase - arrival, linger)
                     cap = 1.0 - (1.0 - EDGE_MAX) * d        # peak tapers center→edge (1.0 … EDGE_MAX)
                     inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten   # floor … cap (floor is the min thumb now)
-                    h = (base_h + sweep * d) % 1.0
+                    h = hue_add(base_h, sweep * d)
                     rr, gg, bb = colorsys.hsv_to_rgb(h, s0, inten)
                     self._set_slot(idx, int(rr * 255), int(gg * 255), int(bb * 255))
             self._fireworks_strips(phase, wrapped)
@@ -23244,7 +23284,7 @@ class SceneEngine:
             if span > 0.0:
                 k_rgb = []
                 for k in range(tail_len + 1):
-                    hh = (h0 - span * k / tail_len) % 1.0   # -hue: purple → blue
+                    hh = hue_add(h0, -span * k / tail_len)   # -hue: purple → blue
                     rv, gv, bv = colorsys.hsv_to_rgb(hh, s0, 1.0)
                     k_rgb.append((rv * 255.0, gv * 255.0, bv * 255.0))
             else:
@@ -23898,7 +23938,7 @@ class SceneEngine:
         h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
         if s <= 0.0:
             return r, g, b
-        h = (h + ofs) % 1.0
+        h = hue_add(h, ofs)
         rr, gg, bb = colorsys.hsv_to_rgb(h, s, v)
         return int(rr * 255), int(gg * 255), int(bb * 255)
 
@@ -24003,7 +24043,7 @@ class SceneEngine:
                 gl_e = min(1.0, (now - st["glide_start"]) / st["glide_dur"])
                 gl_e = gl_e * gl_e * (3 - 2 * gl_e)
                 hue_ofs = st["from"] + (st["to"] - st["from"]) * gl_e
-                hh = (h + hue_ofs) % 1.0
+                hh = hue_add(h, hue_ofs)
                 wobble = math.sin(now * st["val_rate"] * time_k * 2 * math.pi + st["val_phase"])
                 vv = max(0.05, min(1.0, v * (1.0 - AURORA_VAL_SPAN * 0.5 + AURORA_VAL_SPAN * 0.5 * wobble)))
                 if dark_k > 0.0:
@@ -24090,7 +24130,7 @@ class SceneEngine:
             t = phase
             rv, gv, bv = self._live_color_eased()
             h, s, v = colorsys.rgb_to_hsv(rv / 255, gv / 255, bv / 255)
-            h_anchor = (h + t * ANCHOR_HUE_RATE) % 1.0
+            h_anchor = hue_add(h, t * ANCHOR_HUE_RATE)
             # Ring tint spread scales with Color Drift: near-invisible at drift 0 (whole stage
             # reads as one color), up to a full 0.5 (exact complementary hue) at drift 1.0.
             ring_hue_span = 0.02 + self.drift_amount * 0.48
@@ -24099,10 +24139,10 @@ class SceneEngine:
                 ring = 0.5 + 0.5 * math.cos(2 * math.pi * (t - d * RING_SPAN_D))
                 if washing:             # a colour press sweeping across (see _wash_hsv)
                     wh, ws, wv = self._wash_hsv(slot, h, s, v)
-                    wa = (wh + t * ANCHOR_HUE_RATE) % 1.0
+                    wa = hue_add(wh, t * ANCHOR_HUE_RATE)
                 else:
                     ws, wv, wa = s, v, h_anchor
-                hh = (wa + ring_hue_span * (ring - 0.5)) % 1.0
+                hh = hue_add(wa, ring_hue_span * (ring - 0.5))
                 vv = max(0.05, min(1.0, wv * (1.0 - RING_VAL_SPAN * 0.5 + RING_VAL_SPAN * ring)))
                 rr, gg, bb = colorsys.hsv_to_rgb(hh, ws, vv)
                 R, G, B = int(rr * 255), int(gg * 255), int(bb * 255)
@@ -24249,11 +24289,11 @@ class SceneEngine:
             def cell_rgb(bright, w, si):
                 if bright:
                     accent = w > 0.5 and si % edge_every_nth == 0
-                    hh = (h + edge_hue_ofs) % 1.0 if accent else h % 1.0
+                    hh = hue_add(h, edge_hue_ofs) if accent else h % 1.0
                     vv = v
                 else:
                     dim_frac = CENTER_DIM_FRAC + (EDGE_DIM_FRAC - CENTER_DIM_FRAC) * w
-                    hh = (h + dim_hue_ofs) % 1.0
+                    hh = hue_add(h, dim_hue_ofs)
                     # The dim phase used to divide by brightness alone, at a fixed level regardless
                     # of Color Drift. Now brightness division rides Drift too, same as the hue
                     # division above: at Drift=1 this is unchanged (dim_frac as tuned); at Drift=0
@@ -24488,10 +24528,10 @@ class SceneEngine:
                                         + self._color_fade_s() + 0.25)
             for ui, unit in enumerate(units):
                 if unit_hsv[ui] is None or follow_tap:
-                    unit_hsv[ui] = ((h + unit_hue_unit[ui] * hue_variance) % 1.0, s, v)
+                    unit_hsv[ui] = (hue_add(h, unit_hue_unit[ui] * hue_variance), s, v)
                 uh, us, uv = unit_hsv[ui]
                 bc = colorsys.hsv_to_rgb(uh, us, uv)
-                ac = colorsys.hsv_to_rgb((uh + 0.5) % 1.0, us, uv)
+                ac = colorsys.hsv_to_rgb(hue_add(uh, 0.5), us, uv)
                 n_u = len(unit)
                 el = now - active.get(unit[0], now)
                 travel = self.HB_PULSE_TRAVEL_BY_SPEED[speed]
@@ -24581,7 +24621,7 @@ class SceneEngine:
                 if which is None:
                     rgb = self._hue_rgb(h, sat, DARK_LV)
                 else:
-                    rgb = self._hue_rgb(h + 0.5 * which, sat, lv)
+                    rgb = self._hue_rgb(hue_add(h, 0.5 * which), sat, lv)
                 self._paint_unit(units, i, rgb)
             self._tls.stop.wait(self._frame_wait_dt())
 
@@ -24622,7 +24662,7 @@ class SceneEngine:
                 way = 1 if d % 2 == 0 else -1
                 w = 0.5 + 0.5 * math.sin(2 * math.pi * (xs[i] * 1.2 - way * wave_ph))
                 lv = (FLOOR + (1.0 - FLOOR) * w) * dip
-                self._paint_unit(units, i, self._hue_rgb(h + 0.5 * which, sat, lv))
+                self._paint_unit(units, i, self._hue_rgb(hue_add(h, 0.5 * which), sat, lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _normie_loop(self, r, g, b):
@@ -24656,7 +24696,7 @@ class SceneEngine:
                 local = ph - row_of.get(i, 0) * NORMIE_ROW_LAG
                 swell = 0.5 - 0.5 * math.cos(2 * math.pi * local)
                 lv = REST + (1.0 - REST) * swell
-                self._paint_unit(units, i, self._hue_rgb(h + local * step, sat, lv))
+                self._paint_unit(units, i, self._hue_rgb(hue_add(h, local * step), sat, lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
@@ -24676,7 +24716,7 @@ class SceneEngine:
         palette past what drift allows."""
         best, best_gap = base_h, -1.0
         for _ in range(24):
-            hue = (base_h + random.uniform(-variation, variation)) % 1.0
+            hue = hue_add(base_h, random.uniform(-variation, variation))
             gap = self._hue_gap(hue, avoid)
             if not spread and gap > 0.25:
                 return hue
@@ -24948,7 +24988,7 @@ class SceneEngine:
                         # frame: a flash is a single instantaneous look. So the wheel is walked
                         # in flash-sized steps, which is what the eye reads on a strobe anyway.
                         h, s_, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-                        h = (h + (time.monotonic() - hue_t0) * d / STROBE_HUE_CYCLE_S) % 1.0
+                        h = hue_add(h, (time.monotonic() - hue_t0) * d / STROBE_HUE_CYCLE_S)
                         fr, fg, fb = colorsys.hsv_to_rgb(h, s_, v)
                         r, g, b = int(fr * 255), int(fg * 255), int(fb * 255)
                     self._paint_reliable([(r, g, b)] * n_slots)
@@ -25016,7 +25056,7 @@ class SceneEngine:
         Strobe's flash-stepped walk -- the global drift alone is far too slow to read."""
         r, g, b = self._live_color_eased()
         h, s_, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-        h = (h + (time.monotonic() - t0) * self.drift_amount / cycle_s) % 1.0
+        h = hue_add(h, (time.monotonic() - t0) * self.drift_amount / cycle_s)
         return h, (s_ if (r or g or b) else 1.0)
 
     @staticmethod
@@ -25053,7 +25093,7 @@ class SceneEngine:
                 self._beat_edge(per)
                 h, sat = self._hold_hue(t0)
                 side = 0 if tick % 2 == lit_parity else 1
-                col = self._hue_rgb(h if side == 0 else h + 0.5, sat)
+                col = self._hue_rgb(h if side == 0 else hue_add(h, 0.5), sat)
                 self._paint_reliable([col if team.get(s_) == side else None
                                       for s_ in range(n_slots)])
             self._tls.stop.wait(self._frame_wait_dt(per))
@@ -25112,7 +25152,7 @@ class SceneEngine:
             for i, (sl, _x, _row) in enumerate(units):
                 x = xr[i]
                 d = abs(x - crest) / WAVE_HALF_WIDTH
-                hue = h + lean * math.sin(2 * math.pi * (x * 1.5 - phase))
+                hue = hue_add(h, lean * math.sin(2 * math.pi * (x * 1.5 - phase)))
                 if i not in comets:
                     level = math.cos(d * math.pi / 2) ** 2 if d < 1.0 else 0.0
                     self._set_slot(sl[0], *self._hue_rgb(hue, sat, level))
@@ -25169,7 +25209,7 @@ class SceneEngine:
                     g = f / self.SIREN_ON_FRACTION
                     level = 1.0 if g < FADE_FROM else 1.0 - (g - FADE_FROM) / (1.0 - FADE_FROM)
                     if level > best:
-                        best, col = level, self._hue_rgb(h if side == 0 else h + 0.5, sat, level)
+                        best, col = level, self._hue_rgb(h if side == 0 else hue_add(h, 0.5), sat, level)
                 for s_ in sl:
                     if col is None:
                         self._set_slot(s_, 0, 0, 0, on=False)
@@ -25217,7 +25257,7 @@ class SceneEngine:
                     for s_ in sl:
                         self._set_slot(s_, 0, 0, 0)
                     continue
-                col = self._hue_rgb(h + ofs * spread, sat, STAR_PEAK * math.sin(math.pi * f))
+                col = self._hue_rgb(hue_add(h, ofs * spread), sat, STAR_PEAK * math.sin(math.pi * f))
                 for s_ in sl:
                     self._set_slot(s_, *col)
             if ropes:
@@ -25277,7 +25317,7 @@ class SceneEngine:
                         rim = math.exp(-(d / self.STARS_SHELL) ** 2)
                         glow = 0.35 * max(0.0, 1.0 - abs(x - c) / max(r, 1e-3)) if abs(x - c) <= r else 0.0
                         lvl = max(lvl, fade * max(rim, glow))
-                    hue = h + 0.5
+                    hue = hue_add(h, 0.5)
                 if lvl < 0.03:
                     self._set_slot(s_, 0, 0, 0)
                 else:
