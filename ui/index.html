@@ -1198,8 +1198,10 @@
        card, not a column) it has to be centred explicitly or it hugs the left edge. */
     /* The Favorites window shows each row's WHOLE pool, so a row can wrap past 4 (Hold has 8):
        rows size to their content instead of the main board's fixed label/button tracks. */
-    .favorites-grid > .section-label { height: 18px; }
-    .favorites-grid > .sb, .favorites-grid > .sb-pair { height: 72px; }
+    /* ~10% shorter (2026-10-18, "It almost entirely fits. Just need to make it vertically
+       slightly shorter ... and then it can just be a static page that cant be dragged"). */
+    .favorites-grid > .section-label { height: 16px; }
+    .favorites-grid > .sb, .favorites-grid > .sb-pair { height: 64px; }
     /* One line per row (2026-10-18, "make each line ... have one line instead of multiple"):
        as many columns as the biggest pool (Hold, 8), each shrinking to fit a narrow screen. */
     .favorites-grid {
@@ -3925,6 +3927,21 @@
   function closeAdmin() { document.body.classList.remove('admin-mode'); }
   // Exit: close the window you are in AND Admin under it, straight back to the main screen.
   function exitAdmin(closeWindow) { closeWindow(); closeAdmin(); }
+
+  // Windows don't drag (2026-10-18, "a static page that cant be dragged, which is preffered
+  // wherever possible"): a finger moving inside an open window only scrolls something that
+  // really has more to show. Otherwise the move is cancelled, so Safari can't rubber-band the
+  // page. Sliders are left alone (iOS drags a range input with the same touchmove).
+  document.addEventListener('touchmove', (ev) => {
+    const win = ev.target.closest && ev.target.closest('.device-filter-modal, .health-modal');
+    if (!win || win.classList.contains('hidden')) return;
+    if (ev.target.closest('input[type=range]')) return;
+    for (let el = ev.target; el && el !== win.parentNode; el = el.parentElement) {
+      const oy = getComputedStyle(el).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 1) return;
+    }
+    ev.preventDefault();
+  }, { passive: false });
 
   function openFavorites() {
     showingFavorites = true;
