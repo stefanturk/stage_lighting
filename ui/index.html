@@ -1200,7 +1200,10 @@
        rows size to their content instead of the main board's fixed label/button tracks. */
     .favorites-grid > .section-label { height: 18px; }
     .favorites-grid > .sb, .favorites-grid > .sb-pair { height: 72px; }
+    /* One line per row (2026-10-18, "make each line ... have one line instead of multiple"):
+       as many columns as the biggest pool (Hold, 8), each shrinking to fit a narrow screen. */
     .favorites-grid {
+      grid-template-columns: repeat(8, minmax(0, 90px));
       grid-template-rows: none;
       grid-auto-rows: auto;
       justify-content: center;
@@ -2859,7 +2862,7 @@
   <div id="favorites-modal" class="device-filter-modal page-modal hidden">
     <div class="device-filter-inner page-inner">
       <h3>Favorites</h3>
-      <p class="device-filter-hint">What shows on the board, up to 4 a row. Dark, Normal and Crazy favorites are also what Auto Scene picks from, so those rows keep at least one. Hold scenes are only ever yours.</p>
+      <p class="device-filter-hint">What shows on the board, up to 4 a row. Dark, Standard and Crazy favorites are also what Auto Scene picks from, so those rows keep at least one. Hold scenes are only ever yours.</p>
       <div class="scenes favorites-grid" id="favorites-grid"></div>
       <div class="device-filter-actions page-actions">
         <button class="device-filter-cancel" onclick="closeFavorites()" style="flex: 1;">Cancel</button>
