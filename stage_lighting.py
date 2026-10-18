@@ -24705,23 +24705,54 @@ class SceneEngine:
                 self._paint_unit(units, i, rgb)
             self._tls.stop.wait(self._frame_wait_dt())
 
+    @staticmethod
+    def _seg_u(n):
+        """0..1 along a light of n slots, from its inner end (k = 0) to its outer end; a single
+        light is [0.0]. The row scenes use it so a strip moves along its length instead of
+        changing as one block (2026-10-18: "I want strips to always have a more complex
+        animation than just changing color as a whole")."""
+        return [k / float(n - 1) for k in range(n)] if n > 1 else [0.0]
+
+    @staticmethod
+    def _smooth(x):
+        x = 0.0 if x < 0.0 else (1.0 if x > 1.0 else x)
+        return x * x * (3.0 - 2.0 * x)
+
+    def _crossfade_rgb(self, a, b, e, lv):
+        """a -> b at fraction e, straight through RGB (so opposite hues pass through a pale
+        middle rather than round every hue between), held near level lv the whole way: the
+        middle sags only to LAYERS_MID_LV of it, never through dark."""
+        c = [a[j] + (b[j] - a[j]) * e for j in range(3)]
+        m = max(c) or 1.0
+        want = 255.0 * lv * (1.0 - (1.0 - self.LAYERS_MID_LV) * math.sin(math.pi * e))
+        return tuple(int(min(255.0, x * want / m)) for x in c)
+
+    LAYERS_MID_LV = 0.8
+
     def _layers_loop(self, r, g, b):
-        """Layers (Standard row, 2026-10-17): the Stage Front row in the colour, and the rows
-        either side of it (behind it, and the audience rows in front) alternate opposite /
-        colour going outward. Each row carries its own slow brightness wave along its length,
-        neighbouring rows travelling opposite ways. Every LAYERS_SWAP_BEATS the two colours trade
-        places with a soft roll outward from Stage Front, one row ROLL_STEP beats after the
-        last, each dipping through dark over ROLL_BEATS and coming back up in the other colour
-        (a hue fade would pass through every colour in between). Speed = how fast the waves travel; drift walks
-        the colour."""
-        LAYERS_SWAP_BEATS = 8.0      # 2 bars
-        ROLL_STEP, ROLL_BEATS = 0.5, 1.0
+        """Layers (Standard row, 2026-10-17; reworked 2026-10-18): the Stage Front row in the
+        colour, and the rows either side of it (behind it, and the audience rows in front)
+        alternate opposite / colour going outward. Each row carries its own slow brightness
+        wave along its length, neighbouring rows travelling opposite ways, and on a strip the
+        wave runs along the strip too. Every LAYERS_SWAP_BEATS the two colours trade places,
+        rolling outward from Stage Front one row ROLL_STEP beats after the last. The trade is a
+        long fade over ROLL_BEATS -- it used to dip each row through dark, which read as a beat
+        flash ("much longer fade time between one color and another. Also need to remove the
+        beat lighting that is going on. keep color changes"). On a strip the new colour arrives
+        as a comet from the outer end inward, a bright head with the old colour still ahead of
+        it ("a comet that goes the outside in that is the new color every time it rolls out");
+        Wave's strip comets, which left with Wave, running the other way. Speed = how fast the
+        waves travel; drift walks the colour. The beat counts are GUESSES."""
+        LAYERS_SWAP_BEATS = 16.0     # 4 bars between trades
+        ROLL_STEP, ROLL_BEATS = 1.0, 6.0
         FLOOR = 0.45                 # the wave's trough, of full
+        EDGE, TAIL = 0.15, 0.3       # comet: soft head edge, bright tail behind it (of the strip)
         units = self._hold_units()
         bands = self._row_bands(units)
         fi = next((q for q, (_m, f) in enumerate(bands) if f), len(bands) - 1)
         dist = {i: abs(q - fi) for q, (members, _f) in enumerate(bands) for i in members}
         xs = {i: x for i, (_sl, x, _row) in enumerate(units)}
+        us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
         t0 = time.monotonic()
         wave_ph, last = 0.0, t0
         while not self._tls.stop.is_set() and self._is_current():
@@ -24732,17 +24763,34 @@ class SceneEngine:
             last = now
             beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
             h, sat = self._hold_hue(t0, cycle_s=32.0)
-            for i in range(len(units)):
+            cols = (self._hue_rgb(h, sat, 1.0), self._hue_rgb(hue_add(h, 0.5), sat, 1.0))
+            for i, (sl, _x, _row) in enumerate(units):
                 d = dist.get(i, 0)
                 local = beats - d * ROLL_STEP
                 swaps = math.floor(local / LAYERS_SWAP_BEATS)
                 into = (local - swaps * LAYERS_SWAP_BEATS) / ROLL_BEATS
-                which = (d + swaps - (1 if into < 0.5 else 0)) % 2
-                dip = 1.0 if into >= 1.0 else abs(2.0 * into - 1.0) ** 0.7
+                new, old = cols[(d + swaps) % 2], cols[(d + swaps + 1) % 2]
                 way = 1 if d % 2 == 0 else -1
-                w = 0.5 + 0.5 * math.sin(2 * math.pi * (xs[i] * 1.2 - way * wave_ph))
-                lv = (FLOOR + (1.0 - FLOOR) * w) * dip
-                self._paint_unit(units, i, self._hue_rgb(hue_add(h, 0.5 * which), sat, lv))
+                if len(sl) == 1:
+                    w = 0.5 + 0.5 * math.sin(2 * math.pi * (xs[i] * 1.2 - way * wave_ph))
+                    lv = FLOOR + (1.0 - FLOOR) * w
+                    self._set_slot(sl[0], *self._crossfade_rgb(old, new, self._smooth(into), lv))
+                    continue
+                # the comet's head, from just past the outer end (1 + EDGE) to just past the
+                # inner end (-EDGE) across the fade; done (and gone) once into >= 1
+                head = (1.0 + EDGE) - min(1.0, into) * (1.0 + 2.0 * EDGE)
+                for s_, u in zip(sl, us[i]):
+                    w = 0.5 + 0.5 * math.sin(2 * math.pi * (xs[i] * 1.2 + u * 0.6 - way * wave_ph))
+                    lv = FLOOR + (1.0 - FLOOR) * w
+                    if into >= 1.0:
+                        self._set_slot(s_, *self._crossfade_rgb(old, new, 1.0, lv))
+                        continue
+                    e = self._smooth((u - head) / (2.0 * EDGE) + 0.5)   # 1 behind the head
+                    behind = u - head
+                    if behind >= -EDGE:
+                        lv = lv + (1.0 - lv) * math.exp(-max(0.0, behind) / TAIL) \
+                            * self._smooth((behind + EDGE) / EDGE)
+                    self._set_slot(s_, *self._crossfade_rgb(old, new, e, lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _core_loop(self, r, g, b):
