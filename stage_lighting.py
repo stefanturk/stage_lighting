@@ -24504,7 +24504,8 @@ class SceneEngine:
         count, so a pick is always "this whole light" or "this whole strip," never a partial
         strip. Units are drawn from a shuffled bag (no repeats until every unit has flashed once,
         then reshuffled) and scattered anywhere on the line — no contiguous-cluster/travel shape
-        (2026-08-26 user request: replaced the old traveling contiguous-cluster design). Flash is
+        (2026-08-26 user request: replaced the old traveling contiguous-cluster design). Since
+        2026-10-18 the bag holds mirror PAIRS (see mirror_pairs), so the flashes are symmetric. Flash is
         in the exact complementary hue of the resting floor color, so it always reads as "the
         opposite of what's currently showing," not a randomly rolled accent. The fade back to
         floor scales with the flash cadence (HEARTBEAT_DECAY_FRACTION of the interval between
@@ -24611,10 +24612,34 @@ class SceneEngine:
             deck["prev"] = set(got)
             return got
 
+        # Mirror pairs (2026-10-18: "Make heartbeat happen syemmetrically so that heartbeats
+        # happen in symmetry rather than just totally random"): within each map row, the
+        # outermost two lights are a pair, then the next two in, and so on; a lone middle light
+        # is a pair of its own. The decks deal PAIRS, so a light always flashes with its mirror
+        # image. Positions are the map squares (_hold_units), not the slot field.
+        where = {min(sl): (x, row) for sl, x, row in self._hold_units()}
+
+        def mirror_pairs(grp):
+            rows = {}
+            for u in grp:
+                x, row = where.get(min(units[u]), (0.5, 0))
+                rows.setdefault(row, []).append((x, u))
+            pairs = []
+            for row in rows.values():
+                row.sort()
+                lo, hi = 0, len(row) - 1
+                while lo < hi:
+                    pairs.append((row[lo][1], row[hi][1]))
+                    lo, hi = lo + 1, hi - 1
+                if lo == hi:
+                    pairs.append((row[lo][1],))
+            return pairs
+
         decks = []
         for grp in ([u for u in range(len(units)) if len(units[u]) == 1],
                     [u for u in range(len(units)) if len(units[u]) > 1]):
             if grp:
+                grp = mirror_pairs(grp)
                 random.shuffle(grp)
                 decks.append({"order": grp, "pos": 0, "stage": 0,
                               "sizes": stage_sizes(len(grp)), "prev": set()})
@@ -24634,7 +24659,8 @@ class SceneEngine:
                 # third of the bulbs AND a third of the strips instead of a third of the lump.
                 picked_units = []
                 for deck in decks:
-                    picked_units.extend(deal(deck))
+                    for pair in deal(deck):
+                        picked_units.extend(pair)
                 picked = []
                 for u in picked_units:
                     picked.extend(units[u])
