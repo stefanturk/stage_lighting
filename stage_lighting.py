@@ -5884,9 +5884,9 @@ class HeadMotion:
         # Moire (2026-10-18): a slow Lissajous knot, low over the crowd.
         "moire": dict(block="liss", team="mirror", beats=32, az=0, pan=40, lean=70, nod=12,
                       pace="calm"),
-        # Radar: both heads swing the same way round, lit, fast, low.
-        "radar": dict(block="spin", kind="pendulum", team="together", beats=8, pan=MAX_PAN_DEG,
-                      lean=60, nod=0, steady=True),
+        # Radar: both heads turn the way the wedge does, at its rate, lit; at the end of the
+        # travel one goes dark and jumps back while the other is still lit (block "sweep").
+        "radar": dict(block="sweep", team="together", beats=8, pan=MAX_PAN_DEG, lean=60),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -5911,7 +5911,10 @@ class HeadMotion:
     # Location scenes: the heads join the zone at full brightness -- every LED flat out
     # (Audience, Stage: "full blast white (ie all red/blue/green, not just white", 2026-10-14)
     # or the scene's own colour made full (Background).
-    HEAD_FULL = {"audience": "full", "stage": "full", "background": "colour", "siren": "colour"}
+    # Radar and Ghosts (2026-10-18, "the swivels spin but there is no light ... They should be on
+    # at all times"): their scenes sit mostly dark, so the heads take the colour at full instead.
+    HEAD_FULL = {"audience": "full", "stage": "full", "background": "colour", "siren": "colour",
+                 "radar": "colour", "ghosts": "colour"}
     MAX_LEAN_DEG = 90.0         # the hard limit (level); Rainbow's arc goes all the way down
     # Moves that go dark while they travel fast: how long the beam takes to fade out (still
     # moving), the fast dark move, then a still dark wait so the motor -- which lags the
@@ -6843,7 +6846,7 @@ class HeadMotion:
             return 4.0 * self._spin_r(spec) / v + self._dark_s("spin")
         if block in ("stroke", "hop"):
             return self.LIT_MIN_S + self._dark_s(block)
-        return 0.0
+        return 0.0                      # sweep: caps its own rate (_sweep)
 
     def _dark_s(self, block):
         """Seconds of a dark move's cycle that are dark: fade, the move, the still wait."""
@@ -6858,6 +6861,39 @@ class HeadMotion:
         than the travel left on the short side once the aim is added, so a mirrored pair turns
         opposite and equal round the audience line and neither reaches its end stop."""
         return min(float(spec["pan"]), self.MAX_PAN_DEG - abs(self._aim))
+
+    # Radar's sweep (2026-10-18, "make the swivels follow the radar in the spin. When not able to
+    # keep spinning, turn off and reset to new position. Ideally one on at all times"). Shorter
+    # than a spin's dark move so a head is lit more than half the time even at Fast; the motor
+    # covers the ~350 degree jump back in SWEEP_MOVE_S. All GUESSES.
+    SWEEP_FADE_S, SWEEP_MOVE_S, SWEEP_WAIT_S = 0.15, 0.6, 0.4
+
+    def _sweep(self, spec, k, n, now, beat_s, eng):
+        """(pan, beam) of Radar's sweep: lit, turning one way at the wedge's own rate (a turn
+        every SPEED_BEATS * 2 beats, as _radar_loop), from one end of the travel to the other;
+        then dark, a fast jump back, a still wait, and again. The heads are spread evenly
+        through that cycle, so their jumps never land together and -- while a head is lit more
+        than 1/n of the time -- one is always on. The rate is capped at the lit-speed limit, so
+        at Ultra the heads turn a little slower than the wedge. Integrated once per tick, so a
+        tempo or speed change bends the motion instead of jumping it."""
+        R = self._spin_r(spec)
+        speed = max(0, min(3, getattr(eng, "scene_speeds", {}).get(self.scene, 1)))
+        v = float(spec.get("lit_max", self.LIT_MAX_DEG_S)) * self.LIT_MAX_SPEED_MULT[speed]
+        turn_s = beat_s * SceneEngine.SPEED_BEATS[speed] * 2.0
+        w = min(360.0 / max(0.1, turn_s), v)                 # degrees a second, lit
+        dark_s = self.SWEEP_MOVE_S + self.SWEEP_WAIT_S
+        lit_s = 2.0 * R / w
+        cyc_s = lit_s + dark_s
+        t_last = getattr(self, "_sweep_t", None)
+        if t_last != now:
+            if t_last is not None and 0.0 < now - t_last < 1.0:
+                self._sweep_cyc = getattr(self, "_sweep_cyc", 0.0) + (now - t_last) / cyc_s
+            self._sweep_t = now
+        c = ((getattr(self, "_sweep_cyc", 0.0) + k / float(max(1, n))) % 1.0) * cyc_s
+        if c < lit_s:
+            return -R + w * c, (0.0 if c > lit_s - self.SWEEP_FADE_S else 1.0)
+        f = self._ease(min(1.0, (c - lit_s) / self.SWEEP_MOVE_S))
+        return R - 2.0 * R * f, 0.0
 
     def _spin(self, spec, k, n, sign, key, lag, now, beat_s):
         """(pan, tilt, beam, lap, u) of a spin; u = how far through its lap (0..1)."""
@@ -6978,6 +7014,9 @@ class HeadMotion:
             pan += self.DRIFT_CIRCLE[0] * math.sin(w)
             tilt += self.DRIFT_CIRCLE[1] * math.cos(w)
             return pan * sign, max(5.0, tilt), 1.0
+        if block == "sweep":
+            pan, beam = self._sweep(spec, k, n, now, beat_s, eng)
+            return pan * sign, spec["lean"], beam
         if block == "spin":
             pan, tilt, beam, self._lap, u = self._spin(spec, k, n, sign, key, lag, now, beat_s)
             if spec.get("kind") != "pendulum":
@@ -7207,7 +7246,7 @@ class HeadMotion:
             repaint = True
         else:
             repaint = False
-        dark_moves = (block in ("spin", "stroke", "hop", "spiral")
+        dark_moves = (block in ("spin", "stroke", "hop", "spiral", "sweep")
                       and spec.get("kind") != "pendulum")
         # The real audience is aim_offset_deg from the scene's pan 0 (-45: the user saw +pan turn
         # counter-clockwise, 2026-10-14, confirmed with pose_try). Every pose is turned by it, in the
@@ -25208,16 +25247,17 @@ class SceneEngine:
         """Radar (Crazy row, 2026-10-18; "Radar plus kick bursts"): a bright wedge sweeps round
         the middle of the stage, snapping on fast and dying away softly behind it as it spreads
         ("a little subtle on the comedown ... but quick to appear"). Each pass paints the next
-        hue and leaves it behind; that old colour is a background blink -- it sinks between the
-        hits and jumps back up on each one ("the old color can fade down in brightness and come
-        back up at the hits"). The hits are the beat grid, which Beat Light's lock keeps on the
-        kicks. On a strip the wedge pours along it from the inner end out (ropes run centre-out).
+        hue and leaves it behind at a steady glow. Only lights the wedge has just passed jump up a
+        little on each hit and sink back (2026-10-18, "The pulsing is too much. Only pulse on the
+        strips or bulbs that have recently got the radar"); the rest of the stage holds still.
+        The hits are the beat grid, which Beat Light's lock keeps on the kicks. On a strip the wedge pours along it from the inner end out (ropes run centre-out).
         One row on the map: the wedge sweeps left to right instead of round.
         Speed = beats per turn (Slow 16 .. Ultra 2). All sizes are GUESSES."""
         ATT, FALL = 0.025, 0.5       # of a turn: the wedge's snap on, then its cosine fall
         SPREAD = 0.08                # of a turn, inner end to outer end of a strip
         STEP = 0.22                  # hue per turn (~80 degrees)
-        BG_LO, BG_HI, BG_DECAY = 0.12, 0.7, 3.0
+        BG, KICK, KICK_DECAY = 0.3, 0.4, 3.0   # the glow; a hit's lift and how fast it sinks
+        FRESH = 0.3                  # of a turn: how long after the wedge a light still lifts
         WHITEN = 0.4
         units = self._hold_units()
         bands = self._row_bands(units)
@@ -25239,8 +25279,7 @@ class SceneEngine:
             speed = max(0, min(3, self.scene_speeds.get('radar', 1)))
             rv += (now - last) / (beat_s * self.SPEED_BEATS[speed] * 2.0)
             last = now
-            bf = self._beat_frac(beat_s)
-            bg = BG_LO + (BG_HI - BG_LO) * math.exp(-BG_DECAY * bf)
+            kick = KICK * math.exp(-KICK_DECAY * self._beat_frac(beat_s))
             h, sat = self._hold_hue(t0, cycle_s=64.0)
             for i, (sl, _x, _row) in enumerate(units):
                 for s_, u in zip(sl, us[i]):
@@ -25253,7 +25292,7 @@ class SceneEngine:
                         w = 0.5 + 0.5 * math.cos(math.pi * (fr - ATT) / FALL)
                     else:
                         w = 0.0
-                    lv = max(bg, w)
+                    lv = max(BG + kick * math.exp(-fr / FRESH), w)
                     self._set_slot(s_, *self._hue_rgb(hue_add(h, k * STEP),
                                                       sat * (1.0 - WHITEN * w), lv))
             self._tls.stop.wait(self._frame_wait_dt())
