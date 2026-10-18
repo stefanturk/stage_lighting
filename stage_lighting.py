@@ -5831,9 +5831,13 @@ class HeadMotion:
         "siren": dict(block="spin", kind="pendulum", team="mirror", beats=12, pan=MAX_PAN_DEG,
                       lean=MAX_TILT_DEG, nod=0, steady=True),
         "stars": dict(block="drift", team="mirror", beats=6, pan=(0, 90), lean=(30, 10)),
-        # Hollywood: searchlights in the sky, sweeping down lower now and then. Slow even
-        # though it's a Hold scene.
-        "hollywood": dict(block="drift", team="mirror", beats=8, pan=(0, 150), lean=(30, 20),
+        # Hollywood: searchlights in the sky, slow even though it's a Hold scene. The same
+        # wander as before, but neighbours swing opposite ways ("alternate": every other head
+        # left to right flips, so the two on each side cross and the halves still mirror), and
+        # higher, 7-25 deg from straight up plus the small circle, was 10-50 ("make Hollywood
+        # animations opposite of each other in some way, and also make it angle more upward",
+        # 2026-10-17).
+        "hollywood": dict(block="drift", team="alternate", beats=8, pan=(0, 150), lean=(16, 9),
                           pace="calm"),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
