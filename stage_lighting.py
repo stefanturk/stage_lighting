@@ -24626,44 +24626,37 @@ class SceneEngine:
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _normie_loop(self, r, g, b):
-        """Normie (the fixed Normal row, 2026-10-17): the Stage Front row white (the warmth
-        knob's white), every other row the scene colour, drifting slowly as All does. The flair
-        is a relay: every NORMIE_RELAY_BEATS a new shade comes in at the back row and hops
-        forward one row per hop -- through the stage rows, over the white front row, and on
-        through the audience rows ("make sure it goes though the audience rows too, we have to
-        accomodate two rows behind and in front of stage rows"). A row pops bright as the baton
-        lands and settles back over a couple of hops. Speed = beats per hop (Slow 2 .. Ultra
-        1/4); each baton shifts the hue by NORMIE_STEP, more with drift."""
-        NORMIE_RELAY_BEATS = 8.0
-        NORMIE_STEP = 1.0 / 18.0         # 20 deg a baton at no drift, 30 at half
-        REST, POP_HOPS = 0.75, 2.0
+        """Normie (the fixed Normal row, 2026-10-17; reworked 2026-10-18): every row the scene
+        colour, each a little further round the wheel than the row behind it, and the whole
+        gradient creeping forward -- back rows through the stage rows and on through the audience
+        rows ("we have to accomodate two rows behind and in front of stage rows"). Nothing ever
+        jumps: each row fades continuously into the shade the row behind it just had ("fade the
+        adjacent rows colors between the two, not a straight change like checkers. Make it
+        change very slow"). A soft brightness swell rides along with each step. The Stage Front
+        row is no longer baked white -- the Front White switch does that for any scene.
+        Speed = beats per step (Slow 32 .. Ultra 4); each step shifts the hue NORMIE_STEP, more
+        with drift. NORMIE_ROW_LAG is how many steps apart neighbouring rows sit (a GUESS)."""
+        NORMIE_STEP = 1.0 / 18.0         # 20 deg a step at no drift, 30 at half
+        NORMIE_ROW_LAG = 1.0
+        REST = 0.75
         units = self._hold_units()
         bands = self._row_bands(units)
-        white = {i for members, f in bands if f for i in members}
-        legs = [members for members, f in bands if not f]     # the relay's rows, back to front
-        hop_of = {i: q for q, members in enumerate(legs) for i in members}
-        n_legs = max(1, len(legs))
-        t0 = time.monotonic()
+        row_of = {i: q for q, (members, _f) in enumerate(bands) for i in members}
+        t0 = last = time.monotonic()
+        ph = 0.0                         # steps so far, integrated so a tempo change can't jump it
         while not self._tls.stop.is_set() and self._is_current():
+            now = time.monotonic()
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = self.scene_speeds.get('normie', 1)
-            hop_b = self.SPEED_BEATS[speed] / 4.0
-            relay_b = max(NORMIE_RELAY_BEATS, hop_b * (n_legs + 1))
-            beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
-            h, sat = self._hold_hue(t0, cycle_s=64.0)
+            ph += (now - last) / (beat_s * self.SPEED_BEATS[speed] * 4.0)
+            last = now
+            h, sat = self._hold_hue(t0, cycle_s=128.0)
             step = NORMIE_STEP * (1.0 + self.drift_amount)
-            wr, wg, wb = self._warm_white()
             for i in range(len(units)):
-                if i in white:
-                    self._paint_unit(units, i, (wr, wg, wb))
-                    continue
-                # the last baton to have reached this row, and how long ago (in hops)
-                local = beats - hop_of.get(i, 0) * hop_b
-                k = math.floor(local / relay_b)
-                since = (local - k * relay_b) / hop_b
-                pop = max(0.0, 1.0 - since / POP_HOPS)
-                lv = REST + (1.0 - REST) * pop
-                self._paint_unit(units, i, self._hue_rgb(h + k * step, sat, lv))
+                local = ph - row_of.get(i, 0) * NORMIE_ROW_LAG
+                swell = 0.5 - 0.5 * math.cos(2 * math.pi * local)
+                lv = REST + (1.0 - REST) * swell
+                self._paint_unit(units, i, self._hue_rgb(h + local * step, sat, lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
