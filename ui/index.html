@@ -1322,6 +1322,7 @@
     /* Row scenes (2026-10-17): horizontal bands, one per stage row. */
     .s-shift    { background: linear-gradient(180deg, #7a1530 0 33%, #0f5a5a 33% 66%, #0a0a0a 66% 100%); color: #ffd6e0; text-shadow: 0 0 3px #000; }
     .s-layers   { background: linear-gradient(180deg, #1a3a7a 0 25%, #7a5a1a 25% 50%, #1a3a7a 50% 75%, #7a5a1a 75% 100%); color: #e8ecff; text-shadow: 0 0 3px #000; }
+    .s-normie   { background: linear-gradient(180deg, #2a1a5a 0 30%, #3a2a7a 30% 60%, #f2ede4 60% 100%); color: #222; text-shadow: 0 0 3px #fff; }
     .s-explode  { background: radial-gradient(circle at 50% 50%, #ffd000 0%, #ff7a00 35%, #5a1500 70%, #1a0500 100%); color: #ffe0a0; }
     .s-blackout { background: #000; color: #ccc; border-color: #111; }
     .s-disco    { background: conic-gradient(from 30deg, #ff0000, #ff6600, #ffcc00, #ff0066, #cc0033, #ff0000); color: #fff; }
@@ -3172,6 +3173,8 @@
     // The fixed row, never favorited (was "Dynamic" until 2026-10-17).
     { section: 'Normal' },
     { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
+    // Normie (2026-10-17) took Strobe's place: front row white, the rest a relay of colour.
+    { id: 'normie',    cls: 's-normie',   label: 'Normie',     icon: '▤' },
     { id: 'pulse',     cls: 's-pulse',    label: 'Dim',        icon: '◉' },
     { id: 'off',       cls: 's-off',      label: 'Off',        icon: '○' },
   ];

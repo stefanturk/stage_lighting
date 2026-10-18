@@ -5840,9 +5840,11 @@ class HeadMotion:
         "hollywood": dict(block="drift", team="alternate", beats=8, pan=(0, 150), lean=(16, 9),
                           pace="calm"),
         # The row scenes (2026-10-17). Shift: a quick mirrored sway, high; Layers: a slow
-        # wander toward the audience.
+        # wander toward the audience; Normie: very slow, nearly straight up, like Fireworks.
         "shift": dict(block="orbit", team="mirror", beats=8, az=0, pan=40, lean=40, nod=10),
         "layers": dict(block="drift", team="mirror", beats=8, pan=(0, 90), lean=(40, 15),
+                       pace="calm"),
+        "normie": dict(block="drift", team="mirror", beats=12, pan=(0, 40), lean=(25, 10),
                        pace="calm"),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
@@ -11983,7 +11985,7 @@ class SceneEngine:
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
-        "shift", "layers",
+        "shift", "layers", "normie",
     })
     # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
     # park over them: picking one of these is an explicit statement that the rig should stop
@@ -12129,6 +12131,7 @@ class SceneEngine:
         # The row scenes (2026-10-17) paint every slot every frame, so the gate is all they need.
         "shift":       {"kind": "bloom", "gate_strips": True},
         "layers":      {"kind": "bloom", "gate_strips": True},
+        "normie":      {"kind": "bloom", "gate_strips": True},
         # Front/Back/Left/Right/Center were retired 2026-10-12 for the Hold row. Stage (was
         # Center Front) is the one location scene left.
         "stage":       {"kind": "location", "direction": "converge"},
@@ -19535,6 +19538,8 @@ class SceneEngine:
             self._start(lambda: self._shift_loop(r, g, b))
         elif name == "layers":
             self._start(lambda: self._layers_loop(r, g, b))
+        elif name == "normie":
+            self._start(lambda: self._normie_loop(r, g, b))
         elif name == "disco":
             self._start(lambda: self._disco_loop(r, g, b))
         elif name == "strobe":
@@ -24527,7 +24532,7 @@ class SceneEngine:
                     self._set_slot(slot, int(cr * x), int(cg * x), int(cb * x))
             self._tls.stop.wait(self._frame_wait_dt(stride_s))
 
-    # ── Row scenes (2026-10-17): Shift, Layers ──────────────────────────────
+    # ── Row scenes (2026-10-17): Shift, Layers, Normie ────────────────────────
     # "We need a new scene with more row to row discrepancies, for example front row is one color
     # and every other row is opposite". They paint whole lights (_hold_units) by map ROW, back to
     # front, every frame, and enter through the bloom gate (SCENE_ROLLOUT) like Ocean.
@@ -24628,6 +24633,47 @@ class SceneEngine:
                 w = 0.5 + 0.5 * math.sin(2 * math.pi * (xs[i] * 1.2 - way * wave_ph))
                 lv = (FLOOR + (1.0 - FLOOR) * w) * dip
                 self._paint_unit(units, i, self._hue_rgb(h + 0.5 * which, sat, lv))
+            self._tls.stop.wait(self._frame_wait_dt())
+
+    def _normie_loop(self, r, g, b):
+        """Normie (the fixed Normal row, 2026-10-17): the Stage Front row white (the warmth
+        knob's white), every other row the scene colour, drifting slowly as All does. The flair
+        is a relay: every NORMIE_RELAY_BEATS a new shade comes in at the back row and hops
+        forward one row per hop -- through the stage rows, over the white front row, and on
+        through the audience rows ("make sure it goes though the audience rows too, we have to
+        accomodate two rows behind and in front of stage rows"). A row pops bright as the baton
+        lands and settles back over a couple of hops. Speed = beats per hop (Slow 2 .. Ultra
+        1/4); each baton shifts the hue by NORMIE_STEP, more with drift."""
+        NORMIE_RELAY_BEATS = 8.0
+        NORMIE_STEP = 1.0 / 18.0         # 20 deg a baton at no drift, 30 at half
+        REST, POP_HOPS = 0.75, 2.0
+        units = self._hold_units()
+        bands = self._row_bands(units)
+        white = {i for members, f in bands if f for i in members}
+        legs = [members for members, f in bands if not f]     # the relay's rows, back to front
+        hop_of = {i: q for q, members in enumerate(legs) for i in members}
+        n_legs = max(1, len(legs))
+        t0 = time.monotonic()
+        while not self._tls.stop.is_set() and self._is_current():
+            beat_s = max(0.1, self.tap.beat_seconds)
+            speed = self.scene_speeds.get('normie', 1)
+            hop_b = self.SPEED_BEATS[speed] / 4.0
+            relay_b = max(NORMIE_RELAY_BEATS, hop_b * (n_legs + 1))
+            beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
+            h, sat = self._hold_hue(t0, cycle_s=64.0)
+            step = NORMIE_STEP * (1.0 + self.drift_amount)
+            wr, wg, wb = self._warm_white()
+            for i in range(len(units)):
+                if i in white:
+                    self._paint_unit(units, i, (wr, wg, wb))
+                    continue
+                # the last baton to have reached this row, and how long ago (in hops)
+                local = beats - hop_of.get(i, 0) * hop_b
+                k = math.floor(local / relay_b)
+                since = (local - k * relay_b) / hop_b
+                pop = max(0.0, 1.0 - since / POP_HOPS)
+                lv = REST + (1.0 - REST) * pop
+                self._paint_unit(units, i, self._hue_rgb(h + k * step, sat, lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
