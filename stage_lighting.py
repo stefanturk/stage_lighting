@@ -5864,14 +5864,23 @@ class HeadMotion:
                           pace="calm"),
         # The row scenes (2026-10-17). Shift: a quick mirrored sway, high; Layers: a slow
         # wander toward the audience; Normie: very slow, nearly straight up, like Fireworks.
-        "shift": dict(block="orbit", team="mirror", beats=8, az=0, pan=40, lean=40, nod=10),
-        "layers": dict(block="drift", team="mirror", beats=8, pan=(0, 90), lean=(40, 15),
-                       pace="calm"),
+        # 2026-10-18 ("We need more of our non-laser swivel scenes to use a lower elevation ...
+        # big swings if they are in the right direction"): Shift swings like Rainbow but toward
+        # and away from the audience, a big ~160 degree arc from over the crowd to over the band,
+        # stopping 10 short of level; lit_max lets it be quick (a GUESS at what the motor takes).
+        "shift": dict(block="swing", team="mirror", beats=6, az=0, amp=80, lit_max=320.0),
+        # Layers: low, just above the crowd's heads, fanning +/-50 either side, mirrored so the
+        # beams cross mid-crowd; the lean holds still (steps=False).
+        "layers": dict(block="orbit", team="mirror", beats=16, az=0, pan=50, lean=74, nod=3,
+                       steps=False, pace="calm"),
         # Normie: dark and straight up, like Dim ("Normie can have the swivel lights just off",
         # 2026-10-18).
         "normie": _HOME,
         # Core (2026-10-18): a gentle mirrored sway over the band, like Shift but calmer.
-        "core": dict(block="orbit", team="mirror", beats=8, az=0, pan=50, lean=45, nod=10),
+        # 2026-10-18: a spiral on the back wall -- facing the band 45 up, circles growing from
+        # 4 to 30 degrees over 4 turns, a dark collapse, again; the sides turn opposite ways.
+        "core": dict(block="spiral", team="mirror", beats=16, az=180, lean=45, r=(4.0, 30.0),
+                     turns=4, back=0.5),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -6815,6 +6824,11 @@ class HeadMotion:
                     + 2.0 * math.pi * math.hypot(*self.DRIFT_CIRCLE)) / v
         if block == "swing":
             return 2.0 * math.pi * spec["amp"] / v
+        if block == "spiral":
+            rp = spec["r"][1] / max(0.35, math.sin(math.radians(spec["lean"])))
+            return 2.0 * math.pi * rp * (spec["turns"] + spec["back"]) / v
+        if block == "liss":
+            return 2.0 * math.pi * math.hypot(3.0 * spec["pan"], 2.0 * spec["nod"]) / v
         if block == "sway":
             return 2.0 * math.pi * spec["pan"] * self.SWAY_RATE[1] / v
         if block == "spin":
@@ -6914,8 +6928,32 @@ class HeadMotion:
             pan = spec["az"] + spec["pan"] * math.sin(w)
             ratio = spec.get("ratio", 1)     # 1: a circle; 2: a figure-8 (never both ends at once)
             tilt = spec["lean"] + spec["nod"] * (math.cos(w) if ratio == 1 else math.sin(ratio * w))
-            tilt += self._lean_drift(spec["lean"], self.phase - lag)
+            if spec.get("steps", True):      # off: hold the lean (Layers' low fan)
+                tilt += self._lean_drift(spec["lean"], self.phase - lag)
             return pan * sign, tilt, 1.0
+        if block == "spiral":
+            # Core (2026-10-18): from a small circle on the back wall, circles growing steadily
+            # bigger over `turns`, then a quick dark collapse back to the small one, and again.
+            # Mirrored, so the two sides of the stage turn opposite ways. Pan is stretched by
+            # 1/sin(lean) so the circle lands round on the wall rather than squashed.
+            turns, back = float(spec["turns"]), float(spec["back"])
+            r0, r1 = spec["r"]
+            cyc = (self.phase - lag) * (turns + back)      # circles so far
+            m = cyc % (turns + back)
+            if m < turns:
+                r, beam = r0 + (r1 - r0) * (m / turns), 1.0
+            else:
+                r, beam = r1 + (r0 - r1) * self._ease((m - turns) / back), 0.0
+            w = 2.0 * math.pi * cyc
+            sq = max(0.35, math.sin(math.radians(spec["lean"])))
+            return ((spec["az"] + (r / sq) * math.sin(w)) * sign,
+                    spec["lean"] + r * math.cos(w), beam)
+        if block == "liss":
+            # Moire (2026-10-18): a Lissajous figure, pan 3 times round for every 2 of tilt, so
+            # the beam traces a slow knotted loop that only repeats once a cycle.
+            w = 2.0 * math.pi * (self.phase - lag)
+            return ((spec["az"] + spec["pan"] * math.sin(3.0 * w)) * sign,
+                    spec["lean"] + spec["nod"] * math.sin(2.0 * w + math.pi / 4.0), 1.0)
         if block == "sway":             # Stars: straight up, each head its own slow swing
             lo, hi = self.SWAY_RATE
             mult = self._rng("sway", key).uniform(lo, hi)
@@ -7163,7 +7201,8 @@ class HeadMotion:
             repaint = True
         else:
             repaint = False
-        dark_moves = block in ("spin", "stroke", "hop") and spec.get("kind") != "pendulum"
+        dark_moves = (block in ("spin", "stroke", "hop", "spiral")
+                      and spec.get("kind") != "pendulum")
         # The real audience is aim_offset_deg from the scene's pan 0 (-45: the user saw +pan turn
         # counter-clockwise, 2026-10-14, confirmed with pose_try). Every pose is turned by it, in the
         # head's own frame, so glides and the rollout start where the head really is. Home
@@ -7191,7 +7230,7 @@ class HeadMotion:
         for start, (k, n, side, d) in team.items():
             pan, tilt, want = self._scene_pose(start, k, n, side, d, now, beat_s, eng)
             pan += aim
-            if "az" in spec and block in ("orbit", "swing"):
+            if "az" in spec and block in ("orbit", "swing", "spiral", "liss"):
                 # a zone centre turned past the back (Background: 180 + 45) is the same
                 # direction the other way round, inside the travel
                 c = spec["az"] * self._sign_lag(spec, k, n, side, d)[0] + aim
