@@ -16151,6 +16151,7 @@ class SceneEngine:
                     if ip in boot_absent:
                         threshold = 1
                     if ip in found:
+                        first = ip not in heard_once
                         heard_once.add(ip)
                         boot_absent.discard(ip)     # threshold above already used it
                         # Stamped for the health monitor, which asks the same question of the
@@ -16162,7 +16163,20 @@ class SceneEngine:
                         self._strip_probe_ok_t[ip] = now_ok
                         # _on_light_joined may already have re-armed it on its way back onto
                         # the wifi; a second re-arm would be a second blink.
-                        if misses.get(ip, 0) >= threshold and self._rearmed_recently(ip):
+                        if first and not self._rearmed_recently(ip):
+                            # First answer this run (2026-10-18): after a whole-rig power-on the
+                            # strip's one razer-ON at attach often lands while it is still
+                            # booting, and a strip that then answers straight away (or misses
+                            # fewer than `threshold` probes) was never re-armed -- it sat dark
+                            # until Re-sync. Arm it once now. This is first contact, not a guess
+                            # re-arm, so the Auto Re-arm switch does not block it; worst case it
+                            # is one extra blink per strip per run.
+                            print(f"[Strips] {ip} answered for the first time — razer armed")
+                            _diag_record("FIRST-ARM", f"{ip} first answer this run — armed")
+                            self.strips.rearm(ip)
+                            self._strip_worker_rearm(ip)
+                            self._stamp_rearm(ip)
+                        elif misses.get(ip, 0) >= threshold and self._rearmed_recently(ip):
                             _diag_record("REARM", f"{ip} back after {misses[ip]} missed probes"
                                                   " — already re-armed on joining")
                         elif (misses.get(ip, 0) >= threshold

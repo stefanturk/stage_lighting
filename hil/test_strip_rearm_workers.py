@@ -98,7 +98,13 @@ def main():
                                 daemon=True)
         t.start()
         time.sleep(0.2)
-        check("a healthy strip is left alone", eng.rearmed == [], "%r" % (eng.rearmed,))
+        # First answer this run (2026-10-18): after a whole-rig power-on the one razer-ON sent
+        # at attach can land while the strip is still booting, so the first answer arms it once.
+        check("a strip's first answer this run arms it exactly once",
+              sorted(eng.rearmed) == sorted([LOCAL, BRIDGE]), "%r" % (eng.rearmed,))
+        eng.rearmed.clear()
+        time.sleep(0.2)
+        check("...then a healthy strip is left alone", eng.rearmed == [], "%r" % (eng.rearmed,))
 
         reachable.clear()                             # both strips unplugged
         time.sleep(0.2)
