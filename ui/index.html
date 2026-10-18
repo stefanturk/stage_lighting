@@ -2765,7 +2765,7 @@
         </label>
         <!-- Lasers on/off for every swivel (2026-10-16: "a way to turn off lasers entirely, if
              someone told us not to"). The server holds the laser channel at 0 while it's off. -->
-        <label class="device-check" title="Allow the green lasers on the DMX Swivel lights. Off: lasers never come on, LASER button included.">
+        <label class="device-check" title="Allow the green lasers on the DMX Swivel lights. Off: their lasers never come on, LASER button included. (The DMX Laser has its own box.)">
           <input id="dmx-lasers-on" type="checkbox" checked onchange="applyDmxLasersOn(this)">
           <span class="device-sku">Lasers</span>
         </label>
@@ -2784,11 +2784,19 @@
       <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
       <!-- The AMKI laser light (2026-10-17): just one, so a tick box and no qty. On: Remap
            offers it as a new light; its LEDs paint like a Fixed light, its lasers follow the
-           swivels' (and the Lasers box above). -->
+           swivels'. Its own Lasers and LEDs boxes (2026-10-18), separate from the swivels'. -->
       <div class="device-item">
         <label class="device-check" title="Switch the DMX Laser light on/off. Off: dark, and Map skips it.">
           <input id="dmx-amki-on" type="checkbox" onchange="applyDmxAmkiOn(this)">
           <span class="device-sku">DMX Laser</span>
+        </label>
+        <label class="device-check" title="Allow the DMX Laser's lasers. Off: its lasers never come on, LASER button included.">
+          <input id="dmx-amki-lasers" type="checkbox" checked onchange="applyDmxAmkiPart('lasers', this)">
+          <span class="device-sku">Lasers</span>
+        </label>
+        <label class="device-check" title="Allow the DMX Laser's coloured LEDs. Off: only its lasers and UV light.">
+          <input id="dmx-amki-leds" type="checkbox" checked onchange="applyDmxAmkiPart('leds', this)">
+          <span class="device-sku">LEDs</span>
         </label>
         <span style="flex:1"></span>
         <span class="device-net">Wired</span>
@@ -6016,6 +6024,8 @@
       document.getElementById('dmx-lasers-on').checked = setResp.dmx_lasers_on !== false;
       document.getElementById('dmx-beam-cut').checked = setResp.dmx_beam_cut !== false;
       document.getElementById('dmx-amki-on').checked = !!setResp.dmx_amki_on;
+      document.getElementById('dmx-amki-lasers').checked = setResp.dmx_amki_lasers !== false;
+      document.getElementById('dmx-amki-leds').checked = setResp.dmx_amki_leds !== false;
       amkiStart = setResp.dmx_amki_start || 85;
       showAmkiAddr(!!setResp.dmx_amki_on);
       headAddrs = setResp.dmx_head_addresses || [];
@@ -6224,6 +6234,19 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dmx_enabled: true, dmx_amki_on: box.checked }),
+      });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  // The DMX Laser's own Lasers / LEDs boxes (2026-10-18).
+  async function applyDmxAmkiPart(part, box) {
+    const body = {};
+    body['dmx_amki_' + part] = box.checked;
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
       });
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }

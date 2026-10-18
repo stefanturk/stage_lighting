@@ -5080,6 +5080,11 @@ class DmxOutput:
         a.update(c.get("amki") or {})
         st = max(1, min(512 - self.AMKI_FOOTPRINT + 1, int(a["start"])))
         self.amki_start = st if bool(a["on"]) else None
+        # The DMX Laser's own Lasers and LEDs boxes (Devices, 2026-10-18: "The new laser needs a
+        # laser on off switch too ... should also have a "LED" Enable disable"). Independent of
+        # the swivels' Lasers box. Enforced in set_amki / set_rgb, where the levels reach the wire.
+        self.amki_lasers_on = bool(a.get("lasers", True))
+        self.amki_leds_on = bool(a.get("leds", True))
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
@@ -5261,14 +5266,14 @@ class DmxOutput:
 
     def set_amki(self, **vals):
         """Raw 0..255 values on the AMKI's named channels (AMKI_CH: red_l, red_r, green, blue,
-        motor, uv); mode is held at DMX. Lasers are held 0 while Devices' Lasers box is off."""
+        motor, uv); mode is held at DMX. Lasers are held 0 while its Devices Lasers box is off."""
         if not self.amki_start:
             return
         base = self.amki_start - 1
         with self._lock:
             self.buf[base + self.AMKI_CH["mode"] - 1] = 0
             for key, val in vals.items():
-                if key in ("red_l", "red_r", "green", "blue") and not self.lasers_on:
+                if key in ("red_l", "red_r", "green", "blue") and not self.amki_lasers_on:
                     val = 0
                 i = base + self.AMKI_CH[key] - 1
                 v = max(0, min(255, int(val)))
@@ -5348,7 +5353,7 @@ class DmxOutput:
             # 0 the LEDs show nothing whatever the colour. Lasers/UV/motor are HeadMotion's.
             ch = self.AMKI_CH
             self._amki_rgb = (r, g, b)
-            if not self.amki_led_on:
+            if not (self.amki_led_on and self.amki_leds_on):
                 r = g = b = 0
             with self._lock:
                 self.buf[base + ch["mode"] - 1] = 0
@@ -5696,9 +5701,12 @@ def dmx_configure(cfg):
         with new._lock:
             for s in new.head_starts:
                 new.buf[s - 1 + int(new.head["laser"]) - 1] = 0
-            if new.amki_start:
-                for key in ("red_l", "red_r", "green", "blue"):
-                    new.buf[new.amki_start - 1 + new.AMKI_CH[key] - 1] = 0
+    if new.amki_start and not (new.amki_lasers_on and new.amki_leds_on):
+        with new._lock:
+            for key in (("red_l", "red_r", "green", "blue") if not new.amki_lasers_on else ()):
+                new.buf[new.amki_start - 1 + new.AMKI_CH[key] - 1] = 0
+            for off in (new.AMKI_CH["rgb"] if not new.amki_leds_on else ()):
+                new.buf[new.amki_start - 1 + off - 1] = 0
     _DMX[0] = new
     return _DMX[0]
 
@@ -6561,7 +6569,7 @@ class HeadMotion:
     def _tick_amki(self, dmx, now, dt):
         eng = self.engine
         name = getattr(eng, "current", None) or "off"
-        want = 1.0 if (self.laser_on and dmx.lasers_on) else 0.0
+        want = 1.0 if (self.laser_on and dmx.amki_lasers_on) else 0.0
         self._amki_gate += (want - self._amki_gate) * min(1.0, dt / self.AMKI_GATE_S)
         g = self._amki_gate
         speed = max(0, min(3, int(getattr(eng, "scene_speeds", {}).get(name, 1))))
@@ -6586,7 +6594,7 @@ class HeadMotion:
         # instead of the slow rotation (no gate ease either -- it would smear each turn).
         turn = self._turn(name)
         if turn is not None:
-            on = 1.0 if ((turn[0] or self.laser_held) and dmx.lasers_on) else 0.0
+            on = 1.0 if ((turn[0] or self.laser_held) and dmx.amki_lasers_on) else 0.0
             lv = {key: on for key in self.AMKI_LASER_ORDER}
             g = 1.0
         # Dark scenes: UV and lasers only, no LEDs ("For the dark scenes (ocean through aurora),
@@ -27696,6 +27704,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_lasers_on": dmx_output().lasers_on,
                             "dmx_beam_cut": dmx_output().beam_cut,
                             "dmx_amki_on": dmx_output().amki_start is not None,
+                            "dmx_amki_lasers": dmx_output().amki_lasers_on,
+                            "dmx_amki_leds": dmx_output().amki_leds_on,
                             "dmx_amki_start": DmxOutput(dict(
                                 s.get("dmx") or {}, amki=dict(
                                     (s.get("dmx") or {}).get("amki") or {}, on=True))
@@ -28570,7 +28580,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
                 if ("dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body
-                        or "dmx_amki_on" in body or "dmx_beam_cut" in body):
+                        or "dmx_amki_on" in body or "dmx_beam_cut" in body
+                        or "dmx_amki_lasers" in body or "dmx_amki_leds" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -28586,6 +28597,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                               beam_cut=bool(body["dmx_beam_cut"]))
                         if "dmx_amki_on" in body:
                             d["amki"] = dict(d.get("amki") or {}, on=bool(body["dmx_amki_on"]))
+                        for key in ("lasers", "leds"):
+                            if "dmx_amki_" + key in body:
+                                d["amki"] = dict(d.get("amki") or {},
+                                                 **{key: bool(body["dmx_amki_" + key])})
                         data["dmx"] = d
                     mutate_settings(_merge_dmx_types)
                     if not engine._sim_devices and "dmx_count" not in body:
