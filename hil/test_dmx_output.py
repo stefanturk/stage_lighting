@@ -239,9 +239,17 @@ def main():
         check("Heartbeat: both take turns, with dark gaps between",
               las_n > 0 and lit_n > 0 and dark_n > 0
               and lit_n < 0.5 * len(samples), (las_n, lit_n, dark_n, len(samples)))
-        # Holding the playing scene strobes it (2026-10-17): the Beat Light transform and the
-        # DMX mask flip together, and both let go on release
+        # Holding a Standard scene sends comets, no strobe (2026-10-18)
         eng.set_scene("rainbow", instant=True, reason="test")
+        time.sleep(0.5)
+        eng.tapchase_start()
+        time.sleep(0.5)
+        check("held Standard scene: comets, no strobe",
+              eng._hold_strobe is None and not dmx.strobe_dark and not eng._tapchase_strobe)
+        eng.tapchase_stop()
+        # Holding a Crazy scene strobes it (2026-10-17): the Beat Light transform and the
+        # DMX mask flip together, and both let go on release
+        eng.set_scene("split", instant=True, reason="test")
         time.sleep(0.5)
         eng.tapchase_start()
         flips, darks, prev = 0, 0, None

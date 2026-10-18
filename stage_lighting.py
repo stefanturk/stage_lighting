@@ -12694,6 +12694,9 @@ class SceneEngine:
         # The hold also strobes the scene (see _hold_strobe_tick): None = not strobing, else
         # [lit parity, last half-tick index, dark now].
         self._hold_strobe = None
+        # Which hold this is (set by tapchase_start): True = the strobe (Crazy and Hold rows),
+        # False = the comets (Dark, Standard, the Normal row). HeadMotion reads it too.
+        self._tapchase_strobe = False
         # Set by tapchase_start(). Lets the loop park on a long wait while no hold is engaged
         # instead of waking 50x/second to read one boolean — see _tapchase_loop.
         self._tapchase_wake = threading.Event()
@@ -20024,8 +20027,15 @@ class SceneEngine:
         self._tapchase_dir = random.choice((1, -1))
         self._tapchase_pos = 0
         self._tapchase_last_half = None
+        # Comets OR strobe, never both ("The "strobe when holding a scene" doesnt work
+        # especially well, maybe because we are doing comets too. Instead, lets make this hold
+        # on same scene do comets for all the dark and standard scenes (and Normal), and do
+        # strobe only for the crazy and hold scenes", 2026-10-18). Strobe is a Hold scene, so
+        # holding it strobes as it always did.
+        self._tapchase_strobe = (self.current in self.SCENE_GROUPS["CRAZY"]
+                                 or self.current in self.HOLD_SCENES)
         self._tapchase_active = True
-        if self.current != "off":           # Off's hold is the comets alone
+        if self._tapchase_strobe:
             # Beat Light steps aside: the strobe owns the same wire transform. Any flash in
             # flight is abandoned (its gen goes stale), and the cycle is closed for it.
             self._pulse_gen += 1
@@ -20048,9 +20058,9 @@ class SceneEngine:
         _tm_close(self._tm_tapchase)
         self._tm_tapchase = None
 
-    # Holding the playing scene strobes it at Strobe's Fast rate, on top of the tap wave ("Make
-    # holding the current scene also stobe that scene! ... we can just strobe at the speed the
-    # Strobe Fast does", 2026-10-17; "Strobe + wave"). Done with Beat Light's own wire transform
+    # Holding a Crazy or Hold scene strobes it at Strobe's Fast rate ("Make holding the current
+    # scene also stobe that scene! ... we can just strobe at the speed the Strobe Fast does",
+    # 2026-10-17); every other row gets the comets instead (2026-10-18, see tapchase_start). Done with Beat Light's own wire transform
     # (blend 0 at cap 0 is black, see _pulse_peak), so it reaches bulbs, strips in every worker
     # and the iPad map without any scene knowing; DmxOutput.strobe_dark does the wired lights.
     HOLD_STROBE_SPEED = 2               # an index into SPEED_STROBE: Fast
@@ -20227,7 +20237,8 @@ class SceneEngine:
                     hi = self._beat_index(step_s)
                     if hi != self._tapchase_last_half:
                         self._tapchase_last_half = hi
-                        self._tapchase_step()
+                        if not self._tapchase_strobe:   # a strobe hold sends no comets
+                            self._tapchase_step()
                 else:
                     self._tapchase_last_half = None
             except Exception as e:
