@@ -17672,9 +17672,13 @@ class SceneEngine:
     # to white on some"): "white" leans the flash to the warmth knob's white, "opposite" to
     # each pixel's own complement; the number is how far (1 = all the way). Every other scene
     # flashes its own colour brighter, as before. Which scenes and how far are GUESSES.
-    BEAT_TINT = {"all": ("white", 0.85), "normie": ("white", 0.85), "layers": ("white", 0.7),
-                 "ocean": ("opposite", 0.7), "aurora": ("opposite", 0.7),
-                 "mirror": ("opposite", 0.7)}
+    # Softened 2026-10-18 ("Ocean's new opposite color beat light just looks white and its too
+    # hard ... just more of the same colors but whiter"; "the color should not usually be
+    # fully changed, unless its a crazy scene"): a partial lean to white keeps the pixel's own
+    # hue, only paler. "opposite" stays available for Crazy scenes; none uses it yet.
+    BEAT_TINT = {"all": ("white", 0.5), "normie": ("white", 0.5), "layers": ("white", 0.35),
+                 "ocean": ("white", 0.35), "aurora": ("white", 0.35),
+                 "mirror": ("white", 0.35)}
 
     def _beat_tint(self):
         """The flash tint for the playing scene: None or (w, r, g, b), r < 0 = complement."""
