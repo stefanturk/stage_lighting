@@ -24674,11 +24674,16 @@ class SceneEngine:
         """Shift, revamped for the Crazy row 2026-10-17 (was diagonal bright/dim stripes, with no
         button since August): the rows take turns -- the colour, its opposite, nearly dark --
         and the pattern steps back one row every step, front to back, so bands of colour march
-        away from the audience. Each light snaps full on its step and sags to SAG before the
-        next. One row on the map: the lights along it take the turns instead. Speed = beats per
-        step (Slow 2 .. Ultra 1/4); drift walks the colour."""
+        away from the audience. One row on the map: the lights along it take the turns instead.
+        Reworked 2026-10-18 ("Shift's effect needs to be more gradual as a fading rather than a
+        hard change"; "less fast by 1/2"): each light fades into its next turn over the back
+        FADE of the step instead of snapping full and sagging, steps are twice as long, and on a
+        strip the change runs along it from the inner end out (SEG_LAG of a step), so the bands
+        visibly march. Speed = beats per step (Slow 4 .. Ultra 1/2); drift walks the colour.
+        FADE and SEG_LAG are GUESSES."""
         PATTERN = (0, 1, None)       # colour, opposite, dark -- one row each
-        DARK_LV, SAG = 0.06, 0.55
+        DARK_LV = 0.06
+        FADE, SEG_LAG = 0.6, 0.35    # of a step
         units = self._hold_units()
         bands = self._row_bands(units)
         place = {}                   # unit -> its place counted from the front
@@ -24689,20 +24694,24 @@ class SceneEngine:
         else:
             for i, (rk, _n) in self._row_ranks(units).items():
                 place[i] = rk
+        us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             speed = self.scene_speeds.get('shift', 1)
-            step_s = max(0.05, self.tap.beat_seconds * self.SPEED_BEATS[speed] / 4.0)
+            step_s = max(0.1, self.tap.beat_seconds * self.SPEED_BEATS[speed] / 2.0)
             k, f = self._beat_index(step_s), self._beat_frac(step_s)
             h, sat = self._hold_hue(t0, cycle_s=32.0)
-            lv = 1.0 - (1.0 - SAG) * f
-            for i in range(len(units)):
-                which = PATTERN[(place.get(i, 0) - k) % len(PATTERN)]
-                if which is None:
-                    rgb = self._hue_rgb(h, sat, DARK_LV)
-                else:
-                    rgb = self._hue_rgb(hue_add(h, 0.5 * which), sat, lv)
-                self._paint_unit(units, i, rgb)
+            full = (self._hue_rgb(h, sat, 1.0), self._hue_rgb(hue_add(h, 0.5), sat, 1.0))
+            for i, (sl, _x, _row) in enumerate(units):
+                pl = place.get(i, 0)
+                for s_, u in zip(sl, us[i]):
+                    ph = k + f - u * SEG_LAG
+                    kk = math.floor(ph)
+                    e = self._smooth((ph - kk - (1.0 - FADE)) / FADE)
+                    a, b_ = PATTERN[(pl - kk) % 3], PATTERN[(pl - kk - 1) % 3]
+                    ca, la = (full[0], DARK_LV) if a is None else (full[a], 1.0)
+                    cb, lb = (full[0], DARK_LV) if b_ is None else (full[b_], 1.0)
+                    self._set_slot(s_, *self._crossfade_rgb(ca, cb, e, la + (lb - la) * e))
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
