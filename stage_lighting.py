@@ -22826,7 +22826,7 @@ class SceneEngine:
             Dt = min(len(track), max(1, round(total * len(track) / max(1, n_all))))
             off = random.randrange(len(track))
             dots.append([[((len(track) * k) // Dt + off) % len(track), random.choice([1, -1]),
-                          random.uniform(0.75, 1.25)] for k in range(Dt)])
+                          random.uniform(1.0, 1.4)] for k in range(Dt)])
         prev = [(d["r"], d["g"], d["b"]) for d in self.virtual.state()]
         # strip_prev holds each segment's RAW (pre-window) prior target, not the windowed _strip_buf
         # value — blending raw-with-raw and letting _set_slot's single _bri_apply window the result
@@ -22920,6 +22920,12 @@ class SceneEngine:
         last_beat = self._beat_index(self.tap.beat_seconds *
                                      self.SPEED_CHASE[self.scene_speeds.get('chase', 1)])
         FLIP_PROB = 0.08   # per-beat chance a dot flips direction on its own (not just on collision)
+        # Soft edges (2026-10-18, "I want lights to fade instead of having harsh discontinuity"):
+        # a cell lights up over the last cell of the head's approach instead of snapping on, and
+        # never falls faster than FADE_S -- so a dot that turns round leaves its old tail to fade
+        # rather than blinking it out. FADE_S is a GUESS.
+        FADE_S = 0.15
+        fac_prev = {}
         prev_t = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             now_m = time.monotonic()
@@ -22938,13 +22944,18 @@ class SceneEngine:
                 # dot's own jittered speed (clamped so a fast dot arrives early and holds, never
                 # overshoots past the next beat step).
                 heads = [((d[0] + d[1] * min(1.0, frac * d[2])) % L, d[1]) for d in dots[ti]]
+                keep = math.exp(-dt / FADE_S)
                 for ci, slot in enumerate(track):
                     dev = self._slots[slot][0] if slot < len(self._slots) else slot
                     factor = 0.0
                     for head, dirn in heads:
                         k = (dirn * (head - ci)) % L   # cells behind this dot's head along its travel
-                        if k < self.TAIL_LEN:
-                            factor = max(factor, self.TAIL_DECAY ** k)
+                        if k < min(self.TAIL_LEN, max(1, L - 1)):   # (a short track's
+                            factor = max(factor, self.TAIL_DECAY ** k)  # tail must not wrap)
+                        elif L > 1 and k > L - 1:      # the cell the head is about to reach
+                            factor = max(factor, self._smooth(k - (L - 1)))
+                    factor = max(factor, fac_prev.get(slot, 0.0) * keep)
+                    fac_prev[slot] = factor
                     br = fr + (hr - fr) * factor
                     bg = fg + (hg - fg) * factor
                     bb = fb + (hb - fb) * factor
@@ -23016,7 +23027,9 @@ class SceneEngine:
                         d[0] = (d[0] + d[1]) % len(track)
                         if random.random() < FLIP_PROB:
                             d[1] *= -1
-                        d[2] = random.uniform(0.75, 1.25)
+                        # >= 1: every dot reaches its next cell by the beat (a fast one early,
+                        # then holds). Below 1 a slow dot jumped the rest of the way on the beat.
+                        d[2] = random.uniform(1.0, 1.4)
                     self._disperse(dots[ti], len(track))
             last_beat = bi
             self._tls.stop.wait(self._frame_wait_dt(beat_s))
