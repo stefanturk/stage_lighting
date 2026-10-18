@@ -5839,8 +5839,11 @@ class HeadMotion:
         # 2026-10-17).
         "hollywood": dict(block="drift", team="alternate", beats=8, pan=(0, 150), lean=(16, 9),
                           pace="calm"),
-        # The row scenes (2026-10-17). Shift: a quick mirrored sway, high.
+        # The row scenes (2026-10-17). Shift: a quick mirrored sway, high; Layers: a slow
+        # wander toward the audience.
         "shift": dict(block="orbit", team="mirror", beats=8, az=0, pan=40, lean=40, nod=10),
+        "layers": dict(block="drift", team="mirror", beats=8, pan=(0, 90), lean=(40, 15),
+                       pace="calm"),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -11943,7 +11946,7 @@ class SceneEngine:
         # Stars moved here from Hold 2026-10-17 ("Stars doesnt need to be hold, should be dark").
         "DARK": ["ocean", "sparkle", "chase", "aurora", "stars"],
         # Layers and Shift (2026-10-17): the row scenes, a 5th option each (_row_bands).
-        "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow"],
+        "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow", "layers"],
         "CRAZY": ["split", "checkers", "heartbeat", "disco", "shift"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"] + SCENE_GROUPS["CRAZY"]
@@ -11980,7 +11983,7 @@ class SceneEngine:
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
-        "shift",
+        "shift", "layers",
     })
     # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
     # park over them: picking one of these is an explicit statement that the rig should stop
@@ -12125,6 +12128,7 @@ class SceneEngine:
         "heartbeat":   {"kind": "bloom"},
         # The row scenes (2026-10-17) paint every slot every frame, so the gate is all they need.
         "shift":       {"kind": "bloom", "gate_strips": True},
+        "layers":      {"kind": "bloom", "gate_strips": True},
         # Front/Back/Left/Right/Center were retired 2026-10-12 for the Hold row. Stage (was
         # Center Front) is the one location scene left.
         "stage":       {"kind": "location", "direction": "converge"},
@@ -19529,6 +19533,8 @@ class SceneEngine:
             self._start(lambda: self._heartbeat_loop(r, g, b))
         elif name == "shift":
             self._start(lambda: self._shift_loop(r, g, b))
+        elif name == "layers":
+            self._start(lambda: self._layers_loop(r, g, b))
         elif name == "disco":
             self._start(lambda: self._disco_loop(r, g, b))
         elif name == "strobe":
@@ -24521,7 +24527,7 @@ class SceneEngine:
                     self._set_slot(slot, int(cr * x), int(cg * x), int(cb * x))
             self._tls.stop.wait(self._frame_wait_dt(stride_s))
 
-    # ── Row scenes (2026-10-17): Shift ──────────────────────────────────────
+    # ── Row scenes (2026-10-17): Shift, Layers ──────────────────────────────
     # "We need a new scene with more row to row discrepancies, for example front row is one color
     # and every other row is opposite". They paint whole lights (_hold_units) by map ROW, back to
     # front, every frame, and enter through the bloom gate (SCENE_ROLLOUT) like Ocean.
@@ -24582,6 +24588,46 @@ class SceneEngine:
                 else:
                     rgb = self._hue_rgb(h + 0.5 * which, sat, lv)
                 self._paint_unit(units, i, rgb)
+            self._tls.stop.wait(self._frame_wait_dt())
+
+    def _layers_loop(self, r, g, b):
+        """Layers (Standard row, 2026-10-17): the Stage Front row in the colour, and the rows
+        either side of it (behind it, and the audience rows in front) alternate opposite /
+        colour going outward. Each row carries its own slow brightness wave along its length,
+        neighbouring rows travelling opposite ways. Every LAYERS_SWAP_BEATS the two colours trade
+        places with a soft roll outward from Stage Front, one row ROLL_STEP beats after the
+        last, each dipping through dark over ROLL_BEATS and coming back up in the other colour
+        (a hue fade would pass through every colour in between). Speed = how fast the waves travel; drift walks
+        the colour."""
+        LAYERS_SWAP_BEATS = 8.0      # 2 bars
+        ROLL_STEP, ROLL_BEATS = 0.5, 1.0
+        FLOOR = 0.45                 # the wave's trough, of full
+        units = self._hold_units()
+        bands = self._row_bands(units)
+        fi = next((q for q, (_m, f) in enumerate(bands) if f), len(bands) - 1)
+        dist = {i: abs(q - fi) for q, (members, _f) in enumerate(bands) for i in members}
+        xs = {i: x for i, (_sl, x, _row) in enumerate(units)}
+        t0 = time.monotonic()
+        wave_ph, last = 0.0, t0
+        while not self._tls.stop.is_set() and self._is_current():
+            now = time.monotonic()
+            beat_s = max(0.1, self.tap.beat_seconds)
+            speed = self.scene_speeds.get('layers', 1)
+            wave_ph += (now - last) / (beat_s * self.SPEED_WAVE[speed] * 2.0)
+            last = now
+            beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
+            h, sat = self._hold_hue(t0, cycle_s=32.0)
+            for i in range(len(units)):
+                d = dist.get(i, 0)
+                local = beats - d * ROLL_STEP
+                swaps = math.floor(local / LAYERS_SWAP_BEATS)
+                into = (local - swaps * LAYERS_SWAP_BEATS) / ROLL_BEATS
+                which = (d + swaps - (1 if into < 0.5 else 0)) % 2
+                dip = 1.0 if into >= 1.0 else abs(2.0 * into - 1.0) ** 0.7
+                way = 1 if d % 2 == 0 else -1
+                w = 0.5 + 0.5 * math.sin(2 * math.pi * (xs[i] * 1.2 - way * wave_ph))
+                lv = (FLOOR + (1.0 - FLOOR) * w) * dip
+                self._paint_unit(units, i, self._hue_rgb(h + 0.5 * which, sat, lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
