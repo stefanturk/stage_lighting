@@ -5856,8 +5856,9 @@ class HeadMotion:
         "shift": dict(block="orbit", team="mirror", beats=8, az=0, pan=40, lean=40, nod=10),
         "layers": dict(block="drift", team="mirror", beats=8, pan=(0, 90), lean=(40, 15),
                        pace="calm"),
-        "normie": dict(block="drift", team="mirror", beats=12, pan=(0, 40), lean=(25, 10),
-                       pace="calm"),
+        # Normie: dark and straight up, like Dim ("Normie can have the swivel lights just off",
+        # 2026-10-18).
+        "normie": _HOME,
         # Core (2026-10-18): a gentle mirrored sway over the band, like Shift but calmer.
         "core": dict(block="orbit", team="mirror", beats=8, az=0, pan=50, lean=45, nod=10),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
@@ -5878,7 +5879,7 @@ class HeadMotion:
     #   dark       nothing at all (Dim: "disco ball lights should be off, and spinning circle
     #              should be off", 2026-10-14)
     HEAD_ROLE = {"ocean": "laser", "sparkle": "laser_ring", "heartbeat": "laser", "stars": "laser",
-                 "aurora": "ring_only", "pulse": "dark",
+                 "aurora": "ring_only", "pulse": "dark", "normie": "dark",
                  "rainbow": "ring", "disco": "ring", "siren": "ring",
                  "audience": "ring", "stage": "ring", "strobe": "ring"}
     # Location scenes: the heads join the zone at full brightness -- every LED flat out
