@@ -5833,8 +5833,6 @@ class HeadMotion:
         "lightsabers": dict(block="spin", kind="reset", team="mirror", sync=True, half=True,
                             reverse=True, beats=8, lit_max=260.0,
                             pan=MAX_PAN_DEG, lean=(50, 82), mode="rise"),
-        "wave": dict(block="orbit", team="mirror", lag=0.15, beats=8, az=0, pan=30, lean=65,
-                     nod=15),
         # Audience / Background: bright beams sweeping back and forth over that zone.
         "audience": dict(block="orbit", team="mirror", beats=16, az=0, pan=60, lean=65, nod=6),
         "background": dict(block="orbit", team="mirror", beats=16, az=180, pan=35, lean=60,
@@ -5881,7 +5879,7 @@ class HeadMotion:
     #              should be off", 2026-10-14)
     HEAD_ROLE = {"ocean": "laser", "sparkle": "laser_ring", "heartbeat": "laser", "stars": "laser",
                  "aurora": "ring_only", "pulse": "dark",
-                 "rainbow": "ring", "disco": "ring", "wave": "ring", "siren": "ring",
+                 "rainbow": "ring", "disco": "ring", "siren": "ring",
                  "audience": "ring", "stage": "ring", "strobe": "ring"}
     # Location scenes: the heads join the zone at full brightness -- every LED flat out
     # (Audience, Stage: "full blast white (ie all red/blue/green, not just white", 2026-10-14)
@@ -5959,12 +5957,10 @@ class HeadMotion:
     # of both", 2026-10-14; table approved the same day). Scenes in neither: no ring.
     # A, RING_MATCH: the circle from the scene's family closest to the colour it paints the lead
     # head, kept for a whole turn before it may switch; speed follows the scene. Aura: the full
-    # spins. Wave: the growing rings.
+    # spins.
     RING_MATCH = {
         "aurora": {"red": 80, "magenta": 80, "green": 60, "yellow": 60, "blue": 70, "cyan": 70,
                    "white": 10},
-        "wave": {"red": 130, "magenta": 130, "green": 120, "yellow": 150, "blue": 140,
-                 "cyan": 140, "white": 10},
     }
     # B, RING_BREATHE: one circle; its speed breathes fastest -> slowest -> fastest, a smooth
     # RING_BREATHE_S round trip (about 8 s each way) between RING_BREATHE_RANGE.
@@ -12033,7 +12029,9 @@ class SceneEngine:
     # Strobe came here from the fixed row 2026-10-17 ("Need to move strobe to the hold
     # category"), and Stars went to Dark. KEEP IN SYNC with the Hold section of SCENES in
     # ui/index.html.
-    HOLD_SCENES = ["stage", "everywhereallatonce", "lightsabers", "wave",
+    # Wave was removed 2026-10-18 ("Wave is not a good scene, we should remove it"); its strip
+    # comets live on in Layers, running the other way.
+    HOLD_SCENES = ["stage", "everywhereallatonce", "lightsabers",
                    "audience", "background", "siren", "hollywood", "strobe"]
     # Favorites decide what the board SHOWS (and, for SCENE_GROUPS rows, what Auto Scene may
     # pick). A row shows at most this many, so favoriting a 5th is refused.
@@ -12056,7 +12054,7 @@ class SceneEngine:
     SCENE_NAMES = frozenset({
         "off", "all", "strobe", "pulse",
         "stage", "everywhereallatonce", "audience", "background",
-        "lightsabers", "wave", "siren", "stars", "hollywood",
+        "lightsabers", "siren", "stars", "hollywood",
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
@@ -12078,7 +12076,7 @@ class SceneEngine:
     # its own continuous flash/breathing animation that visually conflicts with Beat Light's own
     # flash) mute it. Strobe/Pulse are here for that visual-conflict reason only and are NOT a
     # manual hold: the auto-cycler may still rotate away from either.
-    PULSE_MUTE_SCENES = {"off", "strobe", "pulse", "lightsabers", "wave", "siren", "stars",
+    PULSE_MUTE_SCENES = {"off", "strobe", "pulse", "lightsabers", "siren", "stars",
                          "hollywood"}
     SLEW_SCENES = {"all", "off", "stage", "audience", "background", "checkers",
                    "everywhereallatonce"}
@@ -12678,6 +12676,11 @@ class SceneEngine:
         # of Stars becomes Strobe, so the row keeps the same number of buttons.
         if _hold is not None and "stars" in _hold and "strobe" not in _hold:
             _hold = [("strobe" if s == "stars" else s) for s in _hold]
+        # Wave is gone (2026-10-18): a saved Wave pick goes to the first Hold scene not already
+        # shown, so the row keeps its count.
+        if _hold is not None and "wave" in _hold:
+            _spare = [s for s in self.HOLD_SCENES if s not in _hold]
+            _hold = [s for s in _hold if s != "wave"] + _spare[:1]
         self.favorite_hold = set(s for s in (_hold if _hold is not None
                                              else self.HOLD_SCENES[:self.FAVORITE_ROW_MAX])
                                  if s in self.HOLD_SCENES)
@@ -19073,7 +19076,7 @@ class SceneEngine:
         # its strips "blend into the scene" mid-rollout (see hil/test_strip_wipe_entry.py).
         self._strip_entry_until = (0.0 if (instant or name in ("strobe", "off", "chase", "sparkle",
                                                                "fireworks", "split", "lightsabers",
-                                                               "wave", "siren", "stars",
+                                                               "siren", "stars",
                                                                "hollywood")
                                            or name in self.AUTHORED_REVEAL_SCENES)
                                     else time.monotonic() + self.STRIP_ENTRY_FADE_S)
@@ -19647,8 +19650,6 @@ class SceneEngine:
             self._start(self._strobe_loop)
         elif name == "lightsabers":
             self._start(self._lightsabers_loop)
-        elif name == "wave":
-            self._start(self._wave_loop)
         elif name == "siren":
             self._start(self._siren_loop)
         elif name == "stars":
@@ -25244,64 +25245,6 @@ class SceneEngine:
                 out[i] = (r, len(members))
         return out
 
-    def _wave_loop(self):
-        """A wide band of light sweeps left to right and back along every map row, everything
-        outside it off. Each row is stepped light by light (_row_ranks): a pass gives every
-        light the same share of its time, however many lights the row has. Bulbs glow with the
-        band as it passes; a strip, when the crest reaches it, fires its comet as if it had just
-        been held for a second (the same roll the map's hold-to-highlight sends down it, see
-        HL_ROLL_STEP_S). Each light's hue leans a little by where it sits and where the wave
-        is, so the band shimmers as it travels. Speed = beats per pass; drift widens the hue
-        lean and walks the base colour. Widened 3x on 2026-10-12 (was 0.2), by request."""
-        WAVE_HALF_WIDTH = 0.6        # of the row, either side of the crest
-        COMET_HOLD_S = 1.0           # the "held for a second" a strip's comet is
-        units = self._hold_units()
-        ranks = self._row_ranks(units)
-        # evenly spaced 0..1 by rank within the row (a lone light sits in the middle)
-        xr = {i: (r / float(n - 1) if n > 1 else 0.5) for i, (r, n) in ranks.items()}
-        hit = {i: 0.5 / max(1, n - 1) for i, (r, n) in ranks.items()}    # half a light's gap
-        strips = [i for i, (sl, _x, _r) in enumerate(units) if len(sl) > 1]
-        comets = {i: [] for i in strips}     # unit -> [(t_on, hue)]
-        inside = {i: False for i in strips}
-        step = self.HL_ROLL_STEP_S
-        for sl, _x, _r in units:
-            for s_ in sl:
-                self._set_slot(s_, 0, 0, 0)
-        t0 = time.monotonic()
-        phase, last = 0.0, t0
-        while not self._tls.stop.is_set() and self._is_current():
-            now = time.monotonic()
-            speed = self.scene_speeds.get('wave', 1)
-            pass_s = max(0.3, self.tap.beat_seconds * self.SPEED_WAVE[speed])
-            # Integrated phase, so a tempo or speed change bends the sweep instead of jumping it.
-            phase = (phase + (now - last) / pass_s) % 2.0
-            last = now
-            # A straight there-and-back: an even pace, so each light gets the same 1/n.
-            crest = phase if phase < 1.0 else 2.0 - phase
-            h, sat = self._hold_hue(t0, cycle_s=16.0)
-            lean = 0.06 + 0.20 * self.drift_amount
-            for i, (sl, _x, _row) in enumerate(units):
-                x = xr[i]
-                d = abs(x - crest) / WAVE_HALF_WIDTH
-                hue = hue_add(h, lean * math.sin(2 * math.pi * (x * 1.5 - phase)))
-                if i not in comets:
-                    level = math.cos(d * math.pi / 2) ** 2 if d < 1.0 else 0.0
-                    self._set_slot(sl[0], *self._hue_rgb(hue, sat, level))
-                    continue
-                # Strip: a new comet each time the crest arrives (once each way).
-                now_in = abs(x - crest) <= hit[i]
-                if now_in and not inside[i]:
-                    comets[i].append((now, hue))
-                inside[i] = now_in
-                n = len(sl)
-                comets[i] = [c for c in comets[i] if now < c[0] + COMET_HOLD_S + n * step]
-                for k, s_ in enumerate(sl):
-                    col = (0, 0, 0)
-                    for t_on, c_hue in comets[i]:
-                        if t_on + k * step <= now < t_on + COMET_HOLD_S + k * step:
-                            col = self._hue_rgb(c_hue, sat)
-                    self._set_slot(s_, *col)
-            self._tls.stop.wait(self._frame_wait_dt())
 
     def _siren_loop(self):
         """Each half of every map row bursts outward from the middle, light by light: the left
