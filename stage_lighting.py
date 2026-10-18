@@ -5881,6 +5881,9 @@ class HeadMotion:
         # 4 to 30 degrees over 4 turns, a dark collapse, again; the sides turn opposite ways.
         "core": dict(block="spiral", team="mirror", beats=16, az=180, lean=45, r=(4.0, 30.0),
                      turns=4, back=0.5),
+        # Moire (2026-10-18): a slow Lissajous knot, low over the crowd.
+        "moire": dict(block="liss", team="mirror", beats=32, az=0, pan=40, lean=70, nod=12,
+                      pace="calm"),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -12121,7 +12124,8 @@ class SceneEngine:
     # rendering an empty Favorites grid on stage.
     SCENE_GROUPS = {
         # Stars moved here from Hold 2026-10-17 ("Stars doesnt need to be hold, should be dark").
-        "DARK": ["ocean", "sparkle", "chase", "aurora", "stars"],
+        # Moire (2026-10-18): a 6th option.
+        "DARK": ["ocean", "sparkle", "chase", "aurora", "stars", "moire"],
         # Layers and Shift (2026-10-17): the row scenes, a 5th option each (_row_bands).
         "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow", "layers", "core"],
         "CRAZY": ["split", "checkers", "heartbeat", "disco", "shift"],
@@ -12162,7 +12166,7 @@ class SceneEngine:
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
-        "shift", "layers", "normie", "core",
+        "shift", "layers", "normie", "core", "moire",
     })
     # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
     # park over them: picking one of these is an explicit statement that the rig should stop
@@ -12310,6 +12314,7 @@ class SceneEngine:
         "layers":      {"kind": "bloom", "gate_strips": True},
         "normie":      {"kind": "bloom", "gate_strips": True},
         "core":        {"kind": "bloom", "gate_strips": True},
+        "moire":       {"kind": "bloom", "gate_strips": True},
         # Front/Back/Left/Right/Center were retired 2026-10-12 for the Hold row. Stage (was
         # Center Front) is the one location scene left.
         "stage":       {"kind": "location", "direction": "converge"},
@@ -19775,6 +19780,8 @@ class SceneEngine:
             self._start(lambda: self._core_loop(r, g, b))
         elif name == "normie":
             self._start(lambda: self._normie_loop(r, g, b))
+        elif name == "moire":
+            self._start(lambda: self._moire_loop(r, g, b))
         elif name == "disco":
             self._start(lambda: self._disco_loop(r, g, b))
         elif name == "strobe":
@@ -25065,6 +25072,46 @@ class SceneEngine:
                     # round the wheel, so a hue lerp could flip direction frame to frame
                     self._set_slot(s_, *self._crossfade_rgb(outer, core, w,
                                                              OUTER_LV + (1.0 - OUTER_LV) * w))
+            self._tls.stop.wait(self._frame_wait_dt())
+
+    def _moire_loop(self, r, g, b):
+        """Moire (Dark row, 2026-10-18; "do algorithms we havent before"): wave interference.
+        Two dim waves of slightly different lengths run across the stage in opposite directions,
+        and light only shows where their crests meet -- a few soft bright knots that drift,
+        split and merge while everything else sits near dark. On a strip the waves run along the
+        rope (a shorter ruler, so a long rope carries its own knots); every bulb samples the same
+        field at its place on the map, so the knots cross the bulbs too. The colour leans a little
+        toward its neighbour hue on one wave's side of a knot and the other way on the other's.
+        Speed = how fast the waves travel. All sizes are GUESSES."""
+        K1, K2 = 1.5, 1.8            # wave counts per stage width: close, so the knots are few
+        V = [0.02, 0.04, 0.08, 0.16]  # wave 1, cycles per beat; wave 2 runs 0.8x the other way
+        ROW_K, ROPE_K = 0.35, 1.2    # stage widths per row front to back, and along a rope
+        FLOOR, HUE_LEAN = 0.02, 0.06
+        units = self._hold_units()
+        bands = self._row_bands(units)
+        nb = max(1, len(bands) - 1)
+        rowq = {i: q / float(nb) for q, (members, _f) in enumerate(bands) for i in members}
+        us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
+        pos = {}
+        for i, (sl, x, _row) in enumerate(units):
+            for s_, u in zip(sl, us[i]):
+                pos[s_] = x + ROW_K * rowq.get(i, 0.0) + (ROPE_K * u if len(sl) > 1 else 0.0)
+        t0 = last = time.monotonic()
+        p1 = p2 = 0.0
+        while not self._tls.stop.is_set() and self._is_current():
+            now = time.monotonic()
+            beat_s = max(0.1, self.tap.beat_seconds)
+            v = V[max(0, min(3, self.scene_speeds.get('moire', 1)))]
+            p1 += (now - last) / beat_s * v
+            p2 += (now - last) / beat_s * v * 0.8
+            last = now
+            h, sat = self._hold_hue(t0, cycle_s=64.0)
+            for s_, p in pos.items():
+                a = 0.5 + 0.5 * math.cos(2 * math.pi * (K1 * p - p1))
+                c = 0.5 + 0.5 * math.cos(2 * math.pi * (K2 * p + p2))
+                k = (a * c) ** 2
+                lv = FLOOR + (1.0 - FLOOR) * k
+                self._set_slot(s_, *self._hue_rgb(hue_add(h, HUE_LEAN * (a - c)), sat, lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _normie_loop(self, r, g, b):
