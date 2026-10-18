@@ -41,6 +41,7 @@ class _Tap(object):
 class _Strips(object):
     pulse_blend = 1.0
     pulse_cap = 5.0
+    pulse_tint = None
 
     def pulse_reassert(self, final=False):
         pass
@@ -64,6 +65,7 @@ class _Eng(object):
     _fire_pulse_hard = sl.SceneEngine._fire_pulse_hard
     _pulse_rise_s = sl.SceneEngine._pulse_rise_s
     _pulse_cycle_begin = sl.SceneEngine._pulse_cycle_begin
+    _beat_tint = lambda self: None      # no flash tint: these tests time the blend only
     _pulse_cycle_end = sl.SceneEngine._pulse_cycle_end
 
     def __init__(self, style="soft", depth=1.0):
@@ -156,12 +158,14 @@ class _LoopEng(object):
             locals()[_n] = getattr(sl.SceneEngine, _n)
     del _n
     PULSE_MUTE_SCENES = sl.SceneEngine.PULSE_MUTE_SCENES
+    _hold_strobe = None             # no scene button held (SceneEngine._hold_strobe)
 
     _beat_pulse_loop = sl.SceneEngine._beat_pulse_loop
     _pulse_stride = sl.SceneEngine._pulse_stride
     _pulse_phase = sl.SceneEngine._pulse_phase
     _pulse_rise_s = sl.SceneEngine._pulse_rise_s
     _pulse_cycle_begin = sl.SceneEngine._pulse_cycle_begin
+    _beat_tint = lambda self: None      # no flash tint: these tests time the blend only
     _pulse_cycle_end = sl.SceneEngine._pulse_cycle_end
     stop_pulse = sl.SceneEngine.stop_pulse
 

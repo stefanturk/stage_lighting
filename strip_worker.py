@@ -291,6 +291,29 @@ def _pulse_peak(r, g, b, cap=3.0):
     return (r * scale, g * scale, b * scale)
 
 
+def _pulse_flash(r, g, b, cap, blend, tint=None):
+    """Beat Light on one pixel: _pulse_peak, optionally leaned toward a tint, then _pulse_blend.
+
+    `tint` (2026-10-18: "Beat light should do color change in addition to intensity change for
+    some of the more boring scenes, even changing to white on some") is None or (w, tr, tg, tb):
+    the peak moves w of the way to that colour at the peak's own brightness; tr < 0 means the
+    pixel's own complement (hue + 180, same saturation), so the flash is the opposite colour.
+    The flash fades back to the scene colour along the same blend ramp as ever."""
+    pr, pg, pb = _pulse_peak(r, g, b, cap)
+    if tint is not None and tint[0] > 0.0:
+        pm = max(pr, pg, pb)
+        if pm > 2:
+            w = tint[0]
+            if tint[1] < 0:
+                mn = min(pr, pg, pb)
+                tr, tg, tb = pm + mn - pr, pm + mn - pg, pm + mn - pb
+            else:
+                k = pm / float(max(tint[1], tint[2], tint[3], 1))
+                tr, tg, tb = tint[1] * k, tint[2] * k, tint[3] * k
+            pr, pg, pb = pr + (tr - pr) * w, pg + (tg - pg) * w, pb + (tb - pb) * w
+    return _pulse_blend((r, g, b), (pr, pg, pb), blend)
+
+
 def _pulse_blend(orig, peak, blend):
     """Interpolate from `peak` (blend=0, the flash) back down to `orig` (blend=1, the scene's
     true color), clamped/rounded to int RGB."""
@@ -413,6 +436,7 @@ class StripDriver:
         self._rest = {}        # ip -> [bool per segment], Beat Light rest mask — see set_rest
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
         self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        self.pulse_tint = None   # the flash's tint, see _pulse_flash
 
     def _send_razer(self, ip, pt_b64):
         msg = json.dumps({"msg": {"cmd": "razer", "data": {"pt": pt_b64}}}).encode()
@@ -449,7 +473,7 @@ class StripDriver:
         with self._lock:
             sr, sg, sb = (r, g, b)
             if on and self.pulse_blend != 1.0:
-                sr, sg, sb = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
+                sr, sg, sb = _pulse_flash(r, g, b, self.pulse_cap, self.pulse_blend, self.pulse_tint)
             sr, sg, sb = int(sr), int(sg), int(sb)
             same = self._last_fill_wire.get(ip) == (sr, sg, sb)   # wire bytes — see __init__ note
             since = now - self._last_t.get(ip, 0.0)
@@ -525,7 +549,7 @@ class StripDriver:
                 rest = self._rest.get(ip) or ()
                 send_colors = [
                     (r, g, b) if (i < len(rest) and rest[i])
-                    else _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
+                    else _pulse_flash(r, g, b, self.pulse_cap, self.pulse_blend, self.pulse_tint)
                     for i, (r, g, b) in enumerate(colors)]
             same = self._last_wire.get(ip) == send_colors   # wire bytes — see __init__ note
             since = now - self._last_t.get(ip, 0.0)
@@ -666,6 +690,9 @@ _LAYOUT = (
     # the same blast cadence. Widening the LAST array in the table moves no other offset, which
     # is why the period goes here rather than into a new appended array.
     ("dgmeta", ctypes.c_double, 3),
+    # Beat Light's flash tint (see _pulse_flash): weight, r, g, b; r < 0 = the complement.
+    # Appended, for the reason given above `dmode`.
+    ("ptint", ctypes.c_double, 4),
 )
 
 
@@ -717,6 +744,7 @@ class StripBus:
         self._lock = threading.Lock()
         if create:
             self.pulse[0], self.pulse[1], self.pulse[2] = 1.0, 5.0, 0.0
+            self.ptint[0] = 0.0
 
     def close(self):
         """Drop every typed view before unmapping — ctypes keeps the buffer exported, and mmap
@@ -943,6 +971,15 @@ class StripBus:
         if self.brimeta[4] != gen:
             return None                  # torn read; the caller keeps what it had
         return gen, tbl, ceiling, live, rest
+
+    def set_pulse_tint(self, tint):
+        """Beat Light's flash tint for the workers: None or (w, r, g, b), see _pulse_flash.
+        The weight goes last so a worker never reads a new weight with an old colour."""
+        if tint is None:
+            self.ptint[0] = 0.0
+            return
+        self.ptint[1], self.ptint[2], self.ptint[3] = tint[1], tint[2], tint[3]
+        self.ptint[0] = tint[0]
 
     def set_pulse(self, blend, cap, bump=False):
         self.pulse[0] = blend
@@ -1330,6 +1367,8 @@ def worker_main(bus_path, wid, n_workers, log_path=None, stdin_fd=0):
             blend, cap, pseq = bus.pulse[0], bus.pulse[1], bus.pulse[2]
             drv.pulse_blend = blend
             drv.pulse_cap = None if cap < 0 else cap
+            tw = bus.ptint[0]
+            drv.pulse_tint = (tw, bus.ptint[1], bus.ptint[2], bus.ptint[3]) if tw > 0.0 else None
             forced = (pseq != last_pulse_seq)
             last_pulse_seq = pseq
             # Refresh the brightness table only when its generation moves. A torn read returns

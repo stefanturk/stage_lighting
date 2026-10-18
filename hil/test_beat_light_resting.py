@@ -70,6 +70,8 @@ class _HeldEng(_Eng):
     HIGHLIGHT_BULB_WARM_WHITE = sl.SceneEngine.HIGHLIGHT_BULB_WARM_WHITE
     COOL_WHITE_RGB = sl.SceneEngine.COOL_WHITE_RGB
     _warm_white = sl.SceneEngine._warm_white
+    _front_white_live = lambda self: False     # Front White off: not what this covers
+    _warm_hold = sl.SceneEngine._warm_hold
 
     def __init__(self, scene):
         _Eng.__init__(self, scene)
@@ -139,7 +141,7 @@ def main():
     g = sl.GoveeDriver.__new__(sl.GoveeDriver)
     g._ips = ["10.0.0.1", "10.0.0.2"]
     g._last, g._last_t, g._last_true, g._resting = {}, {}, {}, {}
-    g.pulse_blend, g.pulse_cap = 0.0, 5.0
+    g.pulse_blend, g.pulse_cap, g.pulse_tint = 0.0, 5.0, None
     g.min_send_s = 0.0
     sent = []
     g._pkt = lambda r, gg, b: (r, gg, b)
@@ -168,7 +170,7 @@ def main():
     drv._last_frame, drv._last_fill, drv._last_fill_wire, drv._last_t = {}, {}, {}, {}
     drv._lock = threading.Lock()
     drv._sock = None
-    drv.pulse_blend, drv.pulse_cap = 0.0, 5.0
+    drv.pulse_blend, drv.pulse_cap, drv.pulse_tint = 0.0, 5.0, None
     drv.KEEPALIVE_S = 1.0
     IP = "10.0.0.9"
     drv._razer_t[IP] = 0.0              # already armed: skip the wake ritual

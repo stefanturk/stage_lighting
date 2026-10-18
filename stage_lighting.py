@@ -65,7 +65,8 @@ import strip_worker as sw
 # constants against the other file's code.
 from strip_worker import (STRIP_MAX_DEVICES, STRIP_MAX_SEGS, STRIP_MAX_WORKERS,
                           _STRIP_CTL_N, _STRIP_STAT_N, StripBus, StripDriver,
-                          _pulse_blend, _pulse_peak, _sendto_safe, _strip_worker_slew)
+                          _pulse_blend, _pulse_flash, _pulse_peak, _sendto_safe,
+                          _strip_worker_slew)
 
 
 # ── Tap Tempo ─────────────────────────────────────────────────────────────────
@@ -4852,6 +4853,7 @@ class VirtualDriver:
         # whatever's currently mid-ramp, rather than racing a separately-boosted cached copy.
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
         self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        self.pulse_tint = None   # Beat Light's flash tint (strip_worker._pulse_flash)
         # Parallel to _lights: True where this light is a DARK_REST_SCENES background rest rather
         # than the scene's own hero pixel, so .state() leaves it out of the flash (see _bri_apply).
         self._resting = [False] * len(self._lights)
@@ -4897,7 +4899,7 @@ class VirtualDriver:
             for i, d in enumerate(self._lights):
                 if d["on"] and not (i < len(self._resting) and self._resting[i]):
                     orig = (d["r"], d["g"], d["b"])
-                    r, g, b = _pulse_blend(orig, _pulse_peak(*orig, self.pulse_cap), self.pulse_blend)
+                    r, g, b = _pulse_flash(*orig, self.pulse_cap, self.pulse_blend, self.pulse_tint)
                     out.append({"r": r, "g": g, "b": b, "on": True})
                 else:
                     out.append(dict(d))
@@ -7346,6 +7348,7 @@ class GoveeDriver:
         self._resting = {}
         self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
         self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        self.pulse_tint = None   # Beat Light's flash tint (strip_worker._pulse_flash)
         # Strips the engine currently drives as razer streams (kept current by
         # SceneEngine._resolve_seg_counts). _send_ip refuses them outright: a colorwc knocks an
         # H61D3 out of streaming mode, so the strip freezes on that colour while its worker keeps
@@ -7388,8 +7391,8 @@ class GoveeDriver:
             if not on:
                 r = g = b = 0
             elif self.pulse_blend != 1.0 and not self._resting.get(ip):
-                r, g, b = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap),
-                                       self.pulse_blend)
+                r, g, b = _pulse_flash(r, g, b, self.pulse_cap, self.pulse_blend,
+                                       self.pulse_tint)
             dmx_output().set_rgb(dmx_start(ip), int(r), int(g), int(b))
             self._last[ip] = (int(r), int(g), int(b))
             self._last_t[ip] = time.monotonic()
@@ -7397,7 +7400,7 @@ class GoveeDriver:
         if not on:
             r, g, b = 1, 1, 1
         elif self.pulse_blend != 1.0 and not self._resting.get(ip):
-            r, g, b = _pulse_blend((r, g, b), _pulse_peak(r, g, b, self.pulse_cap), self.pulse_blend)
+            r, g, b = _pulse_flash(r, g, b, self.pulse_cap, self.pulse_blend, self.pulse_tint)
         r, g, b = int(r), int(g), int(b)
         now = time.monotonic()
         if ip in self.quiet_ips and now - self._last_t.get(ip, 0.0) < self.QUIET_RETRY_S:
@@ -17658,9 +17661,39 @@ class SceneEngine:
             return
         self._pulse_stop_now()
 
+    # Beat Light's flash colour on the quieter scenes (2026-10-18: "Beat light should do color
+    # change in addition to intensity change for some of the more boring scenes, even changing
+    # to white on some"): "white" leans the flash to the warmth knob's white, "opposite" to
+    # each pixel's own complement; the number is how far (1 = all the way). Every other scene
+    # flashes its own colour brighter, as before. Which scenes and how far are GUESSES.
+    BEAT_TINT = {"all": ("white", 0.85), "normie": ("white", 0.85), "layers": ("white", 0.7),
+                 "ocean": ("opposite", 0.7), "aurora": ("opposite", 0.7),
+                 "mirror": ("opposite", 0.7)}
+
+    def _beat_tint(self):
+        """The flash tint for the playing scene: None or (w, r, g, b), r < 0 = complement."""
+        mode = self.BEAT_TINT.get(self.current)
+        if mode is None:
+            return None
+        if mode[0] == "white":
+            return (mode[1],) + tuple(float(c) for c in self._warm_white())
+        return (mode[1], -1.0, 0.0, 0.0)
+
+    def _set_pulse_tint(self, tint):
+        if self.real is not None:
+            self.real.pulse_tint = tint
+        self.virtual.pulse_tint = tint
+        self.strips.pulse_tint = tint
+        bus = self._strip_bus
+        if bus is not None:
+            bus.set_pulse_tint(tint)
+
     def _pulse_cycle_begin(self):
         """A flash cycle is starting (or continuing into its next half)."""
         self._pulse_cycle_open = True
+        tint = self._beat_tint()
+        if tint != self.strips.pulse_tint:
+            self._set_pulse_tint(tint)
         # Refreshed on every begin, not just the first: with flashes running back to back the
         # watchdog below must measure "time since the last sign of life", not "time since the
         # first flash of the night".
