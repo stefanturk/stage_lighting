@@ -23021,6 +23021,11 @@ class SceneEngine:
             last_beat = bi
             self._tls.stop.wait(self._frame_wait_dt(beat_s))
 
+    # Fireworks' bulbs rise to their peak over this instead of jumping (2026-10-18: "I want
+    # lights to fade instead of having harsh discontinuity. Beat lights job is the one for harsh
+    # discontinuity"). Short enough to still read as a burst; a GUESS.
+    FW_ATTACK_S = 0.12
+
     def _fireworks_loop(self, r, g, b):
         # A blast IGNITES at the dead center of each row and a shockwave races outward to both
         # edges: the middle flashes to full FIRST, then after a short delay each ring out to the
@@ -23154,7 +23159,8 @@ class SceneEngine:
                             continue
                         base_h, s0, _ = colorsys.rgb_to_hsv(cc_col[0] / 255, cc_col[1] / 255, cc_col[2] / 255)
                         linger = LINGER_EDGE + (LINGER_CENTER - LINGER_EDGE) * (1.0 - d) ** 2
-                        inten = _fall2(phase - arrival, linger)
+                        inten = _fall2(phase - arrival, linger) \
+                            * self._smooth((phase - arrival) * spread_s / self.FW_ATTACK_S)
                         cap = 1.0 - (1.0 - EDGE_MAX) * d
                         inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten
                         h = hue_add(base_h, sweep * d)
@@ -23245,12 +23251,13 @@ class SceneEngine:
                         self._set_slot(idx, *pc, on=any(pc))
                         continue
                     base_h, s0, _ = colorsys.rgb_to_hsv(cc[0] / 255, cc[1] / 255, cc[2] / 255)
-                    # Each cell PEAKS at full the instant the shockwave reaches it (_fall(0)=1.0), then
-                    # decays — the center over a long linger (sustained core), the edges fast (a quick
+                    # Each cell PEAKS at full just after the shockwave reaches it -- a FW_ATTACK_S
+                    # smoothstep rise, not the old instant jump (_fall(0)=1.0) -- then decays — the center over a long linger (sustained core), the edges fast (a quick
                     # flash). Before the wave arrives it sits at the ember floor. No previous-blast tail,
                     # so the rim stays dark until the wave gets there → the explosion reads middle-out.
                     linger = LINGER_EDGE + (LINGER_CENTER - LINGER_EDGE) * (1.0 - d) ** 2
-                    inten = _fall(row_phase - arrival, linger)
+                    inten = _fall(row_phase - arrival, linger) \
+                        * self._smooth((row_phase - arrival) * spread_s / self.FW_ATTACK_S)
                     cap = 1.0 - (1.0 - EDGE_MAX) * d        # peak tapers center→edge (1.0 … EDGE_MAX)
                     inten = EXPLODE_FLOOR + (cap - EXPLODE_FLOOR) * inten   # floor … cap (floor is the min thumb now)
                     h = hue_add(base_h, sweep * d)
