@@ -24895,10 +24895,12 @@ class SceneEngine:
         with drift. NORMIE_ROW_LAG is how many steps apart neighbouring rows sit (a GUESS)."""
         NORMIE_STEP = 1.0 / 18.0         # 20 deg a step at no drift, 30 at half
         NORMIE_ROW_LAG = 1.0
+        SEG_LAG = 0.5                    # steps, inner end to outer end of a strip (a GUESS)
         REST = 0.75
         units = self._hold_units()
         bands = self._row_bands(units)
         row_of = {i: q for q, (members, _f) in enumerate(bands) for i in members}
+        us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
         t0 = last = time.monotonic()
         ph = 0.0                         # steps so far, integrated so a tempo change can't jump it
         while not self._tls.stop.is_set() and self._is_current():
@@ -24909,11 +24911,14 @@ class SceneEngine:
             last = now
             h, sat = self._hold_hue(t0, cycle_s=128.0)
             step = NORMIE_STEP * (1.0 + self.drift_amount)
-            for i in range(len(units)):
-                local = ph - row_of.get(i, 0) * NORMIE_ROW_LAG
-                swell = 0.5 - 0.5 * math.cos(2 * math.pi * local)
-                lv = REST + (1.0 - REST) * swell
-                self._paint_unit(units, i, self._hue_rgb(hue_add(h, local * step), sat, lv))
+            for i, (sl, _x, _row) in enumerate(units):
+                # along a strip the shade and the swell trail from the inner end out
+                # (2026-10-18: strips must move, not change as one block)
+                for s_, u in zip(sl, us[i]):
+                    local = ph - row_of.get(i, 0) * NORMIE_ROW_LAG - u * SEG_LAG
+                    swell = 0.5 - 0.5 * math.cos(2 * math.pi * local)
+                    lv = REST + (1.0 - REST) * swell
+                    self._set_slot(s_, *self._hue_rgb(hue_add(h, local * step), sat, lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     @staticmethod
