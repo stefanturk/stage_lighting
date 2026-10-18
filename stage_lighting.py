@@ -5842,7 +5842,12 @@ class HeadMotion:
         # the other way"; was a lit lap and a dark snap back in red / blue). SIREN_FLIPS.
         "siren": dict(block="spin", kind="pendulum", team="mirror", beats=12, pan=MAX_PAN_DEG,
                       lean=MAX_TILT_DEG, nod=0, steady=True),
-        "stars": dict(block="drift", team="mirror", beats=6, pan=(0, 90), lean=(30, 10)),
+        # Stars: straight up, each head on its own big slow swing left and right ("point the
+        # swivels completely straight up and spin all the wave in circles left and right slowly,
+        # and not the same as each other, both kinda doing their own thing but big slow swings
+        # and straight up", 2026-10-18). `sway`: every head at its own rate (SWAY_RATE) and
+        # phase (team "random"). beats 32 (~16 s a swing at 120 BPM) is a GUESS.
+        "stars": dict(block="sway", team="random", beats=32, pan=200, lean=0),
         # Hollywood: searchlights in the sky, slow even though it's a Hold scene. The same
         # wander as before, but neighbours swing opposite ways ("alternate": every other head
         # left to right flips, so the two on each side cross and the halves still mirror), and
@@ -5902,6 +5907,7 @@ class HeadMotion:
     # The fastest a lit beam is asked to travel ("We dont want super fast movement with light
     # on"); a scene whose move would go faster at this tempo and speed is slowed to it.
     LIT_MAX_DEG_S = 180.0
+    SWAY_RATE = (0.75, 1.25)    # sway: each head's own speed, x the scene's (so they drift apart)
     DRIFT_CIRCLE = (12.0, 6.0)  # drift: the little circle (pan, tilt degrees) it rides on
     STROKE_PAN = 35.0           # ...half its width
     STROKE_LIFT = 15.0          # ...how far it curves up in the middle
@@ -6788,6 +6794,8 @@ class HeadMotion:
                     + 2.0 * math.pi * math.hypot(*self.DRIFT_CIRCLE)) / v
         if block == "swing":
             return 2.0 * math.pi * spec["amp"] / v
+        if block == "sway":
+            return 2.0 * math.pi * spec["pan"] * self.SWAY_RATE[1] / v
         if block == "spin":
             if spec.get("kind") == "pendulum":
                 return 6.0 * self._spin_r(spec) / v
@@ -6887,6 +6895,11 @@ class HeadMotion:
             tilt = spec["lean"] + spec["nod"] * (math.cos(w) if ratio == 1 else math.sin(ratio * w))
             tilt += self._lean_drift(spec["lean"], self.phase - lag)
             return pan * sign, tilt, 1.0
+        if block == "sway":             # Stars: straight up, each head its own slow swing
+            lo, hi = self.SWAY_RATE
+            mult = self._rng("sway", key).uniform(lo, hi)
+            w = 2.0 * math.pi * (self.phase * mult - lag)
+            return spec["pan"] * math.sin(w), spec["lean"], 1.0
         if block == "swing":            # Rainbow: a pendulum arc in one upright plane
             w = 2.0 * math.pi * (self.phase - lag)
             return spec["az"] * sign, spec["amp"] * math.sin(w), 1.0
