@@ -6078,7 +6078,14 @@ class HeadMotion:
     LASER_LIFT_OUT_S = 1.0
     # Holding the playing scene (the tap chase): both heads swing big, fast, mirrored loops whose
     # beams cross in an X, one loop every FRENZY_BEATS, lasers left/right on every beat.
+    # Since 2026-10-18 that is the comet hold only, and wider ("you can make the comet one have
+    # wider swings, it currently goes pretty narrow over the audience"). A strobe hold (Crazy and
+    # Hold rows, SceneEngine._tapchase_strobe) instead points straight up and swings round and
+    # back as fast as it can, one swing every FRENZY_UP_BEATS ("point straight up and turn in
+    # circles back and forth at full speed"). Both sizes and FRENZY_UP_BEATS are GUESSES; the
+    # motor caps the real speed.
     FRENZY_BEATS = 2.0
+    FRENZY_UP_BEATS = 2.0           # a whole there-and-back: one swing a beat
     FRENZY_IN_S = 0.4
     FRENZY_OUT_S = 1.5
     # A held laser button lets go by itself after this long, in case the release never arrives
@@ -6163,7 +6170,9 @@ class HeadMotion:
         hands-on frenzy uses this; scenes go through HEAD_MOVES."""
         w = 2.0 * math.pi * ph
         if move == "frenzy":        # big fast loops over the audience; mirrored, the beams cross
-            return 120.0 * math.sin(w), 65.0 + 15.0 * math.cos(w)
+            return 180.0 * math.sin(w), 50.0 + 35.0 * math.cos(w)
+        if move == "frenzy_up":     # straight up, swinging round one way and back
+            return 180.0 * math.sin(w), 0.0
         return 0.0, 0.0                             # home: straight up
 
     @staticmethod
@@ -7050,8 +7059,10 @@ class HeadMotion:
         frenzy = bool(getattr(eng, "_tapchase_active", False)) and name not in self.NO_X
         self._frenzy_w = self._approach(self._frenzy_w, frenzy, dt,
                                         self.FRENZY_IN_S, self.FRENZY_OUT_S)
+        frenzy_up = bool(getattr(eng, "_tapchase_strobe", False))
         if self._frenzy_w > 0.0:
-            self._frenzy_ph += dt / (self.FRENZY_BEATS * beat_s)
+            self._frenzy_ph += dt / ((self.FRENZY_UP_BEATS if frenzy_up else self.FRENZY_BEATS)
+                                     * beat_s)
         else:
             self._frenzy_ph = 0.0
         touched = set(getattr(eng, "_ui_highlight", ()) or ())
@@ -7168,7 +7179,7 @@ class HeadMotion:
                     want = 1.0
             fw = self._ease(self._frenzy_w)
             if fw > 0.0:
-                fp, ft = self.path("frenzy", self._frenzy_ph)
+                fp, ft = self.path("frenzy_up" if frenzy_up else "frenzy", self._frenzy_ph)
                 pan, tilt = pan + (fp * side + self._aim - pan) * fw, tilt + (ft - tilt) * fw
                 want = max(want, fw)
             hw = self._ease(self._hand_w.get(start, 0.0))
