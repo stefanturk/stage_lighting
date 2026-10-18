@@ -7360,6 +7360,13 @@ class GoveeDriver:
     # construction and can never be darkened by this. start_health_monitor arms it once, at
     # startup, and _startup_listen is the only thing that ever disarms it.
     unheard_gate = False
+    # Test-only switch for the power-off investigation (2026-10-18): some H14A1 bulbs come back
+    # bright white with LAN Control off after an abrupt whole-rig power cut. The leading guess is
+    # that a bulb saves each new colour to its flash and the cut lands mid-save. POST /bulbs/hush
+    # sets this so every bulb holds its colour and hears NOTHING from us (no keepalive, no Beat
+    # Light) before a power cut, which tells us whether our stream is involved at all. Class-level
+    # so a driver rebuilt by a remap honours it too; never persisted, so a restart always clears it.
+    hushed = False
 
     def __init__(self, ips):
         self._ips = list(ips)
@@ -7429,6 +7436,10 @@ class GoveeDriver:
             dmx_output().set_rgb(dmx_start(ip), int(r), int(g), int(b))
             self._last[ip] = (int(r), int(g), int(b))
             self._last_t[ip] = time.monotonic()
+            return
+        if self.hushed:
+            # See hushed. Ahead of every other guard and of `force`: the point is total silence.
+            _RADIO["tx_blocked"] += 1
             return
         if not on:
             r, g, b = 1, 1, 1
@@ -29195,6 +29206,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # /deploy. The worst a stranger on the LAN can do with it is make the strips
                 # re-init, which is what the button is for.
                 self._json({"ok": True, "n": engine.resync_strips()})
+            elif self.path == "/bulbs/hush":
+                # Test-only (see GoveeDriver.hushed): body {"on": false} lifts it, anything else
+                # sets it. Unauthenticated like /strips/resync: the worst it does is freeze the
+                # bulbs on their current colour until it is lifted or the rig restarts.
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+                GoveeDriver.hushed = bool(body.get("on", True))
+                self._json({"hushed": GoveeDriver.hushed})
             elif self.path == "/restart":
                 # The Health panel's "Restart" button (5-second hold to fire). Same sequence a
                 # code deploy uses, minus the file write -- see _restart_for_supervisor.
