@@ -5758,6 +5758,7 @@ class HeadMotion:
 
     HZ = 25.0
     GLIDE_S = 2.5
+    SPOT_GLIDE_S = 0.7          # Stage / Audience / Background: quick, see _tick (a GUESS)
     MAX_TILT_DEG = 85.0
     MAX_PAN_DEG = 220.0         # inside the 450 degree travel either side of home
     # speed knob -> how many times faster than the HEAD_MOVES row's own `beats`, per family.
@@ -7078,9 +7079,17 @@ class HeadMotion:
                 if self._rollout is not None:       # the X first, then the first lit lap
                     entry_s += sum(self.ROLLOUT_STAGES)
                 self.phase = math.floor(self.phase) + 1.0 - min(1.0, entry_s * rate)
-        glide_s = self.ENTRY_GLIDE_S if (block == "spin" and spec.get("kind") == "reset") \
-            else self.GLIDE_S
-        g = self._ease((now - self.glide_t0) / glide_s)
+        if name in self.SPOT_SCENES and self._rollout is None:
+            # Stage / Audience / Background (2026-10-18, "move to the desired direction very
+            # quickly and in continuous motion to the motion it will be in after"): a short
+            # ease-out, fastest at the start, whose speed relative to the moving sway is zero at
+            # the end -- so the head carries straight on into the sway without a stop.
+            x = min(1.0, max(0.0, (now - self.glide_t0) / self.SPOT_GLIDE_S))
+            g = 1.0 - (1.0 - x) ** 3
+        else:
+            glide_s = self.ENTRY_GLIDE_S if (block == "spin" and spec.get("kind") == "reset") \
+                else self.GLIDE_S
+            g = self._ease((now - self.glide_t0) / glide_s)
         team = self._team(dmx)
         sides = {s: t[2] for s, t in team.items()}
         ring, lasers = self.effects(name, sides, now)
