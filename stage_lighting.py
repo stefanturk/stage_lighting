@@ -12331,8 +12331,7 @@ class SceneEngine:
         # first stage row ... Not bright white or at full brightness, just white at current
         # scene brightness ... applies to scenes in rotation but not special", 2026-10-17).
         self.front_white_on = False
-        self.front_white = 0.5          # 0..1, how far toward white
-        self._front_white_cache = (0.0, frozenset(), frozenset(), False)
+        self._front_white_cache = (0.0, frozenset())
         self._live_color_is_white = False   # staged color IS the white swatch, so it must follow
                                             # the knob live rather than being a frozen RGB
         self.scene_speeds = {}
@@ -16194,9 +16193,6 @@ class SceneEngine:
         if self._stale_writer(my_gen):
             return          # a superseded scene's frame — see _stale_writer
         dev, seg = self._slots[slot] if slot < len(self._slots) else (slot, 0)
-        if seg != 0 and on and self.front_white_on and self._front_white_live() \
-                and slot in self._front_white_targets()[1]:
-            r, g, b = self._front_white_mix(r, g, b)     # (a bulb gets it in _set_light)
         # Strip-segment gate exemption (see SCENE_ROLLOUT's gate_strips / _gateable_slots): most
         # scenes' strip animation is independent/continuous by design and was never meant to wait
         # for the bulb-side reveal cascade to reach it — gating it anyway produced the 2026-08-26
@@ -16413,10 +16409,6 @@ class SceneEngine:
         if self.current == 'off' or (self.current in self.DARK_REST_SCENES
                                      and self.current not in self.DESC_DARK_REST_SCENES):
             self._desc_veto = "scene"
-            return False
-        if self._front_white_live() and self._front_white_targets()[2]:
-            # Front White mixes in _set_slot, which a described segment never passes through
-            self._desc_veto = "front-white"
             return False
         if self._highlight or self._highlight_fade or self._highlight_segs or self._strip_roll:
             self._desc_veto = "hold" if not self._strip_roll else "roll"
@@ -20323,9 +20315,8 @@ class SceneEngine:
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
             self.virtual.set_light(index, 0, 0, 0, False)
             return
-        if on and self.front_white_on and self._front_white_live() \
-                and index in self._front_white_targets()[0]:
-            r, g, b = self._front_white_mix(r, g, b)
+        if self._front_white_live() and index in self._front_white_targets():
+            (r, g, b), on = self._warm_white(), True    # full white; _bri_apply caps it
         # Hold-to-highlight boost (also mirrored in _set_all / _set_indices, which
         # write the real driver directly and would otherwise bypass this).
         raw = (r, g, b, on)   # pre-boost, pre-window — for the strip raw mirror below
@@ -20717,49 +20708,48 @@ class SceneEngine:
         cr, cg, cb = self.COOL_WHITE_RGB
         return (round(wr + (cr - wr) * t), round(wg + (cg - wg) * t), round(wb + (cb - wb) * t))
 
+    # Front White (2026-10-17, reworked 2026-10-18): the Stage Front row's single bulbs and DMX
+    # pars hold plain white at full level (the top of their own brightness window), so the band
+    # is lit a steady colour while the other rows go wild ("To stabilize the color of the front
+    # of the band members"). Beat Light still flashes it -- that rides the wire, after this.
+    # Not strips, swivels or the DMX Laser: only single lights. Only the Dark/Standard/Crazy
+    # rows plus Normie -- the Hold row is meant to go crazy, and All/Pulse/Off treat the front
+    # row like any other.
     FRONT_WHITE_SCENES = frozenset(SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"]
-                                   + SCENE_GROUPS["CRAZY"])
+                                   + SCENE_GROUPS["CRAZY"] + ["normie"])
     FRONT_WHITE_REFRESH_S = 1.0         # how stale the Stage Front set may be (map edits)
 
     def _front_white_live(self):
-        return (self.front_white_on and self.front_white > 0.0
-                and self.current in self.FRONT_WHITE_SCENES)
+        return self.front_white_on and self.current in self.FRONT_WHITE_SCENES
+
+    def _front_white_single(self, i):
+        """A single light Front White may take over: a bulb or a DMX par, not a strip, a bulb
+        string, a swivel or the DMX Laser."""
+        if i in self._strip_indices or i in self._bulb_string_indices:
+            return False
+        addr = self.light_map[i] if self.light_map and i < len(self.light_map) else None
+        if addr is None:
+            return False
+        if is_dmx(addr):
+            st, out = dmx_start(addr), dmx_output()
+            return not (out.is_head(st) or st == out.amki_start)
+        return True
 
     def _front_white_targets(self):
-        """(devices, strip-segment slots, any strip) in the Stage Front row, refreshed at most
-        once a FRONT_WHITE_REFRESH_S: it is asked per light per frame."""
+        """Device indices Front White paints: the Stage Front row's single lights. Refreshed at
+        most once a FRONT_WHITE_REFRESH_S: it is asked per light per frame."""
         now = time.monotonic()
         c = self._front_white_cache
         if now - c[0] < self.FRONT_WHITE_REFRESH_S:
-            return c[1], c[2], c[3]
-        devs, slots = set(), set()
+            return c[1]
         try:
             cells = self._slot_zone(SLOT_STAGE_FRONT) if self._multi_row() else []
         except Exception:
             cells = []
-        for cell in cells:
-            sl = self._per_seg_cell_slot.get(cell)
-            if sl is not None:
-                slots.add(sl)
-                continue
-            devs.add(cell)
-            for sl in self._dev_slot_lists.get(cell, ()):
-                if sl < len(self._slots) and self._slots[sl][1] != 0:
-                    slots.add(sl)
-        strips = bool(slots) or any(d in self._strip_indices for d in devs)
-        self._front_white_cache = (now, frozenset(devs), frozenset(slots), strips)
-        return self._front_white_cache[1], self._front_white_cache[2], strips
-
-    def _front_white_mix(self, r, g, b):
-        """(r, g, b) moved front_white of the way to the warmth knob's white, at the pixel's own
-        brightness (its brightest channel), so it is whiter, never brighter."""
-        m = max(r, g, b)
-        if m <= 0:
-            return r, g, b
-        wr, wg, wb = self._warm_white()
-        k = m / float(max(wr, wg, wb, 1))
-        a = self.front_white
-        return (int(r + (wr * k - r) * a), int(g + (wg * k - g) * a), int(b + (wb * k - b) * a))
+        devs = frozenset(c_ for c_ in cells if c_ not in self._per_seg_cell_slot
+                         and self._front_white_single(c_))
+        self._front_white_cache = (now, devs)
+        return devs
 
     def set_white_warmth(self, warmth):
         """Set the warmth knob's target and ease toward it (reuses _brightness_ease_loop — see
@@ -27991,9 +27981,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "dmx_count": (dmx_output().count if dmx_output().enabled else 0),
                     "white_warmth": engine.white_warmth_target,
                     "front_white_on": engine.front_white_on,
-                    "front_white": engine.front_white,
-                    # how many lights / rope segments it reaches (checks the Stage Front lookup)
-                    "front_white_n": (lambda t: [len(t[0]), len(t[1])])(engine._front_white_targets()),
+                    # how many single lights it reaches (checks the Stage Front lookup)
+                    "front_white_n": len(engine._front_white_targets()),
                     "live_color_is_white": engine._live_color_is_white,
                     "row_layout": engine.row_layout,
                     "row_variant": engine.row_variant,
@@ -28698,15 +28687,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 if "on" in body:
                     engine.front_white_on = bool(body["on"])
-                if "value" in body:
-                    try:
-                        engine.front_white = max(0.0, min(1.0, float(body["value"]) / 100.0))
-                    except (TypeError, ValueError):
-                        pass
-                save_settings_keys(front_white_on=engine.front_white_on,
-                                   front_white=engine.front_white)
-                self._json({"front_white_on": engine.front_white_on,
-                            "front_white": engine.front_white})
+                save_settings_keys(front_white_on=engine.front_white_on)
+                self._json({"front_white_on": engine.front_white_on})
             elif self.path == "/warmth":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -29517,10 +29499,6 @@ def main():
         if _warmth is not None:
             engine.white_warmth = engine.white_warmth_target = _warmth
         engine.front_white_on = bool(settings.get("front_white_on", False))
-        try:
-            engine.front_white = max(0.0, min(1.0, float(settings.get("front_white", 0.5))))
-        except (TypeError, ValueError):
-            pass
         if engine.scene_speeds or engine.scene_drifts:
             print(f"[settings] Restored presets: "
                   f"{len(engine.scene_speeds)} speed(s), "
