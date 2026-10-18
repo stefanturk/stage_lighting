@@ -637,6 +637,14 @@
       background: #44e07a;
     }
     .pulse-block.conf-green .pulse-toggle input:checked + .pulse-slider::before { background: #44e07a; }
+    /* Front White, same grammar (2026-10-18: "turn green when its enabled, and red when its on a
+       scene that does not allow the front white"): green = whitening a light now; red = on, but
+       this scene (Hold row, All, Dim, Off) or this map (no single light in Stage Front) leaves
+       it nothing to do. */
+    #front-white-block.fw-live .pulse-toggle input:checked + .pulse-slider { background: #1a3a22; border-color: #2a8a4a; }
+    #front-white-block.fw-live .pulse-toggle input:checked + .pulse-slider::before { background: #44e07a; }
+    #front-white-block.fw-idle .pulse-toggle input:checked + .pulse-slider { background: #3a1a1e; border-color: #8a2a3a; }
+    #front-white-block.fw-idle .pulse-toggle input:checked + .pulse-slider::before { background: #e0475f; }
     .pulse-label {
       font-size: 6px;
       letter-spacing: 1px;
@@ -4316,6 +4324,12 @@
     if (data.front_white_on !== undefined && !cmdHeld('front_white_on')) {
       const t = document.getElementById('front-white-toggle');
       if (t) t.checked = !!data.front_white_on;
+    }
+    if (data.front_white_live !== undefined) {
+      const live = !!data.front_white_live && (data.front_white_n || 0) > 0;
+      const fb = document.getElementById('front-white-block');
+      fb?.classList.toggle('fw-live', live);
+      fb?.classList.toggle('fw-idle', !live);
     }
     if (data.pulse_enabled !== undefined && data.pulse_enabled !== pulseEnabled && !cmdHeld('pulse')) {
       pulseEnabled = data.pulse_enabled;

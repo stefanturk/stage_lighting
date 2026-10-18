@@ -20424,7 +20424,8 @@ class SceneEngine:
         if self.light_map and index < len(self.light_map) and self.light_map[index] is None:
             self.virtual.set_light(index, 0, 0, 0, False)
             return
-        if self._front_white_live() and index in self._front_white_targets():
+        fw = self._front_white_live() and index in self._front_white_targets()
+        if fw:
             (r, g, b), on = self._warm_white(), True    # full white; _bri_apply caps it
         # Hold-to-highlight boost (also mirrored in _set_all / _set_indices, which
         # write the real driver directly and would otherwise bypass this).
@@ -20457,7 +20458,8 @@ class SceneEngine:
             else:
                 # A bulb-string device wants the bulb floor/curve, not the strip one — see
                 # _bulb_string_indices.
-                rr, rg, rb, ron, rrest = self._bri_apply(r, g, b, on, strip=self._bri_kind(index))
+                rr, rg, rb, ron, rrest = self._bri_apply(r, g, b, on, strip=self._bri_kind(index),
+                                                         white=fw)
             # A strip/multi-zone device renders as one coherent whole-device color here (the
             # universal fallback for every scene except Rainbow, which paints it per-segment) —
             # UNLESS it's held/fading, in which case only its first segment takes the boost so
@@ -20652,7 +20654,7 @@ class SceneEngine:
             return "head" if dmx_output().is_head(dmx_start(self.light_map[i])) else "dmx"
         return False
 
-    def _bri_apply(self, r, g, b, on, strip=False):
+    def _bri_apply(self, r, g, b, on, strip=False, white=False):
         """Remap a frame pixel's brightness (value) into the live global window
         [bri_min, bri_max] — the final transform before the real driver, so the window
         caps/floors EVERY scene without touching their render loops.
@@ -20710,7 +20712,11 @@ class SceneEngine:
                 return br, bg, bb, bool(br or bg or bb), self.current in self.PULSE_HERO_SCENES
             return 0, 0, 0, False, False        # min pulled to 0 → genuine off stays off
         chroma = m - min(r, g, b)
-        if m <= 0 or chroma <= 2:        # off, or greyscale (no hue) — borrow the scene color
+        # white=True: the grey IS the colour (Front White). Without it the borrow below turned
+        # Front White's white back into the scene colour on the wire while the UI mirror,
+        # written before this, showed white (user, 2026-10-18: "the actual bulb is not forced
+        # white").
+        if (m <= 0 or chroma <= 2) and not white:   # off, or greyscale (no hue) — borrow the scene color
             r, g, b = self.live_color
             m = max(r, g, b)
             if m <= 0:
@@ -28143,6 +28149,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "front_white_on": engine.front_white_on,
                     # how many single lights it reaches (checks the Stage Front lookup)
                     "front_white_n": len(engine._front_white_targets()),
+                    # the switch's colour: green while it is whitening a light, red while it is on
+                    # but this scene (or this map) gives it nothing to do
+                    "front_white_live": engine._front_white_live(),
                     "live_color_is_white": engine._live_color_is_white,
                     "row_layout": engine.row_layout,
                     "row_variant": engine.row_variant,
