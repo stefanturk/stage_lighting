@@ -5884,6 +5884,9 @@ class HeadMotion:
         # Moire (2026-10-18): a slow Lissajous knot, low over the crowd.
         "moire": dict(block="liss", team="mirror", beats=32, az=0, pan=40, lean=70, nod=12,
                       pace="calm"),
+        # Radar: both heads swing the same way round, lit, fast, low.
+        "radar": dict(block="spin", kind="pendulum", team="together", beats=8, pan=MAX_PAN_DEG,
+                      lean=60, nod=0, steady=True),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -12124,11 +12127,11 @@ class SceneEngine:
     # rendering an empty Favorites grid on stage.
     SCENE_GROUPS = {
         # Stars moved here from Hold 2026-10-17 ("Stars doesnt need to be hold, should be dark").
-        # Moire (2026-10-18): a 6th option.
+        # Moire and Radar (2026-10-18): a 6th option each.
         "DARK": ["ocean", "sparkle", "chase", "aurora", "stars", "moire"],
         # Layers and Shift (2026-10-17): the row scenes, a 5th option each (_row_bands).
         "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow", "layers", "core"],
-        "CRAZY": ["split", "checkers", "heartbeat", "disco", "shift"],
+        "CRAZY": ["split", "checkers", "heartbeat", "disco", "shift", "radar"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"] + SCENE_GROUPS["CRAZY"]
     # The Hold row (2026-10-12, replaced Location; sits below Crazy): made-to-hold scenes, in
@@ -12166,7 +12169,7 @@ class SceneEngine:
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
-        "shift", "layers", "normie", "core", "moire",
+        "shift", "layers", "normie", "core", "moire", "radar",
     })
     # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
     # park over them: picking one of these is an explicit statement that the rig should stop
@@ -12315,6 +12318,7 @@ class SceneEngine:
         "normie":      {"kind": "bloom", "gate_strips": True},
         "core":        {"kind": "bloom", "gate_strips": True},
         "moire":       {"kind": "bloom", "gate_strips": True},
+        "radar":       {"kind": "bloom", "gate_strips": True},
         # Front/Back/Left/Right/Center were retired 2026-10-12 for the Hold row. Stage (was
         # Center Front) is the one location scene left.
         "stage":       {"kind": "location", "direction": "converge"},
@@ -19782,6 +19786,8 @@ class SceneEngine:
             self._start(lambda: self._normie_loop(r, g, b))
         elif name == "moire":
             self._start(lambda: self._moire_loop(r, g, b))
+        elif name == "radar":
+            self._start(lambda: self._radar_loop(r, g, b))
         elif name == "disco":
             self._start(lambda: self._disco_loop(r, g, b))
         elif name == "strobe":
@@ -25112,6 +25118,60 @@ class SceneEngine:
                 k = (a * c) ** 2
                 lv = FLOOR + (1.0 - FLOOR) * k
                 self._set_slot(s_, *self._hue_rgb(hue_add(h, HUE_LEAN * (a - c)), sat, lv))
+            self._tls.stop.wait(self._frame_wait_dt())
+
+    def _radar_loop(self, r, g, b):
+        """Radar (Crazy row, 2026-10-18; "Radar plus kick bursts"): a bright wedge sweeps round
+        the middle of the stage, snapping on fast and dying away softly behind it as it spreads
+        ("a little subtle on the comedown ... but quick to appear"). Each pass paints the next
+        hue and leaves it behind; that old colour is a background blink -- it sinks between the
+        hits and jumps back up on each one ("the old color can fade down in brightness and come
+        back up at the hits"). The hits are the beat grid, which Beat Light's lock keeps on the
+        kicks. On a strip the wedge pours along it from the inner end out (ropes run centre-out).
+        One row on the map: the wedge sweeps left to right instead of round.
+        Speed = beats per turn (Slow 16 .. Ultra 2). All sizes are GUESSES."""
+        ATT, FALL = 0.025, 0.5       # of a turn: the wedge's snap on, then its cosine fall
+        SPREAD = 0.08                # of a turn, inner end to outer end of a strip
+        STEP = 0.22                  # hue per turn (~80 degrees)
+        BG_LO, BG_HI, BG_DECAY = 0.12, 0.7, 3.0
+        WHITEN = 0.4
+        units = self._hold_units()
+        bands = self._row_bands(units)
+        nb = len(bands)
+        rowq = {i: (q / float(nb - 1) if nb > 1 else 0.5)
+                for q, (members, _f) in enumerate(bands) for i in members}
+        ang = {}
+        for i, (_sl, x, _row) in enumerate(units):
+            if nb > 1:
+                ang[i] = (math.atan2(rowq[i] - 0.5, x - 0.5) / (2 * math.pi)) % 1.0
+            else:
+                ang[i] = x * 0.9
+        us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
+        t0 = last = time.monotonic()
+        rv = 0.0                     # turns so far, integrated so a tempo change can't jump it
+        while not self._tls.stop.is_set() and self._is_current():
+            now = time.monotonic()
+            beat_s = max(0.1, self.tap.beat_seconds)
+            speed = max(0, min(3, self.scene_speeds.get('radar', 1)))
+            rv += (now - last) / (beat_s * self.SPEED_BEATS[speed] * 2.0)
+            last = now
+            bf = self._beat_frac(beat_s)
+            bg = BG_LO + (BG_HI - BG_LO) * math.exp(-BG_DECAY * bf)
+            h, sat = self._hold_hue(t0, cycle_s=64.0)
+            for i, (sl, _x, _row) in enumerate(units):
+                for s_, u in zip(sl, us[i]):
+                    since = rv - ang[i] - (u * SPREAD if len(sl) > 1 else 0.0)
+                    k = math.floor(since)
+                    fr = since - k
+                    if fr < ATT:
+                        w = self._smooth(fr / ATT)
+                    elif fr < ATT + FALL:
+                        w = 0.5 + 0.5 * math.cos(math.pi * (fr - ATT) / FALL)
+                    else:
+                        w = 0.0
+                    lv = max(bg, w)
+                    self._set_slot(s_, *self._hue_rgb(hue_add(h, k * STEP),
+                                                      sat * (1.0 - WHITEN * w), lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _normie_loop(self, r, g, b):

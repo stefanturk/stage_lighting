@@ -1333,8 +1333,9 @@
     .s-shift    { background: linear-gradient(180deg, #7a1530 0 33%, #0f5a5a 33% 66%, #0a0a0a 66% 100%); color: #ffd6e0; text-shadow: 0 0 3px #000; }
     .s-layers   { background: linear-gradient(180deg, #1a3a7a 0 25%, #7a5a1a 25% 50%, #1a3a7a 50% 75%, #7a5a1a 75% 100%); color: #e8ecff; text-shadow: 0 0 3px #000; }
     .s-core     { background: linear-gradient(#a8442a, #a8442a) center / 1.4em 1.4em no-repeat, #1a4a7a; color: #fff; text-shadow: 0 0 3px #000; }
-    /* Moire (2026-10-18): crossing ripples. */
+    /* Moire / Radar (2026-10-18): crossing ripples, and a wedge sweeping round. */
     .s-moire    { background: repeating-linear-gradient(60deg, #0a1a2a 0 6px, #1a4a6a 6px 8px), repeating-linear-gradient(-60deg, transparent 0 7px, #2a6a8a 7px 8px), #061018; color: #cfe9ff; text-shadow: 0 0 3px #000; }
+    .s-radar    { background: conic-gradient(from 0deg, #0a2a12, #0a2a12 70%, #1a8a3a 92%, #9affb0 100%); color: #eaffef; text-shadow: 0 0 3px #000; }
     .s-normie   { background: linear-gradient(180deg, #4a2a8a, #8a2a6a 50%, #a8442a); }
     .s-explode  { background: radial-gradient(circle at 50% 50%, #ffd000 0%, #ff7a00 35%, #5a1500 70%, #1a0500 100%); color: #ffe0a0; }
     .s-blackout { background: #000; color: #ccc; border-color: #111; }
@@ -3165,6 +3166,7 @@
     { id: 'heartbeat', cls: 's-heartbeat',label: 'Heartbeat',  icon: '❤' },
     { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
     { id: 'shift',     cls: 's-shift',    label: 'Shift',      icon: '≡' },
+    { id: 'radar',     cls: 's-radar',    label: 'Radar',      icon: '◔' },
     // Hold (2026-10-12, was Location; moved below Crazy and un-paired 2026-10-12): the
     // made-to-hold scenes. A POOL -- Favorites picks which (up to 4) show. Never used by Auto
     // Scene. KEEP IN SYNC with SceneEngine.HOLD_SCENES (same ids, same order: with no saved
