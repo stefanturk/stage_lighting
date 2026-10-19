@@ -5015,7 +5015,12 @@ class DmxOutput:
     # slowest moving, ~50 already as fast as 255; the line <-> circle switching is the light's own.
     # Address 85 (user's pick, 2026-10-17): the gap between the last swivel (70-82) and the
     # first par (100). A 5th swivel or a second special light would not fit there.
+    # More than one (2026-10-18, "Need to have ability for multip DMX background (just provide
+    # address 085 now ...)"): every one is set to the same address and they light as one, so the
+    # count is only what Devices shows -- Map still places one Background. It's on while its
+    # tick box is on and the count is above 0, like the swivels' row.
     AMKI_DEFAULTS = {"on": False, "start": 85}
+    AMKI_MAX = 4
     AMKI_FOOTPRINT = 11
     AMKI_CH = {"mode": 1, "red_l": 2, "red_r": 3, "green": 4, "blue": 5, "motor": 6, "uv": 7,
                "rgb": (8, 9, 10), "flash": 11}
@@ -5081,7 +5086,8 @@ class DmxOutput:
         a = dict(self.AMKI_DEFAULTS)
         a.update(c.get("amki") or {})
         st = max(1, min(512 - self.AMKI_FOOTPRINT + 1, int(a["start"])))
-        self.amki_start = st if bool(a["on"]) else None
+        self.amki_count = max(0, min(self.AMKI_MAX, int(a.get("count", 1 if a["on"] else 0))))
+        self.amki_start = st if (bool(a["on"]) and self.amki_count) else None
         # The DMX Laser's own Lasers and LEDs boxes (Devices, 2026-10-18: "The new laser needs a
         # laser on off switch too ... should also have a "LED" Enable disable"). Independent of
         # the swivels' Lasers box. Enforced in set_amki / set_rgb, where the levels reach the wire.
@@ -28378,6 +28384,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_lasers_on": dmx_output().lasers_on,
                             "dmx_beam_cut": dmx_output().beam_cut,
                             "dmx_amki_on": dmx_output().amki_start is not None,
+                            "dmx_amki_count": dmx_output().amki_count,
+                            "dmx_amki_max": DmxOutput.AMKI_MAX,
                             "dmx_amki_lasers": dmx_output().amki_lasers_on,
                             "dmx_amki_leds": dmx_output().amki_leds_on,
                             "dmx_amki_uv": dmx_output().amki_uv_on,
@@ -29263,7 +29271,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if ("dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body
                         or "dmx_amki_on" in body or "dmx_beam_cut" in body
                         or "dmx_amki_lasers" in body or "dmx_amki_leds" in body
-                        or "dmx_amki_uv" in body):
+                        or "dmx_amki_uv" in body or "dmx_amki_count" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -29279,6 +29287,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                               beam_cut=bool(body["dmx_beam_cut"]))
                         if "dmx_amki_on" in body:
                             d["amki"] = dict(d.get("amki") or {}, on=bool(body["dmx_amki_on"]))
+                        if "dmx_amki_count" in body:    # Devices' qty, all at one address; 0 = none
+                            try:
+                                n = max(0, min(DmxOutput.AMKI_MAX, int(body["dmx_amki_count"])))
+                            except (TypeError, ValueError):
+                                n = None
+                            if n is not None:
+                                d["amki"] = dict(d.get("amki") or {}, count=n)
                         for key in ("lasers", "leds", "uv"):
                             if "dmx_amki_" + key in body:
                                 d["amki"] = dict(d.get("amki") or {},

@@ -1430,6 +1430,10 @@
        columns at all. Wide gives the meters one row per ten channels and the picker room to
        be an actual map. Collapses back to one column on a phone/portrait iPad. */
     .device-filter-inner.wide-panel { width: min(1100px, 94vw); }
+    /* Devices: the DMX rows carry three or four tick boxes plus a qty, which cut their labels
+       off at 440 (2026-10-18: "Make the device filter widow wider so that all the text can be
+       seen"). */
+    .device-filter-inner.devices-panel { width: min(720px, 94vw); }
     /* Favorites and Audio as full windows, the same shape as Health and Map (2026-10-01): they
        open from Admin, and a centred dialog floating over a half-visible page read as a
        different kind of thing from its two siblings. Same backdrop, panel and pinned footer
@@ -2767,14 +2771,29 @@
 
   <!-- Device filter modal -->
   <div id="device-filter-modal" class="device-filter-modal hidden">
-    <div class="device-filter-inner">
+    <div class="device-filter-inner devices-panel">
       <h3>Device Filter</h3>
       <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Strip segment counts are auto-detected. Run a scan first to see devices.</p>
       <!-- Wired DMX lights: one row per type, styled like the Govee types below (2026-10-12).
+           Order Fixed, Swivel, Background (user, 2026-10-18: "Not the same as the order of
+           addresses but more sane").
            They can't be found by a scan, so the count says how many Map offers, first in its
            line. The tick box switches that type on/off live (off: dark, heads parked up; the
            count is kept). Addresses: heads 10, 30, 50, 70; pars 100, 110, ... (server
            DmxOutput). The line under each row says what to set on each light. -->
+      <div class="device-item">
+        <label class="device-check" title="Switch the DMX Fixed lights on/off. Off: dark, and Map skips them.">
+          <input id="dmx-pars-on" type="checkbox" checked onchange="applyDmxTypeOn('pars', this)">
+          <span class="device-sku">DMX Fixed</span>
+        </label>
+        <span style="flex:1"></span>
+        <span class="device-ips">qty</span>
+        <span class="device-seg">
+          <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="40"
+                 onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+        <span class="device-net">Wired</span>
+      </div>
+      <div id="dmx-addr-hint" class="device-dmx-hint hidden"></div>
       <div class="device-item">
         <label class="device-check" title="Switch the DMX Swivel lights on/off. Off: dark, parked straight up, and Map skips them.">
           <input id="dmx-heads-on" type="checkbox" checked onchange="applyDmxTypeOn('heads', this)">
@@ -2799,9 +2818,10 @@
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
-      <!-- The AMKI laser light (2026-10-17): just one, so a tick box and no qty. On: Remap
-           offers it as a new light; its LEDs paint like a Fixed light, its lasers follow the
-           swivels'. Its own Lasers and LEDs boxes (2026-10-18), separate from the swivels'. -->
+      <!-- The AMKI laser light (2026-10-17). On: Remap offers it as a new light; its LEDs paint
+           like a Fixed light, its lasers follow the swivels'. Its own Lasers and LEDs boxes
+           (2026-10-18), separate from the swivels'. A qty since 2026-10-18: every one is set to
+           the same address and they light as one, so Map still places a single Background. -->
       <div class="device-item">
         <label class="device-check" title="Switch the DMX Background light on/off. Off: dark, and Map skips it.">
           <input id="dmx-amki-on" type="checkbox" onchange="applyDmxAmkiOn(this)">
@@ -2821,22 +2841,13 @@
           <span class="device-sku">Blacklight</span>
         </label>
         <span style="flex:1"></span>
+        <span class="device-ips">qty</span>
+        <span class="device-seg">
+          <input id="dmx-amki-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
+                 onchange="applyDmxAmkiCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-amki-hint" class="device-dmx-hint hidden"></div>
-      <div class="device-item">
-        <label class="device-check" title="Switch the DMX Fixed lights on/off. Off: dark, and Map skips them.">
-          <input id="dmx-pars-on" type="checkbox" checked onchange="applyDmxTypeOn('pars', this)">
-          <span class="device-sku">DMX Fixed</span>
-        </label>
-        <span style="flex:1"></span>
-        <span class="device-ips">qty</span>
-        <span class="device-seg">
-          <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="40"
-                 onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
-        <span class="device-net">Wired</span>
-      </div>
-      <div id="dmx-addr-hint" class="device-dmx-hint hidden"></div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
         <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
@@ -6072,7 +6083,11 @@
       headIn.disabled = !headsOn;
       document.getElementById('dmx-lasers-on').checked = setResp.dmx_lasers_on !== false;
       document.getElementById('dmx-beam-cut').checked = setResp.dmx_beam_cut !== false;
+      const amkiIn = document.getElementById('dmx-amki-count');
+      amkiIn.max = setResp.dmx_amki_max || 4;
+      amkiIn.value = setResp.dmx_amki_count || 0;
       document.getElementById('dmx-amki-on').checked = !!setResp.dmx_amki_on;
+      amkiIn.disabled = !setResp.dmx_amki_on;
       document.getElementById('dmx-amki-lasers').checked = setResp.dmx_amki_lasers !== false;
       document.getElementById('dmx-amki-leds').checked = setResp.dmx_amki_leds !== false;
       document.getElementById('dmx-amki-uv').checked = setResp.dmx_amki_uv !== false;
@@ -6274,20 +6289,48 @@
   }
 
   let amkiStart = 85;
+  // Every DMX Background is set to the same address and they light as one (2026-10-18), so Map
+  // places a single Background however many there are.
   function showAmkiAddr(on) {
     const el = document.getElementById('dmx-amki-hint');
+    const n = parseInt(document.getElementById('dmx-amki-count').value, 10) || 0;
+    on = on && n > 0;
     el.classList.toggle('hidden', !on);
-    el.textContent = on ? 'Address ' + dmxA(amkiStart) + ', then Remap to place it' : '';
+    el.textContent = !on ? ''
+      : (n > 1 ? `Set all ${n} to address ` : 'Address ') + dmxA(amkiStart)
+        + (n > 1 ? ' (they light together)' : '') + ', then Remap to place it';
   }
 
   async function applyDmxAmkiOn(box) {
+    const inp = document.getElementById('dmx-amki-count');
+    inp.disabled = !box.checked;
+    const body = { dmx_enabled: true, dmx_amki_on: box.checked };
+    // switched on with none counted: count the one that's plugged in
+    if (box.checked && !(parseInt(inp.value, 10) > 0)) { inp.value = 1; body.dmx_amki_count = 1; }
     showAmkiAddr(box.checked);
     try {
       await fetch('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dmx_enabled: true, dmx_amki_on: box.checked }),
+        body: JSON.stringify(body),
       });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  async function applyDmxAmkiCount(input) {
+    let n = parseInt(input.value, 10);
+    if (!Number.isFinite(n)) n = 0;
+    n = Math.max(0, Math.min(parseInt(input.max, 10) || 4, n));
+    input.value = n;
+    showAmkiAddr(document.getElementById('dmx-amki-on').checked);
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_amki_count: n }),
+      });
+      input.classList.add('saved');
+      setTimeout(() => input.classList.remove('saved'), 600);
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }
 
