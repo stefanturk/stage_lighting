@@ -1103,7 +1103,7 @@
       grid-template-columns: repeat(2, 1fr);
       gap: 3px;
     }
-    .spd {
+    .spd, .spd-all {
       padding: 12px 5px;   /* twice the old 6px vertical padding — 2026-09 request */
       border-radius: 8px;
       font-size: 6px;
@@ -1118,7 +1118,7 @@
       -webkit-tap-highlight-color: transparent;
       transition: background 0.1s, color 0.1s;
     }
-    .spd.active {
+    .spd.active, .spd-all.active {
       background: #222;
       border-color: rgba(255,255,255,0.3);
       color: #ccc;
@@ -1201,6 +1201,12 @@
     /* ~10% shorter (2026-10-18, "It almost entirely fits. Just need to make it vertically
        slightly shorter ... and then it can just be a static page that cant be dragged"). */
     .favorites-grid > .section-label { height: 16px; }
+    /* Favorites' "all scenes" speed row (2026-10-18): one tap sets every scene's speed. Its
+       buttons are .spd-all, not .spd, because updateSpeedBtns repaints every .spd by index. */
+    .speed-all-row { display: flex; align-items: center; justify-content: center; gap: 6px;
+                     margin: 14px auto 4px; }
+    .speed-all-row .pulse-style-label { margin: 0 6px 0 0; }
+    .speed-all-row .spd-all { width: 70px; font-size: 8px; }
     .favorites-grid > .sb, .favorites-grid > .sb-pair { height: 64px; }
     /* One line per row (2026-10-18, "make each line ... have one line instead of multiple"):
        as many columns as the biggest pool (Hold, 8), each shrinking to fit a narrow screen. */
@@ -2880,6 +2886,10 @@
       <h3>Favorites</h3>
       <p class="device-filter-hint">What shows on the board, up to 4 a row. Every row keeps at least one. Dark, Standard and Crazy favorites are also what Auto Scene picks from; Hold scenes are only ever yours.</p>
       <div class="scenes favorites-grid" id="favorites-grid"></div>
+      <!-- Every scene to one speed at once (2026-10-18). Lit when every scene already has it. -->
+      <div class="speed-all-row" id="speed-all-row">
+        <span class="pulse-style-label">all scenes speed</span>
+      </div>
       <div class="device-filter-actions page-actions">
         <button class="device-filter-cancel" onclick="closeFavorites()" style="flex: 1;">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeFavorites)" style="flex: 1;">Exit</button>
@@ -3746,6 +3756,40 @@
     });
   }
 
+  // Favorites' "all scenes speed" row: every scene, favorited or not, to speed idx.
+  function buildSpeedAllBtns() {
+    const row = document.getElementById('speed-all-row');
+    SPEED_LABELS.forEach((lbl, i) => {
+      const el = document.createElement('div');
+      el.className = 'spd-all';
+      el.dataset.s = i;
+      el.textContent = lbl;
+      el.onclick = () => setSpeedAll(i);
+      row.appendChild(el);
+    });
+  }
+
+  function updateSpeedAllBtns() {
+    const ids = SCENES.map(s => s.id);
+    const first = sceneSpeedCache[ids[0]] ?? 1;
+    const same = ids.every(id => (sceneSpeedCache[id] ?? 1) === first);
+    document.querySelectorAll('.spd-all').forEach((el, i) => {
+      el.classList.toggle('active', same && i === first);
+    });
+  }
+
+  function setSpeedAll(idx) {
+    holdCmd('speed');
+    for (const s of SCENES) sceneSpeedCache[s.id] = idx;
+    updateSpeedBtns(idx);
+    updateSpeedAllBtns();
+    fetch('/speed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: true, speed: idx }),
+    }).catch(() => {});
+  }
+
   function setSpeed(idx) {
     holdCmd('speed');
     sceneSpeedCache[currentScene] = idx;
@@ -3961,6 +4005,7 @@
     // The rings are repainted on every /state that carries favorite_scenes, but that is gated on
     // this flag now, so the window has to catch up once on the way in.
     _updateFavoritesRings();
+    updateSpeedAllBtns();
   }
 
   function closeFavorites() {
@@ -4227,6 +4272,7 @@
     }
     if (data.speeds !== undefined && !cmdHeld('speed')) {
       Object.assign(sceneSpeedCache, data.speeds);
+      if (showingFavorites) updateSpeedAllBtns();
     }
     if (data.scene_drifts !== undefined) {
       Object.assign(sceneDriftCache, data.scene_drifts);
@@ -8635,6 +8681,7 @@
   })();
   buildSwatches();
   buildSpeedBtns();
+  buildSpeedAllBtns();
   buildPulseStyleBtns();
   updatePulseStyleBtns(pulseStyle);
   buildPulseRateBtns();

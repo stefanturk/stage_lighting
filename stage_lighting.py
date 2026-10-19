@@ -29253,7 +29253,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/speed":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
-                engine.scene_speeds[body["scene"]] = int(body["speed"])
+                sp = max(0, min(3, int(body["speed"])))
+                if body.get("all"):
+                    # Favorites' "all scenes speed" row (2026-10-18): every scene at once,
+                    # saved once.
+                    for name in SceneEngine.SCENE_NAMES:
+                        engine.scene_speeds[name] = sp
+                else:
+                    engine.scene_speeds[body["scene"]] = sp
                 save_presets(engine.scene_speeds, engine.scene_drifts)
                 self._json({"speeds": engine.scene_speeds})
             elif self.path == "/settings":
