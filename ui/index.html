@@ -5641,11 +5641,10 @@
         (fc === 0 ? 'looking…' : `${fc} wireless light${fc === 1 ? '' : 's'} found so far`
           + ` (${Math.max(0, fc - (mapping.found_bridge || 0))} local, ${mapping.found_bridge || 0} bridge)`)
         + ' · still looking, tap Done when they are all in'
-        // The wired lights on their own lines (2026-10-18): Fixed and Swivels, then the DMX
-        // Background separately. .mapping-progress is white-space: pre-line.
-        + (fd - (mapping.found_amki || 0) > 0
-           ? '\n' + dmxFoundText(fd - (mapping.found_amki || 0), mapping.found_heads || 0) : '')
-        + ((mapping.found_amki || 0) ? '\nDMX Background' : '');
+        // The wired lights on their own line (2026-10-18): Fixed, Swivel and Background
+        // together ("put DMX background on the same kind of text line as the other two").
+        // .mapping-progress is white-space: pre-line.
+        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0) : '');
       document.getElementById('mapping-rescan-btn').classList.add('hidden');
       document.getElementById('mapping-scan-done-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
@@ -6217,7 +6216,7 @@
     const parts = [];
     if (pars) parts.push(`${pars} DMX Fixed`);
     if (heads) parts.push(`${heads} DMX Swivel`);
-    if (amki) parts.push('DMX Background');
+    if (amki) parts.push(`${amki} DMX Background`);
     return parts.join(' + ');
   }
 
