@@ -5141,6 +5141,7 @@ class DmxOutput:
         self._err = None            # why the last send failed; None once one goes through
         self._down_since = None     # monotonic time sends started failing
         self._ok_t = 0.0            # monotonic time of the last good send
+        self._usb_reset_t = None    # monotonic time of the last USB controller reset (_usb_heal)
         self.last_frame = bytes(512)
         self._stop = threading.Event()
         self._thread = None
@@ -5595,6 +5596,60 @@ class DmxOutput:
                 self._warned = True
                 print("[DMX] send failed (%s: %s) -- retrying quietly" % (type(exc).__name__, exc))
                 _diag_record("DMX", "send failed: %s" % (exc,))
+            if self.backend == "serial":
+                self._usb_heal()
+
+    # A jammed USB controller (2026-10-18): one of the C-Media audio dongles on the hub stopped
+    # answering, and within 30 s every device on the Pi's one USB chip (VL805) timed out (-110),
+    # the DMX cable too -- swivels and lasers frozen for 20 minutes. Replugging does nothing
+    # (the jam is in the chip); unbinding and rebinding the controller's driver is the same as
+    # a power cycle for USB alone. Done ONLY when the cable is still plugged in (its tty exists)
+    # and every send has failed for USB_HEAL_AFTER_S -- never for an unplugged cable, never more
+    # than once per USB_HEAL_EVERY_S. The rig's user has passwordless sudo on the Pi.
+    USB_HEAL_AFTER_S = 15.0
+    USB_HEAL_EVERY_S = 600.0
+
+    def _usb_heal(self):
+        now = time.monotonic()
+        if (self._down_since is None or now - self._down_since < self.USB_HEAL_AFTER_S
+                or (self._usb_reset_t is not None
+                    and now - self._usb_reset_t < self.USB_HEAL_EVERY_S)
+                or not sys.platform.startswith("linux")):
+            return
+        try:
+            port = self._serial_port()          # raises when no cable is plugged in
+            dev = os.path.realpath("/sys/class/tty/%s/device" % os.path.basename(port))
+        except Exception:
+            return
+        # the controller is the PCI device the cable hangs off: .../0000:01:00.0/usb1/1-1/...
+        pci = [c for c in dev.split("/") if re.match(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$", c)]
+        if not pci:
+            return
+        addr = pci[-1]
+        drv = "/sys/bus/pci/devices/%s/driver" % addr
+        if not os.path.exists(drv):
+            return
+        drv = os.path.realpath(drv)
+        if not re.match(r"^/sys/bus/pci/drivers/[A-Za-z0-9_-]+$", drv):
+            return
+        self._usb_reset_t = now
+        msg = "DMX cable stuck %.0fs while plugged in -- resetting the USB controller %s" % (
+            now - self._down_since, addr)
+        print("[DMX] " + msg)
+        _diag_record("USB-RESET", msg)
+        _tm_event("USB-RESET", msg, sev=3)
+
+        def _run():
+            try:
+                r = subprocess.run(
+                    ["sudo", "-n", "sh", "-c", "echo %s > %s/unbind; sleep 3; echo %s > %s/bind"
+                     % (addr, drv, addr, drv)], capture_output=True, text=True, timeout=60)
+                print("[DMX] USB controller reset %s%s" % (
+                    "done" if r.returncode == 0 else "FAILED (%d)" % r.returncode,
+                    (": " + r.stderr.strip()[:200]) if r.stderr.strip() else ""))
+            except Exception as exc:
+                print("[DMX] USB controller reset FAILED: %s" % (exc,))
+        threading.Thread(target=_run, daemon=True, name="usb-heal").start()
 
     def stop(self):
         self._stop.set()
