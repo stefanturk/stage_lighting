@@ -5071,10 +5071,10 @@ class DmxOutput:
         # holds the laser channel at 0 whatever asks for it -- a venue that says no lasers
         # (2026-10-16). Enforced in set_head, the one place a laser level reaches the wire.
         self.lasers_on = bool(h.get("lasers_on", True))
-        # Devices' "Off when dim" box for the swivels (BEAM_CUT). On by default, as before; off
-        # lets a dim swivel glow faintly like everything else ("Perhaps we dont even need for the
-        # swivals now that we fixed the curve. Id like to try it back out", 2026-10-17).
-        self.beam_cut = bool(h.get("beam_cut", True))
+        # The swivels' "fully off when dim" rule (BEAM_CUT). Was a Devices box 2026-10-17 to try
+        # without; the box was removed 2026-10-18 ("We can remove the dmx swivel off when dim
+        # switch") and the rule is always on. A saved beam_cut is ignored.
+        self.beam_cut = True
         self.head_footprint = max(1, int(h["footprint"]))
         self.head_spacing = max(self.head_footprint, int(h["spacing"]))
         hs = max(1, int(h["start"]))
@@ -28382,7 +28382,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_pars_on": dmx_output().pars_on,
                             "dmx_heads_on": dmx_output().heads_on,
                             "dmx_lasers_on": dmx_output().lasers_on,
-                            "dmx_beam_cut": dmx_output().beam_cut,
                             "dmx_amki_on": dmx_output().amki_start is not None,
                             "dmx_amki_count": dmx_output().amki_count,
                             "dmx_amki_max": DmxOutput.AMKI_MAX,
@@ -29269,7 +29268,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
                 if ("dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body
-                        or "dmx_amki_on" in body or "dmx_beam_cut" in body
+                        or "dmx_amki_on" in body
                         or "dmx_amki_lasers" in body or "dmx_amki_leds" in body
                         or "dmx_amki_uv" in body or "dmx_amki_count" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
@@ -29282,9 +29281,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         if "dmx_lasers_on" in body:
                             d["heads"] = dict(d.get("heads") or {},
                                               lasers_on=bool(body["dmx_lasers_on"]))
-                        if "dmx_beam_cut" in body:
-                            d["heads"] = dict(d.get("heads") or {},
-                                              beam_cut=bool(body["dmx_beam_cut"]))
                         if "dmx_amki_on" in body:
                             d["amki"] = dict(d.get("amki") or {}, on=bool(body["dmx_amki_on"]))
                         if "dmx_amki_count" in body:    # Devices' qty, all at one address; 0 = none
