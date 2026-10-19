@@ -2811,9 +2811,14 @@
           <input id="dmx-amki-lasers" type="checkbox" checked onchange="applyDmxAmkiPart('lasers', this)">
           <span class="device-sku">Lasers</span>
         </label>
-        <label class="device-check" title="Allow the DMX Background's coloured LEDs. Off: only its lasers and UV light.">
+        <label class="device-check" title="Allow the DMX Background's coloured LEDs. Off: only its lasers and blacklight.">
           <input id="dmx-amki-leds" type="checkbox" checked onchange="applyDmxAmkiPart('leds', this)">
           <span class="device-sku">LEDs</span>
+        </label>
+        <!-- 2026-10-18: its UV is now on at full all the time, every scene and Off/Dim too. -->
+        <label class="device-check" title="Allow the DMX Background's blacklight (UV). On: full all the time, in every scene and in Off and Dim. Off: never.">
+          <input id="dmx-amki-uv" type="checkbox" checked onchange="applyDmxAmkiPart('uv', this)">
+          <span class="device-sku">Blacklight</span>
         </label>
         <span style="flex:1"></span>
         <span class="device-net">Wired</span>
@@ -6070,6 +6075,7 @@
       document.getElementById('dmx-amki-on').checked = !!setResp.dmx_amki_on;
       document.getElementById('dmx-amki-lasers').checked = setResp.dmx_amki_lasers !== false;
       document.getElementById('dmx-amki-leds').checked = setResp.dmx_amki_leds !== false;
+      document.getElementById('dmx-amki-uv').checked = setResp.dmx_amki_uv !== false;
       amkiStart = setResp.dmx_amki_start || 85;
       showAmkiAddr(!!setResp.dmx_amki_on);
       headAddrs = setResp.dmx_head_addresses || [];
@@ -6285,7 +6291,7 @@
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }
 
-  // The DMX Background's own Lasers / LEDs boxes (2026-10-18).
+  // The DMX Background's own Lasers / LEDs / Blacklight boxes (2026-10-18).
   async function applyDmxAmkiPart(part, box) {
     const body = {};
     body['dmx_amki_' + part] = box.checked;

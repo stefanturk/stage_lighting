@@ -5087,6 +5087,8 @@ class DmxOutput:
         # the swivels' Lasers box. Enforced in set_amki / set_rgb, where the levels reach the wire.
         self.amki_lasers_on = bool(a.get("lasers", True))
         self.amki_leds_on = bool(a.get("leds", True))
+        # ...and its Blacklight box (2026-10-18). The UV is otherwise at full all the time.
+        self.amki_uv_on = bool(a.get("uv", True))
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
@@ -5269,7 +5271,8 @@ class DmxOutput:
 
     def set_amki(self, **vals):
         """Raw 0..255 values on the AMKI's named channels (AMKI_CH: red_l, red_r, green, blue,
-        motor, uv); mode is held at DMX. Lasers are held 0 while its Devices Lasers box is off."""
+        motor, uv); mode is held at DMX. Lasers are held 0 while its Devices Lasers box is off,
+        the UV while its Blacklight box is off."""
         if not self.amki_start:
             return
         base = self.amki_start - 1
@@ -5277,6 +5280,8 @@ class DmxOutput:
             self.buf[base + self.AMKI_CH["mode"] - 1] = 0
             for key, val in vals.items():
                 if key in ("red_l", "red_r", "green", "blue") and not self.amki_lasers_on:
+                    val = 0
+                if key == "uv" and not self.amki_uv_on:
                     val = 0
                 i = base + self.AMKI_CH[key] - 1
                 v = max(0, min(255, int(val)))
@@ -5758,9 +5763,10 @@ def dmx_configure(cfg):
         with new._lock:
             for s in new.head_starts:
                 new.buf[s - 1 + int(new.head["laser"]) - 1] = 0
-    if new.amki_start and not (new.amki_lasers_on and new.amki_leds_on):
+    if new.amki_start and not (new.amki_lasers_on and new.amki_leds_on and new.amki_uv_on):
         with new._lock:
-            for key in (("red_l", "red_r", "green", "blue") if not new.amki_lasers_on else ()):
+            for key in (("red_l", "red_r", "green", "blue") if not new.amki_lasers_on else ()) \
+                    + (("uv",) if not new.amki_uv_on else ()):
                 new.buf[new.amki_start - 1 + new.AMKI_CH[key] - 1] = 0
             for off in (new.AMKI_CH["rgb"] if not new.amki_leds_on else ()):
                 new.buf[new.amki_start - 1 + off - 1] = 0
@@ -6667,10 +6673,9 @@ class HeadMotion:
     # never line), back up and repeat ... always start with fast", 2026-10-17). By eye: 26 is
     # the slowest that still moves (22 stops), ~50 already looks like 255.
     AMKI_SPIN = (26, 50)
-    # Its UV LEDs: full in the dark scenes (Auto's DARK group: Ocean, Sparkle, Chase, Aurora)
-    # plus these, off elsewhere ("UV on max because its pretty dark ... Add UV to Chase and
-    # Ocean and Aurora too, everything in the dark scenes", 2026-10-17).
-    AMKI_UV_EXTRA = ("stars",)
+    # Its UV LEDs: full all the time, every scene, Off and Dim too ("That thing just need to be
+    # always full brightness, especially the UV!", "Off should keep blacklight on", 2026-10-18;
+    # was the dark scenes only). Its Devices Blacklight box switches it off (set_amki).
 
     def _amki_breath(self, u):
         """0..1 one of the AMKI's lasers at `u` (0..1) through its cycle: fade out, off, fade in,
@@ -6708,7 +6713,7 @@ class HeadMotion:
         c = 0.5 + 0.5 * math.cos(2.0 * math.pi * (now - self._amki_t0) / self.RING_BREATHE_S)
         motor = int(round(slow + (fast - slow) * c))
 
-        uv = 255 if (name in SceneEngine.SCENE_GROUPS["DARK"] or name in self.AMKI_UV_EXTRA) else 0
+        uv = 255
         # A TURNS scene: every laser on the swivels' laser turn, the LEDs on their light turn,
         # instead of the slow rotation (no gate ease either -- it would smear each turn).
         turn = self._turn(name)
@@ -28375,6 +28380,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_amki_on": dmx_output().amki_start is not None,
                             "dmx_amki_lasers": dmx_output().amki_lasers_on,
                             "dmx_amki_leds": dmx_output().amki_leds_on,
+                            "dmx_amki_uv": dmx_output().amki_uv_on,
                             "dmx_amki_start": DmxOutput(dict(
                                 s.get("dmx") or {}, amki=dict(
                                     (s.get("dmx") or {}).get("amki") or {}, on=True))
@@ -29256,7 +29262,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         dmx_configure(load_settings().get("dmx"))
                 if ("dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body
                         or "dmx_amki_on" in body or "dmx_beam_cut" in body
-                        or "dmx_amki_lasers" in body or "dmx_amki_leds" in body):
+                        or "dmx_amki_lasers" in body or "dmx_amki_leds" in body
+                        or "dmx_amki_uv" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -29272,7 +29279,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                               beam_cut=bool(body["dmx_beam_cut"]))
                         if "dmx_amki_on" in body:
                             d["amki"] = dict(d.get("amki") or {}, on=bool(body["dmx_amki_on"]))
-                        for key in ("lasers", "leds"):
+                        for key in ("lasers", "leds", "uv"):
                             if "dmx_amki_" + key in body:
                                 d["amki"] = dict(d.get("amki") or {},
                                                  **{key: bool(body["dmx_amki_" + key])})
