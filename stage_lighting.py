@@ -24421,10 +24421,16 @@ class SceneEngine:
         AURORA_VAL_SPAN = 0.12
         GLIDE_S = (0.75, 1.5)      # time spent easing between two resting hues (4x the old pace)
         DWELL_S = (2.0, 4.5)       # time held at a resting hue before picking the next (4x the old pace)
-        FIELD_CYCLES = 1.5         # how many hue-field wave cycles span the stage's x-extent
+        FIELD_CYCLES = 0.75        # how many hue-field wave cycles span the stage's x-extent.
+                                    # Was 1.5: at max Color Drift (span 0.72) that put ~260 degrees
+                                    # of hue change into every third of the stage, so neighbours
+                                    # were far apart ("Aurora at max color drift has too many
+                                    # dissimilar colors next to each other", 2026-10-18). At 0.75
+                                    # the whole range is one slow sweep across the stage.
         FIELD_RATE = 0.03          # field phase advance per second at Medium speed (scales with time_k)
-        FIELD_JITTER = 0.15        # per-slot jitter as a fraction of the field's current span — keeps
-                                    # neighbors close without making every slot perfectly identical
+        FIELD_JITTER = 0.03        # per-slot jitter: 15% of the span, capped at this share of the
+                                    # wheel (~11 degrees). Uncapped it grew to +-40 degrees at max
+                                    # drift (2026-10-18); neighbours are still never identical.
         # Dark spots (2026-10-07, user: "Aurora at low color drift is basically a solid color. Need
         # to do dark spots like we do for subdivide with low color drift"). At Drift 0 the hue span
         # is 0.02 and the wobble +/-6%, so the shape has to come from darkness instead of colour,
@@ -24453,8 +24459,8 @@ class SceneEngine:
         def pick_ofs(slot, t, time_k):
             span = field_span()
             field = math.sin(2 * math.pi * (x_norm[slot] * FIELD_CYCLES + t * FIELD_RATE * time_k))
-            jitter = random.uniform(-FIELD_JITTER, FIELD_JITTER)
-            return (field * 0.5 + jitter) * span
+            j = min(FIELD_JITTER, 0.15 * span)     # low drift unchanged: 15% of the span
+            return field * 0.5 * span + random.uniform(-j, j)
 
         def dark_at(slot, phase):
             """0 = untouched, 1 = darkest."""
