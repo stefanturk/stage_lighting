@@ -8700,6 +8700,51 @@
     finally { setTimeout(pollLoop, _pollIntervalMs); }
   }
   pollLoop();
+
+  // ── Stay landscape on the iPad ───────────────────────────────────────
+  // "The whole app rotates 90 degrees if you rotate the ipad. I would prefer if this wasnt
+  // possible" (2026-10-18). The board is laid out for the iPad held sideways (838 wide, ~580
+  // tall). Safari has no rotation lock for a web page, so when the iPad is stood upright the
+  // page turns itself back: the viewport is narrowed to the landscape height, and <body>
+  // (position: fixed, the whole app; nothing scrolls) is laid out at landscape size and
+  // rotated by however far the iPad turned. Body being transformed also makes it the box the
+  // fixed windows (Map, Health, ...) fill, so they turn with it.
+  // window.orientation: the iPad's turn counter-clockwise in degrees (90, -90; 0/180 upright).
+  // The page keeps the last sideways turn so it stays fixed to the iPad whichever way it was
+  // held. Touch screens only. The direction is from the docs; not yet seen on the real iPad.
+  const LANDSCAPE_W = 838;
+  const _viewportMeta = document.querySelector('meta[name="viewport"]');
+  const _viewportBase = _viewportMeta.getAttribute('content');
+  let _lastSideways = 90;
+  function holdLandscape(angle) {
+    if (angle === undefined) {
+      if (!matchMedia('(pointer: coarse)').matches) return;
+      angle = typeof window.orientation === 'number' ? window.orientation
+        : (screen.orientation ? screen.orientation.angle : 90);
+    }
+    angle = ((angle % 360) + 540) % 360 - 180;       // -180..179: 270 -> -90
+    const b = document.body.style;
+    if (angle === 90 || angle === -90) {
+      _lastSideways = angle;
+      _viewportMeta.setAttribute('content', _viewportBase);
+      for (const k of ['width', 'height', 'right', 'bottom', 'transform', 'transformOrigin']) b[k] = '';
+      return;
+    }
+    const long = Math.max(screen.width, screen.height), short = Math.min(screen.width, screen.height);
+    const h = Math.round(LANDSCAPE_W * short / long);
+    _viewportMeta.setAttribute('content', _viewportBase.replace(/width=\d+/, 'width=' + h));
+    b.right = 'auto'; b.bottom = 'auto';
+    b.width = LANDSCAPE_W + 'px'; b.height = h + 'px';
+    b.transformOrigin = '0 0';
+    // CSS turns clockwise; the content turns with the iPad, (last sideways - now) degrees.
+    const turn = _lastSideways - angle;              // +-90 (or +-270 = -+90) from upright
+    const cw = ((turn % 360) + 360) % 360 === 90;
+    b.transform = cw ? `translateX(${h}px) rotate(90deg)`
+                     : `translateY(${LANDSCAPE_W}px) rotate(-90deg)`;
+  }
+  window.addEventListener('orientationchange', () => holdLandscape());
+  if (screen.orientation) screen.orientation.addEventListener('change', () => holdLandscape());
+  holdLandscape();
 </script>
 </body>
 </html>
