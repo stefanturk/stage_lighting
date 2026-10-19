@@ -20940,6 +20940,8 @@ class SceneEngine:
         eff_max / span / win — four values that are constant across every slot of a frame."""
         if strip == "dmx":
             key = (self.bri_min_dmx, self.bri_max_dmx)
+        elif strip == "amki":       # the DMX Background: the bulb curve, never a slider's window
+            key = (0.0, 1.0)
         elif strip == "head":
             key = (self.bri_min_head, self.bri_max_head)
         elif strip:
@@ -20972,11 +20974,17 @@ class SceneEngine:
 
     def _bri_kind(self, i):
         """_bri_apply's `strip` argument for device i: True (strip curve), "dmx" (a wired par,
-        its own window on the bulb curve) or False (bulb, and a bulb-string device)."""
+        its own window on the bulb curve), "head" (a swivel, its own window), "amki" (the DMX
+        Background, the bulb curve at full window) or False (bulb, and a bulb-string device)."""
         if i in self._strip_indices and i not in self._bulb_string_indices:
             return True
         if i < len(self.light_map) and is_dmx(self.light_map[i]):
-            return "head" if dmx_output().is_head(dmx_start(self.light_map[i])) else "dmx"
+            # The DMX Background ignores the DMX Fixed window: "That thing just need to be always
+            # full brightness, especially the UV!" (2026-10-18). Its UV is raw (set_amki).
+            st = dmx_start(self.light_map[i])
+            if st == dmx_output().amki_start:
+                return "amki"
+            return "head" if dmx_output().is_head(st) else "dmx"
         return False
 
     def _bri_apply(self, r, g, b, on, strip=False, white=False):
