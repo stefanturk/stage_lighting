@@ -239,8 +239,8 @@ class _LoopEng(object):
     def _pulse_stop_now(self):
         self.stopped += 1
 
-    # Auto Dim shares this loop. With silence_fallback_enabled False it calls
-    # _exit_pulse_fallback(resumed=False) on every tick as a no-op restore, so these record
+    # Auto Dim shares this loop. With silence_fallback_enabled False it calls _disarm_dim() on
+    # every tick (it used to be _exit_pulse_fallback(resumed=False)), so these record
     # rather than refuse — a stub that refuses a call production makes every tick just turns the
     # whole loop into one swallowed AssertionError, which is exactly what _errors below catches.
     def _enter_pulse_fallback(self, *a, **k):
@@ -248,6 +248,9 @@ class _LoopEng(object):
 
     def _exit_pulse_fallback(self, *a, **k):
         self.dim_calls.append("exit")
+
+    def _disarm_dim(self):
+        self.dim_calls.append("disarm")
 
 
 def _run_loop(eng):

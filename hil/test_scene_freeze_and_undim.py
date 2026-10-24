@@ -87,6 +87,7 @@ class _SlotEng(object):
         self.bri_min_bulb, self.bri_max_bulb = 0.0, 0.87
         self._bri_tbl = {}
         self._breathe_cache = None
+        self._color_wash = None        # no colour wash running
         self._tls = threading.local()
         self._tls.gen = 1
         self._gen = 1
@@ -292,6 +293,7 @@ class _DimEng(blc._LoopEng):
     _enter_pulse_fallback's own arming branches."""
     _enter_pulse_fallback = sl.SceneEngine._enter_pulse_fallback
     _exit_pulse_fallback = sl.SceneEngine._exit_pulse_fallback
+    _disarm_dim = sl.SceneEngine._disarm_dim
 
     def __init__(self, script, scene="all", quiet=True, auto_on=True, dim_on=True):
         blc._LoopEng.__init__(self, script)
@@ -398,11 +400,12 @@ def section_auto_dim():
     check("nothing was parked over — it was already there", e.scene_requests == [],
           str(e.scene_requests))
 
-    print("...and the old Auto-Scene-only route still works, with Auto Dim off")
+    print("...but Auto Scene alone arms nothing (2026-10-16: the switch owns dim AND undim)")
     e = _DimEng(QUIET, scene="pulse", auto_on=True, dim_on=False)
     _run_dim(e)
-    check("Auto Scene on + Auto Dim off still arms Pulse", e._pulse_fallback_active is True,
-          "this is a widening of the 2026-08-24 gate, not a swap")
+    check("Auto Scene on + Auto Dim off does not arm Pulse", e._pulse_fallback_active is False)
+    check("...and does not even reset the tempo detector", e.audio_tempo.resets == [],
+          str(e.audio_tempo.resets))
 
     print("with both switched off, nothing arms")
     e = _DimEng(QUIET, scene="pulse", auto_on=False, dim_on=False)
@@ -431,6 +434,52 @@ def section_auto_dim():
           any(r.startswith("dim-exit-resumed") for _, r in e.scene_requests),
           str(e.scene_requests))
     check("and it is no longer armed", e._pulse_fallback_active is False)
+
+    # 2026-10-24: "if off, it shouldnt do ANYTHING auto".
+    print("switching Auto Dim OFF while parked leaves the stage dim")
+    e = _DimEng([(1, 0.0)] * 40, scene="pulse", quiet=False, dim_on=False)
+    e._pulse_fallback_active = True
+    e._pulse_fallback_scene = "disco"     # parked over disco by Auto Dim
+    _run_dim(e)
+    check("no scene change at all", e.scene_requests == [], str(e.scene_requests))
+    check("still on Dim", e.current == "pulse", e.current)
+    check("and disarmed, so the ring shows off", e._pulse_fallback_active is False)
+
+    print("on Dim, Auto Dim switched on while the band is ALREADY playing: it wakes")
+    e = _DimEng([(1, 0.0)] * 40, scene="pulse", quiet=False, dim_on=True)
+    _run_dim(e)                           # never quiet, not armed beforehand
+    check("it leaves Dim by the resumed route",
+          any(r.startswith("dim-exit-resumed") for _, r in e.scene_requests),
+          str(e.scene_requests))
+
+    print("...same on Off")
+    e = _DimEng([(1, 0.0)] * 40, scene="off", quiet=False, dim_on=True)
+    _run_dim(e)
+    check("Off wakes too", e.current != "off", str(e.scene_requests))
+
+    print("a hand-pressed Dim with the band playing waits out the 10s hold, then wakes")
+    e = _DimEng([(1, 0.0)] * 40, scene="pulse", quiet=False, dim_on=True)
+    e._manual_park_at = time.time() + 1000      # hold running for the whole first run
+    _run_dim(e)
+    check("still dim while held", e.scene_requests == [], str(e.scene_requests))
+    e._manual_park_at = 0.0                     # the 10s are up
+    e.script = [(1, 0.0)] * 40
+    e.pass_i = 0
+    _run_dim(e)
+    check("wakes once the hold ends, because there is sound",
+          any(r.startswith("dim-exit-resumed") for _, r in e.scene_requests),
+          str(e.scene_requests))
+
+    print("...but in a silent room it stays dim after the hold")
+    e = _DimEng(QUIET, scene="pulse", quiet=True, dim_on=True)
+    _run_dim(e)
+    check("no wake in silence", e.scene_requests == [], str(e.scene_requests))
+    check("armed, ready for the music", e._pulse_fallback_active is True)
+
+    print("with Auto Dim off, Dim stays Dim however loud it gets")
+    e = _DimEng([(1, 0.0)] * 40, scene="pulse", quiet=False, dim_on=False)
+    _run_dim(e)
+    check("no wake", e.scene_requests == [], str(e.scene_requests))
 
 
 # ──────────────────────────────────────────────────────────────────────────────

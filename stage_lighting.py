@@ -18169,6 +18169,11 @@ class SceneEngine:
             picking it while music is playing never arms, so it stays exactly where it was put."""
         if self._pulse_fallback_active:
             return
+        # Auto Dim off means NOTHING automatic (2026-10-24: "if off, it shouldnt do ANYTHING
+        # auto") — including the tempo reset below, which used to fire from the manual-hold edge
+        # with the switch off. Checked first so no future caller can leak past it.
+        if not self.silence_fallback_enabled:
+            return
         # The room genuinely went quiet by Auto Dim's own (already-tuned) judgment — reset the
         # tempo detector's confidence/lock/octave-anchor now rather than let it keep trusting
         # whatever it last had, however stale, until its own much slower timers catch up. See
@@ -18216,9 +18221,7 @@ class SceneEngine:
             # the same way we treat Dim ... with regards to auto-un-dim"). And both arm on Auto
             # Dim ONLY since later that day: with Auto Scene on and Auto Dim off, a parked Dim
             # still woke on music ("The Auto Dim switch needs to control both dim and undim
-            # functions"). auto_on no longer arms anything.
-            if not self.silence_fallback_enabled:
-                return
+            # functions"). auto_on no longer arms anything (the switch check is at the top).
             # No restore target: there was no scene here before, so the exit takes its
             # resumed path from the full rotation instead of excluding one.
             self._pulse_fallback_scene = None
@@ -18238,18 +18241,23 @@ class SceneEngine:
         # room goes quiet matters more here than a beat-synced crossfade into the fallback.
         self.request_scene("pulse", reason="dim-enter", instant=True, visual_instant=False)
 
-    def _exit_pulse_fallback(self, resumed=False):
-        """Leave the Auto Dim fallback. The two ways out are deliberately NOT the same:
+    def _disarm_dim(self):
+        """Forget Auto Dim's armed state WITHOUT touching the stage. Switching Auto Dim off used
+        to run a non-musical exit that restored the pre-dim scene — an undim the operator never
+        asked for, the exact opposite of switching the feature off (2026-10-24: "as soon as i
+        hit the switch off, it triggers an Auto undim"). Off now leaves the stage where it is."""
+        self._pulse_fallback_scene = None
+        self._pulse_fallback_entered_at = None
+        self._pulse_fallback_active = False
 
-          resumed=True  — the music came back. Switch to a DIFFERENT scene than the one showing
-                          before the silence, so a relock feels like something happened.
-          resumed=False — nothing musical happened; the user turned Auto Tap or Auto Dim off, or
-                          the detector stopped. Restore exactly the scene that was showing before
-                          the dim. Randomising here was the "turning Auto Tap off takes me to a
-                          different scene" bug: `silent` includes the mode, so flipping the toggle
-                          made it false and ran the came-back path.
+    def _exit_pulse_fallback(self, resumed=True):
+        """Leave the Auto Dim fallback because the music came back: switch to a DIFFERENT scene
+        than the one showing before the silence, so a relock feels like something happened (or,
+        with Auto Scene off, restore exactly that scene). There used to be a non-musical
+        resumed=False exit for the switch going off; it restored a scene on its own, so the
+        switch now just disarms instead (see _disarm_dim). `resumed` is kept for callers.
 
-        Either way, only if the user hasn't since picked something else — self.current would no
+        Only if the user hasn't since picked something else — self.current would no
         longer match what it was armed on in that case, so leave their choice alone. `restore` is
         None when the fallback was armed directly on Pulse or Off themselves (see
         _enter_pulse_fallback) rather than by parking over some other scene — in that case the
@@ -18258,9 +18266,9 @@ class SceneEngine:
         set) and then manually presses Off mid-silence must NOT be lifted back out by this
         method — Off is a manual hold — even though self.current now happens to read 'off'.
 
-        The resumed path does not need a restore target — it picks from the whole rotation — but
-        the restore path has nowhere to go if there wasn't one, so it leaves them where they were
-        parked/picked."""
+        The resumed path does not need a restore target — it picks from the whole rotation. The
+        resumed=False branches below have no caller left in the server; they keep their old
+        meaning (restore, or stay armed when there is nothing to restore) for the test stubs."""
         if not self._pulse_fallback_active:
             return
         restore = self._pulse_fallback_scene
@@ -18812,7 +18820,6 @@ class SceneEngine:
         # boot whether or not Auto Tap is driving the tempo, so Auto Dim works with Auto Tap off.
         quiet_since = None
         loud_since = None
-        manual_held_prev = False  # tracks the manual-park-hold (red) edge — see below
         # Upcoming beat index "soft" style's pre-rise has already fired for — armed once per
         # beat so a few poll ticks landing inside the rise window don't restart it.
         soft_rise_armed_bi = None
@@ -18872,12 +18879,20 @@ class SceneEngine:
             # operator has since picked a different scene, this is skipped and it correctly
             # stays unarmed for that scene — this is the ONLY new mechanism; the ordinary
             # quiet-triggered arming path below is unchanged and can still arm it early.
+            #
+            # A LEVEL, not that edge, since 2026-10-24. The edge fired once, when the countdown
+            # ended, and was thrown away if Auto Dim was off at that moment — so pressing Dim,
+            # then flipping Auto Dim on while the band was already playing, never armed (no
+            # edge left, and no quiet spell to arm it the other way): the stage sat dim for the
+            # rest of the song. Now sitting on Dim/Off with Auto Dim on and no hold running IS
+            # the armed state, however we got here — switch-on, boot, a Map finishing. The loud
+            # branch below then wakes it on sound, and a silent room keeps it dim until sound.
             manual_held = (now - self._manual_park_at) < AUTO_MANUAL_PARK_HOLD_S
-            if (manual_held_prev and not manual_held
+            if (not manual_held and self.silence_fallback_enabled
+                    and not (self._mapping_active or self._remap_active)
                     and self.current in ("pulse", "off")
                     and not self._pulse_fallback_active):
                 self._enter_pulse_fallback()
-            manual_held_prev = manual_held
             # Backstop for the "armed in place" branch of _enter_pulse_fallback (current is
             # already Pulse/Off, so it sets the flag directly with no request_scene call for
             # _set_scene_locked's own reconciliation to catch): if that flag is somehow True
@@ -18977,7 +18992,7 @@ class SceneEngine:
                                  f"silent_for={at.silent_for:.3f}s")
                 self._exit_pulse_fallback(resumed=True)   # the music genuinely came back
             elif not self.silence_fallback_enabled:
-                self._exit_pulse_fallback(resumed=False)  # feature switched off — restore, no jump
+                self._disarm_dim()    # feature switched off — forget, never move the stage
             # Auto Scene's OWN silence tracking, off the same quiet_since/loud_since debounce as
             # Auto Dim's enter/exit above but not gated on silence_fallback_enabled — so the
             # SILENCE readout and the "any length of silence resets to normal" rule below both
@@ -29228,6 +29243,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if on != engine.silence_fallback_enabled:
                     engine.silence_fallback_enabled = on
                     save_settings_keys(silence_fallback_enabled=on)
+                    if not on:
+                        engine._disarm_dim()   # the ring clears now; the stage stays put
                     if on:
                         # Explicitly turning Auto Dim ON is exactly as strong an override as
                         # picking Pulse/Off itself — it must not sit blocked behind a manual-
@@ -30456,7 +30473,7 @@ def main():
                 # after boot would arm (indicator green) but never actually pull the stage to
                 # Pulse, because nothing had ever bought this pick the same 10s manual-park
                 # grace window a real button press gets, so nothing was scheduled to expire and
-                # trigger the deterministic manual_held_prev edge in _beat_pulse_loop. Explicit
+                # trigger the manual-hold arming check in _beat_pulse_loop. Explicit
                 # user request 2026-08-24: boot's Disco should behave exactly like a manual
                 # Disco press — arm immediately, then the ordinary 10s window plays out and
                 # (if still quiet) pulls the stage into Pulse with the indicator going green,
