@@ -247,9 +247,23 @@ def main():
         check("held Standard scene: comets, no strobe",
               eng._hold_strobe is None and not dmx.strobe_dark and not eng._tapchase_strobe)
         eng.tapchase_stop()
-        # Holding a Crazy scene strobes it (2026-10-17): the Beat Light transform and the
-        # DMX mask flip together, and both let go on release
+        # Holding a Crazy scene sends comets too since 2026-10-25 (strobe is the Hold row only)
         eng.set_scene("split", instant=True, reason="test")
+        time.sleep(0.5)
+        eng.tapchase_start()
+        time.sleep(0.5)
+        check("held Crazy scene: comets, no strobe",
+              eng._hold_strobe is None and not dmx.strobe_dark and eng._tapchase_comets)
+        eng.tapchase_stop()
+        # Holding Strobe: strobe AND comets (2026-10-25)
+        eng.set_scene("strobe", instant=True, reason="test")
+        time.sleep(0.5)
+        eng.tapchase_start()
+        check("held Strobe: strobe and comets", eng._tapchase_strobe and eng._tapchase_comets)
+        eng.tapchase_stop()
+        # Holding a Hold-row scene strobes it (2026-10-17): the Beat Light transform and the
+        # DMX mask flip together, and both let go on release
+        eng.set_scene("siren", instant=True, reason="test")
         time.sleep(0.5)
         eng.tapchase_start()
         flips, darks, prev = 0, 0, None
@@ -327,8 +341,11 @@ def main():
         print("12. Sparkle: lasers + green ring, beam black with the dimmer kept up")
         eng.set_scene("sparkle", instant=True, reason="test")
         time.sleep(3.0)                 # the laser waits out Disco Ball's 1.5 s glide back
+        # (one laser on, not both: the sides take turns down to 0 on the beat clock, so which
+        # side is up at this instant depends on how long the test has run)
         check("Sparkle: laser on, dimmer full, RGBW black, green ring",
-              all(dmx.buf[s + 8] >= 0.3 * 255 and dmx.buf[s + 2] == 255
+              any(dmx.buf[s + 8] >= 0.3 * 255 for s in dmx.head_starts)
+              and all(dmx.buf[s + 2] == 255
                   and dmx.buf[s + 4:s + 8] == bytearray(4) and dmx.buf[s + 9] == 120
                   for s in dmx.head_starts),
               [chans(dmx, "dmx:%d" % s) for s in dmx.head_starts])

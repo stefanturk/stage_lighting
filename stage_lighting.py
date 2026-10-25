@@ -6014,7 +6014,7 @@ class HeadMotion:
     # move ("I want the X when it comes out of autodim", 2026-10-14). Seconds per stage: into
     # the X, hold it, turn to the audience, ease into the scene. A held button for a scene
     # outside the Hold row does it too (2026-10-16). NO_X scenes skip it; a reset spin's first
-    # lit lap waits until it is done. The tap-chase frenzy leaves NO_X alone too.
+    # lit lap waits until it is done. The tap chase's speed-up leaves NO_X alone too.
     ROLLOUT_STAGES = (0.8, 0.6, 2.0, 1.5)
     ROLLOUT_X = (125.0, 50.0)
     ROLLOUT_FWD = (30.0, 70.0)
@@ -6185,18 +6185,16 @@ class HeadMotion:
     LASER_LIFT = 0.5
     LASER_LIFT_IN_S = 0.5
     LASER_LIFT_OUT_S = 1.0
-    # Holding the playing scene (the tap chase): both heads swing big, fast, mirrored loops whose
-    # beams cross in an X, one loop every FRENZY_BEATS, lasers left/right on every beat.
-    # Since 2026-10-18 that is the comet hold only, and wider ("you can make the comet one have
-    # wider swings, it currently goes pretty narrow over the audience"). A strobe hold (Crazy and
-    # Hold rows, SceneEngine._tapchase_strobe) instead points straight up and swings round and
-    # back as fast as it can, one swing every FRENZY_UP_BEATS ("point straight up and turn in
-    # circles back and forth at full speed"). Both sizes and FRENZY_UP_BEATS are GUESSES; the
-    # motor caps the real speed.
-    FRENZY_BEATS = 2.0
-    FRENZY_UP_BEATS = 2.0           # a whole there-and-back: one swing a beat
-    FRENZY_IN_S = 0.4
-    FRENZY_OUT_S = 1.5
+    # Holding the playing scene (the tap chase): the heads keep the scene's own move, its
+    # lasers and its light, only faster ("on hold, no need for the swivels to do anything
+    # different, they can just do their usual scene animation, but 1.5-2x faster if possible",
+    # 2026-10-25). It replaced the frenzy (big mirrored loops / pointing straight up and
+    # swinging, lasers ping-ponging). HOLD_SPEED_MULT is a GUESS inside that range; the lit
+    # speed cap is raised by the same factor, or it would take the speed-up straight back on a
+    # fast scene. The motor still caps the real speed. Eases in and out over HOLD_IN_S/OUT_S.
+    HOLD_SPEED_MULT = 1.75
+    HOLD_IN_S = 0.4
+    HOLD_OUT_S = 1.5
     # A held laser button lets go by itself after this long, in case the release never arrives
     # (iPad asleep, wifi dropped mid-hold).
     LASER_HOLD_MAX_S = 30.0
@@ -6236,8 +6234,7 @@ class HeadMotion:
         self._laser_t = {}           # head start -> monotonic time its laser last came on
         self._hand_w = {}            # head start -> 0..1 how far into "held on the map" (up)
         self._lift_w = 0.0           # 0..1 how far into the LASER button's lift (LASER_LIFT)
-        self._frenzy_w = 0.0         # 0..1 how far into the tap-chase frenzy
-        self._frenzy_ph = 0.0
+        self._hold_w = 0.0           # 0..1 how far into the tap chase's speed-up
         self._warned = False        # logged a failed tick once already
         # Ring audition (POST /heads {"ring_try": N, "ring_speed_try": N}, never saved): while
         # set, every head shows ring pattern N (ch11) at spin speed N (ch12) in every scene, so
@@ -6272,17 +6269,6 @@ class HeadMotion:
         self._spots_save_at = None  # monotonic time to write head_spots (debounced)
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
-
-    @staticmethod
-    def path(move, ph):
-        """(pan_deg, tilt_deg) of a left head on a fixed path at phase ph (cycles). Only the
-        hands-on frenzy uses this; scenes go through HEAD_MOVES."""
-        w = 2.0 * math.pi * ph
-        if move == "frenzy":        # big fast loops over the audience; mirrored, the beams cross
-            return 180.0 * math.sin(w), 50.0 + 35.0 * math.cos(w)
-        if move == "frenzy_up":     # straight up, swinging round one way and back
-            return 180.0 * math.sin(w), 0.0
-        return 0.0, 0.0                             # home: straight up
 
     @staticmethod
     def _ease(u):
@@ -7214,11 +7200,15 @@ class HeadMotion:
         block = spec["block"]
         beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
         self.beats += dt / beat_s
+        # The tap chase (holding the playing scene): the same move, faster (HOLD_SPEED_MULT)
+        hold = bool(getattr(eng, "_tapchase_active", False)) and name not in self.NO_X
+        self._hold_w = self._approach(self._hold_w, hold, dt, self.HOLD_IN_S, self.HOLD_OUT_S)
+        hold_mult = 1.0 + (self.HOLD_SPEED_MULT - 1.0) * self._ease(self._hold_w)
         if "beats" in spec:
             surge = spec.get("surge", self.SURGE if block in ("orbit", "drift") else 0.0)
             surge = 1.0 + surge * math.sin(2.0 * math.pi * self.beats / self.SURGE_BEATS)
-            rate = self._pace(name) * surge / (spec["beats"] * beat_s)
-            rate = min(rate, 1.0 / max(0.1, self._min_cycle_s(spec)))   # lit speed limit
+            rate = self._pace(name) * surge * hold_mult / (spec["beats"] * beat_s)
+            rate = min(rate, hold_mult / max(0.1, self._min_cycle_s(spec)))   # lit speed limit
             self._cycle_s = 1.0 / rate
             self.phase += dt * rate
             if self._entry:
@@ -7247,16 +7237,7 @@ class HeadMotion:
         laser_fade = self.LASER_FADE.get(name, self.LASER_FADE_S)
         if self.laser_held:
             laser_fade = self.LASER_HELD_FADE_S
-        # Hands on: the tap chase (holding the playing scene) and a finger on a head's dot.
-        frenzy = bool(getattr(eng, "_tapchase_active", False)) and name not in self.NO_X
-        self._frenzy_w = self._approach(self._frenzy_w, frenzy, dt,
-                                        self.FRENZY_IN_S, self.FRENZY_OUT_S)
-        frenzy_up = bool(getattr(eng, "_tapchase_strobe", False))
-        if self._frenzy_w > 0.0:
-            self._frenzy_ph += dt / ((self.FRENZY_UP_BEATS if frenzy_up else self.FRENZY_BEATS)
-                                     * beat_s)
-        else:
-            self._frenzy_ph = 0.0
+        # Hands on: a finger on a head's dot.
         touched = set(getattr(eng, "_ui_highlight", ()) or ())
         lm = list(getattr(eng, "light_map", None) or [])
         hand = {s for s in sides if "dmx:%d" % s in lm and lm.index("dmx:%d" % s) in touched}
@@ -7283,17 +7264,10 @@ class HeadMotion:
         if self._spots_save_at is not None and now >= self._spots_save_at:
             self._spots_save_at = None
             save_settings_keys(head_spots={n: dict(v) for n, v in self.spots.items()})
-        # A held button (or the tap chase) only lasers in a scene that has lasers of its own
-        # ("Holding a scene should only light lasers for scenes that alread have lasers",
-        # 2026-10-14).
-        hold_dark_laser = (held or frenzy) and name not in self.LASER_PATTERNS
+        # A held button only lasers in a scene that has lasers of its own ("Holding a scene
+        # should only light lasers for scenes that alread have lasers", 2026-10-14).
+        hold_dark_laser = held and name not in self.LASER_PATTERNS
         if not self.laser_held:
-            if frenzy:                      # its lasers ping-pong, so no ring (never all three)
-                k = eng._beat_index(beat_s)
-                lasers = {s: (k % 2 == 0) == (side > 0) and not hold_dark_laser
-                          for s, side in sides.items()}
-                laser_fade = 0.0
-                ring = False
             kick = now - getattr(eng, "_beat_light_t", 0.0) < self.BEAT_FX_S and name != "off"
             groups = SceneEngine.SCENE_GROUPS
             if kick and name in groups["CRAZY"] and not ring and not hold_dark_laser:
@@ -7376,11 +7350,6 @@ class HeadMotion:
                 pan, tilt = pan + (rp - pan) * w, tilt + (rt - tilt) * w
                 if ro_lit:
                     want = 1.0
-            fw = self._ease(self._frenzy_w)
-            if fw > 0.0:
-                fp, ft = self.path("frenzy_up" if frenzy_up else "frenzy", self._frenzy_ph)
-                pan, tilt = pan + (fp * side + self._aim - pan) * fw, tilt + (ft - tilt) * fw
-                want = max(want, fw)
             hw = self._ease(self._hand_w.get(start, 0.0))
             if hw > 0.0:                    # held on the map: glide to the Stage spot
                 sp = self.spot("stage", start, side)
@@ -7419,7 +7388,7 @@ class HeadMotion:
             laser_dark = dark and not self.laser_held
             lv = self._laser_lv.get(start, 0.0)
             target = 1.0 if lasers[start] and not laser_dark else 0.0
-            if name in self.LASER_WAVE and not self.laser_held and fw <= 0.0:
+            if name in self.LASER_WAVE and not self.laser_held:
                 target *= self._laser_wave(name, team[start][2], team[start][3])
             fade = laser_fade if not laser_dark else min(laser_fade, self.LASER_HELD_FADE_S)
             if ovr or self._ov_w.get(start, 0.0) > 0.0 or self._hand_w.get(start, 0.0) > 0.0:
@@ -7435,7 +7404,7 @@ class HeadMotion:
             # ("In scenes with both lights and lasers on the swivel, need to alternate lasers and
             # lights", 2026-10-16) -- the same blank as a laser/ring role, since the head's
             # dimmer gates its laser.
-            blank = ((role in ("ring_only", "laser_ring") and not held and fw <= 0.0
+            blank = ((role in ("ring_only", "laser_ring") and not held
                       and start not in hand) or lv >= DmxOutput.LASER_OFF_LV) \
                 and not ovr and self.pose_try is None
             # (self.beam stays the beam as seen -- dark -- so the next scene fades up from black)
@@ -12938,6 +12907,7 @@ class SceneEngine:
         # Which hold this is (set by tapchase_start): True = the strobe (Crazy and Hold rows),
         # False = the comets (Dark, Standard, the Normal row). HeadMotion reads it too.
         self._tapchase_strobe = False
+        self._tapchase_comets = True
         # Set by tapchase_start(). Lets the loop park on a long wait while no hold is engaged
         # instead of waking 50x/second to read one boolean — see _tapchase_loop.
         self._tapchase_wake = threading.Event()
@@ -20368,13 +20338,15 @@ class SceneEngine:
         self._tapchase_dir = random.choice((1, -1))
         self._tapchase_pos = 0
         self._tapchase_last_half = None
-        # Comets OR strobe, never both ("The "strobe when holding a scene" doesnt work
-        # especially well, maybe because we are doing comets too. Instead, lets make this hold
-        # on same scene do comets for all the dark and standard scenes (and Normal), and do
-        # strobe only for the crazy and hold scenes", 2026-10-18). Strobe is a Hold scene, so
-        # holding it strobes as it always did.
-        self._tapchase_strobe = (self.current in self.SCENE_GROUPS["CRAZY"]
-                                 or self.current in self.HOLD_SCENES)
+        # Comets OR strobe ("The "strobe when holding a scene" doesnt work especially well,
+        # maybe because we are doing comets too. Instead, lets make this hold on same scene do
+        # comets for all the dark and standard scenes (and Normal), and do strobe only for the
+        # crazy and hold scenes", 2026-10-18). Since 2026-10-25 the strobe is the Hold row only
+        # ("Strobe on hold is kinda too much for a lot of scenes"), so Crazy gets comets too --
+        # and Strobe itself gets both ("Keep that with commets (so it adds more than just
+        # strobe)"), since strobing a strobe adds nothing on its own.
+        self._tapchase_strobe = self.current in self.HOLD_SCENES
+        self._tapchase_comets = not self._tapchase_strobe or self.current == "strobe"
         self._tapchase_active = True
         if self._tapchase_strobe:
             # Beat Light steps aside: the strobe owns the same wire transform. Any flash in
@@ -20399,9 +20371,10 @@ class SceneEngine:
         _tm_close(self._tm_tapchase)
         self._tm_tapchase = None
 
-    # Holding a Crazy or Hold scene strobes it at Strobe's Fast rate ("Make holding the current
+    # Holding a Hold-row scene strobes it at Strobe's Fast rate ("Make holding the current
     # scene also stobe that scene! ... we can just strobe at the speed the Strobe Fast does",
-    # 2026-10-17); every other row gets the comets instead (2026-10-18, see tapchase_start). Done with Beat Light's own wire transform
+    # 2026-10-17); every other row gets the comets instead (2026-10-18, Crazy too since
+    # 2026-10-25, see tapchase_start). Done with Beat Light's own wire transform
     # (blend 0 at cap 0 is black, see _pulse_peak), so it reaches bulbs, strips in every worker
     # and the iPad map without any scene knowing; DmxOutput.strobe_dark does the wired lights.
     HOLD_STROBE_SPEED = 2               # an index into SPEED_STROBE: Fast
@@ -20578,7 +20551,7 @@ class SceneEngine:
                     hi = self._beat_index(step_s)
                     if hi != self._tapchase_last_half:
                         self._tapchase_last_half = hi
-                        if not self._tapchase_strobe:   # a strobe hold sends no comets
+                        if self._tapchase_comets:   # a strobe hold sends none, bar Strobe's
                             self._tapchase_step()
                 else:
                     self._tapchase_last_half = None
