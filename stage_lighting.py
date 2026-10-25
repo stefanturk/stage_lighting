@@ -7267,6 +7267,12 @@ class HeadMotion:
                                       self.LASER_LIFT_IN_S, self.LASER_LIFT_OUT_S)
         lift = 1.0 - (1.0 - self.LASER_LIFT) * self._ease(self._lift_w)
         role = self.HEAD_ROLE.get(name, "light")
+        if role == "laser_ring" and not dmx.lasers_on:
+            # Lasers switched off in Devices: a laser scene's beam lights instead of sitting dark
+            # behind lasers that never come ("If swivels laser is disabled, it should replace
+            # scenes that don't have any light (such as sparkle) with some light, not
+            # necessarily a moving new animation", 2026-10-25). Same move, same ring.
+            role = "ring"
         if self.held is not None and (self.held[0] != name
                                       or now - self.held[1] > self.HELD_MAX_S):
             self.held = None
