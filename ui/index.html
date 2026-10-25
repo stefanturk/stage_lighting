@@ -638,13 +638,14 @@
     }
     .pulse-block.conf-green .pulse-toggle input:checked + .pulse-slider::before { background: #44e07a; }
     /* Front White, same grammar (2026-10-18: "turn green when its enabled, and red when its on a
-       scene that does not allow the front white"): green = whitening a light now; red = on, but
-       this scene (Hold row, All, Dim, Off) or this map (no single light in Stage Front) leaves
-       it nothing to do. */
+       scene that does not allow the front white"): green = whitening a light now; purple = on,
+       but this scene (Hold row, All, Dim, Off) or this map (no single light in Stage Front)
+       leaves it nothing to do. Purple, not red, since 2026-10-25 ("Make front white switch
+       purple when dimmed but engaged"): it is ready, not broken. */
     #front-white-block.fw-live .pulse-toggle input:checked + .pulse-slider { background: #1a3a22; border-color: #2a8a4a; }
     #front-white-block.fw-live .pulse-toggle input:checked + .pulse-slider::before { background: #44e07a; }
-    #front-white-block.fw-idle .pulse-toggle input:checked + .pulse-slider { background: #3a1a1e; border-color: #8a2a3a; }
-    #front-white-block.fw-idle .pulse-toggle input:checked + .pulse-slider::before { background: #e0475f; }
+    #front-white-block.fw-idle .pulse-toggle input:checked + .pulse-slider { background: #2e1a3a; border-color: #6a3a8a; }
+    #front-white-block.fw-idle .pulse-toggle input:checked + .pulse-slider::before { background: #b866e0; }
     .pulse-label {
       font-size: 6px;
       letter-spacing: 1px;
