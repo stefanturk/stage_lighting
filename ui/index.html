@@ -1497,7 +1497,7 @@
       color: #555;
       margin: 0 0 14px;
     }
-    /* The list scrolls on its own (many device types) so the Save/Cancel row stays pinned. */
+    /* The list scrolls on its own (many device types) so the Done row stays pinned. */
     #device-filter-list {
       max-height: 50vh;
       overflow-y: auto;
@@ -2860,8 +2860,9 @@
       <div id="dmx-amki-hint" class="device-dmx-hint hidden"></div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
-        <button class="device-filter-save" onclick="saveDeviceFilter()">Save</button>
-        <button class="device-filter-cancel" onclick="closeDeviceFilter()">Cancel</button>
+        <!-- One button (2026-10-25: "Cancel and Save seems to do the same thing"): every box
+             here applies the moment it changes, so there is nothing left to save or undo. -->
+        <button class="device-filter-cancel" onclick="closeDeviceFilter()" style="flex: 1;">Done</button>
       </div>
     </div>
   </div>
@@ -6197,11 +6198,11 @@
               : 'On the rig\u2019s own wifi.');
         return `<div class="device-item">
           <label class="device-check">
-            <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''}>
+            <input type="checkbox" value="${sku}" ${checked ? 'checked' : ''} onchange="applyDeviceFilter()">
             <span class="device-sku">${sku}</span>
           </label>
           <input type="text" class="device-name-input" data-sku="${sku}"
-                 value="${escAttr(name)}" placeholder="name this type…">
+                 value="${escAttr(name)}" placeholder="name this type…" onchange="applyDeviceFilter()">
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
           <span class="device-seg" title="How many segments this type of light is driven as. Applies the moment you change it — watch the strip and keep the number that lights it end to end. 1 = a plain flood (one colour for the whole device).">
             <input type="number" class="device-seg-input" data-sku="${sku}" min="1" max="${SEG_MAX_UI}"
@@ -6214,7 +6215,10 @@
     }
   }
 
-  async function saveDeviceFilter() {
+  // Live, like every other box in Devices (2026-10-25): it used to wait for a Save button, and
+  // Cancel threw these two away -- the only difference between the two buttons, and not one
+  // anybody could see. A type's tick box or its name posts the moment it changes.
+  async function applyDeviceFilter() {
     // Only the per-type whitelist checkboxes (.device-check). This used to have to exclude the
     // "Strip" toggles that shared the list; those are gone (a strip is always a strip now).
     const checkboxes = [...document.querySelectorAll('#device-filter-list .device-check input[type=checkbox]')];
@@ -6234,17 +6238,16 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }).catch(() => {});
-    closeDeviceFilter();
   }
 
   function closeDeviceFilter() {
     document.getElementById('device-filter-modal').classList.add('hidden');
   }
 
-  // Live-apply the segment count the moment it changes, like applyRowToggle below and NOT as
-  // part of Save. The whole point is to find the right number by eye — type, look at the strip,
-  // adjust — and that loop only works if the rig changes under your hands. Save is for the
-  // whitelist and names; leaving this to it would mean closing the panel to see each attempt.
+  // Live-apply the segment count the moment it changes, like applyRowToggle below. The whole
+  // point is to find the right number by eye — type, look at the strip, adjust — and that loop
+  // only works if the rig changes under your hands. (The whitelist and names went live too,
+  // 2026-10-25: see applyDeviceFilter.)
   //
   // The server re-resolves segment counts on receipt (_resolve_seg_counts), which re-attaches
   // the strip to the output bus at its new width and re-arms it, so the next rendered frame is
