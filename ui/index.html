@@ -2787,6 +2787,15 @@
            line. The tick box switches that type on/off live (off: dark, heads parked up; the
            count is kept). Addresses: heads 10, 30, 50, 70; pars 100, 110, ... (server
            DmxOutput). The line under each row says what to set on each light. -->
+      <!-- Every laser at once (2026-10-25: "There needs to be button to turn off or on all
+           lasers, in the devices window"): the Swivel and Background Lasers boxes together.
+           Ticked only while both are on. -->
+      <div class="device-item">
+        <label class="device-check" title="Switch every laser on/off at once: the DMX Swivel lasers and the DMX Background lasers.">
+          <input id="dmx-all-lasers" type="checkbox" checked onchange="applyAllLasers(this)">
+          <span class="device-sku">All lasers</span>
+        </label>
+      </div>
       <div class="device-item">
         <label class="device-check" title="Switch the DMX Fixed lights on/off. Off: dark, and Map skips them.">
           <input id="dmx-pars-on" type="checkbox" checked onchange="applyDmxTypeOn('pars', this)">
@@ -2808,7 +2817,7 @@
         <!-- Lasers on/off for every swivel (2026-10-16: "a way to turn off lasers entirely, if
              someone told us not to"). The server holds the laser channel at 0 while it's off. -->
         <label class="device-check" title="Allow the green lasers on the DMX Swivel lights. Off: their lasers never come on, LASER button included. (The DMX Background has its own box.)">
-          <input id="dmx-lasers-on" type="checkbox" checked onchange="applyDmxLasersOn(this)">
+          <input id="dmx-lasers-on" type="checkbox" checked onchange="applyDmxLasersOn(this); syncAllLasers()">
           <span class="device-sku">Lasers</span>
         </label>
         <span style="flex:1"></span>
@@ -2829,7 +2838,7 @@
           <span class="device-sku">DMX Background</span>
         </label>
         <label class="device-check" title="Allow the DMX Background's lasers. Off: its lasers never come on, LASER button included.">
-          <input id="dmx-amki-lasers" type="checkbox" checked onchange="applyDmxAmkiPart('lasers', this)">
+          <input id="dmx-amki-lasers" type="checkbox" checked onchange="applyDmxAmkiPart('lasers', this); syncAllLasers()">
           <span class="device-sku">Lasers</span>
         </label>
         <label class="device-check" title="Allow the DMX Background's coloured LEDs. Off: only its lasers and blacklight.">
@@ -6130,6 +6139,7 @@
       document.getElementById('dmx-amki-lasers').checked = setResp.dmx_amki_lasers !== false;
       document.getElementById('dmx-amki-leds').checked = setResp.dmx_amki_leds !== false;
       document.getElementById('dmx-amki-uv').checked = setResp.dmx_amki_uv !== false;
+      syncAllLasers();
       amkiStart = setResp.dmx_amki_start || 85;
       showAmkiAddr(!!setResp.dmx_amki_on);
       headAddrs = setResp.dmx_head_addresses || [];
@@ -6313,6 +6323,25 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dmx_lasers_on: box.checked }),
+      });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  // All lasers: one tick for both Lasers boxes, sent as one POST so they never disagree.
+  function syncAllLasers() {
+    document.getElementById('dmx-all-lasers').checked =
+      document.getElementById('dmx-lasers-on').checked
+      && document.getElementById('dmx-amki-lasers').checked;
+  }
+
+  async function applyAllLasers(box) {
+    document.getElementById('dmx-lasers-on').checked = box.checked;
+    document.getElementById('dmx-amki-lasers').checked = box.checked;
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_lasers_on: box.checked, dmx_amki_lasers: box.checked }),
       });
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }
