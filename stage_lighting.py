@@ -10502,6 +10502,14 @@ MAP_SCAN_MAX_S = 90.0
 BOOT_RETRY_FAST_S = 2.0
 BOOT_RETRY_FAST_FOR_S = 300.0
 BOOT_RETRY_SLOW_S = 30.0
+# After connecting, run Map's full search in the background until every mapped wifi light has
+# answered, for at most BOOT_SEARCH_FOR_S (see start_health_monitor's _startup_search). Each pass
+# ends after BOOT_SEARCH_QUIET_S with nothing new or BOOT_SEARCH_MAX_S in all, then waits GAP.
+# Round 0 of every pass sweeps the whole bridged subnet (MAP_BRIDGE_SWEEP_EVERY).
+BOOT_SEARCH_FOR_S = 600.0
+BOOT_SEARCH_QUIET_S = 15.0
+BOOT_SEARCH_MAX_S = 45.0
+BOOT_SEARCH_GAP_S = 20.0
 # Only every Nth round sweeps all of the bridged subnet; the rest ask just the lights the rig has
 # already heard of. Measured from the Pi on a venue's wifi 2026-09-25: six rounds of the full
 # 254-address sweep heard 12 of 20 known lights, six rounds asking only those 20 heard 17. Each
@@ -27135,6 +27143,73 @@ class SceneEngine:
 
         if gated:
             threading.Thread(target=_startup_listen, daemon=True).start()
+
+        def _startup_search():
+            """Map's own search, run in the background for the first BOOT_SEARCH_FOR_S after
+            the rig connects, until every mapped wifi light has answered somewhere.
+
+            2026-10-28, on request: after the rig had been off for days, lights stayed lost
+            until the operator opened Map, waited ~15s and hit Cancel. That scan moves nothing
+            itself, but it asks hard (every 1.5s, every known light, a full sweep of the bridged
+            wifi), and with _last_scan_ids filled in the slots can follow their serials. The
+            health monitor's reconnect asks gently on purpose (neighbours only, 1-2 min apart,
+            full sweep ~10 min apart) so it never floods a venue mid-show; at power-on the
+            user is "not worried about flooding", so do the full search here instead.
+
+            Only reads the network and moves slots to their own serial's address (the same
+            _serial_moves/_move_lights the monitor uses) -- never touches the map's layout or
+            the running scene."""
+            t0 = time.monotonic()
+            dev_id_map = load_settings().get('device_id_map', {}) or {}
+            want_ids = {int(k): v for k, v in dev_id_map.items() if str(k).isdigit() and v}
+            passes = 0
+            while time.monotonic() - t0 < BOOT_SEARCH_FOR_S:
+                if (self._mapping_active or self._mapping_scanning or self._remap_active
+                        or self._simulated or self._sim_devices
+                        or getattr(self, "_air", None) is not None or self.real is None):
+                    time.sleep(BOOT_SEARCH_GAP_S)
+                    continue        # Map owns discovery now; or there is nothing real to fix
+                lm = list(self.light_map)
+                wifi = {i: ip for i, ip in enumerate(lm)
+                        if (ip is not None and ip not in sw._AIR_IPS and not is_dmx(ip))
+                        or (ip is None and want_ids.get(i))}
+                missing = [i for i, ip in wifi.items()
+                           if ip is None or ip not in self._light_heard_t]
+                if not missing:
+                    _diag_record("BOOT-SEARCH", "done after %.0fs, %d pass(es) -- all %d wifi "
+                                 "lights answered" % (time.monotonic() - t0, passes, len(wifi)))
+                    return
+                passes += 1
+                _ensure_bridge_prefixes_detected()
+                stop = threading.Event()
+                threading.Timer(BOOT_SEARCH_MAX_S, stop.set).start()
+                found = discover_govee_until(
+                    stop, hint_ips=[ip for ip in lm if ip] + _neighbour_ips(
+                        [lm[i] for i in missing if lm[i]], RECONNECT_NEIGHBOURS),
+                    quiet_s=BOOT_SEARCH_QUIET_S, max_s=BOOT_SEARCH_MAX_S)
+                stop.set()
+                moves = self._serial_moves(
+                    lm, want_ids, {ip: _last_scan_ids.get(ip, "") for ip in found})
+                if (moves and not self._mapping_active and not self._remap_active
+                        and list(self.light_map) == lm):
+                    self._move_lights(moves, why="boot-search")
+                lm = list(self.light_map)
+                now_m = time.monotonic()
+                for ip in found:
+                    if ip in lm:
+                        self._light_heard_t[ip] = now_m
+                if self.real is not None and getattr(self.real, "unheard_gate", False):
+                    self.real.heard_ips = frozenset(self.real.heard_ips | set(found))
+                still = [lm[i] or "L%d" % i for i in missing
+                         if i < len(lm) and (lm[i] is None or lm[i] not in found)]
+                _diag_record("BOOT-SEARCH", "pass %d at %.0fs: heard %d, moved %d, still "
+                             "missing %r" % (passes, now_m - t0, len(found), len(moves), still))
+                time.sleep(BOOT_SEARCH_GAP_S)
+            _diag_record("BOOT-SEARCH", "gave up after %.0fs, %d pass(es) -- the health "
+                         "monitor's reconnect carries on" % (time.monotonic() - t0, passes))
+
+        if not (self._simulated or self._sim_devices):
+            threading.Thread(target=_startup_search, daemon=True).start()
 
         def _monitor():
             while True:
