@@ -338,16 +338,19 @@ def main():
         hm.disco = False
         hm.laser_held_t = None
 
-        print("12. Sparkle: lasers + green ring, beam black with the dimmer kept up")
+        # The ring follows Sparkle's colour since 2026-10-31 (was always the green 120): one of
+        # the four growing rings or white, the same on every head.
+        print("12. Sparkle: lasers + colour-matched ring, beam black with the dimmer kept up")
         eng.set_scene("sparkle", instant=True, reason="test")
         time.sleep(3.0)                 # the laser waits out Disco Ball's 1.5 s glide back
         # (one laser on, not both: the sides take turns down to 0 on the beat clock, so which
         # side is up at this instant depends on how long the test has run)
-        check("Sparkle: laser on, dimmer full, RGBW black, green ring",
+        rings = {dmx.buf[s + 9] for s in dmx.head_starts}
+        check("Sparkle: laser on, dimmer full, RGBW black, matched ring",
               any(dmx.buf[s + 8] >= 0.3 * 255 for s in dmx.head_starts)
-              and all(dmx.buf[s + 2] == 255
-                  and dmx.buf[s + 4:s + 8] == bytearray(4) and dmx.buf[s + 9] == 120
-                  for s in dmx.head_starts),
+              and all(dmx.buf[s + 2] == 255 and dmx.buf[s + 4:s + 8] == bytearray(4)
+                      for s in dmx.head_starts)
+              and len(rings) == 1 and rings <= set(sl.HeadMotion.RING_SINGLE.values()),
               [chans(dmx, "dmx:%d" % s) for s in dmx.head_starts])
         # the two sides take turns being the brighter laser (2026-10-17)
         a, b = dmx.head_starts[:2]
