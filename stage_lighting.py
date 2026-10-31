@@ -6067,8 +6067,18 @@ class HeadMotion:
     }
     # B, RING_BREATHE: one circle; its speed breathes fastest -> slowest -> fastest, a smooth
     # RING_BREATHE_S round trip (about 8 s each way) between RING_BREATHE_RANGE.
-    RING_BREATHE = {"disco": 40, "rainbow": 40, "siren": 180, "sparkle": 120,
+    # A number is the scene's one pattern. "single" / "pair" pick the pattern by colour instead
+    # (the speed still breathes): "The circle lights dont seem to be in sync with the color of
+    # the scene ... I saw red scene and green circle, which looks bad", 2026-10-31. Sparkle was
+    # the growing green ring whatever its colour, Siren blue+red whatever its colour.
+    #   single  the growing ring nearest the lead head's colour (RING_SINGLE); in-betweens go
+    #           to the nearest single colour, never a two-colour spin (user's pick)
+    #   pair    the two-colour spin holding the scene's main hue (RING_PAIR)
+    RING_BREATHE = {"disco": 40, "rainbow": 40, "siren": "pair", "sparkle": "single",
                     "strobe": 10, "audience": 10, "stage": 10}
+    RING_SINGLE = {"red": 130, "green": 120, "blue": 140, "yellow": 150, "white": 10}
+    RING_PAIR = {"red": 80, "magenta": 80, "blue": 80, "green": 70, "cyan": 70, "yellow": 60,
+                 "white": 10}
     RING_BREATHE_S = 16.0
     RING_BREATHE_RANGE = (30, 255)
     # The A scenes breathe too, gentler ("include some (maybe not as much) speed variation on
@@ -7130,6 +7140,18 @@ class HeadMotion:
             return "blue"
         return "magenta"
 
+    @classmethod
+    def _single_name(cls, rgb):
+        """_hue_name narrowed to the four growing rings (RING_SINGLE): cyan to green or blue,
+        purple to blue, pink to red, whichever is nearer."""
+        name = cls._hue_name(rgb)
+        if name not in ("cyan", "magenta"):
+            return name
+        h = colorsys.rgb_to_hsv(*(c / 255.0 for c in rgb))[0] * 360.0
+        if name == "cyan":
+            return "green" if h < 180 else "blue"
+        return "blue" if h < 295 else "red"
+
     def _ring_turn_s(self, speed):
         """Seconds one ring turn takes at ch12 `speed` (timed on the head, see RING_TURN_S)."""
         slow, flat = 1.0 / self.RING_TURN_S, self.RING_FLAT_SPEED
@@ -7142,20 +7164,33 @@ class HeadMotion:
         scene paints the lead head `start` (white for bright white) from its RING_MATCH family,
         held for a whole turn before it may change; then its counter-spinning twin every other
         RING_TWIN_BEATS."""
-        if name in self.RING_BREATHE:
-            want = self.RING_BREATHE[name]
+        fixed = self.RING_BREATHE.get(name)
+        if isinstance(fixed, int):
+            want = fixed
         else:
             fam = self.RING_MATCH.get(name, self.RING_COLOUR)
-            if self.HEAD_FULL.get(name) in ("white", "full") or name in self.WHITE_LED:
-                want = fam["white"]
+            if fixed == "pair":
+                # Siren: its main hue, not the head's colour (that flips to the opposite)
+                hs = getattr(self.engine, "_siren_hs", None)
+                if hs is None:
+                    rgb = tuple(c / 255.0 for c in getattr(self.engine, "live_color", (255, 0, 0)))
+                    hs = colorsys.rgb_to_hsv(*rgb)[:2]
+                hue = self._hue_name(SceneEngine._hue_rgb(hs[0], hs[1]))
+                fam = self.RING_PAIR
+            elif self.HEAD_FULL.get(name) in ("white", "full") or name in self.WHITE_LED:
+                hue = "white"
             else:
                 rgb = self._rgb(start)      # the scene's colour now; its last lit one if dark
-                hue = self._hue_name(rgb if max(rgb) >= 8 else dmx._head_last.get(start, rgb))
-                cur = self._ring
-                if hue is None:
-                    want = cur[0] if cur else fam["green"]
+                rgb = rgb if max(rgb) >= 8 else dmx._head_last.get(start, rgb)
+                if fixed == "single":
+                    hue, fam = self._single_name(rgb), self.RING_SINGLE
                 else:
-                    want = fam[hue]
+                    hue = self._hue_name(rgb)
+            cur = self._ring
+            if hue is None:
+                want = cur[0] if cur else fam["green"]
+            else:
+                want = fam[hue]
             cur = self._ring
             hold = max(self._ring_turn_s(speed), self.RING_HOLD_MIN_S)
             if cur is None or (cur[0] != want and now - cur[1] >= hold):
