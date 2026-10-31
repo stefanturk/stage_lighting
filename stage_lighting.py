@@ -6136,9 +6136,15 @@ class HeadMotion:
     #   hit       on for LASER_MIN_S from each of the scene's beat hits (Fireworks)
     #   recolor   a flash each time the scene gives that head a new colour (Disco)
     # A step is SPEED_BEATS / LASER_STEP_DIV beats, so the speed knob scales it like the scenes.
-    # Only HEAD_ROLE "laser" scenes play one (2026-10-13).
+    # Only HEAD_ROLE "laser" scenes play one (2026-10-13), plus Sparkle and Shift.
+    #   top       on while the head points within LASER_TOP_DEG of straight up (Shift)
     LASER_PATTERNS = {"ocean": "pingpong", "stars": "solid", "sparkle": "solid",
-                      "heartbeat": "blip"}
+                      "heartbeat": "blip", "shift": "top"}
+    # Shift's lasers: only through the top of the swing, never toward the band or the crowd
+    # ("turn lasers on only in the 160 degree swing, in the middle (when facing upward, not
+    # toward band or audience)", 2026-10-31). Judged on the head's final tilt, so a glide, the
+    # rollout X or a hand can't carry a lit laser down.
+    LASER_TOP_DEG = 30.0
     LASER_TWINKLE_ON = {}
     # Scenes whose lasers swell and fade, the two sides of each mirrored pair taking turns being
     # the brighter, on two slow sines that never line up ("vary the brightness of the lasers over
@@ -6756,7 +6762,7 @@ class HeadMotion:
     def _laser(self, pattern, name, start, side, now):
         """Is head `start` (on side +1/-1) lasering right now under `pattern`?"""
         eng = self.engine
-        if pattern == "solid":
+        if pattern in ("solid", "top"):    # top: gated on the final tilt in _tick
             return True
         beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
         if pattern == "twinkle":
@@ -7429,6 +7435,9 @@ class HeadMotion:
             # every few beats ("Holding the laser button on scenes that turn laser on and off
             # seems to make it glitch ... Checkers is a good example", 2026-10-17).
             laser_dark = dark and not self.laser_held
+            if (not self.laser_held and abs(tilt) > self.LASER_TOP_DEG
+                    and self.LASER_PATTERNS.get(name) == "top"):
+                lasers[start] = False           # Shift: only near straight up
             lv = self._laser_lv.get(start, 0.0)
             target = 1.0 if lasers[start] and not laser_dark else 0.0
             if name in self.LASER_WAVE and not self.laser_held:
