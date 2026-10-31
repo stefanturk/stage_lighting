@@ -6186,10 +6186,10 @@ class HeadMotion:
     LASER_SOFT_MIN = {"twinkle", "follow", "pingpong", "together"}
     # (Auto Laser, the switch that added lasers to Chase now and then, was removed: "Remove
     # auto laser. Not needed. Holding laser is good!", 2026-10-14.)
-    # Beat Light on the heads: in Crazy scenes each flash blips the laser for this long -- never
-    # adding the third effect to a scene with two. Normal and Dark scenes: nothing (the ring
-    # flash was removed 2026-10-17).
-    BEAT_FX_S = 0.15
+    # (Beat Light used to blip both swivels' lasers for 0.15 s on every flash in the Crazy
+    # scenes, wherever the heads pointed -- removed 2026-10-31: it fired off the beat clock, not
+    # a real kick, and shone in people's eyes; "I'd like to remove this entirely, if its not
+    # sophisticated enough". The heads take no part in Beat Light now.)
     # Holding a head's dot on the map: a spotlight. That head glides to the saved Stage spot
     # in the scene's colour at full brightness, laser off, over HAND_IN_S, and back into the
     # dance over HAND_OUT_S when let go. A singer on a mic light that uses the head still wins
@@ -7313,18 +7313,10 @@ class HeadMotion:
         if self._spots_save_at is not None and now >= self._spots_save_at:
             self._spots_save_at = None
             save_settings_keys(head_spots={n: dict(v) for n, v in self.spots.items()})
-        # A held button only lasers in a scene that has lasers of its own ("Holding a scene
-        # should only light lasers for scenes that alread have lasers", 2026-10-14).
-        hold_dark_laser = held and name not in self.LASER_PATTERNS
-        if not self.laser_held:
-            kick = now - getattr(eng, "_beat_light_t", 0.0) < self.BEAT_FX_S and name != "off"
-            groups = SceneEngine.SCENE_GROUPS
-            if kick and name in groups["CRAZY"] and not ring and not hold_dark_laser:
-                lasers = {s: True for s in sides}
-                laser_fade = 0.0
-            # (Normal scenes used to flash the ring on a kick too. Dropped: the ring takes a
-            # moment to spin up, so it never landed on the beat -- "Circle light animations on
-            # swivels are not necessary to react to beat light", 2026-10-17.)
+    # (Beat Light used to blip both swivels' lasers for 0.15 s on every flash in the Crazy
+    # scenes, wherever the heads pointed -- removed 2026-10-31: it fired off the beat clock, not
+    # a real kick, and shone in people's eyes; "I'd like to remove this entirely, if its not
+    # sophisticated enough". The heads take no part in Beat Light now.)
         # What the wire shows for colour: the white LED alone, the spin's own lighting
         # (the scene's dark moments ignored), Siren's alternating tints, a location scene's
         # full-brightness white or colour.
@@ -13353,7 +13345,6 @@ class SceneEngine:
         # Dim. A browser animating its own guess of the beat grid would drift away from what the
         # lamps are really doing, which is exactly the thing worth being able to see.
         self._pulse_firing = False
-        self._beat_light_t = 0.0   # monotonic time of the last Beat Light flash (HeadMotion reads it)
         self._pulse_fire_seq = 0
         # The scene-side twin of _pulse_fire_off (see _beat_edge). Beat Light polls the beat grid
         # at a fixed 50Hz and lands ~11ms past each tick; a scene loop polls the SAME grid once
@@ -18470,7 +18461,6 @@ class SceneEngine:
         # Idempotent: soft/med's pre-rise already opened this one. hard has no pre-rise, so this
         # is where its cycle starts.
         self._pulse_cycle_begin()
-        self._beat_light_t = time.monotonic()
 
         if self.pulse_style == "hard":
             self._fire_pulse_hard(my_gen)
@@ -18720,7 +18710,6 @@ class SceneEngine:
         If no build reached this beat (the very first "reverse" beat after switching styles, or
         a stride change meant nothing was armed in time) there's nothing to release — fall back
         to an ordinary hard flash instead, since there's no time left to build one now."""
-        self._beat_light_t = time.monotonic()
         if self._pulse_reverse_build_bi != bi:
             self._pulse_gen += 1
             self._pulse_cycle_begin()   # no build ran, so this hard flash is the whole cycle
