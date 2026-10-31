@@ -20833,6 +20833,10 @@ class SceneEngine:
                 # _bulb_string_indices.
                 rr, rg, rb, ron, rrest = self._bri_apply(r, g, b, on, strip=self._bri_kind(index),
                                                          white=fw)
+                # Front White holds steady: Beat Light skips it like a rest pixel ("i actually
+                # DONT want it to beat flash. I want it to stay at the max allowed intensity",
+                # 2026-10-31). A mic light or a finger still lifts it -- that is `held` above.
+                rrest = rrest or fw
             # A strip/multi-zone device renders as one coherent whole-device color here (the
             # universal fallback for every scene except Rainbow, which paints it per-segment) —
             # UNLESS it's held/fading, in which case only its first segment takes the boost so
@@ -21207,7 +21211,8 @@ class SceneEngine:
     # Front White (2026-10-17, reworked 2026-10-18): the Stage Front row's single bulbs and DMX
     # pars hold plain white at full level (the top of their own brightness window), so the band
     # is lit a steady colour while the other rows go wild ("To stabilize the color of the front
-    # of the band members"). Beat Light still flashes it -- that rides the wire, after this.
+    # of the band members"). Beat Light leaves it alone since 2026-10-31 (sent as a rest pixel,
+    # see _set_light); a mic light or a finger still lifts it.
     # Not strips, swivels or the DMX Laser: only single lights. Only the Dark/Standard/Crazy
     # rows plus Normie -- the Hold row is meant to go crazy, and All/Pulse/Off treat the front
     # row like any other.
