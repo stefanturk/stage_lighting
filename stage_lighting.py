@@ -5935,7 +5935,12 @@ class HeadMotion:
         # big swings if they are in the right direction"): Shift swings like Rainbow but toward
         # and away from the audience, a big ~160 degree arc from over the crowd to over the band,
         # stopping 10 short of level; lit_max lets it be quick (a GUESS at what the motor takes).
-        "shift": dict(block="swing", team="mirror", beats=6, az=0, amp=80, lit_max=320.0),
+        # 2026-10-31: a third the speed ("Shift moves the heads WAY TOO FAST, even at low
+        # speed"; beats 6 -> 18), and the swing line drifts up to 20 degrees left and right,
+        # the two sides mirrored, one full drift every 4 swings ("they should all point up to
+        # 20 degrees left and right and keep moving in this rotation over time").
+        "shift": dict(block="swing", team="mirror", beats=18, az=0, amp=80, lit_max=320.0,
+                      side=20.0, side_swings=4.0),
         # Layers: low, just above the crowd's heads, fanning +/-50 either side, mirrored so the
         # beams cross mid-crowd; the lean holds still (steps=False).
         "layers": dict(block="orbit", team="mirror", beats=16, az=0, pan=50, lean=74, nod=3,
@@ -7065,7 +7070,10 @@ class HeadMotion:
             return spec["pan"] * math.sin(w), spec["lean"], 1.0
         if block == "swing":            # Rainbow: a pendulum arc in one upright plane
             w = 2.0 * math.pi * (self.phase - lag)
-            return spec["az"] * sign, spec["amp"] * math.sin(w), 1.0
+            pan = spec["az"]
+            if spec.get("side"):        # Shift: the swing line drifts side to side
+                pan += spec["side"] * math.sin(w / spec.get("side_swings", 4.0))
+            return pan * sign, spec["amp"] * math.sin(w), 1.0
         if block == "drift":
             cyc = self.phase - lag
             j = int(math.floor(cyc))
