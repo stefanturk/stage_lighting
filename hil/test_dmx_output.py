@@ -221,8 +221,14 @@ def main():
               min(x[1] for sm in samples for x in sm))
         check("Siren: no laser", all(dmx.buf[s + 8] == 0 for s in dmx.head_starts))
         rings = {dmx.buf[19] for _ in range(1)}
-        check("Siren: the police ring (180, or its twin 80 every other 2 bars)",
-              rings <= {180, 80} and len(rings) == 1, rings)
+        # Since 2026-10-31 the ring is the two-colour spin holding Siren's main hue (RING_PAIR),
+        # R+B also showing as its 180 counter-spin twin -- no longer always the 180 police ring.
+        hs = eng._siren_hs or (0.0, 1.0)
+        pair = sl.HeadMotion.RING_PAIR[
+            sl.HeadMotion._hue_name(sl.SceneEngine._hue_rgb(hs[0], hs[1]))]
+        check("Siren: the two-colour ring holding its main hue (or its twin)",
+              len(rings) == 1 and rings <= {pair, sl.HeadMotion.RING_TWIN.get(pair, pair)},
+              (rings, pair))
         # Heartbeat (2026-10-17): laser and light take clean turns, never both, gaps between
         eng.set_scene("heartbeat", instant=True, reason="test")
         time.sleep(3.0)
