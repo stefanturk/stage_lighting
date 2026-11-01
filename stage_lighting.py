@@ -6016,8 +6016,15 @@ class HeadMotion:
     # or the scene's own colour made full (Background).
     # Radar and Ghosts (2026-10-18, "the swivels spin but there is no light ... They should be on
     # at all times"): their scenes sit mostly dark, so the heads take the colour at full instead.
+    # 2026-10-31, the same for the scenes whose paint left the heads under BEAM_CUT much of the
+    # time ("keep the swivel lights on for a higher duty cycle ... okay with them turning off
+    # like 25% of the time"; sim measured Everywhere 23%, Checkers 52%, Lightsabers 56%,
+    # Subdivide 71%, Fireworks 75%, Split 78% lit). Only their moves' dark travel is left
+    # (LIT_SHARE_MIN).
     HEAD_FULL = {"audience": "full", "stage": "full", "background": "colour", "siren": "colour",
-                 "radar": "colour", "ghosts": "colour"}
+                 "radar": "colour", "ghosts": "colour",
+                 "subdivide": "colour", "checkers": "colour", "everywhereallatonce": "colour",
+                 "split": "colour", "fireworks": "colour", "lightsabers": "colour"}
     MAX_LEAN_DEG = 90.0         # the hard limit (level); Rainbow's arc goes all the way down
     # Moves that go dark while they travel fast: how long the beam takes to fade out (still
     # moving), the fast dark move, then a still dark wait so the motor -- which lags the
@@ -6031,6 +6038,10 @@ class HeadMotion:
     # 2026-10-17). It used DARK_WAIT_S until then. Back to 0.1 s 2026-10-18 ("actually need to
     # wait 0.1 second longer than we are currently").
     DISCO_WAIT_S = 0.1
+    # A move that goes dark to travel stays lit at least this share of its cycle: the cycle
+    # stretches (the dark fade/move/wait keep their length, so the motor still arrives before
+    # the light comes back). "Im okay with them turning off like 25% of the time", 2026-10-31.
+    LIT_SHARE_MIN = 0.75
     LIT_MIN_S = 1.2             # stroke / hop: lit at least this long a cycle
     # The fastest a lit beam is asked to travel ("We dont want super fast movement with light
     # on"); a scene whose move would go faster at this tempo and speed is slowed to it.
@@ -6965,9 +6976,11 @@ class HeadMotion:
         if block == "spin":
             if spec.get("kind") == "pendulum":
                 return 6.0 * self._spin_r(spec) / v
-            return 4.0 * self._spin_r(spec) / v + self._dark_s("spin")
+            return max(4.0 * self._spin_r(spec) / v + self._dark_s("spin"),
+                       self._dark_s("spin") / (1.0 - self.LIT_SHARE_MIN))
         if block in ("stroke", "hop"):
-            return self.LIT_MIN_S + self._dark_s(block)
+            return max(self.LIT_MIN_S + self._dark_s(block),
+                       self._dark_s(block) / (1.0 - self.LIT_SHARE_MIN))
         return 0.0                      # sweep: caps its own rate (_sweep)
 
     def _dark_s(self, block):
