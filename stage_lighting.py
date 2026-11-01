@@ -6055,6 +6055,10 @@ class HeadMotion:
     ROLLOUT_X = (125.0, 50.0)
     ROLLOUT_FWD = (30.0, 70.0)
     DIM_WAKE_S = 3.0            # a scene change this soon after Auto Dim lets go is its wake-up
+    # Only a "fresh" un-dim gets the X: none in the 30 s before it. A single practice kick wakes
+    # the stage, it re-dims, the next kick wakes it again -- that second X was annoying, so a
+    # quick re-wake goes straight to the scene (2026-10-31). Held buttons are not affected.
+    DIM_X_GAP_S = 30.0
     NO_X = {"strobe", "off", "hollywood"}
     # A held scene button: the heads stay lit at full brightness (the scene's colour turned all
     # the way up) the whole time it is held, whatever the move would do ("This is a big moment",
@@ -6427,8 +6431,10 @@ class HeadMotion:
         return max(d["r"], d["g"], d["b"]) / 255.0 if d["on"] else 0.0
 
     def _scene_changed(self, name, now):
+        _exit = getattr(self.engine, "_dim_exit_mono", -1e9)
         woke = (self.scene in ("pulse", "off")
-                and now - getattr(self.engine, "_dim_exit_mono", -1e9) < self.DIM_WAKE_S)
+                and now - _exit < self.DIM_WAKE_S
+                and _exit - getattr(self.engine, "_dim_exit_prev_mono", -1e9) >= self.DIM_X_GAP_S)
         # A held button for a normal (not Hold-row) scene does the X too (2026-10-16: "Im still
         # not seeing the X happen when all scenes (except Hold Scenes) are held down").
         # rollout() runs just before the switch, so its mark is recent.
@@ -18360,6 +18366,9 @@ class SceneEngine:
             # controls its own wake-up behavior, it does not gate whether one happens at all.
             return
         # Committing to the exit now.
+        # The previous exit is kept so the heads can tell a "fresh" un-dim from a quick re-wake
+        # (HeadMotion.DIM_X_GAP_S).
+        self._dim_exit_prev_mono = getattr(self, "_dim_exit_mono", -1e9)
         self._dim_exit_mono = time.monotonic()    # the heads' wake-up X (HeadMotion.DIM_WAKE_S)
         self._pulse_fallback_scene = None
         self._pulse_fallback_entered_at = None
