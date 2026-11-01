@@ -6432,7 +6432,7 @@ class HeadMotion:
 
     def _scene_changed(self, name, now):
         _exit = getattr(self.engine, "_dim_exit_mono", -1e9)
-        woke = (self.scene in ("pulse", "off")
+        woke = (self.scene in SceneEngine.WAKE_SCENES
                 and now - _exit < self.DIM_WAKE_S
                 and _exit - getattr(self.engine, "_dim_exit_prev_mono", -1e9) >= self.DIM_X_GAP_S)
         # A held button for a normal (not Hold-row) scene does the X too (2026-10-16: "Im still
@@ -12296,7 +12296,9 @@ class SceneEngine:
         # Ghosts and Radar (2026-10-18): a 6th option each.
         "DARK": ["ocean", "sparkle", "chase", "aurora", "stars", "ghosts"],
         # Layers and Shift (2026-10-17): the row scenes, a 5th option each (_row_bands).
-        "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow", "layers", "core"],
+        # Normie joined from the fixed row 2026-10-31 ("Normie is actually probably a Standard
+        # scene").
+        "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow", "layers", "core", "normie"],
         "CRAZY": ["split", "checkers", "heartbeat", "disco", "shift", "radar"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"] + SCENE_GROUPS["CRAZY"]
@@ -12308,8 +12310,15 @@ class SceneEngine:
     # ui/index.html.
     # Wave was removed 2026-10-18 ("Wave is not a good scene, we should remove it"); its strip
     # comets live on in Layers, running the other way.
+    # Hollywood left for the fixed row 2026-10-31 ("Hollywood does not deserve to be a Hold
+    # scene ... like a second Dim"): see WAKE_SCENES.
     HOLD_SCENES = ["stage", "everywhereallatonce", "lightsabers",
-                   "audience", "background", "siren", "hollywood", "strobe"]
+                   "audience", "background", "siren", "strobe"]
+    # The scenes Auto Dim treats as "already dim": sitting on one with Auto Dim on arms it in
+    # place, and music wakes the stage into a scene from it. Hollywood joined Dim and Off
+    # 2026-10-31 ("If Im in hollywood and the band starts playing, take it to a scene as if it
+    # was on dim or Off. Basically it should be treated like off in this case").
+    WAKE_SCENES = ("pulse", "off", "hollywood")
     # Favorites decide what the board SHOWS (and, for SCENE_GROUPS rows, what Auto Scene may
     # pick). A row shows at most this many, so favoriting a 5th is refused.
     FAVORITE_ROW_MAX = 4
@@ -12346,7 +12355,7 @@ class SceneEngine:
     # treated like the operator's own Pulse (armed for wake-on-music), which is the one way an
     # automatic process may still lift the stage off Off.
     #
-    MANUAL_HOLD_SCENES = {"off", "all"}
+    MANUAL_HOLD_SCENES = {"off", "all", "hollywood"}    # Hollywood: like Off (2026-10-31)
     # What Beat Light additionally skips — deliberately NOT the same set as MANUAL_HOLD_SCENES.
     # "All" used to be on this list too (a manual hold implied muting Beat Light), but Beat Light
     # should keep flashing on All — only Off (nothing lit to flash), Strobe, and Pulse (each has
@@ -12978,6 +12987,10 @@ class SceneEngine:
         if _hold is not None and "wave" in _hold:
             _spare = [s for s in self.HOLD_SCENES if s not in _hold]
             _hold = [s for s in _hold if s != "wave"] + _spare[:1]
+        # Hollywood left the Hold row (2026-10-31): same as Wave, its slot goes to a spare.
+        if _hold is not None and "hollywood" in _hold:
+            _spare = [s for s in self.HOLD_SCENES if s not in _hold]
+            _hold = [s for s in _hold if s != "hollywood"] + _spare[:1]
         self.favorite_hold = set(s for s in (_hold if _hold is not None
                                              else self.HOLD_SCENES[:self.FAVORITE_ROW_MAX])
                                  if s in self.HOLD_SCENES)
@@ -18262,7 +18275,7 @@ class SceneEngine:
             self._pulse_fallback_active = True
             self._pulse_fallback_entered_at = time.time()
             return
-        if self.current in ("pulse", "off"):
+        if self.current in self.WAKE_SCENES:
             # Auto Dim alone is now enough to arm. Widened 2026-09-13 on explicit user call:
             # "if auto dim is green (armed) and music is detected, it undims" — with Auto Scene
             # off it was never green in the first place, so it could never undim, and a
@@ -18341,7 +18354,7 @@ class SceneEngine:
         entered_at = self._pulse_fallback_entered_at
         if self.current == "pulse":
             pass
-        elif self.current == "off" and restore is None:
+        elif self.current in self.WAKE_SCENES and restore is None:     # Off, Hollywood
             pass
         else:
             # The user has since manually picked something else — the armed state is stale
@@ -18957,7 +18970,7 @@ class SceneEngine:
             manual_held = (now - self._manual_park_at) < AUTO_MANUAL_PARK_HOLD_S
             if (not manual_held and self.silence_fallback_enabled
                     and not (self._mapping_active or self._remap_active)
-                    and self.current in ("pulse", "off")
+                    and self.current in self.WAKE_SCENES
                     and not self._pulse_fallback_active):
                 self._enter_pulse_fallback()
             # Backstop for the "armed in place" branch of _enter_pulse_fallback (current is
@@ -18985,7 +18998,7 @@ class SceneEngine:
             #     line already cleared the flag it checks;
             #   · the 200-entry diag ring held FOUR SECONDS of history, erasing everything else.
             if (self._pulse_fallback_active and self._pulse_fallback_scene is None
-                    and self.current not in ("pulse", "off", "all")):
+                    and self.current not in self.WAKE_SCENES + ("all",)):
                 self._pulse_fallback_active = False
             # THREE states, not two. "Not quiet" is NOT the same claim as "sound came back", and
             # conflating them made the rig light itself up in a dead room every 60 seconds:
