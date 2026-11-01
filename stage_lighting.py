@@ -18055,9 +18055,11 @@ class SceneEngine:
     # hard ... just more of the same colors but whiter"; "the color should not usually be
     # fully changed, unless its a crazy scene"): a partial lean to white keeps the pixel's own
     # hue, only paler. "opposite" stays available for Crazy scenes; none uses it yet.
-    BEAT_TINT = {"all": ("white", 0.5), "normie": ("white", 0.5), "layers": ("white", 0.35),
-                 "ocean": ("white", 0.35), "aurora": ("white", 0.35),
-                 "mirror": ("white", 0.35)}
+    # Halved 2026-10-31 ("make the white beat light on some scenes be 'less white' and more
+    # the color it already was. Needs to be more subtle").
+    BEAT_TINT = {"all": ("white", 0.25), "normie": ("white", 0.25), "layers": ("white", 0.15),
+                 "ocean": ("white", 0.15), "aurora": ("white", 0.15),
+                 "mirror": ("white", 0.15)}
 
     def _beat_tint(self):
         """The flash tint for the playing scene: None or (w, r, g, b), r < 0 = complement."""
