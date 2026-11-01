@@ -6593,13 +6593,25 @@ class HeadMotion:
         if self._pointing():
             lvl = 1.0 if self.point_edit in (None, start) else self.POINT_DIM
             return self.spot(self.point_preview, start, side), lvl, "point"
-        if self.disco and name not in ("off", "pulse"):
+        if self._disco_wanted(name):
             # dark until every head is there (see _disco_reveal)
             return self.spot("disco", start, side), 1.0 if self._disco_show else 0.0, "disco"
         sl = self._mic_slot.get(start)
         if sl is not None:
             return self.spot("mic%d" % (sl + 1), start, side), 1.0, "mic"
         return None
+
+    def _disco_wanted(self, name):
+        """The DISCO switch holds the heads on the ball -- except in the big moments, when they
+        do the scene's own move: a Hold scene, Hollywood, the un-dim X, a held scene button
+        ("keep it on there 90% of the time, but take it off in important moments", 2026-10-31).
+        Afterwards they travel back dark and light all at once (_disco_reveal)."""
+        if not self.disco or name in ("off", "pulse", "hollywood") \
+                or name in SceneEngine.HOLD_SCENES:
+            return False
+        if self._rollout is not None and self._rollout[0] == name:
+            return False
+        return not (self.held is not None and self.held[0] == name)
 
     def _disco_reveal(self, name, team, now):
         """Disco Ball: the heads travel to their spots dark and light all at once when the last
@@ -6608,7 +6620,7 @@ class HeadMotion:
         gotten to the position, plus 0.2 seconds for settle or similar, if we have used a
         constant in the past, use the same. The idea is to turn the thing on all at once, for a
         nice surprise", 2026-10-17). (active, revealed this tick)."""
-        if not (self.disco and name not in ("off", "pulse") and not self._pointing()):
+        if not (self._disco_wanted(name) and not self._pointing()):
             self._disco_arr.clear()
             self._disco_show = False
             return False, False
