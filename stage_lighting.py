@@ -1135,7 +1135,7 @@ def _dongle_dsp_path(i, fallback):
         return fallback
     dongles = _detect_usb_dongle_dsp_paths()
     return dongles[i] if len(dongles) > i else None
-AUDIO_MIC_GAIN = 23            # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
+AUDIO_MIC_GAIN = 0             # OSS mixer gain (0-100) for the dongle's mic-in. Empirically tuned
                                 # against a line-level aux source on the Sabrent adapter: the
                                 # OSS default (0, i.e. muted) hears nothing, and typical "loud mic"
                                 # gains like 90 clip a line-level signal solid at full-scale. 8
@@ -1149,6 +1149,17 @@ AUDIO_MIC_GAIN = 23            # OSS mixer gain (0-100) for the dongle's mic-in.
                                 # clip=0, so the aux send at the desk wants ~5dB taken back OUT or
                                 # the loudest passages will start clipping. See _alsa_mic_gain --
                                 # on the Pi this goes through amixer, not /dev/mixer.
+                                # 23 -> 0 on 2026-10-31 (step 8 -> 0, -4.00dB -> -12.00dB, the
+                                # floor of the control): measured same song across a live aux ->
+                                # Ui24 switchover, /state audio_level_raw median 2734 on the aux vs
+                                # 355 on the desk (post its +15dB), 17.7dB apart. 8dB of that here,
+                                # the rest in software -- see AUX_INPUT_GAIN_DB.
+AUX_INPUT_GAIN_DB = -10.0      # Software trim on BOTH aux dongles (kick + snare), applied to the
+                                # raw samples before anything reads them, like ui24's input_gain_db,
+                                # so meter, gate and onsets move together and no threshold changes.
+                                # The ALSA control bottoms out at -12dB (AUDIO_MIC_GAIN 0), 8dB
+                                # short of the measured 17.7dB, so the remaining ~10dB lives here.
+                                # Overridable without a deploy: settings.json aux.input_gain_db.
 # Snare dongle reads consistently hotter than kick for comparable hits (user report 2026-08-29:
 # "snare generally looks hotter than kick"). AUDIO_MIC_GAIN above is shared hardware mixer gain,
 # identical for both dongles — this is a snare-only SOFTWARE trim instead, applied to the raw
@@ -2713,6 +2724,15 @@ class AudioTempoDetector:
         except Exception:
             return {}
 
+    def _aux_gain_db(self):
+        """Aux dongle software trim for the capture child, read in the parent for the same
+        reason as _ui24_settings. settings.json aux.input_gain_db, else AUX_INPUT_GAIN_DB."""
+        try:
+            return float((load_settings().get("aux", {}) or {}).get("input_gain_db",
+                                                                    AUX_INPUT_GAIN_DB))
+        except Exception:
+            return AUX_INPUT_GAIN_DB
+
     def start(self):
         if self._proc is not None:
             return
@@ -2731,7 +2751,7 @@ class AudioTempoDetector:
         proc = _AUDIO_MP.Process(
             target=_audio_capture_entry,
             args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device,
-                  self._ui24_settings()),
+                  self._ui24_settings(), self._aux_gain_db()),
             daemon=True)
         proc.start()
         self._proc = proc
@@ -2892,7 +2912,7 @@ class AudioTempoDetector:
         proc = _AUDIO_MP.Process(
             target=_audio_capture_entry,
             args=(self.shared, self.cmd_q, self.diag_q, self.device, self.snare_device,
-                  self._ui24_settings()),
+                  self._ui24_settings(), self._aux_gain_db()),
             daemon=True)
         proc.start()
         self._proc = proc
@@ -2947,7 +2967,8 @@ class AudioTempoDetector:
                                              self.shared.confidence)
 
 
-def _audio_capture_entry(shared, cmd_q, diag_q, device, snare_device, ui24_cfg=None):
+def _audio_capture_entry(shared, cmd_q, diag_q, device, snare_device, ui24_cfg=None,
+                         aux_gain_db=AUX_INPUT_GAIN_DB):
     """multiprocessing.Process target: runs _AudioCaptureWorker for the life of the child
     process. Rebinds this PROCESS's own copy of the module-level _diag_record so every existing
     _diag_record(...) call inside the worker (unchanged from before this refactor) transparently
@@ -2964,7 +2985,7 @@ def _audio_capture_entry(shared, cmd_q, diag_q, device, snare_device, ui24_cfg=N
         if to_disk:
             _diag_write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} {kind} {text}")
     _diag_record = _child_diag_record
-    worker = _AudioCaptureWorker(shared, cmd_q, device, snare_device, ui24_cfg)
+    worker = _AudioCaptureWorker(shared, cmd_q, device, snare_device, ui24_cfg, aux_gain_db)
     worker.run_forever()
 
 
@@ -2984,8 +3005,11 @@ class _AudioCaptureWorker:
     way flipping Auto Tap on adopts a lock the detector has already had for the whole song
     (adopt_now) instead of bootstrapping from cold every time."""
 
-    def __init__(self, shared, cmd_q, device=None, snare_device=None, ui24_cfg=None):
+    def __init__(self, shared, cmd_q, device=None, snare_device=None, ui24_cfg=None,
+                 aux_gain_db=AUX_INPUT_GAIN_DB):
         self.shared = shared
+        # Linear factor for the aux dongles only (a str /dev/dsp device); see AUX_INPUT_GAIN_DB.
+        self._aux_gain = 10 ** (float(aux_gain_db) / 20.0)
         self.cmd_q = cmd_q
         self.ui24_cfg = ui24_cfg or {}   # multichannel desk feed; see ui24_audio.open_source
         self._ui24 = None
@@ -3772,9 +3796,12 @@ class _AudioCaptureWorker:
                 # downstream consumer sees the same uniformly-quieter signal a real gain change
                 # would produce. audioop.mul is the existing cheap-bulk-sample-math idiom already
                 # used for the snare crack proxy just below — no per-sample Python loop.
-                if AUDIO_SNARE_GAIN_TRIM != 1.0:
+                # The aux dongle trim (AUX_INPUT_GAIN_DB) folds in here too, so it is still one
+                # multiply; it only applies to a /dev/dsp dongle, never the Ui24 feed.
+                _trim = AUDIO_SNARE_GAIN_TRIM * (self._aux_gain if isinstance(device, str) else 1.0)
+                if _trim != 1.0:
                     trimmed = array.array("h")
-                    trimmed.frombytes(audioop.mul(raw_buf.tobytes(), 2, AUDIO_SNARE_GAIN_TRIM))
+                    trimmed.frombytes(audioop.mul(raw_buf.tobytes(), 2, _trim))
                     raw_buf = trimmed
 
                 wall = time.time()
@@ -4191,6 +4218,10 @@ class _AudioCaptureWorker:
 
                 raw = b"".join(pending) if len(pending) > 1 else pending[0]
                 # -----------------------------------------------------------------------------
+                # Aux dongle software trim (AUX_INPUT_GAIN_DB), before the level meter, gate and
+                # onset chain all read these samples. One C-level pass; never on the Ui24 feed.
+                if self._aux_gain != 1.0 and isinstance(device, str):
+                    raw = audioop.mul(raw[: len(raw) - (len(raw) % 2)], 2, self._aux_gain)
 
                 raw_buf = carry
                 raw_buf.frombytes(raw[: len(raw) - (len(raw) % 2)])
