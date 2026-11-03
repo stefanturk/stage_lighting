@@ -28988,6 +28988,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                     (s.get("dmx") or {}).get("hex") or {}, on=True,
                                     count=DmxOutput.HEX_MAX))
                             ).hex_starts,
+                            # wired addresses placed on Map, so a Devices hint can say which
+                            # still need placing
+                            "dmx_on_map": [dmx_start(a) for a in engine.light_map
+                                           if isinstance(a, str) and is_dmx(a)],
                             "dmx_scorp_on": dmx_output().scorp_on,
                             "dmx_scorp_count": dmx_output().scorp_count,
                             "dmx_scorp_max": DmxOutput.SCORP_MAX,

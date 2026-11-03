@@ -6211,6 +6211,7 @@
       document.getElementById('dmx-hex-on').checked = setResp.dmx_hex_on !== false;
       hexIn.disabled = setResp.dmx_hex_on === false;
       document.getElementById('dmx-hex-uv').checked = setResp.dmx_hex_uv !== false;
+      dmxOnMap = setResp.dmx_on_map || [];
       hexAddrs = setResp.dmx_hex_addresses || [];
       showHexAddrs();
       const scIn = document.getElementById('dmx-scorp-count');
@@ -6480,14 +6481,18 @@
 
   // The Hex Pars' row (2026-11-02): on/off, Blacklight, qty.
   let hexAddrs = [];
+  let dmxOnMap = [];      // wired start addresses placed on Map (/settings dmx_on_map)
   function showHexAddrs() {
     const el = document.getElementById('dmx-hex-hint');
     const n = parseInt(document.getElementById('dmx-hex-count').value, 10) || 0;
     const on = document.getElementById('dmx-hex-on').checked;
     const list = on ? hexAddrs.slice(0, n) : [];
     el.classList.toggle('hidden', !list.length);
+    // "not placed on Map" only while one of them still isn't (2026-11-02), like the others'
+    // plain address line once they're all placed.
+    const unplaced = list.some(a => !dmxOnMap.includes(a));
     el.textContent = list.length
-      ? 'Set each to 8-channel mode (Ch08). Addresses ' + list.map(dmxA).join(', ') + ', then Remap'
+      ? 'Addresses ' + list.map(dmxA).join(', ') + (unplaced ? ' · not placed on Map' : '')
       : '';
   }
 
@@ -6534,9 +6539,7 @@
     const on = document.getElementById('dmx-scorp-on').checked;
     const list = on ? scorpAddrs.slice(0, n) : [];
     el.classList.toggle('hidden', !list.length);
-    el.textContent = list.length
-      ? 'Set each to DMX mode. Addresses ' + list.map(dmxA).join(', ') + ' (not placed on Map)'
-      : '';
+    el.textContent = list.length ? 'Addresses ' + list.map(dmxA).join(', ') : '';
   }
 
   async function applyDmxScorp(part, box) {
