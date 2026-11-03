@@ -2889,8 +2889,9 @@
       </div>
       <div id="dmx-hex-hint" class="device-dmx-hint hidden"></div>
       <!-- The borrowed Chauvet Scorpion aerial lasers (2026-11-02): their own thing, played by
-           scene "feel" (HeadMotion.SCORP_FEEL). Not on Map: they take the scene's colour by
-           vote. Their own Lasers box; All lasers and the LASER button include them. -->
+           scene "feel" (HeadMotion.SCORP_FEEL), colour by the scene's vote. Placed on Map as a
+           pentagon; a finger on one turns its laser on. Their own Lasers box; All lasers and
+           the LASER button include them. -->
       <div class="device-item">
         <label class="device-check" title="Switch the DMX Scorpion lasers on/off. Off: dark.">
           <input id="dmx-scorp-on" type="checkbox" checked onchange="applyDmxScorp('on', this)">
@@ -5762,7 +5763,7 @@
         // The wired lights on their own line (2026-10-18): Fixed, Swivel and Background
         // together ("put DMX background on the same kind of text line as the other two").
         // .mapping-progress is white-space: pre-line.
-        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0) : '');
+        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0) : '');
       document.getElementById('mapping-rescan-btn').classList.add('hidden');
       document.getElementById('mapping-scan-done-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
@@ -5801,7 +5802,7 @@
       document.getElementById('mapping-progress').textContent =
         `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`
         + ((mapping.found_dmx || 0) > 0
-            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0)})`
+            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0)})`
             : '')
         + (cellsNeeded > mapping.found_count ? ` (${cellsNeeded} cells incl. strip segments)` : '')
         + ((mapping.lan_off || 0) > 0
@@ -6350,13 +6351,14 @@
   // Map's "found" line: the wired count, naming the moving heads apart from the pars.
   // amki: the DMX Background (the AMKI laser) is counted in `total` but named on its own,
   // never as a Fixed light (2026-10-18).
-  function dmxFoundText(total, heads, amki, hex) {
-    const pars = Math.max(0, total - heads - (amki || 0) - (hex || 0));
+  function dmxFoundText(total, heads, amki, hex, scorp) {
+    const pars = Math.max(0, total - heads - (amki || 0) - (hex || 0) - (scorp || 0));
     const parts = [];
     if (pars) parts.push(`${pars} DMX Fixed`);
     if (heads) parts.push(`${heads} DMX Swivel`);
     if (amki) parts.push(`${amki} DMX Background`);
     if (hex) parts.push(`${hex} DMX Hex Par`);
+    if (scorp) parts.push(`${scorp} DMX Scorpion`);
     return parts.join(' + ');
   }
 
@@ -6539,7 +6541,10 @@
     const on = document.getElementById('dmx-scorp-on').checked;
     const list = on ? scorpAddrs.slice(0, n) : [];
     el.classList.toggle('hidden', !list.length);
-    el.textContent = list.length ? 'Addresses ' + list.map(dmxA).join(', ') : '';
+    const unplaced = list.some(a => !dmxOnMap.includes(a));
+    el.textContent = list.length
+      ? 'Addresses ' + list.map(dmxA).join(', ') + (unplaced ? ' · not placed on Map' : '')
+      : '';
   }
 
   async function applyDmxScorp(part, box) {
@@ -7468,7 +7473,7 @@
         // Its own id prefix. buildStageMap() owns `light-<pos>` and a set of single-instance
         // diff caches, so a second map on the page has to keep out of its way entirely.
         html += `<div class="${cls.join(' ')}" id="micdot-${d.idx}" onclick="toggleMicLight(${d.idx})"
-                      title="${({head: 'DMX Swivel', par: 'DMX Fixed'})[d.kind] || d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
+                      title="${({head: 'DMX Swivel', par: 'DMX Fixed', laser: 'DMX Scorpion'})[d.kind] || d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
       }
       html += '</div>';
     }

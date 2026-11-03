@@ -5273,13 +5273,14 @@ class DmxOutput:
     def addresses(self):
         """The light_map addresses of the configured fixtures: the pars at dmx:110, dmx:120, ...
         then the moving heads: dmx:10, dmx:30, ..., then the AMKI (dmx:85) when it's on, then
-        the Hex Pars (dmx:200, ...)."""
+        the Hex Pars (dmx:260, ...), then the Scorpions (dmx:400, ...)."""
         if not self.enabled:
             return []
         return (["dmx:%d" % self.par_start(k) for k in range(self.live_pars())]
                 + (["dmx:%d" % s for s in self.head_starts] if self.heads_on else [])
                 + (["dmx:%d" % self.amki_start] if self.amki_start else [])
-                + ["dmx:%d" % s for s in self.hex_starts])
+                + ["dmx:%d" % s for s in self.hex_starts]
+                + ["dmx:%d" % s for s in self.scorp_starts])
 
     def extras_owned(self):
         """0-based universe slots the AMKI and the Hex Pars own (empty when they're off)."""
@@ -5291,6 +5292,9 @@ class DmxOutput:
 
     def is_hex(self, start):
         return start in self._hex_set
+
+    def is_scorp(self, start):
+        return start in self.scorp_starts
 
     def set_scorp(self, start, **vals):
         """Raw 0..255 values on one Scorpion's named channels (SCORP_CH). Mode is held at DMX
@@ -5530,6 +5534,11 @@ class DmxOutput:
             return
         if start in self._hex_set:
             self._set_hex(start, r, g, b)
+            return
+        if start in self.scorp_starts:
+            # A Scorpion has no LEDs to paint: its laser is HeadMotion's (_tick_scorp). Its Map
+            # spot only places it (and takes a finger), so the pixel stops here -- the par
+            # path below would write a par's channels over its pattern/colour/strobe.
             return
         if (not self.heads_on) if start in self._head_set else (not self.pars_on):
             return                      # that type is switched off in Devices: stay dark
@@ -6458,6 +6467,7 @@ class HeadMotion:
         self._scorp_col = "multi"    # the Scorpions' colour now (SCORP_COLOUR key)...
         self._scorp_want = ("multi", 0.0)    # ...the vote's pick and since when (monotonic)
         self._scorp_vote_t = 0.0     # monotonic time of the last vote
+        self.scorp_lit = set()       # Scorpion starts whose laser is on now (Map's green ring)
         self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
         self._recolor = {}           # head start -> (last scene colour, monotonic time it flipped)
         self._laser_t = {}           # head start -> monotonic time its laser last came on
@@ -7087,12 +7097,27 @@ class HeadMotion:
         name = getattr(eng, "current", None) or "off"
         feel = self.SCORP_FEEL.get(name)
         held = self.laser_held          # the board's LASER button: every laser, these too
-        if held and feel is None:
-            feel = "blast"
         starts = dmx.scorp_starts
+        if getattr(eng, "_mapping_active", False):
+            # Remap: only the one being placed, a still multi-colour circle
+            placing = getattr(eng, "_mapping_scorp", None)
+            self.scorp_lit = {placing} if placing in starts else set()
+            for st in starts:
+                dmx.set_scorp(st, colour=DmxOutput.SCORP_COLOUR["multi"] if st == placing else 0,
+                              pattern=DmxOutput.SCORP_PAT_DMX(1), zoom=40, strobe=0, pan=64,
+                              tilt=dmx.scorp_tilt_home, xroll=0, yroll=0, zroll=0)
+            return
+        # A finger on a Scorpion's Map spot turns its laser on, in any scene (2026-11-02: "If I
+        # put my finger on them, they need to turn their lasers on").
+        touched = set(getattr(eng, "_ui_highlight", ()) or ())
+        lm = list(getattr(eng, "light_map", None) or [])
+        hand = {st for st in starts if "dmx:%d" % st in lm and lm.index("dmx:%d" % st) in touched}
+        if (held or hand) and feel is None:
+            feel = "blast"
         if feel is None or not dmx.scorp_lasers_on:
             for st in starts:
                 dmx.set_scorp(st, colour=0)
+            self.scorp_lit = set()
             return
         rec = dict(self.SCORP_RECIPES[feel])
         rec.update(self.SCORP_SCENE.get(name, {}))
@@ -7102,6 +7127,8 @@ class HeadMotion:
         colour = self._scorp_colour(now)
         n = len(starts)
         units = rec["units"] if not held else "both"
+        if hand and not held and self.SCORP_FEEL.get(name) is None:
+            units = "hand"              # an off scene: only the touched ones
         if units == "one":
             lit = {0}
         elif units == "turns":
@@ -7111,8 +7138,11 @@ class HeadMotion:
             k = eng._beat_index(beat_s)
             cyc = on_b + off_b
             lit = {(k // cyc) % n} if k % cyc < on_b else set()
+        elif units == "hand":
+            lit = set()
         else:
             lit = set(range(n))
+        lit |= {k for k, st in enumerate(starts) if st in hand}
         t = time.monotonic()
 
         def manual(spec, side):         # ("sway"|"swing", amp, beats): our slow sine
@@ -7129,9 +7159,12 @@ class HeadMotion:
             if ph is not None and name == "fireworks":
                 burst_zoom = int(round(127 * max(0.0, 1.0 - ph / 0.15)))
                 burst_on = ph < 0.6
+        self.scorp_lit = set()
         for k, st in enumerate(starts):
             side = 1 if k % 2 == 0 else -1
-            on = k in lit and burst_on
+            on = k in lit and (burst_on or st in hand)
+            if on:
+                self.scorp_lit.add(st)
             vals = {"colour": colour if on else 0,
                     "pattern": DmxOutput.SCORP_PAT_DMX(self.SCORP_PATTERN.get(name, 1))}
             z = rec.get("zoom", 0)
@@ -7223,6 +7256,8 @@ class HeadMotion:
             amki = bool(dmx is not None and dmx.amki_start and dmx.enabled)
             hexes = bool(dmx is not None and dmx.hex_starts and dmx.enabled)
             scorps = bool(dmx is not None and dmx.scorp_starts and dmx.enabled)
+            if not scorps:
+                self.scorp_lit = set()
             if not heads:
                 self.pos = {}
                 self.laser_on = False
@@ -9342,6 +9377,8 @@ def _light_nickname(ip):
             return "DMX Background"
         if d.is_hex(dmx_start(ip)):
             return "DMX Hex Par"
+        if d.is_scorp(dmx_start(ip)):
+            return "DMX Scorpion"
         return "DMX Swivel" if d.is_head(dmx_start(ip)) else "DMX Fixed"
     else:
         sku = _last_scan_devices.get(ip) if ip else None
@@ -13652,6 +13689,7 @@ class SceneEngine:
 
         # Calibration state (only valid while _mapping_active is True)
         self._mapping_active = False
+        self._mapping_scorp = None     # the Scorpion Remap is placing now (its laser shows it)
         self._mapping_scanning = False
         self._mapping_error = None     # "no_lights" or None
         self._mapping_found_count = 0  # live count during scan
@@ -15075,7 +15113,9 @@ class SceneEngine:
             # `kind` for their labels).
             kind = "strip" if n > 1 else "bulb"
             if is_dmx(ip):
-                kind = "head" if dmx.is_head(dmx_start(ip)) else "par"
+                st_ = dmx_start(ip)
+                kind = ("head" if dmx.is_head(st_) else "laser" if dmx.is_scorp(st_)
+                        else "par")
             entry = {"idx": dev, "col": col, "row": row,
                      "kind": kind, "segments": n, "sku": sku}
             if n > 1:
@@ -21696,7 +21736,7 @@ class SceneEngine:
             return False
         if is_dmx(addr):
             st, out = dmx_start(addr), dmx_output()
-            return not (out.is_head(st) or st == out.amki_start)
+            return not (out.is_head(st) or st == out.amki_start or out.is_scorp(st))
         return True
 
     def _front_white_targets(self):
@@ -26746,6 +26786,14 @@ class SceneEngine:
                         if is_dmx(ip):
                             # Wired: the one being placed is white, the rest fully dark (a DMX
                             # fixture has no radio to keep awake, so no need for the dim floor).
+                            # A Scorpion has no LEDs: its laser shows instead (_tick_scorp reads
+                            # _mapping_scorp while Remap runs).
+                            if dmx_output().is_scorp(dmx_start(ip)):
+                                if i == disc_idx:
+                                    self._mapping_scorp = dmx_start(ip)
+                                elif self._mapping_scorp == dmx_start(ip):
+                                    self._mapping_scorp = None
+                                continue
                             dmx_output().set_rgb(dmx_start(ip), *(_bw if i == disc_idx else (0, 0, 0)))
                             continue
                         _sendto_safe(s, BRIGHT if i == disc_idx else DIM, ip, GoveeDriver.PORT, "mapping")
@@ -29248,14 +29296,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Map positions drawn as a shape other than a circle: the DMX Laser is a
                     # pentagon ("can we make it a Pentagon? in the future we may want to add an
                     # octogon", 2026-10-17). The UI keeps the outlines in LIGHT_SHAPES.
-                    "light_shapes": ({str(engine.light_map.index("dmx:%d" % dmx_output().amki_start)):
-                                      "pentagon"}
-                                     if dmx_output().amki_start
-                                     and "dmx:%d" % dmx_output().amki_start in engine.light_map
-                                     else {}),
+                    # The Scorpions are pentagons too (2026-11-02: "also shown as a pentagon
+                    # like the DMX background one").
+                    "light_shapes": {str(engine.light_map.index("dmx:%d" % st)): "pentagon"
+                                     for st in ([dmx_output().amki_start]
+                                                if dmx_output().amki_start else [])
+                                     + dmx_output().scorp_starts
+                                     if "dmx:%d" % st in engine.light_map},
                     # Map positions of the heads lasering right now: the UI rings those dots green.
+                    # (and the Scorpions while their laser is on)
                     "laser_dots": [engine.light_map.index("dmx:%d" % st)
-                                   for st in sorted(engine.heads.laser_starts)
+                                   for st in sorted(engine.heads.laser_starts
+                                                    | engine.heads.scorp_lit)
                                    if "dmx:%d" % st in engine.light_map],
                     # Where each placed head points, by map position: [pan, tilt] in degrees
                     # from home (tilt 0 = straight up). The map draws it as a little beam.
@@ -29475,6 +29527,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                        else 0),
                         "found_hex": (len(dmx_output().hex_starts)
                                       if dmx_output().enabled else 0),
+                        "found_scorp": (len(dmx_output().scorp_starts)
+                                        if dmx_output().enabled else 0),
                         # Cells the found devices need (per-segment strips count each segment).
                         # The grid panel's minimum/default/auto-disable math runs on THIS.
                         "cells_needed": engine._mapping_cells_needed(),

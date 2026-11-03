@@ -75,7 +75,10 @@ def main():
     print("6. Scorpion addresses and channels")
     sc = sl.DmxOutput({"backend": "null", "count": 6, "scorp": {"count": 2}, "hex": {"count": 4}})
     check("Scorpions at 400, 410", sc.scorp_starts == [400, 410], sc.scorp_starts)
-    check("not on Map", not any(a in sc.addresses() for a in ("dmx:400", "dmx:410")))
+    check("on Map, last", sc.addresses()[-2:] == ["dmx:400", "dmx:410"], sc.addresses())
+    before = bytes(sc.buf[399:420])
+    sc.set_rgb(400, 255, 0, 0)
+    check("a scene pixel never writes over its channels", bytes(sc.buf[399:420]) == before)
     check("primed dark, tilt at home", sc.buf[401] == 0 and sc.buf[405] == 64)
     sc.set_scorp(400, tilt=127)
     check("tilt held inside the aim window", sc.buf[405] == 64 + 12, sc.buf[405])
@@ -143,6 +146,18 @@ def main():
     tick("disco", t=70.0)
     check("LASER button held: on even in Disco", cols() == [70, 70], cols())
     hm.laser_held_t = None
+    eng.light_map = ["dmx:100", "dmx:400", "dmx:410"]
+    eng._ui_highlight = {2}
+    tick("disco", t=75.0)
+    check("finger on the 2nd: only it lights, even in Disco", cols() == [0, 70], cols())
+    check("...and Map rings it green", hm.scorp_lit == {410}, hm.scorp_lit)
+    eng._ui_highlight = set()
+    tick("disco", t=76.0)
+    check("...lift the finger: off", cols() == [0, 0] and not hm.scorp_lit, cols())
+    eng._mapping_active, eng._mapping_scorp = True, 400
+    tick("ocean", t=77.0)
+    check("Remap: only the one being placed shows", cols() == [22, 0], cols())
+    eng._mapping_active = False
     nl2 = sl.DmxOutput({"backend": "null", "scorp": {"count": 2, "lasers": False}})
     eng.current = "ocean"
     hm._tick_scorp(nl2, 80.0)
