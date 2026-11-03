@@ -5056,6 +5056,24 @@ class DmxOutput:
     AMKI_CH = {"mode": 1, "red_l": 2, "red_r": 3, "green": 4, "blue": 5, "motor": 6, "uv": 7,
                "rgb": (8, 9, 10), "flash": 11}
     AMKI_STEADY = 2                 # ch11: LEDs on, no flashing
+    # The ADJ Mega Hex Par (borrowed, 2026-11-02), settings "dmx" -> "hex": a par with six LED
+    # colours. Set on the par to its 8-channel mode (Ch08), from the ADJ manual (06-19-2023, map
+    # unchanged since the 2017 release; NOT yet checked on a real unit):
+    #   1-3 R G B   4 white   5 amber   6 UV   7 master dimmer   8 shutter (0-31 = LEDs OFF,
+    #   32-63 = on, 64+ strobes) -- held at HEX_SHUTTER_OPEN or the par shows nothing.
+    # Addresses 260, 270, ... up to 8 of them (user, 2026-11-02: "save room for at least 12-16
+    # PARs so I never have to change that. The Hex pars can go above"): the Fixed pars keep
+    # 100-259 (16 of them), the Scorpions sit at 400/410. A Hex Par is a "par" everywhere a
+    # par is (Map, Front White), but with its own brightness window ("hex", _bri_kind) and a
+    # Blacklight box: its UV is on in the DARK scenes only (HeadMotion._tick_hex).
+    HEX_DEFAULTS = {"count": 0, "start": 260, "spacing": 10, "on": True, "uv": True}
+    HEX_MAX = 8
+    HEX_FOOTPRINT = 8
+    HEX_CH = {"rgb": (1, 2, 3), "white": 4, "amber": 5, "uv": 6, "dimmer": 7, "shutter": 8}
+    HEX_SHUTTER_OPEN = 48
+    # How much green an amber LED shows next to its red (amber ~ 255, 191, 0). A GUESS from the
+    # usual 590nm amber; the split in set_rgb only decides how much of an orange is amber.
+    HEX_AMBER_G = 0.75
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -5126,6 +5144,17 @@ class DmxOutput:
         self.amki_leds_on = bool(a.get("leds", True))
         # ...and its Blacklight box (2026-10-18). The UV is otherwise at full all the time.
         self.amki_uv_on = bool(a.get("uv", True))
+        x = dict(self.HEX_DEFAULTS)
+        x.update(c.get("hex") or {})
+        xs, xsp = max(1, int(x["start"])), max(self.HEX_FOOTPRINT, int(x["spacing"]))
+        self.hex_on = bool(x["on"])
+        self.hex_count = max(0, min(self.HEX_MAX, int(x["count"])))
+        self.hex_starts = ([xs + k * xsp for k in range(self.hex_count)
+                            if xs + k * xsp + self.HEX_FOOTPRINT - 1 <= 512]
+                           if self.hex_on else [])
+        self._hex_set = frozenset(self.hex_starts)
+        self.hex_uv_on = bool(x["uv"])
+        self.hex_uv = 0             # 0..255 the Hex Pars' UV now (HeadMotion._tick_hex)
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
@@ -5168,7 +5197,10 @@ class DmxOutput:
             am = set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
             ease -= am
             ease |= {self.amki_start - 1 + off - 1 for off in self.AMKI_CH["rgb"]}
-        self._ease = sorted(i for i in ease if 0 <= i < 512)
+        for s in self.hex_starts:   # a Hex Par's five colours ease; UV, dimmer, shutter don't
+            ease -= set(range(s - 1, s - 1 + self.HEX_FOOTPRINT))
+            ease |= {s - 1 + off - 1 for off in (1, 2, 3, 4, 5)}
+        self._ease =sorted(i for i in ease if 0 <= i < 512)
         self._lock = threading.Lock()
         self._dirty = False
         self._sent_t = 0.0
@@ -5198,18 +5230,37 @@ class DmxOutput:
 
     def addresses(self):
         """The light_map addresses of the configured fixtures: the pars at dmx:110, dmx:120, ...
-        then the moving heads: dmx:10, dmx:30, ..., then the AMKI (dmx:85) when it's on."""
+        then the moving heads: dmx:10, dmx:30, ..., then the AMKI (dmx:85) when it's on, then
+        the Hex Pars (dmx:200, ...)."""
         if not self.enabled:
             return []
         return (["dmx:%d" % self.par_start(k) for k in range(self.live_pars())]
                 + (["dmx:%d" % s for s in self.head_starts] if self.heads_on else [])
-                + (["dmx:%d" % self.amki_start] if self.amki_start else []))
+                + (["dmx:%d" % self.amki_start] if self.amki_start else [])
+                + ["dmx:%d" % s for s in self.hex_starts])
 
-    def amki_owned(self):
-        """0-based universe slots the AMKI owns (empty when it's off)."""
-        if not self.amki_start:
-            return set()
-        return set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
+    def extras_owned(self):
+        """0-based universe slots the AMKI and the Hex Pars own (empty when they're off)."""
+        out = {s - 1 + j for s in self.hex_starts for j in range(self.HEX_FOOTPRINT)}
+        if self.amki_start:
+            out |= set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
+        return out
+
+    def is_hex(self, start):
+        return start in self._hex_set
+
+    def set_hex_uv(self, level):
+        """Every Hex Par's UV, 0..255 (held 0 while its Blacklight box is off)."""
+        v = max(0, min(255, int(level))) if self.hex_uv_on else 0
+        self.hex_uv = v
+        with self._lock:
+            for s in self.hex_starts:
+                i = s - 1 + self.HEX_CH["uv"] - 1
+                if self.buf[i] != v:
+                    self.buf[i] = v
+                    self._dirty = True
+        if self.hex_starts:
+            self._ensure_thread()
 
     def live_pars(self):
         """How many pars are actually driven (0 while the Pars row is switched off)."""
@@ -5359,7 +5410,7 @@ class DmxOutput:
 
         Starts the sender if nothing has yet: with no par on the map nobody calls set_rgb, and a
         tile can't say "cable unplugged" about a cable nobody has tried to open."""
-        if not self.count and not self.head_starts:
+        if not self.count and not self.head_starts and not self.hex_starts:
             return None
         if self.enabled:
             self._ensure_thread()
@@ -5375,7 +5426,8 @@ class DmxOutput:
         else:
             state = "starting"
         return {"state": state, "backend": self.backend,
-                "count": self.count + len(self.head_starts) + (1 if self.amki_start else 0),
+                "count": (self.count + len(self.head_starts) + (1 if self.amki_start else 0)
+                          + len(self.hex_starts)),
                 "hz": round(self.rate, 1), "err": self._err,
                 "down_s": round(now - self._down_since, 1) if self._down_since else 0.0}
 
@@ -5384,8 +5436,12 @@ class DmxOutput:
         return self.start + k * self.spacing
 
     def max_count(self):
-        """How many pars fit from `start` to the end of the universe (or to a head above them)."""
+        """How many pars fit from `start` to the end of the universe (or to a head, or the Hex
+        Pars' first address, above them -- counted even while the Hex Pars are off, so turning
+        them on can never land on a par)."""
+        hx = dict(self.HEX_DEFAULTS)
         above = [h for h in self.head_starts if h >= self.start]
+        above += [a for a in (self.hex_starts[:1] or [int(hx["start"])]) if a >= self.start]
         end = min(above) if above else 513
         room = end - self.start - self.footprint
         return max(0, room // self.spacing + 1) if room >= 0 else 0
@@ -5407,6 +5463,9 @@ class DmxOutput:
                     self.buf[base + off - 1] = self._gamma_lut[max(0, min(255, int(val)))]
                 self._dirty = True
             self._ensure_thread()
+            return
+        if start in self._hex_set:
+            self._set_hex(start, r, g, b)
             return
         if (not self.heads_on) if start in self._head_set else (not self.pars_on):
             return                      # that type is switched off in Devices: stay dark
@@ -5487,6 +5546,33 @@ class DmxOutput:
             self._dirty = True
         self._ensure_thread()
 
+    def _set_hex(self, start, r, g, b):
+        """One Hex Par's colour: white takes the part all three share (like the swivels' RGBW),
+        amber the orange that's left (red plus HEX_AMBER_G of it in green), R/G/B the rest.
+        Dimmer at full and the shutter open: brightness rides on the colours like a par."""
+        rgb = [max(0, min(255, int(v))) for v in (r, g, b)]
+        w = min(rgb)
+        r, g, b = (v - w for v in rgb)
+        a = min(r, int(g / self.HEX_AMBER_G)) if r and g else 0
+        r, g = r - a, max(0, int(round(g - a * self.HEX_AMBER_G)))
+        lut = self._gamma_lut
+        vals = [r, g, b, w, a]
+        m = max(vals)
+        if 0 < m and lut[m] < self.PAR_DMX_MIN:  # dim stays dimly lit, as on the Fixed pars
+            out = [int(round(self.PAR_DMX_MIN * v / m)) for v in vals]
+        else:
+            out = [lut[v] for v in vals]
+        ch = self.HEX_CH
+        base = start - 1
+        with self._lock:
+            for off, val in zip(ch["rgb"] + (ch["white"], ch["amber"]), out):
+                self.buf[base + off - 1] = val
+            self.buf[base + ch["uv"] - 1] = self.hex_uv
+            self.buf[base + ch["dimmer"] - 1] = 255
+            self.buf[base + ch["shutter"] - 1] = self.HEX_SHUTTER_OPEN
+            self._dirty = True
+        self._ensure_thread()
+
     def _ensure_thread(self):
         if self._thread is None:
             self._thread = threading.Thread(target=self._loop, name="dmx-out", daemon=True)
@@ -5560,6 +5646,9 @@ class DmxOutput:
         if self.amki_start:
             for off in self.AMKI_CH["rgb"]:
                 f[self.amki_start - 1 + off - 1] = 0
+        for st in self.hex_starts:
+            for off in range(1, 7):     # the five colours and the UV
+                f[st - 1 + off - 1] = 0
         return bytes(f)
 
     def _serial_port(self):
@@ -5781,7 +5870,7 @@ def dmx_configure(cfg):
         owned = {new.par_start(k) - 1 + j
                  for k in range(new.live_pars()) for j in range(new.footprint)}
         owned |= {s - 1 + j for s in new.head_starts for j in range(new.head_footprint)}
-        owned |= new.amki_owned()
+        owned |= new.extras_owned()
         for s in old.head_starts:
             if s not in new._head_set:
                 owned |= {s - 1 + int(old.head[k]) - 1 for k in ("pan", "tilt")}
@@ -6804,6 +6893,14 @@ class HeadMotion:
         dmx.set_amki(**{key: out(v) for key, v in lv.items()},
                      motor=motor, uv=uv)
 
+    def _tick_hex(self, dmx):
+        """The Hex Pars' UV: on in the DARK scenes, off everywhere else (their colours are the
+        scene's, painted like any par)."""
+        name = getattr(self.engine, "current", None) or "off"
+        uv = 255 if name in SceneEngine.SCENE_GROUPS["DARK"] else 0
+        if uv != dmx.hex_uv:
+            dmx.set_hex_uv(uv)
+
     def _turn(self, name):
         """(laser on, light on) right now for a TURNS scene, or None for any other scene. The
         step is the scene's TURN_STEP_BEATS (its own flash clock), else the laser patterns' own
@@ -6869,11 +6966,12 @@ class HeadMotion:
             dmx = _DMX[0]
             heads = bool(dmx is not None and dmx.head_starts and dmx.enabled and dmx.heads_on)
             amki = bool(dmx is not None and dmx.amki_start and dmx.enabled)
+            hexes = bool(dmx is not None and dmx.hex_starts and dmx.enabled)
             if not heads:
                 self.pos = {}
                 self.laser_on = False
                 self.laser_starts = set()
-            if not heads and not amki:
+            if not heads and not amki and not hexes:
                 time.sleep(1.0)
                 last = time.monotonic()
                 continue
@@ -6886,6 +6984,8 @@ class HeadMotion:
                     self._tick(dmx, now, dt)
                 if amki:
                     self._tick_amki(dmx, now, dt)
+                if hexes:
+                    self._tick_hex(dmx)
             except Exception as e:      # noqa: BLE001 -- one bad tick must not stop the heads
                 if not self._warned:
                     self._warned = True
@@ -8982,6 +9082,8 @@ def _light_nickname(ip):
         d = dmx_output()
         if d.amki_start and dmx_start(ip) == d.amki_start:
             return "DMX Background"
+        if d.is_hex(dmx_start(ip)):
+            return "DMX Hex Par"
         return "DMX Swivel" if d.is_head(dmx_start(ip)) else "DMX Fixed"
     else:
         sku = _last_scan_devices.get(ip) if ip else None
@@ -11257,7 +11359,8 @@ def save_presets(scene_speeds, scene_drifts, delay=10.0):
         _presets_timer.start()
 
 def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb,
-                    bri_min_dmx=0.0, bri_max_dmx=1.0, bri_min_head=0.0, bri_max_head=1.0):
+                    bri_min_dmx=0.0, bri_max_dmx=1.0, bri_min_head=0.0, bri_max_head=1.0,
+                    bri_min_hex=0.0, bri_max_hex=1.0):
     """Persist both brightness windows (strip + bulb, split 2026-09) as top-level settings
     keys. Infrequent (a knob you set occasionally), so write straight through on a daemon
     thread — durable, same fsync path as the presets."""
@@ -11265,6 +11368,7 @@ def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb,
     bmin_b, bmax_b = float(bri_min_bulb), float(bri_max_bulb)
     bmin_d, bmax_d = float(bri_min_dmx), float(bri_max_dmx)
     bmin_h, bmax_h = float(bri_min_head), float(bri_max_head)
+    bmin_x, bmax_x = float(bri_min_hex), float(bri_max_hex)
 
     def _write():
         try:
@@ -11281,6 +11385,8 @@ def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb,
                 data['bri_max_dmx'] = bmax_d
                 data['bri_min_head'] = bmin_h
                 data['bri_max_head'] = bmax_h
+                data['bri_min_hex'] = bmin_x
+                data['bri_max_hex'] = bmax_x
                 # Legacy shared keys removed on write now that the two are independent — leaving
                 # them would let a future downgrade/rollback read stale, pre-split values.
                 data.pop('bri_min', None)
@@ -12840,6 +12946,12 @@ class SceneEngine:
         self.bri_max_head = 1.0
         self.bri_min_head_target = 0.0
         self.bri_max_head_target = 1.0
+        # The borrowed Hex Pars too (2026-11-02): six LEDs, a different brightness from the
+        # Fixed pars. Same bulb curve -- _bri_apply(strip="hex").
+        self.bri_min_hex = 0.0
+        self.bri_max_hex = 1.0
+        self.bri_min_hex_target = 0.0
+        self.bri_max_hex_target = 1.0
         self._bri_gen = 0
         self._bri_stop = threading.Event()
         self._bri_thread = None
@@ -21082,6 +21194,8 @@ class SceneEngine:
             key = (0.0, 1.0)
         elif strip == "head":
             key = (self.bri_min_head, self.bri_max_head)
+        elif strip == "hex":
+            key = (self.bri_min_hex, self.bri_max_hex)
         elif strip:
             key = (self.bri_min_strip, self.bri_max_strip)
         else:
@@ -21122,6 +21236,8 @@ class SceneEngine:
             st = dmx_start(self.light_map[i])
             if st == dmx_output().amki_start:
                 return "amki"
+            if dmx_output().is_hex(st):
+                return "hex"
             return "head" if dmx_output().is_head(st) else "dmx"
         return False
 
@@ -21268,6 +21384,9 @@ class SceneEngine:
         elif kind == "head":
             self.bri_min_head_target = bmin
             self.bri_max_head_target = bmax
+        elif kind == "hex":
+            self.bri_min_hex_target = bmin
+            self.bri_max_hex_target = bmax
         else:
             self.bri_min_strip_target = bmin
             self.bri_max_strip_target = bmax
@@ -21366,7 +21485,7 @@ class SceneEngine:
         # owns _drift_thread).
         start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb,
                  self.white_warmth, self.bri_min_dmx, self.bri_max_dmx,
-                 self.bri_min_head, self.bri_max_head)
+                 self.bri_min_head, self.bri_max_head, self.bri_min_hex, self.bri_max_hex)
         t0 = time.monotonic()
         while not self._bri_stop.is_set() and self._bri_gen == gen:
             frac = (time.monotonic() - t0) / self.BRI_EASE_S
@@ -21381,6 +21500,8 @@ class SceneEngine:
             self.bri_max_dmx   = start[6] + (self.bri_max_dmx_target   - start[6]) * frac
             self.bri_min_head  = start[7] + (self.bri_min_head_target  - start[7]) * frac
             self.bri_max_head  = start[8] + (self.bri_max_head_target  - start[8]) * frac
+            self.bri_min_hex   = start[9] + (self.bri_min_hex_target   - start[9]) * frac
+            self.bri_max_hex   = start[10] + (self.bri_max_hex_target  - start[10]) * frac
             if self._live_color_is_white:
                 self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
@@ -21390,6 +21511,7 @@ class SceneEngine:
             self.bri_min_bulb, self.bri_max_bulb = self.bri_min_bulb_target, self.bri_max_bulb_target
             self.bri_min_dmx, self.bri_max_dmx = self.bri_min_dmx_target, self.bri_max_dmx_target
             self.bri_min_head, self.bri_max_head = self.bri_min_head_target, self.bri_max_head_target
+            self.bri_min_hex, self.bri_max_hex = self.bri_min_hex_target, self.bri_max_hex_target
             self.white_warmth = self.white_warmth_target
             if self._live_color_is_white:
                 self.staged_color = self.live_color = self._warm_white()
@@ -21725,6 +21847,7 @@ class SceneEngine:
             self._last_frame_t = time.monotonic()
             dmx_idx = {i for i, ip in enumerate(self.light_map) if is_dmx(ip)}
             head_idx = {i for i in dmx_idx if dmx_output().is_head(dmx_start(self.light_map[i]))}
+            hex_idx = {i for i in dmx_idx if dmx_output().is_hex(dmx_start(self.light_map[i]))}
             if held_or_fading or self._strip_indices or dmx_idx:
                 # A held bulb needs the full-bright boost and a strip needs a whole-device fill;
                 # set_all can't override per index, so fan out by index whenever either is present
@@ -21737,6 +21860,8 @@ class SceneEngine:
                     dr, dg, db, don, _ = self._bri_apply(r, g, b, on, strip="dmx")
                 if head_idx:
                     hr, hg, hb, hon, _ = self._bri_apply(r, g, b, on, strip="head")
+                if hex_idx:
+                    xr, xg, xb, xon, _ = self._bri_apply(r, g, b, on, strip="hex")
                 for i, ip in enumerate(self.light_map):
                     if ip is None:
                         continue
@@ -21748,6 +21873,8 @@ class SceneEngine:
                         cr, cg, cb, con = sr, sg, sb, son
                     elif i in head_idx:
                         cr, cg, cb, con = hr, hg, hb, hon
+                    elif i in hex_idx:
+                        cr, cg, cb, con = xr, xg, xb, xon
                     elif i in dmx_idx:
                         cr, cg, cb, con = dr, dg, db, don
                     else:
@@ -28593,6 +28720,15 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                 s.get("dmx") or {}, amki=dict(
                                     (s.get("dmx") or {}).get("amki") or {}, on=True))
                             ).amki_start,
+                            "dmx_hex_on": dmx_output().hex_on,
+                            "dmx_hex_count": dmx_output().hex_count,
+                            "dmx_hex_max": DmxOutput.HEX_MAX,
+                            "dmx_hex_uv": dmx_output().hex_uv_on,
+                            "dmx_hex_addresses": DmxOutput(dict(
+                                s.get("dmx") or {}, hex=dict(
+                                    (s.get("dmx") or {}).get("hex") or {}, on=True,
+                                    count=DmxOutput.HEX_MAX))
+                            ).hex_starts,
                             "strip_auto_rearm": engine.strip_auto_rearm,
                             "dmx_max": dmx_output().max_count(),
                             # So the panel can say what to set each fixture's address to.
@@ -28902,6 +29038,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_max_dmx": engine.bri_max_dmx_target,
                     "bri_min_head": engine.bri_min_head_target,
                     "bri_max_head": engine.bri_max_head_target,
+                    "bri_min_hex": engine.bri_min_hex_target,
+                    "bri_max_hex": engine.bri_max_hex_target,
+                    "hex_count": (len(dmx_output().hex_starts) if dmx_output().enabled else 0),
                     # the UI hides the DMX rail at 0 (switched off in Devices reads as 0), and
                     # the heads' rail while `heads` is 0
                     "dmx_count": (dmx_output().count if dmx_output().enabled else 0),
@@ -29062,6 +29201,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # ...and the DMX Background (the AMKI laser), listed on its own
                         "found_amki": (1 if dmx_output().enabled and dmx_output().amki_start
                                        else 0),
+                        "found_hex": (len(dmx_output().hex_starts)
+                                      if dmx_output().enabled else 0),
                         # Cells the found devices need (per-segment strips count each segment).
                         # The grid panel's minimum/default/auto-disable math runs on THIS.
                         "cells_needed": engine._mapping_cells_needed(),
@@ -29480,7 +29621,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if ("dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body
                         or "dmx_amki_on" in body
                         or "dmx_amki_lasers" in body or "dmx_amki_leds" in body
-                        or "dmx_amki_uv" in body or "dmx_amki_count" in body):
+                        or "dmx_amki_uv" in body or "dmx_amki_count" in body
+                        or "dmx_hex_on" in body or "dmx_hex_count" in body
+                        or "dmx_hex_uv" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -29504,6 +29647,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             if "dmx_amki_" + key in body:
                                 d["amki"] = dict(d.get("amki") or {},
                                                  **{key: bool(body["dmx_amki_" + key])})
+                        # The Hex Pars' row (2026-11-02): on, qty, Blacklight
+                        for key in ("on", "uv"):
+                            if "dmx_hex_" + key in body:
+                                d["hex"] = dict(d.get("hex") or {},
+                                                **{key: bool(body["dmx_hex_" + key])})
+                        if "dmx_hex_count" in body:
+                            try:
+                                n = max(0, min(DmxOutput.HEX_MAX, int(body["dmx_hex_count"])))
+                            except (TypeError, ValueError):
+                                n = None
+                            if n is not None:
+                                d["hex"] = dict(d.get("hex") or {}, count=n)
                         data["dmx"] = d
                     mutate_settings(_merge_dmx_types)
                     if not engine._sim_devices and "dmx_count" not in body:
@@ -29617,14 +29772,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # kind picks which slider this call is for — split strip/bulb 2026-09 (was one
                 # shared window); defaults to strip for any older client that omits it.
                 bmin = float(body["min"]); bmax = float(body["max"])
-                kind = body.get("kind") if body.get("kind") in ("bulb", "dmx", "head") else "strip"
+                kind = (body.get("kind") if body.get("kind") in ("bulb", "dmx", "head", "hex")
+                        else "strip")
                 if bmin > 1.0 or bmax > 1.0:
                     bmin /= 100.0; bmax /= 100.0
                 engine.set_brightness(bmin, bmax, kind)
                 save_brightness(engine.bri_min_strip_target, engine.bri_max_strip_target,
                                  engine.bri_min_bulb_target, engine.bri_max_bulb_target,
                                  engine.bri_min_dmx_target, engine.bri_max_dmx_target,
-                                 engine.bri_min_head_target, engine.bri_max_head_target)
+                                 engine.bri_min_head_target, engine.bri_max_head_target,
+                                 engine.bri_min_hex_target, engine.bri_max_hex_target)
                 self._json({"bri_min_strip": engine.bri_min_strip_target,
                             "bri_max_strip": engine.bri_max_strip_target,
                             "bri_min_bulb": engine.bri_min_bulb_target,
@@ -29632,7 +29789,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "bri_min_dmx": engine.bri_min_dmx_target,
                             "bri_max_dmx": engine.bri_max_dmx_target,
                             "bri_min_head": engine.bri_min_head_target,
-                            "bri_max_head": engine.bri_max_head_target})
+                            "bri_max_head": engine.bri_max_head_target,
+                            "bri_min_hex": engine.bri_min_hex_target,
+                            "bri_max_hex": engine.bri_max_hex_target})
             elif self.path == "/front_white":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -30467,6 +30626,13 @@ def main():
                 bmax_h = min(1.0, bmin_h + 0.20)
             engine.bri_min_head = engine.bri_min_head_target = bmin_h
             engine.bri_max_head = engine.bri_max_head_target = bmax_h
+        if "bri_min_hex" in settings or "bri_max_hex" in settings:
+            bmin_x = max(0.0, min(1.0, float(settings.get("bri_min_hex", 0.0))))
+            bmax_x = max(0.0, min(1.0, float(settings.get("bri_max_hex", 1.0))))
+            if bmax_x - bmin_x < 0.20:
+                bmax_x = min(1.0, bmin_x + 0.20)
+            engine.bri_min_hex = engine.bri_min_hex_target = bmin_x
+            engine.bri_max_hex = engine.bri_max_hex_target = bmax_x
         _warmth = load_white_warmth(settings)
         if _warmth is not None:
             engine.white_warmth = engine.white_warmth_target = _warmth

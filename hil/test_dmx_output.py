@@ -165,7 +165,8 @@ def main():
         dmx = sl.dmx_output()
         heads = [a for a in eng.light_map if sl.is_dmx(a) and dmx.is_head(sl.dmx_start(a))]
         check("two heads at 10 and 30", heads == ["dmx:10", "dmx:30"], eng.light_map)
-        check("pars fill 100 up to the end of the universe", dmx.max_count() == 41,
+        # 16 since 2026-11-02: the Hex Pars own 260 up ("save room for at least 12-16 PARs")
+        check("pars fill 100 up to the Hex Pars at 260", dmx.max_count() == 16,
               dmx.max_count())
         h = list(dmx.buf[9:22])
         check("parked: home pan/tilt, dimmer full, strobe/ring/laser off",

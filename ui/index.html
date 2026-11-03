@@ -2739,6 +2739,16 @@
         <input type="range" id="bri-head-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
+    <!-- The Hex Pars: their own window (2026-11-02). Hidden while none are set up. -->
+    <div class="brightness-row hidden" id="bri-hex-row">
+      <span class="drift-label">DMX<br>hex<br>bright</span>
+      <div class="range-rail" id="bri-hex-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-hex-fill"></div>
+        <input type="range" id="bri-hex-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
+        <input type="range" id="bri-hex-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
     <!-- One warmth knob: left = fully warm (~2700K), right = fully bright/cool. Drives the
          palette's white swatch, the bulb hold-to-highlight color and the mapping identify
          flash, all live — it replaces what used to be two separate fixed white swatches. -->
@@ -2859,6 +2869,25 @@
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-amki-hint" class="device-dmx-hint hidden"></div>
+      <!-- The borrowed ADJ Mega Hex Pars (2026-11-02): pars with six LEDs, set to 8-channel mode
+           at 260, 270, ... Own brightness slider in Admin; blacklight in the Dark scenes. -->
+      <div class="device-item">
+        <label class="device-check" title="Switch the DMX Hex Par lights on/off. Off: dark, and Map skips them.">
+          <input id="dmx-hex-on" type="checkbox" checked onchange="applyDmxHex('on', this)">
+          <span class="device-sku">DMX Hex Par</span>
+        </label>
+        <label class="device-check" title="Allow the Hex Pars' blacklight (UV). On: in the Dark scenes only. Off: never.">
+          <input id="dmx-hex-uv" type="checkbox" checked onchange="applyDmxHex('uv', this)">
+          <span class="device-sku">Blacklight</span>
+        </label>
+        <span style="flex:1"></span>
+        <span class="device-ips">qty</span>
+        <span class="device-seg">
+          <input id="dmx-hex-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="8"
+                 onchange="applyDmxHexCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+        <span class="device-net">Wired</span>
+      </div>
+      <div id="dmx-hex-hint" class="device-dmx-hint hidden"></div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
         <!-- One button (2026-10-25: "Cancel and Save seems to do the same thing"): every box
@@ -4533,6 +4562,15 @@
       briHead.max.value = Math.round(data.bri_max_head * 100);
       briHead.updateFill();
     }
+    if (data.hex_count !== undefined) {
+      document.getElementById('bri-hex-row').classList.toggle('hidden', !(data.hex_count > 0));
+    }
+    if (data.bri_min_hex !== undefined && data.bri_max_hex !== undefined
+        && !briHex.state.isDragging && Date.now() - briHex.state.commandedAt > 500) {
+      briHex.min.value = Math.round(data.bri_min_hex * 100);
+      briHex.max.value = Math.round(data.bri_max_hex * 100);
+      briHex.updateFill();
+    }
     if (data.white_warmth !== undefined && !warmth.state.isDragging
         && Date.now() - warmth.state.commandedAt > 500) {
       const next = Math.round(data.white_warmth * 100);
@@ -5025,6 +5063,7 @@
   const briBulb  = makeBrightnessControl('bulb',  'bri-bulb-min',  'bri-bulb-max',  'bri-bulb-fill');
   const briDmx   = makeBrightnessControl('dmx',   'bri-dmx-min',   'bri-dmx-max',   'bri-dmx-fill');
   const briHead  = makeBrightnessControl('head',  'bri-head-min',  'bri-head-max',  'bri-head-fill');
+  const briHex   = makeBrightnessControl('hex',   'bri-hex-min',   'bri-hex-max',   'bri-hex-fill');
 
   // ── Beat pulse ───────────────────────────────────────────────────────
   let phaseOrigin = Date.now() / 1000;
@@ -5703,7 +5742,7 @@
         // The wired lights on their own line (2026-10-18): Fixed, Swivel and Background
         // together ("put DMX background on the same kind of text line as the other two").
         // .mapping-progress is white-space: pre-line.
-        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0) : '');
+        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0) : '');
       document.getElementById('mapping-rescan-btn').classList.add('hidden');
       document.getElementById('mapping-scan-done-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
@@ -5742,7 +5781,7 @@
       document.getElementById('mapping-progress').textContent =
         `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`
         + ((mapping.found_dmx || 0) > 0
-            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0, mapping.found_amki || 0)})`
+            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0)})`
             : '')
         + (cellsNeeded > mapping.found_count ? ` (${cellsNeeded} cells incl. strip segments)` : '')
         + ((mapping.lan_off || 0) > 0
@@ -6146,6 +6185,14 @@
       syncAllLasers();
       amkiStart = setResp.dmx_amki_start || 85;
       showAmkiAddr(!!setResp.dmx_amki_on);
+      const hexIn = document.getElementById('dmx-hex-count');
+      hexIn.max = setResp.dmx_hex_max || 8;
+      hexIn.value = setResp.dmx_hex_count || 0;
+      document.getElementById('dmx-hex-on').checked = setResp.dmx_hex_on !== false;
+      hexIn.disabled = setResp.dmx_hex_on === false;
+      document.getElementById('dmx-hex-uv').checked = setResp.dmx_hex_uv !== false;
+      hexAddrs = setResp.dmx_hex_addresses || [];
+      showHexAddrs();
       headAddrs = setResp.dmx_head_addresses || [];
       showHeadAddrs(setResp.dmx_heads || 0);
       const whitelist = setResp.sku_whitelist || [];
@@ -6273,12 +6320,13 @@
   // Map's "found" line: the wired count, naming the moving heads apart from the pars.
   // amki: the DMX Background (the AMKI laser) is counted in `total` but named on its own,
   // never as a Fixed light (2026-10-18).
-  function dmxFoundText(total, heads, amki) {
-    const pars = Math.max(0, total - heads - (amki || 0));
+  function dmxFoundText(total, heads, amki, hex) {
+    const pars = Math.max(0, total - heads - (amki || 0) - (hex || 0));
     const parts = [];
     if (pars) parts.push(`${pars} DMX Fixed`);
     if (heads) parts.push(`${heads} DMX Swivel`);
     if (amki) parts.push(`${amki} DMX Background`);
+    if (hex) parts.push(`${hex} DMX Hex Par`);
     return parts.join(' + ');
   }
 
@@ -6392,6 +6440,54 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dmx_amki_count: n }),
+      });
+      input.classList.add('saved');
+      setTimeout(() => input.classList.remove('saved'), 600);
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  // The Hex Pars' row (2026-11-02): on/off, Blacklight, qty.
+  let hexAddrs = [];
+  function showHexAddrs() {
+    const el = document.getElementById('dmx-hex-hint');
+    const n = parseInt(document.getElementById('dmx-hex-count').value, 10) || 0;
+    const on = document.getElementById('dmx-hex-on').checked;
+    const list = on ? hexAddrs.slice(0, n) : [];
+    el.classList.toggle('hidden', !list.length);
+    el.textContent = list.length
+      ? 'Set each to 8-channel mode (Ch08). Addresses ' + list.map(dmxA).join(', ') + ', then Remap'
+      : '';
+  }
+
+  async function applyDmxHex(part, box) {
+    const body = { dmx_enabled: true };
+    body['dmx_hex_' + part] = box.checked;
+    if (part === 'on') {
+      const inp = document.getElementById('dmx-hex-count');
+      inp.disabled = !box.checked;
+      if (box.checked && !(parseInt(inp.value, 10) > 0)) { inp.value = 4; body.dmx_hex_count = 4; }
+      showHexAddrs();
+    }
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  async function applyDmxHexCount(input) {
+    let n = parseInt(input.value, 10);
+    if (!Number.isFinite(n)) n = 0;
+    n = Math.max(0, Math.min(parseInt(input.max, 10) || 8, n));
+    input.value = n;
+    showHexAddrs();
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_hex_count: n }),
       });
       input.classList.add('saved');
       setTimeout(() => input.classList.remove('saved'), 600);
