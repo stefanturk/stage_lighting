@@ -5074,6 +5074,34 @@ class DmxOutput:
     # How much green an amber LED shows next to its red (amber ~ 255, 191, 0). A GUESS from the
     # usual 590nm amber; the split in set_rgb only decides how much of an orange is amber.
     HEX_AMBER_G = 0.75
+    # The Chauvet Scorpion Dual RGB ILS (borrowed, 2026-11-02), settings "dmx" -> "scorp": a
+    # strong aerial laser, its own thing apart from the swivel/Background lasers (HeadMotion
+    # _tick_scorp plays it by scene "feel"). 10 channels, from the Chauvet manual Rev. 3, NOT yet
+    # checked on a real unit:
+    #   1 mode (0-17 = DMX manual)  2 pattern (32 shapes, 8 values each: SCORP_PAT_DMX)
+    #   3 colour (0-14 = OFF -- and every other channel is dead until it's >= 15; SCORP_COLOUR)
+    #   4 strobe (0-4 none, 5-255 slow -> fast, while ch3 is 15-126)  5 zoom (0-127 manual
+    #   100% -> 5% size; 128-169 / 170-209 / 210-255 auto shrink / grow / both, slow -> fast)
+    #   6 pan  7 tilt (0-127 manual, about +-15 deg; 128-191 auto sweep slow -> fast, 192-255
+    #   reverse fast -> slow)  8-10 X/Y/Z rolling (same split; manual is 0-359 deg)
+    # No dimmer: a laser is on in one of 7 colours or off. Addresses 400, 410 (user, 2026-11-02:
+    # "scorpions could be off by 10"), far above the pars. Not on Map: it follows the scene's
+    # colour by vote, not a pixel. Tilt is only ever manual, inside tilt_home +- tilt_span, so an
+    # auto sweep can't bring the beams down onto the crowd ("Above heads", 2026-11-02); set
+    # tilt_home by eye once it's mounted.
+    SCORP_DEFAULTS = {"count": 0, "start": 400, "spacing": 10, "on": True, "lasers": True,
+                      "tilt_home": 64, "tilt_span": 12}
+    SCORP_MAX = 4
+    SCORP_FOOTPRINT = 10
+    SCORP_CH = {"mode": 1, "pattern": 2, "colour": 3, "strobe": 4, "zoom": 5, "pan": 6,
+                "tilt": 7, "xroll": 8, "yroll": 9, "zroll": 10}
+    SCORP_COLOUR = {"multi": 22, "red": 38, "green": 54, "blue": 70, "yellow": 86,
+                    "magenta": 102, "cyan": 118}
+
+    @staticmethod
+    def SCORP_PAT_DMX(n):
+        """Ch2 value for the manual's pattern number n (1..32), mid-band."""
+        return (max(1, min(32, int(n))) - 1) * 8 + 4
 
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
@@ -5155,6 +5183,17 @@ class DmxOutput:
         self._hex_set = frozenset(self.hex_starts)
         self.hex_uv_on = bool(x["uv"])
         self.hex_uv = 0             # 0..255 the Hex Pars' UV now (HeadMotion._tick_hex)
+        sc = dict(self.SCORP_DEFAULTS)
+        sc.update(c.get("scorp") or {})
+        ss, ssp = max(1, int(sc["start"])), max(self.SCORP_FOOTPRINT, int(sc["spacing"]))
+        self.scorp_on = bool(sc["on"])
+        self.scorp_count = max(0, min(self.SCORP_MAX, int(sc["count"])))
+        self.scorp_starts = ([ss + k * ssp for k in range(self.scorp_count)
+                              if ss + k * ssp + self.SCORP_FOOTPRINT - 1 <= 512]
+                             if self.scorp_on else [])
+        self.scorp_lasers_on = bool(sc["lasers"])
+        self.scorp_tilt_home = max(0, min(127, int(sc["tilt_home"])))
+        self.scorp_tilt_span = max(0, min(63, int(sc["tilt_span"])))
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
@@ -5227,6 +5266,9 @@ class DmxOutput:
                     self._off[s - 1 + off - 1] = max(0, min(255, int(h["home_" + key])))
         self._off = bytes(self._off)
         self.prime_heads()
+        for st in self.scorp_starts:    # dark (colour 0), DMX mode, aimed at home
+            self.buf[st - 1 + self.SCORP_CH["tilt"] - 1] = self.scorp_tilt_home
+            self.buf[st - 1 + self.SCORP_CH["pan"] - 1] = 64
 
     def addresses(self):
         """The light_map addresses of the configured fixtures: the pars at dmx:110, dmx:120, ...
@@ -5242,12 +5284,34 @@ class DmxOutput:
     def extras_owned(self):
         """0-based universe slots the AMKI and the Hex Pars own (empty when they're off)."""
         out = {s - 1 + j for s in self.hex_starts for j in range(self.HEX_FOOTPRINT)}
+        out |= {s - 1 + j for s in self.scorp_starts for j in range(self.SCORP_FOOTPRINT)}
         if self.amki_start:
             out |= set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
         return out
 
     def is_hex(self, start):
         return start in self._hex_set
+
+    def set_scorp(self, start, **vals):
+        """Raw 0..255 values on one Scorpion's named channels (SCORP_CH). Mode is held at DMX
+        manual; the colour (= the laser itself) is held 0 while its Devices Lasers box is off."""
+        if start not in self.scorp_starts:
+            return
+        base = start - 1
+        with self._lock:
+            self.buf[base + self.SCORP_CH["mode"] - 1] = 0
+            for key, val in vals.items():
+                if key == "colour" and not self.scorp_lasers_on:
+                    val = 0
+                if key == "tilt":       # never outside the aim window, whoever asks
+                    val = max(self.scorp_tilt_home - self.scorp_tilt_span,
+                              min(self.scorp_tilt_home + self.scorp_tilt_span, int(val)))
+                i = base + self.SCORP_CH[key] - 1
+                v = max(0, min(255, int(val)))
+                if self.buf[i] != v:
+                    self.buf[i] = v
+                    self._dirty = True
+        self._ensure_thread()
 
     def set_hex_uv(self, level):
         """Every Hex Par's UV, 0..255 (held 0 while its Blacklight box is off)."""
@@ -5410,7 +5474,7 @@ class DmxOutput:
 
         Starts the sender if nothing has yet: with no par on the map nobody calls set_rgb, and a
         tile can't say "cable unplugged" about a cable nobody has tried to open."""
-        if not self.count and not self.head_starts and not self.hex_starts:
+        if not self.count and not self.head_starts and not self.hex_starts and not self.scorp_starts:
             return None
         if self.enabled:
             self._ensure_thread()
@@ -5427,7 +5491,7 @@ class DmxOutput:
             state = "starting"
         return {"state": state, "backend": self.backend,
                 "count": (self.count + len(self.head_starts) + (1 if self.amki_start else 0)
-                          + len(self.hex_starts)),
+                          + len(self.hex_starts) + len(self.scorp_starts)),
                 "hz": round(self.rate, 1), "err": self._err,
                 "down_s": round(now - self._down_since, 1) if self._down_since else 0.0}
 
@@ -5649,6 +5713,8 @@ class DmxOutput:
         for st in self.hex_starts:
             for off in range(1, 7):     # the five colours and the UV
                 f[st - 1 + off - 1] = 0
+        for st in self.scorp_starts:    # a Scorpion has no dimmer: its colour 0 is laser off
+            f[st - 1 + self.SCORP_CH["colour"] - 1] = 0
         return bytes(f)
 
     def _serial_port(self):
@@ -5896,6 +5962,10 @@ def dmx_configure(cfg):
                 new.buf[new.amki_start - 1 + new.AMKI_CH[key] - 1] = 0
             for off in (new.AMKI_CH["rgb"] if not new.amki_leds_on else ()):
                 new.buf[new.amki_start - 1 + off - 1] = 0
+    if not new.scorp_lasers_on:
+        with new._lock:
+            for st in new.scorp_starts:
+                new.buf[st - 1 + new.SCORP_CH["colour"] - 1] = 0
     _DMX[0] = new
     return _DMX[0]
 
@@ -6385,6 +6455,9 @@ class HeadMotion:
         self._amki_ph = 0.0          # cycles of its red/red/green breathing (see _tick_amki)
         self._amki_scene = None      # the scene its motor breathing started with...
         self._amki_t0 = 0.0          # ...and when (monotonic)
+        self._scorp_col = "multi"    # the Scorpions' colour now (SCORP_COLOUR key)...
+        self._scorp_want = ("multi", 0.0)    # ...the vote's pick and since when (monotonic)
+        self._scorp_vote_t = 0.0     # monotonic time of the last vote
         self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
         self._recolor = {}           # head start -> (last scene colour, monotonic time it flipped)
         self._laser_t = {}           # head start -> monotonic time its laser last came on
@@ -6901,6 +6974,188 @@ class HeadMotion:
         if uv != dmx.hex_uv:
             dmx.set_hex_uv(uv)
 
+    # ── The Scorpions (borrowed aerial lasers, 2026-11-02) ──────────────────────────────────
+    # Their own thing: on or off apart from the swivel/Background lasers, which keep Sparkle and
+    # the dark looks; these are for the colourful, steady, active scenes. The user grouped the
+    # scenes by FEEL, not by row (interview 2026-11-02: "Come up with new categories that are not
+    # so tier focused ... I dont want it on Disco cuz its too colorful, I do want it on ocean cuz
+    # its wavelike ... want it on Radar but maybe toned down ... on Strobe and I want them to
+    # strobe too ... one on at a time for lightsabers ... Ghosts ... very gentle ... stringest on
+    # the hold or crazy ones"). A scene not listed has them off. Move a scene between feels by
+    # editing one word here.
+    SCORP_FEEL = {
+        "everywhereallatonce": "blast", "siren": "blast", "fireworks": "blast",
+        "strobe": "strobe",
+        "lightsabers": "duel",
+        "ocean": "wave", "layers": "wave", "mirror": "wave", "aurora": "wave",
+        "radar": "pulse", "rainbow": "pulse", "heartbeat": "pulse",
+        "ghosts": "whisper", "subdivide": "whisper", "sparkle": "whisper",
+    }
+    # Each feel, built from the laser's own moves (user: "Built-ins, speed by knob"). Values:
+    #   units    "both" | "one" (the first only) | "turns" (one at a time, turn_beats each) |
+    #            "gaps" (one at a time, on_beats lit then off_beats dark)
+    #   zoom     an int = manual size (0 = full, 127 = smallest), or ("auto", v) = the built-in
+    #            shrink-and-grow at speed v (0..1)
+    #   pan, xroll, yroll, zroll   ("auto", v) the built-in sweep/roll at speed v, the second
+    #            unit the other way; ("sway", amp, beats) / ("swing", amp, beats) our slow sine
+    #            on the manual range; an int = a fixed manual value
+    #   tilt     "sway" = our slow sine inside the aim window, else held at home
+    #   strobe   v (0..1) the built-in strobe speed
+    # Every speed v is scaled by the scene's speed knob (SCORP_SPEED).
+    SCORP_RECIPES = {
+        "blast":   dict(units="both", zoom=("auto", 0.75), pan=("auto", 0.5),
+                        xroll=("auto", 0.3), zroll=("auto", 0.8)),
+        "strobe":  dict(units="both", zoom=30, strobe=0.55, zroll=("auto", 0.4)),
+        "duel":    dict(units="turns", turn_beats=4, zoom=0, pan=("sway", 30, 8),
+                        zroll=("swing", 30, 8)),
+        "wave":    dict(units="both", zoom=40, pan=("sway", 40, 16), tilt="sway",
+                        yroll=("auto", 0.2)),
+        "pulse":   dict(units="both", zoom=("auto", 0.35), zroll=("auto", 0.25)),
+        "whisper": dict(units="gaps", on_beats=8, off_beats=8, zoom=100,
+                        zroll=("auto", 0.1)),
+    }
+    # One scene's tweaks on top of its feel.
+    SCORP_SCENE = {
+        "radar": dict(units="one", zoom=("auto", 0.15)),          # "toned down"
+        "ghosts": dict(on_beats=4, off_beats=16),                  # "very gentle"
+        "fireworks": dict(burst=True),     # a zoom burst with each blast (see _tick_scorp)
+    }
+    # The manual's pattern numbers (1..32, chart on page 12), picked per scene from its shape.
+    SCORP_PATTERN = {
+        "everywhereallatonce": 8,  # star
+        "siren": 10,               # bow tie
+        "fireworks": 26,           # four diagonal strokes: a burst
+        "strobe": 7,               # cross
+        "lightsabers": 20,         # one straight line
+        "ocean": 16, "layers": 23, "mirror": 20, "aurora": 31,   # zigzag, two lines, line, arc
+        "radar": 24, "rainbow": 1, "heartbeat": 6,   # crosshair, circle, nested squares
+        "ghosts": 29, "subdivide": 28, "sparkle": 32,   # small circle, 4 squares, "Laser Sky"
+    }
+    SCORP_SPEED = (0.45, 0.7, 1.0, 1.35)    # Slow, Med, Fast, Ultra
+    # The colour vote: every lit light votes for the nearest of the six laser colours, by how
+    # bright and how saturated it is. A clear winner (SCORP_VOTE_WIN of the vote) is the colour;
+    # a split vote (Rainbow) is the laser's own multi-colour. A new pick must last
+    # SCORP_COLOUR_HOLD_S before the lasers change, so a passing frame can't flicker them.
+    SCORP_HUES = (("red", 0.0), ("yellow", 1 / 6), ("green", 1 / 3), ("cyan", 0.5),
+                  ("blue", 2 / 3), ("magenta", 5 / 6))
+    SCORP_VOTE_WIN = 0.45
+    SCORP_COLOUR_HOLD_S = 0.6
+    SCORP_VOTE_EVERY_S = 0.2
+
+    def _scorp_vote(self):
+        """The SCORP_COLOUR key the scene's lit lights vote for right now."""
+        try:
+            lights = list(self.engine.virtual._lights)
+        except AttributeError:
+            return self._scorp_col
+        votes = {}
+        total = 0.0
+        for d in lights:
+            if not d or not d.get("on"):
+                continue
+            h, sat, v = colorsys.rgb_to_hsv(d["r"] / 255.0, d["g"] / 255.0, d["b"] / 255.0)
+            w = sat * v
+            if w <= 0.05:
+                continue
+            key = min(self.SCORP_HUES, key=lambda kh: min(abs(h - kh[1]), 1.0 - abs(h - kh[1])))[0]
+            votes[key] = votes.get(key, 0.0) + w
+            total += w
+        if total <= 0.0:
+            return self._scorp_col      # all white or dark: keep what's showing
+        key, w = max(votes.items(), key=lambda kv: kv[1])
+        return key if w >= self.SCORP_VOTE_WIN * total else "multi"
+
+    def _scorp_colour(self, now):
+        if now - self._scorp_vote_t >= self.SCORP_VOTE_EVERY_S:
+            self._scorp_vote_t = now
+            pick = self._scorp_vote()
+            if pick != self._scorp_want[0]:
+                self._scorp_want = (pick, now)
+            if pick != self._scorp_col and now - self._scorp_want[1] >= self.SCORP_COLOUR_HOLD_S:
+                self._scorp_col = pick
+        return DmxOutput.SCORP_COLOUR[self._scorp_col]
+
+    @staticmethod
+    def _scorp_auto(v, side):
+        """A built-in sweep/roll at speed v (0..1): 128-191 slow -> fast, or for the other unit
+        (side -1) the reverse band, 192-255 fast -> slow."""
+        v = max(0.0, min(1.0, v))
+        return 128 + int(round(63 * v)) if side > 0 else 255 - int(round(63 * v))
+
+    def _tick_scorp(self, dmx, now):
+        eng = self.engine
+        name = getattr(eng, "current", None) or "off"
+        feel = self.SCORP_FEEL.get(name)
+        held = self.laser_held          # the board's LASER button: every laser, these too
+        if held and feel is None:
+            feel = "blast"
+        starts = dmx.scorp_starts
+        if feel is None or not dmx.scorp_lasers_on:
+            for st in starts:
+                dmx.set_scorp(st, colour=0)
+            return
+        rec = dict(self.SCORP_RECIPES[feel])
+        rec.update(self.SCORP_SCENE.get(name, {}))
+        speed = max(0, min(3, int(getattr(eng, "scene_speeds", {}).get(name, 1))))
+        mul = self.SCORP_SPEED[speed]
+        beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
+        colour = self._scorp_colour(now)
+        n = len(starts)
+        units = rec["units"] if not held else "both"
+        if units == "one":
+            lit = {0}
+        elif units == "turns":
+            lit = {eng._beat_index(beat_s * rec["turn_beats"]) % n}
+        elif units == "gaps":
+            on_b, off_b = rec["on_beats"], rec["off_beats"]
+            k = eng._beat_index(beat_s)
+            cyc = on_b + off_b
+            lit = {(k // cyc) % n} if k % cyc < on_b else set()
+        else:
+            lit = set(range(n))
+        t = time.monotonic()
+
+        def manual(spec, side):         # ("sway"|"swing", amp, beats): our slow sine
+            amp, beats = spec[1], spec[2]
+            ph = math.sin(2.0 * math.pi * t / (beat_s * beats / mul))
+            return 64 + side * amp * ph
+
+        burst_on = True
+        burst_zoom = None
+        if rec.get("burst"):
+            # Fireworks: the beams start tiny with each blast and burst out to full size, then
+            # go dark before the next -- riding the scene's own blast clock (_fw_phase).
+            ph = getattr(eng, "_fw_phase", None)
+            if ph is not None and name == "fireworks":
+                burst_zoom = int(round(127 * max(0.0, 1.0 - ph / 0.15)))
+                burst_on = ph < 0.6
+        for k, st in enumerate(starts):
+            side = 1 if k % 2 == 0 else -1
+            on = k in lit and burst_on
+            vals = {"colour": colour if on else 0,
+                    "pattern": DmxOutput.SCORP_PAT_DMX(self.SCORP_PATTERN.get(name, 1))}
+            z = rec.get("zoom", 0)
+            if burst_zoom is not None:
+                vals["zoom"] = burst_zoom
+            elif isinstance(z, tuple):
+                vals["zoom"] = 210 + int(round(45 * max(0.0, min(1.0, z[1] * mul))))
+            else:
+                vals["zoom"] = int(z)
+            for key in ("pan", "xroll", "yroll", "zroll"):
+                spec = rec.get(key, 0)
+                if isinstance(spec, tuple) and spec[0] == "auto":
+                    vals[key] = self._scorp_auto(spec[1] * mul, side)
+                elif isinstance(spec, tuple):
+                    vals[key] = int(round(manual(spec, side)))
+                else:
+                    vals[key] = int(spec)
+            home, span = dmx.scorp_tilt_home, dmx.scorp_tilt_span
+            vals["tilt"] = (home + span * math.sin(2.0 * math.pi * t / (beat_s * 16 / mul))
+                            if rec.get("tilt") == "sway" else home)
+            vals["strobe"] = (5 + int(round(250 * max(0.0, min(1.0, rec["strobe"] * mul))))
+                              if rec.get("strobe") else 0)
+            dmx.set_scorp(st, **vals)
+
     def _turn(self, name):
         """(laser on, light on) right now for a TURNS scene, or None for any other scene. The
         step is the scene's TURN_STEP_BEATS (its own flash clock), else the laser patterns' own
@@ -6967,11 +7222,12 @@ class HeadMotion:
             heads = bool(dmx is not None and dmx.head_starts and dmx.enabled and dmx.heads_on)
             amki = bool(dmx is not None and dmx.amki_start and dmx.enabled)
             hexes = bool(dmx is not None and dmx.hex_starts and dmx.enabled)
+            scorps = bool(dmx is not None and dmx.scorp_starts and dmx.enabled)
             if not heads:
                 self.pos = {}
                 self.laser_on = False
                 self.laser_starts = set()
-            if not heads and not amki and not hexes:
+            if not heads and not amki and not hexes and not scorps:
                 time.sleep(1.0)
                 last = time.monotonic()
                 continue
@@ -6986,6 +7242,8 @@ class HeadMotion:
                     self._tick_amki(dmx, now, dt)
                 if hexes:
                     self._tick_hex(dmx)
+                if scorps:
+                    self._tick_scorp(dmx, now)
             except Exception as e:      # noqa: BLE001 -- one bad tick must not stop the heads
                 if not self._warned:
                     self._warned = True
@@ -23748,6 +24006,7 @@ class SceneEngine:
                 phase = raw % 1.0
                 prev_t = now
                 wrapped = raw >= 1.0
+                self._fw_phase = phase                 # the Scorpions' burst rides this
                 if wrapped:                            # new blast → re-commit from center out
                     self._fw_blast_color = _next_blast_color()
                     for ri in range(len(rows)):
@@ -28729,6 +28988,15 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                     (s.get("dmx") or {}).get("hex") or {}, on=True,
                                     count=DmxOutput.HEX_MAX))
                             ).hex_starts,
+                            "dmx_scorp_on": dmx_output().scorp_on,
+                            "dmx_scorp_count": dmx_output().scorp_count,
+                            "dmx_scorp_max": DmxOutput.SCORP_MAX,
+                            "dmx_scorp_lasers": dmx_output().scorp_lasers_on,
+                            "dmx_scorp_addresses": DmxOutput(dict(
+                                s.get("dmx") or {}, scorp=dict(
+                                    (s.get("dmx") or {}).get("scorp") or {}, on=True,
+                                    count=DmxOutput.SCORP_MAX))
+                            ).scorp_starts,
                             "strip_auto_rearm": engine.strip_auto_rearm,
                             "dmx_max": dmx_output().max_count(),
                             # So the panel can say what to set each fixture's address to.
@@ -29623,7 +29891,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         or "dmx_amki_lasers" in body or "dmx_amki_leds" in body
                         or "dmx_amki_uv" in body or "dmx_amki_count" in body
                         or "dmx_hex_on" in body or "dmx_hex_count" in body
-                        or "dmx_hex_uv" in body):
+                        or "dmx_hex_uv" in body
+                        or "dmx_scorp_on" in body or "dmx_scorp_count" in body
+                        or "dmx_scorp_lasers" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -29659,6 +29929,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                 n = None
                             if n is not None:
                                 d["hex"] = dict(d.get("hex") or {}, count=n)
+                        # The Scorpions' row (2026-11-02): on, qty, Lasers
+                        for key in ("on", "lasers"):
+                            if "dmx_scorp_" + key in body:
+                                d["scorp"] = dict(d.get("scorp") or {},
+                                                  **{key: bool(body["dmx_scorp_" + key])})
+                        if "dmx_scorp_count" in body:
+                            try:
+                                n = max(0, min(DmxOutput.SCORP_MAX, int(body["dmx_scorp_count"])))
+                            except (TypeError, ValueError):
+                                n = None
+                            if n is not None:
+                                d["scorp"] = dict(d.get("scorp") or {}, count=n)
                         data["dmx"] = d
                     mutate_settings(_merge_dmx_types)
                     if not engine._sim_devices and "dmx_count" not in body:

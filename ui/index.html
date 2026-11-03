@@ -2802,7 +2802,7 @@
            lasers, in the devices window"): the Swivel and Background Lasers boxes together.
            Ticked only while both are on. -->
       <div class="device-item">
-        <label class="device-check" title="Switch every laser on/off at once: the DMX Swivel lasers and the DMX Background lasers.">
+        <label class="device-check" title="Switch every laser on/off at once: the DMX Swivel, DMX Background and DMX Scorpion lasers.">
           <input id="dmx-all-lasers" type="checkbox" checked onchange="applyAllLasers(this)">
           <span class="device-sku">All lasers</span>
         </label>
@@ -2888,6 +2888,26 @@
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-hex-hint" class="device-dmx-hint hidden"></div>
+      <!-- The borrowed Chauvet Scorpion aerial lasers (2026-11-02): their own thing, played by
+           scene "feel" (HeadMotion.SCORP_FEEL). Not on Map: they take the scene's colour by
+           vote. Their own Lasers box; All lasers and the LASER button include them. -->
+      <div class="device-item">
+        <label class="device-check" title="Switch the DMX Scorpion lasers on/off. Off: dark.">
+          <input id="dmx-scorp-on" type="checkbox" checked onchange="applyDmxScorp('on', this)">
+          <span class="device-sku">DMX Scorpion</span>
+        </label>
+        <label class="device-check" title="Allow the Scorpions' lasers. Off: they never come on, LASER button included.">
+          <input id="dmx-scorp-lasers" type="checkbox" checked onchange="applyDmxScorp('lasers', this); syncAllLasers()">
+          <span class="device-sku">Lasers</span>
+        </label>
+        <span style="flex:1"></span>
+        <span class="device-ips">qty</span>
+        <span class="device-seg">
+          <input id="dmx-scorp-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
+                 onchange="applyDmxScorpCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+        <span class="device-net">Wired</span>
+      </div>
+      <div id="dmx-scorp-hint" class="device-dmx-hint hidden"></div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions">
         <!-- One button (2026-10-25: "Cancel and Save seems to do the same thing"): every box
@@ -6193,6 +6213,15 @@
       document.getElementById('dmx-hex-uv').checked = setResp.dmx_hex_uv !== false;
       hexAddrs = setResp.dmx_hex_addresses || [];
       showHexAddrs();
+      const scIn = document.getElementById('dmx-scorp-count');
+      scIn.max = setResp.dmx_scorp_max || 4;
+      scIn.value = setResp.dmx_scorp_count || 0;
+      document.getElementById('dmx-scorp-on').checked = setResp.dmx_scorp_on !== false;
+      scIn.disabled = setResp.dmx_scorp_on === false;
+      document.getElementById('dmx-scorp-lasers').checked = setResp.dmx_scorp_lasers !== false;
+      syncAllLasers();
+      scorpAddrs = setResp.dmx_scorp_addresses || [];
+      showScorpAddrs();
       headAddrs = setResp.dmx_head_addresses || [];
       showHeadAddrs(setResp.dmx_heads || 0);
       const whitelist = setResp.sku_whitelist || [];
@@ -6385,17 +6414,20 @@
   function syncAllLasers() {
     document.getElementById('dmx-all-lasers').checked =
       document.getElementById('dmx-lasers-on').checked
-      && document.getElementById('dmx-amki-lasers').checked;
+      && document.getElementById('dmx-amki-lasers').checked
+      && document.getElementById('dmx-scorp-lasers').checked;
   }
 
   async function applyAllLasers(box) {
     document.getElementById('dmx-lasers-on').checked = box.checked;
     document.getElementById('dmx-amki-lasers').checked = box.checked;
+    document.getElementById('dmx-scorp-lasers').checked = box.checked;
     try {
       await fetch('/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dmx_lasers_on: box.checked, dmx_amki_lasers: box.checked }),
+        body: JSON.stringify({ dmx_lasers_on: box.checked, dmx_amki_lasers: box.checked,
+                               dmx_scorp_lasers: box.checked }),
       });
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }
@@ -6488,6 +6520,54 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dmx_hex_count: n }),
+      });
+      input.classList.add('saved');
+      setTimeout(() => input.classList.remove('saved'), 600);
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  // The Scorpions' row (2026-11-02): on/off, Lasers, qty.
+  let scorpAddrs = [];
+  function showScorpAddrs() {
+    const el = document.getElementById('dmx-scorp-hint');
+    const n = parseInt(document.getElementById('dmx-scorp-count').value, 10) || 0;
+    const on = document.getElementById('dmx-scorp-on').checked;
+    const list = on ? scorpAddrs.slice(0, n) : [];
+    el.classList.toggle('hidden', !list.length);
+    el.textContent = list.length
+      ? 'Set each to DMX mode. Addresses ' + list.map(dmxA).join(', ') + ' (not placed on Map)'
+      : '';
+  }
+
+  async function applyDmxScorp(part, box) {
+    const body = { dmx_enabled: true };
+    body['dmx_scorp_' + part] = box.checked;
+    if (part === 'on') {
+      const inp = document.getElementById('dmx-scorp-count');
+      inp.disabled = !box.checked;
+      if (box.checked && !(parseInt(inp.value, 10) > 0)) { inp.value = 2; body.dmx_scorp_count = 2; }
+      showScorpAddrs();
+    }
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  async function applyDmxScorpCount(input) {
+    let n = parseInt(input.value, 10);
+    if (!Number.isFinite(n)) n = 0;
+    n = Math.max(0, Math.min(parseInt(input.max, 10) || 4, n));
+    input.value = n;
+    showScorpAddrs();
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dmx_scorp_count: n }),
       });
       input.classList.add('saved');
       setTimeout(() => input.classList.remove('saved'), 600);

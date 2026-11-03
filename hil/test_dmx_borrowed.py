@@ -5,6 +5,10 @@ ADJ Mega Hex Par, 8-channel mode, at 260, 270, ...: colours split into R G B W A
 asked, dimmer full, shutter open (0-31 would be LEDs off), strobe-dark zeroes the colours, and
 the Fixed pars stop below 260.
 
+Chauvet Scorpion Dual RGB ILS at 400, 410, played by HeadMotion._tick_scorp: mode held at DMX,
+colour by the lights' vote (0 = laser off), off in scenes with no feel (Disco), one at a time
+in Lightsabers, strobing in Strobe, the LASER button and the Lasers box, tilt kept in its window.
+
     PYTHONDONTWRITEBYTECODE=1 python3 hil/test_dmx_borrowed.py
 """
 import os
@@ -67,6 +71,87 @@ def main():
 
     print("5. Nickname and brightness kind")
     check("Remap names them DMX Hex Par", d.is_hex(260) and not d.is_hex(100))
+
+    print("6. Scorpion addresses and channels")
+    sc = sl.DmxOutput({"backend": "null", "count": 6, "scorp": {"count": 2}, "hex": {"count": 4}})
+    check("Scorpions at 400, 410", sc.scorp_starts == [400, 410], sc.scorp_starts)
+    check("not on Map", not any(a in sc.addresses() for a in ("dmx:400", "dmx:410")))
+    check("primed dark, tilt at home", sc.buf[401] == 0 and sc.buf[405] == 64)
+    sc.set_scorp(400, tilt=127)
+    check("tilt held inside the aim window", sc.buf[405] == 64 + 12, sc.buf[405])
+    nl = sl.DmxOutput({"backend": "null", "scorp": {"count": 2, "lasers": False}})
+    nl.set_scorp(400, colour=54)
+    check("Lasers box off: colour held 0", nl.buf[401] == 0)
+
+    print("7. Scorpions by scene")
+
+    class Tap:
+        beat_seconds = 0.5
+
+    class Virt:
+        _lights = []
+
+    class Eng:
+        current = "ocean"
+        scene_speeds = {}
+        tap = Tap()
+        virtual = Virt()
+        beat = 0
+
+        def _beat_index(self, beat_s):
+            return self.beat
+
+    eng = Eng()
+    hm = object.__new__(sl.HeadMotion)
+    hm.engine = eng
+    hm.laser_held_t = None
+    hm._scorp_col, hm._scorp_want, hm._scorp_vote_t = "multi", ("multi", 0.0), 0.0
+    blue = {"r": 0, "g": 0, "b": 255, "on": True}
+
+    def tick(scene, lights=None, t=0.0):
+        eng.current = scene
+        eng.virtual._lights = lights if lights is not None else [blue] * 6
+        for k in range(3):              # past the vote's hold time
+            hm._tick_scorp(sc, t + k * 0.7)
+
+    def cols():
+        return [sc.buf[st - 1 + 2] for st in sc.scorp_starts]
+
+    tick("ocean", t=10.0)
+    check("Ocean: both lit, blue, zigzag, DMX mode",
+          cols() == [70, 70] and sc.buf[400] == (16 - 1) * 8 + 4 and sc.buf[399] == 0,
+          (cols(), sc.buf[400]))
+    tick("disco", t=20.0)
+    check("Disco: off", cols() == [0, 0], cols())
+    tick("lightsabers", t=30.0)
+    check("Lightsabers: one at a time", sorted(cols()) == [0, 70], cols())
+    eng.beat = 1
+    tick("lightsabers", t=31.0)
+    a = cols()
+    eng.beat = 2
+    tick("lightsabers", t=32.0)
+    check("...and they take turns", a != cols() and sorted(cols()) == [0, 70], (a, cols()))
+    tick("radar", t=40.0)
+    check("Radar (toned down): the first one only", cols() == [70, 0], cols())
+    rainbow = [{"r": r, "g": g, "b": b, "on": True}
+               for r, g, b in ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0))]
+    tick("rainbow", rainbow, t=50.0)
+    check("Rainbow: a split vote is the laser's multi-colour", cols() == [22, 22], cols())
+    tick("strobe", t=60.0)
+    check("Strobe: lit and strobing", cols() == [70, 70] and sc.buf[402] > 4, sc.buf[402])
+    hm.laser_held_t = sl.time.monotonic()
+    tick("disco", t=70.0)
+    check("LASER button held: on even in Disco", cols() == [70, 70], cols())
+    hm.laser_held_t = None
+    nl2 = sl.DmxOutput({"backend": "null", "scorp": {"count": 2, "lasers": False}})
+    eng.current = "ocean"
+    hm._tick_scorp(nl2, 80.0)
+    check("Lasers box off: dark in Ocean", [nl2.buf[401], nl2.buf[411]] == [0, 0])
+    mf = sl.DmxOutput({"backend": "null", "scorp": {"count": 2}})
+    f = mf._strobe_masked(bytes(sc.buf))
+    check("strobe-dark (held scene button) turns them off", f[401] == 0 and f[411] == 0)
+    bad = [k for k in sl.HeadMotion.SCORP_FEEL if k not in sl.SceneEngine.SCENE_NAMES]
+    check("every SCORP_FEEL scene is a real scene id", not bad, bad)
 
     print("PASS" if not FAILED else "FAIL: %s" % ", ".join(FAILED))
     sys.exit(0 if not FAILED else 1)
