@@ -3638,6 +3638,13 @@ class _AudioCaptureWorker:
             if set_pct is not None:
                 subprocess.call(["amixer", "-q", "-c", card, "sset", "Mic", "%d%%" % set_pct],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                # The C-Media dongles ship with 'Auto Gain Control' ON (both read [on] on the Pi
+                # 2026-11-02). It levels the input itself: the aux sat flat at peak~=mean~=5000
+                # however far the desk send was turned up, so the beat chain saw no dynamics and
+                # no gain we set meant anything. Off whenever we set the gain (loop entry and
+                # every self-heal). A dongle without the control just ignores this.
+                subprocess.call(["amixer", "-q", "-c", card, "sset", "Auto Gain Control", "off"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             out = subprocess.check_output(["amixer", "-c", card, "sget", "Mic"],
                                           universal_newlines=True, stderr=subprocess.DEVNULL)
         except Exception:
