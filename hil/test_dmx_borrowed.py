@@ -154,6 +154,10 @@ def main():
     eng._ui_highlight = set()
     tick("disco", t=76.0)
     check("...lift the finger: off", cols() == [0, 0] and not hm.scorp_lit, cols())
+    eng._mic_held = {1}
+    tick("disco", t=76.5)
+    check("a hot mic on the 1st lights it like a finger", cols() == [70, 0], cols())
+    eng._mic_held = set()
     eng._mapping_active, eng._mapping_scorp = True, 400
     tick("ocean", t=77.0)
     check("Remap: only the one being placed shows", cols() == [22, 0], cols())

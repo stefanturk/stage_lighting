@@ -7108,8 +7108,10 @@ class HeadMotion:
                               tilt=dmx.scorp_tilt_home, xroll=0, yroll=0, zroll=0)
             return
         # A finger on a Scorpion's Map spot turns its laser on, in any scene (2026-11-02: "If I
-        # put my finger on them, they need to turn their lasers on").
-        touched = set(getattr(eng, "_ui_highlight", ()) or ())
+        # put my finger on them, they need to turn their lasers on"). A mic light does the same
+        # while its mic is hot ("laser on while that mic is hot ... Same as if I held it down").
+        touched = (set(getattr(eng, "_ui_highlight", ()) or ())
+                   | set(getattr(eng, "_mic_held", ()) or ()))
         lm = list(getattr(eng, "light_map", None) or [])
         hand = {st for st in starts if "dmx:%d" % st in lm and lm.index("dmx:%d" % st) in touched}
         if (held or hand) and feel is None:
