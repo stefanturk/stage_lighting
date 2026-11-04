@@ -850,6 +850,36 @@
       background: #555;
     }
     .level-meter-fill.above { background: #44e07a; }
+    /* dB ruler over the meters (2026-11-03, user: "not sure it's 10dB or 100dB total"). The bars
+       stay LINEAR in raw int16 units up to LEVEL_METER_MAX; the ruler only names where -10, -20
+       and -30dB below clipping (32767) land on that linear scale, so the marks bunch to the left
+       on purpose -- that bunching is what a linear bar really does to quiet sound. */
+    .level-meter-ruler {
+      position: relative;
+      flex: 1;
+      min-width: 0;
+      height: 11px;
+      border-bottom: 1px solid #333;
+    }
+    .level-meter-ruler-mark {
+      position: absolute;
+      bottom: 0;
+      transform: translateX(-50%);
+      font-size: 8px;
+      line-height: 1;
+      color: #888;
+      white-space: nowrap;
+      padding-bottom: 3px;
+    }
+    .level-meter-ruler-mark::after {
+      content: '';
+      position: absolute;
+      left: 50%;
+      bottom: 0;
+      width: 1px;
+      height: 2px;
+      background: #888;
+    }
     /* The level RIGHT NOW, drawn over the held peak: the peak (green/grey) pokes out past it
        except at the moment a new peak lands. */
     .level-meter-live {
@@ -2531,6 +2561,10 @@
          BELOW them. -->
   <div class="admin-side">
     <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel desk feed is attached.">
+      <div class="level-meter-row">
+        <span class="level-meter-row-label" style="text-transform:none">dB</span>
+        <div class="level-meter-ruler" id="level-meter-ruler" title="dB below clipping. 0 would be the loudest the input can carry."></div>
+      </div>
       <div class="level-meter-row">
         <span class="level-meter-row-label">Kick</span>
         <div class="level-meter" id="kick-level-meter">
@@ -5193,6 +5227,20 @@
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
   // volume changes and stay a stable reference to compare hits against over a set.
   const LEVEL_METER_MAX = 20000;
+  // The dB ruler above the meters: where -10/-20/-30dB below clipping (32767 raw) fall on the
+  // bars' linear 0..LEVEL_METER_MAX scale (52%, 16%, 5%). Built once; the scale is fixed.
+  (function _buildLevelRuler() {
+    const ruler = document.getElementById('level-meter-ruler');
+    if (!ruler) return;
+    for (const db of [-10, -20, -30]) {
+      const pct = 32767 * Math.pow(10, db / 20) / LEVEL_METER_MAX * 100;
+      const m = document.createElement('span');
+      m.className = 'level-meter-ruler-mark';
+      m.style.left = `${pct.toFixed(1)}%`;
+      m.textContent = String(db);
+      ruler.appendChild(m);
+    }
+  })();
 
   // Same tiers as AUDIO_CONF_LOW/AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in
   // sync if those change. HIGH in particular is a CLAIM, not a decoration: green means "flashing
