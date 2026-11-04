@@ -1154,11 +1154,12 @@ AUDIO_MIC_GAIN = 0             # OSS mixer gain (0-100) for the dongle's mic-in.
                                 # Ui24 switchover, /state audio_level_raw median 2734 on the aux vs
                                 # 355 on the desk (post its +15dB), 17.7dB apart. 8dB of that here,
                                 # the rest in software -- see AUX_INPUT_GAIN_DB.
-AUX_INPUT_GAIN_DB = 5.0        # -10 -> +5 on 2026-11-02, +15dB in step with the desk's 15 -> 30
-                                # (user's call). AGC now off (see _alsa_mic_gain); at +6 the aux
-                                # peaked 25547 of 32767, so +5 leaves a little headroom.
-                                # The aux/desk match below was measured WITH the dongles' AGC on
-                                # and needs redoing.
+AUX_INPUT_GAIN_DB = 18.0       # -10 -> +5 (2026-11-02) -> +18 (2026-11-03). Re-matched with the
+                                # dongles' AGC OFF (see _alsa_mic_gain), same song, desk at 30:
+                                # desk mean ~1150 / rms ~1250, aux mean ~880 / rms ~900, so aux
+                                # +3dB to match, then both +10 (user's call). Headroom now depends
+                                # on the aux send: at +6 a hot send peaked 25547 of 32767.
+                                # The 2026-10-31 notes below were measured WITH AGC on.
                                 # Software trim on BOTH aux dongles (kick + snare), applied to the
                                 # raw samples before anything reads them, like ui24's input_gain_db,
                                 # so meter, gate and onsets move together and no threshold changes.

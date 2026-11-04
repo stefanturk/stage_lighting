@@ -314,7 +314,8 @@ LEVEL_HOLD_S = 0.4   # how long an input meter holds its peak before bleeding ba
                      # enough that a 30Hz UI poll cannot miss a transient, short enough that the
                      # bar still tracks someone talking rather than smearing into a flat line.
 
-DEFAULT_INPUT_GAIN_DB = 30.0   # 15 -> 30 on 2026-11-02: both inputs +15dB together (user's call)
+DEFAULT_INPUT_GAIN_DB = 40.0   # 15 -> 30 (2026-11-02) -> 40 (2026-11-03): both inputs raised together
+                               # (user's call). At 30 a quiet song read mean ~1150 here.
 # Applied to the desk's samples once, before anything looks at them. The desk feed has always
 # run at unity while the aux dongle runs through an ALSA capture control, so the two sources
 # arrive at the SAME fixed gate (AUDIO_LEVEL_GATE) and the SAME mic thresholds at levels that
