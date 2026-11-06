@@ -5309,9 +5309,11 @@ class DmxOutput:
     def is_scorp(self, start):
         return start in self.scorp_starts
 
-    def set_scorp(self, start, **vals):
+    def set_scorp(self, start, free_tilt=False, **vals):
         """Raw 0..255 values on one Scorpion's named channels (SCORP_CH). Mode is held at DMX
-        manual; the colour (= the laser itself) is held 0 while its Devices Lasers box is off."""
+        manual; the colour (= the laser itself) is held 0 while its Devices Lasers box is off.
+        free_tilt: the scorp_try audition only, where the aim is being found by eye -- tilt is
+        sent as asked instead of kept inside tilt_home +- tilt_span."""
         if start not in self.scorp_starts:
             return
         base = start - 1
@@ -5320,7 +5322,7 @@ class DmxOutput:
             for key, val in vals.items():
                 if key == "colour" and not self.scorp_lasers_on:
                     val = 0
-                if key == "tilt":       # never outside the aim window, whoever asks
+                if key == "tilt" and not free_tilt:     # never outside the aim window
                     val = max(self.scorp_tilt_home - self.scorp_tilt_span,
                               min(self.scorp_tilt_home + self.scorp_tilt_span, int(val)))
                 i = base + self.SCORP_CH[key] - 1
@@ -6498,6 +6500,11 @@ class HeadMotion:
         # head lit and held at that pan/tilt in the scene frame (pan 0 = the audience, + =
         # clockwise; tilt = lean from straight up), to check by eye which way is which.
         self.pose_try = None
+        # Scorpion audition (POST /heads {"scorp_try": {"pattern": 1..32, "colour": .., "zoom":
+        # .., ...}}, null clears, never saved): every Scorpion holds exactly those raw channel
+        # values (SCORP_CH names; missing = 0, pan/tilt 64 = middle) in every scene, so the user can page the 32
+        # shapes and find the aim by eye with Claude in the terminal (2026-11-05).
+        self.scorp_try = None
         # Ring cycle audition (POST /heads {"ring_cycle": [120, 130, ...]}, null clears): the
         # patterns one whole turn each, back to back, at ring_speed_try (default 30).
         self.ring_cycle = None
@@ -7107,6 +7114,15 @@ class HeadMotion:
 
     def _tick_scorp(self, dmx, now):
         eng = self.engine
+        tr = getattr(self, "scorp_try", None)
+        if tr is not None:              # the audition: these values, every unit, every scene
+            vals = {k: int(tr.get(k, 64 if k in ("pan", "tilt") else 0))   # unsent pan/tilt: middle
+                    for k in DmxOutput.SCORP_CH if k != "mode"}
+            vals["pattern"] = DmxOutput.SCORP_PAT_DMX(tr.get("pattern", 1))
+            self.scorp_lit = set(dmx.scorp_starts) if vals["colour"] >= 15 else set()
+            for st in dmx.scorp_starts:
+                dmx.set_scorp(st, free_tilt=True, **vals)
+            return
         name = getattr(eng, "current", None) or "off"
         feel = self.SCORP_FEEL.get(name)
         held = self.laser_held          # the board's LASER button: every laser, these too
@@ -29832,6 +29848,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     v = body["ring_cycle"]
                     engine.heads.ring_cycle = [max(0, min(255, int(x))) for x in v] if v else None
                     engine.heads._cycle_t0 = None
+                if "scorp_try" in body:                         # Scorpion audition; null clears
+                    v = body["scorp_try"]
+                    engine.heads.scorp_try = None if v is None else {
+                        k: max(0, min(255, int(x))) for k, x in v.items()
+                        if k in DmxOutput.SCORP_CH and k != "mode" or k == "pattern"}
                 if "pose_try" in body:                          # pose audition; null clears
                     v = body["pose_try"]
                     engine.heads.pose_try = None if v is None else (float(v[0]), float(v[1]))
@@ -29856,6 +29877,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({"point": hm.point_state(),
                             "laser_held": engine.heads.laser_held,
                             "pose_try": engine.heads.pose_try,
+                            "scorp_try": engine.heads.scorp_try,
                             "ring_cycle": engine.heads.ring_cycle,
                             "ring_try": engine.heads.ring_try,
                             "ring_speed_try": engine.heads.ring_speed_try})

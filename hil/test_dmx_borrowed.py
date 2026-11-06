@@ -169,6 +169,14 @@ def main():
     mf = sl.DmxOutput({"backend": "null", "scorp": {"count": 2}})
     f = mf._strobe_masked(bytes(sc.buf))
     check("strobe-dark (held scene button) turns them off", f[401] == 0 and f[411] == 0)
+    hm.scorp_try = {"pattern": 20, "colour": 54, "tilt": 120, "zoom": 40}
+    tick("disco", t=90.0)
+    check("scorp_try: held as sent, even in Disco, tilt not clamped, pan middle",
+          cols() == [54, 54] and sc.buf[400] == 19 * 8 + 4 and sc.buf[405] == 120
+          and sc.buf[403] == 40 and sc.buf[404] == 64, list(sc.buf[399:409]))
+    hm.scorp_try = None
+    tick("disco", t=91.0)
+    check("...cleared: back to the scene (Disco off)", cols() == [0, 0], cols())
     bad = [k for k in sl.HeadMotion.SCORP_FEEL if k not in sl.SceneEngine.SCENE_NAMES]
     check("every SCORP_FEEL scene is a real scene id", not bad, bad)
 
