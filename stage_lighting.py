@@ -7133,8 +7133,10 @@ class HeadMotion:
     @staticmethod
     def _scorp_try_vals(tr, k):
         """One unit's raw channels from a scorp_try body (its "each" entry already merged in).
-        "zoom_wave": s = our own smooth grow-and-shrink, full <-> smallest and back every s
-        seconds, the second unit half a wave behind -- one grows while the other shrinks
+        "zoom_wave": s = our own grow-and-shrink at one steady speed, full size to "zoom_to"
+        (raw 0..127, default 127 = smallest; 64 = half, 2026-11-05: "limit the shrink ... to the
+        middle", which the laser's own auto zoom can't) and back every s seconds, the second
+        unit half a wave behind -- one grows while the other shrinks
         (2026-11-05), which the laser's own auto zoom can't promise: each runs its own clock.
         "up_wave": s = up to +100, down to -100 and back every s seconds at one steady speed,
         a triangle (2026-11-05: a sine "moves through the middle fastest"; the 64 raw tilt steps
@@ -7152,8 +7154,8 @@ class HeadMotion:
             vals["tilt"] = DmxOutput.SCORP_AIM_DMX(400.0 * abs(f - 0.5) - 100.0)   # +100 at 0
         wave = tr.get("zoom_wave")
         if wave:
-            ph = 2.0 * math.pi * time.monotonic() / max(0.5, float(wave)) + math.pi * (k % 2)
-            vals["zoom"] = int(round(63.5 - 63.5 * math.cos(ph)))
+            f = (time.monotonic() / max(0.5, float(wave)) + 0.5 * (k % 2)) % 1.0
+            vals["zoom"] = int(round(float(tr.get("zoom_to", 127)) * (1.0 - 2.0 * abs(f - 0.5))))
         return vals
 
     def _tick_scorp(self, dmx, now):
@@ -29904,6 +29906,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                if k in DmxOutput.SCORP_CH and k != "mode" or k == "pattern"}
                         out.update({k: max(-100.0, min(100.0, float(x))) for k, x in d.items()
                                     if k in ("up", "side")})
+                        if d.get("zoom_to") is not None:
+                            out["zoom_to"] = max(0, min(127, int(d["zoom_to"])))
                         for wk in ("zoom_wave", "up_wave"):
                             if d.get(wk) is not None:
                                 out[wk] = max(0.0, float(d[wk]))
