@@ -174,6 +174,13 @@ def main():
     check("scorp_try: held as sent, even in Disco, tilt not clamped, pan middle",
           cols() == [54, 54] and sc.buf[400] == 19 * 8 + 4 and sc.buf[405] == 120
           and sc.buf[403] == 40 and sc.buf[404] == 64, list(sc.buf[399:409]))
+    A = sl.DmxOutput.SCORP_AIM_DMX
+    check("aim translator: +100 up = 32, 0 straight = 64, -100 down = 96, clamped",
+          (A(100), A(0), A(-100), A(250), A(50)) == (32, 64, 96, 32, 48))
+    hm.scorp_try = {"pattern": 22, "colour": 54, "up": 50, "side": -100}
+    tick("disco", t=90.5)
+    check("scorp_try up/side go through the translator",
+          sc.buf[405] == 48 and sc.buf[404] == 96, list(sc.buf[399:409]))
     hm.scorp_try = None
     tick("disco", t=91.0)
     check("...cleared: back to the scene (Disco off)", cols() == [0, 0], cols())

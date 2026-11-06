@@ -5111,6 +5111,22 @@ class DmxOutput:
     SCORP_COLOUR = {"multi": 22, "red": 38, "green": 54, "blue": 70, "yellow": 86,
                     "magenta": 102, "cyan": 118}
 
+    # Aim, found by eye on the real unit (2026-11-05, shape 22): manual tilt is NOT a straight
+    # 0-127 travel but a loop -- 0 straight out, 16 mid high, 32 most up, 64 straight, 80 down,
+    # 96 most down, 112 mid low, 127 straight again -- so only 32..96 is one clean sweep. Pan
+    # looks the same kind of knob (it turns the shape on the spot: a flat line got shorter at
+    # 96 and squeezed small at 32 instead of sliding over). SCORP_AIM_DMX is the translator:
+    # -100..100 onto that stretch, 0 = straight out, +100 = most up (tilt 32); for pan, which
+    # end is left is not checked yet.
+    SCORP_AIM_MID = 64
+    SCORP_AIM_REACH = 32
+
+    @classmethod
+    def SCORP_AIM_DMX(cls, v):
+        """Our aim -100..100 (0 straight out, + = up for tilt) -> the raw ch6/ch7 value."""
+        v = max(-100.0, min(100.0, float(v)))
+        return int(round(cls.SCORP_AIM_MID - cls.SCORP_AIM_REACH * v / 100.0))
+
     @staticmethod
     def SCORP_PAT_DMX(n):
         """Ch2 value for the manual's pattern number n (1..32), mid-band."""
@@ -6502,7 +6518,8 @@ class HeadMotion:
         self.pose_try = None
         # Scorpion audition (POST /heads {"scorp_try": {"pattern": 1..32, "colour": .., "zoom":
         # .., ...}}, null clears, never saved): every Scorpion holds exactly those raw channel
-        # values (SCORP_CH names; missing = 0, pan/tilt 64 = middle) in every scene, so the user can page the 32
+        # values (SCORP_CH names; missing = 0, pan/tilt 64 = middle) in every scene; "up" /
+        # "side" (-100..100, SCORP_AIM_DMX) aim it instead of raw tilt / pan, so the user can page the 32
         # shapes and find the aim by eye with Claude in the terminal (2026-11-05).
         self.scorp_try = None
         # Ring cycle audition (POST /heads {"ring_cycle": [120, 130, ...]}, null clears): the
@@ -7119,6 +7136,9 @@ class HeadMotion:
             vals = {k: int(tr.get(k, 64 if k in ("pan", "tilt") else 0))   # unsent pan/tilt: middle
                     for k in DmxOutput.SCORP_CH if k != "mode"}
             vals["pattern"] = DmxOutput.SCORP_PAT_DMX(tr.get("pattern", 1))
+            for key, ch in (("up", "tilt"), ("side", "pan")):     # our -100..100 aim wins
+                if key in tr:
+                    vals[ch] = DmxOutput.SCORP_AIM_DMX(tr[key])
             self.scorp_lit = set(dmx.scorp_starts) if vals["colour"] >= 15 else set()
             for st in dmx.scorp_starts:
                 dmx.set_scorp(st, free_tilt=True, **vals)
@@ -29850,9 +29870,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     engine.heads._cycle_t0 = None
                 if "scorp_try" in body:                         # Scorpion audition; null clears
                     v = body["scorp_try"]
-                    engine.heads.scorp_try = None if v is None else {
-                        k: max(0, min(255, int(x))) for k, x in v.items()
-                        if k in DmxOutput.SCORP_CH and k != "mode" or k == "pattern"}
+                    engine.heads.scorp_try = None if v is None else dict(
+                        {k: max(0, min(255, int(x))) for k, x in v.items()
+                         if k in DmxOutput.SCORP_CH and k != "mode" or k == "pattern"},
+                        **{k: max(-100.0, min(100.0, float(x))) for k, x in v.items()
+                           if k in ("up", "side")})
                 if "pose_try" in body:                          # pose audition; null clears
                     v = body["pose_try"]
                     engine.heads.pose_try = None if v is None else (float(v[0]), float(v[1]))
