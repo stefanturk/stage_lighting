@@ -181,6 +181,11 @@ def main():
     tick("disco", t=90.5)
     check("scorp_try up/side go through the translator",
           sc.buf[405] == 48 and sc.buf[404] == 96, list(sc.buf[399:409]))
+    hm.scorp_try = {"pattern": 22, "colour": 70, "each": [{}, {"colour": 38}], "zoom_wave": 8}
+    tick("disco", t=90.7)
+    z = (sc.buf[403], sc.buf[413])
+    check("scorp_try each: per-unit colour; zoom_wave: the two opposite",
+          cols() == [70, 38] and abs(z[0] + z[1] - 127) <= 1, (cols(), z))
     hm.scorp_try = None
     tick("disco", t=91.0)
     check("...cleared: back to the scene (Disco off)", cols() == [0, 0], cols())

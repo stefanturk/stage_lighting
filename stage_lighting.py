@@ -7130,18 +7130,34 @@ class HeadMotion:
         v = max(0.0, min(1.0, v))
         return 128 + int(round(63 * v)) if side > 0 else 255 - int(round(63 * v))
 
+    @staticmethod
+    def _scorp_try_vals(tr, k):
+        """One unit's raw channels from a scorp_try body (its "each" entry already merged in).
+        "zoom_wave": s = our own smooth grow-and-shrink, full <-> smallest and back every s
+        seconds, the second unit half a wave behind -- one grows while the other shrinks
+        (2026-11-05), which the laser's own auto zoom can't promise: each runs its own clock."""
+        vals = {key: int(tr.get(key, 64 if key in ("pan", "tilt") else 0))  # unsent pan/tilt: middle
+                for key in DmxOutput.SCORP_CH if key != "mode"}
+        vals["pattern"] = DmxOutput.SCORP_PAT_DMX(tr.get("pattern", 1))
+        for key, ch in (("up", "tilt"), ("side", "pan")):     # our -100..100 aim wins
+            if key in tr:
+                vals[ch] = DmxOutput.SCORP_AIM_DMX(tr[key])
+        wave = tr.get("zoom_wave")
+        if wave:
+            ph = 2.0 * math.pi * time.monotonic() / max(0.5, float(wave)) + math.pi * (k % 2)
+            vals["zoom"] = int(round(63.5 - 63.5 * math.cos(ph)))
+        return vals
+
     def _tick_scorp(self, dmx, now):
         eng = self.engine
         tr = getattr(self, "scorp_try", None)
-        if tr is not None:              # the audition: these values, every unit, every scene
-            vals = {k: int(tr.get(k, 64 if k in ("pan", "tilt") else 0))   # unsent pan/tilt: middle
-                    for k in DmxOutput.SCORP_CH if k != "mode"}
-            vals["pattern"] = DmxOutput.SCORP_PAT_DMX(tr.get("pattern", 1))
-            for key, ch in (("up", "tilt"), ("side", "pan")):     # our -100..100 aim wins
-                if key in tr:
-                    vals[ch] = DmxOutput.SCORP_AIM_DMX(tr[key])
-            self.scorp_lit = set(dmx.scorp_starts) if vals["colour"] >= 15 else set()
-            for st in dmx.scorp_starts:
+        if tr is not None:              # the audition: these values, every scene
+            self.scorp_lit = set()
+            each = tr.get("each") or []
+            for k, st in enumerate(dmx.scorp_starts):
+                vals = self._scorp_try_vals(dict(tr, **(each[k] if k < len(each) else {})), k)
+                if vals["colour"] >= 15:
+                    self.scorp_lit.add(st)
                 dmx.set_scorp(st, free_tilt=True, **vals)
             return
         name = getattr(eng, "current", None) or "off"
@@ -29874,11 +29890,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     engine.heads._cycle_t0 = None
                 if "scorp_try" in body:                         # Scorpion audition; null clears
                     v = body["scorp_try"]
+
+                    def _scorp_try_clean(d):
+                        out = {k: max(0, min(255, int(x))) for k, x in d.items()
+                               if k in DmxOutput.SCORP_CH and k != "mode" or k == "pattern"}
+                        out.update({k: max(-100.0, min(100.0, float(x))) for k, x in d.items()
+                                    if k in ("up", "side")})
+                        if d.get("zoom_wave") is not None:
+                            out["zoom_wave"] = max(0.0, float(d["zoom_wave"]))
+                        return out
                     engine.heads.scorp_try = None if v is None else dict(
-                        {k: max(0, min(255, int(x))) for k, x in v.items()
-                         if k in DmxOutput.SCORP_CH and k != "mode" or k == "pattern"},
-                        **{k: max(-100.0, min(100.0, float(x))) for k, x in v.items()
-                           if k in ("up", "side")})
+                        _scorp_try_clean(v),
+                        **({"each": [_scorp_try_clean(e or {}) for e in v["each"]]}
+                           if v.get("each") else {}))
                 if "pose_try" in body:                          # pose audition; null clears
                     v = body["pose_try"]
                     engine.heads.pose_try = None if v is None else (float(v[0]), float(v[1]))
