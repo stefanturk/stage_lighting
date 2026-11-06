@@ -5098,12 +5098,11 @@ class DmxOutput:
     #   6 pan  7 tilt (0-127 manual, about +-15 deg; 128-191 auto sweep slow -> fast, 192-255
     #   reverse fast -> slow)  8-10 X/Y/Z rolling (same split; manual is 0-359 deg)
     # No dimmer: a laser is on in one of 7 colours or off. Addresses 400, 410 (user, 2026-11-02:
-    # "scorpions could be off by 10"), far above the pars. Not on Map: it follows the scene's
-    # colour by vote, not a pixel. Tilt is only ever manual, inside tilt_home +- tilt_span, so an
-    # auto sweep can't bring the beams down onto the crowd ("Above heads", 2026-11-02); set
-    # tilt_home by eye once it's mounted.
-    SCORP_DEFAULTS = {"count": 0, "start": 400, "spacing": 10, "on": True, "lasers": True,
-                      "tilt_home": 64, "tilt_span": 12}
+    # "scorpions could be off by 10"), far above the pars. It follows the colour of the lights
+    # around its Map spot by vote, not a pixel. Tilt is only ever manual, inside the clean
+    # 32..96 stretch (SCORP_AIM_DMX), never an auto sweep; each laser's own up/down limits are
+    # set in Pointing > Lasers (HeadMotion.scorp_limits).
+    SCORP_DEFAULTS = {"count": 0, "start": 400, "spacing": 10, "on": True, "lasers": True}
     SCORP_MAX = 4
     SCORP_FOOTPRINT = 10
     SCORP_CH = {"mode": 1, "pattern": 2, "colour": 3, "strobe": 4, "zoom": 5, "pan": 6,
@@ -5221,8 +5220,6 @@ class DmxOutput:
                               if ss + k * ssp + self.SCORP_FOOTPRINT - 1 <= 512]
                              if self.scorp_on else [])
         self.scorp_lasers_on = bool(sc["lasers"])
-        self.scorp_tilt_home = max(0, min(127, int(sc["tilt_home"])))
-        self.scorp_tilt_span = max(0, min(63, int(sc["tilt_span"])))
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
@@ -5296,7 +5293,7 @@ class DmxOutput:
         self._off = bytes(self._off)
         self.prime_heads()
         for st in self.scorp_starts:    # dark (colour 0), DMX mode, aimed at home
-            self.buf[st - 1 + self.SCORP_CH["tilt"] - 1] = self.scorp_tilt_home
+            self.buf[st - 1 + self.SCORP_CH["tilt"] - 1] = self.SCORP_AIM_MID
             self.buf[st - 1 + self.SCORP_CH["pan"] - 1] = 64
 
     def addresses(self):
@@ -5329,7 +5326,7 @@ class DmxOutput:
         """Raw 0..255 values on one Scorpion's named channels (SCORP_CH). Mode is held at DMX
         manual; the colour (= the laser itself) is held 0 while its Devices Lasers box is off.
         free_tilt: the scorp_try audition only, where the aim is being found by eye -- tilt is
-        sent as asked instead of kept inside tilt_home +- tilt_span."""
+        sent as asked instead of kept inside the clean 32..96 stretch."""
         if start not in self.scorp_starts:
             return
         base = start - 1
@@ -5339,8 +5336,8 @@ class DmxOutput:
                 if key == "colour" and not self.scorp_lasers_on:
                     val = 0
                 if key == "tilt" and not free_tilt:     # never outside the aim window
-                    val = max(self.scorp_tilt_home - self.scorp_tilt_span,
-                              min(self.scorp_tilt_home + self.scorp_tilt_span, int(val)))
+                    val = max(self.SCORP_AIM_MID - self.SCORP_AIM_REACH,
+                              min(self.SCORP_AIM_MID + self.SCORP_AIM_REACH, int(val)))
                 i = base + self.SCORP_CH[key] - 1
                 v = max(0, min(255, int(val)))
                 if self.buf[i] != v:
@@ -6495,8 +6492,18 @@ class HeadMotion:
         self._amki_ph = 0.0          # cycles of its red/red/green breathing (see _tick_amki)
         self._amki_scene = None      # the scene its motor breathing started with...
         self._amki_t0 = 0.0          # ...and when (monotonic)
-        self._scorp_col = "multi"    # the Scorpions' colour now (SCORP_COLOUR key)...
-        self._scorp_want = ("multi", 0.0)    # ...the vote's pick and since when (monotonic)
+        self._scorp_cols = {}        # Scorpion start -> its colour now (SCORP_COLOUR key)...
+        self._scorp_wants = {}       # ...the vote's pick and since when (monotonic)
+        self._scorp_picks = {}       # Scorpion start -> (vote pick, lit share), every 0.2 s
+        self._scorp_vote_t = -1e9
+        # Pointing > Lasers (2026-11-05): per-laser up/down limits, -100..100, settings key
+        # scorp_limits {"<start>": [highest, lowest]}; every movement runs between them. While
+        # the page sends scorp_point {"laser", "limit"} (keepalive, SCORP_POINT_ALIVE_S) that
+        # laser holds at the limit being set and the rest keep playing the scene.
+        self.scorp_limits = {}
+        self.scorp_point = None
+        self.scorp_point_t = 0.0
+        self._scorp_save_at = None
         self._scorp_vote_t = 0.0     # monotonic time of the last vote
         self.scorp_lit = set()       # Scorpion starts whose laser is on now (Map's green ring)
         self._twinkle = {}           # head start -> (on, monotonic time to re-roll)
@@ -6773,7 +6780,8 @@ class HeadMotion:
         return {"spots": {n: {str(s): [round(a, 1) for a in self.spot(n, s, sd)]
                               for s, sd in sides.items()} for n in self.SPOTS},
                 "saved": {n: sorted(v) for n, v in self.spots.items() if v},
-                "preview": self.point_preview, "edit": self.point_edit, "disco": self.disco}
+                "preview": self.point_preview, "edit": self.point_edit, "disco": self.disco,
+                "scorp": self.scorp_state(dmx)}
 
     def _pointing(self):
         return (self.point_preview is not None
@@ -7021,254 +7029,406 @@ class HeadMotion:
         if uv != dmx.hex_uv:
             dmx.set_hex_uv(uv)
 
-    # ── The Scorpions (borrowed aerial lasers, 2026-11-02) ──────────────────────────────────
-    # Their own thing: on or off apart from the swivel/Background lasers, which keep Sparkle and
-    # the dark looks; these are for the colourful, steady, active scenes. The user grouped the
-    # scenes by FEEL, not by row (interview 2026-11-02: "Come up with new categories that are not
-    # so tier focused ... I dont want it on Disco cuz its too colorful, I do want it on ocean cuz
-    # its wavelike ... want it on Radar but maybe toned down ... on Strobe and I want them to
-    # strobe too ... one on at a time for lightsabers ... Ghosts ... very gentle ... stringest on
-    # the hold or crazy ones"). A scene not listed has them off. Move a scene between feels by
-    # editing one word here.
-    SCORP_FEEL = {
-        "everywhereallatonce": "blast", "siren": "blast", "fireworks": "blast",
-        "strobe": "strobe",
-        "lightsabers": "duel",
-        "ocean": "wave", "layers": "wave", "mirror": "wave", "aurora": "wave",
-        "radar": "pulse", "rainbow": "pulse", "heartbeat": "pulse",
-        "ghosts": "whisper", "subdivide": "whisper", "sparkle": "whisper",
+    # ── The Scorpions (borrowed aerial lasers) ─────────────────────────────────────────────
+    # Rebuilt 2026-11-05 from what the user saw on the real unit (paged by hand with scorp_try):
+    # one shape per scene, a movement, a colour, and a SYMMETRY -- each laser plays its part
+    # from where it sits on the Map, the way the swivels do (_team / _sign_lag), so 1, 2 or 4+
+    # lasers (left / right / front / back / centre) all make sense. Edit a scene here, one word.
+    # Shapes are the manual's ch2 pattern numbers, picked by eye (memory: scorpion-shapes-by-eye).
+    SCORP_SHAPES = {"longlines": 22, "mountains": 15, "sine": 16, "dots": 30, "rainbowdots": 31}
+    # scene: (on normally, shape, movement, colour, symmetry)
+    #   movement  glide (top limit to bottom and back, full size) | breathe (full size to ~40%
+    #             and back, at mid height) | both | pulse_shrink (Fireworks: each blast full ->
+    #             40%, dark the last 25%) | pulse_grow (Heartbeat: 40% -> full, dark the last 25%)
+    #             | thin (Radar: glide while the size breathes between smallest and ~20%) | flat
+    #             (All: full size, straight out, still)
+    #   colour    match (nearest solid colour to the lights AROUND that laser) | multi (the
+    #             multi program) | strobe (match, plus the laser's strobe by the speed knob)
+    #   symmetry  together | mirror (left/right opposite, centre halfway) | ripple (phase
+    #             1/n apart across the stage) | ripple_soft (1/(2n), the Dark row) | ripple_fb
+    #             (front to back) | alternate (neighbours take turns each bar; one laser = on) |
+    #             sides (lit only while its own part of the stage is lit, in its colour) |
+    #             random (own phase AND a wandering speed, always the whole range)
+    # "On normally": every scene where the swivel / Background lasers are on, plus the user's
+    # picks (2026-11-05). Off ones light only with LASER held, a finger on Map, or a hot mic.
+    SCORP_LOOK = {
+        # Dark
+        "ocean":     (True,  "sine",        "glide",        "match", "mirror"),
+        "sparkle":   (True,  "dots",        "breathe",      "match", "random"),
+        "aurora":    (True,  "rainbowdots", "glide",        "multi", "mirror"),
+        "ghosts":    (True,  "longlines",   "both",         "match", "mirror"),
+        "chase":     (False, "longlines",   "breathe",      "match", "ripple_soft"),
+        "stars":     (True,  "dots",        "glide",        "match", "random"),
+        # Standard
+        "fireworks": (True,  "longlines",   "pulse_shrink", "multi", "together"),
+        "subdivide": (True,  "mountains",   "breathe",      "match", "ripple"),
+        "mirror":    (True,  "longlines",   "glide",        "match", "mirror"),
+        "rainbow":   (True,  "rainbowdots", "both",         "multi", "ripple"),
+        "layers":    (True,  "longlines",   "glide",        "match", "ripple_fb"),
+        "core":      (False, "mountains",   "breathe",      "match", "together"),
+        "normie":    (False, "longlines",   "glide",        "match", "together"),
+        # Crazy
+        "heartbeat": (True,  "sine",        "pulse_grow",   "match", "together"),
+        "radar":     (True,  "longlines",   "thin",         "match", "mirror"),
+        "split":     (False, "longlines",   "glide",        "match", "sides"),
+        "checkers":  (False, "mountains",   "glide",        "match", "alternate"),
+        "disco":     (True,  "dots",        "breathe",      "multi", "mirror"),
+        "shift":     (True,  "sine",        "glide",        "match", "ripple"),
+        # Hold
+        "everywhereallatonce": (True, "sine", "both",       "match", "sides"),
+        "siren":     (True,  "mountains",   "both",         "match", "mirror"),
+        "strobe":    (True,  "longlines",   "breathe",      "strobe", "together"),
+        "lightsabers": (True, "rainbowdots", "breathe",     "match", "ripple"),
+        "stage":     (False, "longlines",   "glide",        "match", "together"),
+        "audience":  (False, "longlines",   "glide",        "match", "together"),
+        "background": (False, "longlines",  "glide",        "match", "together"),
+        # Normal ("Make ALL's Laser just be flat and wide and stable at 0 degrees")
+        "all":       (False, "longlines",   "flat",         "match", "together"),
+        "hollywood": (False, "longlines",   "flat",         "match", "together"),
+        "pulse":     (False, "longlines",   "flat",         "match", "together"),
+        "off":       (False, "longlines",   "flat",         "match", "together"),
     }
-    # Each feel, built from the laser's own moves (user: "Built-ins, speed by knob"). Values:
-    #   units    "both" | "one" (the first only) | "turns" (one at a time, turn_beats each) |
-    #            "gaps" (one at a time, on_beats lit then off_beats dark)
-    #   zoom     an int = manual size (0 = full, 127 = smallest), or ("auto", v) = the built-in
-    #            shrink-and-grow at speed v (0..1)
-    #   (pan: always held straight, see _tick_scorp)
-    #   xroll, yroll, zroll   ("auto", v) the built-in sweep/roll at speed v, the second
-    #            unit the other way; ("sway", amp, beats) / ("swing", amp, beats) our slow sine
-    #            on the manual range; an int = a fixed manual value
-    #   tilt     "sway" = our slow sine inside the aim window, else held at home
-    #   strobe   v (0..1) the built-in strobe speed
-    # Every speed v is scaled by the scene's speed knob (SCORP_SPEED).
-    SCORP_RECIPES = {
-        "blast":   dict(units="both", zoom=("auto", 0.75),
-                        xroll=("auto", 0.3), zroll=("auto", 0.8)),
-        "strobe":  dict(units="both", zoom=30, strobe=0.55, zroll=("auto", 0.4)),
-        "duel":    dict(units="turns", turn_beats=4, zoom=0,
-                        zroll=("swing", 30, 8)),
-        "wave":    dict(units="both", zoom=40, tilt="sway",
-                        yroll=("auto", 0.2)),
-        "pulse":   dict(units="both", zoom=("auto", 0.35), zroll=("auto", 0.25)),
-        "whisper": dict(units="gaps", on_beats=8, off_beats=8, zoom=100,
-                        zroll=("auto", 0.1)),
-    }
-    # One scene's tweaks on top of its feel.
-    SCORP_SCENE = {
-        "radar": dict(units="one", zoom=("auto", 0.15)),          # "toned down"
-        "ghosts": dict(on_beats=4, off_beats=16),                  # "very gentle"
-        "fireworks": dict(burst=True),     # a zoom burst with each blast (see _tick_scorp)
-    }
-    # The manual's pattern numbers (1..32, chart on page 12), picked per scene from its shape.
-    SCORP_PATTERN = {
-        "everywhereallatonce": 8,  # star
-        "siren": 10,               # bow tie
-        "fireworks": 26,           # four diagonal strokes: a burst
-        "strobe": 7,               # cross
-        "lightsabers": 20,         # one straight line
-        "ocean": 16, "layers": 23, "mirror": 20, "aurora": 31,   # zigzag, two lines, line, arc
-        "radar": 24, "rainbow": 1, "heartbeat": 6,   # crosshair, circle, nested squares
-        "ghosts": 29, "subdivide": 28, "sparkle": 32,   # small circle, 4 squares, "Laser Sky"
-    }
-    SCORP_SPEED = (0.45, 0.7, 1.0, 1.35)    # Slow, Med, Fast, Ultra
+    # Timings at Slow/Med, found by eye 2026-11-05: a 13 s glide is the slowest that hides the
+    # 64 raw tilt steps, so the speed knob only ever speeds up (SCORP_SPEED).
+    SCORP_GLIDE_S = 13.0
+    SCORP_BREATHE_S = 6.0
+    SCORP_SPEED = (1.0, 1.0, 1.5, 2.0)      # Slow, Med, Fast, Ultra
+    SCORP_BOOST = 2.0                       # LASER held in a scene that's already on
+    SCORP_PULSE_LIT = 0.75                  # pulses: lit for this share of each beat, then dark
+    SCORP_RANDOM_TRIP_S = (10.0, 18.0)      # Random: a trip wanders between these
+    SCORP_STROBE = (0.3, 0.5, 0.75, 1.0)    # Strobe's laser strobe (0..1) by speed knob
+    SCORP_PROGRAM_SPEED = 80                # ch4 with the multi program (colour 255), by eye
+    SCORP_SIDE_X = 0.15                     # |x| under this on the Map = a centre laser
+    SCORP_POINT_ALIVE_S = 10.0              # Pointing > Lasers went quiet this long: let go
+    SCORP_LIMIT_SAVE_S = 1.0
+
+    @staticmethod
+    def SCORP_SIZE_RAW(pct):
+        """Size in % of full (100 = full, ~5 = the laser's smallest) -> raw manual zoom 0..127."""
+        return int(round(max(0.0, min(127.0, (100.0 - float(pct)) / 95.0 * 127.0))))
+
+    SCORP_BREATHE_TO = 40                   # % of full at the bottom of a breath (user, by eye)
+    SCORP_THIN_TO = 20                      # Radar: breathes between smallest and this %
+
     # The colour vote: every lit light votes for the nearest of the six laser colours, by how
-    # bright and how saturated it is. A clear winner (SCORP_VOTE_WIN of the vote) is the colour;
-    # a split vote (Rainbow) is the laser's own multi-colour. A new pick must last
-    # SCORP_COLOUR_HOLD_S before the lasers change, so a passing frame can't flicker them.
+    # bright and saturated it is, weighted by how near it is to the laser on the Map. A clear
+    # winner (SCORP_VOTE_WIN of the vote) is the colour; a split vote (Rainbow) is the laser's
+    # own multi-colour. A new pick must last SCORP_COLOUR_HOLD_S before the laser changes.
     SCORP_HUES = (("red", 0.0), ("yellow", 1 / 6), ("green", 1 / 3), ("cyan", 0.5),
                   ("blue", 2 / 3), ("magenta", 5 / 6))
     SCORP_VOTE_WIN = 0.45
     SCORP_COLOUR_HOLD_S = 0.6
     SCORP_VOTE_EVERY_S = 0.2
+    SCORP_NEAR = 0.6                        # vote weight halves every this far (Map units)
 
-    def _scorp_vote(self):
-        """The SCORP_COLOUR key the scene's lit lights vote for right now."""
+    def _scorp_cells(self):
+        """[(x, y) per light index] on the Map, both -1..1 (x left -> right, y back -> front),
+        or None with no map."""
+        eng = self.engine
+        lm = list(getattr(eng, "light_map", None) or [])
+        if not lm or not hasattr(eng, "_cell"):
+            return None
+        try:
+            cells = [eng._cell(i) for i in range(len(lm))]
+        except Exception:
+            return None
+        xs = [c[0] for c in cells]
+        ys = [c[1] for c in cells]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+
+        def norm(v, a, b):
+            return 0.0 if b <= a else 2.0 * (v - a) / (b - a) - 1.0
+        return [(norm(c[0], x0, x1), norm(c[1], y0, y1)) for c in cells]
+
+    def _scorp_team(self, dmx, cells=None):
+        """{start: dict(x, y, side, label, k, n, kfb)} for each Scorpion from its Map spot.
+        side -1 left / +1 right / 0 centre; k = order left to right, kfb = front to back. An
+        unplaced laser sits in the centre."""
+        eng = self.engine
+        lm = list(getattr(eng, "light_map", None) or [])
+        cells = self._scorp_cells() if cells is None else cells
+        out = {}
+        for st in dmx.scorp_starts:
+            a = "dmx:%d" % st
+            x = y = 0.0
+            if cells and a in lm:
+                x, y = cells[lm.index(a)]
+            side = -1 if x < -self.SCORP_SIDE_X else 1 if x > self.SCORP_SIDE_X else 0
+            out[st] = dict(x=x, y=y, side=side,
+                           label={-1: "Left", 1: "Right", 0: "Centre"}[side])
+        order = sorted(out, key=lambda s: (out[s]["x"], -out[s]["y"], s))
+        order_fb = sorted(out, key=lambda s: (-out[s]["y"], out[s]["x"], s))
+        for k, s in enumerate(order):
+            out[s]["k"] = k
+            out[s]["n"] = len(order)
+            out[s]["kfb"] = order_fb.index(s)
+        return out
+
+    def _scorp_vote(self, here=None, cells=None, area=None):
+        """(SCORP_COLOUR key or None, lit share 0..1) the lights vote for: weighted toward
+        `here` (x, y) when given; with `area` (side -1/0/+1) only that part of the stage counts.
+        None = nothing coloured lit (keep what's showing)."""
         try:
             lights = list(self.engine.virtual._lights)
         except AttributeError:
-            return self._scorp_col
+            return None, 0.0
         votes = {}
         total = 0.0
-        for d in lights:
+        lit = seen = 0
+        for i, d in enumerate(lights):
+            pos = cells[i] if cells and i < len(cells) else None
+            if area is not None and pos is not None:
+                x = pos[0]
+                if (area < 0 and x >= 0.0) or (area > 0 and x <= 0.0) or \
+                        (area == 0 and abs(x) > 1.0 / 3.0):
+                    continue
+            seen += 1
             if not d or not d.get("on"):
                 continue
             h, sat, v = colorsys.rgb_to_hsv(d["r"] / 255.0, d["g"] / 255.0, d["b"] / 255.0)
+            if v > 0.1:
+                lit += 1
             w = sat * v
-            if w <= 0.05:
+            if here is not None and pos is not None:
+                dist = math.hypot(pos[0] - here[0], pos[1] - here[1])
+                w *= 0.5 ** (dist / self.SCORP_NEAR)
+            if w <= 0.01:
                 continue
             key = min(self.SCORP_HUES, key=lambda kh: min(abs(h - kh[1]), 1.0 - abs(h - kh[1])))[0]
             votes[key] = votes.get(key, 0.0) + w
             total += w
+        share = lit / seen if seen else 0.0
         if total <= 0.0:
-            return self._scorp_col      # all white or dark: keep what's showing
+            return None, share
         key, w = max(votes.items(), key=lambda kv: kv[1])
-        return key if w >= self.SCORP_VOTE_WIN * total else "multi"
+        return (key if w >= self.SCORP_VOTE_WIN * total else "multi"), share
 
-    def _scorp_colour(self, now):
-        if now - self._scorp_vote_t >= self.SCORP_VOTE_EVERY_S:
-            self._scorp_vote_t = now
-            pick = self._scorp_vote()
-            if pick != self._scorp_want[0]:
-                self._scorp_want = (pick, now)
-            if pick != self._scorp_col and now - self._scorp_want[1] >= self.SCORP_COLOUR_HOLD_S:
-                self._scorp_col = pick
-        return DmxOutput.SCORP_COLOUR[self._scorp_col]
+    def _scorp_colour(self, st, now, pick):
+        """The colour key laser `st` shows: `pick` once it has lasted SCORP_COLOUR_HOLD_S."""
+        cols = self.__dict__.setdefault("_scorp_cols", {})
+        want = self.__dict__.setdefault("_scorp_wants", {})
+        cur = cols.get(st, "multi")
+        if pick is None:
+            return cur
+        if want.get(st, (None, 0.0))[0] != pick:
+            want[st] = (pick, now)
+        if pick != cur and now - want[st][1] >= self.SCORP_COLOUR_HOLD_S:
+            cols[st] = cur = pick
+        return cur
 
     @staticmethod
-    def _scorp_auto(v, side):
-        """A built-in sweep/roll at speed v (0..1): 128-191 slow -> fast, or for the other unit
-        (side -1) the reverse band, 192-255 fast -> slow."""
-        v = max(0.0, min(1.0, v))
-        return 128 + int(round(63 * v)) if side > 0 else 255 - int(round(63 * v))
+    def _tri(f):
+        """1 at f = 0, 0 at f = 0.5, 1 at f = 1: one steady trip there and back."""
+        return abs(1.0 - 2.0 * (f % 1.0))
+
+    def _scorp_random_f(self, st, t, base_s):
+        """Random's phase for laser `st`: a seeded offset plus a speed that wanders smoothly
+        (two slow incommensurate wobbles), so its trips run SCORP_RANDOM_TRIP_S long, scaled to
+        base_s, and never line up with another laser's -- no stored state."""
+        rng = self._rng("scorp-random", st)
+        lo, hi = self.SCORP_RANDOM_TRIP_S
+        mid = 0.5 * (lo + hi) / self.SCORP_GLIDE_S * base_s
+        r0 = 1.0 / mid
+        r1 = 0.5 * (1.0 / (lo / self.SCORP_GLIDE_S * base_s) - 1.0 / (hi / self.SCORP_GLIDE_S * base_s))
+        w1, w2 = 41.0 * rng.uniform(0.8, 1.25), 67.0 * rng.uniform(0.8, 1.25)
+        s1, s2 = rng.uniform(0, 2 * math.pi), rng.uniform(0, 2 * math.pi)
+        f = (rng.random() + r0 * t
+             - 0.5 * r1 * w1 / (2 * math.pi) * math.cos(2 * math.pi * t / w1 + s1)
+             - 0.5 * r1 * w2 / (2 * math.pi) * math.cos(2 * math.pi * t / w2 + s2))
+        return f % 1.0
+
+    def scorp_limits_of(self, st):
+        """(highest, lowest) -100..100 for laser `st` (Pointing > Lasers; default the whole range)."""
+        v = (getattr(self, "scorp_limits", None) or {}).get(str(st))
+        if not v:
+            return 100.0, -100.0
+        hi, lo = float(v[0]), float(v[1])
+        return max(hi, lo), min(hi, lo)
+
+    def set_scorp_limit(self, st, which, value):
+        hi, lo = self.scorp_limits_of(st)
+        value = max(-100.0, min(100.0, float(value)))
+        if which == "hi":
+            hi = max(value, lo)
+        else:
+            lo = min(value, hi)
+        self.__dict__.setdefault("scorp_limits", {})[str(int(st))] = [round(hi, 1), round(lo, 1)]
+        self._scorp_save_at = time.monotonic() + self.SCORP_LIMIT_SAVE_S
+        return hi, lo
+
+    def scorp_state(self, dmx):
+        """For /state (Pointing > Lasers): each laser's place, its limits, and what's pointing."""
+        team = self._scorp_team(dmx) if dmx is not None else {}
+        return {"lasers": [{"start": s, "label": t["label"], "k": t["k"]}
+                           for s, t in sorted(team.items(), key=lambda kv: kv[1]["k"])],
+                "limits": {str(s): list(self.scorp_limits_of(s)) for s in team},
+                "point": self.scorp_point if self._scorp_pointing() else None}
+
+    def _scorp_pointing(self):
+        sp = getattr(self, "scorp_point", None)
+        return (sp is not None
+                and time.monotonic() - getattr(self, "scorp_point_t", 0.0) < self.SCORP_POINT_ALIVE_S)
 
     @staticmethod
     def _scorp_try_vals(tr, k):
         """One unit's raw channels from a scorp_try body (its "each" entry already merged in).
         "zoom_wave": s = our own grow-and-shrink at one steady speed, full size to "zoom_to"
-        (raw 0..127, default 127 = smallest; 64 = half, 2026-11-05: "limit the shrink ... to the
-        middle", which the laser's own auto zoom can't) and back every s seconds, the second
-        unit half a wave behind -- one grows while the other shrinks
-        (2026-11-05), which the laser's own auto zoom can't promise: each runs its own clock.
-        "up_wave": s = up to +100, down to -100 and back every s seconds at one steady speed,
-        a triangle (2026-11-05: a sine "moves through the middle fastest"; the 64 raw tilt steps
-        show when it's slow, so ~13 s a trip = the speed that looked smooth). Its own auto tilt
-        reaches further down than up."""
+        (raw 0..127, default 127 = smallest) and back every s seconds, the second unit half a
+        wave behind. "up_wave": s = up to +100, down to -100 and back every s seconds at one
+        steady speed (a triangle: a sine "moves through the middle fastest")."""
         vals = {key: int(tr.get(key, 64 if key in ("pan", "tilt") else 0))  # unsent pan/tilt: middle
                 for key in DmxOutput.SCORP_CH if key != "mode"}
         vals["pattern"] = DmxOutput.SCORP_PAT_DMX(tr.get("pattern", 1))
         for key, ch in (("up", "tilt"), ("side", "pan")):     # our -100..100 aim wins
             if key in tr:
                 vals[ch] = DmxOutput.SCORP_AIM_DMX(tr[key])
-        up_wave = tr.get("up_wave")     # a steady glide through the whole -100..100 aim
+        up_wave = tr.get("up_wave")
         if up_wave:
-            f = (time.monotonic() / max(0.5, float(up_wave)) + 0.5 * (k % 2)) % 1.0
-            vals["tilt"] = DmxOutput.SCORP_AIM_DMX(400.0 * abs(f - 0.5) - 100.0)   # +100 at 0
+            f = time.monotonic() / max(0.5, float(up_wave)) + 0.5 * (k % 2)
+            vals["tilt"] = DmxOutput.SCORP_AIM_DMX(200.0 * HeadMotion._tri(f) - 100.0)
         wave = tr.get("zoom_wave")
         if wave:
-            f = (time.monotonic() / max(0.5, float(wave)) + 0.5 * (k % 2)) % 1.0
-            vals["zoom"] = int(round(float(tr.get("zoom_to", 127)) * (1.0 - 2.0 * abs(f - 0.5))))
+            f = time.monotonic() / max(0.5, float(wave)) + 0.5 * (k % 2)
+            vals["zoom"] = int(round(float(tr.get("zoom_to", 127)) * (1.0 - HeadMotion._tri(f))))
         return vals
 
     def _tick_scorp(self, dmx, now):
         eng = self.engine
+        starts = dmx.scorp_starts
+        if getattr(self, "_scorp_save_at", None) is not None and now >= self._scorp_save_at:
+            self._scorp_save_at = None
+            save_settings_keys(scorp_limits={k: list(v) for k, v in self.scorp_limits.items()})
         tr = getattr(self, "scorp_try", None)
         if tr is not None:              # the audition: these values, every scene
             self.scorp_lit = set()
             each = tr.get("each") or []
-            for k, st in enumerate(dmx.scorp_starts):
+            for k, st in enumerate(starts):
                 vals = self._scorp_try_vals(dict(tr, **(each[k] if k < len(each) else {})), k)
                 if vals["colour"] >= 15:
                     self.scorp_lit.add(st)
                 dmx.set_scorp(st, free_tilt=True, **vals)
             return
         name = getattr(eng, "current", None) or "off"
-        feel = self.SCORP_FEEL.get(name)
-        held = self.laser_held          # the board's LASER button: every laser, these too
-        starts = dmx.scorp_starts
         if getattr(eng, "_mapping_active", False):
-            # Remap: only the one being placed, a still multi-colour circle
+            # Remap: only the one being placed, a still multi-colour line
             placing = getattr(eng, "_mapping_scorp", None)
             self.scorp_lit = {placing} if placing in starts else set()
             for st in starts:
                 dmx.set_scorp(st, colour=DmxOutput.SCORP_COLOUR["multi"] if st == placing else 0,
-                              pattern=DmxOutput.SCORP_PAT_DMX(1), zoom=40, strobe=0, pan=64,
-                              tilt=dmx.scorp_tilt_home, xroll=0, yroll=0, zroll=0)
+                              pattern=DmxOutput.SCORP_PAT_DMX(self.SCORP_SHAPES["longlines"]),
+                              zoom=0, strobe=0, pan=DmxOutput.SCORP_AIM_MID,
+                              tilt=DmxOutput.SCORP_AIM_MID, xroll=0, yroll=0, zroll=0)
             return
-        # A finger on a Scorpion's Map spot turns its laser on, in any scene (2026-11-02: "If I
-        # put my finger on them, they need to turn their lasers on"). A mic light does the same
-        # while its mic is hot ("laser on while that mic is hot ... Same as if I held it down").
+        look = self.SCORP_LOOK.get(name, self.SCORP_LOOK["off"])
+        on_row, shape, move, colour_kind, sym = look
+        held = bool(self.laser_held)    # the board's LASER button: every laser, these too
+        # A finger on a Scorpion's Map spot lights it, in any scene (2026-11-02); a mic light
+        # does the same while its mic is hot.
         touched = (set(getattr(eng, "_ui_highlight", ()) or ())
                    | set(getattr(eng, "_mic_held", ()) or ()))
         lm = list(getattr(eng, "light_map", None) or [])
         hand = {st for st in starts if "dmx:%d" % st in lm and lm.index("dmx:%d" % st) in touched}
-        if (held or hand) and feel is None:
-            feel = "blast"
-        if feel is None or not dmx.scorp_lasers_on:
-            for st in starts:
-                dmx.set_scorp(st, colour=0)
-            self.scorp_lit = set()
-            return
-        rec = dict(self.SCORP_RECIPES[feel])
-        rec.update(self.SCORP_SCENE.get(name, {}))
+        boost = held and on_row         # already on + LASER: multi, both, faster
+        if boost:
+            move = "both" if move in ("glide", "breathe") else move
+            colour_kind = "multi"
+        pointing = self.scorp_point if self._scorp_pointing() else None
+        cells = self._scorp_cells()
+        team = self._scorp_team(dmx, cells)
         speed = max(0, min(3, int(getattr(eng, "scene_speeds", {}).get(name, 1))))
-        mul = self.SCORP_SPEED[speed]
+        mul = self.SCORP_SPEED[speed] * (self.SCORP_BOOST if boost else 1.0)
         beat_s = max(0.25, min(2.0, eng.tap.beat_seconds))
-        colour = self._scorp_colour(now)
-        n = len(starts)
-        units = rec["units"] if not held else "both"
-        if hand and not held and self.SCORP_FEEL.get(name) is None:
-            units = "hand"              # an off scene: only the touched ones
-        if units == "one":
-            lit = {0}
-        elif units == "turns":
-            lit = {eng._beat_index(beat_s * rec["turn_beats"]) % n}
-        elif units == "gaps":
-            on_b, off_b = rec["on_beats"], rec["off_beats"]
-            k = eng._beat_index(beat_s)
-            cyc = on_b + off_b
-            lit = {(k // cyc) % n} if k % cyc < on_b else set()
-        elif units == "hand":
-            lit = set()
-        else:
-            lit = set(range(n))
-        lit |= {k for k, st in enumerate(starts) if st in hand}
-        t = time.monotonic()
-
-        def manual(spec, side):         # ("sway"|"swing", amp, beats): our slow sine
-            amp, beats = spec[1], spec[2]
-            ph = math.sin(2.0 * math.pi * t / (beat_s * beats / mul))
-            return 64 + side * amp * ph
-
-        burst_on = True
-        burst_zoom = None
-        if rec.get("burst"):
-            # Fireworks: the beams start tiny with each blast and burst out to full size, then
-            # go dark before the next -- riding the scene's own blast clock (_fw_phase).
-            ph = getattr(eng, "_fw_phase", None)
-            if ph is not None and name == "fireworks":
-                burst_zoom = int(round(127 * max(0.0, 1.0 - ph / 0.15)))
-                burst_on = ph < 0.6
+        t = now                         # the head loop's monotonic clock
+        vote_due = now - getattr(self, "_scorp_vote_t", -1e9) >= self.SCORP_VOTE_EVERY_S
+        if vote_due:
+            self._scorp_vote_t = now
+        picks = self.__dict__.setdefault("_scorp_picks", {})
         self.scorp_lit = set()
-        for k, st in enumerate(starts):
-            side = 1 if k % 2 == 0 else -1
-            on = k in lit and (burst_on or st in hand)
+        for st in starts:
+            tm = team[st]
+            hi, lo = self.scorp_limits_of(st)
+            mid = 0.5 * (hi + lo)
+            if pointing and pointing.get("laser") == st:
+                # Pointing > Lasers: this one held at the limit being set, the scene goes on
+                up = hi if pointing.get("limit") == "hi" else lo
+                if vote_due:
+                    picks[st] = self._scorp_vote((tm["x"], tm["y"]), cells)
+                pick = picks.get(st, (None, 0.0))[0]
+                col = (255 if pick is None      # nothing coloured lit: the multi program
+                       else DmxOutput.SCORP_COLOUR[self._scorp_colour(st, now, pick)])
+                self.scorp_lit.add(st)
+                dmx.set_scorp(st, pattern=DmxOutput.SCORP_PAT_DMX(self.SCORP_SHAPES["longlines"]),
+                              colour=col if dmx.scorp_lasers_on else 0,
+                              strobe=self.SCORP_PROGRAM_SPEED if col == 255 else 0, zoom=0,
+                              pan=DmxOutput.SCORP_AIM_MID, tilt=DmxOutput.SCORP_AIM_DMX(up),
+                              xroll=0, yroll=0, zroll=0)
+                continue
+            # This laser's offset in the shared cycle, from where it sits
+            n = tm["n"]
+            off = 0.0
+            if sym == "mirror":
+                off = {-1: 0.0, 0: 0.25, 1: 0.5}[tm["side"]] if n > 1 else 0.0
+            elif sym == "ripple":
+                off = tm["k"] / float(n)
+            elif sym == "ripple_soft":
+                off = tm["k"] / (2.0 * n)
+            elif sym == "ripple_fb":
+                off = tm["kfb"] / float(n)
+            on = on_row or held or st in hand
+            if sym == "alternate" and n > 1 and st not in hand:
+                on = on and (eng._beat_index(beat_s * 4.0) + tm["k"]) % 2 == 0
+            area = tm["side"] if sym == "sides" else None
+            if vote_due:
+                picks[st] = self._scorp_vote((tm["x"], tm["y"]), cells, area)
+            pick, share = picks.get(st, (None, 0.0))
+            if sym == "sides" and not (held or st in hand) and share <= 0.0:
+                on = False              # its part of the stage is dark
+            glide_s = self.SCORP_GLIDE_S / mul
+            breathe_s = self.SCORP_BREATHE_S / mul
+            if sym == "random":
+                fg = self._scorp_random_f(st, t, glide_s)
+                fb = self._scorp_random_f(-st, t, breathe_s)
+            else:
+                fg = t / glide_s + off
+                fb = t / breathe_s + off
+            up, zoom = mid, 0
+            to = self.SCORP_SIZE_RAW(self.SCORP_BREATHE_TO)
+            if move in ("glide", "both", "thin"):
+                up = lo + (hi - lo) * self._tri(fg)
+            if move in ("breathe", "both"):
+                zoom = int(round(to * (1.0 - self._tri(fb))))
+            elif move == "thin":
+                small = self.SCORP_SIZE_RAW(0)
+                zoom = int(round(small - (small - self.SCORP_SIZE_RAW(self.SCORP_THIN_TO))
+                                 * self._tri(fb)))
+            elif move == "pulse_shrink":
+                ph = getattr(eng, "_fw_phase", None)
+                ph = (t / breathe_s) % 1.0 if ph is None or name != "fireworks" else ph
+                zoom = int(round(to * min(1.0, ph / self.SCORP_PULSE_LIT)))
+                on = on and ph < self.SCORP_PULSE_LIT
+            elif move == "pulse_grow":
+                stride = SceneEngine.HEARTBEAT_STRIDE_BEATS[speed] * beat_s
+                ph = eng._beat_frac(stride) if hasattr(eng, "_beat_frac") else (t / stride) % 1.0
+                zoom = int(round(to * (1.0 - min(1.0, ph / self.SCORP_PULSE_LIT))))
+                on = on and ph < self.SCORP_PULSE_LIT
+            elif move == "flat":
+                up = max(lo, min(hi, 0.0))
+            if not dmx.scorp_lasers_on:
+                on = False
+            strobe = 0
+            if colour_kind == "multi":
+                col = 255
+                strobe = self.SCORP_PROGRAM_SPEED
+            else:
+                col = DmxOutput.SCORP_COLOUR[self._scorp_colour(st, now, pick)]
+                if colour_kind == "strobe":
+                    strobe = 5 + int(round(250 * self.SCORP_STROBE[speed]))
             if on:
                 self.scorp_lit.add(st)
-            vals = {"colour": colour if on else 0,
-                    "pattern": DmxOutput.SCORP_PAT_DMX(self.SCORP_PATTERN.get(name, 1))}
-            z = rec.get("zoom", 0)
-            if burst_zoom is not None:
-                vals["zoom"] = burst_zoom
-            elif isinstance(z, tuple):
-                vals["zoom"] = 210 + int(round(45 * max(0.0, min(1.0, z[1] * mul))))
-            else:
-                vals["zoom"] = int(z)
-            # Pan is held straight: on the real unit it only squashes the shape thinner, it
-            # doesn't move it (2026-11-05: "we dont want to use left and right at all").
-            vals["pan"] = DmxOutput.SCORP_AIM_MID
-            for key in ("xroll", "yroll", "zroll"):
-                spec = rec.get(key, 0)
-                if isinstance(spec, tuple) and spec[0] == "auto":
-                    vals[key] = self._scorp_auto(spec[1] * mul, side)
-                elif isinstance(spec, tuple):
-                    vals[key] = int(round(manual(spec, side)))
-                else:
-                    vals[key] = int(spec)
-            home, span = dmx.scorp_tilt_home, dmx.scorp_tilt_span
-            vals["tilt"] = (home + span * math.sin(2.0 * math.pi * t / (beat_s * 16 / mul))
-                            if rec.get("tilt") == "sway" else home)
-            vals["strobe"] = (5 + int(round(250 * max(0.0, min(1.0, rec["strobe"] * mul))))
-                              if rec.get("strobe") else 0)
-            dmx.set_scorp(st, **vals)
+            dmx.set_scorp(st, pattern=DmxOutput.SCORP_PAT_DMX(self.SCORP_SHAPES[shape]),
+                          colour=col if on else 0, strobe=strobe, zoom=zoom,
+                          pan=DmxOutput.SCORP_AIM_MID, tilt=DmxOutput.SCORP_AIM_DMX(up),
+                          xroll=0, yroll=0, zroll=0)
 
     def _turn(self, name):
         """(laser on, light on) right now for a TURNS scene, or None for any other scene. The
@@ -29935,6 +30095,21 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if v.get("spot") in HeadMotion.SPOTS:
                         hm.set_spot(v["spot"], int(v["head"]), v["pan"], v["tilt"])
                         hm.point_seen_t = time.monotonic()
+                if "scorp_point" in body:
+                    # Pointing > Lasers: {"laser": start, "limit": "hi"|"lo"} | null, re-sent as
+                    # its keepalive; that laser holds at the limit, the scene plays on
+                    v = body["scorp_point"]
+                    if v and v.get("limit") in ("hi", "lo") and v.get("laser") is not None:
+                        hm.scorp_point = {"laser": int(v["laser"]), "limit": v["limit"]}
+                        hm.scorp_point_t = time.monotonic()
+                    else:
+                        hm.scorp_point = None
+                if "scorp_limit_set" in body:
+                    # {"laser", "limit", "value" -100..100}: saved ~1 s later
+                    v = body["scorp_limit_set"]
+                    if v.get("limit") in ("hi", "lo"):
+                        hm.set_scorp_limit(int(v["laser"]), v["limit"], float(v["value"]))
+                        hm.scorp_point_t = time.monotonic()
                 if "disco" in body:
                     hm.disco = bool(body["disco"])
                 self._json({"point": hm.point_state(),
@@ -31112,6 +31287,11 @@ def main():
                               if n in HeadMotion.SPOTS}
     except (TypeError, ValueError, AttributeError, IndexError) as e:
         print(f"[heads] Ignoring malformed head_spots: {e}")
+    try:
+        engine.heads.scorp_limits = {str(int(k)): [float(v[0]), float(v[1])]
+                                     for k, v in (settings.get("scorp_limits") or {}).items()}
+    except (TypeError, ValueError, AttributeError, IndexError) as e:
+        print(f"[heads] Ignoring malformed scorp_limits: {e}")
     if bool(settings.get("pulse_enabled", False)):
         engine.start_pulse()
         print("[pulse] Restoring Beat Light mode")

@@ -5,9 +5,10 @@ ADJ Mega Hex Par, 8-channel mode, at 260, 270, ...: colours split into R G B W A
 asked, dimmer full, shutter open (0-31 would be LEDs off), strobe-dark zeroes the colours, and
 the Fixed pars stop below 260.
 
-Chauvet Scorpion Dual RGB ILS at 400, 410, played by HeadMotion._tick_scorp: mode held at DMX,
-colour by the lights' vote (0 = laser off), off in scenes with no feel (Disco), one at a time
-in Lightsabers, strobing in Strobe, the LASER button and the Lasers box, tilt kept in its window.
+Chauvet Scorpion Dual RGB ILS at 400, 410, played by HeadMotion._tick_scorp from SCORP_LOOK:
+shape / movement / colour / symmetry per scene, each laser by its Map place (Mirror, Ripple,
+Sides, Alternate, Random), colour by the lights around it, per-laser limits, Pointing > Lasers,
+the LASER button (on / boost), a finger or hot mic, Remap, the Lasers box, scorp_try.
 
     PYTHONDONTWRITEBYTECODE=1 python3 hil/test_dmx_borrowed.py
 """
@@ -81,12 +82,15 @@ def main():
     check("a scene pixel never writes over its channels", bytes(sc.buf[399:420]) == before)
     check("primed dark, tilt at home", sc.buf[401] == 0 and sc.buf[405] == 64)
     sc.set_scorp(400, tilt=127)
-    check("tilt held inside the aim window", sc.buf[405] == 64 + 12, sc.buf[405])
+    check("tilt held inside the clean 32..96 stretch", sc.buf[405] == 96, sc.buf[405])
     nl = sl.DmxOutput({"backend": "null", "scorp": {"count": 2, "lasers": False}})
     nl.set_scorp(400, colour=54)
     check("Lasers box off: colour held 0", nl.buf[401] == 0)
 
-    print("7. Scorpions by scene")
+    print("7. Scorpions by scene (SCORP_LOOK, symmetry by Map place)")
+    HM = sl.HeadMotion
+    A = sl.DmxOutput.SCORP_AIM_DMX
+    TO = HM.SCORP_SIZE_RAW(HM.SCORP_BREATHE_TO)
 
     class Tap:
         beat_seconds = 0.5
@@ -100,101 +104,229 @@ def main():
         tap = Tap()
         virtual = Virt()
         beat = 0
+        frac = 0.0
+        light_map = []
 
         def _beat_index(self, beat_s):
             return self.beat
 
+        def _beat_frac(self, beat_s):
+            return self.frac
+
+        def _cell(self, i):
+            return (i, 0)
+
+    def rig(n):
+        """n Scorpions spread evenly across an 8-wide one-row Map (1 = the centre)."""
+        d = sl.DmxOutput({"backend": "null", "scorp": {"count": n}})
+        lm = ["x%d" % i for i in range(9)]
+        spots = [4] if n == 1 else [round(8 * k / (n - 1)) for k in range(n)]
+        for st, i in zip(d.scorp_starts, spots):
+            lm[i] = "dmx:%d" % st
+        return d, lm
+
     eng = Eng()
-    hm = object.__new__(sl.HeadMotion)
+    hm = object.__new__(HM)
     hm.engine = eng
     hm.laser_held_t = None
-    hm._scorp_col, hm._scorp_want, hm._scorp_vote_t = "multi", ("multi", 0.0), 0.0
+    hm.scorp_try = None
+    hm.scorp_limits, hm.scorp_point, hm.scorp_point_t = {}, None, 0.0
+    hm._scorp_save_at = None
     blue = {"r": 0, "g": 0, "b": 255, "on": True}
+    red = {"r": 255, "g": 0, "b": 0, "on": True}
+    dark = {"r": 0, "g": 0, "b": 0, "on": False}
+    sc, eng.light_map = rig(2)
 
-    def tick(scene, lights=None, t=0.0):
+    def tick(scene, lights=None, t=0.0, d=None):
+        d = d or sc
+        hm._scorp_save_at = None        # never write the real settings.json from a test
         eng.current = scene
-        eng.virtual._lights = lights if lights is not None else [blue] * 6
-        for k in range(3):              # past the vote's hold time
-            hm._tick_scorp(sc, t + k * 0.7)
+        eng.virtual._lights = lights if lights is not None else [blue] * len(eng.light_map)
+        hm._scorp_vote_t = -1e9
+        for k in range(3):              # past the colour's hold time, same motion clock
+            hm._tick_scorp(d, 1000.0 + k * 0.7)
+            hm._scorp_vote_t = -1e9
+        hm._tick_scorp(d, t)
 
-    def cols():
-        return [sc.buf[st - 1 + 2] for st in sc.scorp_starts]
+    def ch(d, key):
+        return [d.buf[st - 1 + sl.DmxOutput.SCORP_CH[key] - 1] for st in d.scorp_starts]
 
-    tick("ocean", t=10.0)
-    check("Ocean: both lit, blue, zigzag, DMX mode",
-          cols() == [70, 70] and sc.buf[400] == (16 - 1) * 8 + 4 and sc.buf[399] == 0,
-          (cols(), sc.buf[400]))
-    tick("disco", t=20.0)
-    check("Disco: off", cols() == [0, 0], cols())
-    tick("lightsabers", t=30.0)
-    check("Lightsabers: one at a time", sorted(cols()) == [0, 70], cols())
-    eng.beat = 1
-    tick("lightsabers", t=31.0)
+    def cols(d=None):
+        return ch(d or sc, "colour")
+
+    tick("ocean", t=0.0)
+    check("Ocean: both lit, blue, sine waves, DMX mode", cols() == [70, 70]
+          and ch(sc, "pattern") == [sl.DmxOutput.SCORP_PAT_DMX(16)] * 2 and sc.buf[399] == 0,
+          (cols(), ch(sc, "pattern")))
+    check("...Mirror: left at the top while right is at the bottom",
+          ch(sc, "tilt") == [A(100), A(-100)], ch(sc, "tilt"))
+    check("...pan always straight", ch(sc, "pan") == [64, 64], ch(sc, "pan"))
+    tick("ocean", t=HM.SCORP_GLIDE_S / 4)
+    check("...a steady glide: a quarter trip = halfway", ch(sc, "tilt") == [A(0), A(0)],
+          ch(sc, "tilt"))
+    tick("disco", t=0.0)
+    check("Disco: on, multi program, dots, breathe, mirrored",
+          cols() == [255, 255] and ch(sc, "zoom") == [0, TO]
+          and ch(sc, "pattern") == [sl.DmxOutput.SCORP_PAT_DMX(30)] * 2, (cols(), ch(sc, "zoom")))
+    tick("chase", t=0.0)
+    check("Chase: LASER only = dark", cols() == [0, 0], cols())
+    hm.laser_held = True
+    tick("chase", t=0.0)
+    check("...LASER held: on with its own look (match, long lines)", cols() == [70, 70]
+          and ch(sc, "pattern") == [sl.DmxOutput.SCORP_PAT_DMX(22)] * 2, cols())
+    tick("ocean", t=HM.SCORP_GLIDE_S / 8)
+    check("LASER held in Ocean: boost = multi program, size moving too",
+          cols() == [255, 255] and ch(sc, "zoom") != [0, 0], (cols(), ch(sc, "zoom")))
+    tick("all", t=5.0)
+    check("All with LASER: flat, full size, straight out",
+          ch(sc, "tilt") == [64, 64] and ch(sc, "zoom") == [0, 0] and cols() == [70, 70])
+    tick("checkers", t=0.0)
     a = cols()
-    eng.beat = 2
-    tick("lightsabers", t=32.0)
-    check("...and they take turns", a != cols() and sorted(cols()) == [0, 70], (a, cols()))
-    tick("radar", t=40.0)
-    check("Radar (toned down): the first one only", cols() == [70, 0], cols())
-    rainbow = [{"r": r, "g": g, "b": b, "on": True}
-               for r, g, b in ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0))]
-    tick("rainbow", rainbow, t=50.0)
-    check("Rainbow: a split vote is the laser's multi-colour", cols() == [22, 22], cols())
-    tick("strobe", t=60.0)
-    check("Strobe: lit and strobing", cols() == [70, 70] and sc.buf[402] > 4, sc.buf[402])
-    hm.laser_held_t = sl.time.monotonic()
-    tick("disco", t=70.0)
-    check("LASER button held: on even in Disco", cols() == [70, 70], cols())
-    hm.laser_held_t = None
-    eng.light_map = ["dmx:100", "dmx:400", "dmx:410"]
-    eng._ui_highlight = {2}
-    tick("disco", t=75.0)
-    check("finger on the 2nd: only it lights, even in Disco", cols() == [0, 70], cols())
-    check("...and Map rings it green", hm.scorp_lit == {410}, hm.scorp_lit)
-    eng._ui_highlight = set()
-    tick("disco", t=76.0)
-    check("...lift the finger: off", cols() == [0, 0] and not hm.scorp_lit, cols())
-    eng._mic_held = {1}
-    tick("disco", t=76.5)
-    check("a hot mic on the 1st lights it like a finger", cols() == [70, 0], cols())
-    eng._mic_held = set()
+    eng.beat = 1
+    tick("checkers", t=0.0)
+    check("Checkers (Alternate): neighbours take turns each bar",
+          sorted(a) == [0, 70] and cols() == a[::-1], (a, cols()))
+    eng.beat = 0
+    hm.laser_held = False
+    tick("fireworks", t=0.0)
+    eng._fw_phase = 0.0
+    tick("fireworks", t=0.0)
+    z0 = ch(sc, "zoom")
+    eng._fw_phase = 0.375
+    tick("fireworks", t=0.0)
+    zh = ch(sc, "zoom")
+    eng._fw_phase = 0.8
+    tick("fireworks", t=0.0)
+    check("Fireworks: full size at the blast, shrinking, dark the last 25%",
+          z0 == [0, 0] and zh == [TO // 2] * 2 and cols() == [0, 0], (z0, zh, cols()))
+    eng.frac = 0.0
+    tick("heartbeat", t=0.0)
+    zs = ch(sc, "zoom")
+    eng.frac = 0.74
+    tick("heartbeat", t=0.0)
+    zb = ch(sc, "zoom")
+    eng.frac = 0.8
+    tick("heartbeat", t=0.0)
+    check("Heartbeat: starts small, grows, dark the last 25%",
+          zs == [TO, TO] and zb[0] < 3 and cols() == [0, 0], (zs, zb, cols()))
+    eng.frac = 0.0
+    zr = set()
+    for i in range(20):
+        tick("radar", t=i * 0.37)
+        zr |= set(ch(sc, "zoom"))
+    check("Radar: thin, between smallest and 20%",
+          min(zr) >= HM.SCORP_SIZE_RAW(20) and max(zr) <= 127 and len(zr) > 3, sorted(zr))
+    half = [red] * 4 + [dark] * 5
+    tick("everywhereallatonce", half, t=0.0)
+    check("Everywhere (Sides): lit only where its side is lit, in that colour",
+          cols() == [38, 0], cols())
+    tick("ocean", [red] * 4 + [blue] * 5, t=0.0)
+    check("Match by area: red on the left, blue on the right", cols() == [38, 70], cols())
+    rainbow = [{"r": r, "g": g, "b": b, "on": True} for r, g, b in
+               ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0))] * 3
+    tick("shift", rainbow[:9], t=0.0)
+    check("a split vote is the laser's multi-colour", 22 in cols(), cols())
+    tick("strobe", t=0.0)
+    check("Strobe: lit, strobing by the speed knob", cols() == [70, 70]
+          and ch(sc, "strobe")[0] == 5 + round(250 * HM.SCORP_STROBE[1]), ch(sc, "strobe"))
+    tr = set()
+    apart = False
+    for i in range(60):
+        tick("stars", t=i * 3.1)
+        tr |= set(ch(sc, "tilt"))
+        if ch(sc, "tilt")[0] != ch(sc, "tilt")[1]:
+            apart = True
+    check("Random (Stars): always inside the range, the lasers don't line up",
+          min(tr) >= 32 and max(tr) <= 96 and max(tr) - min(tr) > 50 and apart, sorted(tr))
+
+    d4, eng.light_map = rig(4)
+    tick("subdivide", t=0.0, d=d4)
+    want = [int(round(TO * (1 - HM._tri(k / 4.0)))) for k in range(4)]
+    check("Ripple with 4: a quarter cycle apart, left to right", ch(d4, "zoom") == want,
+          (ch(d4, "zoom"), want))
+    hm.laser_held = True
+    tick("chase", t=0.0, d=d4)
+    want = [int(round(TO * (1 - HM._tri(k / 8.0)))) for k in range(4)]
+    check("Soft ripple (Dark row): an eighth apart", ch(d4, "zoom") == want, ch(d4, "zoom"))
+    hm.laser_held = False
+    d1, eng.light_map = rig(1)
+    tick("ocean", t=0.0, d=d1)
+    check("one laser in the centre: Mirror plays phase 0", ch(d1, "tilt") == [A(100)])
+    tick("everywhereallatonce", [dark] * 3 + [red] * 3 + [dark] * 3, t=0.0, d=d1)
+    check("...Sides with a centre laser follows the middle lights", cols(d1) == [38], cols(d1))
+    tick("checkers", t=0.0, d=d1)
+    hm.laser_held = True
+    tick("checkers", t=0.0, d=d1)
+    check("...Alternate with one laser just stays on", cols(d1) == [70], cols(d1))
+    hm.laser_held = False
+
+    sc, eng.light_map = rig(2)
+    hm.set_scorp_limit(400, "hi", 50)
+    hm.set_scorp_limit(400, "lo", 0)
+    hi, lo = hm.scorp_limits_of(400)
+    hm.set_scorp_limit(400, "hi", -40)
+    check("limits: highest can't go below lowest", hm.scorp_limits_of(400) == (0.0, 0.0),
+          hm.scorp_limits_of(400))
+    hm.set_scorp_limit(400, "hi", 50)
+    tl = set()
+    for i in range(30):
+        tick("ocean", t=i * 0.9)
+        tl.add(ch(sc, "tilt")[0])
+    check("...the left laser glides only between its own limits", (hi, lo) == (50.0, 0.0)
+          and min(tl) == A(50) and max(tl) == A(0), sorted(tl))
+    hm.scorp_point, hm.scorp_point_t = {"laser": 410, "limit": "lo"}, sl.time.monotonic()
+    hm.set_scorp_limit(410, "lo", -60)
+    tick("chase", t=0.0)
+    check("Pointing > Lasers: the picked laser lit at its limit, the other plays on (dark)",
+          cols() == [0, 70] and ch(sc, "tilt")[1] == A(-60), (cols(), ch(sc, "tilt")))
+    st = hm.scorp_state(sc)
+    check("...state lists the lasers left to right with their limits",
+          [x["label"] for x in st["lasers"]] == ["Left", "Right"]
+          and st["limits"]["410"] == [100.0, -60.0] and st["point"]["laser"] == 410, st)
+    hm.scorp_point_t -= 11.0
+    tick("chase", t=0.0)
+    check("...quiet 10 s: handed back to the scene", cols() == [0, 0], cols())
+    hm.scorp_limits = {}
     eng._mapping_active, eng._mapping_scorp = True, 400
-    tick("ocean", t=77.0)
+    tick("ocean", t=0.0)
     check("Remap: only the one being placed shows", cols() == [22, 0], cols())
     eng._mapping_active = False
+    eng.light_map = ["dmx:100", "dmx:400", "dmx:410"]
+    eng._ui_highlight = {2}
+    tick("chase", [blue] * 3, t=0.0)
+    check("finger on the 2nd: only it lights, even in a LASER-only scene", cols() == [0, 70],
+          cols())
+    check("...and Map rings it green", hm.scorp_lit == {410}, hm.scorp_lit)
+    eng._ui_highlight = set()
+    tick("chase", [blue] * 3, t=0.0)
+    check("...lift the finger: off", cols() == [0, 0] and not hm.scorp_lit, cols())
     nl2 = sl.DmxOutput({"backend": "null", "scorp": {"count": 2, "lasers": False}})
-    eng.current = "ocean"
-    hm._tick_scorp(nl2, 80.0)
-    check("Lasers box off: dark in Ocean", [nl2.buf[401], nl2.buf[411]] == [0, 0])
+    tick("ocean", [blue] * 3, t=0.0, d=nl2)
+    check("Lasers box off: dark in Ocean", cols(nl2) == [0, 0])
     mf = sl.DmxOutput({"backend": "null", "scorp": {"count": 2}})
     f = mf._strobe_masked(bytes(sc.buf))
     check("strobe-dark (held scene button) turns them off", f[401] == 0 and f[411] == 0)
+
     hm.scorp_try = {"pattern": 20, "colour": 54, "tilt": 120, "zoom": 40}
-    tick("disco", t=90.0)
-    check("scorp_try: held as sent, even in Disco, tilt not clamped, pan middle",
+    tick("chase", t=0.0)
+    check("scorp_try: held as sent, in any scene, tilt not clamped, pan middle",
           cols() == [54, 54] and sc.buf[400] == 19 * 8 + 4 and sc.buf[405] == 120
           and sc.buf[403] == 40 and sc.buf[404] == 64, list(sc.buf[399:409]))
-    A = sl.DmxOutput.SCORP_AIM_DMX
     check("aim translator: +100 up = 32, 0 straight = 64, -100 down = 96, clamped",
           (A(100), A(0), A(-100), A(250), A(50)) == (32, 64, 96, 32, 48))
     hm.scorp_try = {"pattern": 22, "colour": 54, "up": 50, "side": -100}
-    tick("disco", t=90.5)
+    tick("chase", t=0.0)
     check("scorp_try up/side go through the translator",
           sc.buf[405] == 48 and sc.buf[404] == 96, list(sc.buf[399:409]))
-    hm.scorp_try = {"pattern": 22, "colour": 70, "each": [{}, {"colour": 38}], "zoom_wave": 8}
-    tick("disco", t=90.7)
-    z = (sc.buf[403], sc.buf[413])
-    check("scorp_try each: per-unit colour; zoom_wave: the two opposite",
-          cols() == [70, 38] and abs(z[0] + z[1] - 127) <= 1, (cols(), z))
-    hm.scorp_try = {"pattern": 22, "colour": 255, "up_wave": 20}
-    tick("disco", t=90.8)
-    check("scorp_try up_wave stays inside the clean 32..96 aim", 32 <= sc.buf[405] <= 96,
-          sc.buf[405])
     hm.scorp_try = None
-    tick("disco", t=91.0)
-    check("...cleared: back to the scene (Disco off)", cols() == [0, 0], cols())
-    bad = [k for k in sl.HeadMotion.SCORP_FEEL if k not in sl.SceneEngine.SCENE_NAMES]
-    check("every SCORP_FEEL scene is a real scene id", not bad, bad)
+    tick("chase", t=0.0)
+    check("...cleared: back to the scene (Chase dark)", cols() == [0, 0], cols())
+    bad = [k for k in HM.SCORP_LOOK if k not in sl.SceneEngine.SCENE_NAMES]
+    check("every SCORP_LOOK scene is a real scene id", not bad, bad)
+    miss = sorted(sl.SceneEngine.SCENE_NAMES - set(HM.SCORP_LOOK))
+    check("...and every scene has a look", not miss, miss)
+    bad = [k for k, v in HM.SCORP_LOOK.items() if v[1] not in HM.SCORP_SHAPES]
+    check("...with a known shape", not bad, bad)
 
     print("PASS" if not FAILED else "FAIL: %s" % ", ".join(FAILED))
     sys.exit(0 if not FAILED else 1)
