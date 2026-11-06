@@ -186,6 +186,10 @@ def main():
     z = (sc.buf[403], sc.buf[413])
     check("scorp_try each: per-unit colour; zoom_wave: the two opposite",
           cols() == [70, 38] and abs(z[0] + z[1] - 127) <= 1, (cols(), z))
+    hm.scorp_try = {"pattern": 22, "colour": 255, "up_wave": 20}
+    tick("disco", t=90.8)
+    check("scorp_try up_wave stays inside the clean 32..96 aim", 32 <= sc.buf[405] <= 96,
+          sc.buf[405])
     hm.scorp_try = None
     tick("disco", t=91.0)
     check("...cleared: back to the scene (Disco off)", cols() == [0, 0], cols())

@@ -7135,13 +7135,19 @@ class HeadMotion:
         """One unit's raw channels from a scorp_try body (its "each" entry already merged in).
         "zoom_wave": s = our own smooth grow-and-shrink, full <-> smallest and back every s
         seconds, the second unit half a wave behind -- one grows while the other shrinks
-        (2026-11-05), which the laser's own auto zoom can't promise: each runs its own clock."""
+        (2026-11-05), which the laser's own auto zoom can't promise: each runs its own clock.
+        "up_wave": s = up to +100, down to -100 and back every s seconds (its own auto tilt
+        reaches further down than up)."""
         vals = {key: int(tr.get(key, 64 if key in ("pan", "tilt") else 0))  # unsent pan/tilt: middle
                 for key in DmxOutput.SCORP_CH if key != "mode"}
         vals["pattern"] = DmxOutput.SCORP_PAT_DMX(tr.get("pattern", 1))
         for key, ch in (("up", "tilt"), ("side", "pan")):     # our -100..100 aim wins
             if key in tr:
                 vals[ch] = DmxOutput.SCORP_AIM_DMX(tr[key])
+        up_wave = tr.get("up_wave")     # our slow sine through the whole -100..100 aim
+        if up_wave:
+            ph = 2.0 * math.pi * time.monotonic() / max(0.5, float(up_wave)) + math.pi * (k % 2)
+            vals["tilt"] = DmxOutput.SCORP_AIM_DMX(100.0 * math.sin(ph))
         wave = tr.get("zoom_wave")
         if wave:
             ph = 2.0 * math.pi * time.monotonic() / max(0.5, float(wave)) + math.pi * (k % 2)
@@ -29896,8 +29902,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                if k in DmxOutput.SCORP_CH and k != "mode" or k == "pattern"}
                         out.update({k: max(-100.0, min(100.0, float(x))) for k, x in d.items()
                                     if k in ("up", "side")})
-                        if d.get("zoom_wave") is not None:
-                            out["zoom_wave"] = max(0.0, float(d["zoom_wave"]))
+                        for wk in ("zoom_wave", "up_wave"):
+                            if d.get(wk) is not None:
+                                out[wk] = max(0.0, float(d[wk]))
                         return out
                     engine.heads.scorp_try = None if v is None else dict(
                         _scorp_try_clean(v),
