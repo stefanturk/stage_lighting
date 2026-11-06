@@ -7041,7 +7041,8 @@ class HeadMotion:
     #             and back, at mid height) | both | pulse_shrink (Fireworks: each blast full ->
     #             40%, dark the last 25%) | pulse_grow (Heartbeat: 40% -> full, dark the last 25%)
     #             | thin (Radar: glide while the size breathes between smallest and ~20%) | flat
-    #             (All: full size, straight out, still)
+    #             (All: full size, straight out, still). "Straight out" is each laser's own
+    #             calibrated height (scorp_straight_of), not the middle of its limits.
     #   colour    match (nearest solid colour to the lights AROUND that laser) | multi (the
     #             multi program) | strobe (match, plus the laser's strobe by the speed knob)
     #   symmetry  together | mirror (left/right opposite, centre halfway) | ripple (phase
@@ -7245,14 +7246,30 @@ class HeadMotion:
         hi, lo = float(v[0]), float(v[1])
         return max(hi, lo), min(hi, lo)
 
-    def set_scorp_limit(self, st, which, value):
+    def scorp_straight_of(self, st):
+        """Laser `st`'s "straight out" for this venue, -100..100 (default 0), set on its own in
+        Pointing > Lasers -- NOT the middle of the limits (2026-11-05: "straight out is not
+        overwritten by new max and min. Its not necessarily exactly in between them"). Kept
+        inside the limits when used. Breathe, the pulses and Flat sit here."""
+        v = (getattr(self, "scorp_limits", None) or {}).get(str(st))
+        s = float(v[2]) if v and len(v) > 2 else 0.0
         hi, lo = self.scorp_limits_of(st)
+        return max(lo, min(hi, s))
+
+    def set_scorp_limit(self, st, which, value):
+        """which: "hi" / "lo" (the glide's ends) or "straight"."""
+        hi, lo = self.scorp_limits_of(st)
+        v = (getattr(self, "scorp_limits", None) or {}).get(str(st))
+        straight = float(v[2]) if v and len(v) > 2 else 0.0
         value = max(-100.0, min(100.0, float(value)))
         if which == "hi":
             hi = max(value, lo)
-        else:
+        elif which == "lo":
             lo = min(value, hi)
-        self.__dict__.setdefault("scorp_limits", {})[str(int(st))] = [round(hi, 1), round(lo, 1)]
+        else:
+            straight = max(lo, min(hi, value))
+        self.__dict__.setdefault("scorp_limits", {})[str(int(st))] = [
+            round(hi, 1), round(lo, 1), round(straight, 1)]
         self._scorp_save_at = time.monotonic() + self.SCORP_LIMIT_SAVE_S
         return hi, lo
 
@@ -7261,7 +7278,8 @@ class HeadMotion:
         team = self._scorp_team(dmx) if dmx is not None else {}
         return {"lasers": [{"start": s, "label": t["label"], "k": t["k"]}
                            for s, t in sorted(team.items(), key=lambda kv: kv[1]["k"])],
-                "limits": {str(s): list(self.scorp_limits_of(s)) for s in team},
+                "limits": {str(s): list(self.scorp_limits_of(s)) + [self.scorp_straight_of(s)]
+                           for s in team},
                 "point": self.scorp_point if self._scorp_pointing() else None}
 
     def _scorp_pointing(self):
@@ -7347,10 +7365,10 @@ class HeadMotion:
         for st in starts:
             tm = team[st]
             hi, lo = self.scorp_limits_of(st)
-            mid = 0.5 * (hi + lo)
+            mid = self.scorp_straight_of(st)     # "straight out" for this venue
             if pointing and pointing.get("laser") == st:
                 # Pointing > Lasers: this one held at the limit being set, the scene goes on
-                up = hi if pointing.get("limit") == "hi" else lo
+                up = {"hi": hi, "lo": lo}.get(pointing.get("limit"), mid)
                 if vote_due:
                     picks[st] = self._scorp_vote((tm["x"], tm["y"]), cells)
                 pick = picks.get(st, (None, 0.0))[0]
@@ -7412,7 +7430,7 @@ class HeadMotion:
                 zoom = int(round(to * (1.0 - min(1.0, ph / self.SCORP_PULSE_LIT))))
                 on = on and ph < self.SCORP_PULSE_LIT
             elif move == "flat":
-                up = max(lo, min(hi, 0.0))
+                up = mid
             if not dmx.scorp_lasers_on:
                 on = False
             strobe = 0
@@ -30099,7 +30117,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Pointing > Lasers: {"laser": start, "limit": "hi"|"lo"} | null, re-sent as
                     # its keepalive; that laser holds at the limit, the scene plays on
                     v = body["scorp_point"]
-                    if v and v.get("limit") in ("hi", "lo") and v.get("laser") is not None:
+                    if v and v.get("limit") in ("hi", "lo", "straight") and v.get("laser") is not None:
                         hm.scorp_point = {"laser": int(v["laser"]), "limit": v["limit"]}
                         hm.scorp_point_t = time.monotonic()
                     else:
@@ -30107,7 +30125,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if "scorp_limit_set" in body:
                     # {"laser", "limit", "value" -100..100}: saved ~1 s later
                     v = body["scorp_limit_set"]
-                    if v.get("limit") in ("hi", "lo"):
+                    if v.get("limit") in ("hi", "lo", "straight"):
                         hm.set_scorp_limit(int(v["laser"]), v["limit"], float(v["value"]))
                         hm.scorp_point_t = time.monotonic()
                 if "disco" in body:
@@ -31288,7 +31306,7 @@ def main():
     except (TypeError, ValueError, AttributeError, IndexError) as e:
         print(f"[heads] Ignoring malformed head_spots: {e}")
     try:
-        engine.heads.scorp_limits = {str(int(k)): [float(v[0]), float(v[1])]
+        engine.heads.scorp_limits = {str(int(k)): [float(x) for x in v[:3]]
                                      for k, v in (settings.get("scorp_limits") or {}).items()}
     except (TypeError, ValueError, AttributeError, IndexError) as e:
         print(f"[heads] Ignoring malformed scorp_limits: {e}")

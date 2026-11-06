@@ -274,6 +274,15 @@ def main():
         tl.add(ch(sc, "tilt")[0])
     check("...the left laser glides only between its own limits", (hi, lo) == (50.0, 0.0)
           and min(tl) == A(50) and max(tl) == A(0), sorted(tl))
+    check("Straight defaults to 0, not the middle of the limits", hm.scorp_straight_of(400) == 0.0)
+    hm.set_scorp_limit(400, "straight", 20)
+    tick("all", t=0.0)
+    check("...set on its own, it's where Breathe / pulses / Flat sit; limits leave it alone",
+          hm.scorp_limits_of(400) == (50.0, 0.0) and hm.scorp_straight_of(400) == 20.0, 
+          hm.scorp_limits[str(400)])
+    hm.set_scorp_limit(400, "hi", 10)
+    check("...a limit moved past it keeps it inside", hm.scorp_straight_of(400) == 10.0)
+    hm.set_scorp_limit(400, "hi", 50)
     hm.scorp_point, hm.scorp_point_t = {"laser": 410, "limit": "lo"}, sl.time.monotonic()
     hm.set_scorp_limit(410, "lo", -60)
     tick("chase", t=0.0)
@@ -282,7 +291,7 @@ def main():
     st = hm.scorp_state(sc)
     check("...state lists the lasers left to right with their limits",
           [x["label"] for x in st["lasers"]] == ["Left", "Right"]
-          and st["limits"]["410"] == [100.0, -60.0] and st["point"]["laser"] == 410, st)
+          and st["limits"]["410"] == [100.0, -60.0, 0.0] and st["point"]["laser"] == 410, st)
     hm.scorp_point_t -= 11.0
     tick("chase", t=0.0)
     check("...quiet 10 s: handed back to the scene", cols() == [0, 0], cols())

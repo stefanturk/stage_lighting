@@ -3145,9 +3145,10 @@
       <div id="pt-lasers-ui" class="hidden">
         <div class="pt-label">Laser</div>
         <div class="pt-row" id="pl-lasers"></div>
-        <div class="pt-label">Limit</div>
+        <div class="pt-label">Set</div>
         <div class="pt-row" id="pl-limits">
           <button id="pl-hi" onclick="pickLaserLimit('hi')">Highest</button>
+          <button id="pl-st" onclick="pickLaserLimit('straight')">Straight</button>
           <button id="pl-lo" onclick="pickLaserLimit('lo')">Lowest</button>
         </div>
         <div class="pt-aim">
@@ -7044,13 +7045,14 @@
   function _plValue(laser, limit) {
     const loc = _plLocal[laser] && _plLocal[laser][limit];
     if (loc != null) return loc;
-    const v = _plState().limits[String(laser)] || [100, -100];
-    return limit === 'hi' ? v[0] : v[1];
+    const v = _plState().limits[String(laser)] || [100, -100, 0];
+    return limit === 'hi' ? v[0] : limit === 'lo' ? v[1] : (v[2] ?? 0);
   }
   function _plSet(laser, limit, value) {
     const hi = _plValue(laser, 'hi'), lo = _plValue(laser, 'lo');
     value = Math.max(-100, Math.min(100, value));
-    value = limit === 'hi' ? Math.max(value, lo) : Math.min(value, hi);
+    value = limit === 'hi' ? Math.max(value, lo)
+      : limit === 'lo' ? Math.min(value, hi) : Math.max(lo, Math.min(hi, value));
     (_plLocal[laser] = _plLocal[laser] || {})[limit] = Math.round(value);
     _renderPointing();
   }
@@ -7089,12 +7091,14 @@
     }
     document.getElementById('pl-hi').classList.toggle('on', _plLimit === 'hi');
     document.getElementById('pl-lo').classList.toggle('on', _plLimit === 'lo');
+    document.getElementById('pl-st').classList.toggle('on', _plLimit === 'straight');
     const live = _plLaser != null;
     document.getElementById('pl-pad').classList.toggle('off', !live);
     document.getElementById('pl-hint').textContent = live ? '' : 'No laser to aim';
     document.getElementById('pl-readout').textContent = live
-      ? `Highest ${_plValue(_plLaser, 'hi')} · Lowest ${_plValue(_plLaser, 'lo')} `
-        + `(100 = as high as it goes, 0 = straight out, -100 = as low)`
+      ? `Highest ${_plValue(_plLaser, 'hi')} · Straight ${_plValue(_plLaser, 'straight')} · `
+        + `Lowest ${_plValue(_plLaser, 'lo')}  (100 = as high as it can go, -100 = as low; `
+        + `Straight is where Breathe, the pulses and All sit)`
       : '';
   }
   function _ptSet(head, pan, tilt, undoable) {
