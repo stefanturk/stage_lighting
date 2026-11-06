@@ -2938,6 +2938,10 @@
           <input id="dmx-scorp-lasers" type="checkbox" checked onchange="applyDmxScorp('lasers', this); syncAllLasers()">
           <span class="device-sku">Lasers</span>
         </label>
+        <label class="device-check" title="Up/down glide. Off: every scene plays the same but stays level, held at Straight (Admin > Pointing > Lasers). Handy before the venue is set up.">
+          <input id="dmx-scorp-glide" type="checkbox" checked onchange="applyDmxScorp('glide', this)">
+          <span class="device-sku">Up/down</span>
+        </label>
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
@@ -6298,6 +6302,7 @@
       document.getElementById('dmx-scorp-on').checked = setResp.dmx_scorp_on !== false;
       scIn.disabled = setResp.dmx_scorp_on === false;
       document.getElementById('dmx-scorp-lasers').checked = setResp.dmx_scorp_lasers !== false;
+      document.getElementById('dmx-scorp-glide').checked = setResp.dmx_scorp_glide !== false;
       syncAllLasers();
       scorpAddrs = setResp.dmx_scorp_addresses || [];
       showScorpAddrs();

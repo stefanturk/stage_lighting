@@ -309,6 +309,13 @@ def main():
     eng._ui_highlight = set()
     tick("chase", [blue] * 3, t=0.0)
     check("...lift the finger: off", cols() == [0, 0] and not hm.scorp_lit, cols())
+    ng = sl.DmxOutput({"backend": "null", "scorp": {"count": 2, "glide": False}})
+    tg = set()
+    for i in range(10):
+        tick("ocean", [blue] * 3, t=i * 1.3, d=ng)
+        tg |= set(ch(ng, "tilt"))
+    check("Up/down box off: Ocean stays level at straight out", tg == {64} and cols(ng) == [70, 70],
+          (sorted(tg), cols(ng)))
     nl2 = sl.DmxOutput({"backend": "null", "scorp": {"count": 2, "lasers": False}})
     tick("ocean", [blue] * 3, t=0.0, d=nl2)
     check("Lasers box off: dark in Ocean", cols(nl2) == [0, 0])

@@ -5102,7 +5102,11 @@ class DmxOutput:
     # around its Map spot by vote, not a pixel. Tilt is only ever manual, inside the clean
     # 32..96 stretch (SCORP_AIM_DMX), never an auto sweep; each laser's own up/down limits are
     # set in Pointing > Lasers (HeadMotion.scorp_limits).
-    SCORP_DEFAULTS = {"count": 0, "start": 400, "spacing": 10, "on": True, "lasers": True}
+    # glide: the Devices "Up/down" box (2026-11-05). Off = every scene plays as usual but never
+    # moves up/down, holding each laser at its calibrated straight out -- one controllable
+    # plane, e.g. before the venue's limits are set.
+    SCORP_DEFAULTS = {"count": 0, "start": 400, "spacing": 10, "on": True, "lasers": True,
+                      "glide": True}
     SCORP_MAX = 4
     SCORP_FOOTPRINT = 10
     SCORP_CH = {"mode": 1, "pattern": 2, "colour": 3, "strobe": 4, "zoom": 5, "pan": 6,
@@ -5220,6 +5224,7 @@ class DmxOutput:
                               if ss + k * ssp + self.SCORP_FOOTPRINT - 1 <= 512]
                              if self.scorp_on else [])
         self.scorp_lasers_on = bool(sc["lasers"])
+        self.scorp_glide_on = bool(sc["glide"])
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
@@ -7431,6 +7436,8 @@ class HeadMotion:
                 on = on and ph < self.SCORP_PULSE_LIT
             elif move == "flat":
                 up = mid
+            if not getattr(dmx, "scorp_glide_on", True):
+                up = mid                # Devices "Up/down" off: one plane, at straight out
             if not dmx.scorp_lasers_on:
                 on = False
             strobe = 0
@@ -29303,6 +29310,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_scorp_count": dmx_output().scorp_count,
                             "dmx_scorp_max": DmxOutput.SCORP_MAX,
                             "dmx_scorp_lasers": dmx_output().scorp_lasers_on,
+                            "dmx_scorp_glide": dmx_output().scorp_glide_on,
                             "dmx_scorp_addresses": DmxOutput(dict(
                                 s.get("dmx") or {}, scorp=dict(
                                     (s.get("dmx") or {}).get("scorp") or {}, on=True,
@@ -30244,7 +30252,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         or "dmx_hex_on" in body or "dmx_hex_count" in body
                         or "dmx_hex_uv" in body
                         or "dmx_scorp_on" in body or "dmx_scorp_count" in body
-                        or "dmx_scorp_lasers" in body):
+                        or "dmx_scorp_lasers" in body or "dmx_scorp_glide" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -30280,8 +30288,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                 n = None
                             if n is not None:
                                 d["hex"] = dict(d.get("hex") or {}, count=n)
-                        # The Scorpions' row (2026-11-02): on, qty, Lasers
-                        for key in ("on", "lasers"):
+                        # The Scorpions' row (2026-11-02): on, qty, Lasers, Up/down glide
+                        for key in ("on", "lasers", "glide"):
                             if "dmx_scorp_" + key in body:
                                 d["scorp"] = dict(d.get("scorp") or {},
                                                   **{key: bool(body["dmx_scorp_" + key])})
