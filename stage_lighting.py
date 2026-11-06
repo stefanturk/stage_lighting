@@ -7043,19 +7043,20 @@ class HeadMotion:
     #            "gaps" (one at a time, on_beats lit then off_beats dark)
     #   zoom     an int = manual size (0 = full, 127 = smallest), or ("auto", v) = the built-in
     #            shrink-and-grow at speed v (0..1)
-    #   pan, xroll, yroll, zroll   ("auto", v) the built-in sweep/roll at speed v, the second
+    #   (pan: always held straight, see _tick_scorp)
+    #   xroll, yroll, zroll   ("auto", v) the built-in sweep/roll at speed v, the second
     #            unit the other way; ("sway", amp, beats) / ("swing", amp, beats) our slow sine
     #            on the manual range; an int = a fixed manual value
     #   tilt     "sway" = our slow sine inside the aim window, else held at home
     #   strobe   v (0..1) the built-in strobe speed
     # Every speed v is scaled by the scene's speed knob (SCORP_SPEED).
     SCORP_RECIPES = {
-        "blast":   dict(units="both", zoom=("auto", 0.75), pan=("auto", 0.5),
+        "blast":   dict(units="both", zoom=("auto", 0.75),
                         xroll=("auto", 0.3), zroll=("auto", 0.8)),
         "strobe":  dict(units="both", zoom=30, strobe=0.55, zroll=("auto", 0.4)),
-        "duel":    dict(units="turns", turn_beats=4, zoom=0, pan=("sway", 30, 8),
+        "duel":    dict(units="turns", turn_beats=4, zoom=0,
                         zroll=("swing", 30, 8)),
-        "wave":    dict(units="both", zoom=40, pan=("sway", 40, 16), tilt="sway",
+        "wave":    dict(units="both", zoom=40, tilt="sway",
                         yroll=("auto", 0.2)),
         "pulse":   dict(units="both", zoom=("auto", 0.35), zroll=("auto", 0.25)),
         "whisper": dict(units="gaps", on_beats=8, off_beats=8, zoom=100,
@@ -7225,7 +7226,10 @@ class HeadMotion:
                 vals["zoom"] = 210 + int(round(45 * max(0.0, min(1.0, z[1] * mul))))
             else:
                 vals["zoom"] = int(z)
-            for key in ("pan", "xroll", "yroll", "zroll"):
+            # Pan is held straight: on the real unit it only squashes the shape thinner, it
+            # doesn't move it (2026-11-05: "we dont want to use left and right at all").
+            vals["pan"] = DmxOutput.SCORP_AIM_MID
+            for key in ("xroll", "yroll", "zroll"):
                 spec = rec.get(key, 0)
                 if isinstance(spec, tuple) and spec[0] == "auto":
                     vals[key] = self._scorp_auto(spec[1] * mul, side)
