@@ -405,6 +405,9 @@
                                 linear-gradient(90deg, #222 1px, transparent 1px);
               background-size: 25% 25%; }
     .pt-pad.off { opacity: 0.35; }
+    .pt-pad.pl-pad { width: min(160px, 40vw); aspect-ratio: auto; height: min(340px, 60vh);
+                     background-size: 100% 10%; }
+    #pt-lasers-ui.hidden, #pt-lights-ui.hidden { display: none; }
     .pt-pad .pt-arrow { position: absolute; color: #777; font-size: 26px; line-height: 1;
                         padding: 10px; pointer-events: none; }
     .pt-pad .pt-hint { position: absolute; inset: 0; display: flex; align-items: center;
@@ -3132,6 +3135,30 @@
   <div id="pointing-modal" class="device-filter-modal page-modal hidden">
     <div class="device-filter-inner wide-panel page-inner">
       <h3>Pointing</h3>
+      <!-- Lights | Lasers (2026-11-05): Lasers sets each DMX Scorpion's highest / lowest aim.
+           The picked laser lights and holds at that limit, the scene keeps playing, and the
+           pad moves it up/down only. -->
+      <div class="pt-row" id="pt-mode">
+        <button id="pt-mode-lights" class="on" onclick="pickPointMode('lights')">Lights</button>
+        <button id="pt-mode-lasers" onclick="pickPointMode('lasers')">Lasers</button>
+      </div>
+      <div id="pt-lasers-ui" class="hidden">
+        <div class="pt-label">Laser</div>
+        <div class="pt-row" id="pl-lasers"></div>
+        <div class="pt-label">Limit</div>
+        <div class="pt-row" id="pl-limits">
+          <button id="pl-hi" onclick="pickLaserLimit('hi')">Highest</button>
+          <button id="pl-lo" onclick="pickLaserLimit('lo')">Lowest</button>
+        </div>
+        <div class="pt-aim">
+          <div class="pt-pad pl-pad off" id="pl-pad"><div class="pt-hint" id="pl-hint"></div>
+            <div class="pt-arrow" style="top:6px;left:50%;transform:translateX(-50%)">&#9650;</div>
+            <div class="pt-arrow" style="bottom:6px;left:50%;transform:translateX(-50%)">&#9660;</div>
+          </div>
+          <div><div class="pt-readout" id="pl-readout"></div></div>
+        </div>
+      </div>
+      <div id="pt-lights-ui">
       <div class="pt-label">Spot</div>
       <div class="pt-row" id="pt-spots"></div>
       <div class="pt-label">Head</div>
@@ -3147,6 +3174,7 @@
         <div>
           <div class="pt-readout" id="pt-readout"></div>
         </div>
+      </div>
       </div>
       <div class="device-filter-actions page-actions">
         <button class="audio-tab" onclick="pointUndo()">Undo</button>
@@ -7000,7 +7028,74 @@
     return v ? [v[0], v[1]] : [0, 0];
   }
   function _ptSendMode() {
-    _postHeads({ point: { spot: _ptSpot, edit: _ptEdit ? _ptHead : null } });
+    if (_ptMode === 'lasers') {
+      _postHeads({ point: { spot: null }, scorp_point: _plLaser != null
+        ? { laser: _plLaser, limit: _plLimit } : null });
+      return;
+    }
+    _postHeads({ point: { spot: _ptSpot, edit: _ptEdit ? _ptHead : null }, scorp_point: null });
+  }
+
+  // ── Pointing > Lasers: each DMX Scorpion's highest / lowest aim, -100..100 ──
+  let _ptMode = 'lights', _plLaser = null, _plLimit = 'hi', _plLocal = {}, _plUndo = [];
+  const PL_PAD = 100;           // aim units across the whole pad's height
+  const PL_STEP = 5;            // an arrow tap
+  function _plState() { return (headPoint && headPoint.scorp) || { lasers: [], limits: {} }; }
+  function _plValue(laser, limit) {
+    const loc = _plLocal[laser] && _plLocal[laser][limit];
+    if (loc != null) return loc;
+    const v = _plState().limits[String(laser)] || [100, -100];
+    return limit === 'hi' ? v[0] : v[1];
+  }
+  function _plSet(laser, limit, value) {
+    const hi = _plValue(laser, 'hi'), lo = _plValue(laser, 'lo');
+    value = Math.max(-100, Math.min(100, value));
+    value = limit === 'hi' ? Math.max(value, lo) : Math.min(value, hi);
+    (_plLocal[laser] = _plLocal[laser] || {})[limit] = Math.round(value);
+    _renderPointing();
+  }
+  function _plFlush(laser, limit) {
+    _postHeads({ scorp_limit_set: { laser, limit, value: _plValue(laser, limit) } });
+  }
+  function pickPointMode(m) {
+    _ptMode = m;
+    if (m === 'lasers' && _plLaser == null) {
+      const ls = _plState().lasers;
+      _plLaser = ls.length ? ls[0].start : null;
+    }
+    _renderPointing();
+    _ptSendMode();
+  }
+  function pickLaser(st) { _plLaser = st; _renderPointing(); _ptSendMode(); }
+  function pickLaserLimit(l) { _plLimit = l; _renderPointing(); _ptSendMode(); }
+  function _renderLaserPointing() {
+    const ls = _plState().lasers;
+    if (_plLaser != null && !ls.some(l => l.start === _plLaser)) _plLaser = null;
+    if (_plLaser == null && ls.length) { _plLaser = ls[0].start; setTimeout(_ptSendMode, 0); }
+    const row = document.getElementById('pl-lasers');
+    const k = ls.map(l => l.start + l.label).join() + '|' + _plLaser;
+    if (row.dataset.k !== k) {
+      row.dataset.k = k;
+      row.innerHTML = '';
+      ls.forEach((l, i) => {
+        const b = document.createElement('button');
+        b.textContent = `Laser ${i + 1} · ${l.label}`;
+        b.title = `DMX address ${l.start}`;
+        b.classList.toggle('on', _plLaser === l.start);
+        b.onclick = () => pickLaser(l.start);
+        row.appendChild(b);
+      });
+      if (!ls.length) row.textContent = 'No DMX Scorpion set up (Devices).';
+    }
+    document.getElementById('pl-hi').classList.toggle('on', _plLimit === 'hi');
+    document.getElementById('pl-lo').classList.toggle('on', _plLimit === 'lo');
+    const live = _plLaser != null;
+    document.getElementById('pl-pad').classList.toggle('off', !live);
+    document.getElementById('pl-hint').textContent = live ? '' : 'No laser to aim';
+    document.getElementById('pl-readout').textContent = live
+      ? `Highest ${_plValue(_plLaser, 'hi')} · Lowest ${_plValue(_plLaser, 'lo')} `
+        + `(100 = as high as it goes, 0 = straight out, -100 = as low)`
+      : '';
   }
   function _ptSet(head, pan, tilt, undoable) {
     if (undoable) _ptUndo.push({ spot: _ptSpot, head, prev: _ptAngle(_ptSpot, head) });
@@ -7022,6 +7117,8 @@
     if (_ptHead == null) _ptHead = _ptHeads()[0] ?? null;
     _ptUndo = [];
     _ptLocal = {};
+    _plUndo = [];
+    _plLocal = {};
     document.getElementById('pointing-modal').classList.remove('hidden');
     _renderPointing();
     _ptSendMode();
@@ -7032,12 +7129,20 @@
     _ptOpen = false;
     clearInterval(_ptAlive);
     _ptAlive = null;
-    _postHeads({ point: { spot: null } });
+    _postHeads({ point: { spot: null }, scorp_point: null });
     document.getElementById('pointing-modal').classList.add('hidden');
   }
   function pickPointSpot(spot) { _ptSpot = spot; _renderPointing(); _ptSendMode(); }
   function pickPointHead(head) { _ptHead = head; _renderPointing(); _ptSendMode(); }
   function pointUndo() {
+    if (_ptMode === 'lasers') {
+      const u = _plUndo.pop();
+      if (!u) return;
+      (_plLocal[u.laser] = _plLocal[u.laser] || {})[u.limit] = u.prev;
+      _plFlush(u.laser, u.limit);
+      _renderPointing();
+      return;
+    }
     const u = _ptUndo.pop();
     if (!u) return;
     (_ptLocal[u.spot] = _ptLocal[u.spot] || {})[u.head] = u.prev;
@@ -7050,6 +7155,11 @@
     return sl && sl.channel != null ? `Mic ${i + 1} · Ch ${sl.channel}` : `Mic ${i + 1}`;
   }
   function _renderPointing() {
+    document.getElementById('pt-mode-lights').classList.toggle('on', _ptMode === 'lights');
+    document.getElementById('pt-mode-lasers').classList.toggle('on', _ptMode === 'lasers');
+    document.getElementById('pt-lights-ui').classList.toggle('hidden', _ptMode !== 'lights');
+    document.getElementById('pt-lasers-ui').classList.toggle('hidden', _ptMode !== 'lasers');
+    if (_ptMode === 'lasers') { _renderLaserPointing(); return; }
     const saved = (headPoint && headPoint.saved) || {};
     const spots = document.getElementById('pt-spots');
     const sk = PT_SPOTS.map(([k]) => k + (_ptSpot === k ? '*' : '') + ((saved[k] || []).length ? '+' : '')).join();
@@ -7149,6 +7259,50 @@
         _ptSet(drag.head, p + step[0], t + step[1], false);
       }
       _ptFlush(drag.head);
+      drag = null;
+    };
+    pad.addEventListener('pointerup', up);
+    pad.addEventListener('pointercancel', up);
+    pad.addEventListener('lostpointercapture', up);
+  })();
+
+  // The lasers' pad: up/down only. Drag and the laser follows; an arrow tap nudges PL_STEP.
+  (function wireLaserPad() {
+    const pad = document.getElementById('pl-pad');
+    if (!pad) return;
+    let drag = null, lastSend = 0, pending = null;
+    pad.addEventListener('pointerdown', (e) => {
+      if (_plLaser == null) return;
+      e.preventDefault();
+      try { pad.setPointerCapture(e.pointerId); } catch (_) {}
+      const base = _plValue(_plLaser, _plLimit);
+      _plUndo.push({ laser: _plLaser, limit: _plLimit, prev: base });
+      drag = { y: e.clientY, base, laser: _plLaser, limit: _plLimit, moved: false };
+    });
+    pad.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      if (!drag.moved && Math.abs(e.clientY - drag.y) < 6) return;
+      drag.moved = true;
+      const r = pad.getBoundingClientRect();
+      _plSet(drag.laser, drag.limit, drag.base - (e.clientY - drag.y) / r.height * PL_PAD);
+      const now = Date.now();
+      if (now - lastSend >= 50) { lastSend = now; _plFlush(drag.laser, drag.limit); }
+      else {
+        clearTimeout(pending);
+        const d = drag;
+        pending = setTimeout(() => _plFlush(d.laser, d.limit), 60);
+      }
+    });
+    const up = (e) => {
+      if (!drag) return;
+      clearTimeout(pending);
+      if (!drag.moved) {
+        const r = pad.getBoundingClientRect();
+        const v = e && e.type === 'pointerup' ? (e.clientY - r.top) / r.height : 0.5;
+        if (v > 0.3 && v < 0.7) { _plUndo.pop(); drag = null; return; }
+        _plSet(drag.laser, drag.limit, drag.base + (v <= 0.3 ? PL_STEP : -PL_STEP));
+      }
+      _plFlush(drag.laser, drag.limit);
       drag = null;
     };
     pad.addEventListener('pointerup', up);
