@@ -7136,18 +7136,20 @@ class HeadMotion:
         "zoom_wave": s = our own smooth grow-and-shrink, full <-> smallest and back every s
         seconds, the second unit half a wave behind -- one grows while the other shrinks
         (2026-11-05), which the laser's own auto zoom can't promise: each runs its own clock.
-        "up_wave": s = up to +100, down to -100 and back every s seconds (its own auto tilt
-        reaches further down than up)."""
+        "up_wave": s = up to +100, down to -100 and back every s seconds at one steady speed,
+        a triangle (2026-11-05: a sine "moves through the middle fastest"; the 64 raw tilt steps
+        show when it's slow, so ~13 s a trip = the speed that looked smooth). Its own auto tilt
+        reaches further down than up."""
         vals = {key: int(tr.get(key, 64 if key in ("pan", "tilt") else 0))  # unsent pan/tilt: middle
                 for key in DmxOutput.SCORP_CH if key != "mode"}
         vals["pattern"] = DmxOutput.SCORP_PAT_DMX(tr.get("pattern", 1))
         for key, ch in (("up", "tilt"), ("side", "pan")):     # our -100..100 aim wins
             if key in tr:
                 vals[ch] = DmxOutput.SCORP_AIM_DMX(tr[key])
-        up_wave = tr.get("up_wave")     # our slow sine through the whole -100..100 aim
+        up_wave = tr.get("up_wave")     # a steady glide through the whole -100..100 aim
         if up_wave:
-            ph = 2.0 * math.pi * time.monotonic() / max(0.5, float(up_wave)) + math.pi * (k % 2)
-            vals["tilt"] = DmxOutput.SCORP_AIM_DMX(100.0 * math.sin(ph))
+            f = (time.monotonic() / max(0.5, float(up_wave)) + 0.5 * (k % 2)) % 1.0
+            vals["tilt"] = DmxOutput.SCORP_AIM_DMX(400.0 * abs(f - 0.5) - 100.0)   # +100 at 0
         wave = tr.get("zoom_wave")
         if wave:
             ph = 2.0 * math.pi * time.monotonic() / max(0.5, float(wave)) + math.pi * (k % 2)
