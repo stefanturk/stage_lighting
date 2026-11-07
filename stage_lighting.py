@@ -13362,6 +13362,15 @@ class SceneEngine:
     # blindly on a timer. A prolonged loss of lock naturally drags the average down to DARK with
     # no separate "how long has it been unlocked" timer needed. See _auto_choose_group.
     AUTO_WINDOW_BEATS = 64
+    # "Scene length" (2026-11-06, "I want it to stay on a given scene for longer ... 2x longer, 4x
+    # longer, or On Change"): how many windows Auto Scene stays on one scene. "change" waits up to
+    # the 4x ceiling but switches EARLY on a split-second silence or a lasting loudness shift
+    # (_auto_change_due), never before AUTO_CHANGE_MIN_BEATS.
+    AUTO_LENGTHS = {"1": 1, "2": 2, "4": 4, "change": 4}
+    AUTO_CHANGE_MIN_BEATS = 32      # 8 bars on a scene before On Change may switch it
+    AUTO_GAP_S = 0.3                # a silence this long, then sound again = a change point
+    AUTO_SHIFT_RATIO = 1.7          # the last bar's loudness vs the last 8 bars': up or down
+    AUTO_SHIFT_HOLD_BEATS = 4       # ...held for a bar before it counts
     # 2026-09: raised from 0.30/0.60 — tracking got good enough that confidence sat above 0.60
     # almost all the time, so DARK had effectively stopped firing. Shifted the whole scheme up:
     # DARK now needs genuinely uncertain tracking (<0.70) to fire, and CRAZY only becomes
@@ -13681,6 +13690,11 @@ class SceneEngine:
         # average takes (CRAZY outright vs random(STANDARD, CRAZY) on every decision after). See
         # _auto_choose_group.
         self._auto_first_decision = True
+        self.auto_length = "1"          # Scene length: "1" | "2" | "4" | "change" (_auto_window_beats)
+        self._auto_e_t = None           # On Change's loudness averages (_auto_change_due)
+        self._auto_e_short = self._auto_e_long = None
+        self._auto_dev_bi = None
+        self._auto_gap_seen = False
         # Last group a window boundary actually decided on ("DARK"/"STANDARD"/"CRAZY"), None before
         # the first decision. Published in /state (see _auto_state_readout) so the UI can show
         # what Auto Scene is doing, not just that it's on.
@@ -19187,7 +19201,7 @@ class SceneEngine:
             pool = self._favorite_pool(group)
             candidates = [s for s in pool if s != restore] or pool
             bi = self._beat_index(max(0.05, self.tap.beat_seconds))
-            self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+            self._auto_window_next_beat = bi + self._auto_window_beats()
             self._auto_window_conf_sum = 0.0
             self._auto_window_conf_n = 0
             self._auto_first_decision = True
@@ -19833,7 +19847,7 @@ class SceneEngine:
                 # already did this and picked the actual scene; this just makes the same reset
                 # happen unconditionally, including with Auto Dim off (where nothing else does).
                 self._auto_current_group = "STANDARD"
-                self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                self._auto_window_next_beat = bi + self._auto_window_beats()
                 self._auto_window_conf_sum = 0.0
                 self._auto_window_conf_n = 0
                 self._auto_first_decision = True
@@ -20865,7 +20879,7 @@ class SceneEngine:
             # Snap the change targets to "the next beat grid position + a full interval"
             # so the first auto change is a full interval away, landing on a beat.
             bi = self._beat_index(self.tap.beat_seconds)
-            self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+            self._auto_window_next_beat = bi + self._auto_window_beats()
             self._auto_window_conf_sum = 0.0
             self._auto_window_conf_n = 0
             self._auto_first_decision = True
@@ -20885,7 +20899,7 @@ class SceneEngine:
         if not self.auto_on:
             return
         bi = self._beat_index(self.tap.beat_seconds)
-        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+        self._auto_window_next_beat = bi + self._auto_window_beats()
         self._auto_window_conf_sum = 0.0
         self._auto_window_conf_n = 0
 
@@ -20916,7 +20930,7 @@ class SceneEngine:
         if not self.auto_on:
             return
         bi = self._beat_index(max(0.05, self.tap.beat_seconds))
-        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+        self._auto_window_next_beat = bi + self._auto_window_beats()
         self._auto_window_conf_sum = 0.5
         self._auto_window_conf_n = 1
         self._auto_first_decision = False
@@ -20934,6 +20948,65 @@ class SceneEngine:
         r, g, b = self.AUTO_COLORS[idx]
         self._update_staged_color(r, g, b)
         self._apply_drift_to_scene(from_color_change=True)
+
+    def set_auto_length(self, value):
+        """Scene length: "1" | "2" | "4" | "change". Restarts the window from now so the new
+        length applies in full, not from wherever the old one stood. False if not a length."""
+        value = str(value)
+        if value not in self.AUTO_LENGTHS:
+            return False
+        self.auto_length = value
+        bi = self._beat_index(max(0.05, self.tap.beat_seconds))
+        self._auto_window_next_beat = bi + self._auto_window_beats()
+        self._auto_e_short = self._auto_e_long = None
+        self._auto_dev_bi = None
+        self._auto_gap_seen = False
+        return True
+
+    def _auto_window_beats(self):
+        """Beats between Auto Scene picks: AUTO_WINDOW_BEATS x the Scene length (1/2/4, or
+        On Change's 4x ceiling)."""
+        return self.AUTO_WINDOW_BEATS * self.AUTO_LENGTHS.get(self.auto_length, 1)
+
+    def _auto_change_due(self, bi, now, level, silent_for, beat_s):
+        """On Change only: True when the music itself has turned a page. (1) A gap: a silence of
+        AUTO_GAP_S or more, then sound again -- shorter than Auto Dim's park, which only fires on
+        a long one. (2) A shift: the last bar's loudness (EMA) sits AUTO_SHIFT_RATIO above or
+        below the last 8 bars' (EMA) for AUTO_SHIFT_HOLD_BEATS -- a chorus landing, or the band
+        dropping to a verse. Never inside AUTO_CHANGE_MIN_BEATS of the last pick. Fed once per
+        auto-loop tick; the two averages restart from the present after every firing so one
+        change fires once. A better detector (chords) replaces just this function."""
+        if self.auto_length != "change":
+            self._auto_gap_seen = False
+            return False
+        dt = max(0.0, now - (self._auto_e_t or now))
+        self._auto_e_t = now
+        short_tau, long_tau = 4.0 * beat_s, 32.0 * beat_s
+        if self._auto_e_short is None:
+            self._auto_e_short = self._auto_e_long = level
+        else:
+            a = 1.0 - math.exp(-dt / short_tau)
+            b = 1.0 - math.exp(-dt / long_tau)
+            self._auto_e_short += a * (level - self._auto_e_short)
+            self._auto_e_long += b * (level - self._auto_e_long)
+        if silent_for >= self.AUTO_GAP_S:
+            self._auto_gap_seen = True
+        gap = self._auto_gap_seen and silent_for < AUDIO_DIM_SOUND_S
+        lo, hi = self._auto_e_long, self._auto_e_short
+        shifted = lo > 0.005 and (hi > lo * self.AUTO_SHIFT_RATIO or hi < lo / self.AUTO_SHIFT_RATIO)
+        if not shifted:
+            self._auto_dev_bi = None
+        elif self._auto_dev_bi is None:
+            self._auto_dev_bi = bi
+        held_long = shifted and bi - self._auto_dev_bi >= self.AUTO_SHIFT_HOLD_BEATS
+        on_scene = bi - (self._auto_window_next_beat - self._auto_window_beats())
+        if gap:
+            self._auto_gap_seen = False
+        if on_scene < self.AUTO_CHANGE_MIN_BEATS or not (gap or held_long):
+            return False
+        self._auto_e_long = self._auto_e_short      # one change, one firing
+        self._auto_dev_bi = None
+        return True
 
     def _auto_choose_group(self):
         """Which scene GROUP the just-finished 16-bar window earns, per the auto-scene state
@@ -20970,7 +21043,7 @@ class SceneEngine:
         _auto_first_decision-gated CRAZY-outright rule in _auto_choose_group); the only thing a
         resume does differently is already done by the time this reads _auto_current_group, so
         there's nothing distinct left to show the operator."""
-        total_bars = self.AUTO_WINDOW_BEATS // 4
+        total_bars = self._auto_window_beats() // 4
         if self._auto_silent_active:
             return {
                 "auto_group": "SILENCE",
@@ -20979,7 +21052,7 @@ class SceneEngine:
                 "auto_window_conf": 0.0,
             }
         bi = self._beat_index(max(0.05, self.tap.beat_seconds))
-        start = self._auto_window_next_beat - self.AUTO_WINDOW_BEATS
+        start = self._auto_window_next_beat - self._auto_window_beats()
         bar = min(total_bars, max(0, int((bi - start) // 4)) + 1)
         n = self._auto_window_conf_n
         avg = (self._auto_window_conf_sum / n) if n else 0.0
@@ -21119,7 +21192,7 @@ class SceneEngine:
                     held = (self.current in self.MANUAL_HOLD_SCENES or self.current == "pulse"
                             or self._mapping_active or self._remap_active)
                     if parked or held:
-                        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                        self._auto_window_next_beat = bi + self._auto_window_beats()
                     # 16-bar confidence window (see the auto-scene state machine spec and
                     # _auto_choose_group): sample the instantaneous tempo confidence every tick,
                     # counting an unlocked PLL as 0, so a prolonged loss of lock drags the
@@ -21148,7 +21221,11 @@ class SceneEngine:
                     # meant Auto Scene simply never rotated on a hand-tapped tempo — the whole
                     # pick was unreachable with Auto Tap off. Reported and confirmed live
                     # 2026-09-13 (auto=True, tempo_source=manual, nothing ever changing).
-                    if bi >= self._auto_window_next_beat and not parked and not held:
+                    at = self.audio_tempo
+                    early = (self.tempo_source == "audio"
+                             and self._auto_change_due(bi, time.time(), at.level, at.silent_for,
+                                                       max(0.05, self.tap.beat_seconds)))
+                    if (bi >= self._auto_window_next_beat or early) and not parked and not held:
                         # No audio means no confidence to judge energy from, and scoring an
                         # absent signal as 0 would have pinned the rig in DARK for ever. So a
                         # hand-tapped tempo deliberately drops the state machine and picks at
@@ -21167,7 +21244,7 @@ class SceneEngine:
                         # things happening instead of one deliberate "new look."
                         self._auto_pick_color()
                         self._auto_first_decision = False
-                        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                        self._auto_window_next_beat = bi + self._auto_window_beats()
                         self._auto_window_conf_sum = 0.0
                         self._auto_window_conf_n = 0
             except Exception as e:
@@ -29738,6 +29815,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
+                    "auto_length": engine.auto_length,
                     **engine._auto_state_readout(),
                     "drift": engine.drift_amount,
                     "phase_origin": engine.phase_origin,
@@ -30220,6 +30298,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 ok, err = engine.set_favorite(scene, favorite)
                 self._json({"ok": ok, "error": err,
                             "favorite_scenes": engine.all_favorites()})
+            elif self.path == "/auto_length":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                if not engine.set_auto_length(body.get("value")):
+                    self.send_response(400); self.end_headers(); return
+                save_settings_keys(auto_length=engine.auto_length)
+                self._json({"auto_length": engine.auto_length})
             elif self.path == "/silence_fallback":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}
@@ -31359,6 +31444,8 @@ def main():
         print("[pulse] Restoring Beat Light mode")
 
     engine.silence_fallback_enabled = bool(settings.get("silence_fallback_enabled", False))
+    engine.auto_length = (str(settings.get("auto_length", "1"))
+                          if str(settings.get("auto_length", "1")) in SceneEngine.AUTO_LENGTHS else "1")
     _pulse_style = settings.get("pulse_style")
     if _pulse_style not in ("soft", "medium", "hard", "reverse"):
         # Migrate the old soft/hard-only bool (pre-4-way-style settings.json).
