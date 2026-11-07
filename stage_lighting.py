@@ -6200,9 +6200,10 @@ class HeadMotion:
         # 2026-10-18).
         "normie": _HOME,
         # Core (2026-10-18): a gentle mirrored sway over the band, like Shift but calmer.
-        # 2026-10-18: a spiral on the back wall -- facing the band 45 up, circles growing from
-        # 4 to 30 degrees over 4 turns, a dark collapse, again; the sides turn opposite ways.
-        "core": dict(block="spiral", team="mirror", beats=16, az=180, lean=45, r=(4.0, 30.0),
+        # 2026-10-18: a spiral -- 45 up, circles growing from 4 to 30 degrees over 4 turns, a
+        # dark collapse, again; the sides turn opposite ways. 2026-11-06: it faces the audience
+        # (az 0), not the band on the back wall (az 180).
+        "core": dict(block="spiral", team="mirror", beats=16, az=0, lean=45, r=(4.0, 30.0),
                      turns=4, back=0.5),
         # Ghosts (2026-10-18; "Moire" until later that day): a slow Lissajous knot, low.
         "ghosts": dict(block="liss", team="mirror", beats=32, az=0, pan=40, lean=70, nod=12,
