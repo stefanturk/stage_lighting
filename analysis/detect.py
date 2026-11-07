@@ -25,6 +25,9 @@ BASE = os.path.join(os.path.expanduser("~"), "Music", "Beat Thief Analysis")
 SONGS = {  # short name -> (label name, features file)
     "universe": ("You Are The Universe - The Brand New Heavies (125.5 BPM)", "universe.json"),
     "taste": ("Taste Of You - Allen Stone (131.9 BPM)", "taste.json"),
+    "clav": ("Clav it Your Way - Lettuce", "Clav it Your Way - Lettuce.json"),
+    "mj": ("Don't Stop 'Til You Get Enough - Michael Jackson", "Don't Stop 'Til You Get Enough - Michael Jackson.json"),
+    "jbs": ("JB's Out! - Ghost-Note (91.5 BPM)", "JB's Out! - Ghost-Note (91.5 BPM).json"),
 }
 EPS = 1e-6
 
