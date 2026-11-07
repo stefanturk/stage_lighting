@@ -1,5 +1,6 @@
 #!/bin/bash
-# Hourly cron entry point: lock, then stems + features for the next undone songs. See pipeline.py.
+# Hourly cron entry point: lock, then stems + features for the next undone songs (pipeline.py).
+# When every song is done: build the report once, then remove this cron entry.
 BASE="$HOME/Music/Beat Thief Analysis"
 LOCK="$BASE/.lock"
 LOG="$BASE/logs/hourly.log"
@@ -16,5 +17,15 @@ export PATH="/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
 export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname "$0")/.." || exit 1
 echo "$(date '+%F %T') start" >> "$LOG"
-caffeinate -i -s nice -n 10 /usr/bin/python3 analysis/pipeline.py --budget-min 45 >> "$LOG" 2>&1
+if [ ! -e "$BASE/FINISHED" ]; then
+  caffeinate -i -s nice -n 10 /usr/bin/python3 analysis/pipeline.py --budget-min 45 >> "$LOG" 2>&1
+fi
+if [ -e "$BASE/all_done" ] && [ ! -e "$BASE/FINISHED" ]; then
+  if /usr/bin/python3 analysis/report.py >> "$LOG" 2>&1; then
+    cp "$BASE/reports/summary.txt" "$BASE/FINISHED"
+    /usr/bin/crontab -l 2>/dev/null | grep -v '# beat-analysis$' | /usr/bin/crontab - \
+      && echo "$(date '+%F %T') report built, cron entry removed" >> "$LOG" \
+      || echo "$(date '+%F %T') report built, could NOT remove cron entry" >> "$LOG"
+  fi
+fi
 echo "$(date '+%F %T') end" >> "$LOG"

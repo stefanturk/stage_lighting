@@ -110,6 +110,11 @@ def main():
             print("FAIL  %s: %s" % (name, e), flush=True)
     json.dump(bad, open(bad_path, "w"))
     left = sum(1 for n in lib if not (os.path.exists(feat_path(n)) and have_stems(n)) and bad.get(n, 0) < 2)
+    marker = os.path.join(BASE, "all_done")
+    if left == 0:
+        open(marker, "w").write(time.strftime("%F %T"))
+    elif os.path.exists(marker):
+        os.remove(marker)
     print("finished %d this run, %d failed, %d left of %d" % (done_now, len(failed), left, len(lib)))
 
 
