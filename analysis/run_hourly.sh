@@ -12,9 +12,9 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   fi
 fi
 trap 'rmdir "$LOCK"' EXIT
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
 export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname "$0")/.." || exit 1
 echo "$(date '+%F %T') start" >> "$LOG"
-caffeinate -i -s nice -n 10 python3 analysis/pipeline.py --budget-min 45 >> "$LOG" 2>&1
+caffeinate -i -s nice -n 10 /usr/bin/python3 analysis/pipeline.py --budget-min 45 >> "$LOG" 2>&1
 echo "$(date '+%F %T') end" >> "$LOG"

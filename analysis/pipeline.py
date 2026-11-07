@@ -55,7 +55,7 @@ def make_stems(name, mp3):
     log = os.path.join(BASE, "logs", "demucs_all.log")
     with open(log, "ab") as lf:
         lf.write(("\n=== %s ===\n" % name).encode())
-        r = subprocess.run([sys.executable, "-m", "demucs", "-n", "htdemucs", "-o", tmp, mp3],
+        r = subprocess.run(["/usr/bin/python3", "-m", "demucs", "-n", "htdemucs", "-o", tmp, mp3],
                            stdout=lf, stderr=lf)
     if r.returncode != 0:
         raise RuntimeError("demucs failed (%d)" % r.returncode)
@@ -70,7 +70,7 @@ def make_stems(name, mp3):
 def make_features(name, mp3):
     os.makedirs(os.path.dirname(feat_path(name)), exist_ok=True)
     part = feat_path(name) + ".part"
-    r = subprocess.run([sys.executable, os.path.join(HERE, "features.py"), stem_dir(name), mp3, part],
+    r = subprocess.run(["/usr/bin/python3", os.path.join(HERE, "features.py"), stem_dir(name), mp3, part],
                        capture_output=True, text=True)
     if r.returncode != 0 or not os.path.exists(part):
         raise RuntimeError("features failed: " + r.stderr[-300:])
