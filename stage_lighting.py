@@ -6156,8 +6156,12 @@ class HeadMotion:
         # degree phase" -- beats 16 -> 8, `reverse`, `half` (every other head half a lap on),
         # and a higher lit speed cap (`lit_max`, a GUESS at what the motor follows; the 180
         # default held it to ~1.3x at 120 BPM).
+        # 2026-11-06 ("crazier, definitely by starting with the swivels doing a big lightsaber
+        # motion at first (both, then later the animation can do one at a time)"): `opening` =
+        # the first lap, both heads swing together (and the Scorpion boosts); the half-lap
+        # offset between them then eases in over the next lap. beats 8 -> 6.
         "lightsabers": dict(block="spin", kind="reset", team="mirror", sync=True, half=True,
-                            reverse=True, beats=8, lit_max=260.0,
+                            reverse=True, beats=6, lit_max=260.0, opening=1,
                             pan=MAX_PAN_DEG, lean=(50, 82), mode="rise"),
         # Audience / Background: bright beams sweeping back and forth over that zone.
         "audience": dict(block="orbit", team="mirror", beats=16, az=0, pan=60, lean=65, nod=6),
@@ -7373,7 +7377,7 @@ class HeadMotion:
                    | set(getattr(eng, "_mic_held", ()) or ()))
         lm = list(getattr(eng, "light_map", None) or [])
         hand = {st for st in starts if "dmx:%d" % st in lm and lm.index("dmx:%d" % st) in touched}
-        boost = held and on_row         # already on + LASER: multi, both, faster
+        boost = (held or self.opening_now(now)) and on_row   # on + LASER (or an opening): multi, both, faster
         if boost:
             move = "both" if move in ("glide", "breathe") else move
             colour_kind = "multi"
@@ -7622,6 +7626,18 @@ class HeadMotion:
         a, b = self._lean_step(base, j), self._lean_step(base, j + 1)
         return a + (b - a) * self._ease(cyc - j)
 
+    def _opening_left(self, spec, now):
+        """0 while a scene's opening (`opening` laps after its entry) is playing, then 0..1 over
+        the lap after it, 1 once it is over. Lightsabers' heads swing together, then split."""
+        open_s = self.ENTRY_S + float(spec["opening"]) * getattr(self, "_cycle_s", 4.0)
+        return max(0.0, min(1.0, (now - self.glide_t0 - open_s) / getattr(self, "_cycle_s", 4.0)))
+
+    def opening_now(self, now):
+        """True while the current scene is in its opening (see _opening_left)."""
+        spec = getattr(self, "spec", None) or {}
+        return bool(spec.get("opening")) and \
+            now - self.glide_t0 < self.ENTRY_S + float(spec["opening"]) * getattr(self, "_cycle_s", 4.0)
+
     def _spin_lean(self, spec, key, lap):
         lo, hi = spec["lean"]
         mode = spec.get("mode", "fixed")
@@ -7728,7 +7744,10 @@ class HeadMotion:
         # other head half a lap on; `reverse`: each lit turn the other way round
         cyc = self.phase - (lag if spec.get("sync") else k / float(max(1, n)))
         if spec.get("half"):
-            cyc -= 0.5 * (k % 2)
+            half = 0.5 * (k % 2)
+            if spec.get("opening"):     # together first, then the offset eases in over a lap
+                half *= self._ease(self._opening_left(spec, now))
+            cyc -= half
         if spec.get("reverse"):
             sign = -sign
         lap = int(math.floor(cyc))

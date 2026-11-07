@@ -362,6 +362,22 @@ def main():
     check("Map outlines: Background pentagon, Scorpion star, Hex hexagon, Fixed rounded, rest round",
           shp == {"1": "pentagon", "2": "star", "3": "hexagon", "5": "rounded"}, shp)
 
+    # 9. Lightsabers: both swivels swing together first, then a half lap apart
+    lh = object.__new__(HM)
+    lh.spec, lh.scene, lh.glide_t0, lh._cycle_s, lh._aim = HM.HEAD_MOVES["lightsabers"], "lightsabers", 100.0, 4.0, 0.0
+
+    def lpose(k, now, ph):
+        lh.phase = ph
+        return lh._spin(lh.spec, k, 2, 1 if k == 0 else -1, "x", 0.0, now, 0.5)
+    a, b = lpose(0, 103.0, 1.3), lpose(1, 103.0, 1.3)
+    check("Lightsabers opening: both heads on the same lap (mirrored pans, same beam)",
+          abs(a[0] + b[0]) < 1e-6 and a[2] == b[2] and lh.opening_now(103.0), (a, b))
+    a, b = lpose(0, 120.0, 5.3), lpose(1, 120.0, 5.3)
+    check("...after it: a half lap apart (one lit, one dark)",
+          not lh.opening_now(120.0) and a[2] != b[2], (a, b))
+    check("...the offset eases in over the lap after the opening",
+          0.0 < lh._opening_left(lh.spec, 107.0) < 1.0, lh._opening_left(lh.spec, 107.0))
+
     print("PASS" if not FAILED else "FAIL: %s" % ", ".join(FAILED))
     sys.exit(0 if not FAILED else 1)
 
