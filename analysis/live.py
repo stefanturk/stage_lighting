@@ -92,6 +92,42 @@ def events(data):
     return out
 
 
+
+# ---- section changes: each pitched channel's chroma, last 4 s vs the 16 s before it -----------
+W_S, L_S, EMA_N, SECTION_T, SECTION_GAP_S = 8, 32, 120, 1.4, 10   # frames of 0.5 s
+
+
+def _cosd(a, b):
+    return 1 - float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
+
+
+def section_novelty(data):
+    """Average over the pitched channels of (distance / that channel's own running average
+    distance), capped, so no channel has to be balanced against another."""
+    ch = [np.array(c["chroma"]) for c in data["channels"].values() if "chroma" in c]
+    n = len(ch[0])
+    tot = np.zeros(n)
+    for x in ch:
+        ema = None
+        for j in range(W_S + L_S, n):
+            d = _cosd(x[j - W_S + 1:j + 1].mean(0), x[j - W_S - L_S + 1:j - W_S + 1].mean(0))
+            ema = d if ema is None else ema
+            tot[j] += min(4.0, d / (ema + 1e-3))
+            ema += (d - ema) / EMA_N
+    return tot / len(ch)
+
+
+def section_changes(data, T=SECTION_T):
+    tot = section_novelty(data)
+    gap = int(SECTION_GAP_S / data["hop_s"])
+    out, last = [], -10 ** 6
+    for j in range(2, len(tot) - 3):
+        if j - last >= gap and tot[j] >= T and tot[j] >= tot[max(0, j - 4):j + 5].max() - 1e-9:
+            out.append(round((j - 3) * data["hop_s"], 1))
+            last = j
+    return out
+
+
 def mix_visible(data, evs, win_s=3.0):
     """How many events show up as a clear step in the SUMMED level (a one-line mix)?"""
     ch = data["channels"]
@@ -141,4 +177,7 @@ if __name__ == "__main__":
     print("\n%d events, %d strong (score>=1.5); of the strong ones %d show >=3 dB in the summed mix"
           % (len(evs), len(big), sum(1 for _e, v in big if v >= 3)))
     json.dump(evs, open(os.path.join(d, "live_events.json"), "w"), indent=1)
+    sec = section_changes(data)
+    json.dump(sec, open(os.path.join(d, "live_sections.json"), "w"))
+    print("section changes (chroma novelty): %d, at %s" % (len(sec), [round(t) for t in sec]))
     draw(d, data, evs)
