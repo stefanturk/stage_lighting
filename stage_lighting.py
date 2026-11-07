@@ -6129,9 +6129,11 @@ class HeadMotion:
         # Rainbow: an arc across the stage plane, one horizon to the other.
         "rainbow": dict(block="swing", team="mirror", beats=8, az=90, amp=90),
         # Crazy
-        # Split: every head leans toward the wipe front, so the beams sweep left and right
-        # with it (reach = the most it leans, gain = how sharply it turns as the front passes).
-        "split": dict(block="follow", team="together", az=90, reach=75, gain=2.5),
+        # Split (2026-11-06: "just swivel back and forth and slightly angled symmetrically.
+        # Something gentle"): a slow mirrored pendulum, lit both ways. It used to lean toward the
+        # wipe front by Map position (block "follow"), which read as erratic.
+        "split": dict(block="spin", kind="pendulum", team="mirror", beats=16, pan=45,
+                      lean=65, nod=0, steady=True),
         # Checkers: hold, dark, hop, lit -- every 2 bars, the heads opposite each other.
         "checkers": dict(block="hop", team="mirror", beats=8, pan=(0, 90), lean=(65, 12)),
         # Heartbeat: a small sway, high (it lasers).
