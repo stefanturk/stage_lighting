@@ -94,7 +94,7 @@ def events(data):
 
 
 # ---- section changes: each pitched channel's chroma, last 4 s vs the 16 s before it -----------
-W_S, L_S, EMA_N, SECTION_T, SECTION_GAP_S = 8, 32, 120, 1.4, 10   # frames of 0.5 s
+W_S, L_S, EMA_N, SECTION_T, SECTION_GAP_S, LEVEL_W = 6, 20, 120, 1.1, 6, 0.5   # frames of 0.5 s
 
 
 def _cosd(a, b):
@@ -102,19 +102,24 @@ def _cosd(a, b):
 
 
 def section_novelty(data):
-    """Average over the pitched channels of (distance / that channel's own running average
-    distance), capped, so no channel has to be balanced against another."""
-    ch = [np.array(c["chroma"]) for c in data["channels"].values() if "chroma" in c]
-    n = len(ch[0])
-    tot = np.zeros(n)
-    for x in ch:
-        ema = None
-        for j in range(W_S + L_S, n):
-            d = _cosd(x[j - W_S + 1:j + 1].mean(0), x[j - W_S - L_S + 1:j - W_S + 1].mean(0))
-            ema = d if ema is None else ema
-            tot[j] += min(4.0, d / (ema + 1e-3))
-            ema += (d - ema) / EMA_N
-    return tot / len(ch)
+    """Every channel votes with how much its own sound changed, each against its OWN running
+    average, so no channel has to be balanced against another: chroma (pitch content) for the
+    pitched channels, plus level (LEVEL_W as much) for all of them."""
+    n = len(next(iter(data["channels"].values()))["db"])
+    tot, wsum = np.zeros(n), 0.0
+    for c in data["channels"].values():
+        series = [("chroma", np.array(c["chroma"]), 1.0)] if "chroma" in c else []
+        series.append(("level", np.array(c["db"])[:, None], LEVEL_W))
+        for kind, x, w in series:
+            ema = None
+            for j in range(W_S + L_S, n):
+                new, old = x[j - W_S + 1:j + 1].mean(0), x[j - W_S - L_S + 1:j - W_S + 1].mean(0)
+                d = _cosd(new, old) if kind == "chroma" else abs(float(new[0] - old[0]))
+                ema = d if ema is None else ema
+                tot[j] += w * min(4.0, d / (ema + 1e-3))
+                ema += (d - ema) / EMA_N
+            wsum += w
+    return tot / wsum
 
 
 def section_changes(data, T=SECTION_T):
@@ -123,7 +128,7 @@ def section_changes(data, T=SECTION_T):
     out, last = [], -10 ** 6
     for j in range(2, len(tot) - 3):
         if j - last >= gap and tot[j] >= T and tot[j] >= tot[max(0, j - 4):j + 5].max() - 1e-9:
-            out.append(round((j - 3) * data["hop_s"], 1))
+            out.append(round((j - W_S // 2) * data["hop_s"], 1))
             last = j
     return out
 
