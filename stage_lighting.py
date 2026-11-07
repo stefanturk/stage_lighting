@@ -4966,6 +4966,25 @@ def dmx_start(addr):
     return int(addr[4:])
 
 
+def _light_shapes(engine):
+    """{map position: outline name} for every DMX light that isn't drawn as a circle."""
+    d = dmx_output()
+    out = {}
+    for i, addr in enumerate(engine.light_map):
+        if not is_dmx(addr):
+            continue
+        st = dmx_start(addr)
+        if st == d.amki_start:
+            out[str(i)] = "pentagon"
+        elif d.is_scorp(st):
+            out[str(i)] = "star"
+        elif d.is_hex(st):
+            out[str(i)] = "hexagon"
+        elif not d.is_head(st):
+            out[str(i)] = "rounded"
+    return out
+
+
 def dmx_label(start):
     """A DMX start channel the way a fixture's own menu shows it: 10 -> "A010" ("mention all
     DMX with address A (like A010) for address 10 ... This is helpful for people mapping",
@@ -29560,16 +29579,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "laser_on": engine.heads.laser_on,
                     "lasers_allowed": dmx_output().lasers_on,
                     "head_point": engine.heads.point_state(),
-                    # Map positions drawn as a shape other than a circle: the DMX Laser is a
-                    # pentagon ("can we make it a Pentagon? in the future we may want to add an
-                    # octogon", 2026-10-17). The UI keeps the outlines in LIGHT_SHAPES.
-                    # The Scorpions are pentagons too (2026-11-02: "also shown as a pentagon
-                    # like the DMX background one").
-                    "light_shapes": {str(engine.light_map.index("dmx:%d" % st)): "pentagon"
-                                     for st in ([dmx_output().amki_start]
-                                                if dmx_output().amki_start else [])
-                                     + dmx_output().scorp_starts
-                                     if "dmx:%d" % st in engine.light_map},
+                    # Map positions drawn as a shape other than a circle, by kind of light
+                    # (2026-11-06): Background = pentagon, Scorpion = star, Hex Par = hexagon,
+                    # Fixed par = rounded square; swivels and bulbs stay round. The UI keeps the
+                    # outlines in LIGHT_SHAPES.
+                    "light_shapes": _light_shapes(engine),
                     # Map positions of the heads lasering right now: the UI rings those dots green.
                     # (and the Scorpions while their laser is on)
                     "laser_dots": [engine.light_map.index("dmx:%d" % st)

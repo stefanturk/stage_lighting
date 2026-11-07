@@ -344,6 +344,24 @@ def main():
     bad = [k for k, v in HM.SCORP_LOOK.items() if v[1] not in HM.SCORP_SHAPES]
     check("...with a known shape", not bad, bad)
 
+    # 8. Map outlines by kind of light
+    class _D:
+        amki_start = 85
+        scorp_starts, hex_starts, head_starts = [400], [260], [10]
+        def is_scorp(self, x): return x in self.scorp_starts
+        def is_hex(self, x): return x in self.hex_starts
+        def is_head(self, x): return x in self.head_starts
+    class _E:
+        light_map = ["1.2.3.4", "dmx:85", "dmx:400", "dmx:260", "dmx:10", "dmx:100"]
+    keep = sl.dmx_output
+    sl.dmx_output = lambda: _D()
+    try:
+        shp = sl._light_shapes(_E())
+    finally:
+        sl.dmx_output = keep
+    check("Map outlines: Background pentagon, Scorpion star, Hex hexagon, Fixed rounded, rest round",
+          shp == {"1": "pentagon", "2": "star", "3": "hexagon", "5": "rounded"}, shp)
+
     print("PASS" if not FAILED else "FAIL: %s" % ", ".join(FAILED))
     sys.exit(0 if not FAILED else 1)
 
