@@ -7073,7 +7073,7 @@ class HeadMotion:
     SCORP_SHAPES = {"longlines": 22, "mountains": 15, "sine": 16, "dots": 30, "rainbowdots": 31,
                     # Linear off (lasers aimed up): real shapes, by eye 2026-11-05
                     "star": 8, "plus": 7, "triangles": 17, "smallcircles": 29, "heart": 26,
-                    "flipstar": 10, "crazytri": 18,
+                    "bowtie": 10, "crazytri": 18,
                     # more to look at (all by eye 2026-11-05; no robots, no big circles)
                     "tri": 3, "bigsquare": 4, "squares": 6, "knee": 9, "morecircles": 11,
                     "shortcircles": 12, "cactus": 13, "holes": 14, "ugly": 25}
@@ -7081,14 +7081,14 @@ class HeadMotion:
     # and symmetry stay. Any scene missing here keeps its linear shape.
     SCORP_SHAPES_ALT = {
         "ocean": "morecircles", "sparkle": "shortcircles", "aurora": "squares",
-        "ghosts": "flipstar", "chase": "cactus", "stars": "star",
+        "ghosts": "bowtie", "chase": "cactus", "stars": "star",
         "fireworks": "smallcircles", "subdivide": "triangles", "mirror": "plus",
         "rainbow": "holes", "layers": "knee", "core": "bigsquare", "normie": "smallcircles",
         "heartbeat": "heart", "radar": "plus", "split": "triangles", "checkers": "squares",
         "disco": "crazytri", "shift": "triangles",
         "everywhereallatonce": "tri", "siren": "ugly", "strobe": "star",
         "lightsabers": "cactus", "stage": "plus", "audience": "holes", "background": "knee",
-        "all": "star", "hollywood": "flipstar", "pulse": "morecircles", "off": "crazytri",
+        "all": "star", "hollywood": "bowtie", "pulse": "morecircles", "off": "crazytri",
     }
     SCORP_SHAPES_BREATHE_S = 10.0   # Linear off: every shape breathes, slower than the 6 s linear one
     # scene: (on normally, shape, movement, colour, symmetry)
@@ -7132,9 +7132,9 @@ class HeadMotion:
         "shift":     (True,  "sine",        "glide",        "match", "ripple"),
         # Hold
         "everywhereallatonce": (True, "sine", "both",       "match", "sides"),
-        "siren":     (True,  "mountains",   "both",         "match", "mirror"),
-        "strobe":    (True,  "longlines",   "breathe",      "strobe", "together"),
-        "lightsabers": (True, "rainbowdots", "breathe",     "match", "ripple"),
+        "siren":     (True,  "mountains",   "both",         "multi", "mirror"),
+        "strobe":    (True,  "longlines",   "breathe",      "multi", "together"),
+        "lightsabers": (True, "rainbowdots", "breathe",     "multi", "ripple"),
         "stage":     (False, "longlines",   "glide",        "match", "together"),
         "audience":  (False, "longlines",   "glide",        "match", "together"),
         "background": (False, "longlines",  "glide",        "match", "together"),
