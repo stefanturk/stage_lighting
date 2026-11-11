@@ -7090,6 +7090,10 @@ class HeadMotion:
         "lightsabers": "cactus", "stage": "plus", "audience": "holes", "background": "knee",
         "all": "star", "hollywood": "flipstar", "pulse": "morecircles", "off": "plus",
     }
+    # Linear off walks through these (one every 8 beats), starting from the scene's own.
+    SCORP_SHAPES_WALK = ["star", "plus", "triangles", "smallcircles", "heart", "flipstar",
+                         "crazytri", "tri", "squares", "knee", "morecircles", "shortcircles",
+                         "cactus", "holes", "ugly", "bigsquare"]
     SCORP_SHAPES_BREATHE_S = 10.0   # Linear off: every shape breathes, slower than the 6 s linear one
     # scene: (on normally, shape, movement, colour, symmetry)
     #   movement  glide (top limit to bottom and back, full size) | breathe (full size to ~40%
@@ -7458,7 +7462,7 @@ class HeadMotion:
                 on = False              # its part of the stage is dark
             shapes_on = not getattr(dmx, "scorp_linear_on", True)
             if shapes_on:           # Linear off: every shape breathes, slowly
-                move = {"glide": "both", "flat": "breathe"}.get(move, move)
+                move = {"glide": "both", "flat": "both", "breathe": "both"}.get(move, move)
             glide_s = self.SCORP_GLIDE_S / mul
             breathe_s = (self.SCORP_SHAPES_BREATHE_S if shapes_on and move in ("breathe", "both")
                          else self.SCORP_BREATHE_S) / mul
@@ -7504,11 +7508,19 @@ class HeadMotion:
                     strobe = 5 + int(round(250 * self.SCORP_STROBE[speed]))
             if on:
                 self.scorp_lit.add(st)
-            if not getattr(dmx, "scorp_linear_on", True):
-                shape = self.SCORP_SHAPES_ALT.get(name, shape)
+            pan = DmxOutput.SCORP_AIM_MID
+            if shapes_on:
+                # Crazy mode: the scene's shape, then a walk through the pool every 8 beats, and
+                # the shape slowly turns on the spot (pan = rotation, seen by eye 2026-11-05).
+                pool = self.SCORP_SHAPES_WALK
+                first = self.SCORP_SHAPES_ALT.get(name, shape)
+                i0 = pool.index(first) if first in pool else 0
+                step = eng._beat_index(beat_s * 8.0) if hasattr(eng, "_beat_index") else int(t / 12.0)
+                shape = pool[(i0 + step) % len(pool)]
+                pan = DmxOutput.SCORP_AIM_DMX(60.0 * (2.0 * self._tri(t / 17.0 + off) - 1.0))
             dmx.set_scorp(st, pattern=DmxOutput.SCORP_PAT_DMX(self.SCORP_SHAPES[shape]),
                           colour=col if on else 0, strobe=strobe, zoom=zoom,
-                          pan=DmxOutput.SCORP_AIM_MID, tilt=DmxOutput.SCORP_AIM_DMX(up),
+                          pan=pan, tilt=DmxOutput.SCORP_AIM_DMX(up),
                           xroll=0, yroll=0, zroll=0)
 
     def _turn(self, name):
