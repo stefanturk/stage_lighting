@@ -5124,8 +5124,11 @@ class DmxOutput:
     # glide: the Devices "Up/down" box (2026-11-05). Off = every scene plays as usual but never
     # moves up/down, holding each laser at its calibrated straight out -- one controllable
     # plane, e.g. before the venue's limits are set.
+    # linear: the Devices "Linear" box (2026-11-11). On = the flat line-ish shapes (safe with the
+    # lasers facing the audience). Off = real shapes (star, plus, triangles...), for lasers
+    # aimed straight up (HeadMotion.SCORP_SHAPES_ALT).
     SCORP_DEFAULTS = {"count": 0, "start": 400, "spacing": 10, "on": True, "lasers": True,
-                      "glide": True}
+                      "glide": True, "linear": True}
     SCORP_MAX = 4
     SCORP_FOOTPRINT = 10
     SCORP_CH = {"mode": 1, "pattern": 2, "colour": 3, "strobe": 4, "zoom": 5, "pan": 6,
@@ -5244,6 +5247,7 @@ class DmxOutput:
                              if self.scorp_on else [])
         self.scorp_lasers_on = bool(sc["lasers"])
         self.scorp_glide_on = bool(sc["glide"])
+        self.scorp_linear_on = bool(sc["linear"])
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
@@ -7066,7 +7070,23 @@ class HeadMotion:
     # from where it sits on the Map, the way the swivels do (_team / _sign_lag), so 1, 2 or 4+
     # lasers (left / right / front / back / centre) all make sense. Edit a scene here, one word.
     # Shapes are the manual's ch2 pattern numbers, picked by eye (memory: scorpion-shapes-by-eye).
-    SCORP_SHAPES = {"longlines": 22, "mountains": 15, "sine": 16, "dots": 30, "rainbowdots": 31}
+    SCORP_SHAPES = {"longlines": 22, "mountains": 15, "sine": 16, "dots": 30, "rainbowdots": 31,
+                    # Linear off (lasers aimed up): real shapes, by eye 2026-11-05
+                    "star": 8, "plus": 7, "triangles": 17, "smallcircles": 29, "heart": 26,
+                    "flipstar": 10, "crazytri": 18}
+    # Linear box OFF: scene -> the shape it draws instead of its SCORP_LOOK one. Movement, colour
+    # and symmetry stay. Any scene missing here keeps its linear shape.
+    SCORP_SHAPES_ALT = {
+        "ocean": "smallcircles", "sparkle": "star", "aurora": "triangles",
+        "ghosts": "flipstar", "chase": "triangles", "stars": "star",
+        "fireworks": "star", "subdivide": "triangles", "mirror": "plus",
+        "rainbow": "smallcircles", "layers": "triangles", "core": "plus", "normie": "plus",
+        "heartbeat": "heart", "radar": "plus", "split": "triangles", "checkers": "plus",
+        "disco": "crazytri", "shift": "triangles",
+        "everywhereallatonce": "smallcircles", "siren": "triangles", "strobe": "star",
+        "lightsabers": "plus", "stage": "plus", "audience": "plus", "background": "plus",
+        "all": "star", "hollywood": "star", "pulse": "plus", "off": "plus",
+    }
     # scene: (on normally, shape, movement, colour, symmetry)
     #   movement  glide (top limit to bottom and back, full size) | breathe (full size to ~40%
     #             and back, at mid height) | both | pulse_shrink (Fireworks: each blast full ->
@@ -7476,6 +7496,8 @@ class HeadMotion:
                     strobe = 5 + int(round(250 * self.SCORP_STROBE[speed]))
             if on:
                 self.scorp_lit.add(st)
+            if not getattr(dmx, "scorp_linear_on", True):
+                shape = self.SCORP_SHAPES_ALT.get(name, shape)
             dmx.set_scorp(st, pattern=DmxOutput.SCORP_PAT_DMX(self.SCORP_SHAPES[shape]),
                           colour=col if on else 0, strobe=strobe, zoom=zoom,
                           pan=DmxOutput.SCORP_AIM_MID, tilt=DmxOutput.SCORP_AIM_DMX(up),
@@ -29352,6 +29374,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_scorp_max": DmxOutput.SCORP_MAX,
                             "dmx_scorp_lasers": dmx_output().scorp_lasers_on,
                             "dmx_scorp_glide": dmx_output().scorp_glide_on,
+                            "dmx_scorp_linear": dmx_output().scorp_linear_on,
                             "dmx_scorp_addresses": DmxOutput(dict(
                                 s.get("dmx") or {}, scorp=dict(
                                     (s.get("dmx") or {}).get("scorp") or {}, on=True,
@@ -30288,7 +30311,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         or "dmx_hex_on" in body or "dmx_hex_count" in body
                         or "dmx_hex_uv" in body
                         or "dmx_scorp_on" in body or "dmx_scorp_count" in body
-                        or "dmx_scorp_lasers" in body or "dmx_scorp_glide" in body):
+                        or "dmx_scorp_lasers" in body or "dmx_scorp_glide" in body
+                        or "dmx_scorp_linear" in body):
                     # Devices panel: the Pars / Moving heads rows' own tick boxes.
                     def _merge_dmx_types(data):
                         d = dict(data.get("dmx") or {})
@@ -30325,7 +30349,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             if n is not None:
                                 d["hex"] = dict(d.get("hex") or {}, count=n)
                         # The Scorpions' row (2026-11-02): on, qty, Lasers, Up/down glide
-                        for key in ("on", "lasers", "glide"):
+                        for key in ("on", "lasers", "glide", "linear"):
                             if "dmx_scorp_" + key in body:
                                 d["scorp"] = dict(d.get("scorp") or {},
                                                   **{key: bool(body["dmx_scorp_" + key])})

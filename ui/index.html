@@ -2947,6 +2947,10 @@
           <input id="dmx-scorp-glide" type="checkbox" checked onchange="applyDmxScorp('glide', this)">
           <span class="device-sku">Up/down</span>
         </label>
+        <label class="device-check" title="Checked: flat line shapes, safe with the lasers facing the audience. Unchecked: real shapes (star, plus, triangles, hearts). Only uncheck with the Scorpions aimed straight up, away from anyone's eyes.">
+          <input id="dmx-scorp-linear" type="checkbox" checked onchange="applyDmxScorp('linear', this)">
+          <span class="device-sku">Linear</span>
+        </label>
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
@@ -6308,6 +6312,7 @@
       scIn.disabled = setResp.dmx_scorp_on === false;
       document.getElementById('dmx-scorp-lasers').checked = setResp.dmx_scorp_lasers !== false;
       document.getElementById('dmx-scorp-glide').checked = setResp.dmx_scorp_glide !== false;
+      document.getElementById('dmx-scorp-linear').checked = setResp.dmx_scorp_linear !== false;
       syncAllLasers();
       scorpAddrs = setResp.dmx_scorp_addresses || [];
       showScorpAddrs();
