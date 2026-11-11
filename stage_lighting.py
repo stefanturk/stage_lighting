@@ -7080,20 +7080,16 @@ class HeadMotion:
     # Linear box OFF: scene -> the shape it draws instead of its SCORP_LOOK one. Movement, colour
     # and symmetry stay. Any scene missing here keeps its linear shape.
     SCORP_SHAPES_ALT = {
-        "ocean": "smallcircles", "sparkle": "star", "aurora": "squares",
-        "ghosts": "flipstar", "chase": "cactus", "stars": "shortcircles",
-        "fireworks": "star", "subdivide": "triangles", "mirror": "plus",
-        "rainbow": "morecircles", "layers": "knee", "core": "holes", "normie": "tri",
-        "heartbeat": "heart", "radar": "plus", "split": "bigsquare", "checkers": "squares",
-        "disco": "crazytri", "shift": "ugly",
-        "everywhereallatonce": "smallcircles", "siren": "triangles", "strobe": "star",
+        "ocean": "morecircles", "sparkle": "shortcircles", "aurora": "squares",
+        "ghosts": "flipstar", "chase": "cactus", "stars": "star",
+        "fireworks": "smallcircles", "subdivide": "triangles", "mirror": "plus",
+        "rainbow": "holes", "layers": "knee", "core": "bigsquare", "normie": "smallcircles",
+        "heartbeat": "heart", "radar": "plus", "split": "triangles", "checkers": "squares",
+        "disco": "crazytri", "shift": "triangles",
+        "everywhereallatonce": "tri", "siren": "ugly", "strobe": "star",
         "lightsabers": "cactus", "stage": "plus", "audience": "holes", "background": "knee",
-        "all": "star", "hollywood": "flipstar", "pulse": "morecircles", "off": "plus",
+        "all": "star", "hollywood": "flipstar", "pulse": "morecircles", "off": "crazytri",
     }
-    # Linear off walks through these (one every 8 beats), starting from the scene's own.
-    SCORP_SHAPES_WALK = ["star", "plus", "triangles", "smallcircles", "heart", "flipstar",
-                         "crazytri", "tri", "squares", "knee", "morecircles", "shortcircles",
-                         "cactus", "holes", "ugly", "bigsquare"]
     SCORP_SHAPES_BREATHE_S = 10.0   # Linear off: every shape breathes, slower than the 6 s linear one
     # scene: (on normally, shape, movement, colour, symmetry)
     #   movement  glide (top limit to bottom and back, full size) | breathe (full size to ~40%
@@ -7510,13 +7506,9 @@ class HeadMotion:
                 self.scorp_lit.add(st)
             pan = DmxOutput.SCORP_AIM_MID
             if shapes_on:
-                # Crazy mode: the scene's shape, then a walk through the pool every 8 beats, and
-                # the shape slowly turns on the spot (pan = rotation, seen by eye 2026-11-05).
-                pool = self.SCORP_SHAPES_WALK
-                first = self.SCORP_SHAPES_ALT.get(name, shape)
-                i0 = pool.index(first) if first in pool else 0
-                step = eng._beat_index(beat_s * 8.0) if hasattr(eng, "_beat_index") else int(t / 12.0)
-                shape = pool[(i0 + step) % len(pool)]
+                # Shapes mode: the scene's one shape, turning slowly on the spot (pan = rotation,
+                # seen by eye 2026-11-05).
+                shape = self.SCORP_SHAPES_ALT.get(name, shape)
                 pan = DmxOutput.SCORP_AIM_DMX(60.0 * (2.0 * self._tri(t / 17.0 + off) - 1.0))
             dmx.set_scorp(st, pattern=DmxOutput.SCORP_PAT_DMX(self.SCORP_SHAPES[shape]),
                           colour=col if on else 0, strobe=strobe, zoom=zoom,
