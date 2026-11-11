@@ -7073,20 +7073,24 @@ class HeadMotion:
     SCORP_SHAPES = {"longlines": 22, "mountains": 15, "sine": 16, "dots": 30, "rainbowdots": 31,
                     # Linear off (lasers aimed up): real shapes, by eye 2026-11-05
                     "star": 8, "plus": 7, "triangles": 17, "smallcircles": 29, "heart": 26,
-                    "flipstar": 10, "crazytri": 18}
+                    "flipstar": 10, "crazytri": 18,
+                    # more to look at (all by eye 2026-11-05; no robots, no big circles)
+                    "tri": 3, "bigsquare": 4, "squares": 6, "knee": 9, "morecircles": 11,
+                    "shortcircles": 12, "cactus": 13, "holes": 14, "ugly": 25}
     # Linear box OFF: scene -> the shape it draws instead of its SCORP_LOOK one. Movement, colour
     # and symmetry stay. Any scene missing here keeps its linear shape.
     SCORP_SHAPES_ALT = {
-        "ocean": "smallcircles", "sparkle": "star", "aurora": "triangles",
-        "ghosts": "flipstar", "chase": "triangles", "stars": "star",
+        "ocean": "smallcircles", "sparkle": "star", "aurora": "squares",
+        "ghosts": "flipstar", "chase": "cactus", "stars": "shortcircles",
         "fireworks": "star", "subdivide": "triangles", "mirror": "plus",
-        "rainbow": "smallcircles", "layers": "triangles", "core": "plus", "normie": "plus",
-        "heartbeat": "heart", "radar": "plus", "split": "triangles", "checkers": "plus",
-        "disco": "crazytri", "shift": "triangles",
+        "rainbow": "morecircles", "layers": "knee", "core": "holes", "normie": "tri",
+        "heartbeat": "heart", "radar": "plus", "split": "bigsquare", "checkers": "squares",
+        "disco": "crazytri", "shift": "ugly",
         "everywhereallatonce": "smallcircles", "siren": "triangles", "strobe": "star",
-        "lightsabers": "plus", "stage": "plus", "audience": "plus", "background": "plus",
-        "all": "star", "hollywood": "star", "pulse": "plus", "off": "plus",
+        "lightsabers": "cactus", "stage": "plus", "audience": "holes", "background": "knee",
+        "all": "star", "hollywood": "flipstar", "pulse": "morecircles", "off": "plus",
     }
+    SCORP_SHAPES_BREATHE_S = 10.0   # Linear off: every shape breathes, slower than the 6 s linear one
     # scene: (on normally, shape, movement, colour, symmetry)
     #   movement  glide (top limit to bottom and back, full size) | breathe (full size to ~40%
     #             and back, at mid height) | both | pulse_shrink (Fireworks: each blast full ->
@@ -7452,8 +7456,12 @@ class HeadMotion:
             pick, share = picks.get(st, (None, 0.0))
             if sym == "sides" and not (held or st in hand) and share <= 0.0:
                 on = False              # its part of the stage is dark
+            shapes_on = not getattr(dmx, "scorp_linear_on", True)
+            if shapes_on:           # Linear off: every shape breathes, slowly
+                move = {"glide": "both", "flat": "breathe"}.get(move, move)
             glide_s = self.SCORP_GLIDE_S / mul
-            breathe_s = self.SCORP_BREATHE_S / mul
+            breathe_s = (self.SCORP_SHAPES_BREATHE_S if shapes_on and move in ("breathe", "both")
+                         else self.SCORP_BREATHE_S) / mul
             if sym == "random":
                 fg = self._scorp_random_f(st, t, glide_s)
                 fb = self._scorp_random_f(-st, t, breathe_s)
