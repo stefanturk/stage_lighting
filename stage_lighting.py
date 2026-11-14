@@ -7081,14 +7081,14 @@ class HeadMotion:
     # and symmetry stay. Any scene missing here keeps its linear shape.
     SCORP_SHAPES_ALT = {
         "ocean": "morecircles", "sparkle": "shortcircles", "aurora": "squares",
-        "ghosts": "bowtie", "chase": "cactus", "stars": "star",
+        "ghosts": "morecircles", "chase": "cactus", "stars": "star",
         "fireworks": "smallcircles", "subdivide": "triangles", "mirror": "plus",
         "rainbow": "holes", "layers": "knee", "core": "bigsquare", "normie": "smallcircles",
         "heartbeat": "heart", "radar": "plus", "split": "triangles", "checkers": "squares",
         "disco": "crazytri", "shift": "triangles",
         "everywhereallatonce": "tri", "siren": "ugly", "strobe": "star",
         "lightsabers": "cactus", "stage": "plus", "audience": "holes", "background": "knee",
-        "all": "star", "hollywood": "bowtie", "pulse": "morecircles", "off": "crazytri",
+        "all": "star", "hollywood": "bowtie", "pulse": "bowtie", "off": "crazytri",
     }
     SCORP_SHAPES_BREATHE_S = 10.0   # Linear off: every shape breathes, slower than the 6 s linear one
     # scene: (on normally, shape, movement, colour, symmetry)
