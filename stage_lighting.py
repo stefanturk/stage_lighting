@@ -103,11 +103,16 @@ _HUB_PARTS = (
     "23_main_entry",
 )
 _hub_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parts")
+# SourceFileLoader.get_code() is the import system's own cached-bytecode path: it reads
+# parts/__pycache__/*.pyc when the source's mtime+size still match and writes one when they don't
+# (and sys.dont_write_bytecode is False, which run.py sets). A bare exec(compile(...)) would
+# recompile ~1.2MB of source on every start AND every audio-child respawn.
+from importlib.machinery import SourceFileLoader as _HubLoader
 for _hub_part in _HUB_PARTS:
     _hub_path = os.path.join(_hub_dir, _hub_part + ".py")
-    with open(_hub_path, "rb") as _hub_f:
-        exec(compile(_hub_f.read(), _hub_path, "exec"), globals())
-del _hub_dir, _hub_part, _hub_path, _hub_f
+    _hub_name = "stage_lighting_part_" + _hub_part
+    exec(_HubLoader(_hub_name, _hub_path).get_code(_hub_name), globals())
+del _hub_dir, _hub_part, _hub_path, _hub_name, _HubLoader
 
 
 if __name__ == "__main__":

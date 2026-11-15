@@ -1659,7 +1659,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = self.rfile.read(content_length)
                 dest = Path(__file__).parent / fname
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(body)
+                # Write-then-rename: an audio-child respawn (which re-reads every part from disk)
+                # during a deploy must never see a half-written part.
+                _tmp = dest.with_name(dest.name + '.tmp')
+                _tmp.write_bytes(body)
+                os.replace(str(_tmp), str(dest))
                 self._json({'ok': True, 'file': fname, 'bytes': len(body)})
                 # strip_worker.py restarts too: a worker only reads it when it is spawned, so
                 # a push with no restart leaves the running workers on the old code with no

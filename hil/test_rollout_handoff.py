@@ -38,6 +38,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, ROOT)
 
 import stage_lighting as sl                                        # noqa: E402
+import _src                                                        # noqa: E402  (hub + parts text)
 import test_split_sparkle_scope as harness                         # noqa: E402
 
 FAILED = []
@@ -217,7 +218,7 @@ def main():
           authored == {"checkers", "stage", "audience", "background"},
           "%s" % sorted(authored))
     check("...derived from SCENE_ROLLOUT, not hand-listed",
-          "SCENE_ROLLOUT.items()" in inspect.getsource(sl.SceneEngine).split(
+          "SCENE_ROLLOUT.items()" in _src.stage_source().split(
               "AUTHORED_REVEAL_SCENES = ")[1].split("\n\n")[0],
           "a new location scene must be covered automatically")
     check("fireworks is still in there too", "fireworks" in eng.OWN_REVEAL_SCENES)

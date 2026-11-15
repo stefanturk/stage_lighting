@@ -78,20 +78,31 @@ def _cache_state():
     Worth reporting rather than assuming: a read-only filesystem, a stale .pyc, or a Python
     upgrade all silently fall back to compiling, and the only visible symptom would be the
     startup slowness and memory spike this file exists to remove. Cheap — one stat."""
+    import glob
     import importlib.util
-    src = os.path.join(_HERE, "stage_lighting.py")
-    try:
-        pyc = importlib.util.cache_from_source(src)
-    except (NotImplementedError, ValueError):
-        return "cache: path unknown"
-    if not os.path.exists(pyc):
-        return "cache: MISS (no .pyc — this start compiles, ~46MB peak)"
-    try:
-        if os.path.getmtime(pyc) < os.path.getmtime(src):
-            return "cache: STALE (source is newer — this start compiles, ~46MB peak)"
-    except OSError:
-        return "cache: unreadable"
-    return "cache: hit"
+    # The program is parts/*.py (stage_lighting.py is only a hub that loads them), so the cache that
+    # matters is one .pyc per part. Report the worst case: any miss means this start compiles.
+    srcs = sorted(glob.glob(os.path.join(_HERE, "parts", "*.py")))
+    if not srcs:
+        srcs = [os.path.join(_HERE, "stage_lighting.py")]     # still a single-file program
+    miss = stale = 0
+    for src in srcs:
+        try:
+            pyc = importlib.util.cache_from_source(src)
+        except (NotImplementedError, ValueError):
+            return "cache: path unknown"
+        if not os.path.exists(pyc):
+            miss += 1
+            continue
+        try:
+            if os.path.getmtime(pyc) < os.path.getmtime(src):
+                stale += 1
+        except OSError:
+            return "cache: unreadable"
+    if miss or stale:
+        return ("cache: MISS (%d of %d parts have no .pyc, %d stale — this start compiles, ~46MB peak)"
+                % (miss, len(srcs), stale))
+    return "cache: hit (%d parts)" % len(srcs)
 
 
 def main():
