@@ -1,0 +1,1152 @@
+# ── Drivers ───────────────────────────────────────────────────────────────────
+
+class VirtualDriver:
+    """Tracks the state of N virtual lights for the browser simulation."""
+
+    def __init__(self, n=4):
+        self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
+        self._lock = threading.Lock()
+        # Beat Light: self._lights always holds the TRUE color (set_all/set_light/apply_frame are
+        # untouched by pulsing). .state() applies pulse_blend live at read time instead — so a
+        # scene writing concurrently during a flash is read back boosted consistently with
+        # whatever's currently mid-ramp, rather than racing a separately-boosted cached copy.
+        self.pulse_blend = 1.0   # 1.0 = normal (no effect); 0.0 = full flash peak
+        self.pulse_cap = 5.0     # max peak multiplier; None = uncapped (Beat Light "hard" mode)
+        self.pulse_tint = None   # Beat Light's flash tint (strip_worker._pulse_flash)
+        # Parallel to _lights: True where this light is a DARK_REST_SCENES background rest rather
+        # than the scene's own hero pixel, so .state() leaves it out of the flash (see _bri_apply).
+        self._resting = [False] * len(self._lights)
+
+    def set_all(self, r, g, b, on=True):
+        with self._lock:
+            self._lights = [{"r": r, "g": g, "b": b, "on": on}] * len(self._lights)
+            self._resting = [False] * len(self._lights)   # a whole-fleet write has no rest pixels
+
+    def set_light(self, index, r, g, b, on=True, resting=False):
+        with self._lock:
+            if 0 <= index < len(self._lights):
+                self._lights[index] = {"r": r, "g": g, "b": b, "on": on}
+                if index < len(self._resting):
+                    self._resting[index] = resting
+
+    def apply_frame(self, states):
+        """Replace entire light state atomically. states: list of {r,g,b,on} dicts."""
+        with self._lock:
+            self._lights = list(states)
+            self._resting = [False] * len(self._lights)
+
+    def resize(self, n):
+        with self._lock:
+            self._lights = [{"r": 0, "g": 0, "b": 0, "on": False} for _ in range(n)]
+            self._resting = [False] * n
+
+    def set_length(self, n):
+        """Grow or shrink to n lights, KEEPING the ones that stay. resize() blanks every light,
+        which is right for a new map but wrong for the air load test adding fake strips to a
+        running rig: the real lights would flash off for a frame."""
+        with self._lock:
+            k = min(n, len(self._lights))
+            self._lights = self._lights[:k] + [{"r": 0, "g": 0, "b": 0, "on": False}
+                                               for _ in range(n - k)]
+            self._resting = (self._resting[:k] + [False] * n)[:n]
+
+    def state(self):
+        with self._lock:
+            if self.pulse_blend == 1.0:
+                return list(self._lights)
+            out = []
+            for i, d in enumerate(self._lights):
+                if d["on"] and not (i < len(self._resting) and self._resting[i]):
+                    orig = (d["r"], d["g"], d["b"])
+                    r, g, b = _pulse_flash(*orig, self.pulse_cap, self.pulse_blend, self.pulse_tint)
+                    out.append({"r": r, "g": g, "b": b, "on": True})
+                else:
+                    out.append(dict(d))
+            return out
+
+
+def is_dmx(addr):
+    """A light_map address that is a DMX fixture ("dmx:<start channel>"), not a Govee IP.
+
+    A wired DMX light is just one more 1-segment device to the engine: scenes, rollouts, Auto Dim
+    and the sliders reach it through GoveeDriver.set_light like any bulb, and _send_ip hands it to
+    DmxOutput instead of a socket. What it must NEVER do is enter a network path -- a probe, a
+    discovery hint, the offline sweep, the unheard-gate -- where an address that cannot answer
+    reads as a dead bulb."""
+    return isinstance(addr, str) and addr.startswith("dmx:")
+
+
+def dmx_start(addr):
+    """Start channel (1-based) of a "dmx:N" address."""
+    return int(addr[4:])
+
+
+def _light_shapes(engine):
+    """{map position: outline name} for every DMX light that isn't drawn as a circle."""
+    d = dmx_output()
+    out = {}
+    for i, addr in enumerate(engine.light_map):
+        if not is_dmx(addr):
+            continue
+        st = dmx_start(addr)
+        if st == d.amki_start:
+            out[str(i)] = "pentagon"
+        elif d.is_scorp(st):
+            out[str(i)] = "star"
+        elif d.is_hex(st):
+            out[str(i)] = "hexagon"
+        elif not d.is_head(st):
+            out[str(i)] = "rounded"
+    return out
+
+
+def dmx_label(start):
+    """A DMX start channel the way a fixture's own menu shows it: 10 -> "A010" ("mention all
+    DMX with address A (like A010) for address 10 ... This is helpful for people mapping",
+    2026-10-17). For anything a person reads; light_map keys stay "dmx:N"."""
+    return "A%03d" % int(start)
+
+
+class DmxOutput:
+    """One DMX universe, pushed to OLA (or held in memory).
+
+    Lights write RGB into a 512-byte buffer; one sender thread pushes the whole universe when it
+    changed, at most SEND_HZ, plus a KEEPALIVE_S refresh. OLA itself keeps the cable refreshed
+    between our sends, so a gap here never blacks a fixture out.
+
+    The fixture layout is DATA (settings "dmx"), not code, because the ZQ01641's channel map was
+    unconfirmed when this was written (2026-10-07): `rgb` are the 1-based offsets of red, green,
+    blue within a fixture, and `fixed` pins every other channel to a constant -- the master dimmer
+    at full (brightness rides on RGB, through the same _bri_apply window as a bulb), strobe off,
+    mode manual. Confirming the real map means editing that block, nothing else.
+
+    `spacing` is how far apart the fixtures' start addresses sit, and the first one sits at
+    `spacing` too: at 10, the pars are set to 10, 20, 30 ... instead of the footprint's 1, 8, 15,
+    22 ... -- numbers you can set on a fixture's menu without working anything out. The unused
+    channels in between cost nothing (8 pars still reach only channel 86 of 512).
+
+    Backends: "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs),
+    "serial" (a dumb FTDI USB-DMX cable such as the DSD TECH SH-RS09B, driven directly with
+    pyserial: no OLA, works on the Mac and the Pi) and "null" (keeps frames in memory: the
+    simulator and tests). A failing backend logs once and keeps retrying quietly; the rest of the
+    rig never waits on it.
+
+    `smooth_s` eases every colour channel toward what the engine wrote (a time constant, 0 =
+    snap). A Govee bulb blurs anything faster than its own fade, so the engine's fast steps --
+    a 0.4s hold ramp re-mixed every frame with a scene still moving underneath -- were never
+    seen on a bulb; a par shows each one and reads as colour flicker (by eye, 2026-10-10).
+    Only the RGB channels ease: a fixed channel (strobe, mode) must never sweep through values.
+    `buf` stays the engine's target; `last_frame` is what went out.
+
+    `delay_s` holds every frame back that long before it goes out (default 0 = off since
+    2026-10-11: the user found 0.2 unnecessary by eye; strips use DEVICE_DELAY_DEFAULT_STRIP_S
+    0.1). Kept as a setting in case a par ever needs to wait for the Govee lights beside it. Beat Light's flash is already baked into `buf` by _send_ip, so it
+    rides the same line and stays on the colour it flashes -- unlike strips, no separate
+    pulse queue is needed.
+
+    A dumb cable is only alive while we refresh it -- there is no OLA holding the last frame -- so
+    "serial" sends every tick, changed or not, and always the full 512-channel universe (~23ms on
+    the wire): a cheap par flickered on a short 27-channel frame and was steady on a full one
+    (by eye, 2026-10-10). `port` "auto" takes the first /dev/cu.usbserial-*
+    (macOS's built-in FTDI driver) or /dev/ttyUSB* (Linux)."""
+
+    SEND_HZ = 40.0
+    KEEPALIVE_S = 1.0
+    DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
+                "start": 100,
+                "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
+                "smooth_s": 0.1, "gamma": 2.2, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
+                "enabled": True}
+    # Moving heads (settings "dmx" -> "heads"), a second fixture profile on the same universe.
+    # 13-channel layout confirmed by eye on the first head, 2026-10-13 (address A010):
+    #   1 pan (0..255 = ~450 deg)   2 tilt (128 = straight up; lower leans toward the plug side)
+    #   3 motor speed (higher = SLOWER)   4 dimmer   5 strobe (untested, held 0)
+    #   6-9 R G B W (a real white LED)   10 green laser (dimmable: 10 = dim, 255 = full)
+    #   11 ring pattern (0 off; 20 red/green spin, 70 green/blue full, 128 green slow spin,
+    #      170 red+green counter-spin, 230+ fast multicolour flashing)   12 ring spin speed
+    #   13 the head's own auto show (held 0)
+    # Addresses (layout 3, 2026-10-17): the heads own 1-99 -- 10, 30, 50, 70, at most
+    # HEAD_MAX -- the AMKI laser light sits at 85 (see AMKI_DEFAULTS), and the pars start
+    # above them at 100, 110, ... The heads are the rig's own;
+    # pars are borrowed add-ons, so they take what's left. Was pars 10.. and heads 300.., then
+    # pars 110.. (layout 2); see _migrate_dmx_layout.
+    #   pan/tilt   8-bit position; home_* is straight up (calibrated later on the rig)
+    #   speed      the head's own motor speed; 0 is usually fastest. The engine glides the
+    #              position itself at frame rate, so the motor only has to follow.
+    #   dimmer     held at 255: brightness rides on RGBW like every other light
+    #   rgbw       colour; white = min(r, g, b) so pastels come out brighter
+    #   ring/laser  0 = off, ring_on/laser_on when the engine turns them on
+    #   fixed      strobe 0 (never used: flashes are software), auto/sound mode 0, reset 0
+    HEAD_MAX = 4
+    HEAD_DEFAULTS = {"count": 0, "start": 10, "spacing": 20, "footprint": 13,
+                     "pan": 1, "tilt": 2, "speed": 3, "dimmer": 4, "rgbw": [6, 7, 8, 9],
+                     "ring": 11, "laser": 10, "fixed": {"5": 0, "12": 0, "13": 0},
+                     "motor_speed": 0, "ring_on": 128, "laser_on": 255,
+                     "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180,
+                     "pan_sign": 1, "tilt_sign": 1, "aim_offset_deg": -45.0}
+    # The AMKI "15 Eyes" laser/LED party light (YSH-502), one of it, settings "dmx" -> "amki".
+    # 11 channels, confirmed by eye 2026-10-17 (manual + poking, rig paused):
+    #   1 mode (0 = DMX; higher = its own sound/auto shows)   2/3 red laser left/right
+    #   4 green laser   5 blue laser   6 laser motor speed   7 UV LEDs   8-10 LED red/green/blue
+    #   11 LED flash (0 = LEDs OFF, 1-4 steady, 5-29 random, 30+ strobe slow->fast)
+    # Lasers and UV dim (laser: 255 full, 128 mid, 40 barely, 20 off). Motor: 0-22 stopped, 26
+    # slowest moving, ~50 already as fast as 255; the line <-> circle switching is the light's own.
+    # Address 85 (user's pick, 2026-10-17): the gap between the last swivel (70-82) and the
+    # first par (100). A 5th swivel or a second special light would not fit there.
+    # More than one (2026-10-18, "Need to have ability for multip DMX background (just provide
+    # address 085 now ...)"): every one is set to the same address and they light as one, so the
+    # count is only what Devices shows -- Map still places one Background. It's on while its
+    # tick box is on and the count is above 0, like the swivels' row.
+    AMKI_DEFAULTS = {"on": False, "start": 85}
+    AMKI_MAX = 4
+    AMKI_FOOTPRINT = 11
+    AMKI_CH = {"mode": 1, "red_l": 2, "red_r": 3, "green": 4, "blue": 5, "motor": 6, "uv": 7,
+               "rgb": (8, 9, 10), "flash": 11}
+    AMKI_STEADY = 2                 # ch11: LEDs on, no flashing
+    # The ADJ Mega Hex Par (borrowed, 2026-11-02), settings "dmx" -> "hex": a par with six LED
+    # colours. Set on the par to its 8-channel mode (Ch08), from the ADJ manual (06-19-2023, map
+    # unchanged since the 2017 release; NOT yet checked on a real unit):
+    #   1-3 R G B   4 white   5 amber   6 UV   7 master dimmer   8 shutter (0-31 = LEDs OFF,
+    #   32-63 = on, 64+ strobes) -- held at HEX_SHUTTER_OPEN or the par shows nothing.
+    # Addresses 260, 270, ... up to 8 of them (user, 2026-11-02: "save room for at least 12-16
+    # PARs so I never have to change that. The Hex pars can go above"): the Fixed pars keep
+    # 100-259 (16 of them), the Scorpions sit at 400/410. A Hex Par is a "par" everywhere a
+    # par is (Map, Front White), but with its own brightness window ("hex", _bri_kind) and a
+    # Blacklight box: its UV is on in the DARK scenes only (HeadMotion._tick_hex).
+    HEX_DEFAULTS = {"count": 0, "start": 260, "spacing": 10, "on": True, "uv": True}
+    HEX_MAX = 8
+    HEX_FOOTPRINT = 8
+    HEX_CH = {"rgb": (1, 2, 3), "white": 4, "amber": 5, "uv": 6, "dimmer": 7, "shutter": 8}
+    HEX_SHUTTER_OPEN = 48
+    # How much green an amber LED shows next to its red (amber ~ 255, 191, 0). A GUESS from the
+    # usual 590nm amber; the split in set_rgb only decides how much of an orange is amber.
+    HEX_AMBER_G = 0.75
+    # The Chauvet Scorpion Dual RGB ILS (borrowed, 2026-11-02), settings "dmx" -> "scorp": a
+    # strong aerial laser, its own thing apart from the swivel/Background lasers (HeadMotion
+    # _tick_scorp plays it by scene "feel"). 10 channels, from the Chauvet manual Rev. 3, NOT yet
+    # checked on a real unit:
+    #   1 mode (0-17 = DMX manual)  2 pattern (32 shapes, 8 values each: SCORP_PAT_DMX)
+    #   3 colour (0-14 = OFF -- and every other channel is dead until it's >= 15; SCORP_COLOUR)
+    #   4 strobe (0-4 none, 5-255 slow -> fast, while ch3 is 15-126)  5 zoom (0-127 manual
+    #   100% -> 5% size; 128-169 / 170-209 / 210-255 auto shrink / grow / both, slow -> fast)
+    #   6 pan  7 tilt (0-127 manual, about +-15 deg; 128-191 auto sweep slow -> fast, 192-255
+    #   reverse fast -> slow)  8-10 X/Y/Z rolling (same split; manual is 0-359 deg)
+    # No dimmer: a laser is on in one of 7 colours or off. Addresses 400, 410 (user, 2026-11-02:
+    # "scorpions could be off by 10"), far above the pars. It follows the colour of the lights
+    # around its Map spot by vote, not a pixel. Tilt is only ever manual, inside the clean
+    # 32..96 stretch (SCORP_AIM_DMX), never an auto sweep; each laser's own up/down limits are
+    # set in Pointing > Lasers (HeadMotion.scorp_limits).
+    # glide: the Devices "Up/down" box (2026-11-05). Off = every scene plays as usual but never
+    # moves up/down, holding each laser at its calibrated straight out -- one controllable
+    # plane, e.g. before the venue's limits are set.
+    # linear: the Devices "Linear" box (2026-11-11). On = the flat line-ish shapes (safe with the
+    # lasers facing the audience). Off = real shapes (star, plus, triangles...), for lasers
+    # aimed straight up (HeadMotion.SCORP_SHAPES_ALT).
+    SCORP_DEFAULTS = {"count": 0, "start": 400, "spacing": 10, "on": True, "lasers": True,
+                      "glide": True, "linear": True}
+    SCORP_MAX = 4
+    SCORP_FOOTPRINT = 10
+    SCORP_CH = {"mode": 1, "pattern": 2, "colour": 3, "strobe": 4, "zoom": 5, "pan": 6,
+                "tilt": 7, "xroll": 8, "yroll": 9, "zroll": 10}
+    SCORP_COLOUR = {"multi": 22, "red": 38, "green": 54, "blue": 70, "yellow": 86,
+                    "magenta": 102, "cyan": 118}
+
+    # Aim, found by eye on the real unit (2026-11-05, shape 22): manual tilt is NOT a straight
+    # 0-127 travel but a loop -- 0 straight out, 16 mid high, 32 most up, 64 straight, 80 down,
+    # 96 most down, 112 mid low, 127 straight again -- so only 32..96 is one clean sweep. Pan
+    # looks the same kind of knob (it turns the shape on the spot: a flat line got shorter at
+    # 96 and squeezed small at 32 instead of sliding over). SCORP_AIM_DMX is the translator:
+    # -100..100 onto that stretch, 0 = straight out, +100 = most up (tilt 32); for pan, which
+    # end is left is not checked yet.
+    SCORP_AIM_MID = 64
+    SCORP_AIM_REACH = 32
+
+    @classmethod
+    def SCORP_AIM_DMX(cls, v):
+        """Our aim -100..100 (0 straight out, + = up for tilt) -> the raw ch6/ch7 value."""
+        v = max(-100.0, min(100.0, float(v)))
+        return int(round(cls.SCORP_AIM_MID - cls.SCORP_AIM_REACH * v / 100.0))
+
+    @staticmethod
+    def SCORP_PAT_DMX(n):
+        """Ch2 value for the manual's pattern number n (1..32), mid-band."""
+        return (max(1, min(32, int(n))) - 1) * 8 + 4
+
+    def __init__(self, cfg=None):
+        c = dict(self.DEFAULTS)
+        c.update(cfg or {})
+        self.backend = str(c["backend"])
+        self.universe = int(c["universe"])
+        self.count = max(0, int(c["count"]))
+        self.footprint = max(1, int(c["footprint"]))
+        self.spacing = max(self.footprint, int(c["spacing"]))
+        self.start = max(1, int(c["start"]))
+        self.rgb = [int(x) for x in c["rgb"]][:3]
+        self.fixed = {int(k): max(0, min(255, int(v))) for k, v in (c["fixed"] or {}).items()}
+        self.port = str(c["port"])
+        self.smooth_s = max(0.0, float(c["smooth_s"]))
+        # Brightness curve for every colour channel (pars and heads). A par or head is linear --
+        # half the number is half the power, which the eye sees as nearly full -- while a Govee
+        # bulb curves its own dimming, so at the same scene level the DMX lights looked brighter
+        # than the bulbs beside them and Beat Light's dips barely showed (user, 2026-10-16:
+        # "curve them differently so they are actually darker more of the time"). 1.0 = linear.
+        self.gamma = max(0.2, min(5.0, float(c["gamma"])))
+        self._gamma_lut = bytes(int(round(255 * (v / 255.0) ** self.gamma)) for v in range(256))
+        self.delay_s = max(0.0, min(2.0, float(c["delay_s"])))
+        # Quiet time after each serial frame before the next BREAK (see _send_serial). Bigger is
+        # fewer frames a second but more room for USB/Pi timing jitter. Tried 20 on 2026-10-11
+        # for 6 pars on long cable that flashed off now and then; no better by eye, back to 8.
+        self.gap_s = max(0.001, min(0.2, float(c["gap_ms"]) / 1000.0))
+        # How the serial backend starts each frame. "baud" (default): one 0x00 byte at 76800
+        # baud, i.e. 117us low then 26us high, then back to 250000. "ioctl": pyserial's
+        # break_condition. On the Pi (Linux ftdi_sio) the ioctl BREAK made 6 pars flash about
+        # once a second even on a still frame with nothing else running; the baud break gave
+        # 0 flashes in the same still-colour test (2026-10-11).
+        self.break_mode = "ioctl" if str(c["break"]) == "ioctl" else "baud"
+        # Devices panel "on" switch for every wired light at once. Off: Map stops offering
+        # them and the universe is held at 0 (the count is kept for switching back on).
+        self.enabled = bool(c["enabled"])
+        # ...and per type (Devices panel, one tick box a row like the Govee types): a par or head
+        # switched off is skipped by Map and held dark; a head stays parked straight up.
+        self.pars_on = bool(c.get("pars_on", True))
+        h = dict(self.HEAD_DEFAULTS)
+        h.update(c.get("heads") or {})
+        self.head = h
+        self.heads_on = bool(h.get("on", True))
+        # The swivels' green lasers, all of them (Devices, a tick box on the DMX Swivel row): off
+        # holds the laser channel at 0 whatever asks for it -- a venue that says no lasers
+        # (2026-10-16). Enforced in set_head, the one place a laser level reaches the wire.
+        self.lasers_on = bool(h.get("lasers_on", True))
+        # The swivels' "fully off when dim" rule (BEAM_CUT). Was a Devices box 2026-10-17 to try
+        # without; the box was removed 2026-10-18 ("We can remove the dmx swivel off when dim
+        # switch") and the rule is always on. A saved beam_cut is ignored.
+        self.beam_cut = True
+        self.head_footprint = max(1, int(h["footprint"]))
+        self.head_spacing = max(self.head_footprint, int(h["spacing"]))
+        hs = max(1, int(h["start"]))
+        self.head_starts = [hs + k * self.head_spacing
+                            for k in range(max(0, min(self.HEAD_MAX, int(h["count"]))))
+                            if hs + k * self.head_spacing + self.head_footprint - 1 <= 512]
+        self._head_set = frozenset(self.head_starts)
+        self.head_fixed = {int(k): max(0, min(255, int(v))) for k, v in (h["fixed"] or {}).items()}
+        a = dict(self.AMKI_DEFAULTS)
+        a.update(c.get("amki") or {})
+        st = max(1, min(512 - self.AMKI_FOOTPRINT + 1, int(a["start"])))
+        self.amki_count = max(0, min(self.AMKI_MAX, int(a.get("count", 1 if a["on"] else 0))))
+        self.amki_start = st if (bool(a["on"]) and self.amki_count) else None
+        # The DMX Laser's own Lasers and LEDs boxes (Devices, 2026-10-18: "The new laser needs a
+        # laser on off switch too ... should also have a "LED" Enable disable"). Independent of
+        # the swivels' Lasers box. Enforced in set_amki / set_rgb, where the levels reach the wire.
+        self.amki_lasers_on = bool(a.get("lasers", True))
+        self.amki_leds_on = bool(a.get("leds", True))
+        # ...and its Blacklight box (2026-10-18). The UV is otherwise at full all the time.
+        self.amki_uv_on = bool(a.get("uv", True))
+        x = dict(self.HEX_DEFAULTS)
+        x.update(c.get("hex") or {})
+        xs, xsp = max(1, int(x["start"])), max(self.HEX_FOOTPRINT, int(x["spacing"]))
+        self.hex_on = bool(x["on"])
+        self.hex_count = max(0, min(self.HEX_MAX, int(x["count"])))
+        self.hex_starts = ([xs + k * xsp for k in range(self.hex_count)
+                            if xs + k * xsp + self.HEX_FOOTPRINT - 1 <= 512]
+                           if self.hex_on else [])
+        self._hex_set = frozenset(self.hex_starts)
+        self.hex_uv_on = bool(x["uv"])
+        self.hex_uv = 0             # 0..255 the Hex Pars' UV now (HeadMotion._tick_hex)
+        sc = dict(self.SCORP_DEFAULTS)
+        sc.update(c.get("scorp") or {})
+        ss, ssp = max(1, int(sc["start"])), max(self.SCORP_FOOTPRINT, int(sc["spacing"]))
+        self.scorp_on = bool(sc["on"])
+        self.scorp_count = max(0, min(self.SCORP_MAX, int(sc["count"])))
+        self.scorp_starts = ([ss + k * ssp for k in range(self.scorp_count)
+                              if ss + k * ssp + self.SCORP_FOOTPRINT - 1 <= 512]
+                             if self.scorp_on else [])
+        self.scorp_lasers_on = bool(sc["lasers"])
+        self.scorp_glide_on = bool(sc["glide"])
+        self.scorp_linear_on = bool(sc["linear"])
+        # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
+        # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
+        self.amki_led_on = True
+        self._amki_rgb = (0, 0, 0)
+        # Held scene button (SceneEngine._hold_strobe_edge): True on the strobe's dark half. The
+        # wire frame then has every colour dark -- pars, the swivels' dimmers, the DMX Laser's
+        # LEDs -- while lasers, motors and positions carry on. DMX has no Beat Light path.
+        self.strobe_dark = False
+        # Set by HeadMotion every tick for the scene playing (see set_rgb): the white LED alone,
+        # hold the last lit colour through the scene's dark moments, a per-head tint override.
+        self.white_only = False
+        self.head_hold = False
+        self.head_tint = {}
+        # head start -> (0..255, white LED alone?): that head shows this level whatever the scene
+        # paints (HeadMotion's pointing overrides: Disco Ball, a mic's spot, the Pointing page).
+        # All four LEDs, or the white LED alone for a mic ("Make mic light just be white light,
+        # no RGB, for the swivel", 2026-10-17). Per head, which the global flags here can't say.
+        self.head_override = {}
+        # Heads whose beam is dark by design while their laser/ring play (Sparkle, Aurora): the
+        # colour goes to black but the dimmer stays at full. The head's master dimmer seems to
+        # dim the laser too -- Sparkle's lasers never showed with the dimmer at 0 (2026-10-14,
+        # a guess from the rig: the wire said laser 255).
+        self.head_blank = set()
+        self.head_full = None       # "full"/"white"/"colour": a location scene's heads at full
+        self._head_last = {}        # head start -> last non-black colour the scene painted
+        self._head_lvl = {}         # head start -> 0..1 its RGBW level as last written
+        self._head_dim = {}         # head start -> 0..1 the dimmer HeadMotion asked for
+        self._head_cut = set()      # heads whose beam is cut to black (see BEAM_CUT)
+        self._serial = None
+        self._wire_free = 0.0       # monotonic time the last serial frame is off the wire
+        self.buf = bytearray(512)
+        self._out = [0.0] * 512     # eased output, see smooth_s
+        ease = {s - 1 + off - 1 for s in range(self.start, 513, self.spacing)
+                for off in self.rgb if 1 <= off <= self.footprint and s - 1 + off - 1 < 512}
+        # a head's colour eases like a par's; its position is already glided by the engine
+        in_head = {s - 1 + k for s in self.head_starts for k in range(self.head_footprint)}
+        ease -= in_head
+        ease |= {s - 1 + int(off) - 1 for s in self.head_starts for off in h["rgbw"]}
+        if self.amki_start:         # the AMKI's LEDs ease like a par; its lasers/UV/motor don't
+            am = set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
+            ease -= am
+            ease |= {self.amki_start - 1 + off - 1 for off in self.AMKI_CH["rgb"]}
+        for s in self.hex_starts:   # a Hex Par's five colours ease; UV, dimmer, shutter don't
+            ease -= set(range(s - 1, s - 1 + self.HEX_FOOTPRINT))
+            ease |= {s - 1 + off - 1 for off in (1, 2, 3, 4, 5)}
+        self._ease =sorted(i for i in ease if 0 <= i < 512)
+        self._lock = threading.Lock()
+        self._dirty = False
+        self._sent_t = 0.0
+        self._client = None
+        self._warned = False
+        self.sent = 0               # frames pushed (null backend: frames "sent")
+        self.rate = 0.0             # frames/s that actually went out, over the last ~1s
+        self._rate_mark = (time.monotonic(), 0)
+        self._err = None            # why the last send failed; None once one goes through
+        self._down_since = None     # monotonic time sends started failing
+        self._ok_t = 0.0            # monotonic time of the last good send
+        self._usb_reset_t = None    # monotonic time of the last USB controller reset (_usb_heal)
+        self.last_frame = bytes(512)
+        self._stop = threading.Event()
+        self._thread = None
+        # What goes out while every wired light is switched off in Devices. All zeros for a par
+        # is dark, but a head at pan 0 / tilt 0 swings to the end of its travel -- so a head
+        # stays parked straight up instead, with its dimmer at 0.
+        self._off = bytearray(512)
+        for s in self.head_starts:
+            for key in ("pan", "tilt"):
+                off = int(h[key])
+                if 1 <= off <= self.head_footprint:
+                    self._off[s - 1 + off - 1] = max(0, min(255, int(h["home_" + key])))
+        self._off = bytes(self._off)
+        self.prime_heads()
+        for st in self.scorp_starts:    # dark (colour 0), DMX mode, aimed at home
+            self.buf[st - 1 + self.SCORP_CH["tilt"] - 1] = self.SCORP_AIM_MID
+            self.buf[st - 1 + self.SCORP_CH["pan"] - 1] = 64
+
+    def addresses(self):
+        """The light_map addresses of the configured fixtures: the pars at dmx:110, dmx:120, ...
+        then the moving heads: dmx:10, dmx:30, ..., then the AMKI (dmx:85) when it's on, then
+        the Hex Pars (dmx:260, ...), then the Scorpions (dmx:400, ...)."""
+        if not self.enabled:
+            return []
+        return (["dmx:%d" % self.par_start(k) for k in range(self.live_pars())]
+                + (["dmx:%d" % s for s in self.head_starts] if self.heads_on else [])
+                + (["dmx:%d" % self.amki_start] if self.amki_start else [])
+                + ["dmx:%d" % s for s in self.hex_starts]
+                + ["dmx:%d" % s for s in self.scorp_starts])
+
+    def extras_owned(self):
+        """0-based universe slots the AMKI and the Hex Pars own (empty when they're off)."""
+        out = {s - 1 + j for s in self.hex_starts for j in range(self.HEX_FOOTPRINT)}
+        out |= {s - 1 + j for s in self.scorp_starts for j in range(self.SCORP_FOOTPRINT)}
+        if self.amki_start:
+            out |= set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
+        return out
+
+    def is_hex(self, start):
+        return start in self._hex_set
+
+    def is_scorp(self, start):
+        return start in self.scorp_starts
+
+    def set_scorp(self, start, free_tilt=False, **vals):
+        """Raw 0..255 values on one Scorpion's named channels (SCORP_CH). Mode is held at DMX
+        manual; the colour (= the laser itself) is held 0 while its Devices Lasers box is off.
+        free_tilt: the scorp_try audition only, where the aim is being found by eye -- tilt is
+        sent as asked instead of kept inside the clean 32..96 stretch."""
+        if start not in self.scorp_starts:
+            return
+        base = start - 1
+        with self._lock:
+            self.buf[base + self.SCORP_CH["mode"] - 1] = 0
+            for key, val in vals.items():
+                if key == "colour" and not self.scorp_lasers_on:
+                    val = 0
+                if key == "tilt" and not free_tilt:     # never outside the aim window
+                    val = max(self.SCORP_AIM_MID - self.SCORP_AIM_REACH,
+                              min(self.SCORP_AIM_MID + self.SCORP_AIM_REACH, int(val)))
+                i = base + self.SCORP_CH[key] - 1
+                v = max(0, min(255, int(val)))
+                if self.buf[i] != v:
+                    self.buf[i] = v
+                    self._dirty = True
+        self._ensure_thread()
+
+    def set_hex_uv(self, level):
+        """Every Hex Par's UV, 0..255 (held 0 while its Blacklight box is off)."""
+        v = max(0, min(255, int(level))) if self.hex_uv_on else 0
+        self.hex_uv = v
+        with self._lock:
+            for s in self.hex_starts:
+                i = s - 1 + self.HEX_CH["uv"] - 1
+                if self.buf[i] != v:
+                    self.buf[i] = v
+                    self._dirty = True
+        if self.hex_starts:
+            self._ensure_thread()
+
+    def live_pars(self):
+        """How many pars are actually driven (0 while the Pars row is switched off)."""
+        return min(self.count, self.max_count()) if self.pars_on else 0
+
+    def is_head(self, start):
+        return start in self._head_set
+
+    def prime_heads(self, only=None):
+        """Write every head's constant channels and park it at home (straight up), so a head
+        that no scene has painted yet still sits still, dark, and pointing up. `only`: just
+        these starts (a reconfigure must not yank the heads already dancing back home)."""
+        h = self.head
+        with self._lock:
+            for s in (self.head_starts if only is None else only):
+                base = s - 1
+                self._head_dim.pop(s, None)
+                self._head_lvl.pop(s, None)
+                self._head_cut.discard(s)
+                for off, val in self.head_fixed.items():
+                    if 1 <= off <= self.head_footprint:
+                        self.buf[base + off - 1] = val
+                for key, val in (("dimmer", 255), ("speed", h["motor_speed"]),
+                                 ("pan", h["home_pan"] + h["pan_sign"] * float(
+                                     h.get("aim_offset_deg", 0.0) or 0.0) / h["pan_deg"] * 255),
+                                 ("tilt", h["home_tilt"]), ("ring", 0), ("laser", 0)):
+                    off = int(h[key])
+                    if 1 <= off <= self.head_footprint:
+                        self.buf[base + off - 1] = max(0, min(255, int(val)))
+            self._dirty = True
+
+    # A faint beam looks worse than none (user, 2026-10-14: "when the moving heads go to low
+    # light, its better to just turn completely off"): once dimmer x colour level falls under
+    # the first figure the dimmer goes to 0, and it comes back above the second, so a level
+    # resting on the line can't flicker.
+    BEAM_CUT = (0.15, 0.20)
+    # The pars' lowest lit level on the wire (see set_rgb). A GUESS that 3 of 255 shows as a
+    # faint glow on these pars; raise it if they still read as off.
+    PAR_DMX_MIN = 3
+
+    def _write_head_dimmer(self, start):
+        """Under self._lock: the dimmer channel from the asked-for dimmer, cut near black."""
+        dim = self._head_dim.get(start, 1.0)
+        lvl = dim * self._head_lvl.get(start, 1.0)
+        if not self.beam_cut:
+            self._head_cut.discard(start)
+        elif lvl < self.BEAM_CUT[0]:
+            self._head_cut.add(start)
+        elif lvl > self.BEAM_CUT[1]:
+            self._head_cut.discard(start)
+        out = 0.0 if start in self._head_cut else dim
+        self.buf[start - 1 + int(self.head["dimmer"]) - 1] = max(0, min(255, int(round(out * 255))))
+
+    # A laser level 0..1 on the wire: off below LASER_OFF_LV, else from LASER_DMX_LO (the
+    # faintest step that shows: 40 by eye on the AMKI, 20 is off; GUESSED the same for the
+    # swivels) up a "fat" curve, 1-(1-v)^2, that climbs fast and lingers near full, so a swell
+    # is seen for its whole length ("Lasers need a fatty curve and long on off swell for us to
+    # see it better", 2026-10-17). A straight 0..255 spent its bottom sixth invisible.
+    LASER_DMX_LO = 40
+    LASER_OFF_LV = 0.02
+
+    @classmethod
+    def laser_dmx(cls, v, hi=255):
+        if v < cls.LASER_OFF_LV:
+            return 0
+        v = min(1.0, v)
+        return int(round(cls.LASER_DMX_LO + (hi - cls.LASER_DMX_LO) * (1.0 - (1.0 - v) ** 2)))
+
+    def set_head(self, start, pan=None, tilt=None, ring=None, laser=None, dimmer=None):
+        """Position (0-255 each), the ring/laser effects (bool) and the beam's dimmer (0..1) of
+        one head; None = leave."""
+        if start not in self._head_set:
+            return
+        h = self.head
+        base = start - 1
+        with self._lock:
+            for key, val in (("pan", pan), ("tilt", tilt)):
+                if val is not None:
+                    self.buf[base + int(h[key]) - 1] = max(0, min(255, int(round(val))))
+            # ring: True/False or a raw pattern value; laser: True/False or a 0..1 level
+            for key, val in (("ring", ring), ("laser", laser)):
+                if val is None:
+                    continue
+                if val is True or val is False:
+                    val = int(h[key + "_on"]) if val else 0
+                elif key == "laser":
+                    val = self.laser_dmx(float(val), int(h["laser_on"]))
+                if key == "laser" and not self.lasers_on:
+                    val = 0
+                self.buf[base + int(h[key]) - 1] = max(0, min(255, int(val)))
+            if dimmer is not None:
+                self._head_dim[start] = float(dimmer)
+                self._write_head_dimmer(start)
+            self._dirty = True
+        self._ensure_thread()
+
+    def set_amki(self, **vals):
+        """Raw 0..255 values on the AMKI's named channels (AMKI_CH: red_l, red_r, green, blue,
+        motor, uv); mode is held at DMX. Lasers are held 0 while its Devices Lasers box is off,
+        the UV while its Blacklight box is off."""
+        if not self.amki_start:
+            return
+        base = self.amki_start - 1
+        with self._lock:
+            self.buf[base + self.AMKI_CH["mode"] - 1] = 0
+            for key, val in vals.items():
+                if key in ("red_l", "red_r", "green", "blue") and not self.amki_lasers_on:
+                    val = 0
+                if key == "uv" and not self.amki_uv_on:
+                    val = 0
+                i = base + self.AMKI_CH[key] - 1
+                v = max(0, min(255, int(val)))
+                if self.buf[i] != v:
+                    self.buf[i] = v
+                    self._dirty = True
+        self._ensure_thread()
+
+    def set_ring_speed(self, start, val):
+        """The ring's spin speed (ch12, 0..255) on one head; normally held 0 as a fixed channel."""
+        if start not in self._head_set or "12" not in {str(k) for k in self.head["fixed"]}:
+            return
+        with self._lock:
+            i = start - 1 + 12 - 1
+            v = max(0, min(255, int(val)))
+            if self.buf[i] != v:
+                self.buf[i] = v
+                self._dirty = True
+
+    def head_look(self, start):
+        """What head `start` shows right now, read back off the wire buffer: ("#rrggbb", ring on).
+        The colour is the beam as the eye sees it: RGB plus the white LED, times the dimmer, so
+        a beam Chase/Sparkle switched off reads black."""
+        if start not in self._head_set:
+            return "#000000", False
+        h, base = self.head, start - 1
+        with self._lock:
+            r, g, b, w = (self.buf[base + int(c) - 1] for c in h["rgbw"])
+            dim = self.buf[base + int(h["dimmer"]) - 1] / 255.0
+            ring = self.buf[base + int(h["ring"]) - 1] > 0
+        # undo the brightness curve: the dot shows the colour the scene asked for
+        r, g, b, w = (255 * (x / 255.0) ** (1.0 / self.gamma) for x in (r, g, b, w))
+        r, g, b = (min(255, int(round((x + w) * dim))) for x in (r, g, b))
+        return "#%02x%02x%02x" % (r, g, b), ring
+
+    def status(self):
+        """The Health panel's DMX tile (see health_summary). None when no fixtures are set up.
+
+        Starts the sender if nothing has yet: with no par on the map nobody calls set_rgb, and a
+        tile can't say "cable unplugged" about a cable nobody has tried to open."""
+        if not self.count and not self.head_starts and not self.hex_starts and not self.scorp_starts:
+            return None
+        if self.enabled:
+            self._ensure_thread()
+        now = time.monotonic()
+        if not self.enabled:
+            state = "off"
+        elif self.backend not in ("ola", "serial"):
+            state = "sim"
+        elif self._down_since is not None:
+            state = "down"
+        elif self._ok_t and now - self._ok_t < 3.0:
+            state = "ok"
+        else:
+            state = "starting"
+        return {"state": state, "backend": self.backend,
+                "count": (self.count + len(self.head_starts) + (1 if self.amki_start else 0)
+                          + len(self.hex_starts) + len(self.scorp_starts)),
+                "hz": round(self.rate, 1), "err": self._err,
+                "down_s": round(now - self._down_since, 1) if self._down_since else 0.0}
+
+    def par_start(self, k):
+        """Start address of the k-th par (0-based)."""
+        return self.start + k * self.spacing
+
+    def max_count(self):
+        """How many pars fit from `start` to the end of the universe (or to a head, or the Hex
+        Pars' first address, above them -- counted even while the Hex Pars are off, so turning
+        them on can never land on a par)."""
+        hx = dict(self.HEX_DEFAULTS)
+        above = [h for h in self.head_starts if h >= self.start]
+        above += [a for a in (self.hex_starts[:1] or [int(hx["start"])]) if a >= self.start]
+        end = min(above) if above else 513
+        room = end - self.start - self.footprint
+        return max(0, room // self.spacing + 1) if room >= 0 else 0
+
+    def set_rgb(self, start, r, g, b):
+        base = start - 1
+        if self.amki_start and start == self.amki_start:
+            # The AMKI's LEDs, painted like a par (user, 2026-10-17: "Keep the LED for this guy
+            # following like its a par"). Mode held at DMX and the flash channel at steady: at
+            # 0 the LEDs show nothing whatever the colour. Lasers/UV/motor are HeadMotion's.
+            ch = self.AMKI_CH
+            self._amki_rgb = (r, g, b)
+            if not (self.amki_led_on and self.amki_leds_on):
+                r = g = b = 0
+            with self._lock:
+                self.buf[base + ch["mode"] - 1] = 0
+                self.buf[base + ch["flash"] - 1] = self.AMKI_STEADY
+                for off, val in zip(ch["rgb"], (r, g, b)):
+                    self.buf[base + off - 1] = self._gamma_lut[max(0, min(255, int(val)))]
+                self._dirty = True
+            self._ensure_thread()
+            return
+        if start in self._hex_set:
+            self._set_hex(start, r, g, b)
+            return
+        if start in self.scorp_starts:
+            # A Scorpion has no LEDs to paint: its laser is HeadMotion's (_tick_scorp). Its Map
+            # spot only places it (and takes a finger), so the pixel stops here -- the par
+            # path below would write a par's channels over its pattern/colour/strobe.
+            return
+        if (not self.heads_on) if start in self._head_set else (not self.pars_on):
+            return                      # that type is switched off in Devices: stay dark
+        if start in self._head_set:
+            # A spin scene lights the head by its own turn (HeadMotion): hold the last lit
+            # colour through the scene's dark moments, and a tint (Siren) replaces the colour
+            # at the scene's brightness.
+            if max(r, g, b) > 0:
+                self._head_last[start] = (r, g, b)
+            elif self.head_hold:
+                r, g, b = self._head_last.get(start, (0, 0, 0))
+            tint = self.head_tint.get(start)
+            if tint:
+                lvl = max(r, g, b) / 255.0
+                r, g, b = (int(round(c * lvl)) for c in tint)
+            # RGBW: the white LED takes the part all three share and red/green/blue keep only
+            # what's left, so asked-for white is the white LED alone and a pastel is white plus
+            # one tint (user, 2026-10-13: "if a user requests white, it will just go white
+            # without the 3 colors"). white_only (Hollywood, Stars): the white LED alone at the
+            # scene's brightness, whatever the colour.
+            # head_full (location scenes): full brightness whatever the scene's level -- the
+            # white LED alone, or the scene's own colour scaled up to full.
+            ov = self.head_override.get(start)
+            blank = ov is None and start in self.head_blank
+            if ov is not None:          # all four LEDs (user, 2026-10-14: "all on (rgb and white)")
+                r = g = b = w = int(ov[0])
+                if ov[1]:               # ...or a mic's: the white LED alone
+                    r = g = b = 0
+            elif blank:
+                r = g = b = w = 0
+            elif self.head_full == "white":
+                r, g, b, w = 0, 0, 0, 255
+            elif self.head_full == "full":
+                r, g, b, w = 255, 255, 255, 255
+            elif self.head_full == "colour":
+                r, g, b = self._head_last.get(start, (255, 255, 255)) if max(r, g, b) == 0 \
+                    else (r, g, b)
+                k = 255.0 / max(1, r, g, b)
+                r, g, b = (int(round(c * k)) for c in (r, g, b))
+                w = min(r, g, b)
+                r, g, b = r - w, g - w, b - w
+            elif self.white_only:
+                r, g, b, w = 0, 0, 0, max(r, g, b)
+            else:
+                w = min(r, g, b)
+                r, g, b = r - w, g - w, b - w
+            with self._lock:
+                for off, val in zip(self.head["rgbw"], (r, g, b, w)):
+                    off = int(off)
+                    if 1 <= off <= self.head_footprint:
+                        self.buf[base + off - 1] = self._gamma_lut[max(0, min(255, int(val)))]
+                # blank: black on purpose, so the near-black cut must not take the dimmer
+                self._head_lvl[start] = 1.0 if blank else max(r, g, b, w) / 255.0
+                self._write_head_dimmer(start)
+                self._dirty = True
+            self._ensure_thread()
+            return
+        if base < 0 or base + self.footprint > 512:
+            return
+        rgb = [max(0, min(255, int(v))) for v in (r, g, b)]
+        lut = self._gamma_lut
+        m = max(rgb)
+        if 0 < m and lut[m] < self.PAR_DMX_MIN:
+            # A dim par stays dimly lit instead of rounding to off: the curve sends everything
+            # under about 7% to 0 (5% -> 0.35), so the dim floor every scene rests at went
+            # black on the pars (user, 2026-10-17: the fixed ones "can simply go to lower
+            # brightness"). The brightest channel is lifted to the floor, the rest in proportion.
+            out = [int(round(self.PAR_DMX_MIN * v / m)) for v in rgb]
+        else:
+            out = [lut[v] for v in rgb]
+        with self._lock:
+            for off, val in self.fixed.items():
+                if 1 <= off <= self.footprint:
+                    self.buf[base + off - 1] = val
+            for off, val in zip(self.rgb, out):
+                if 1 <= off <= self.footprint:
+                    self.buf[base + off - 1] = val
+            self._dirty = True
+        self._ensure_thread()
+
+    def _set_hex(self, start, r, g, b):
+        """One Hex Par's colour: white takes the part all three share (like the swivels' RGBW),
+        amber the orange that's left (red plus HEX_AMBER_G of it in green), R/G/B the rest.
+        Dimmer at full and the shutter open: brightness rides on the colours like a par."""
+        rgb = [max(0, min(255, int(v))) for v in (r, g, b)]
+        w = min(rgb)
+        r, g, b = (v - w for v in rgb)
+        a = min(r, int(g / self.HEX_AMBER_G)) if r and g else 0
+        r, g = r - a, max(0, int(round(g - a * self.HEX_AMBER_G)))
+        lut = self._gamma_lut
+        vals = [r, g, b, w, a]
+        m = max(vals)
+        if 0 < m and lut[m] < self.PAR_DMX_MIN:  # dim stays dimly lit, as on the Fixed pars
+            out = [int(round(self.PAR_DMX_MIN * v / m)) for v in vals]
+        else:
+            out = [lut[v] for v in vals]
+        ch = self.HEX_CH
+        base = start - 1
+        with self._lock:
+            for off, val in zip(ch["rgb"] + (ch["white"], ch["amber"]), out):
+                self.buf[base + off - 1] = val
+            self.buf[base + ch["uv"] - 1] = self.hex_uv
+            self.buf[base + ch["dimmer"] - 1] = 255
+            self.buf[base + ch["shutter"] - 1] = self.HEX_SHUTTER_OPEN
+            self._dirty = True
+        self._ensure_thread()
+
+    def _ensure_thread(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name="dmx-out", daemon=True)
+            self._thread.start()
+
+    def _eased(self, target, elapsed):
+        """One easing step of `_out` toward `target`; returns (frame, still_moving)."""
+        a = 1.0 if self.smooth_s <= 0 else 1.0 - math.exp(-elapsed / self.smooth_s)
+        prev, out = self._out, bytearray(target)
+        moving = False
+        for i in self._ease:
+            v = prev[i] + (target[i] - prev[i]) * a
+            if abs(target[i] - v) < 0.5:
+                v = float(target[i])
+            else:
+                moving = True
+            prev[i] = v
+            out[i] = int(round(v))
+        return bytes(out), moving
+
+    def _loop(self):
+        dt = 1.0 / self.SEND_HZ
+        last = time.monotonic()
+        moving = False
+        hist = deque()              # (t, buf snapshot), oldest first
+        delayed = played = bytes(512)
+        while not self._stop.is_set():
+            _loop_cpu("dmx")
+            now = time.monotonic()
+            with self._lock:
+                snap = bytes(self.buf) if self.enabled else self._off
+                dirty, self._dirty = self._dirty, False
+            if self.strobe_dark and self.enabled:
+                snap = self._strobe_masked(snap)
+            # Delay line (see delay_s): the frame from delay_s ago, or what was already playing
+            # until the line has caught up.
+            hist.append((now, snap))
+            while len(hist) > 1 and hist[1][0] <= now - self.delay_s:
+                hist.popleft()
+            if hist[0][0] <= now - self.delay_s:
+                delayed = hist[0][1]
+            due = (moving or delayed != played or now - self._sent_t >= self.KEEPALIVE_S
+                   or self.backend == "serial" or (dirty and self.delay_s <= 0))
+            played = delayed
+            target = delayed if due else None
+            frame = None
+            if target is not None:
+                frame, moving = self._eased(target, min(0.2, now - last))
+            last = now
+            if frame is not None:
+                self._send(frame)
+                self._sent_t = now
+            t0, n0 = self._rate_mark
+            if now - t0 >= 1.0:
+                self.rate = (self.sent - n0) / (now - t0)
+                self._rate_mark = (now, self.sent)
+            # a full serial frame takes ~23ms to drain, so wait out only what's left of the tick
+            self._stop.wait(max(0.002, dt - (time.monotonic() - now)))
+
+    def _strobe_masked(self, snap):
+        """`snap` with every colour channel dark (see strobe_dark)."""
+        f = bytearray(snap)
+        for k in range(self.live_pars()):
+            base = self.par_start(k) - 1
+            for off in self.rgb:
+                if 1 <= off <= self.footprint and base + off - 1 < 512:
+                    f[base + off - 1] = 0
+        off = int(self.head["dimmer"])
+        for st in self.head_starts:
+            f[st - 1 + off - 1] = 0
+        if self.amki_start:
+            for off in self.AMKI_CH["rgb"]:
+                f[self.amki_start - 1 + off - 1] = 0
+        for st in self.hex_starts:
+            for off in range(1, 7):     # the five colours and the UV
+                f[st - 1 + off - 1] = 0
+        for st in self.scorp_starts:    # a Scorpion has no dimmer: its colour 0 is laser off
+            f[st - 1 + self.SCORP_CH["colour"] - 1] = 0
+        return bytes(f)
+
+    def _serial_port(self):
+        if self.port != "auto":
+            return self.port
+        found = sorted(glob.glob("/dev/cu.usbserial-*")) or sorted(glob.glob("/dev/ttyUSB*"))
+        if not found:
+            raise IOError("no USB-DMX cable found (/dev/cu.usbserial-* or /dev/ttyUSB*)")
+        return found[0]
+
+    def _send_serial(self, frame):
+        if self._serial is None:
+            import serial
+            self._serial = serial.Serial(self._serial_port(), baudrate=250000, bytesize=8,
+                                         parity="N", stopbits=2, timeout=1, write_timeout=1)
+        s = self._serial
+        # flush() is no proof the frame left: on the Mac it returns at once (measured 0.04ms for
+        # a 22.6ms frame), so the next BREAK could land on the tail of the frame still going
+        # out. That misframes the universe and both pars blink dark for a frame (by eye,
+        # 2026-10-10: "brief off and back on, both at once", in waves). Wait out the wire time
+        # ourselves, plus room for USB latency before the bytes start moving.
+        wait = self._wire_free - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        if self.break_mode == "baud":
+            s.baudrate = 76800
+            s.write(b"\x00")           # BREAK 117us + mark-after-break 26us, see break_mode
+            s.flush()
+            time.sleep(0.003)           # flush() can return before the byte left (Mac)
+            s.baudrate = 250000
+        else:
+            s.break_condition = True    # BREAK: line low >= 88us
+            time.sleep(0.00015)
+            s.break_condition = False   # mark-after-break >= 8us
+            time.sleep(0.00002)
+        s.write(b"\x00" + frame)       # start code 0, then all 512 channels
+        s.flush()
+        # 11 bits a slot at 250k baud, plus the gap (gap_ms)
+        self._wire_free = time.monotonic() + (len(frame) + 1) * 11 / 250000.0 + self.gap_s
+
+    def _send(self, frame):
+        self.last_frame = frame
+        if self.backend not in ("ola", "serial"):
+            self.sent += 1
+            return
+        try:
+            if self.backend == "serial":
+                self._send_serial(frame)
+            else:
+                if self._client is None:
+                    from ola.StreamingClient import StreamingClient
+                    self._client = StreamingClient()
+                self._client.SendDmx(self.universe, array.array("B", frame))
+            self.sent += 1
+            self._warned = False
+            self._ok_t = time.monotonic()
+            if self._down_since is not None:
+                _tm_event("DMX-BACK", "DMX cable working again after %.0fs"
+                          % (self._ok_t - self._down_since), sev=1)
+                self._down_since = None
+            self._err = None
+        except Exception as exc:
+            self._client = None
+            self.rate = 0.0
+            if self._serial is not None:
+                try:
+                    self._serial.close()
+                except Exception:
+                    pass
+                self._serial = None
+            self._err = "%s: %s" % (type(exc).__name__, exc)
+            if self._down_since is None:
+                self._down_since = time.monotonic()
+                _tm_event("DMX-LOST", "DMX cable not working (%s)" % (exc,), sev=3)
+            if not self._warned:
+                self._warned = True
+                print("[DMX] send failed (%s: %s) -- retrying quietly" % (type(exc).__name__, exc))
+                _diag_record("DMX", "send failed: %s" % (exc,))
+            if self.backend == "serial":
+                self._usb_heal()
+
+    # A jammed USB controller (2026-10-18): one of the C-Media audio dongles on the hub stopped
+    # answering, and within 30 s every device on the Pi's one USB chip (VL805) timed out (-110),
+    # the DMX cable too -- swivels and lasers frozen for 20 minutes. Replugging does nothing
+    # (the jam is in the chip); unbinding and rebinding the controller's driver is the same as
+    # a power cycle for USB alone. Done ONLY when the cable is still plugged in (its tty exists)
+    # and every send has failed for USB_HEAL_AFTER_S -- never for an unplugged cable, never more
+    # than once per USB_HEAL_EVERY_S. The rig's user has passwordless sudo on the Pi.
+    USB_HEAL_AFTER_S = 15.0
+    USB_HEAL_EVERY_S = 600.0
+
+    def _usb_heal(self):
+        now = time.monotonic()
+        if (self._down_since is None or now - self._down_since < self.USB_HEAL_AFTER_S
+                or (self._usb_reset_t is not None
+                    and now - self._usb_reset_t < self.USB_HEAL_EVERY_S)
+                or not sys.platform.startswith("linux")):
+            return
+        try:
+            port = self._serial_port()          # raises when no cable is plugged in
+            dev = os.path.realpath("/sys/class/tty/%s/device" % os.path.basename(port))
+        except Exception:
+            return
+        # the controller is the PCI device the cable hangs off: .../0000:01:00.0/usb1/1-1/...
+        pci = [c for c in dev.split("/") if re.match(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$", c)]
+        if not pci:
+            return
+        addr = pci[-1]
+        drv = "/sys/bus/pci/devices/%s/driver" % addr
+        if not os.path.exists(drv):
+            return
+        drv = os.path.realpath(drv)
+        if not re.match(r"^/sys/bus/pci/drivers/[A-Za-z0-9_-]+$", drv):
+            return
+        self._usb_reset_t = now
+        msg = "DMX cable stuck %.0fs while plugged in -- resetting the USB controller %s" % (
+            now - self._down_since, addr)
+        print("[DMX] " + msg)
+        _diag_record("USB-RESET", msg)
+        _tm_event("USB-RESET", msg, sev=3)
+
+        def _run():
+            try:
+                r = subprocess.run(
+                    ["sudo", "-n", "sh", "-c", "echo %s > %s/unbind; sleep 3; echo %s > %s/bind"
+                     % (addr, drv, addr, drv)], capture_output=True, text=True, timeout=60)
+                print("[DMX] USB controller reset %s%s" % (
+                    "done" if r.returncode == 0 else "FAILED (%d)" % r.returncode,
+                    (": " + r.stderr.strip()[:200]) if r.stderr.strip() else ""))
+            except Exception as exc:
+                print("[DMX] USB controller reset FAILED: %s" % (exc,))
+        threading.Thread(target=_run, daemon=True, name="usb-heal").start()
+
+    def stop(self):
+        self._stop.set()
+        if self._serial is not None:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+
+
+_DMX = [None]
+
+
+def _migrate_dmx_layout():
+    """Move a settings.json written with old DMX addresses to layout 3 (heads 10, 30, 50, 70;
+    pars 100, 110, ...). Layout 1 was pars 10, 20, ...; heads 300, 320, ...; layout 2 had the
+    pars from 110. The saved map's dmx: entries are renamed so every light keeps its place, and
+    an explicit old head start/spacing is dropped so the new defaults apply. Runs once per
+    step; returns True when it changed anything."""
+    changed = []
+
+    def _mig(data):
+        d = dict(data.get("dmx") or {})
+        if int(d.get("layout", 1)) >= 3:
+            return
+        if int(d.get("layout", 1)) == 2:
+            # Pars 110.. -> 100.. (user, 2026-10-17: "first par on channel 100 instead of
+            # 110"). An explicit par start is the user's own and stays.
+            d["layout"] = 3
+            data["dmx"] = d
+            if "start" in d:
+                changed.append(True)
+                return
+            new = DmxOutput(dict(d, backend="null"))
+            lm = list(data.get("light_map") or [])
+            for i, a in enumerate(lm):
+                if isinstance(a, str) and is_dmx(a):
+                    st = dmx_start(a)
+                    if not new.is_head(st) and st >= 110 and st % 10 == 0:
+                        lm[i] = "dmx:%d" % (st - 10)
+            data["light_map"] = lm
+            changed.append(True)
+            return
+        h = dict(d.get("heads") or {})
+        old_hs, old_hsp = int(h.get("start", 300)), int(h.get("spacing", 20))
+        old_psp = int(d.get("spacing", 10))
+        for k in ("start", "spacing"):
+            h.pop(k, None)
+        d.pop("start", None)
+        d["heads"] = h
+        d["layout"] = 3
+        data["dmx"] = d
+        new = DmxOutput(dict(d, backend="null"))
+        lm = list(data.get("light_map") or [])
+        for i, a in enumerate(lm):
+            if not (isinstance(a, str) and is_dmx(a)):
+                continue
+            st = dmx_start(a)
+            if st >= old_hs and (st - old_hs) % old_hsp == 0:
+                lm[i] = "dmx:%d" % (new.head["start"] + (st - old_hs) // old_hsp * new.head_spacing)
+            elif st % old_psp == 0:
+                lm[i] = "dmx:%d" % new.par_start(st // old_psp - 1)
+        data["light_map"] = lm
+        changed.append(True)
+    mutate_settings(_mig)
+    return bool(changed)
+
+
+def dmx_output():
+    """The process's DmxOutput, built from settings on first use (count 0 = no fixtures)."""
+    if _DMX[0] is None:
+        _DMX[0] = DmxOutput(load_settings().get("dmx"))
+    return _DMX[0]
+
+
+def dmx_configure(cfg):
+    """Replace the DmxOutput (settings changed, or the simulator wants a null one)."""
+    old = _DMX[0]
+    new = DmxOutput(cfg)
+    if old is not None:
+        old.stop()
+        with old._lock:
+            new.buf[:] = old.buf        # keep the picture: the engine only re-sends on change
+        # A fixture that was just taken out of the count would otherwise hold its last colour
+        # forever (nothing writes to it any more): blank every channel no fixture owns now. A
+        # removed head keeps its position, so it doesn't swing to pan 0 / tilt 0 as it goes dark.
+        owned = {new.par_start(k) - 1 + j
+                 for k in range(new.live_pars()) for j in range(new.footprint)}
+        owned |= {s - 1 + j for s in new.head_starts for j in range(new.head_footprint)}
+        owned |= new.extras_owned()
+        for s in old.head_starts:
+            if s not in new._head_set:
+                owned |= {s - 1 + int(old.head[k]) - 1 for k in ("pan", "tilt")}
+        for i in range(512):
+            if i not in owned:
+                new.buf[i] = 0
+        # a head that was just added starts at home, not 0,0
+        new.prime_heads(only=[s for s in new.head_starts if s not in old._head_set])
+        if not new.heads_on:            # switched off: home, beam dark
+            new.prime_heads()
+            with new._lock:
+                for s in new.head_starts:
+                    for off in new.head["rgbw"]:
+                        new.buf[s - 1 + int(off) - 1] = 0
+    if not new.lasers_on:               # lasers switched off: out at once, not on the next tick
+        with new._lock:
+            for s in new.head_starts:
+                new.buf[s - 1 + int(new.head["laser"]) - 1] = 0
+    if new.amki_start and not (new.amki_lasers_on and new.amki_leds_on and new.amki_uv_on):
+        with new._lock:
+            for key in (("red_l", "red_r", "green", "blue") if not new.amki_lasers_on else ()) \
+                    + (("uv",) if not new.amki_uv_on else ()):
+                new.buf[new.amki_start - 1 + new.AMKI_CH[key] - 1] = 0
+            for off in (new.AMKI_CH["rgb"] if not new.amki_leds_on else ()):
+                new.buf[new.amki_start - 1 + off - 1] = 0
+    if not new.scorp_lasers_on:
+        with new._lock:
+            for st in new.scorp_starts:
+                new.buf[st - 1 + new.SCORP_CH["colour"] - 1] = 0
+    _DMX[0] = new
+    return _DMX[0]
+
+

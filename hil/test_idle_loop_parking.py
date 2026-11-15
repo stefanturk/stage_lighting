@@ -12,6 +12,7 @@ both loops must react to real work in about a tick, not in the idle poll interva
     python3 hil/test_idle_loop_parking.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 import threading
 import time
@@ -91,8 +92,7 @@ def main():
     print("the wake flag is set after the state it advertises")
     # tapchase_start must set _tapchase_active BEFORE _tapchase_wake, or the loop can wake,
     # read a stale False, and park again for a whole idle poll with a hold engaged.
-    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "..", "stage_lighting.py")).read()
+    src = _src.stage_source()
     i_flag = src.index("self._tapchase_active = True")
     i_wake = src.index("self._tapchase_wake.set()")
     check("tapchase_start sets the flag before the event", i_flag < i_wake)

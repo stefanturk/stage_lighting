@@ -28,6 +28,7 @@ Nothing here needs lights, a desk, or the router.
     python3 hil/test_map_quiet.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -167,8 +168,7 @@ def main():
     # The loop is a long-lived thread with a lot of collaborators; the guard itself is what
     # matters and it is a single branch, so it is pinned at the source rather than by building
     # a second full harness for it. The mutation run covers that this assertion can fail.
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py")).read()
+    src = _src.stage_source()
     marker = "if self._mapping_active or self._remap_active:\n                pass\n            elif (("
     check("the dim enter/exit chain is skipped wholesale while mapping", marker in src,
           "guard must precede the silence_fallback_enabled chain as an if/elif, so the "

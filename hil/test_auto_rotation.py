@@ -21,6 +21,7 @@ Nothing here needs lights, a desk, or the router.
     python3 hil/test_auto_rotation.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import re
 import sys
 
@@ -167,8 +168,7 @@ def main():
     # target forward on this same tick, so the boundary cannot be due. That redundancy is
     # deliberate defence-in-depth (it survives someone reordering the two blocks), so it is
     # pinned at the source rather than left looking like an untested line.
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py")).read()
+    src = _src.stage_source()
     check("the pick keeps its own parked/held guard, belt and braces",
           "if bi >= self._auto_window_next_beat and not parked and not held:" in src,
           "redundant with the roll-forward above, and meant to be")

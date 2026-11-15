@@ -20,6 +20,7 @@ Nothing here needs the router or lights. The last two parts start a --sim server
 """
 import json
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import subprocess
 import sys
 import time
@@ -108,7 +109,7 @@ def part_parse():
         check("garbage in, nothing out, no raise: %r" % (junk,), ok, r)
     # The split-out parsers are the SAME code the local readers run.
     check("read_uplink_signal goes through _parse_uplink_info",
-          "return _parse_uplink_info(out)" in open(os.path.join(ROOT, "stage_lighting.py")).read())
+          "return _parse_uplink_info(out)" in _src.stage_source())
 
 
 def part_verdict():

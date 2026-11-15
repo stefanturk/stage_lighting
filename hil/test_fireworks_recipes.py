@@ -23,6 +23,7 @@ not truncation), and ties between two tail cells.
 """
 import math
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 import tempfile
 import time
@@ -306,8 +307,7 @@ def main():
     # whole flight. Deriving position from the launch instant is what a recipe needs AND what
     # makes a stall cost one dropped frame instead of a lasting drift. Pinned because the
     # accumulate form looks more natural and could easily be "restored".
-    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "..", "stage_lighting.py")).read()
+    src = _src.stage_source()
     body = src[src.index("def _fireworks_strips"):]
     body = body[:body.index("\n    def ", 10)]
     check("position is derived from t0, not accumulated",

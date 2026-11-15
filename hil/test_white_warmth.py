@@ -11,6 +11,7 @@ Nothing here needs lights, a desk, or the router.
     python3 hil/test_white_warmth.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 import threading
 
@@ -119,8 +120,7 @@ def main():
     # fixed bright-white literal survives in there" is stronger than naming today's two call
     # sites anyway — it also catches a THIRD one being added later.
     import re
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py"), encoding="utf-8").read()
+    src = _src.stage_source()
     body = src.split("    def _light_mapping_bulb(self, disc_idx):")[1].split("\n    def ")[0]
     body = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
     check("every bright white in the mapping chase comes from the knob",
@@ -240,8 +240,7 @@ def main():
           "two-white palette never showed this")
 
     print("every white in the rig follows the knob — no fixed literals left")
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py")).read()
+    src = _src.stage_source()
     hc = src[src.index("    def _highlight_color(self"):]
     hc = hc[:hc.index("\n    def ", 10)]
     check("_highlight_color's no-hue fallback is not a hard-coded white",

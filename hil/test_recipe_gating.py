@@ -16,6 +16,7 @@ ones, or the workers keep evaluating stale envelopes while the render loop paint
     python3 hil/test_recipe_gating.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 import time
 
@@ -148,8 +149,7 @@ def main():
     check("_desc_live is reset", eng._desc_live is False)
 
     print("a scene switch cannot leave the last scene's envelopes behind")
-    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "..", "stage_lighting.py")).read()
+    src = _src.stage_source()
     head = src[src.index("def _set_scene_locked"):]
     head = head[:head.index("\n    def ", 10)]
     check("_set_scene_locked clears them", "_desc_clear_all()" in head)

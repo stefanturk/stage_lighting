@@ -24,6 +24,7 @@ needs lights, a desk, or the router, and it writes no settings.
     python3 hil/test_mic_light.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 import threading
 
@@ -307,8 +308,7 @@ def _run(clk):
     print("leaving Off re-arms at once instead of waiting out the idle poll")
     # The loop parks at MIC_IDLE_POLL_S (0.5s) while Off. Half a second is a whole sung word, so
     # set_scene has to wake it.
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py"), encoding="utf-8").read()
+    src = _src.stage_source()
     i = src.index("        self.current = name\n")
     check("set_scene wakes the mic loop", "_mic_wake.set()" in src[i:i + 500],
           "so leaving Off does not cost up to MIC_IDLE_POLL_S")
@@ -443,8 +443,7 @@ def _run(clk):
               "silent_for=%s -> %s" % (silent_for, sorted(e._mic_held)))
 
     # The arming test is the only place this could come back, so read it directly.
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py"), encoding="utf-8").read()
+    src = _src.stage_source()
     loop = src[src.index("    def _mic_light_loop"):]
     loop = loop[:loop.index("\n    def ", 10)]
     arming = loop[loop.index("armed ="):loop.index("try:", loop.index("armed ="))]
@@ -517,8 +516,7 @@ def _run(clk):
     print("the static-scene pump outlives the longest fade it seeded")
     # HIGHLIGHT_FADE_S is 0.4s and MIC_FADE_S is 0.5s, so a fixed constant stopped pushing a
     # fifth of the way from the end — the tail snapped on any scene with no natural repaint.
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py")).read()
+    src = _src.stage_source()
     check("the pump no longer hard-codes HIGHLIGHT_FADE_S",
           "t_end = time.monotonic() + self.HIGHLIGHT_FADE_S" not in src)
     check("it takes the longest seeded dur instead",

@@ -29,6 +29,7 @@ Nothing here needs lights, a desk, or the router.
     python3 hil/test_audio_source_switch.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import re
 import sys
 
@@ -88,8 +89,7 @@ def _with_cards(text, fn):
 
 
 def main():
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py"), encoding="utf-8").read()
+    src = _src.stage_source()
 
     print("the cheap probe sees the desk appear, and only the desk")
     d = _Det()

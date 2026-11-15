@@ -1,0 +1,5 @@
+# Hub loader lines added by scripts/make_parts.py (not present in the original single file)
+assign _HUB_PARTS
+assign _hub_dir
+stmt 2ffd1387d09d
+stmt 90e7bdd81509

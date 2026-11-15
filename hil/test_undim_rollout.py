@@ -28,6 +28,7 @@ Nothing here needs lights, a desk, or the router.
     python3 hil/test_undim_rollout.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -92,8 +93,7 @@ def main():
           undim.landed == [("disco", False)], "%s" % (undim.landed,))
 
     print("every dim-exit branch asks for the roll-out, and dim-enter still does")
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py")).read()
+    src = _src.stage_source()
     body = src[src.index("    def _exit_pulse_fallback"):]
     body = body[:body.index("\n    def ", 10)]
     calls = [ln.strip() for ln in body.splitlines()
