@@ -3,3 +3,5 @@ assign _HUB_PARTS
 assign _hub_dir
 stmt 2ffd1387d09d
 stmt 90e7bdd81509
+# SceneEngine header now lists the mixin base classes (scripts/make_mixins.py)
+class SceneEngine

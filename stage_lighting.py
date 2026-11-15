@@ -90,9 +90,17 @@ _HUB_PARTS = (
     "10_history_and_bridge",
     "11_supervision_and_settings",
     "12_ocean_and_segments",
-    "13_scene_engine",
-    "14_http_server",
-    "15_main_entry",
+    "13_engine_glide_intro",
+    "14_engine_strips_field",
+    "15_engine_color_pulse",
+    "16_engine_set_scene",
+    "17_engine_brightness_crossfade",
+    "18_engine_hb_pulse",
+    "19_engine_core_siren",
+    "20_engine_mapping_remap",
+    "21_scene_engine",
+    "22_http_server",
+    "23_main_entry",
 )
 _hub_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parts")
 for _hub_part in _HUB_PARTS:
