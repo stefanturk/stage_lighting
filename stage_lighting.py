@@ -30845,8 +30845,15 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # Found 2026-09-21, shipping a gain change that lives entirely in that file.
                 ALLOWED = {'stage_lighting.py', 'strip_worker.py', 'run.py', 'ui24_audio.py',
                            'ui/index.html'}
-                if fname not in ALLOWED:
+                # parts/NN_name.py: the program is being split into part files that stage_lighting.py
+                # (the hub) execs into its own namespace. Exact-shape match, never a path join of
+                # whatever the caller sent: no '..', no nesting, no other extension.
+                if not (fname in ALLOWED or re.fullmatch(r'parts/[A-Za-z0-9_]+\.py', fname)):
                     self.send_response(400); self.end_headers(); return
+                # &restart=0 stores the file without restarting. A multi-file push sends every
+                # part with restart=0 and the hub LAST (no flag), so the rig restarts once, onto a
+                # complete set, instead of once per file onto a half-old/half-new mix.
+                no_restart = '&restart=0' in self.path
                 content_length = int(self.headers.get('Content-Length', 0))
                 if content_length > 2_000_000:
                     self.send_response(413); self.end_headers(); return
@@ -30862,7 +30869,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # colour instead of raising.
                 # ui24_audio.py is imported by the capture child at startup, so a push with no
                 # restart leaves the running child on the old code -- same skew argument as above.
-                if fname in ('stage_lighting.py', 'strip_worker.py', 'run.py', 'ui24_audio.py'):
+                if not no_restart and (fname in ('stage_lighting.py', 'strip_worker.py', 'run.py',
+                                                 'ui24_audio.py') or fname.startswith('parts/')):
                     _restart_for_supervisor('deploy')
             else:
                 self.send_response(404); self.end_headers()
