@@ -1,0 +1,5 @@
+# Only for the Steezy Studio Mac app (mac/). The Pi installs nothing from here.
+numpy
+sounddevice
+pyserial
+pywebview
