@@ -86,6 +86,16 @@ def main():
     nl = sl.DmxOutput({"backend": "null", "scorp": {"count": 2, "lasers": False}})
     nl.set_scorp(400, colour=54)
     check("Lasers box off: colour held 0", nl.buf[401] == 0)
+    # Colour is a wheel CODE: easing it from cyan (118) to blue (70) swept magenta/yellow.
+    eased = set(sc._ease)
+    check("no Scorpion channel is eased (colour code must snap)",
+          not any(st - 1 + k in eased for st in sc.scorp_starts for k in range(10)),
+          sorted(i for i in eased if 399 <= i < 420))
+    sc.set_scorp(400, colour=118)
+    sc._out[401] = 118.0
+    sc.set_scorp(400, colour=70)
+    frame, _ = sc._eased(bytes(sc.buf), 0.02)
+    check("one frame after cyan -> blue the wire already says blue", frame[401] == 70, frame[401])
 
     print("7. Scorpions by scene (SCORP_LOOK, symmetry by Map place)")
     HM = sl.HeadMotion

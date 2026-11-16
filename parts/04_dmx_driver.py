@@ -408,6 +408,11 @@ class DmxOutput:
         for s in self.hex_starts:   # a Hex Par's five colours ease; UV, dimmer, shutter don't
             ease -= set(range(s - 1, s - 1 + self.HEX_FOOTPRINT))
             ease |= {s - 1 + off - 1 for off in (1, 2, 3, 4, 5)}
+        # A Scorpion has no LEDs: ch3 is a colour CODE (cyan 118 -> blue 70). Easing it swept the
+        # codes between (102 magenta, 86 yellow) = a flash of the wrong colour on every change
+        # ("light blue to dark blue, I saw orange", 2026-11-15). Its channels snap.
+        for s in self.scorp_starts:
+            ease -= set(range(s - 1, s - 1 + self.SCORP_FOOTPRINT))
         self._ease =sorted(i for i in ease if 0 <= i < 512)
         self._lock = threading.Lock()
         self._dirty = False
