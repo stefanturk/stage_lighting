@@ -24,6 +24,8 @@ elif [ -n "${1:-}" ]; then DEST="$1"
 elif [ -w /Applications ]; then DEST="/Applications"
 else DEST="$HOME/Applications"; fi
 APP="$DEST/Stage Lighting.app"
+FINAL_APP="$APP"
+APP="$DEST/.$(basename "$FINAL_APP").building"      # built beside, swapped in at the end
 PYTHON="${PYTHON:-$(command -v python3)}"
 ARCH="$("$PYTHON" -c 'import platform; print(platform.machine())')"
 
@@ -36,7 +38,6 @@ case "$DEST" in
 esac
 
 mkdir -p "$DEST"
-declare -F steezy_sweep_old_copy >/dev/null && steezy_sweep_old_copy "$DEST" "Stage Lighting"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 RES="$APP/Contents/Resources"
@@ -135,6 +136,12 @@ LAUNCHER
 chmod +x "$APP/Contents/MacOS/Stage Lighting"
 codesign --force --deep --sign - "$APP" 2>/dev/null || true
 
+# Swap the finished app in with no gap (a Dock pin that looks while it's half-built shows a ?),
+# then move any old copy's Dock pin across and remove it.
+if declare -F steezy_install_app >/dev/null; then steezy_install_app "$APP" "$FINAL_APP"
+else rm -rf "$FINAL_APP"; mv "$APP" "$FINAL_APP"; fi
+APP="$FINAL_APP"
+declare -F steezy_sweep_old_copy >/dev/null && steezy_sweep_old_copy "$DEST" "Stage Lighting"
 echo "Built $APP"
 echo "Double-click it, or drag it to your Dock. It starts for real; to try it with no lights, run"
 echo "  \"$APP/Contents/MacOS/Stage Lighting\" --sim 4x15,1x1"
