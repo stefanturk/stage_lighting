@@ -17,13 +17,12 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ -n "${1:-}" ]; then
-    DEST="$1"
-elif [ -w /Applications ]; then
-    DEST="/Applications"
-else
-    DEST="$HOME/Applications"
-fi
+# Shared build helpers (where apps go, icon making, sweeping old copies) live in Steezy Studio.
+. "${STEEZY_BUILD:-$REPO/../steezy_studio/build}/lib.sh" 2>/dev/null || true
+if declare -F steezy_dest >/dev/null; then DEST="$(steezy_dest "${1:-}")"
+elif [ -n "${1:-}" ]; then DEST="$1"
+elif [ -w /Applications ]; then DEST="/Applications"
+else DEST="$HOME/Applications"; fi
 APP="$DEST/Stage Lighting.app"
 PYTHON="${PYTHON:-$(command -v python3)}"
 ARCH="$("$PYTHON" -c 'import platform; print(platform.machine())')"
@@ -37,6 +36,7 @@ case "$DEST" in
 esac
 
 mkdir -p "$DEST"
+declare -F steezy_sweep_old_copy >/dev/null && steezy_sweep_old_copy "$DEST" "Stage Lighting"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 RES="$APP/Contents/Resources"
@@ -49,20 +49,12 @@ find "$RES" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || tr
 # Belt and braces: never ship the secrets file or this machine's settings.
 rm -f "$RES/secrets.local.json" "$RES/settings.json"
 
-# The Dock icon from mac/logo.svg (AppKit keeps the transparency; Quick Look would flatten it).
-WORK="$(mktemp -d)"
-ICONSET="$WORK/icon.iconset"
-mkdir -p "$ICONSET"
-if "$PYTHON" "$REPO/mac/render_logo.py" "$WORK/master.png" 1024 2>/dev/null; then
-    for size in 16 32 128 256 512; do
-        sips -z $size $size "$WORK/master.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null 2>&1
-        sips -z $((size * 2)) $((size * 2)) "$WORK/master.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null 2>&1
-    done
-    iconutil -c icns "$ICONSET" -o "$RES/Stage Lighting.icns" 2>/dev/null || true
+# The Dock icon from mac/logo.svg.
+if declare -F steezy_icns >/dev/null; then
+    steezy_icns "$REPO/mac/logo.svg" "$RES/Stage Lighting.icns" "$PYTHON" || true
 else
-    echo "Warning: could not render the icon; the app will use a generic one." >&2
+    echo "Warning: Steezy Studio's build helpers weren't found next to this folder; no icon." >&2
 fi
-rm -rf "$WORK"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
