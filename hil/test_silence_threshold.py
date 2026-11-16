@@ -30,6 +30,7 @@ Nothing here needs lights, a desk, or the router.
 import collections
 import inspect
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import re
 import struct
 import sys
@@ -206,8 +207,7 @@ def main():
           in inspect.getsource(sl.AudioTempoDetector.__init__))
     # Read as text: both of these live at module scope in a 22k-line file, not inside a
     # function inspect can hand back.
-    app = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
-                            "stage_lighting.py"), encoding="utf-8").read()
+    app = _src.stage_source()
     check("settings['sound_floor'] is restored at boot, before anything can hear a chunk",
           'settings.get("sound_floor")' in app
           and app.index('settings.get("sound_floor")') > app.index("engine.audio_tempo.start()"))

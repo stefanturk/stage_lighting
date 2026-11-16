@@ -19,6 +19,7 @@ the old way.
     python3 hil/test_beat_edge_timing.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 import time
 
@@ -177,8 +178,7 @@ def main():
 
     print("every beat-locked scene loop passes its period")
     # A loop that computes a beat index but paces on a bare _frame_wait_dt() is exactly the bug.
-    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "..", "stage_lighting.py")).read()
+    src = _src.stage_source()
     for name, period_expr in (("_strobe_loop", "half"),
                               ("_checkers_loop", "beat_s"),
                               ("_disco_loop", "interval"),

@@ -15,6 +15,7 @@ Nothing here needs lights, a desk, or the router. It writes no settings.
     python3 hil/test_sim_desk.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 import time
 
@@ -137,9 +138,7 @@ def main():
         check("dropping under it starts the silence clock", d.silent_for > 0.0,
               "%.3fs after 50ms" % d.silent_for)
         check("...and it uses the rig's OWN sound floor, not a second definition",
-              "AUDIO_SOUND_FLOOR" in open(os.path.join(
-                  os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                  "stage_lighting.py"), encoding="utf-8").read().split(
+              "AUDIO_SOUND_FLOOR" in _src.stage_source().split(
                   "def _sim_desk_publish")[1][:1200])
         d.sim_desk_off()
         check("switching the desk off resets the clock rather than leaving it running",

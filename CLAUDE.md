@@ -43,6 +43,18 @@ Technical:
 - banana_phone.py: _declined_peers.pop() on re-appearing active peers
 ```
 
+## Where the code lives
+
+`stage_lighting.py` is a small **hub**. The program is in `parts/NN_name.py` (15 files), which the hub
+`exec`s in order into ONE shared namespace — they are not importable modules. Edit the parts, not the hub.
+To find code: `grep -n "def thing" parts/*.py`. Part order matters at import time (a part can only use
+names defined above it at load). `scene_engine` (`13_`) is the big one (~16.6k lines).
+Tests that assert on source text use `hil/_src.py: stage_source()` (hub + parts joined), never
+`open("stage_lighting.py")`. `scripts/make_parts.py` made the split; `scripts/split_check.py` compares function
+bodies against a reference copy.
+Don't turn parts into real modules without fixing the `global` rebinds first (`_last_scan_devices`, `_TM`,
+the audio child's `_diag_record`): importers would silently keep stale copies.
+
 ## Deploying
 
 See the `party_machine` skill for router SSH/HTTP-deploy details, IPs, and the

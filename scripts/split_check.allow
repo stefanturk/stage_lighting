@@ -1,0 +1,10 @@
+# Intended differences from the original single file (scripts/make_parts.py, make_mixins.py, review fixes)
+# hub loader (bytecode-cached SourceFileLoader loop + del):
+assign _HUB_PARTS
+assign _hub_dir
+stmt 1c18eb378673
+stmt f818632fc1a4
+# SceneEngine header now lists the mixin base classes:
+class SceneEngine
+# /deploy writes atomically (tmp + os.replace):
+def make_handler

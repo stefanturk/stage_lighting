@@ -19,6 +19,7 @@ and one that would be very hard to attribute after the fact.
 """
 import bisect
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -103,8 +104,7 @@ def main():
               "pass=%.3f revert=%.3f" % (at_pass, at_revert))
 
     print("the scene actually uses it")
-    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "..", "stage_lighting.py")).read()
+    src = _src.stage_source()
     body = src[src.index("def _split_loop"):]
     body = body[:body.index("\n    def ", 10)]
     check("_split_loop describes the trail", "desc_prim.add(light_idx)" in body)

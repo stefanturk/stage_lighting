@@ -25,6 +25,7 @@ Nothing here needs lights, a desk, or the router. The last two sections start a 
 """
 import json
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,7 @@ import stage_lighting as sl                                        # noqa: E402
 
 PORT = 9097
 FAILED = []
-SRC = open(os.path.join(ROOT, "stage_lighting.py")).read()
+SRC = _src.stage_source()
 
 
 def check(label, ok, detail=""):

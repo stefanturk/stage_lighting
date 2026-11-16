@@ -18,6 +18,7 @@ sleeps, so it takes a couple of seconds.
     python3 hil/test_beat_light_cycle.py
 """
 import os
+import _src  # noqa: E402  (program text: hub + parts)
 import sys
 import threading
 import time
@@ -356,8 +357,7 @@ def main():
     check("it is far past any real span", sl.SceneEngine.PULSE_STEPS_MAX * STEP_MIN > 20.0,
           "%d steps x %.3fs = %.1fs" % (sl.SceneEngine.PULSE_STEPS_MAX, STEP_MIN,
                                         sl.SceneEngine.PULSE_STEPS_MAX * STEP_MIN))
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                            "stage_lighting.py")).read()
+    src = _src.stage_source()
     code = [ln for ln in src.splitlines() if not ln.strip().startswith("#")]
     check("no ramp builder caps the step count any more",
           not any("PULSE_DECAY_STEPS" in ln for ln in code),
@@ -506,8 +506,7 @@ def main():
     check("...and the request slots are cleared",
           e._pulse_style_req is None and e._pulse_rate_req is None)
 
-    src3 = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                             "stage_lighting.py")).read()
+    src3 = _src.stage_source()
     for path, live, req in (("/pulse_style", "engine.pulse_style = ", "_pulse_style_req"),
                             ("/pulse_rate", "engine.pulse_rate = ", "_pulse_rate_req")):
         blk = src3[src3.index('elif self.path == "%s":' % path):]
@@ -573,8 +572,7 @@ def main():
           and sl.SceneEngine.PULSE_HARD_HOLD_S > 0.04)
 
     print("no ramp snaps the envelope to true colour part-way any more")
-    src2 = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                             "stage_lighting.py")).read()
+    src2 = _src.stage_source()
     body = src2[src2.index("    def _fire_pulse_hard"):src2.index("    def _pulse_stride")]
     check("the mid-ramp `if not self.pulse_enabled` bail is gone from every ramp",
           "if not self.pulse_enabled:" not in body,
