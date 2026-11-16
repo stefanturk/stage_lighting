@@ -209,16 +209,23 @@ def main():
     tick("fireworks", t=0.0)
     check("Fireworks: full size at the blast, shrinking, dark the last 25%",
           z0 == [0, 0] and zh == [TO // 2] * 2 and cols() == [0, 0], (z0, zh, cols()))
+    # On the swivel lasers' and the AMKI's own laser turn (HeadMotion.TURNS, 2026-11-15): dark in
+    # the light half, lit and growing from small across the turn, dark after it.
+    lo, hi = HM.TURNS["heartbeat"][1], HM.TURNS["heartbeat"][2]
     eng.frac = 0.0
     tick("heartbeat", t=0.0)
-    zs = ch(sc, "zoom")
-    eng.frac = 0.74
+    c_light = cols()
+    eng.frac = lo
     tick("heartbeat", t=0.0)
-    zb = ch(sc, "zoom")
-    eng.frac = 0.8
+    zs, c_open = ch(sc, "zoom"), cols()
+    eng.frac = hi - 0.01
     tick("heartbeat", t=0.0)
-    check("Heartbeat: starts small, grows, dark the last 25%",
-          zs == [TO, TO] and zb[0] < 3 and cols() == [0, 0], (zs, zb, cols()))
+    zb, c_end = ch(sc, "zoom"), cols()
+    eng.frac = hi + 0.01
+    tick("heartbeat", t=0.0)
+    check("Heartbeat: Scorpions light on the swivel lasers' turn, small -> grows, then dark",
+          c_light == [0, 0] and c_open == [70, 70] and zs == [TO, TO] and zb[0] < 0.1 * TO
+          and c_end == [70, 70] and cols() == [0, 0], (c_light, c_open, zs, zb, c_end, cols()))
     eng.frac = 0.0
     zr = set()
     for i in range(20):

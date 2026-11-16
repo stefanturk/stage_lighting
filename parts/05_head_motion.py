@@ -1478,9 +1478,23 @@ class HeadMotion:
                 on = on and ph < self.SCORP_PULSE_LIT
             elif move == "pulse_grow":
                 stride = SceneEngine.HEARTBEAT_STRIDE_BEATS[speed] * beat_s
-                ph = eng._beat_frac(stride) if hasattr(eng, "_beat_frac") else (t / stride) % 1.0
-                zoom = int(round(to * (1.0 - min(1.0, ph / self.SCORP_PULSE_LIT))))
-                on = on and ph < self.SCORP_PULSE_LIT
+                split = self.TURNS.get(name)
+                if split is not None and hasattr(eng, "_beat_frac"):
+                    # On the swivel lasers' and the AMKI's own laser turn (TURNS), every Scorpion
+                    # in the same frame ("The Scorpion lasers and the overhead lasers seem to be
+                    # out of sync on heartbeat ... I want the laser aspect to all light up
+                    # together", 2026-11-15). It used to light for the first 75% of the stride
+                    # while they lit in the 55-95% turn, so it was lit when they were dark. The
+                    # shape grows from its small start across the turn.
+                    f = eng._beat_frac(stride)
+                    ph = (f - split[1]) / max(1e-6, split[2] - split[1])
+                    in_turn = 0.0 <= ph < 1.0
+                    zoom = int(round(to * (1.0 - min(1.0, max(0.0, ph)))))
+                    on = on and in_turn
+                else:
+                    ph = eng._beat_frac(stride) if hasattr(eng, "_beat_frac") else (t / stride) % 1.0
+                    zoom = int(round(to * (1.0 - min(1.0, ph / self.SCORP_PULSE_LIT))))
+                    on = on and ph < self.SCORP_PULSE_LIT
             elif move == "flat":
                 up = mid
             if not getattr(dmx, "scorp_glide_on", True):
