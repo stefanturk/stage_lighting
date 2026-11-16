@@ -78,6 +78,8 @@ class _Eng(object):
     STRIP_WATCH_S = 0.0
     STRIP_WATCH_MISSES = sl.SceneEngine.STRIP_WATCH_MISSES
     STRIP_WATCH_MISSES_BRIDGE = sl.SceneEngine.STRIP_WATCH_MISSES_BRIDGE
+    BOOT_WINDOW_S = sl.SceneEngine.BOOT_WINDOW_S
+    BOOT_REARM_AT_S = sl.SceneEngine.BOOT_REARM_AT_S
     _strip_watchdog_loop = sl.SceneEngine._strip_watchdog_loop
     _stamp_rearm = sl.SceneEngine._stamp_rearm
     _rearmed_recently = sl.SceneEngine._rearmed_recently
@@ -104,7 +106,7 @@ class _Eng(object):
         self.worker_rearmed.append(ip)
 
 
-def _run_watchdog(armed, answers, prime=True, pings=False):
+def _run_watchdog(armed, answers, prime=True, pings=False, **eng_attrs):
     """Run the real watchdog for len(answers) passes. Each entry is what discover_govee
     returns that pass: None = lock skip, or a list of ips that answered.
 
@@ -114,6 +116,8 @@ def _run_watchdog(armed, answers, prime=True, pings=False):
     if prime:
         answers = [list(armed)] + list(answers)
     eng = _Eng(armed, len(answers))
+    for k, v in eng_attrs.items():
+        setattr(eng, k, v)
     seq = list(answers)
     calls = []
 
@@ -144,6 +148,18 @@ LOCAL, ROPE = "192.168.8.99", "192.168.68.60"
 
 
 def main():
+    print("power-up ladder: a strip first heard at boot is re-armed again, a few times only")
+    eng, _ = _run_watchdog([LOCAL], [[LOCAL]] * 5, prime=False, BOOT_REARM_AT_S=(0.0, 0.0))
+    check("first arm + exactly 2 ladder re-arms, then it stops", eng.strips.rearmed == [LOCAL] * 3,
+          "re-armed %s" % (eng.strips.rearmed,))
+    eng, _ = _run_watchdog([LOCAL], [[LOCAL]] * 5, prime=False, BOOT_REARM_AT_S=(0.0, 0.0),
+                           BOOT_WINDOW_S=-1.0)
+    check("a strip first heard AFTER the boot window gets the one first arm only",
+          eng.strips.rearmed == [LOCAL], "re-armed %s" % (eng.strips.rearmed,))
+    eng, _ = _run_watchdog([LOCAL], [[LOCAL]] * 5, prime=False)
+    check("with the real delays nothing extra fires within seconds",
+          eng.strips.rearmed == [LOCAL], "re-armed %s" % (eng.strips.rearmed,))
+
     print("a lock skip teaches us nothing about any strip")
     eng, calls = _run_watchdog([LOCAL, ROPE], [None, [LOCAL, ROPE]])
     check("the watchdog asks discover_govee to distinguish a skip", all(calls),

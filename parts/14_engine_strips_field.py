@@ -1567,6 +1567,8 @@ class _EngineStripsFieldMixin:
         heard_once = set()      # strips that have answered this loop at least once this run
         boot_checked = set()    # unheard strips we have already pinged once
         boot_absent = set()     # ...and found not even on the network: re-arm on first answer
+        loop_t0 = time.monotonic()
+        boot_ladder = {}        # ip -> due times of its remaining power-up re-arms (BOOT_REARM_AT_S)
         while not self._strip_watch_stop.is_set():
             _loop_cpu("stripwatch")
             self._strip_watch_stop.wait(self.STRIP_WATCH_S)
@@ -1658,6 +1660,24 @@ class _EngineStripsFieldMixin:
                                     if last_ok is not None else ""), sev=2)
                             except Exception:
                                 pass
+                        # Power-up ladder (2026-11-15: "they come on one at a time slowly and some
+                        # dont ever connect till I hit resync"). A strip that answers discovery is
+                        # not necessarily ready for razer-ON yet, so the one FIRST-ARM can be lost.
+                        # A strip FIRST heard inside the boot window gets a few more arms,
+                        # BOOT_REARM_AT_S after that answer; never later in the night (a redundant
+                        # arm blinks the H61D3), and never for a strip heard right at start-up
+                        # of a rig that was already running (outside the window).
+                        if first and now_ok - loop_t0 < self.BOOT_WINDOW_S:
+                            boot_ladder[ip] = [now_ok + d for d in self.BOOT_REARM_AT_S]
+                        due = boot_ladder.get(ip)
+                        if due and now_ok >= due[0]:
+                            due.pop(0)
+                            if not due:
+                                boot_ladder.pop(ip, None)
+                            _diag_record("BOOT-REARM", f"{ip} power-up re-arm ({len(due)} left)")
+                            self.strips.rearm(ip)
+                            self._strip_worker_rearm(ip)
+                            self._stamp_rearm(ip)
                         misses[ip] = 0
                     else:
                         misses[ip] = misses.get(ip, 0) + 1

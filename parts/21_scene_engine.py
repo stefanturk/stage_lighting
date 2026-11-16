@@ -302,6 +302,10 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # replace-latest semantics on the device — see StripDriver.)
     # Strip watchdog (event-driven razer re-arm — see _strip_watchdog_loop):
     STRIP_WATCH_S = 1.5            # unicast liveness-probe cadence for razer-armed strips
+    # Power-up re-arm ladder (see _strip_watchdog_loop): a strip first heard in the first
+    # BOOT_WINDOW_S of a run is re-armed again this many seconds after that first answer.
+    BOOT_WINDOW_S = 180.0
+    BOOT_REARM_AT_S = (6.0, 20.0, 45.0)
     # How long a strip's last successful watchdog probe is trusted by the HEALTH MONITOR.
     # Generous on purpose: the point is not to time anything, it is that the watchdog samples the
     # very same probe every STRIP_WATCH_S while the monitor samples it every 30s, so on any strip
