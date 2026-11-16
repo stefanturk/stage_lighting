@@ -314,24 +314,29 @@ def main():
         eng.set_scene("disco", instant=True, reason="test")
         hm.laser_held = True                    # someone holding LASER must not win
         hm.disco = True
-        # dark while they travel, then every head on in the same frame once the last has
-        # arrived and settled (2026-10-17)
-        t0, first_lit, moved_lit, prev, went_dark = time.monotonic(), {}, False, None, set()
+        # lit while they travel (2026-11-15; it went dark until 2026-10-17's reveal), every head
+        # landing on the ball at the same instant, and the white coming on in the same frame once
+        # the last has arrived and settled
+        t0, white_at, last_move, prev, dark_trip = time.monotonic(), {}, {}, None, set()
         while time.monotonic() - t0 < 4.0:
-            pos = [bytes(dmx.buf[s:s + 2]) for s in dmx.head_starts]
+            now_t = time.monotonic() - t0
+            pos = {s: bytes(dmx.buf[s:s + 2]) for s in dmx.head_starts}
             for s in dmx.head_starts:
-                if dmx.buf[s + 2] == 0:
-                    went_dark.add(s)
-                elif s in went_dark and s not in first_lit:
-                    first_lit[s] = time.monotonic() - t0
-            if first_lit and prev is not None and pos != prev:
-                moved_lit = True
+                white = dmx.buf[s + 4:s + 8] == bytearray([255] * 4)
+                if white and s not in white_at:
+                    white_at[s] = now_t
+                if prev is not None and pos[s] != prev[s] and s not in white_at:
+                    last_move[s] = now_t
+                if 0.4 < now_t and s not in white_at and s in last_move and dmx.buf[s + 2] == 0:
+                    dark_trip.add(s)
             prev = pos
             time.sleep(0.01)
-        check("Disco Ball: dark while travelling, then all on together",
-              len(first_lit) == len(dmx.head_starts) and not moved_lit
-              and max(first_lit.values()) - min(first_lit.values()) < 0.05
-              and min(first_lit.values()) >= hm.DISCO_WAIT_S, first_lit)
+        check("Disco Ball: the light stays ON while the heads travel", not dark_trip, dark_trip)
+        check("...every head lands together, then all white in the same frame",
+              len(white_at) == len(dmx.head_starts)
+              and max(white_at.values()) - min(white_at.values()) < 0.05
+              and (not last_move or max(last_move.values()) - min(last_move.values()) < 0.3),
+              (white_at, last_move))
         a = chans(dmx, "dmx:10")
         check("Disco Ball: head 1 at its saved spot",
               abs(dmx.buf[9] - (128 + 30.0 / 450 * 255)) <= 1

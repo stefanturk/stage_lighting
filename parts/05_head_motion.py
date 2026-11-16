@@ -232,6 +232,8 @@ class HeadMotion:
     # 2026-10-17). It used DARK_WAIT_S until then. Back to 0.1 s 2026-10-18 ("actually need to
     # wait 0.1 second longer than we are currently").
     DISCO_WAIT_S = 0.1
+    DISCO_SHOW_DEG = 25.0       # the nearer head's sweep while the farther one catches up (a guess)
+    DISCO_SHOW_HZ = 1.2
     # A move that goes dark to travel stays lit at least this share of its cycle: the cycle
     # stretches (the dark fade/move/wait keep their length, so the motor still arrives before
     # the light comes back). "Im okay with them turning off like 25% of the time", 2026-10-31.
@@ -542,6 +544,8 @@ class HeadMotion:
         self._ov_w = {}             # head start -> 0..1 how far into its pointing override
         self._ov_pos = {}           # head start -> (pan, tilt) the override is at (slewed)
         self._ov_tgt = {}           # head start -> its last override target (to glide out from)
+        self._ov_dist = {}          # head start -> degrees left to its Disco Ball spot (arrive together)
+        self._ov_show = {}          # head start -> (pan, tilt) offset of the Disco trip's little sweep
         self._ov_now = set()        # heads overridden this tick (ring/laser hard off)
         self._disco_arr = {}        # head start -> monotonic time it reached its Disco Ball spot
         self._disco_show = False    # Disco Ball revealed: every head there and settled
@@ -864,7 +868,11 @@ class HeadMotion:
         w = self._approach(self._ov_w.get(start, 0.0), ov is not None, dt,
                            self.OV_IN_S, self.OV_OUT_S)
         self._ov_w[start] = w
-        white = (int(round(255 * ov[1])), ov[2] == "mic") if ov is not None else None
+        # Disco Ball on its way: no white takeover yet -- the scene's own light stays on while the
+        # head travels, and the white comes on at the reveal ("keep the lights on while they
+        # swivel to the disco ball", 2026-11-15).
+        white = ((int(round(255 * ov[1])), ov[2] == "mic")
+                 if ov is not None and not (ov[2] == "disco" and ov[1] <= 0.0) else None)
         if dmx.head_override.get(start) != white:      # (a rebuilt DmxOutput starts empty)
             if white is None:
                 dmx.head_override.pop(start, None)
@@ -875,6 +883,7 @@ class HeadMotion:
             self._ov_tgt[start] = ov[0]
         if w <= 0.0:
             self._ov_pos.pop(start, None)
+            self._ov_dist.pop(start, None)
             return pan, tilt, False
         tgt = self._ov_tgt[start]
         cur = self._ov_pos.get(start, (pan, tilt))
@@ -882,7 +891,26 @@ class HeadMotion:
             cur = tgt                   # being aimed: follow the finger, no slew
         else:
             step = self.OV_SLEW_DEG_S * dt
+            show = (0.0, 0.0)
+            if ov is not None and ov[2] == "disco":
+                # Every head lands on the ball at the SAME instant: the farthest one moves at the
+                # lit speed cap and each other head slows in proportion to how far it has to go
+                # (2026-11-15). The nearer head fills its spare time with a little sweep that dies
+                # away exactly as it arrives (a display offset only; its real position is exact).
+                dist = max(abs(c - t) for c, t in zip(cur, tgt))
+                self._ov_dist[start] = dist
+                far = max(self._ov_dist.values())
+                if far > 1.0:
+                    step = step * dist / far
+                    slack = 1.0 - dist / far
+                    t_left = far / self.OV_SLEW_DEG_S
+                    amp = self.DISCO_SHOW_DEG * slack * min(1.0, t_left / 1.0)
+                    ph = 2.0 * math.pi * self.DISCO_SHOW_HZ * time.monotonic() + start
+                    show = (amp * math.sin(ph), amp * math.cos(ph))
+            else:
+                self._ov_dist.pop(start, None)
             cur = tuple(c + max(-step, min(step, t - c)) for c, t in zip(cur, tgt))
+            self._ov_show[start] = show
         self._ov_pos[start] = cur
         if ov is not None and ov[2] == "disco":
             if w >= 1.0 and max(abs(c - t) for c, t in zip(cur, tgt)) < 1.0:
@@ -890,7 +918,9 @@ class HeadMotion:
             else:
                 self._disco_arr.pop(start, None)
         e = self._ease(w)
-        return pan + (cur[0] - pan) * e, tilt + (cur[1] - tilt) * e, ov is not None
+        sh = self._ov_show.get(start, (0.0, 0.0)) if ov is not None else (0.0, 0.0)
+        return (pan + (cur[0] + sh[0] - pan) * e, tilt + (cur[1] + sh[1] - tilt) * e,
+                ov is not None)
 
     @property
     def laser_held(self):
@@ -2160,9 +2190,9 @@ class HeadMotion:
             # beam dark by design under a laser/ring: black colour, dimmer kept up (see
             # DmxOutput.head_blank)
             # Disco Ball: dark and travelling, or all on at once (no fade either way)
-            snap = ovr and disco and (not self._disco_show or disco_lit_now)
+            snap = ovr and disco and disco_lit_now
             if ovr:
-                want = 1.0 if not snap or self._disco_show else 0.0
+                want = 1.0                  # lit the whole trip (it used to go dark to travel)
                 self._ov_now.add(start)
             if lift < 1.0 and not ovr and hw <= 0.0:
                 tilt *= lift                # the LASER button: the same move, higher
