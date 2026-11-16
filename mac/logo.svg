@@ -2,7 +2,7 @@
   <!--
     Stage Lighting's mark, in the same family as Steezy Studio, Beat Thief, the Ableton
     Loader and Movie Maker: a near-black rounded plate with a white rim and fine grooves.
-    The label is a stage light - a par can on a yoke throwing a warm beam - where
+    The label is a stage light - a par can on a yoke throwing a warm beam down - where
     Steezy Studio has its amp stack.
   -->
   <defs>
@@ -31,12 +31,12 @@
     <rect x="275" y="275" width="474" height="474" rx="30" stroke-width="5" opacity="0.9"/>
   </g>
   <rect x="66" y="66" width="892" height="892" rx="187" fill="url(#sheen)"/>
-  <g>
+  <!-- turned a quarter turn clockwise so the light points down; centred on the plate -->
+  <g transform="translate(-73 0) rotate(90 585 512)">
     <!-- the beam, widening to the right of the lens -->
     <path d="M520 442 L870 250 L870 774 L520 582 Z" fill="url(#beam)"/>
     <!-- yoke and clamp -->
     <path d="M300 300 L300 724" stroke="#8C5CFF" stroke-width="16" stroke-linecap="round" fill="none"/>
-    <rect x="262" y="236" width="76" height="40" rx="10" fill="#171226" stroke="#C9A8FF" stroke-width="10"/>
     <!-- the can -->
     <path d="M300 410 L520 440 L520 584 L300 614 Z" fill="#171226" stroke="#8C5CFF" stroke-width="14" stroke-linejoin="round"/>
     <path d="M360 428 L360 596 M410 435 L410 589 M460 441 L460 583" stroke="#2A1B52" stroke-width="10"/>
@@ -46,8 +46,5 @@
     <circle cx="760" cy="512" r="14" fill="#FFFFFF" fill-opacity="0.8"/>
     <circle cx="690" cy="430" r="8" fill="#FFFFFF" fill-opacity="0.6"/>
     <circle cx="700" cy="600" r="9" fill="#FFFFFF" fill-opacity="0.6"/>
-    <!-- the cyan dot the Studio mark uses -->
-    <circle cx="300" cy="790" r="22" fill="#18E0FF"/>
-    <circle cx="300" cy="790" r="38" fill="#18E0FF" fill-opacity="0.25"/>
   </g>
 </svg>
