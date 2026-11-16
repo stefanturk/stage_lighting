@@ -1167,6 +1167,9 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # whatever scene is already running — never kills/restarts it. Direction is chosen fresh
         # each time the hold starts and held constant for the whole press.
         self._tapchase_active = False
+        # Holding the All button (from another scene, or on All itself): paint it at full
+        # brightness while held. See _all_rgb; cleared by the next /scene request or tapchase_stop.
+        self._all_full = False
         # The hold also strobes the scene (see _hold_strobe_tick): None = not strobing, else
         # [lit parity, last half-tick index, dark now].
         self._hold_strobe = None

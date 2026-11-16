@@ -344,11 +344,12 @@ class _EngineSetSceneMixin:
             # added above without a branch here fails the same silent way.
             self._set_all_reliable(0, 0, 0, on=False, blocking=False)  # holds _scene_lock
         elif name == "all":
+            r, g, b = self._all_rgb((r, g, b))
             self._set_all_reliable(r, g, b, blocking=False)             # holds _scene_lock
             def _all_thread():
                 while not self._tls.stop.is_set() and self._is_current():
                     self._repaint_or_sweep(list(range(self._n())),
-                                           lambda: self._set_all(*self.live_color),
+                                           lambda: self._set_all(*self._all_rgb(self.live_color)),
                                            step_mult=0.125)
                     # Poll every source frame (target_fps), same cadence Rainbow/Ocean/etc use for
                     # their smooth color updates — not the beat grid. Beat-quantized waiting (even
@@ -1157,6 +1158,7 @@ class _EngineSetSceneMixin:
         for every scene, including "All" — no inversion."""
         if self._tapchase_active:
             return
+        self._all_full = self.current == "all"     # holding All on All: full brightness
         self._tapchase_dir = random.choice((1, -1))
         self._tapchase_pos = 0
         self._tapchase_last_half = None
@@ -1183,10 +1185,23 @@ class _EngineSetSceneMixin:
                                       sev=0, gap=0)
         self._tm_tapchase[6] = 1
 
+    def _all_rgb(self, rgb):
+        """All's colour: as asked, or -- while the All button is held (_all_full) -- the same hue
+        scaled so its brightest channel is 255 ("If you hold down All it should go to full
+        brightness", 2026-11-15)."""
+        if not self._all_full:
+            return rgb
+        top = max(rgb)
+        if top <= 0 or top >= 255:
+            return rgb
+        k = 255.0 / top
+        return tuple(min(255, int(round(c * k))) for c in rgb)
+
     def tapchase_stop(self):
         """Stop advancing. The in-flight tap (bulb fade-out / strip release wave) is left to
         finish on its own — no need to force-clear it, it's short and self-cleaning."""
         self._tapchase_active = False
+        self._all_full = False
         if self._hold_strobe is not None:
             self._hold_strobe = None
             self._hold_strobe_edge(False)

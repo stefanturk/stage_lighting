@@ -797,6 +797,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 instant = "instant=1" in query   # hold/preview → snap, no roll-out, no beat-sync wait
                 if "held=1" in query:            # a held scene button: heads lit at full
                     engine.heads.rollout(name.partition("?")[0])
+                # Holding All = full brightness (2026-11-15); any other /scene request clears it.
+                engine._all_full = bool("held=1" in query and name == "all")
                 # Optional ?r=&g=&b=: stage this color as part of the SAME request that switches
                 # the scene, instead of the client firing /color and /scene back to back. Added
                 # 2026-09-07 for the hold-to-preview release path (hold Strobe, let go, land back
