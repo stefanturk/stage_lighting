@@ -6,7 +6,10 @@ A window around the same server the Pi runs. Installed by Steezy Studio (private
 
 - **Real by default.** It finds Govee bulbs and drives a wired DMX box like the Pi does. Simulate on
   purpose with `"Stage Lighting.app/Contents/MacOS/Stage Lighting" --sim 4x15,1x1`.
-- **Asks first if the Pi is running the lights** (host.local), because two senders fight.
+- **Your Pi or this Mac.** It opens on the shared Steezy start page (the same as Video Streamer): it looks for
+  a Pi running the lights (last address used, then host.local:9000, host.local). "Use the Pi" shows the Pi's page
+  and runs nothing here (two senders fight); "Run on this Mac" starts the server. No Pi found: run here, or
+  "Connect to my Pi..." with its address (remembered in `pi.json`). `--sim` skips the page.
 - **Only this Mac, port 9100.** To let an iPad on the same wifi use it, create an empty file
   `~/Library/Application Support/Stage Lighting/lan_access` and reopen the app.
 - **Data** (settings, crash log, history, `secrets.local.json` if you need it) lives in

@@ -1,4 +1,4 @@
-import os, sys, tempfile, types, unittest, urllib.error
+import io, json, os, sys, tempfile, types, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import launcher
 
@@ -13,13 +13,39 @@ class T(unittest.TestCase):
             if old is None: del os.environ["STAGE_LIGHTING_DATA"]
             else: os.environ["STAGE_LIGHTING_DATA"] = old
 
-    def test_pi_probe(self):
-        def ok(url, timeout): return object()
-        def refused(url, timeout): raise OSError("no route")
-        def err(url, timeout): raise urllib.error.HTTPError(url, 401, "x", {}, None)
-        self.assertTrue(launcher.pi_is_running(opener=ok))
-        self.assertTrue(launcher.pi_is_running(opener=err))        # an error page still means it is there
-        self.assertFalse(launcher.pi_is_running(opener=refused))
+    def start_with(self, answers):
+        def opener(url, timeout=None):
+            if url not in answers:
+                raise OSError("no route")
+            return io.BytesIO(json.dumps(answers[url]).encode())
+        os.environ["STAGE_LIGHTING_DATA"] = tempfile.mkdtemp()
+        self.addCleanup(os.environ.pop, "STAGE_LIGHTING_DATA", None)
+        return launcher.make_start(lambda: (True, "http://127.0.0.1:9100/"), opener=opener)
+
+    def test_start_page_finds_the_lights_pi(self):
+        s = self.start_with({"http://host.local/state": {"audio_kick_level_raw": 3}})
+        self.assertEqual(s.look()["found"], "http://host.local")
+
+    def test_start_page_ignores_a_pi_running_something_else(self):
+        s = self.start_with({"http://host.local:9000/state": {"mode": "logo", "angles": [], "bands": [], "audio_x": 1}})
+        self.assertIsNone(s.look()["found"])
+
+    def test_run_here_starts_one_server_however_often_it_is_pressed(self):
+        started = []
+
+        class Child:
+            def poll(self): return None
+        local = launcher.Local([], popen=lambda cmd: started.append(cmd) or Child(), wait=lambda c: True)
+        self.assertEqual(local(), (True, "http://127.0.0.1:9100/"))
+        self.assertEqual(local(), (True, "http://127.0.0.1:9100/"))
+        self.assertEqual(len(started), 1)
+        self.assertIn("--serve", started[0])
+
+    def test_run_here_that_fails_says_so(self):
+        class Dead:
+            def poll(self): return 1
+        ok, msg = launcher.Local([], popen=lambda cmd: Dead(), wait=lambda c: False)()
+        self.assertFalse(ok); self.assertIn("could not start", msg)
 
     def fake_sl(self):
         class Base:

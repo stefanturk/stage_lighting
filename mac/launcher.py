@@ -14,8 +14,10 @@ read-only, and it turns off two Pi habits that don't belong on a laptop:
   - it doesn't pop a browser tab; the window is the page.
 
 It starts REAL (finds Govee bulbs, drives a wired DMX box) unless started on purpose with
---sim, exactly like the Pi. So before anything starts it asks the Pi (host.local) whether it
-is already running the lights, because two senders fight; you can continue anyway.
+--sim, exactly like the Pi. Two senders fight, so the window opens on the shared Steezy start
+page (pi_or_mac.py, the same one Video Streamer uses): it looks for a Pi running the lights
+(the address used last, then host.local:9000 and host.local) and offers "Use the Pi" (its page,
+nothing runs here) or "Run on this Mac"; with no Pi found you can type your own Pi's address.
 
     python3 launcher.py                 the window (what the app runs)
     python3 launcher.py --sim 4x15,1x1  the window, simulated devices, nothing real is touched
@@ -35,7 +37,7 @@ import urllib.request
 APP_NAME = "Stage Lighting"
 PORT = 9100
 HOST = "127.0.0.1"
-PI_URL = "http://host.local:9000/"
+PI_ADDRESSES = ["host.local:9000", "host.local"]     # where a Pi running the lights usually answers
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.expanduser("~/Library/Logs/stage_lighting.log")
 
@@ -54,29 +56,6 @@ def data_dir() -> str:
 
 def lan_access(data: str) -> bool:
     return os.path.exists(os.path.join(data, "lan_access"))
-
-
-def pi_is_running(url: str = PI_URL, timeout: float = 1.5, opener=urllib.request.urlopen) -> bool:
-    """True if something answers like the Pi's lighting server. Any answer at all counts
-    (even an error page): a silent network means the Pi is off or not reachable."""
-    try:
-        opener(url, timeout=timeout)
-        return True
-    except urllib.error.HTTPError:
-        return True
-    except Exception:
-        return False
-
-
-def ask_continue(message: str) -> bool:
-    """A native dialog with Quit / Continue. Continue is the second, non-default button."""
-    script = ('display dialog "%s" with title "%s" buttons {"Quit", "Continue"} default button "Quit" '
-              'with icon caution' % (message.replace('"', "'"), APP_NAME))
-    try:
-        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=300)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return r.returncode == 0 and "Continue" in r.stdout
 
 
 def show_problem(text: str) -> None:
@@ -153,6 +132,45 @@ def wait_until_up(child, port: int = PORT, seconds: float = 40.0) -> bool:
     return False
 
 
+def _shared():
+    """The Steezy start page: beside this file in the app, or in the neighbouring steezy_studio folder."""
+    try:
+        import pi_or_mac
+    except ImportError:
+        sys.path.insert(0, os.path.join(HERE, "..", "..", "steezy_studio", "build"))
+        import pi_or_mac
+    return pi_or_mac
+
+
+class Local:
+    """The server on this Mac, started at most once however often "Run on this Mac" is pressed."""
+
+    def __init__(self, argv: list, popen=subprocess.Popen, wait=None):
+        self.argv, self.popen, self.wait, self.child = argv, popen, wait or wait_until_up, None
+
+    def __call__(self) -> tuple:
+        if self.child is None or self.child.poll() is not None:
+            os.makedirs(data_dir(), exist_ok=True)
+            self.child = self.popen([sys.executable, "-u", os.path.abspath(__file__), "--serve"] + self.argv)
+        if not self.wait(self.child):
+            return False, "%s could not start.\n\n%s\n\nFull log: %s" % (APP_NAME, log_tail(), LOG)
+        return True, "http://%s:%d/" % (HOST, PORT)
+
+    def stop(self) -> None:
+        if self.child is not None and self.child.poll() is None:
+            self.child.terminate()
+            try:
+                self.child.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+
+
+def make_start(run_here, opener=urllib.request.urlopen):
+    P = _shared()
+    return P.Start(APP_NAME, data_dir(), PI_ADDRESSES,
+                   lambda url: P.looks_like(url, P.lights_state, opener=opener), run_here, "the lights")
+
+
 def log_tail(lines: int = 6) -> str:
     try:
         with open(LOG, errors="replace") as f:
@@ -165,27 +183,22 @@ def main(argv: list) -> int:
     if argv and argv[0] == "--serve":
         serve(argv[1:])
         return 0
-    simulating = "--sim" in argv
-    if not simulating and pi_is_running():
-        if not ask_continue("The Pi is already running the lights. If this app starts too, the two will fight "
-                            "over the same lights.\n\nContinue anyway?"):
-            return 0
-    os.makedirs(data_dir(), exist_ok=True)
-    child = subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), "--serve"] + argv)
+    local = Local(argv)
     try:
-        if not wait_until_up(child):
-            show_problem("Stage Lighting could not start.\n\n%s\n\nFull log: %s" % (log_tail(), LOG))
-            return 1
         import webview                     # imported late so the helpers above work without it
-        webview.create_window(APP_NAME, "http://%s:%d/" % (HOST, PORT), width=1280, height=860, min_size=(800, 560))
+        size = dict(width=1280, height=860, min_size=(800, 560))
+        if "--sim" in argv:                # simulated devices can't fight the Pi: straight in
+            ok, where = local()
+            if not ok:
+                show_problem(where)
+                return 1
+            webview.create_window(APP_NAME, where, **size)
+        else:
+            start = make_start(local)
+            start.attach(webview.create_window(APP_NAME, html=_shared().page(APP_NAME), js_api=start, **size))
         webview.start()
     finally:
-        if child.poll() is None:
-            child.terminate()
-            try:
-                child.wait(timeout=6)
-            except subprocess.TimeoutExpired:
-                child.kill()
+        local.stop()
     return 0
 
 

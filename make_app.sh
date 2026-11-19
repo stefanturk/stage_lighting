@@ -46,6 +46,10 @@ cp "$REPO/stage_lighting.py" "$REPO/strip_worker.py" "$REPO/ui24_audio.py" "$RES
 cp -R "$REPO/parts" "$RES/parts"
 cp -R "$REPO/ui" "$RES/ui"
 cp "$REPO/mac/launcher.py" "$RES/launcher.py"
+# The shared "your Pi or this Mac" start page, the same one Video Streamer opens with.
+SHARED="${STEEZY_BUILD:-$REPO/../steezy_studio/build}/pi_or_mac.py"
+[ -f "$SHARED" ] || { echo "Missing $SHARED (Steezy Studio's start page); the app can't open without it." >&2; exit 1; }
+cp "$SHARED" "$RES/pi_or_mac.py"
 find "$RES" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
 # Belt and braces: never ship the secrets file or this machine's settings.
 rm -f "$RES/secrets.local.json" "$RES/settings.json"
