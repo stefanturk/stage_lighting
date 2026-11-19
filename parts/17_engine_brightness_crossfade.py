@@ -204,8 +204,8 @@ class _EngineBrightnessCrossfadeMixin:
         cands = []
         for i, a in enumerate(self.light_map or []):
             if a is not None and self._front_white_single(i):
-                cands.append({"addr": a, "label": ("Par " + a.split(":")[1] if is_dmx(a)
-                                                   else "Bulb " + str(a))})
+                # The number printed on the light's dot in the Map (its position + 1).
+                cands.append({"addr": a, "label": str(i + 1)})
         return {"cands": cands, "on": sorted(self.disco_lights)}
 
     def set_disco_light(self, addr, on):
