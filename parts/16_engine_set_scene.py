@@ -794,6 +794,8 @@ class _EngineSetSceneMixin:
             self._start(self._stars_loop)
         elif name == "hollywood":
             self._start(self._hollywood_loop)
+        elif name == "discoball":
+            self._start(self._discoball_loop)
 
     def request_scene(self, name, instant=False, visual_instant=None, reason="?", color=None):
         # ANY manual pick (not just Pulse/Off) buys a grace window against Auto Dim — holding

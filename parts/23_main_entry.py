@@ -260,6 +260,12 @@ def main():
                               if n in HeadMotion.SPOTS}
     except (TypeError, ValueError, AttributeError, IndexError) as e:
         print(f"[heads] Ignoring malformed head_spots: {e}")
+    engine.disco_lights = {str(a) for a in (settings.get("disco_lights") or [])}
+    engine._disco_prev = set(engine.disco_lights)
+    try:
+        engine.heads.disco_off = {int(x) for x in (settings.get("head_disco_off") or [])}
+    except (TypeError, ValueError):
+        print("[heads] Ignoring malformed head_disco_off")
     try:
         engine.heads.scorp_limits = {str(int(k)): [float(x) for x in v[:3]]
                                      for k, v in (settings.get("scorp_limits") or {}).items()}

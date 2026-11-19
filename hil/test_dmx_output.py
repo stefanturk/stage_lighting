@@ -350,6 +350,28 @@ def main():
         hm.disco = False
         hm.laser_held_t = None
 
+        print("11b. Disco Ball roles: the switch skips an unticked head; the scene takes every head")
+        two = dmx.head_starts[:2]
+        hm.disco_off = {two[1]}                       # Pointing: head 2 not ticked
+        eng.set_scene("disco", instant=True, reason="test")
+        hm.disco = True
+        time.sleep(3.0)
+        check("switch: the ticked head is on the ball (white override)",
+              dmx.head_override.get(two[0]) is not None, dict(dmx.head_override))
+        check("...the unticked head carries on with its scene",
+              dmx.head_override.get(two[1]) is None, dict(dmx.head_override))
+        hm.disco = False
+        eng.set_scene("discoball", instant=True, reason="test")
+        time.sleep(4.0)
+        check("Disco Ball SCENE: every head, ticked or not, is on the ball in white",
+              all(dmx.buf[s + 4:s + 8] == bytearray([255] * 4) for s in two),
+              [chans(dmx, "dmx:%d" % s) for s in two])
+        check("...and it is a Hold scene", "discoball" in sl.SceneEngine.HOLD_SCENES
+              and "discoball" in sl.SceneEngine.SCENE_NAMES)
+        hm.disco_off = set()
+        eng.set_scene("disco", instant=True, reason="test")
+        time.sleep(1.0)
+
         # The ring follows Sparkle's colour since 2026-10-31 (was always the green 120): one of
         # the four growing rings or white, the same on every head.
         print("12. Sparkle: lasers + colour-matched ring, beam black with the dimmer kept up")

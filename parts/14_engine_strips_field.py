@@ -1723,6 +1723,8 @@ class _EngineStripsFieldMixin:
         scene's own hero pixel — never boost it on a beat, see GoveeDriver._resting."""
         if index in self._disabled_row_indices or index in self._disabled_sku_indices:
             return
+        if self.disco_lights:
+            r, g, b, on = self._disco_light_override(index, r, g, b, on)   # Disco Ball lights
         if self._stale_writer():
             return          # a superseded scene's frame — see _stale_writer
         # Crossfade arbitration for the BULK paths. _set_slot already makes the outgoing scene

@@ -171,6 +171,48 @@ class _EngineBrightnessCrossfadeMixin:
         cr, cg, cb = self.COOL_WHITE_RGB
         return (round(wr + (cr - wr) * t), round(wg + (cg - wg) * t), round(wb + (cb - wb) * t))
 
+    # ── Disco Ball lights: stationary lights that are dark unless the Disco Ball calls them ──
+    def _disco_called(self):
+        """The Disco Ball is wanted right now (switch, or the scene) -- the same rule the swivels
+        use, so a Disco Ball light and a swivel always come on together."""
+        try:
+            return bool(self.heads._disco_wanted(self.current))
+        except Exception:
+            return False
+
+    def _disco_light_override(self, index, r, g, b, on):
+        """(r, g, b, on) for a light that may be a Disco Ball light: dark unless called, plain
+        warm white when called; anything else passes through untouched."""
+        if not self.disco_lights or not (self.light_map and index < len(self.light_map)):
+            return r, g, b, on
+        if self.light_map[index] not in self.disco_lights:
+            return r, g, b, on
+        if self._disco_called():
+            wr, wg, wb = self._warm_white()
+            return wr, wg, wb, True
+        return 0, 0, 0, False
+
+    def refresh_disco_lights(self):
+        """Repaint just the Disco Ball lights (the switch was flipped, or the set changed)."""
+        for i, a in enumerate(self.light_map or []):
+            if a is not None and (a in self.disco_lights or a in self._disco_prev):
+                self._dispatch_real(i, 0, 0, 0, False, force=True)
+        self._disco_prev = set(self.disco_lights)
+
+    def disco_light_state(self):
+        """For /state: the stationary lights that could be Disco Ball lights, and which are."""
+        cands = []
+        for i, a in enumerate(self.light_map or []):
+            if a is not None and self._front_white_single(i):
+                cands.append({"addr": a, "label": ("Par " + a.split(":")[1] if is_dmx(a)
+                                                   else "Bulb " + str(a))})
+        return {"cands": cands, "on": sorted(self.disco_lights)}
+
+    def set_disco_light(self, addr, on):
+        (self.disco_lights.add if on else self.disco_lights.discard)(addr)
+        save_settings_keys(disco_lights=sorted(self.disco_lights))
+        self.refresh_disco_lights()
+
     FRONT_WHITE_REFRESH_S = 1.0         # how stale the Stage Front set may be (map edits)
 
     def _front_white_live(self):

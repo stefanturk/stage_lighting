@@ -1340,6 +1340,7 @@
     .s-stage, .s-everywhereallatonce, .s-audience, .s-background { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
     /* Hold-row scenes (2026-10-12) */
     .s-lightsabers { background: linear-gradient(135deg, #3a0d12 0 50%, #0d1a3a 50% 100%); border-color: #2a2030; color: #ddd; }
+    .s-discoball   { background: radial-gradient(circle at 50% 40%, #fff 0 8%, #8a93a8 9% 40%, #1a1d26 41%); color: #fff; }
     .s-siren       { background: linear-gradient(90deg, #4a0d14 0 50%, #0d1f4a 50% 100%); border-color: #2a2030; color: #eee; }
     .s-hollywood   { background: linear-gradient(160deg, #050505 0 40%, #3a3a3a 50%, #050505 60%), #050505; border-color: #2a2a2a; color: #eee; }
     .s-stars       { background: radial-gradient(circle at 25% 30%, #3a5a3a 0 2px, transparent 3px), radial-gradient(circle at 70% 60%, #3a5a3a 0 2px, transparent 3px), #050805; border-color: #142014; color: #aaa; }
@@ -3177,6 +3178,15 @@
       <div class="pt-row" id="pt-spots"></div>
       <div class="pt-label">Head</div>
       <div class="pt-row" id="pt-heads"></div>
+      <!-- Disco Ball roles (2026-11-19): which swivels go to the ball when the Disco Ball switch is
+           on (all ticked by default; the Disco Ball SCENE always sends every one), and which
+           stationary lights are Disco-Ball-only lights: dark until the switch or scene calls them. -->
+      <div class="pt-label">On the Disco Ball switch</div>
+      <div class="pt-row" id="pt-disco-heads"></div>
+      <details class="pt-disco-lights" id="pt-disco-lights">
+        <summary>Disco Ball lights (stationary lights that are dark until the Disco Ball calls them)</summary>
+        <div id="pt-disco-lights-list" class="pt-row"></div>
+      </details>
       <div class="pt-aim">
         <div class="pt-pad off" id="pt-pad"><div class="pt-hint" id="pt-hint"></div>
           <!-- Arrows: a tap (no drag) nudges PT_STEP degrees that way (2026-10-16) -->
@@ -3341,6 +3351,7 @@
     { id: 'background', cls: 's-background', label: 'Background', icon: '🌄' },
     { id: 'siren',     cls: 's-siren',    label: 'Siren',      icon: '🚨' },
     { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
+    { id: 'discoball', cls: 's-discoball', label: 'Disco Ball', icon: '✨' },
     // The fixed row, never favorited (was "Dynamic" until 2026-10-17).
     { section: 'Normal' },
     { id: 'all',       cls: 's-all',      label: 'All',        icon: '☀' },
@@ -4566,7 +4577,7 @@
       if (_ptOpen) _renderPointing();
     }
     if (data.heads !== undefined) {
-      const has = data.heads > 0;
+      const has = data.heads > 0 || (data.disco_lights_n || 0) > 0;
       document.getElementById('disco-block')?.classList.toggle('hidden', !has);
       document.getElementById('laser-btn')?.classList.toggle('hidden', !has);
       document.getElementById('laser-btn')?.classList.toggle('on', !!data.laser_on);
@@ -7129,6 +7140,49 @@
     _postHeads({ point_set: { spot: _ptSpot, head, pan, tilt } });
   }
 
+  // Disco Ball roles: a tick per swivel, and a drop-down of ticks for stationary lights.
+  function _renderDiscoRoles(heads) {
+    const off = new Set(((headPoint && headPoint.disco_off) || []).map(String));
+    const hb = document.getElementById('pt-disco-heads');
+    const hk = heads.join() + '|' + [...off].join();
+    if (hb.dataset.k !== hk && !hb.contains(document.activeElement)) {
+      hb.dataset.k = hk;
+      hb.innerHTML = '';
+      heads.forEach((h, i) => {
+        const l = document.createElement('label');
+        l.style.marginRight = '14px';
+        const c = document.createElement('input');
+        c.type = 'checkbox';
+        c.checked = !off.has(String(h));
+        c.onchange = () => _postHeads({ disco_head: { head: h, on: c.checked } });
+        l.appendChild(c);
+        l.appendChild(document.createTextNode(` Head ${i + 1}`));
+        hb.appendChild(l);
+      });
+      if (!heads.length) hb.textContent = 'No swivels.';
+    }
+    const dl = (headPoint && headPoint.disco_lights) || { cands: [], on: [] };
+    const lb = document.getElementById('pt-disco-lights-list');
+    const lk = dl.cands.map(c => c.addr).join() + '|' + dl.on.join();
+    if (lb.dataset.k !== lk && !lb.contains(document.activeElement)) {
+      lb.dataset.k = lk;
+      lb.innerHTML = '';
+      const on = new Set(dl.on);
+      dl.cands.forEach(cd => {
+        const l = document.createElement('label');
+        l.style.marginRight = '14px';
+        const c = document.createElement('input');
+        c.type = 'checkbox';
+        c.checked = on.has(cd.addr);
+        c.onchange = () => _postHeads({ disco_light: { addr: cd.addr, on: c.checked } });
+        l.appendChild(c);
+        l.appendChild(document.createTextNode(' ' + cd.label));
+        lb.appendChild(l);
+      });
+      if (!dl.cands.length) lb.textContent = 'No stationary lights on the map.';
+    }
+  }
+
   function openPointing() {
     _ptOpen = true;
     // No Edit button any more (2026-10-16: "If the user is there, just make it editable"): the
@@ -7217,6 +7271,7 @@
       });
       if (!heads.length) hb.textContent = 'No DMX Swivel lights set up (Devices).';
     }
+    _renderDiscoRoles(heads);
     const live = _ptEdit && _ptHead != null;
     document.getElementById('pt-pad').classList.toggle('off', !live);
     document.getElementById('pt-hint').textContent = live

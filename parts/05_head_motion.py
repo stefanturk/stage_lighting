@@ -541,6 +541,7 @@ class HeadMotion:
         self.point_edit = None      # head start being aimed (the others dim white)
         self.point_seen_t = 0.0     # the page's last keepalive
         self.disco = False          # the DISCO button: every head on its Disco Ball spot
+        self.disco_off = set()      # head starts that SKIP the Disco switch (Pointing); settings head_disco_off
         self._ov_w = {}             # head start -> 0..1 how far into its pointing override
         self._ov_pos = {}           # head start -> (pan, tilt) the override is at (slewed)
         self._ov_tgt = {}           # head start -> its last override target (to glide out from)
@@ -783,6 +784,7 @@ class HeadMotion:
                               for s, sd in sides.items()} for n in self.SPOTS},
                 "saved": {n: sorted(v) for n, v in self.spots.items() if v},
                 "preview": self.point_preview, "edit": self.point_edit, "disco": self.disco,
+                "disco_off": sorted(self.disco_off),
                 "scorp": self.scorp_state(dmx)}
 
     def _pointing(self):
@@ -823,7 +825,7 @@ class HeadMotion:
         if self._pointing():
             lvl = 1.0 if self.point_edit in (None, start) else self.POINT_DIM
             return self.spot(self.point_preview, start, side), lvl, "point"
-        if self._disco_wanted(name):
+        if self._disco_wanted(name) and self._disco_in(start, name):
             # dark until every head is there (see _disco_reveal)
             return self.spot("disco", start, side), 1.0 if self._disco_show else 0.0, "disco"
         sl = self._mic_slot.get(start)
@@ -831,11 +833,22 @@ class HeadMotion:
             return self.spot("mic%d" % (sl + 1), start, side), 1.0, "mic"
         return None
 
+    def _disco_in(self, start, name):
+        """Does this head join the Disco Ball? Every head does in the Disco Ball scene; on the
+        switch, only the ones left ticked in Pointing (2026-11-19)."""
+        return name == "discoball" or start not in self.disco_off
+
+    def set_disco_head(self, start, on):
+        (self.disco_off.discard if on else self.disco_off.add)(int(start))
+        save_settings_keys(head_disco_off=sorted(self.disco_off))
+
     def _disco_wanted(self, name):
         """The DISCO switch holds the heads on the ball -- except in the big moments, when they
         do the scene's own move: a Hold scene, Hollywood, the un-dim X, a held scene button
         ("keep it on there 90% of the time, but take it off in important moments", 2026-10-31).
         Afterwards they travel back dark and light all at once (_disco_reveal)."""
+        if name == "discoball":
+            return True             # the scene itself: always, for every head, whatever the switch
         if not self.disco or name in ("off", "pulse", "hollywood") \
                 or name in SceneEngine.HOLD_SCENES:
             return False
@@ -850,7 +863,8 @@ class HeadMotion:
         gotten to the position, plus 0.2 seconds for settle or similar, if we have used a
         constant in the past, use the same. The idea is to turn the thing on all at once, for a
         nice surprise", 2026-10-17). (active, revealed this tick)."""
-        if not (self._disco_wanted(name) and not self._pointing()):
+        team = [s for s in team if self._disco_in(s, name)]
+        if not (self._disco_wanted(name) and not self._pointing() and team):
             self._disco_arr.clear()
             self._disco_show = False
             return False, False
@@ -1081,7 +1095,7 @@ class HeadMotion:
         "disco": "crazytri", "shift": "triangles",
         "everywhereallatonce": "tri", "siren": "ugly", "strobe": "star",
         "lightsabers": "cactus", "stage": "plus", "audience": "holes", "background": "knee",
-        "all": "star", "hollywood": "bowtie", "pulse": "bowtie", "off": "crazytri",
+        "all": "star", "discoball": "bowtie", "hollywood": "bowtie", "pulse": "bowtie", "off": "crazytri",
     }
     SCORP_SHAPES_BREATHE_S = 10.0   # Linear off: every shape breathes, slower than the 6 s linear one
     # scene: (on normally, shape, movement, colour, symmetry)
@@ -1132,6 +1146,7 @@ class HeadMotion:
         "audience":  (False, "longlines",   "glide",        "match", "together"),
         "background": (False, "longlines",  "glide",        "match", "together"),
         # Normal ("Make ALL's Laser just be flat and wide and stable at 0 degrees")
+        "discoball": (False, "longlines",   "glide",        "match", "together"),
         "all":       (False, "longlines",   "flat",         "match", "together"),
         "hollywood": (False, "longlines",   "flat",         "match", "together"),
         "pulse":     (False, "longlines",   "flat",         "match", "together"),

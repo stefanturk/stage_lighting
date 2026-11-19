@@ -833,6 +833,25 @@ class _EngineCoreSirenMixin:
                     self._set_slot(s_, 0, 0, 0)
             self._tls.stop.wait(0.5)
 
+    def _discoball_loop(self):
+        """Disco Ball (Hold): everything dark except what throws light on the ball -- every swivel
+        (white; HeadMotion sends them all to the ball, whatever Pointing ticks) and every Disco
+        Ball light. The Front White row stays white if that switch is on (see _set_light);
+        with it off, even that row is dark. Repainted twice a second so nothing else can leave a
+        light on."""
+        dmx = _DMX[0]
+        heads = set()
+        for i, a in enumerate(self.light_map):
+            if a and is_dmx(a) and dmx is not None and dmx.is_head(dmx_start(a)):
+                heads.update(self._dev_slot_list(i))
+        while not self._tls.stop.is_set() and self._is_current():
+            for s_ in range(self._n_slots()):
+                if s_ in heads:
+                    self._set_slot(s_, 255, 255, 255)
+                else:
+                    self._set_slot(s_, 0, 0, 0, on=False)
+            self._tls.stop.wait(0.5)
+
     # ── Calibration Mapping ───────────────────────────────────────────────────
 
     def start_mapping(self):

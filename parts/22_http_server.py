@@ -435,7 +435,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                               if dmx_output().enabled and dmx_output().heads_on else 0),
                     "laser_on": engine.heads.laser_on,
                     "lasers_allowed": dmx_output().lasers_on,
-                    "head_point": engine.heads.point_state(),
+                    "head_point": dict(engine.heads.point_state(),
+                                       disco_lights=engine.disco_light_state()),
+                    "disco_lights_n": len(engine.disco_lights),
                     # Map positions drawn as a shape other than a circle, by kind of light
                     # (2026-11-06): Background = pentagon, Scorpion = star, Hex Par = hexagon,
                     # Fixed par = rounded square; swivels and bulbs stay round. The UI keeps the
@@ -1011,7 +1013,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         hm.scorp_point_t = time.monotonic()
                 if "disco" in body:
                     hm.disco = bool(body["disco"])
-                self._json({"point": hm.point_state(),
+                    engine.refresh_disco_lights()
+                if "disco_light" in body:
+                    v = body["disco_light"] or {}
+                    engine.set_disco_light(str(v["addr"]), bool(v["on"]))
+                if "disco_head" in body:
+                    v = body["disco_head"] or {}
+                    hm.set_disco_head(int(v["head"]), bool(v["on"]))
+                self._json({"point": dict(hm.point_state(), disco_lights=engine.disco_light_state()),
                             "laser_held": engine.heads.laser_held,
                             "pose_try": engine.heads.pose_try,
                             "scorp_try": engine.heads.scorp_try,

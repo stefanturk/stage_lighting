@@ -471,7 +471,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # Hollywood left for the fixed row 2026-10-31 ("Hollywood does not deserve to be a Hold
     # scene ... like a second Dim"): see WAKE_SCENES.
     HOLD_SCENES = ["stage", "everywhereallatonce", "lightsabers",
-                   "audience", "background", "siren", "strobe"]
+                   "audience", "background", "siren", "strobe", "discoball"]
     # The scenes Auto Dim treats as "already dim": sitting on one with Auto Dim on arms it in
     # place, and music wakes the stage into a scene from it. Hollywood joined Dim and Off
     # 2026-10-31 ("If Im in hollywood and the band starts playing, take it to a scene as if it
@@ -498,7 +498,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     SCENE_NAMES = frozenset({
         "off", "all", "strobe", "pulse",
         "stage", "everywhereallatonce", "audience", "background",
-        "lightsabers", "siren", "stars", "hollywood",
+        "lightsabers", "siren", "stars", "hollywood", "discoball",
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
@@ -521,7 +521,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # flash) mute it. Strobe/Pulse are here for that visual-conflict reason only and are NOT a
     # manual hold: the auto-cycler may still rotate away from either.
     PULSE_MUTE_SCENES = {"off", "strobe", "pulse", "lightsabers", "siren", "stars",
-                         "hollywood"}
+                         "hollywood", "discoball"}
     SLEW_SCENES = {"all", "off", "stage", "audience", "background", "checkers",
                    "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
@@ -866,6 +866,8 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # first stage row ... Not bright white or at full brightness, just white at current
         # scene brightness ... applies to scenes in rotation but not special", 2026-10-17).
         self.front_white_on = False
+        self._disco_prev = set()
+        self.disco_lights = set()    # addresses of stationary lights that live ONLY for the Disco Ball (settings disco_lights)
         self._front_white_cache = (0.0, frozenset())
         self._live_color_is_white = False   # staged color IS the white swatch, so it must follow
                                             # the knob live rather than being a frozen RGB
@@ -1860,5 +1862,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # Not strips, swivels or the DMX Laser: only single lights. Only the Dark/Standard/Crazy
     # rows plus Normie -- the Hold row is meant to go crazy, and All/Pulse/Off treat the front
     # row like any other.
+    # (Disco Ball too, 2026-11-19: held, the Front White row stays white and the rest is dark;
+    # with Front White off, even that row is dark.)
     FRONT_WHITE_SCENES = frozenset(SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"]
-                                   + SCENE_GROUPS["CRAZY"] + ["normie"])
+                                   + SCENE_GROUPS["CRAZY"] + ["normie", "discoball"])
