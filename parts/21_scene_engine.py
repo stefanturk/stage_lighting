@@ -1548,6 +1548,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # a scene the enter hadn't applied yet and strand the rig in Pulse permanently.
         self._pulse_fallback_active = False
         self._pulse_fallback_entered_at = None   # time.time() when parked
+        self._dim_wait_quiet = False             # Auto Dim switched on over Off/Dim: wait for a quiet spell before waking
         self._dim_resumed_t = 0.0           # stamped by _exit_pulse_fallback(resumed=True) — see
                                              # AUDIO_DIM_REENTER_COOLDOWN_S
         self._manual_park_at = 0.0          # stamped by request_scene on a manual (reason="user")

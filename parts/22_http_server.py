@@ -431,7 +431,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             and time.monotonic() - engine._scene_beat_off_t < 3.0) else None),
                     "pulse_enabled": engine.pulse_enabled,
                     # Moving heads: the UI shows the laser button + Disco Ball only when > 0.
-                    "heads": (len(dmx_output().head_starts) if dmx_output().enabled else 0),
+                    "heads": (len(dmx_output().head_starts)
+                              if dmx_output().enabled and dmx_output().heads_on else 0),
                     "laser_on": engine.heads.laser_on,
                     "lasers_allowed": dmx_output().lasers_on,
                     "head_point": engine.heads.point_state(),
@@ -1075,6 +1076,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # _beat_pulse_loop's ordinary quiet_since/AUDIO_DIM_ENTER_S entry check
                         # can fire on its very next pass instead of waiting out a stale hold.
                         engine._manual_park_at = 0.0
+                        # ...but on Off/Dim/Pulse it must not WAKE the show off the music that is
+                        # playing right now; it waits to hear a quiet spell first.
+                        engine._dim_wait_quiet = engine.current in engine.WAKE_SCENES
                 self._json({"silence_fallback_enabled": engine.silence_fallback_enabled})
             elif self.path == "/color":
                 length = int(self.headers.get("Content-Length", 0))

@@ -289,6 +289,7 @@ class _EngineColorPulseMixin:
         self._pulse_fallback_scene = None
         self._pulse_fallback_entered_at = None
         self._pulse_fallback_active = False
+        self._dim_wait_quiet = False
 
     def _exit_pulse_fallback(self, resumed=True):
         """Leave the Auto Dim fallback because the music came back: switch to a DIFFERENT scene
@@ -1006,6 +1007,12 @@ class _EngineColorPulseMixin:
             # show on the next drum hit, putting a full scene back underneath the identify
             # flash (bulbs pulsing red/white while mapping). The exit/restore branches below
             # would fight the mapper exactly as hard as the enter, hence skipping the lot.
+            # Auto Dim was just switched ON while the stage sat on Off/Dim/Pulse: it stays put
+            # until it has actually HEARD a quiet spell, so loud music at the moment of the tap
+            # does not light the show (2026-11-19: "turning on auto dim auto starts the scene").
+            if (self._dim_wait_quiet and quiet_since is not None
+                    and now - quiet_since >= AUDIO_DIM_ENTER_S):
+                self._dim_wait_quiet = False
             if self._mapping_active or self._remap_active:
                 pass
             elif (self.silence_fallback_enabled
@@ -1024,7 +1031,7 @@ class _EngineColorPulseMixin:
                                  f"dim-enter fired, quiet_since age={now - quiet_since:.3f}s "
                                  f"silent_for={at.silent_for:.3f}s")
                 self._enter_pulse_fallback()
-            elif (self.silence_fallback_enabled
+            elif (self.silence_fallback_enabled and not self._dim_wait_quiet
                     and loud_since is not None and now - loud_since >= AUDIO_DIM_EXIT_S
                     and now - self._manual_park_at >= AUTO_MANUAL_PARK_HOLD_S):
                 if self._pulse_fallback_active:

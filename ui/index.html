@@ -5611,6 +5611,7 @@
     input.checked = micDesk && micLightEnabled;   // no desk: shows off, the setting is kept
     input.disabled = !micDesk;
     el.classList.toggle('no-desk', !micDesk);
+    el.style.display = micDesk ? '' : 'none';   // no desk = nothing to show, not a red switch
     el.classList.toggle('not-armed', micDesk && micLightEnabled && !micArmed);
     el.classList.toggle('lit', micDesk && micLightEnabled && micLit);
   }

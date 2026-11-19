@@ -51,6 +51,7 @@ class _EngineSetSceneMixin:
                 self._pulse_fallback_active = False
                 self._pulse_fallback_scene = None
                 self._pulse_fallback_entered_at = None
+                self._dim_wait_quiet = False
             # Auto Dim flaps used to be legible only by correlating this line's timestamp
             # against a separately-polled /state snapshot (done externally all night on
             # 2026-08-24) — attach the audio state AT THE MOMENT of the flap instead, so

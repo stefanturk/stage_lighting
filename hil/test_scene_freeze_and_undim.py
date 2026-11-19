@@ -294,6 +294,7 @@ class _DimEng(blc._LoopEng):
     _enter_pulse_fallback = sl.SceneEngine._enter_pulse_fallback
     _exit_pulse_fallback = sl.SceneEngine._exit_pulse_fallback
     _disarm_dim = sl.SceneEngine._disarm_dim
+    WAKE_SCENES = sl.SceneEngine.WAKE_SCENES
 
     def __init__(self, script, scene="all", quiet=True, auto_on=True, dim_on=True):
         blc._LoopEng.__init__(self, script)
@@ -301,6 +302,7 @@ class _DimEng(blc._LoopEng):
         self.current = scene
         self.auto_on = auto_on
         self.silence_fallback_enabled = dim_on
+        self._dim_wait_quiet = False
         self.audio_tempo = _CountingTempo()
         self.audio_tempo.silent_for = 999.0 if quiet else 0.0
         self.scene_requests = []
@@ -434,6 +436,24 @@ def section_auto_dim():
           any(r.startswith("dim-exit-resumed") for _, r in e.scene_requests),
           str(e.scene_requests))
     check("and it is no longer armed", e._pulse_fallback_active is False)
+
+    # 2026-11-19: switching Auto Dim ON over Off/Dim while music plays must not light the show.
+    print("Auto Dim switched on over Off waits for a quiet spell before it will wake")
+    e = _DimEng([(1, 0.0)] * 40, scene="off", auto_on=False, dim_on=True)
+    e._dim_wait_quiet = True                 # what POST /silence_fallback sets
+    e.audio_tempo.silent_for = 0.0           # loud the whole time
+    _run_dim(e)
+    check("loud music does not start a scene", e.scene_requests == [], str(e.scene_requests))
+    check("still on Off", e.current == "off", e.current)
+    e = _DimEng(QUIET, scene="off", auto_on=False, dim_on=True)
+    e._dim_wait_quiet = True
+    _run_dim(e)                              # a quiet spell is heard
+    check("a quiet spell clears the wait", e._dim_wait_quiet is False)
+    e.audio_tempo.silent_for = 0.0           # then the music comes back
+    e.script = [(1, 0.0)] * 40
+    e.pass_i = 0
+    _run_dim(e)
+    check("and now the music wakes it", e.current != "off", e.current)
 
     # 2026-10-24: "if off, it shouldnt do ANYTHING auto".
     print("switching Auto Dim OFF while parked leaves the stage dim")
