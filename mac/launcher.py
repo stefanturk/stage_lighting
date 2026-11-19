@@ -211,6 +211,8 @@ def main(argv: list) -> int:
             webview.create_window(APP_NAME, where, **size)
         else:
             start = make_start(local)
+            # attach() takes `start` back out of pywebview and exposes only the start page's four functions by
+            # name (pi_or_mac.Start.attach): a js_api object would let any page in this window walk to its internals.
             start.attach(webview.create_window(APP_NAME, html=_shared().page(APP_NAME), js_api=start, **size))
         webview.start()
     finally:
