@@ -1925,6 +1925,13 @@ class _AudioCaptureWorker:
                 if not raw:
                     break   # device closed/unplugged
                 last_data_wall = time.time()
+                if isinstance(device, str):
+                    # the aux dongle is the live source: it is the show's sound for video_streamer too (the desk sends its own)
+                    try:
+                        import ui24_audio as _vtap
+                        _vtap.TAP.send_mono(raw, capture_rate)
+                    except Exception:
+                        pass
 
                 # ---- catch up with the room -------------------------------------------------
                 # /dev/dsp buffers whatever this loop was too slow to collect, and until this

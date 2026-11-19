@@ -23,6 +23,8 @@ job with its own retune.
 """
 
 import os
+import socket
+import struct
 import threading
 import time
 
@@ -399,6 +401,59 @@ def _parse_mic_slots(cfg):
     return out
 
 
+VIDEO_TAP_PORT = 9410
+
+
+class VideoTap(object):
+    """Hands the show's sound to video_streamer on this machine: desk channels (default 1+2) as 16-bit stereo, or the aux dongle as
+    it comes, one UDP packet per block to 127.0.0.1:VIDEO_TAP_PORT (2026-11-19). Fire and forget: a non-blocking socket, every error
+    swallowed and counted, so nobody listening (or a full socket) can never slow or stop the lights.
+
+    Packet: b"VST1", seq (u32), rate (u32), channels (u8), source (u8: 1 desk, 2 aux), then little-endian int16 samples."""
+
+    DESK, AUX = 1, 2
+
+    def __init__(self, port=VIDEO_TAP_PORT, channels=(1, 2)):
+        self.addr = ("127.0.0.1", int(port))
+        self.channels = [int(c) for c in (channels or []) if int(c) >= 1]
+        self.seq = 0
+        self.sent = 0
+        self.dropped = 0
+        self._sock = None
+
+    def _send(self, pcm, rate, nch, source):
+        try:
+            if self._sock is None:
+                self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self._sock.setblocking(False)
+            self._sock.sendto(struct.pack("<4sIIBB", b"VST1", self.seq & 0xFFFFFFFF, int(rate), nch, source) + pcm, self.addr)
+            self.sent += 1
+        except Exception:
+            self.dropped += 1
+        self.seq += 1
+
+    def send_desk(self, np, data):
+        """One desk block (float32, frames x channels, as read): the chosen channels, one channel on both sides."""
+        if not self.channels:
+            return
+        idx = [c - 1 for c in self.channels if c - 1 < data.shape[1]][:2]
+        if not idx:
+            return
+        if len(idx) == 1:
+            idx = idx * 2
+        pcm = (np.clip(data[:, idx], -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+        self._send(pcm, CAPTURE_RATE, 2, self.DESK)
+
+    def send_mono(self, raw, rate):
+        """One aux dongle chunk: mono S16_LE at the rate the dongle granted."""
+        if not self.channels or not raw:
+            return
+        self._send(bytes(raw), rate, 1, self.AUX)
+
+
+TAP = VideoTap()          # the one the capture child uses (desk reader thread and aux capture loop)
+
+
 class Ui24Source:
     """One input stream, fanned out to beat consumers and mic-light gates."""
 
@@ -418,6 +473,11 @@ class Ui24Source:
         gain_db = max(-20.0, min(20.0, gain_db))
         self.input_gain_db = gain_db
         self.input_gain = 10.0 ** (gain_db / 20.0)
+        # settings.json ui24.video_tap_channels: which desk channels are the show's sound for the video (1-based; [] = off)
+        try:
+            TAP.channels = [int(c) for c in cfg.get("video_tap_channels", [1, 2]) if int(c) >= 1]
+        except (TypeError, ValueError):
+            TAP.channels = [1, 2]
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
         self._gates = [_MicGate() for _ in range(MIC_SLOTS)]
@@ -610,6 +670,10 @@ class Ui24Source:
                 self.error = repr(e)
                 time.sleep(0.1)
                 continue
+            try:
+                TAP.send_desk(np, data)     # the show's sound for video_streamer: never raises, never blocks
+            except Exception:
+                pass
             try:
                 self._process(np, data)
             except Exception as e:
