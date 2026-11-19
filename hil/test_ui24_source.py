@@ -275,6 +275,7 @@ def main():
           flat_bytes == hot_bytes and hot_bytes > 0, "%d bytes" % hot_bytes)
 
     replug()
+    no_leak_while_away()
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
@@ -353,6 +354,26 @@ def replug():
         src, err = u.open_source({"enabled": True})
         check("a desk that is really away still fails, with one rescan not two",
               src is None and fake.inits == 1, "%s, %d rescans" % (err, fake.inits))
+    finally:
+        if real_sd is not None:
+            sys.modules["sounddevice"] = real_sd
+        else:
+            sys.modules.pop("sounddevice", None)
+
+
+def no_leak_while_away():
+    print("a desk that stays away does not leak file handles on every 5s retry")
+    hp = {"name": "bcm2835 Headphones", "max_input_channels": 0}
+    real_sd = sys.modules.get("sounddevice")
+    try:
+        sys.modules["sounddevice"] = _FakeSD([hp], [hp])
+        before = len(os.listdir("/dev/fd"))
+        for _ in range(50):
+            u.open_source({"enabled": True})
+        after = len(os.listdir("/dev/fd"))
+        # 2026-11-19: each failed open left its two beat pipes open (4 handles); after ~20 min the capture child hit
+        # its 1024 limit ("Too many open files") and could not open the desk even once it was plugged in.
+        check("50 failed opens leave no pipes behind", after - before <= 2, "%d -> %d open handles" % (before, after))
     finally:
         if real_sd is not None:
             sys.modules["sounddevice"] = real_sd

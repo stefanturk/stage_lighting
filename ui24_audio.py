@@ -785,9 +785,24 @@ def open_source(cfg):
     """
     if not cfg or not cfg.get("enabled"):
         return None, "not enabled"
+    src = None
     try:
-        return Ui24Source(cfg).open(), None
+        src = Ui24Source(cfg)
+        return src.open(), None
     except ImportError as e:
+        _close_quietly(src)
         return None, "missing library: %r" % (e,)
     except Exception as e:
+        # 2026-11-19: the half-built source owns two beat pipes. Dropping it without close() leaked 4 handles every 5s retry
+        # while the desk was away, until the capture child hit "Too many open files" and could not open the desk at all.
+        _close_quietly(src)
         return None, repr(e)
+
+
+def _close_quietly(src):
+    if src is None:
+        return
+    try:
+        src.close()
+    except Exception:
+        pass
