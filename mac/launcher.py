@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -117,6 +118,15 @@ def serve(extra_args: list) -> None:
     sl.main()
 
 
+def port_busy(port: int) -> bool:
+    """Something already answers on this port (another copy of the app, a hand-started server)."""
+    try:
+        with socket.create_connection((HOST, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
 def wait_until_up(child, port: int = PORT, seconds: float = 40.0) -> bool:
     end = time.time() + seconds
     while time.time() < end:
@@ -145,11 +155,17 @@ def _shared():
 class Local:
     """The server on this Mac, started at most once however often "Run on this Mac" is pressed."""
 
-    def __init__(self, argv: list, popen=subprocess.Popen, wait=None):
+    def __init__(self, argv: list, popen=subprocess.Popen, wait=None, port_busy=port_busy):
         self.argv, self.popen, self.wait, self.child = argv, popen, wait or wait_until_up, None
+        self.port_busy = port_busy
 
     def __call__(self) -> tuple:
         if self.child is None or self.child.poll() is not None:
+            # Never trust a port someone else holds: our server would fail to start while the
+            # "is it up?" check got its answer from the other one.
+            if self.port_busy(PORT):
+                return False, ("Something else on this Mac is already using port %d (%s open twice?). "
+                               "Close it and press Run on this Mac again." % (PORT, APP_NAME))
             os.makedirs(data_dir(), exist_ok=True)
             self.child = self.popen([sys.executable, "-u", os.path.abspath(__file__), "--serve"] + self.argv)
         if not self.wait(self.child):

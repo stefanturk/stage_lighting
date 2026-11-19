@@ -35,16 +35,28 @@ class T(unittest.TestCase):
 
         class Child:
             def poll(self): return None
-        local = launcher.Local([], popen=lambda cmd: started.append(cmd) or Child(), wait=lambda c: True)
+        local = launcher.Local([], popen=lambda cmd: started.append(cmd) or Child(), wait=lambda c: True, port_busy=lambda p: False)
         self.assertEqual(local(), (True, "http://127.0.0.1:9100/"))
         self.assertEqual(local(), (True, "http://127.0.0.1:9100/"))
         self.assertEqual(len(started), 1)
         self.assertIn("--serve", started[0])
 
+    def test_run_here_refuses_when_something_else_has_the_port(self):
+        started = []
+        ok, msg = launcher.Local([], popen=lambda cmd: started.append(cmd), wait=lambda c: True, port_busy=lambda p: True)()
+        self.assertFalse(ok); self.assertEqual(started, []); self.assertIn("9100", msg)
+
+    def test_port_busy_sees_a_real_listener(self):
+        import socket
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1); self.addCleanup(s.close)
+        self.assertTrue(launcher.port_busy(s.getsockname()[1]))
+        free = socket.socket(); free.bind(("127.0.0.1", 0)); port = free.getsockname()[1]; free.close()
+        self.assertFalse(launcher.port_busy(port))
+
     def test_run_here_that_fails_says_so(self):
         class Dead:
             def poll(self): return 1
-        ok, msg = launcher.Local([], popen=lambda cmd: Dead(), wait=lambda c: False)()
+        ok, msg = launcher.Local([], popen=lambda cmd: Dead(), wait=lambda c: False, port_busy=lambda p: False)()
         self.assertFalse(ok); self.assertIn("could not start", msg)
 
     def fake_sl(self):
