@@ -539,6 +539,7 @@ class HeadMotion:
         self.spots = {}
         self.point_preview = None   # spot every head shows while the Pointing page is open
         self.point_edit = None      # head start being aimed (the others dim white)
+        self.point_stat = False     # Pointing is on its Stationary tab (ticked lights show white)
         self.point_seen_t = 0.0     # the page's last keepalive
         self.disco = False          # the DISCO button: every head on its Disco Ball spot
         self.disco_off = set()      # head starts that SKIP the Disco switch (Pointing); settings head_disco_off
@@ -775,6 +776,17 @@ class HeadMotion:
             self.spots[b] = va
         self._spots_save_at = time.monotonic() + self.SPOT_SAVE_S
 
+    def _head_nums(self, dmx):
+        """{"<start>": the number on the head's Map dot (light_map position + 1)}."""
+        out = {}
+        lm = list(getattr(self.engine, "light_map", None) or [])
+        for s in (dmx.head_starts if dmx is not None else []):
+            try:
+                out[str(s)] = lm.index("dmx:%d" % s) + 1
+            except ValueError:
+                pass
+        return out
+
     def point_state(self):
         """For /state: every head's angle on every spot (saved or default), what is saved, and
         what the Pointing page / DISCO button are doing."""
@@ -785,6 +797,7 @@ class HeadMotion:
                 "saved": {n: sorted(v) for n, v in self.spots.items() if v},
                 "preview": self.point_preview, "edit": self.point_edit, "disco": self.disco,
                 "disco_off": sorted(self.disco_off),
+                "head_nums": self._head_nums(dmx),
                 "scorp": self.scorp_state(dmx)}
 
     def _pointing(self):

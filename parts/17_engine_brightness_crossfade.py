@@ -171,47 +171,104 @@ class _EngineBrightnessCrossfadeMixin:
         cr, cg, cb = self.COOL_WHITE_RGB
         return (round(wr + (cr - wr) * t), round(wg + (cg - wg) * t), round(wb + (cb - wb) * t))
 
-    # ── Disco Ball lights: stationary lights that are dark unless the Disco Ball calls them ──
-    def _disco_called(self):
-        """The Disco Ball is wanted right now (switch, or the scene) -- the same rule the swivels
-        use, so a Disco Ball light and a swivel always come on together."""
+    # ── Stationary lights dedicated to a spot (Pointing > Stationary, 2026-11-19) ──
+    # spot_lights[spot] = addresses of single lights dedicated to that spot. When the spot is
+    # CALLED the light is bright warm white. A Disco Ball light is otherwise completely dark;
+    # a light dedicated to Audience / Stage / Background is otherwise an ordinary light that
+    # follows the scene.
+    SPOT_LIGHT_SPOTS = ("disco", "audience", "stage", "background")
+
+    def _spot_called(self, spot):
+        """Is this spot called right now? Disco Ball: the switch or the scene, the same rule the
+        swivels use (so a Disco Ball light and a swivel always come on together). The others:
+        their own Hold scene."""
+        if spot == "disco":
+            try:
+                return bool(self.heads._disco_wanted(self.current))
+            except Exception:
+                return False
+        return self.current == spot
+
+    def _full_warm_white(self):
+        """The configured white warmth at FULL brightness (top channel 255)."""
+        wr, wg, wb = self._warm_white()
+        m = max(wr, wg, wb) or 255
+        k = 255.0 / m
+        return int(round(wr * k)), int(round(wg * k)), int(round(wb * k))
+
+    def _spot_light_addrs(self):
+        out = set()
+        for v in self.spot_lights.values():
+            out |= v
+        return out
+
+    def _pointing_white(self):
+        """Addresses forced bright white now: the lights ticked for the spot being calibrated
+        while Pointing > Stationary is open, plus any just ticked/unticked (a ~1 s flash)."""
+        out = set()
+        hm = self.heads
         try:
-            return bool(self.heads._disco_wanted(self.current))
+            if hm._pointing() and hm.point_stat:
+                out |= self.spot_lights.get(hm.point_preview, set())
         except Exception:
-            return False
+            pass
+        now = time.monotonic()
+        for a, t in list(self._spot_flash.items()):
+            if now < t:
+                out.add(a)
+            else:
+                self._spot_flash.pop(a, None)
+        return out
 
     def _disco_light_override(self, index, r, g, b, on):
-        """(r, g, b, on) for a light that may be a Disco Ball light: dark unless called, plain
-        warm white when called; anything else passes through untouched."""
-        if not self.disco_lights or not (self.light_map and index < len(self.light_map)):
+        """(r, g, b, on) for a light that may be dedicated to a spot; others pass untouched."""
+        if not self.spot_lights or not (self.light_map and index < len(self.light_map)):
             return r, g, b, on
-        if self.light_map[index] not in self.disco_lights:
+        addr = self.light_map[index]
+        if addr is None:
             return r, g, b, on
-        if self._disco_called():
-            wr, wg, wb = self._warm_white()
+        if addr in self._pointing_white() or any(
+                addr in v and self._spot_called(k) for k, v in self.spot_lights.items()):
+            wr, wg, wb = self._full_warm_white()
             return wr, wg, wb, True
-        return 0, 0, 0, False
+        if addr in self.spot_lights.get("disco", ()):
+            return 0, 0, 0, False                 # a Disco Ball light: off until called
+        return r, g, b, on
 
-    def refresh_disco_lights(self):
-        """Repaint just the Disco Ball lights (the switch was flipped, or the set changed)."""
+    def refresh_spot_lights(self):
+        """Repaint the dedicated lights (a switch was flipped, a set changed, Pointing moved):
+        through _set_light from what the scene last painted, so ordinary lights keep their scene
+        colour and brightness window."""
+        keep = self._spot_light_addrs() | self._spot_prev
         for i, a in enumerate(self.light_map or []):
-            if a is not None and (a in self.disco_lights or a in self._disco_prev):
-                self._dispatch_real(i, 0, 0, 0, False, force=True)
-        self._disco_prev = set(self.disco_lights)
+            if a is None or a not in keep:
+                continue
+            try:
+                d = self.virtual._lights[i]
+                self._set_light(i, d["r"], d["g"], d["b"], d["on"], force=True)
+            except Exception:
+                pass
+        self._spot_prev = self._spot_light_addrs()
 
-    def disco_light_state(self):
-        """For /state: the stationary lights that could be Disco Ball lights, and which are."""
+    def spot_light_state(self):
+        """For /state: the single lights that could be dedicated, and who is dedicated where."""
         cands = []
         for i, a in enumerate(self.light_map or []):
             if a is not None and self._front_white_single(i):
                 # The number printed on the light's dot in the Map (its position + 1).
                 cands.append({"addr": a, "label": str(i + 1)})
-        return {"cands": cands, "on": sorted(self.disco_lights)}
+        return {"cands": cands,
+                "by_spot": {k: sorted(v) for k, v in self.spot_lights.items() if v}}
 
-    def set_disco_light(self, addr, on):
-        (self.disco_lights.add if on else self.disco_lights.discard)(addr)
-        save_settings_keys(disco_lights=sorted(self.disco_lights))
-        self.refresh_disco_lights()
+    def set_spot_light(self, spot, addr, on):
+        if spot not in self.SPOT_LIGHT_SPOTS:
+            return
+        s = self.spot_lights.setdefault(spot, set())
+        (s.add if on else s.discard)(addr)
+        save_settings_keys(spot_lights={k: sorted(v) for k, v in self.spot_lights.items() if v})
+        self._spot_flash[addr] = time.monotonic() + 1.0        # show which light that is
+        self.refresh_spot_lights()
+        threading.Timer(1.1, self.refresh_spot_lights).start()
 
     FRONT_WHITE_REFRESH_S = 1.0         # how stale the Stage Front set may be (map edits)
 

@@ -866,8 +866,9 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # first stage row ... Not bright white or at full brightness, just white at current
         # scene brightness ... applies to scenes in rotation but not special", 2026-10-17).
         self.front_white_on = False
-        self._disco_prev = set()
-        self.disco_lights = set()    # addresses of stationary lights that live ONLY for the Disco Ball (settings disco_lights)
+        self._spot_prev = set()
+        self._spot_flash = {}        # addr -> monotonic time its Pointing flash ends
+        self.spot_lights = {}        # spot -> set of stationary-light addresses dedicated to it (settings spot_lights)
         self._front_white_cache = (0.0, frozenset())
         self._live_color_is_white = False   # staged color IS the white swatch, so it must follow
                                             # the knob live rather than being a frozen RGB

@@ -260,8 +260,16 @@ def main():
                               if n in HeadMotion.SPOTS}
     except (TypeError, ValueError, AttributeError, IndexError) as e:
         print(f"[heads] Ignoring malformed head_spots: {e}")
-    engine.disco_lights = {str(a) for a in (settings.get("disco_lights") or [])}
-    engine._disco_prev = set(engine.disco_lights)
+    try:
+        _sl = {str(k): {str(a) for a in v}
+               for k, v in (settings.get("spot_lights") or {}).items()
+               if k in SceneEngine.SPOT_LIGHT_SPOTS}
+    except (TypeError, AttributeError):
+        _sl = {}
+    if settings.get("disco_lights"):          # the first version: Disco Ball lights only
+        _sl.setdefault("disco", set()).update(str(a) for a in settings["disco_lights"])
+    engine.spot_lights = _sl
+    engine._spot_prev = set(engine._spot_light_addrs())
     try:
         engine.heads.disco_off = {int(x) for x in (settings.get("head_disco_off") or [])}
     except (TypeError, ValueError):

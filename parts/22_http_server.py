@@ -436,8 +436,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "laser_on": engine.heads.laser_on,
                     "lasers_allowed": dmx_output().lasers_on,
                     "head_point": dict(engine.heads.point_state(),
-                                       disco_lights=engine.disco_light_state()),
-                    "disco_lights_n": len(engine.disco_lights),
+                                       spot_lights=engine.spot_light_state()),
+                    "disco_lights_n": len(engine.spot_lights.get("disco", ())),
                     # Map positions drawn as a shape other than a circle, by kind of light
                     # (2026-11-06): Background = pentagon, Scorpion = star, Hex Par = hexagon,
                     # Fixed par = rounded square; swivels and bulbs stay round. The UI keeps the
@@ -990,6 +990,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     ed = v.get("edit")
                     hm.point_edit = int(ed) if ed is not None and hm.point_preview else None
                     hm.point_seen_t = time.monotonic()
+                    hm.point_stat = bool(v.get("stat")) and hm.point_preview is not None
+                    _pk = hm.point_preview if hm.point_stat else None
+                    if _pk != getattr(engine, "_pt_key", None):
+                        engine._pt_key = _pk
+                        engine.refresh_spot_lights()
                 if "point_set" in body:
                     # {"spot", "head", "pan", "tilt"}: aim one head on one spot (saved ~1 s later)
                     v = body["point_set"]
@@ -1013,14 +1018,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         hm.scorp_point_t = time.monotonic()
                 if "disco" in body:
                     hm.disco = bool(body["disco"])
-                    engine.refresh_disco_lights()
-                if "disco_light" in body:
-                    v = body["disco_light"] or {}
-                    engine.set_disco_light(str(v["addr"]), bool(v["on"]))
+                    engine.refresh_spot_lights()
+                if "spot_light" in body:
+                    v = body["spot_light"] or {}
+                    engine.set_spot_light(str(v["spot"]), str(v["addr"]), bool(v["on"]))
                 if "disco_head" in body:
                     v = body["disco_head"] or {}
                     hm.set_disco_head(int(v["head"]), bool(v["on"]))
-                self._json({"point": dict(hm.point_state(), disco_lights=engine.disco_light_state()),
+                self._json({"point": dict(hm.point_state(), spot_lights=engine.spot_light_state()),
                             "laser_held": engine.heads.laser_held,
                             "pose_try": engine.heads.pose_try,
                             "scorp_try": engine.heads.scorp_try,

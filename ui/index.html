@@ -3178,15 +3178,9 @@
       <div class="pt-row" id="pt-spots"></div>
       <div class="pt-label">Head</div>
       <div class="pt-row" id="pt-heads"></div>
-      <!-- Disco Ball roles (2026-11-19): which swivels go to the ball when the Disco Ball switch is
-           on (all ticked by default; the Disco Ball SCENE always sends every one), and which
-           stationary lights are Disco-Ball-only lights: dark until the switch or scene calls them. -->
-      <div class="pt-label">On the Disco Ball switch</div>
-      <div class="pt-row" id="pt-disco-heads"></div>
-      <details class="pt-disco-lights" id="pt-disco-lights">
-        <summary>Disco Ball lights (stationary lights that are dark until the Disco Ball calls them)</summary>
-        <div id="pt-disco-lights-list" class="pt-row"></div>
-      </details>
+      <!-- What belongs to the picked tab: a swivel's Disco Ball tick (Disco Ball spot only), or the
+           Stationary tab's tick list of single lights dedicated to this spot (2026-11-19). -->
+      <div id="pt-role"></div>
       <div class="pt-aim">
         <div class="pt-pad off" id="pt-pad"><div class="pt-hint" id="pt-hint"></div>
           <!-- Arrows: a tap (no drag) nudges PT_STEP degrees that way (2026-10-16) -->
@@ -7061,7 +7055,8 @@
         ? { laser: _plLaser, limit: _plLimit } : null });
       return;
     }
-    _postHeads({ point: { spot: _ptSpot, edit: _ptEdit ? _ptHead : null }, scorp_point: null });
+    _postHeads({ point: { spot: _ptSpot, edit: _ptEdit && _ptHead !== 'stat' ? _ptHead : null,
+                          stat: _ptHead === 'stat' }, scorp_point: null });
   }
 
   // ── Pointing > Lasers: each DMX Scorpion's highest / lowest aim, -100..100 ──
@@ -7140,46 +7135,56 @@
     _postHeads({ point_set: { spot: _ptSpot, head, pan, tilt } });
   }
 
-  // Disco Ball roles: a tick per swivel, and a drop-down of ticks for stationary lights.
-  function _renderDiscoRoles(heads) {
+  // Which spots can have stationary lights dedicated to them (not the mics).
+  const PT_STAT_SPOTS = ['disco', 'audience', 'stage', 'background'];
+  const _swivelNum = (start) => {
+    const n = headPoint && headPoint.head_nums && headPoint.head_nums[String(start)];
+    return n != null ? n : '?';
+  };
+  // The role area under the tabs: a swivel's Disco Ball tick (Disco Ball spot only), or the
+  // Stationary tab's list of single lights ticked for the spot being calibrated.
+  function _renderPtRole(heads) {
+    const box = document.getElementById('pt-role');
     const off = new Set(((headPoint && headPoint.disco_off) || []).map(String));
-    const hb = document.getElementById('pt-disco-heads');
-    const hk = heads.join() + '|' + [...off].join();
-    if (hb.dataset.k !== hk && !hb.contains(document.activeElement)) {
-      hb.dataset.k = hk;
-      hb.innerHTML = '';
-      heads.forEach((h, i) => {
-        const l = document.createElement('label');
-        l.style.marginRight = '14px';
+    const sl = (headPoint && headPoint.spot_lights) || { cands: [], by_spot: {} };
+    const mine = new Set(sl.by_spot[_ptSpot] || []);
+    const key = [_ptSpot, _ptHead, [...off].join(), sl.cands.map(c => c.addr).join(),
+                 [...mine].join()].join('|');
+    if (box.dataset.k === key || box.contains(document.activeElement)) return;
+    box.dataset.k = key;
+    box.innerHTML = '';
+    const add = (cb, text) => {
+      const l = document.createElement('label');
+      l.style.marginRight = '14px';
+      l.appendChild(cb);
+      l.appendChild(document.createTextNode(' ' + text));
+      box.appendChild(l);
+    };
+    const note = (t) => {
+      const d = document.createElement('div');
+      d.className = 'pt-readout';
+      d.textContent = t;
+      box.appendChild(d);
+    };
+    if (_ptHead === 'stat') {
+      sl.cands.forEach(cd => {
         const c = document.createElement('input');
         c.type = 'checkbox';
-        c.checked = !off.has(String(h));
-        c.onchange = () => _postHeads({ disco_head: { head: h, on: c.checked } });
-        l.appendChild(c);
-        l.appendChild(document.createTextNode(` Head ${i + 1}`));
-        hb.appendChild(l);
+        c.checked = mine.has(cd.addr);
+        c.onchange = () => _postHeads({ spot_light: { spot: _ptSpot, addr: cd.addr, on: c.checked } });
+        add(c, cd.label);
       });
-      if (!heads.length) hb.textContent = 'No swivels.';
-    }
-    const dl = (headPoint && headPoint.disco_lights) || { cands: [], on: [] };
-    const lb = document.getElementById('pt-disco-lights-list');
-    const lk = dl.cands.map(c => c.addr).join() + '|' + dl.on.join();
-    if (lb.dataset.k !== lk && !lb.contains(document.activeElement)) {
-      lb.dataset.k = lk;
-      lb.innerHTML = '';
-      const on = new Set(dl.on);
-      dl.cands.forEach(cd => {
-        const l = document.createElement('label');
-        l.style.marginRight = '14px';
-        const c = document.createElement('input');
-        c.type = 'checkbox';
-        c.checked = on.has(cd.addr);
-        c.onchange = () => _postHeads({ disco_light: { addr: cd.addr, on: c.checked } });
-        l.appendChild(c);
-        l.appendChild(document.createTextNode(' ' + cd.label));
-        lb.appendChild(l);
-      });
-      if (!dl.cands.length) lb.textContent = 'No stationary lights on the map.';
+      if (!sl.cands.length) box.textContent = 'No stationary lights on the map.';
+      else note(_ptSpot === 'disco'
+        ? 'Disco Ball lights stay completely dark until the Disco Ball switch or scene calls them.'
+        : 'These stay ordinary lights in every scene and turn bright white when this scene is called.');
+    } else if (_ptSpot === 'disco' && _ptHead != null) {
+      const h = _ptHead;
+      const c = document.createElement('input');
+      c.type = 'checkbox';
+      c.checked = !off.has(String(h));
+      c.onchange = () => _postHeads({ disco_head: { head: h, on: c.checked } });
+      add(c, 'On the Disco Ball switch');
     }
   }
 
@@ -7250,39 +7255,50 @@
       });
     }
     const heads = _ptHeads();
-    if (_ptHead != null && !heads.includes(_ptHead)) _ptHead = null;
-    if (_ptHead == null && heads.length) {       // heads only known after the first poll
-      _ptHead = heads[0];
+    const statOk = PT_STAT_SPOTS.includes(_ptSpot);
+    if (_ptHead === 'stat' && !statOk) _ptHead = null;     // mics have no stationary tab
+    if (_ptHead != null && _ptHead !== 'stat' && !heads.includes(_ptHead)) _ptHead = null;
+    if (_ptHead == null && (heads.length || statOk)) {     // heads only known after the first poll
+      _ptHead = heads.length ? heads[0] : 'stat';
       if (_ptOpen) setTimeout(_ptSendMode, 0);
     }
     const hb = document.getElementById('pt-heads');
-    const hk = heads.join() + '|' + _ptHead + '|' + (saved[_ptSpot] || []).join();
+    const hk = heads.join() + '|' + _ptHead + '|' + (saved[_ptSpot] || []).join() + '|' + statOk
+               + '|' + JSON.stringify((headPoint && headPoint.head_nums) || {});
     if (hb.dataset.k !== hk) {
       hb.dataset.k = hk;
       hb.innerHTML = '';
       heads.forEach((h, i) => {
         const b = document.createElement('button');
-        b.textContent = `Head ${i + 1}`;
+        b.textContent = `Swivel ${_swivelNum(h)}`;
         b.title = `DMX address ${dmxA(h)}`;
         b.classList.toggle('on', _ptHead === h);
         b.classList.toggle('saved', (saved[_ptSpot] || []).includes(String(h)));
         b.onclick = () => pickPointHead(h);
         hb.appendChild(b);
       });
-      if (!heads.length) hb.textContent = 'No DMX Swivel lights set up (Devices).';
+      if (statOk) {
+        const b = document.createElement('button');
+        b.textContent = 'Stationary';
+        b.title = 'Single lights (bulbs, pars) dedicated to this spot';
+        b.classList.toggle('on', _ptHead === 'stat');
+        b.onclick = () => pickPointHead('stat');
+        hb.appendChild(b);
+      }
+      if (!heads.length && !statOk) hb.textContent = 'No DMX Swivel lights set up (Devices).';
     }
-    _renderDiscoRoles(heads);
-    const live = _ptEdit && _ptHead != null;
+    _renderPtRole(heads);
+    const live = _ptEdit && _ptHead != null && _ptHead !== 'stat';
     document.getElementById('pt-pad').classList.toggle('off', !live);
     document.getElementById('pt-hint').textContent = live
       ? ''
-      : 'No head to aim';
+      : (_ptHead === 'stat' ? 'Tick the stationary lights for this spot' : 'No swivel to aim');
     const ro = document.getElementById('pt-readout');
     if (live) {
       const [p, t] = _ptAngle(_ptSpot, _ptHead);
-      ro.textContent = `Head ${heads.indexOf(_ptHead) + 1}: turn ${Math.round(p)}°, lean ${Math.round(t)}°`;
+      ro.textContent = `Swivel ${_swivelNum(_ptHead)}: turn ${Math.round(p)}°, lean ${Math.round(t)}°`;
     } else {
-      ro.textContent = 'All heads show this spot. Saved spots have a green dot.';
+      ro.textContent = 'All swivels show this spot. Saved spots have a green dot.';
     }
   }
 
@@ -7293,7 +7309,7 @@
     if (!pad) return;
     let drag = null, lastSend = 0, pending = null;
     pad.addEventListener('pointerdown', (e) => {
-      if (!_ptEdit || _ptHead == null) return;
+      if (!_ptEdit || _ptHead == null || _ptHead === 'stat') return;
       e.preventDefault();
       try { pad.setPointerCapture(e.pointerId); } catch (_) {}
       const base = _ptAngle(_ptSpot, _ptHead);
