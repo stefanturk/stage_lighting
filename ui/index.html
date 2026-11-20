@@ -138,7 +138,7 @@
        not in the flow under the sliders: every Admin screen keeps its buttons in one place. */
     .admin-footer {
       position: fixed; bottom: 0; left: 0; right: 0; z-index: 5;
-      display: flex; gap: 8px; justify-content: center;
+      display: flex; flex-wrap: wrap; gap: 8px; justify-content: center;
       padding: 14px 20px; padding-bottom: max(14px, env(safe-area-inset-bottom));
       background: rgba(14, 14, 14, 0.92); border-top: 1px solid #1a1a1a;
     }
@@ -1468,7 +1468,7 @@
       border-radius: 12px;
       padding: 20px;
       width: min(440px, 92vw);
-      max-height: 80vh;
+      max-height: 80%;   /* of the window it sits in; 80vh overflowed once the board is scaled up */
       overflow-y: auto;
     }
     /* The mic/BPM panels are ~3x the stock 440px. At 440 the 30 channel meters had to stack
@@ -1768,6 +1768,12 @@
                            font-variant-numeric: tabular-nums; }
     .health-tile .t-sub { font-size: 11px; color: #888; margin-top: 3px; white-space: nowrap;
                           overflow: hidden; text-overflow: ellipsis; }
+    /* Six tiles on the iPad cut "No input" and "unplugged" off at 22px (2026-11-19). The value
+       now scales with the row's width (22px at most), and the line under it may take two lines. */
+    .health-tiles { container-type: inline-size; }
+    .health-tile .t-main { font-size: clamp(14px, 1.95cqi, 22px); }
+    .health-tile .t-sub { white-space: normal; }
+    .health-tile { padding-left: 9px; padding-right: 9px; }
     .health-dot { flex: 0 0 auto; width: 11px; height: 11px; border-radius: 50%; background: #444; }
     .health-dot.ok { background: #44e07a; }
     .health-dot.warn { background: #e8a33d; }
@@ -2426,6 +2432,27 @@
       .sb-pair.col .mini-stage { display: none; }
     }
 
+    /* On a computer the board is drawn at its iPad size and scaled to fill the window (fitBoard
+       at the end of the script), centred whichever way has room left over. The iPad never gets
+       .fit, so its layout is unchanged. */
+    body.fit { justify-content: center; }
+
+    /* Devices as a full window like Favorites and Health (2026-11-19): Done sits in the pinned
+       bar instead of at the end of the list, which ran off the bottom of the iPad. The list no
+       longer scrolls on its own; the page does. */
+    .device-filter-inner.devices-panel.page-inner { max-width: 760px; }
+    .page-inner #device-filter-list { max-height: none; overflow: visible; }
+
+    /* Pointing: the pad takes the height that is left above the button bar (340px at most)
+       instead of a fixed 340px that ran under the bar on the iPad. */
+    #pointing-modal #pt-lights-ui:not(.hidden) { flex: 1 1 auto; min-height: 0; display: flex;
+                                                 flex-direction: column; }
+    #pt-lights-ui > * { flex-shrink: 0; }
+    #pt-lights-ui > .pt-aim { flex: 1 1 auto; min-height: 180px; align-items: flex-start;
+                              flex-wrap: nowrap; }
+    #pt-pad { width: auto; height: min(340px, 100%); max-width: 80vw; }
+    .pt-side { flex: 1; min-width: 0; }
+
     /* Maximum legibility: force ALL text bright white with a black outline so it
        reads on any surface (bright stage, light wall, sunlight). Overrides the
        per-element colours on purpose. */
@@ -2830,8 +2857,8 @@
   </div>
 
   <!-- Device filter modal -->
-  <div id="device-filter-modal" class="device-filter-modal hidden">
-    <div class="device-filter-inner devices-panel">
+  <div id="device-filter-modal" class="device-filter-modal page-modal hidden">
+    <div class="device-filter-inner devices-panel page-inner">
       <h3>Device Filter</h3>
       <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Strip segment counts are auto-detected. Run a scan first to see devices.</p>
       <!-- Wired DMX lights: one row per type, styled like the Govee types below (2026-10-12).
@@ -2961,7 +2988,7 @@
       </div>
       <div id="dmx-scorp-hint" class="device-dmx-hint hidden"></div>
       <div id="device-filter-list"></div>
-      <div class="device-filter-actions">
+      <div class="device-filter-actions page-actions">
         <!-- One button (2026-10-25: "Cancel and Save seems to do the same thing"): every box
              here applies the moment it changes, so there is nothing left to save or undo. -->
         <button class="device-filter-cancel" onclick="closeDeviceFilter()" style="flex: 1;">Done</button>
@@ -3180,7 +3207,6 @@
       <div class="pt-row" id="pt-heads"></div>
       <!-- What belongs to the picked tab: a swivel's Disco Ball tick (Disco Ball spot only), or the
            Stationary tab's tick list of single lights dedicated to this spot (2026-11-19). -->
-      <div id="pt-role"></div>
       <div class="pt-aim">
         <div class="pt-pad off" id="pt-pad"><div class="pt-hint" id="pt-hint"></div>
           <!-- Arrows: a tap (no drag) nudges PT_STEP degrees that way (2026-10-16) -->
@@ -3189,7 +3215,10 @@
           <div class="pt-arrow" style="top:6px;left:50%;transform:translateX(-50%)">&#9650;</div>
           <div class="pt-arrow" style="bottom:6px;left:50%;transform:translateX(-50%)">&#9660;</div>
         </div>
-        <div>
+        <!-- The role ticks sit beside the pad, not above it (2026-11-19), so the pad fits above
+             the button bar on the iPad instead of being cut in half. -->
+        <div class="pt-side">
+          <div id="pt-role"></div>
           <div class="pt-readout" id="pt-readout"></div>
         </div>
       </div>
@@ -8109,7 +8138,7 @@
     const centerSet = centerZonePositions(n);   // outline the Center-scene zone in the preview too
     const maxRowCount = Math.max(...rows.map(r => r.count));
     // Shrink the dots so wide grids still fit the panel instead of overflowing.
-    const avail = Math.min(window.innerWidth * 0.94, 860) - 56;
+    const avail = Math.min(document.body.clientWidth * 0.94, 860) - 56;   // board pixels, also when scaled
     const gap = maxRowCount > 12 ? 4 : 8;
     const dotSize = Math.max(12, Math.min(36, Math.floor(avail / maxRowCount) - gap));
     // 2-row stages right-align the shorter (back) row so it reads as set back from the front row;
@@ -9265,6 +9294,30 @@
   window.addEventListener('orientationchange', () => holdLandscape());
   if (screen.orientation) screen.orientation.addEventListener('change', () => holdLandscape());
   holdLandscape();
+
+  // ── Fill the window on a computer ────────────────────────────────────
+  // The board is laid out for the iPad (838 x 580). In the Mac app's window it used to sit small
+  // in the top-left, and a half-screen window cut off TAP and the right-hand buttons with no way
+  // to scroll to them (2026-11-19). On a mouse screen the whole page is now scaled to the window,
+  // up or down, the same way holdLandscape turns it on the iPad: body is sized in board pixels
+  // and transformed, so the fixed windows (Map, Health, ...) scale with it and taps still land
+  // where they are drawn. Touch screens are left exactly as they were.
+  const BOARD_W = 838, BOARD_H = 580;
+  function fitBoard() {
+    if (matchMedia('(pointer: coarse)').matches) return;
+    const z = Math.min(window.innerWidth / BOARD_W, window.innerHeight / BOARD_H);
+    const b = document.body.style;
+    document.body.classList.add('fit');
+    b.right = 'auto'; b.bottom = 'auto';
+    b.width = (window.innerWidth / z) + 'px'; b.height = (window.innerHeight / z) + 'px';
+    b.transformOrigin = '0 0';
+    b.transform = `scale(${z})`;
+    // A tall, thin window has height to spare: move the whole board down to the middle rather
+    // than centring each column on its own, which would put them out of line.
+    b.paddingTop = (12 + Math.max(0, (window.innerHeight / z - BOARD_H) / 2)) + 'px';
+  }
+  window.addEventListener('resize', fitBoard);
+  fitBoard();
 </script>
 </body>
 </html>
