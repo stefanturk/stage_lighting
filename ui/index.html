@@ -7029,6 +7029,15 @@
                     ['mic3', 'Mic 3'], ['mic4', 'Mic 4']];
   const PT_PAD_PAN = 120, PT_PAD_TILT = 90;      // degrees across the whole pad
   const PT_STEP = 10;                            // an arrow tap: a medium nudge, degrees
+  // The ONE place a finger direction becomes a head angle (2026-11-19). A drag and an arrow tap
+  // both come through here, so they can never disagree, and left/right and up/down are separate
+  // signs: flip one without touching the other. fx / fy = how far the finger moved, as a fraction
+  // of the pad (right and DOWN are positive). Verified on the rig: finger right -> head pan
+  // value goes down; finger UP -> tilt value goes DOWN (it went up until 2026-11-19).
+  const PT_PAN_SIGN = -1, PT_TILT_SIGN = +1;
+  function _ptAim(base, fx, fy) {
+    return [base[0] + PT_PAN_SIGN * fx * PT_PAD_PAN, base[1] + PT_TILT_SIGN * fy * PT_PAD_TILT];
+  }
   const _postHeads = (body) => fetch('/heads', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }).then(r => r.json()).then(j => { if (j && j.point) { headPoint = j.point; if (_ptOpen) _renderPointing(); } })
@@ -7329,10 +7338,8 @@
       if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
       drag.moved = true;
       const r = pad.getBoundingClientRect();
-      // drag right = pan down (left/right were swapped on the rig, 2026-10-14)
-      const pan = drag.base[0] - (e.clientX - drag.x) / r.width * PT_PAD_PAN;
-      // up/down reversed on the rig (user, 2026-10-14); left/right stays as above
-      const tilt = drag.base[1] - (e.clientY - drag.y) / r.height * PT_PAD_TILT;
+      const [pan, tilt] = _ptAim(drag.base, (e.clientX - drag.x) / r.width,
+                                 (e.clientY - drag.y) / r.height);
       _ptSet(drag.head, pan, tilt, false);
       const now = Date.now();
       if (now - lastSend >= 50) { lastSend = now; _ptFlush(drag.head); }
@@ -7345,9 +7352,10 @@
         // a tap: an arrow nudges the same way a drag toward it would; elsewhere, nothing
         const k = e && e.type === 'pointerup' ? arrowAt(e.clientX, e.clientY) : null;
         if (!k) { _ptUndo.pop(); drag = null; return; }
-        const [p, t] = drag.base;
-        const step = { l: [PT_STEP, 0], r: [-PT_STEP, 0], u: [0, PT_STEP], d: [0, -PT_STEP] }[k];
-        _ptSet(drag.head, p + step[0], t + step[1], false);
+        // an arrow = the same as dragging the finger that way by PT_STEP degrees' worth
+        const f = { l: [-1, 0], r: [1, 0], u: [0, -1], d: [0, 1] }[k];
+        const [p, t] = _ptAim(drag.base, f[0] * PT_STEP / PT_PAD_PAN, f[1] * PT_STEP / PT_PAD_TILT);
+        _ptSet(drag.head, p, t, false);
       }
       _ptFlush(drag.head);
       drag = null;
