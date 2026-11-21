@@ -25,6 +25,7 @@ job with its own retune.
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -402,6 +403,54 @@ def _parse_mic_slots(cfg):
 
 
 VIDEO_TAP_PORT = 9410
+VIDEO_TAP_MULTITRACK_PORT = 9411     # its own port: video_streamer's stereo relay owns 9410 and must not see 25 KB packets
+VST2_HEADER = struct.Struct("<4sIIBBBB")     # magic, seq, rate, channels, bits, source, first_channel = 16 bytes
+UDP_MAX_PAYLOAD = 65507
+MAC_UDP_MAX = 9216                   # macOS refuses bigger datagrams (sysctl net.inet.udp.maxdgram): there a block goes as more packets
+
+
+def pack_s24(np, block):
+    """float32 block (frames x channels) -> interleaved 24-bit little-endian bytes, clipped at +/-1.0 (full scale +/-8388607).
+
+    Frame by frame, channel by channel within a frame -- the same order a WAV file stores. Each sample is rounded to an int32,
+    viewed as its four little-endian bytes and the top byte dropped."""
+    x = np.rint(np.clip(block, -1.0, 1.0) * 8388607.0).astype("<i4")
+    frames, nch = x.shape
+    return np.ascontiguousarray(x).view(np.uint8).reshape(frames, nch, 4)[:, :, :3].tobytes()
+
+
+def channel_runs(channels):
+    """[1, 2, 11, 12, ..., 32] -> [(1, 2), (11, 22)]: (first channel, count) runs, sorted, deduplicated, 1..255 only, junk ignored.
+    A VST2 packet carries one run, so a list with holes costs one packet per run."""
+    good = set()
+    for c in channels or []:
+        try:
+            c = int(c)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= c <= 255:
+            good.add(c)
+    runs = []
+    for c in sorted(good):
+        if runs and runs[-1][0] + runs[-1][1] == c:
+            runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+        else:
+            runs.append((c, 1))
+    return runs
+
+
+def parse_multitrack(cfg):
+    """settings.json ui24.video_tap_multitrack: the desk channels (1-based) to send as 24-bit multitrack. Missing or nonsense = off."""
+    raw = cfg.get("video_tap_multitrack") or []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out = []
+    for c in raw:
+        try:
+            out.append(int(c))
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 class VideoTap(object):
@@ -409,7 +458,13 @@ class VideoTap(object):
     it comes, one UDP packet per block to 127.0.0.1:VIDEO_TAP_PORT (2026-11-19). Fire and forget: a non-blocking socket, every error
     swallowed and counted, so nobody listening (or a full socket) can never slow or stop the lights.
 
-    Packet: b"VST1", seq (u32), rate (u32), channels (u8), source (u8: 1 desk, 2 aux), then little-endian int16 samples."""
+    Packet: b"VST1", seq (u32), rate (u32), channels (u8), source (u8: 1 desk, 2 aux), then little-endian int16 samples.
+
+    Multitrack (2026-11-21, off unless ui24.video_tap_multitrack names channels): send_multitrack() sends those desk channels as
+    24-bit to 127.0.0.1:VIDEO_TAP_MULTITRACK_PORT for video_streamer's per-channel WAV recorder. Packet: b"VST2", seq (u32, one per
+    block, shared by every packet of that block), rate (u32), channels (u8), bits (u8, 24), source (u8), first_channel (u8, 1-based),
+    then interleaved 24-bit little-endian samples of channels first_channel .. first_channel+channels-1. One packet per contiguous
+    run of channels, split by channel range when a run would not fit one datagram."""
 
     DESK, AUX = 1, 2
 
@@ -420,6 +475,25 @@ class VideoTap(object):
         self.sent = 0
         self.dropped = 0
         self._sock = None
+        # The multitrack (VST2) side: off until settings.json names channels. Its own counter, socket and port so the stereo
+        # stream above is byte-for-byte what it always was.
+        self.mt_addr = ("127.0.0.1", VIDEO_TAP_MULTITRACK_PORT)
+        self.mt_max = MAC_UDP_MAX if sys.platform == "darwin" else UDP_MAX_PAYLOAD
+        self.mt_seq = 0
+        self.mt_sent = 0
+        self.mt_dropped = 0
+        self._mt_sock = None
+        self._mt_list = None
+        self._mt_runs = []
+
+    @property
+    def multitrack(self):
+        return list(self._mt_list or [])
+
+    @multitrack.setter
+    def multitrack(self, channels):
+        self._mt_list = list(channels or [])
+        self._mt_runs = channel_runs(self._mt_list)
 
     def _send(self, pcm, rate, nch, source):
         try:
@@ -443,6 +517,44 @@ class VideoTap(object):
             idx = idx * 2
         pcm = (np.clip(data[:, idx], -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
         self._send(pcm, CAPTURE_RATE, 2, self.DESK)
+
+    def send_multitrack(self, np, data):
+        """One desk block (float32, frames x channels, as read) -> the configured channels as 24-bit VST2 packets, one per contiguous
+        run of channels, all carrying this block's number. A run too big for one UDP packet is split by channel range; a block so long
+        that a single channel will not fit is skipped and counted. Never raises, never blocks; off (no runs) costs one test."""
+        if not self._mt_runs:
+            return
+        try:
+            frames, width = data.shape
+            per = (self.mt_max - VST2_HEADER.size) // (3 * frames) if frames else 0
+            if per < 1:
+                self.mt_dropped += 1
+                return
+            for first, count in self._mt_runs:
+                count = min(count, width - first + 1)
+                if count < 1:
+                    continue
+                parts = -(-count // per)
+                base, extra = divmod(count, parts)          # near-equal pieces: 22 at 7 per packet is 6,6,5,5, not 7,7,7,1
+                start = first
+                for k in range(parts):
+                    n = base + (1 if k < extra else 0)
+                    pcm = pack_s24(np, data[:, start - 1:start - 1 + n])
+                    self._mt_send(VST2_HEADER.pack(b"VST2", self.mt_seq & 0xFFFFFFFF, CAPTURE_RATE, n, 24, self.DESK, start) + pcm)
+                    start += n
+        except Exception:
+            self.mt_dropped += 1
+        self.mt_seq += 1
+
+    def _mt_send(self, pkt):
+        try:
+            if self._mt_sock is None:
+                self._mt_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self._mt_sock.setblocking(False)
+            self._mt_sock.sendto(pkt, self.mt_addr)
+            self.mt_sent += 1
+        except Exception:
+            self.mt_dropped += 1
 
     def send_mono(self, raw, rate):
         """One aux dongle chunk: mono S16_LE at the rate the dongle granted."""
@@ -478,6 +590,8 @@ class Ui24Source:
             TAP.channels = [int(c) for c in cfg.get("video_tap_channels", [7, 8]) if int(c) >= 1]
         except (TypeError, ValueError):
             TAP.channels = [7, 8]
+        # settings.json ui24.video_tap_multitrack: desk channels sent as 24-bit multitrack for recording (VST2, port 9411; [] = off)
+        TAP.multitrack = parse_multitrack(cfg)
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
         self._gates = [_MicGate() for _ in range(MIC_SLOTS)]
@@ -672,6 +786,10 @@ class Ui24Source:
                 continue
             try:
                 TAP.send_desk(np, data)     # the show's sound for video_streamer: never raises, never blocks
+            except Exception:
+                pass
+            try:
+                TAP.send_multitrack(np, data)    # every input for the multitrack recording: off unless configured, never raises
             except Exception:
                 pass
             try:
