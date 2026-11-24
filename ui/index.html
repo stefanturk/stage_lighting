@@ -2047,6 +2047,7 @@
     }
     .input-cell-head { display: flex; justify-content: space-between; align-items: baseline; }
     .input-cell-ch { font-size: 11px; font-weight: 600; color: #888; }
+    .input-cell-name { display: block; font-size: 9px; color: #777; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .input-cell-bar { position: relative; width: 100%; height: 4px; border-radius: 2px; background: #242424; }
     .input-cell-bar i { display: block; height: 100%; width: 0%; background: #4a4a4a; transition: width 80ms linear;
                         border-radius: 2px; }
@@ -5617,7 +5618,7 @@
         // Named by the DESK channel, not by an invented index -- that is the number written on
         // the mixer, and the one to re-patch against. A row only exists for a slot with lights
         // on it now, so there is no longer an "unassigned" state to draw here.
-        label.textContent = `Ch ${slot.channel}`;
+        label.textContent = `Ch ${deskLabel(slot.channel)}`;
         label.title = `lights ${(slot.lights || []).join(', ')}`;
       }
       // Each slot's tick is ITS OWN threshold. A shared one would put the tick in a place that
@@ -6847,6 +6848,13 @@
 
   // What each channel is currently doing, by desk channel number. Built from the same /state
   // fields the rest of the page uses, so it cannot drift from what is actually configured.
+  // What is written on the mixer for each desk channel (1-based). Shown next to the number everywhere a channel is named.
+  const DESK_NAMES = ['Main Left','Main Right','Mon1','Mon2','Mon3','Mon4','Mon5','Mon6','Mon7','Mon8',
+    'Guit1','Guit2','Guit3','Guit4','Bass','Trump','Sax','Keys','Keys','Tom F',
+    'Vox F','Vox L','Vox R','Vox B','Kick','Snare','OH L','OH R','Tom L','Tom R','Aux L','Aux R'];
+  function deskName(ch) { return DESK_NAMES[ch - 1] || ''; }
+  function deskLabel(ch) { const n = deskName(ch); return n ? `${ch} ${n}` : `${ch}`; }
+
   function _inputRoles() {
     const roles = {};
     const put = (ch, name) => {
@@ -6890,7 +6898,7 @@
       const tap = tappable ? ` onclick="selectInputChannel(${ch})" title="Tap to give this channel a mic light"` : '';
       html += `<div class="input-cell${roles[ch] ? ' assigned' : ''}${sel}${tappable ? '' : ' inert'}"`
            +  ` id="${prefix}-cell-${ch}"${tap}>`
-           +  `<div class="input-cell-head"><span class="input-cell-ch">${ch}</span></div>`
+           +  `<div class="input-cell-head"><span class="input-cell-ch">${ch}</span><span class="input-cell-name">${deskName(ch)}</span></div>`
            +  `<div class="input-cell-bar"><i id="${prefix}-bar-${ch}"></i>`
            +  `<u id="${prefix}-tick-${ch}" hidden></u></div>`
            +  `<div class="input-cell-role">${roles[ch] || ''}</div></div>`;
@@ -7269,7 +7277,7 @@
 
   function _micSpotLabel(i) {
     const sl = micSlots[i];
-    return sl && sl.channel != null ? `Mic ${i + 1} · Ch ${sl.channel}` : `Mic ${i + 1}`;
+    return sl && sl.channel != null ? `Mic ${i + 1} · Ch ${deskLabel(sl.channel)}` : `Mic ${i + 1}`;
   }
   function _renderPointing() {
     document.getElementById('pt-mode-lights').classList.toggle('on', _ptMode === 'lights');
@@ -7449,7 +7457,7 @@
     const slot = _micSlotForChannel(_micSel);
     if (slot < 0 || _micSlotFree(micSlots[slot])) { _micNote('pick lights for this channel first'); return; }
     _micSwapFrom = _micSel;
-    _micNote(`now tap the channel Ch ${_micSel}'s singer moved to`);
+    _micNote(`now tap the channel Ch ${deskLabel(_micSel)}'s singer moved to`);
   }
   function _doMicSwap(a, b) {
     const ia = _micSlotForChannel(a);
@@ -7596,7 +7604,7 @@
     if (_micSel === null) { box.hidden = true; return; }
     box.hidden = false;
     let slot = _micSlotForChannel(_micSel);
-    document.getElementById('mic-detail-ch').textContent = `Channel ${_micSel}`;
+    document.getElementById('mic-detail-ch').textContent = `Channel ${deskLabel(_micSel)}`;
     // "mic N" is a claim that this channel owns a slot, so it is only said while the slot is
     // actually driving lights. Unpick them all and it reverts to the invitation, because that
     // is now literally true again -- the slot is back in the pool.
@@ -7902,7 +7910,7 @@
       const sel = document.getElementById(id);
       const want = String(beatChannels[idx] ?? '');
       let html = '<option value="">—</option>';
-      for (let ch = 1; ch <= n; ch++) html += `<option value="${ch}">${ch}</option>`;
+      for (let ch = 1; ch <= n; ch++) html += `<option value="${ch}">${deskLabel(ch)}</option>`;
       sel.innerHTML = html;
       sel.value = want;
     }
