@@ -70,6 +70,15 @@ DIAG_DEFAULT_ENTRIES = 200  # default cap on entries serialized per call, same r
 
 def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
     ui_file = Path(__file__).parent / "ui" / "index.html"
+
+    def _page_icon_png():
+        """The page's own home-screen icon (the base64 PNG in its apple-touch-icon link), as bytes; None if it is not there."""
+        import base64, re as _re
+        try:
+            m = _re.search(r'rel="apple-touch-icon"\s+href="data:image/png;base64,([A-Za-z0-9+/=]+)"', ui_file.read_text())
+            return base64.b64decode(m.group(1)) if m else None
+        except Exception:
+            return None
     # "every" is the live rebuild interval, re-derived from each rebuild's own cost so a bigger
     # rig automatically polls itself less rather than starving the lights — see STATE_CACHE_DUTY.
     _state_cache = {"t": 0.0, "body": None, "every": STATE_CACHE_S}
@@ -114,6 +123,19 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             _PACE["http_reqs"] += 1   # counted, not recorded — /state alone is ~30Hz
             if self.path == "/":
                 self._file(ui_file, "text/html")
+            elif self.path.split("?")[0] in ("/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
+                # Safari asks the host for these by name and ignores icons inlined in the page. Without
+                # them host.local showed whatever the router's own site had given Safari for that name.
+                body = _page_icon_png()
+                if body is None:
+                    self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", len(body))
+                    self.send_header("Cache-Control", "max-age=86400")
+                    self.end_headers()
+                    self.wfile.write(body)
             elif self.path == "/devices":
                 # `net` is which wifi the light is reachable over ('local' = the rig's own AP,
                 # 'bridged' = the network the router joined as a client). The Devices panel shows
