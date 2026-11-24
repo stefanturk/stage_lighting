@@ -413,7 +413,7 @@ class VideoTap(object):
 
     DESK, AUX = 1, 2
 
-    def __init__(self, port=VIDEO_TAP_PORT, channels=(1, 2)):
+    def __init__(self, port=VIDEO_TAP_PORT, channels=(7, 8)):
         self.addr = ("127.0.0.1", int(port))
         self.channels = [int(c) for c in (channels or []) if int(c) >= 1]
         self.seq = 0
@@ -475,9 +475,9 @@ class Ui24Source:
         self.input_gain = 10.0 ** (gain_db / 20.0)
         # settings.json ui24.video_tap_channels: which desk channels are the show's sound for the video (1-based; [] = off)
         try:
-            TAP.channels = [int(c) for c in cfg.get("video_tap_channels", [1, 2]) if int(c) >= 1]
+            TAP.channels = [int(c) for c in cfg.get("video_tap_channels", [7, 8]) if int(c) >= 1]
         except (TypeError, ValueError):
-            TAP.channels = [1, 2]
+            TAP.channels = [7, 8]
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
         self._gates = [_MicGate() for _ in range(MIC_SLOTS)]
