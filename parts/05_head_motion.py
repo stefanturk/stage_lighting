@@ -734,7 +734,14 @@ class HeadMotion:
         return 1.0 if on else 0.0
 
     # ── Pointing ──────────────────────────────────────────────────────────────────────
-    SPOTS = ("audience", "background", "stage", "mic1", "mic2", "mic3", "mic4", "disco")
+    # Left limit / Right limit (2026-11-24, "Calibrate swivels max left and right too, so it
+    # doesnt point at the wall if its up against one"): two more Pointing targets, saved like the
+    # spots, but only their pan is used -- the edges of the pan a scene's move may use on that head
+    # (see _limits_of / _squeeze). A finger LEFT on the pad raises pan (PT_PAN_SIGN -1), so the
+    # left limit is the top of the range.
+    LIMIT_SPOTS = ("limit_l", "limit_r")
+    LIMIT_MIN_W = 10.0          # a squeeze target narrower than this: use the whole limited range
+    SPOTS = ("audience", "background", "stage", "mic1", "mic2", "mic3", "mic4", "disco") + LIMIT_SPOTS
     SPOT_SCENES = ("audience", "background", "stage")     # sway round their saved spot
     POINT_ALIVE_S = 10.0        # the Pointing page went quiet this long: heads back to the scene
     POINT_DIM = 0.3             # the heads not being aimed: dim white (over DmxOutput.BEAM_CUT)
@@ -750,9 +757,40 @@ class HeadMotion:
             return float(v[0]), float(v[1])
         return self._spot_default(name, side)
 
+    def _limits_of(self, start):
+        """(lo, hi) pan degrees, real frame, that scene moves may use on head `start`, or None
+        when it has no limit. One side unset: that side is the travel end."""
+        lt = (self.spots.get("limit_l") or {}).get(str(start))
+        rt = (self.spots.get("limit_r") or {}).get(str(start))
+        if not lt and not rt:
+            return None
+        hi = float(lt[0]) if lt else self.MAX_PAN_DEG
+        lo = float(rt[0]) if rt else -self.MAX_PAN_DEG
+        return (lo, hi) if lo <= hi else (hi, lo)       # set the wrong way round: swapped
+
+    @classmethod
+    def _squeeze(cls, a, b, lo, hi):
+        """pan -> pan: a scene sweeping [a, b] fitted inside the limits [lo, hi]. Inside already:
+        unchanged. Otherwise scaled (same timing, smaller swing) onto the part of [a, b] that is
+        inside, so it still reaches the limit it crossed; a scene mostly outside uses the whole
+        [lo, hi]. Always clamped to [lo, hi] at the end."""
+        def clamp(p):
+            return max(lo, min(hi, p))
+        if a >= lo and b <= hi:
+            return lambda p: p
+        t0, t1 = max(a, lo), min(b, hi)
+        if t1 - t0 < cls.LIMIT_MIN_W:
+            t0, t1 = lo, hi
+        if b - a < 1e-6:
+            return clamp
+        k = (t1 - t0) / (b - a)
+        return lambda p: clamp(t0 + (p - a) * k)
+
     def _spot_default(self, name, side):
         if name == "disco":
             return self._aim, 0.0
+        if name in self.LIMIT_SPOTS:    # unset: a quarter turn off the audience, half leaned
+            return self._aim + (90.0 if name == "limit_l" else -90.0), 45.0
         spec = self.HEAD_MOVES.get(name if name in ("audience", "background", "stage")
                                    else "audience")
         sign = side if spec.get("team") == "mirror" else 1
