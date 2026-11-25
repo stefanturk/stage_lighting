@@ -419,15 +419,18 @@
     #pt-lasers-ui.hidden, #pt-lights-ui.hidden { display: none; }
     .pt-hint { color: #888; font-size: 13px; margin-top: 8px; }
     /* Reset all / Rooms sheet */
-    .pt-sheet { position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 210;
+    .pt-sheet { position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 230;
                 display: flex; align-items: center; justify-content: center; padding: 16px; }
     .pt-sheet.hidden { display: none; }
-    .pt-card { background: #0b0b0b; border: 1px solid #333; border-radius: 14px; padding: 16px;
-               width: min(460px, 100%); max-height: 90vh; overflow-y: auto; }
+    .pt-card { background: #0b0b0b; border: 1px solid #555; border-radius: 14px;
+               width: min(420px, 100%); }
+    .pt-card-body { padding: 18px; }
     .pt-card h4 { margin: 0 0 8px; }
     .pt-card input[type=text] { flex: 1 1 140px; min-height: 44px; background: #111; color: #fff;
                                 border: 1px solid #2a2a2a; border-radius: 8px; padding: 0 10px; }
-    .pt-ask { font-size: 15px; line-height: 1.4; margin: 6px 0 12px; }
+    .pt-ask { font-size: 16px; line-height: 1.4; margin: 6px 0 12px; }
+    #pr-msg { background: #162416; border: 1px solid #3a5a3a; border-radius: 8px; padding: 10px 12px; }
+    #pt-sheet .pt-row button, #pt-sheet select { min-height: 52px; font-size: 15px; }
     .pt-room-row { display: flex; gap: 8px; margin: 6px 0; align-items: center; }
     .pt-room-row .grow { flex: 1; text-align: left; }
     .pt-room-row button, .pt-card .pt-row button { min-height: 44px; background: #111; color: #ddd;
@@ -2865,6 +2868,8 @@
               title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
       <button class="map-btn" id="pointing-btn" onclick="openPointing()"
               title="Aim the DMX Swivel lights at real places: audience, stage, each singer, the disco ball">Pointing</button>
+      <button class="map-btn" id="saving-btn" onclick="openRoomSheet('rooms')"
+              title="Save the Pointing, laser and audio setup as a named room, and load it later">Saving</button>
     </div>
 
     <button class="admin-cancel" onclick="closeAdmin()">Cancel</button>
@@ -3245,7 +3250,6 @@
       <div class="device-filter-actions page-actions">
         <button class="audio-tab" onclick="pointUndo()">Undo</button>
         <button class="audio-tab" onclick="openRoomSheet('reset')">Reset all</button>
-        <button class="audio-tab" onclick="openRoomSheet('rooms')">Rooms</button>
         <button class="device-filter-cancel" onclick="closePointing()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closePointing)">Exit</button>
       </div>
@@ -3255,37 +3259,48 @@
 
   <!-- Pointing > Reset all / Rooms (2026-11-24): the same three ticks for both. Everything that
        changes asks "are you sure" first, in plain words. -->
-  <div id="pt-sheet" class="pt-sheet hidden" onclick="if (event.target === this) closeRoomSheet()">
-    <div class="pt-card">
-      <div id="pr-main">
-        <h4 id="pr-title"></h4>
-        <div class="pt-label">Include</div>
-        <div class="pt-row" id="pr-parts"></div>
-        <div id="pr-reset-box">
-          <div class="pt-readout" id="pr-reset-note"></div>
-          <div class="pt-row"><button class="danger" onclick="roomResetAsk()">Reset all&hellip;</button></div>
+  <!-- Saving (2026-11-24): a full page like Favorites and Audio. Picking things changes nothing;
+       only Save, Load, Delete and Reset all open the small Yes / No window. -->
+  <div id="pt-sheet" class="device-filter-modal page-modal hidden">
+    <div class="device-filter-inner wide-panel page-inner">
+      <h3 id="pr-title">Saving</h3>
+      <p class="device-filter-hint" id="pr-hint">Save how the lights, lasers and audio channels are set up as a named room, and bring it back later (a new venue, a new show). Rooms are shared by every iPad and Mac.</p>
+      <div class="pt-ask hidden" id="pr-msg"></div>
+      <div class="pt-label">What to include</div>
+      <div class="pt-row" id="pr-parts"></div>
+      <div class="pt-readout" id="pr-parts-note"></div>
+      <div id="pr-rooms-box">
+        <div class="pt-label">Load a saved room</div>
+        <div class="pt-row">
+          <select id="pr-pick"></select>
+          <button id="pr-load" onclick="roomLoad()">Load</button>
+          <button id="pr-del" class="danger" onclick="roomDelete()">Delete</button>
         </div>
-        <div id="pr-rooms-box">
-          <div class="pt-label">Rooms</div>
-          <div class="pt-row">
-            <select id="pr-pick"></select>
-            <button id="pr-load" onclick="roomLoadAsk()">Load&hellip;</button>
-            <button id="pr-del" class="danger" onclick="roomDeleteAsk()">Delete&hellip;</button>
-          </div>
-          <div class="pt-readout" id="pr-pick-note"></div>
-          <div class="pt-label">Save what you have now as</div>
-          <div class="pt-row">
-            <input type="text" id="pr-name" maxlength="40" placeholder="Room name" autocomplete="off">
-            <button onclick="roomSaveAsk()">Save&hellip;</button>
-          </div>
+        <div class="pt-label">Save what you have now</div>
+        <div class="pt-row">
+          <input type="text" id="pr-name" maxlength="40" placeholder="Name this room" autocomplete="off">
+          <button id="pr-save" onclick="roomSave()">Save</button>
         </div>
-        <div class="pt-row"><button onclick="closeRoomSheet()">Cancel</button></div>
       </div>
-      <div id="pr-ask" class="hidden">
-        <div class="pt-ask" id="pr-ask-text"></div>
+      <div id="pr-reset-box">
+        <div class="pt-label">Start fresh</div>
+        <div class="pt-readout" id="pr-reset-note"></div>
+        <div class="pt-row"><button class="danger" onclick="roomReset()">Reset all</button></div>
+      </div>
+      <div class="device-filter-actions page-actions">
+        <button class="audio-tab" id="pr-undo" onclick="roomUndo()">Undo</button>
+        <button class="device-filter-cancel" onclick="closeRoomSheet()">Cancel</button>
+        <button class="device-filter-cancel" onclick="exitAdmin(closeRoomSheet)">Exit</button>
+      </div>
+    </div>
+  </div>
+  <div id="pr-confirm" class="pt-sheet hidden">
+    <div class="pt-card">
+      <div class="pt-card-body">
+        <div class="pt-ask" id="pr-confirm-text"></div>
         <div class="pt-row">
           <button class="danger" id="pr-yes">Yes</button>
-          <button onclick="roomAskNo()">No</button>
+          <button id="pr-no" onclick="_prConfirmClose()">No</button>
         </div>
       </div>
     </div>
@@ -7541,7 +7556,7 @@
     lasers: 'laser highest / straight / lowest',
     audio: 'mic channels and kick / snare channels',
   };
-  let _prParts = { lights: true, lasers: true, audio: true }, _prMode = 'rooms', _prYes = null;
+  let _prParts = { lights: true, lasers: true, audio: true }, _prMode = 'rooms';
   const _prChosen = () => PR_PARTS.map(([k]) => k).filter(k => _prParts[k]);
   const _prSay = (list) => {
     const n = list.map(k => PR_PARTS.find(p => p[0] === k)[1]);
@@ -7553,13 +7568,30 @@
     // the costly one. A room starts with everything ticked.
     _prParts = { lights: true, lasers: true, audio: mode === 'rooms' };
     document.getElementById('pr-name').value = '';
-    roomAskNo();
+    _prMsg('');
+    _prConfirmClose();
     document.getElementById('pt-sheet').classList.remove('hidden');
     _renderRoomSheet();
   }
-  function closeRoomSheet() { document.getElementById('pt-sheet').classList.add('hidden'); }
+  function closeRoomSheet() { _prConfirmClose(); document.getElementById('pt-sheet').classList.add('hidden'); }
+  function _prMsg(t) {
+    const m = document.getElementById('pr-msg');
+    m.textContent = t;
+    m.classList.toggle('hidden', !t);
+  }
+  // The small Yes / No window: only for Save, Load, Delete and Reset all.
+  function _prConfirm(text, yesLabel, fn) {
+    document.getElementById('pr-confirm-text').textContent = text;
+    const y = document.getElementById('pr-yes');
+    y.textContent = yesLabel;
+    y.onclick = () => { _prConfirmClose(); fn(); };
+    document.getElementById('pr-confirm').classList.remove('hidden');
+  }
+  function _prConfirmClose() { document.getElementById('pr-confirm').classList.add('hidden'); }
   function _renderRoomSheet() {
-    document.getElementById('pr-title').textContent = _prMode === 'reset' ? 'Reset all' : 'Rooms';
+    document.getElementById('pr-title').textContent = _prMode === 'reset' ? 'Reset all' : 'Saving';
+    document.getElementById('pr-hint').classList.toggle('hidden', _prMode === 'reset');
+    document.getElementById('pr-parts-note').textContent = _prChosen().map(k => PR_WHAT[k][0].toUpperCase() + PR_WHAT[k].slice(1)).join('. ') + '.';
     const box = document.getElementById('pr-parts');
     box.innerHTML = '';
     PR_PARTS.forEach(([k, label]) => {
@@ -7574,6 +7606,7 @@
     document.getElementById('pr-rooms-box').classList.toggle('hidden', _prMode !== 'rooms');
     document.getElementById('pr-reset-note').textContent = 'Clears ' + _prChosen().map(k => PR_WHAT[k]).join('; ')
       + '. Start fresh for a new show.';
+    document.getElementById('pr-undo').disabled = !_prUndoReady;
     const rooms = (headPoint && headPoint.rooms) || {};
     const pick = document.getElementById('pr-pick'), keep = pick.value;
     pick.innerHTML = '';
@@ -7591,70 +7624,58 @@
     const has = Object.keys(rooms).length > 0;
     document.getElementById('pr-load').disabled = !has;
     document.getElementById('pr-del').disabled = !has;
-    document.getElementById('pr-pick-note').textContent = has
-      ? 'Pick a room, then Load. It replaces only the ticked parts the room holds.' : '';
   }
-  function roomLoadAsk() {
+  function _afterRoomChange(text) {   // a Reset or Load changed the setup under the page
+    _ptLocal = {}; _plLocal = {}; _prUndoReady = true;
+    _prMsg(text);
+    _renderRoomSheet();
+    if (_ptOpen) _renderPointing();
+  }
+  function roomLoad() {
     const name = document.getElementById('pr-pick').value;
     const rooms = (headPoint && headPoint.rooms) || {};
     if (!rooms[name]) return;
     const use = _prChosen().filter(k => rooms[name].includes(k));
-    if (!use.length) {
-      _prAsk(`Room "${name}" holds ${_prSay(rooms[name])}, and none of that is ticked. Tick one to load it.`, null);
-      return;
-    }
-    _prAsk(`Replace your current ${_prSay(use)} with Room "${name}"? Undo takes it back right after.`, () => {
+    if (!use.length) { _prMsg(`Room "${name}" holds ${_prSay(rooms[name])}. Tick one of those to load it.`); return; }
+    _prConfirm(`Load Room "${name}"? This replaces your current ${_prSay(use)}. Undo takes it back.`, 'Yes, load', () => {
       _postHeads({ room_load: { name, parts: use } });
-      _afterRoomChange();
+      _afterRoomChange(`Loaded Room "${name}": ${_prSay(use)}.`);
     });
   }
-  function roomDeleteAsk() {
+  function roomDelete() {
     const name = document.getElementById('pr-pick').value;
     if (!((headPoint && headPoint.rooms) || {})[name]) return;
-    _prAsk(`Delete Room "${name}"? This can't be undone.`, () => {
+    _prConfirm(`Delete Room "${name}"? This can't be undone.`, 'Yes, delete', () => {
       _postHeads({ room_delete: { name } }).then(_renderRoomSheet);
-      roomAskNo();
+      _prMsg(`Deleted Room "${name}".`);
     });
   }
-  function _prAsk(text, yes) {
-    _prYes = yes;
-    document.getElementById('pr-ask-text').textContent = text;
-    document.getElementById('pr-ask').classList.remove('hidden');
-    document.getElementById('pr-main').classList.add('hidden');
-    const y = document.getElementById('pr-yes');
-    y.classList.toggle('hidden', !yes);
-    y.onclick = () => { const f = _prYes; _prYes = null; f && f(); };
-  }
-  function roomAskNo() {            // also the Cancel of a plain message
-    _prYes = null;
-    document.getElementById('pr-ask').classList.add('hidden');
-    document.getElementById('pr-main').classList.remove('hidden');
-  }
-  function _afterRoomChange() {      // a Reset or Load changed the setup under the page
-    _ptLocal = {}; _plLocal = {}; _prUndoReady = true;
-    closeRoomSheet(); roomAskNo();
-    _renderPointing();
-  }
-  function roomResetAsk() {
-    const use = _prChosen();
-    if (!use.length) return;
-    _prAsk(`Clear ${_prSay(use)}? This wipes ${use.map(k => PR_WHAT[k]).join('; ')}. `
-      + 'Undo takes it back right after.', () => {
-        _postHeads({ room_reset: { parts: use } });
-        _afterRoomChange();
-      });
-  }
-  function roomSaveAsk() {
+  function roomSave() {
     const name = document.getElementById('pr-name').value.trim();
     const use = _prChosen();
-    if (!name || !use.length) { document.getElementById('pr-name').focus(); return; }
-    const rooms = (headPoint && headPoint.rooms) || {};
-    _prAsk(rooms[name]
-      ? `Replace Room "${name}" with what you have now (${_prSay(use)})?`
-      : `Save Room "${name}" with what you have now (${_prSay(use)})?`, () => {
-        _postHeads({ room_save: { name, parts: use } }).then(_renderRoomSheet);
-        roomAskNo();
-      });
+    if (!name) { _prMsg('Type a name for the room first.'); document.getElementById('pr-name').focus(); return; }
+    if (!use.length) { _prMsg('Tick at least one of Lights, Lasers, Audio.'); return; }
+    const exists = !!((headPoint && headPoint.rooms) || {})[name];
+    _prConfirm(exists ? `Room "${name}" already exists. Replace it with what you have now (${_prSay(use)})?`
+                      : `Save what you have now (${_prSay(use)}) as Room "${name}"?`,
+               exists ? 'Yes, replace' : 'Yes, save', () => {
+      _postHeads({ room_save: { name, parts: use } }).then(_renderRoomSheet);
+      _prMsg(`Saved Room "${name}": ${_prSay(use)}.`);
+    });
+  }
+  function roomReset() {
+    const use = _prChosen();
+    if (!use.length) { _prMsg('Tick at least one of Lights, Lasers, Audio.'); return; }
+    _prConfirm(`Clear ${_prSay(use)}? This wipes ${use.map(k => PR_WHAT[k]).join('; ')}. Undo takes it back.`, 'Yes, clear', () => {
+      _postHeads({ room_reset: { parts: use } });
+      _afterRoomChange(`Cleared ${_prSay(use)}.`);
+    });
+  }
+  function roomUndo() {
+    if (!_prUndoReady) return;
+    pointUndo();
+    _prMsg('Undone.');
+    _renderRoomSheet();
   }
 
   // ── Mic Lights, inside the Inputs panel ──────────────────────────────────

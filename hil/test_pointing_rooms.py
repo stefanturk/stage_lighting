@@ -161,12 +161,16 @@ check("lights have four arrow buttons, lasers two",
       and len(re.findall(r'data-dir="[ud]"', UI[UI.index('id="pl-pad"'):UI.index('id="pl-readout"')])) == 2)
 bar = UI[UI.index('<div class="device-filter-actions page-actions">', UI.index('id="pointing-modal"')):]
 bar = bar[:bar.index("</div>")]
-order = [bar.index(w) for w in ("pointUndo", "openRoomSheet('reset')", "openRoomSheet('rooms')",
-                                  "closePointing", "exitAdmin")]
-check("buttons run Undo, Reset all, Rooms, Cancel, Exit", order == sorted(order), order)
+order = [bar.index(w) for w in ("pointUndo", "openRoomSheet('reset')", "closePointing", "exitAdmin")]
+check("Pointing's buttons run Undo, Reset all, Cancel, Exit", order == sorted(order), order)
+menu = UI[UI.index('id="pointing-btn"'):UI.index('class="admin-cancel"')]
+check("Saving sits in the main menu between Pointing and Cancel",
+      'id="saving-btn"' in menu and "openRoomSheet('rooms')" in menu and "Saving</button>" in menu)
 check("keyboard arrows are handled", "ArrowLeft" in UI and "_ptStep(dir, PT_TAP)" in UI)
-check("every change asks first", all(w in UI for w in ("roomResetAsk", "roomSaveAsk", "roomDeleteAsk",
-                                                           "roomLoadAsk")))
+check("Saving is a full page, not a popup", 'id="pt-sheet" class="device-filter-modal page-modal' in UI)
+check("Yes / No appears only for Save, Load, Delete and Reset (a small window)",
+      all(w in UI for w in ("_prConfirm(`Load Room", "_prConfirm(`Delete Room", "_prConfirm(exists", "_prConfirm(`Clear"))
+      and "_twoTap" not in UI)
 
 print("\n%s" % ("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED)))
 sys.exit(1 if FAILED else 0)
