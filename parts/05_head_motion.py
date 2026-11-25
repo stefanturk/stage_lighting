@@ -1938,25 +1938,25 @@ class HeadMotion:
         so fold when any of those, once squeezed, would face outside the limits `lim`. Measured once
         per scene by running the move ahead RANGE_CYCLES cycles with every bit of state put
         back afterwards, so the live move never notices. Random-waypoint moves (Drift) can wander
-        a little past it; _squeeze's final clamp keeps those inside the limits anyway."""
+        a little past it; _squeeze's final clamp keeps those inside the limits anyway.
+
+        The run happens on a throwaway copy (its dicts, sets and lists copied too), never on
+        self: the HTTP threads write self (Pointing, Disco Ball, spots) at any moment, and a
+        save-and-restore of self would undo a write that landed mid-measure."""
         key = (self.scene, start, self._aim, tuple(lim))
         cache = self.__dict__.setdefault("_range_cache", {})
         if key in cache:
             return cache[key]
-        saved = {kk: (v.copy() if isinstance(v, (dict, set, list)) else v)
-                 for kk, v in self.__dict__.items() if kk != "_range_cache"}
-        cyc_s = float(getattr(self, "_cycle_s", 0.0) or 4.0)
-        steps = self.RANGE_CYCLES * self.RANGE_STEPS
+        probe = object.__new__(type(self))
+        probe.__dict__.update({kk: (v.copy() if isinstance(v, (dict, set, list)) else v)
+                               for kk, v in list(self.__dict__.items())})
+        phase0 = probe.phase
+        cyc_s = float(getattr(probe, "_cycle_s", 0.0) or 4.0)
         poses = []
-        try:
-            for j in range(steps + 1):
-                f = j / float(self.RANGE_STEPS)
-                self.phase = saved["phase"] + f
-                poses.append(self._posed(start, k, n, side, d, now + f * cyc_s, beat_s, eng)[:2])
-        finally:
-            for kk in [kk for kk in self.__dict__ if kk not in saved and kk != "_range_cache"]:
-                del self.__dict__[kk]
-            self.__dict__.update(saved)
+        for j in range(self.RANGE_CYCLES * self.RANGE_STEPS + 1):
+            f = j / float(self.RANGE_STEPS)
+            probe.phase = phase0 + f
+            poses.append(probe._posed(start, k, n, side, d, now + f * cyc_s, beat_s, eng)[:2])
         a, b = min(p for p, _ in poses), max(p for p, _ in poses)
         sq = self._squeeze(a, b, lim[0], lim[1])
         fold = any(t < -self.FOLD_MIN_DEG and not self._faces_inside(sq(p) + 180.0, *lim)

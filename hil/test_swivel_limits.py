@@ -130,6 +130,15 @@ p0, _ = run("radar", LIM)
 p1, _ = run("radar", LIM, probe_at=600)
 check("sampling_restores_state", p0[A] == p1[A] and p0[B] == p1[B])
 
+_, hm = run("mirror", LIM, secs=1.0)
+live_spots = hm.spots
+_t = hm._team(DMX)
+k_, n_, side_, d_ = _t[A]
+hm.__dict__["_range_cache"] = {}
+hm._pan_range(A, k_, n_, side_, d_, 9999.0, 0.5, ENG, (-60.0, 100.0))
+check("sampling_never_touches_the_live_object (a Pointing tap mid-measure survives)",
+      hm.spots is live_spots)
+
 hm = HM(ENG)
 hm.spots = {k: dict(v) for k, v in LIM.items()}
 hm.clear_spot("limit_l", A)
