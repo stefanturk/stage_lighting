@@ -429,8 +429,15 @@
     .pt-card input[type=text] { flex: 1 1 140px; min-height: 44px; background: #111; color: #fff;
                                 border: 1px solid #2a2a2a; border-radius: 8px; padding: 0 10px; }
     .pt-ask { font-size: 16px; line-height: 1.4; margin: 6px 0 12px; }
-    #pr-msg { background: #162416; border: 1px solid #3a5a3a; border-radius: 8px; padding: 10px 12px; }
-    #pt-sheet .pt-row button, #pt-sheet select { min-height: 52px; font-size: 15px; }
+    #pr-msg { background: #162416; border: 1px solid #3a5a3a; border-radius: 8px; padding: 8px 12px; margin: 4px 0 8px; }
+    #pt-sheet .pt-row button, #pt-sheet select, #pt-sheet input[type=text] { min-height: 46px; font-size: 15px; }
+    #pt-sheet select, #pt-sheet input[type=text] { flex: 1 1 160px; background: #1d1430; color: #eadcff;
+        border: 1px solid #5a4590; border-radius: 8px; padding: 0 10px; color-scheme: dark; }
+    #pt-sheet input::placeholder { color: #8f7bb8; }
+    #pt-sheet select option { background: #1d1430; color: #eadcff; }
+    #pt-sheet .hidden, #pr-confirm.hidden { display: none !important; }
+    #pt-sheet .page-inner > .pt-label { margin-top: 2px; }
+    #pt-sheet .pt-row { margin: 4px 0 8px; }
     .pt-room-row { display: flex; gap: 8px; margin: 6px 0; align-items: center; }
     .pt-room-row .grow { flex: 1; text-align: left; }
     .pt-room-row button, .pt-card .pt-row button { min-height: 44px; background: #111; color: #ddd;
@@ -3264,7 +3271,7 @@
   <div id="pt-sheet" class="device-filter-modal page-modal hidden">
     <div class="device-filter-inner wide-panel page-inner">
       <h3 id="pr-title">Saving</h3>
-      <p class="device-filter-hint" id="pr-hint">Save how the lights, lasers and audio channels are set up as a named room, and bring it back later (a new venue, a new show). Rooms are shared by every iPad and Mac.</p>
+      <p class="device-filter-hint" id="pr-hint">Save the lights, lasers and audio setup as a named room and bring it back later. Shared by every iPad and Mac.</p>
       <div class="pt-ask hidden" id="pr-msg"></div>
       <div class="pt-label">What to include</div>
       <div class="pt-row" id="pr-parts"></div>
@@ -7578,6 +7585,7 @@
     const m = document.getElementById('pr-msg');
     m.textContent = t;
     m.classList.toggle('hidden', !t);
+    document.getElementById('pr-hint').classList.toggle('hidden', !!t || _prMode === 'reset');
   }
   // The small Yes / No window: only for Save, Load, Delete and Reset all.
   function _prConfirm(text, yesLabel, fn) {
@@ -7590,7 +7598,7 @@
   function _prConfirmClose() { document.getElementById('pr-confirm').classList.add('hidden'); }
   function _renderRoomSheet() {
     document.getElementById('pr-title').textContent = _prMode === 'reset' ? 'Reset all' : 'Saving';
-    document.getElementById('pr-hint').classList.toggle('hidden', _prMode === 'reset');
+    document.getElementById('pr-hint').classList.toggle('hidden', _prMode === 'reset' || !document.getElementById('pr-msg').classList.contains('hidden'));
     document.getElementById('pr-parts-note').textContent = _prChosen().map(k => PR_WHAT[k][0].toUpperCase() + PR_WHAT[k].slice(1)).join('. ') + '.';
     const box = document.getElementById('pr-parts');
     box.innerHTML = '';
@@ -7647,7 +7655,8 @@
     if (!((headPoint && headPoint.rooms) || {})[name]) return;
     _prConfirm(`Delete Room "${name}"? This can't be undone.`, 'Yes, delete', () => {
       _postHeads({ room_delete: { name } }).then(_renderRoomSheet);
-      _prMsg(`Deleted Room "${name}".`);
+      _prUndoReady = true;
+      _prMsg(`Deleted Room "${name}". Undo brings it back.`);
     });
   }
   function roomSave() {
@@ -7660,7 +7669,8 @@
                       : `Save what you have now (${_prSay(use)}) as Room "${name}"?`,
                exists ? 'Yes, replace' : 'Yes, save', () => {
       _postHeads({ room_save: { name, parts: use } }).then(_renderRoomSheet);
-      _prMsg(`Saved Room "${name}": ${_prSay(use)}.`);
+      _prUndoReady = true;
+      _prMsg(`Saved Room "${name}": ${_prSay(use)}. Undo takes it back.`);
     });
   }
   function roomReset() {
@@ -7673,9 +7683,9 @@
   }
   function roomUndo() {
     if (!_prUndoReady) return;
-    pointUndo();
-    _prMsg('Undone.');
-    _renderRoomSheet();
+    _prUndoReady = false;
+    _ptLocal = {}; _plLocal = {};
+    _postHeads({ room_undo: true }).then(() => { _prMsg('Undone.'); _renderRoomSheet(); if (_ptOpen) _renderPointing(); });
   }
 
   // ── Mic Lights, inside the Inputs panel ──────────────────────────────────

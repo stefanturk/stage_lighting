@@ -142,6 +142,21 @@ sl.room_load(ENG, "Other", ("lights",))
 check("undo also undoes a load", sl.room_undo(ENG) is True
       and hm.spots == {"audience": {str(A): [1.0, 2.0]}}, hm.spots)
 
+print("Undo a Save or a Delete")
+sl._ROOM_UNDO.clear()
+for n in list(sl.room_list()):
+    sl.room_delete(n)
+sl._ROOM_UNDO.clear()
+sl.room_save(ENG, "Fresh", ("lights",))
+check("undo of a brand-new save removes it", sl.room_undo(ENG) is True and sl.room_list() == {}, sl.room_list())
+sl.room_save(ENG, "Old", ("lights",)); first = file()["rooms"]["Old"]
+hm.spots = {"audience": {str(A): [3.0, 4.0]}}
+sl.room_save(ENG, "Old", ("lights", "lasers"))
+check("undo of a replace puts the old room back", sl.room_undo(ENG) is True
+      and file()["rooms"]["Old"] == first and sl.room_list() == {"Old": ["lights"]}, sl.room_list())
+sl.room_delete("Old")
+check("undo of a delete brings the room back", sl.room_undo(ENG) is True and "Old" in sl.room_list())
+
 print("Defaults")
 hm.spots, hm.scorp_limits = {}, {}
 check("limits are unset by default for every swivel", hm._limits_of(A) is None)

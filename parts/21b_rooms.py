@@ -108,20 +108,40 @@ def room_apply(engine, snap, parts):
                 pass
 
 
-_ROOM_UNDO = []         # [(snapshot, parts)] of what a Reset / Load replaced, newest last
+_ROOM_UNDO = []         # newest last: ("setup", snapshot, parts) for a Reset / Load,
+                        # ("room", name, the room as it was or None) for a Save / Delete
 
 
 def _room_remember(engine, parts):
-    _ROOM_UNDO.append((room_snapshot(engine, parts), tuple(_room_parts(parts))))
+    _ROOM_UNDO.append(("setup", room_snapshot(engine, parts), tuple(_room_parts(parts))))
     del _ROOM_UNDO[:-5]
+
+
+def _room_remember_room(name):
+    _ROOM_UNDO.append(("room", name, (load_settings().get("rooms") or {}).get(name)))
+    del _ROOM_UNDO[:-5]
+
+
+def _room_put(name, room):
+    def _m(data):
+        rooms = dict(data.get("rooms") or {})
+        if room is None:
+            rooms.pop(name, None)
+        else:
+            rooms[name] = room
+        data["rooms"] = rooms
+    mutate_settings(_m)
 
 
 def room_undo(engine):
     """Put back what the last Reset or Load replaced. False when there is nothing to undo."""
     if not _ROOM_UNDO:
         return False
-    snap, parts = _ROOM_UNDO.pop()
-    room_apply(engine, snap, parts)
+    kind, a, b = _ROOM_UNDO.pop()
+    if kind == "room":
+        _room_put(a, b)         # a saved room goes back to how it was (or away, if it was new)
+    else:
+        room_apply(engine, a, b)
     return True
 
 
@@ -143,12 +163,8 @@ def room_save(engine, name, parts):
     if name is None or not _room_parts(parts):
         return None
     snap = room_snapshot(engine, parts)
-
-    def _put(data):
-        rooms = dict(data.get("rooms") or {})
-        rooms[name] = snap
-        data["rooms"] = rooms
-    mutate_settings(_put)
+    _room_remember_room(name)
+    _room_put(name, snap)
     return name
 
 
@@ -163,6 +179,8 @@ def room_load(engine, name, parts):
 
 def room_delete(name):
     found = []
+    if name in (load_settings().get("rooms") or {}):
+        _room_remember_room(name)
 
     def _drop(data):
         rooms = dict(data.get("rooms") or {})
