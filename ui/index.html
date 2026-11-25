@@ -404,21 +404,35 @@
     .pt-row button:disabled { opacity: 0.45; cursor: default; }   /* No limit, with none set */
     .pt-label { color: #777; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
     .pt-aim { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
-    .pt-pad { position: relative; width: min(340px, 80vw); aspect-ratio: 1; background: #141414;
-              border: 1px solid #333; border-radius: 12px; touch-action: none; user-select: none;
-              -webkit-user-select: none;
-              background-image: linear-gradient(#222 1px, transparent 1px),
-                                linear-gradient(90deg, #222 1px, transparent 1px);
-              background-size: 25% 25%; }
-    .pt-pad.off { opacity: 0.35; }
-    .pt-pad.pl-pad { width: min(160px, 40vw); aspect-ratio: auto; height: min(340px, 60vh);
-                     background-size: 100% 10%; }
+    /* Arrow buttons (2026-11-24): a tap moves the smallest step, holding goes at a medium pace.
+       The same on an iPad and a Mac; the keyboard arrows do the same. */
+    .pt-keys { display: grid; grid-template-areas: ". u ." "l . r" ". d ."; gap: 8px;
+               grid-template-columns: repeat(3, 76px); grid-template-rows: repeat(3, 76px); }
+    .pt-keys button { background: #141414; color: #ccc; border: 1px solid #333; border-radius: 12px;
+                      font-size: 26px; touch-action: none; user-select: none;
+                      -webkit-user-select: none; cursor: pointer; }
+    .pt-keys button:active { background: #2a2a2a; color: #fff; }
+    .pt-keys.off { opacity: 0.35; pointer-events: none; }
+    .pt-keys button.hidden { display: none; }
+    .pt-keys .k-u { grid-area: u; } .pt-keys .k-d { grid-area: d; }
+    .pt-keys .k-l { grid-area: l; } .pt-keys .k-r { grid-area: r; }
     #pt-lasers-ui.hidden, #pt-lights-ui.hidden { display: none; }
-    .pt-pad .pt-arrow { position: absolute; color: #777; font-size: 26px; line-height: 1;
-                        padding: 10px; pointer-events: none; }
-    .pt-pad .pt-hint { position: absolute; inset: 0; display: flex; align-items: center;
-                       justify-content: center; text-align: center; color: #666; font-size: 13px;
-                       padding: 20px; pointer-events: none; }
+    .pt-hint { color: #888; font-size: 13px; margin-top: 8px; }
+    /* Reset all / Rooms sheet */
+    .pt-sheet { position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 210;
+                display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .pt-sheet.hidden { display: none; }
+    .pt-card { background: #0b0b0b; border: 1px solid #333; border-radius: 14px; padding: 16px;
+               width: min(460px, 100%); max-height: 90vh; overflow-y: auto; }
+    .pt-card h4 { margin: 0 0 8px; }
+    .pt-card input[type=text] { flex: 1 1 140px; min-height: 44px; background: #111; color: #fff;
+                                border: 1px solid #2a2a2a; border-radius: 8px; padding: 0 10px; }
+    .pt-ask { font-size: 15px; line-height: 1.4; margin: 6px 0 12px; }
+    .pt-room-row { display: flex; gap: 8px; margin: 6px 0; align-items: center; }
+    .pt-room-row .grow { flex: 1; text-align: left; }
+    .pt-room-row button, .pt-card .pt-row button { min-height: 44px; background: #111; color: #ddd;
+                      border: 1px solid #2a2a2a; border-radius: 8px; font-weight: 700; padding: 0 12px; }
+    .pt-card button.danger { border-color: #a44; color: #f99; }
     .pt-readout { color: #888; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
     #laser-btn.hidden, .head-only-block.hidden, .device-dmx-hint.hidden { display: none; }
     #tap-btn.auto-locked {
@@ -2452,7 +2466,6 @@
     #pt-lights-ui > * { flex-shrink: 0; }
     #pt-lights-ui > .pt-aim { flex: 1 1 auto; min-height: 180px; align-items: flex-start;
                               flex-wrap: nowrap; }
-    #pt-pad { width: auto; height: min(340px, 100%); max-width: 80vw; }
     .pt-side { flex: 1; min-width: 0; }
 
     /* Maximum legibility: force ALL text bright white with a black outline so it
@@ -3195,10 +3208,11 @@
           <button id="pl-lo" onclick="pickLaserLimit('lo')">Lowest</button>
         </div>
         <div class="pt-aim">
-          <div class="pt-pad pl-pad off" id="pl-pad"><div class="pt-hint" id="pl-hint"></div>
-            <div class="pt-arrow" style="top:6px;left:50%;transform:translateX(-50%)">&#9650;</div>
-            <div class="pt-arrow" style="bottom:6px;left:50%;transform:translateX(-50%)">&#9660;</div>
+          <div class="pt-keys off" id="pl-pad">
+            <button class="k-u" data-dir="u" aria-label="Higher">&#9650;</button>
+            <button class="k-d" data-dir="d" aria-label="Lower">&#9660;</button>
           </div>
+          <div class="pt-hint" id="pl-hint"></div>
           <div><div class="pt-readout" id="pl-readout"></div></div>
         </div>
       </div>
@@ -3210,25 +3224,61 @@
       <!-- What belongs to the picked tab: a swivel's Disco Ball tick (Disco Ball spot only), or the
            Stationary tab's tick list of single lights dedicated to this spot (2026-11-19). -->
       <div class="pt-aim">
-        <div class="pt-pad off" id="pt-pad"><div class="pt-hint" id="pt-hint"></div>
-          <!-- Arrows: a tap (no drag) nudges PT_STEP degrees that way (2026-10-16) -->
-          <div class="pt-arrow" style="left:6px;top:50%;transform:translateY(-50%)">&#9664;</div>
-          <div class="pt-arrow" style="right:6px;top:50%;transform:translateY(-50%)">&#9654;</div>
-          <div class="pt-arrow" style="top:6px;left:50%;transform:translateX(-50%)">&#9650;</div>
-          <div class="pt-arrow" style="bottom:6px;left:50%;transform:translateX(-50%)">&#9660;</div>
+        <div class="pt-keys off" id="pt-pad">
+          <button class="k-u" data-dir="u" aria-label="Up">&#9650;</button>
+          <button class="k-l" data-dir="l" aria-label="Left">&#9664;</button>
+          <button class="k-r" data-dir="r" aria-label="Right">&#9654;</button>
+          <button class="k-d" data-dir="d" aria-label="Down">&#9660;</button>
         </div>
         <!-- The role ticks sit beside the pad, not above it (2026-11-19), so the pad fits above
              the button bar on the iPad instead of being cut in half. -->
         <div class="pt-side">
           <div id="pt-role"></div>
+          <div class="pt-hint" id="pt-hint"></div>
           <div class="pt-readout" id="pt-readout"></div>
         </div>
       </div>
       </div>
       <div class="device-filter-actions page-actions">
         <button class="audio-tab" onclick="pointUndo()">Undo</button>
+        <button class="audio-tab" onclick="openRoomSheet('reset')">Reset all</button>
+        <button class="audio-tab" onclick="openRoomSheet('rooms')">Rooms</button>
         <button class="device-filter-cancel" onclick="closePointing()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closePointing)">Exit</button>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- Pointing > Reset all / Rooms (2026-11-24): the same three ticks for both. Everything that
+       changes asks "are you sure" first, in plain words. -->
+  <div id="pt-sheet" class="pt-sheet hidden">
+    <div class="pt-card">
+      <div id="pr-main">
+        <h4 id="pr-title"></h4>
+        <div class="pt-label">Include</div>
+        <div class="pt-row" id="pr-parts"></div>
+        <div id="pr-reset-box">
+          <div class="pt-readout" id="pr-reset-note"></div>
+          <div class="pt-row"><button class="danger" onclick="roomResetAsk()">Reset all&hellip;</button></div>
+        </div>
+        <div id="pr-rooms-box">
+          <div class="pt-label">Rooms</div>
+          <div id="pr-list"></div>
+          <div class="pt-label">Save what you have now as</div>
+          <div class="pt-row">
+            <input type="text" id="pr-name" maxlength="40" placeholder="Room name" autocomplete="off">
+            <button onclick="roomSaveAsk()">Save&hellip;</button>
+          </div>
+        </div>
+        <div class="pt-row"><button onclick="closeRoomSheet()">Close</button></div>
+      </div>
+      <div id="pr-ask" class="hidden">
+        <div class="pt-ask" id="pr-ask-text"></div>
+        <div class="pt-row">
+          <button class="danger" id="pr-yes">Yes</button>
+          <button onclick="roomAskNo()">No</button>
+        </div>
       </div>
     </div>
   </div>
@@ -7110,17 +7160,6 @@
     if (_ptLocal[spot]) delete _ptLocal[spot][head];
     _postHeads({ point_clear: { spot, head } });
   }
-  const PT_PAD_PAN = 120, PT_PAD_TILT = 90;      // degrees across the whole pad
-  const PT_STEP = 10;                            // an arrow tap: a medium nudge, degrees
-  // The ONE place a finger direction becomes a head angle (2026-11-19). A drag and an arrow tap
-  // both come through here, so they can never disagree, and left/right and up/down are separate
-  // signs: flip one without touching the other. fx / fy = how far the finger moved, as a fraction
-  // of the pad (right and DOWN are positive). Verified on the rig: finger right -> head pan
-  // value goes down; finger UP -> tilt value goes DOWN (it went up until 2026-11-19).
-  const PT_PAN_SIGN = -1, PT_TILT_SIGN = +1;
-  function _ptAim(base, fx, fy) {
-    return [base[0] + PT_PAN_SIGN * fx * PT_PAD_PAN, base[1] + PT_TILT_SIGN * fy * PT_PAD_TILT];
-  }
   const _postHeads = (body) => fetch('/heads', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }).then(r => r.json()).then(j => { if (j && j.point) { headPoint = j.point; if (_ptOpen) _renderPointing(); } })
@@ -7153,8 +7192,6 @@
 
   // ── Pointing > Lasers: each DMX Scorpion's highest / lowest aim, -100..100 ──
   let _ptMode = 'lights', _plLaser = null, _plLimit = 'hi', _plLocal = {}, _plUndo = [];
-  const PL_PAD = 100;           // aim units across the whole pad's height
-  const PL_STEP = 5;            // an arrow tap
   function _plState() { return (headPoint && headPoint.scorp) || { lasers: [], limits: {} }; }
   function _plValue(laser, limit) {
     const loc = _plLocal[laser] && _plLocal[laser][limit];
@@ -7324,6 +7361,12 @@
   function pickPointSpot(spot) { _ptSpot = spot; _renderPointing(); _ptSendMode(); }
   function pickPointHead(head) { _ptHead = head; _renderPointing(); _ptSendMode(); }
   function pointUndo() {
+    if (_prUndoReady) {              // the last thing was a Reset or a Load
+      _prUndoReady = false;
+      _ptLocal = {}; _plLocal = {};
+      _postHeads({ room_undo: true });
+      return;
+    }
     if (_ptMode === 'lasers') {
       const u = _plUndo.pop();
       if (!u) return;
@@ -7401,6 +7444,8 @@
     _renderPtRole(heads);
     const live = _ptEdit && _ptHead != null && _ptHead !== 'stat';
     document.getElementById('pt-pad').classList.toggle('off', !live);
+    document.querySelectorAll('#pt-pad button').forEach(
+      b => b.classList.toggle('hidden', !_ptDirs().includes(b.dataset.dir)));   // a limit: left / right only
     document.getElementById('pt-hint').textContent = live
       ? ''
       : (_ptHead === 'stat' ? 'Tick the stationary lights for this spot' : 'No swivel to aim');
@@ -7413,103 +7458,181 @@
     }
   }
 
-  // The pad works like a laptop trackpad: drag and the head follows by the same amount, lift
-  // and it stays. Sends at most 20 a second; the last position always goes on release.
-  (function wirePointPad() {
-    const pad = document.getElementById('pt-pad');
-    if (!pad) return;
-    let drag = null, lastSend = 0, pending = null;
-    pad.addEventListener('pointerdown', (e) => {
-      if (!_ptEdit || _ptHead == null || _ptHead === 'stat') return;
-      e.preventDefault();
-      try { pad.setPointerCapture(e.pointerId); } catch (_) {}
-      const base = _ptAngle(_ptSpot, _ptHead);
+  // ── Arrow buttons (2026-11-24) ──────────────────────────────────────────────
+  // Replaces the drag pads, which acted like a joystick on a Mac. A tap moves the smallest step;
+  // holding (after 300 ms) repeats at a medium pace, 25 a second. The keyboard arrows do the same.
+  const PT_TAP = 1, PT_HOLD_PER_TICK = 1.25, PT_HOLD_MS = 50, PT_HOLD_AFTER_MS = 300;
+  // Which arrows the picked target uses: a limit only turns left and right, a laser only goes up
+  // and down, any other swivel spot has all four.
+  const _ptDirs = () => _ptMode === 'lasers' ? 'ud' : PT_LIMIT_SPOTS.includes(_ptSpot) ? 'lr' : 'lrud';
+  let _prUndoReady = false;       // Undo should take back the last Reset / Load, not a nudge
+  function _ptPress() {           // the start of one press (tap, hold or key): one Undo entry
+    _prUndoReady = false;
+    if (_ptMode === 'lasers') {
+      if (_plLaser != null) _plUndo.push({ laser: _plLaser, limit: _plLimit, prev: _plValue(_plLaser, _plLimit) });
+    } else if (_ptEdit && _ptHead != null && _ptHead !== 'stat') {
       _ptUndo.push({ spot: _ptSpot, head: _ptHead, prev: _ptPrev(_ptSpot, _ptHead) });
-      drag = { x: e.clientX, y: e.clientY, base, head: _ptHead, moved: false };
-    });
-    // Which arrow a tap at (x, y) is on: the nearest edge, within the outer 30% of the pad.
-    function arrowAt(x, y) {
-      const r = pad.getBoundingClientRect();
-      const u = (x - r.left) / r.width, v = (y - r.top) / r.height;
-      const d = { l: u, r: 1 - u, u: v, d: 1 - v };
-      const k = Object.keys(d).reduce((a, b) => (d[a] <= d[b] ? a : b));
-      return d[k] < 0.3 ? k : null;
     }
-    pad.addEventListener('pointermove', (e) => {
-      if (!drag) return;
-      if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
-      drag.moved = true;
-      const r = pad.getBoundingClientRect();
-      const [pan, tilt] = _ptAim(drag.base, (e.clientX - drag.x) / r.width,
-                                 (e.clientY - drag.y) / r.height);
-      _ptSet(drag.head, pan, tilt, false);
-      const now = Date.now();
-      if (now - lastSend >= 50) { lastSend = now; _ptFlush(drag.head); }
-      else { clearTimeout(pending); pending = setTimeout(() => _ptFlush(drag ? drag.head : _ptHead), 60); }
-    });
-    const up = (e) => {
-      if (!drag) return;
-      clearTimeout(pending);
-      if (!drag.moved) {
-        // a tap: an arrow nudges the same way a drag toward it would; elsewhere, nothing
-        const k = e && e.type === 'pointerup' ? arrowAt(e.clientX, e.clientY) : null;
-        if (!k) { _ptUndo.pop(); drag = null; return; }
-        // an arrow = the same as dragging the finger that way by PT_STEP degrees' worth
-        const f = { l: [-1, 0], r: [1, 0], u: [0, -1], d: [0, 1] }[k];
-        const [p, t] = _ptAim(drag.base, f[0] * PT_STEP / PT_PAD_PAN, f[1] * PT_STEP / PT_PAD_TILT);
-        _ptSet(drag.head, p, t, false);
-      }
-      _ptFlush(drag.head);
-      drag = null;
-    };
-    pad.addEventListener('pointerup', up);
-    pad.addEventListener('pointercancel', up);
-    pad.addEventListener('lostpointercapture', up);
-  })();
-
-  // The lasers' pad: up/down only. Drag and the laser follows; an arrow tap nudges PL_STEP.
-  (function wireLaserPad() {
-    const pad = document.getElementById('pl-pad');
-    if (!pad) return;
-    let drag = null, lastSend = 0, pending = null;
-    pad.addEventListener('pointerdown', (e) => {
+  }
+  function _ptStep(dir, amount) {
+    if (!_ptDirs().includes(dir)) return;
+    if (_ptMode === 'lasers') {
       if (_plLaser == null) return;
-      e.preventDefault();
-      try { pad.setPointerCapture(e.pointerId); } catch (_) {}
-      const base = _plValue(_plLaser, _plLimit);
-      _plUndo.push({ laser: _plLaser, limit: _plLimit, prev: base });
-      drag = { y: e.clientY, base, laser: _plLaser, limit: _plLimit, moved: false };
+      _plSet(_plLaser, _plLimit, _plValue(_plLaser, _plLimit) + (dir === 'u' ? 1 : -1) * Math.max(1, Math.round(amount)));
+      _plFlush(_plLaser, _plLimit);
+      return;
+    }
+    if (!_ptEdit || _ptHead == null || _ptHead === 'stat') return;
+    const [p, t] = _ptAngle(_ptSpot, _ptHead);
+    // Left raises the turn, up lowers the lean (the same as the drag pad used to).
+    const d = { l: [amount, 0], r: [-amount, 0], u: [0, -amount], d: [0, amount] }[dir];
+    _ptSet(_ptHead, p + d[0], t + d[1], false);
+    _ptFlush(_ptHead);
+  }
+  function wireArrowButtons(box) {
+    if (!box) return;
+    box.querySelectorAll('button[data-dir]').forEach(btn => {
+      let delay = null, timer = null, down = false;
+      const stop = () => {
+        if (!down) return;
+        down = false; clearTimeout(delay); clearInterval(timer);
+      };
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+        down = true;
+        _ptPress();
+        _ptStep(btn.dataset.dir, PT_TAP);
+        delay = setTimeout(() => {
+          timer = setInterval(() => _ptStep(btn.dataset.dir, PT_HOLD_PER_TICK), PT_HOLD_MS);
+        }, PT_HOLD_AFTER_MS);
+      });
+      ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => btn.addEventListener(t, stop));
     });
-    pad.addEventListener('pointermove', (e) => {
-      if (!drag) return;
-      if (!drag.moved && Math.abs(e.clientY - drag.y) < 6) return;
-      drag.moved = true;
-      const r = pad.getBoundingClientRect();
-      _plSet(drag.laser, drag.limit, drag.base - (e.clientY - drag.y) / r.height * PL_PAD);
-      const now = Date.now();
-      if (now - lastSend >= 50) { lastSend = now; _plFlush(drag.laser, drag.limit); }
-      else {
-        clearTimeout(pending);
-        const d = drag;
-        pending = setTimeout(() => _plFlush(d.laser, d.limit), 60);
-      }
+  }
+  wireArrowButtons(document.getElementById('pt-pad'));
+  wireArrowButtons(document.getElementById('pl-pad'));
+  document.addEventListener('keydown', (e) => {
+    if (!_ptOpen || !document.getElementById('pt-sheet').classList.contains('hidden')) return;
+    if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+    const dir = { ArrowLeft: 'l', ArrowRight: 'r', ArrowUp: 'u', ArrowDown: 'd' }[e.key];
+    if (!dir) return;
+    e.preventDefault();
+    if (!_ptDirs().includes(dir)) return;
+    if (!e.repeat) _ptPress();
+    _ptStep(dir, PT_TAP);
+  });
+
+  // ── Reset all / Rooms ──────────────────────────────────────────────────────
+  const PR_PARTS = [['lights', 'Lights'], ['lasers', 'Lasers'], ['audio', 'Audio']];
+  const PR_WHAT = {
+    lights: 'swivel aim and limits, Stationary ticks and Disco Ball ticks',
+    lasers: 'laser highest / straight / lowest',
+    audio: 'mic channels and kick / snare channels',
+  };
+  let _prParts = { lights: true, lasers: true, audio: true }, _prMode = 'rooms', _prYes = null;
+  const _prChosen = () => PR_PARTS.map(([k]) => k).filter(k => _prParts[k]);
+  const _prSay = (list) => {
+    const n = list.map(k => PR_PARTS.find(p => p[0] === k)[1]);
+    return !n.length ? 'nothing' : n.length === 1 ? n[0] : n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1];
+  };
+  function openRoomSheet(mode) {
+    _prMode = mode;
+    // Reset starts with Lights and Lasers ticked, Audio not: wiping the mic mapping by accident is
+    // the costly one. A room starts with everything ticked.
+    _prParts = { lights: true, lasers: true, audio: mode === 'rooms' };
+    document.getElementById('pr-name').value = '';
+    roomAskNo();
+    document.getElementById('pt-sheet').classList.remove('hidden');
+    _renderRoomSheet();
+  }
+  function closeRoomSheet() { document.getElementById('pt-sheet').classList.add('hidden'); }
+  function _renderRoomSheet() {
+    document.getElementById('pr-title').textContent = _prMode === 'reset' ? 'Reset all' : 'Rooms';
+    const box = document.getElementById('pr-parts');
+    box.innerHTML = '';
+    PR_PARTS.forEach(([k, label]) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.title = PR_WHAT[k];
+      b.classList.toggle('on', !!_prParts[k]);
+      b.onclick = () => { _prParts[k] = !_prParts[k]; _renderRoomSheet(); };
+      box.appendChild(b);
     });
-    const up = (e) => {
-      if (!drag) return;
-      clearTimeout(pending);
-      if (!drag.moved) {
-        const r = pad.getBoundingClientRect();
-        const v = e && e.type === 'pointerup' ? (e.clientY - r.top) / r.height : 0.5;
-        if (v > 0.3 && v < 0.7) { _plUndo.pop(); drag = null; return; }
-        _plSet(drag.laser, drag.limit, drag.base + (v <= 0.3 ? PL_STEP : -PL_STEP));
-      }
-      _plFlush(drag.laser, drag.limit);
-      drag = null;
-    };
-    pad.addEventListener('pointerup', up);
-    pad.addEventListener('pointercancel', up);
-    pad.addEventListener('lostpointercapture', up);
-  })();
+    document.getElementById('pr-reset-box').classList.toggle('hidden', _prMode !== 'reset');
+    document.getElementById('pr-rooms-box').classList.toggle('hidden', _prMode !== 'rooms');
+    document.getElementById('pr-reset-note').textContent = 'Clears ' + _prChosen().map(k => PR_WHAT[k]).join('; ')
+      + '. Start fresh for a new show.';
+    const list = document.getElementById('pr-list');
+    const rooms = (headPoint && headPoint.rooms) || {};
+    list.innerHTML = '';
+    Object.keys(rooms).sort().forEach(name => {
+      const row = document.createElement('div');
+      row.className = 'pt-room-row';
+      const use = _prChosen().filter(k => rooms[name].includes(k));
+      const ld = document.createElement('button');
+      ld.className = 'grow';
+      ld.textContent = name;
+      ld.title = 'Holds: ' + (_prSay(rooms[name]));
+      ld.disabled = !use.length;
+      ld.onclick = () => _prAsk(`Replace your current ${_prSay(use)} with Room "${name}"? `
+        + 'Undo takes it back right after.', () => {
+          _postHeads({ room_load: { name, parts: use } });
+          _afterRoomChange();
+        });
+      const info = document.createElement('span');
+      info.className = 'pt-readout';
+      info.textContent = _prSay(rooms[name]);
+      const del = document.createElement('button');
+      del.textContent = 'Delete';
+      del.className = 'danger';
+      del.onclick = () => _prAsk(`Delete Room "${name}"? This can't be undone.`, () => {
+        _postHeads({ room_delete: { name } }).then(_renderRoomSheet);
+        roomAskNo();
+      });
+      row.append(ld, info, del);
+      list.appendChild(row);
+    });
+    if (!Object.keys(rooms).length) list.innerHTML = '<div class="pt-readout">No rooms saved yet.</div>';
+  }
+  function _prAsk(text, yes) {
+    _prYes = yes;
+    document.getElementById('pr-ask-text').textContent = text;
+    document.getElementById('pr-ask').classList.remove('hidden');
+    document.getElementById('pr-main').classList.add('hidden');
+    document.getElementById('pr-yes').onclick = () => { const f = _prYes; _prYes = null; f && f(); };
+  }
+  function roomAskNo() {
+    _prYes = null;
+    document.getElementById('pr-ask').classList.add('hidden');
+    document.getElementById('pr-main').classList.remove('hidden');
+  }
+  function _afterRoomChange() {      // a Reset or Load changed the setup under the page
+    _ptLocal = {}; _plLocal = {}; _prUndoReady = true;
+    closeRoomSheet(); roomAskNo();
+    _renderPointing();
+  }
+  function roomResetAsk() {
+    const use = _prChosen();
+    if (!use.length) return;
+    _prAsk(`Clear ${_prSay(use)}? This wipes ${use.map(k => PR_WHAT[k]).join('; ')}. `
+      + 'Undo takes it back right after.', () => {
+        _postHeads({ room_reset: { parts: use } });
+        _afterRoomChange();
+      });
+  }
+  function roomSaveAsk() {
+    const name = document.getElementById('pr-name').value.trim();
+    const use = _prChosen();
+    if (!name || !use.length) { document.getElementById('pr-name').focus(); return; }
+    const rooms = (headPoint && headPoint.rooms) || {};
+    _prAsk(rooms[name]
+      ? `Replace Room "${name}" with what you have now (${_prSay(use)})?`
+      : `Save Room "${name}" with what you have now (${_prSay(use)})?`, () => {
+        _postHeads({ room_save: { name, parts: use } }).then(_renderRoomSheet);
+        roomAskNo();
+      });
+  }
 
   // ── Mic Lights, inside the Inputs panel ──────────────────────────────────
   function _micSlotForChannel(ch) {

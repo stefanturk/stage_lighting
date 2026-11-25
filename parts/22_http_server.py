@@ -458,7 +458,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "laser_on": engine.heads.laser_on,
                     "lasers_allowed": dmx_output().lasers_on,
                     "head_point": dict(engine.heads.point_state(),
-                                       spot_lights=engine.spot_light_state()),
+                                       spot_lights=engine.spot_light_state(),
+                                       rooms=room_list()),
                     "disco_lights_n": len(engine.spot_lights.get("disco", ())),
                     # Map positions drawn as a shape other than a circle, by kind of light
                     # (2026-11-06): Background = pentagon, Scorpion = star, Hex Par = hexagon,
@@ -1030,6 +1031,30 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if v.get("spot") in HeadMotion.SPOTS and v.get("head") is not None:
                         hm.clear_spot(v["spot"], int(v["head"]))
                         hm.point_seen_t = time.monotonic()
+                if body.get("room_undo"):             # Undo right after a Reset or a Load
+                    room_undo(engine)
+                    hm.point_seen_t = time.monotonic()
+                _rooms_asked = any(k in body for k in ("room_save", "room_load", "room_delete",
+                                                       "room_reset"))
+                if _rooms_asked:
+                    # Pointing > Rooms: {"room_save": {"name", "parts"}}, {"room_load": {...}},
+                    # {"room_delete": {"name"}}, {"room_reset": {"parts"}}. parts is a list of
+                    # "lights" / "lasers" / "audio".
+                    for _k in ("room_save", "room_load", "room_delete", "room_reset"):
+                        v = body.get(_k)
+                        if v is None:
+                            continue
+                        v = v or {}
+                        _parts = [p for p in (v.get("parts") or []) if p in ROOM_PARTS]
+                        if _k == "room_save":
+                            room_save(engine, v.get("name"), _parts)
+                        elif _k == "room_load":
+                            room_load(engine, room_name_ok(v.get("name")), _parts)
+                        elif _k == "room_delete":
+                            room_delete(room_name_ok(v.get("name")))
+                        elif _parts:
+                            room_reset(engine, _parts)
+                    hm.point_seen_t = time.monotonic()
                 if "scorp_point" in body:
                     # Pointing > Lasers: {"laser": start, "limit": "hi"|"lo"} | null, re-sent as
                     # its keepalive; that laser holds at the limit, the scene plays on
@@ -1054,7 +1079,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if "disco_head" in body:
                     v = body["disco_head"] or {}
                     hm.set_disco_head(int(v["head"]), bool(v["on"]))
-                self._json({"point": dict(hm.point_state(), spot_lights=engine.spot_light_state()),
+                self._json({"point": dict(hm.point_state(), spot_lights=engine.spot_light_state(),
+                                          rooms=room_list()),
                             "laser_held": engine.heads.laser_held,
                             "pose_try": engine.heads.pose_try,
                             "scorp_try": engine.heads.scorp_try,

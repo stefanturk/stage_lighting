@@ -790,8 +790,8 @@ class HeadMotion:
     def _spot_default(self, name, side):
         if name == "disco":
             return self._aim, 0.0
-        if name in self.LIMIT_SPOTS:    # unset: a quarter turn off the audience, half leaned
-            return self._aim + (90.0 if name == "limit_l" else -90.0), 45.0
+        if name in self.LIMIT_SPOTS:    # unset: a quarter turn off the audience, 30 degrees up
+            return self._aim + (90.0 if name == "limit_l" else -90.0), 60.0
         spec = self.HEAD_MOVES.get(name if name in ("audience", "background", "stage")
                                    else "audience")
         sign = side if spec.get("team") == "mirror" else 1
