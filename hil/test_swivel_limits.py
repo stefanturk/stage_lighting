@@ -137,5 +137,23 @@ check("clear_removes_limit", hm._limits_of(A) == (-60.0, HM.MAX_PAN_DEG), hm._li
 hm.clear_spot("limit_r", A)
 check("...both cleared: no limit", hm._limits_of(A) is None)
 
+print("The page (ui/index.html)")
+import re                                                          # noqa: E402
+with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                       "ui", "index.html"), encoding="utf-8") as fh:
+    UI = fh.read()
+m = re.search(r"const PT_SPOTS = (\[.*?\]);", UI, re.S)
+spots = m.group(1) if m else ""
+check("Left limit and Right limit are Pointing targets, after the others",
+      "['limit_l', 'Left limit']" in spots and "['limit_r', 'Right limit']" in spots
+      and spots.index("'background'") < spots.index("'limit_l'") < spots.index("'limit_r'"), spots)
+check("...no Stationary tab on them", "limit" not in re.search(r"const PT_STAT_SPOTS = \[.*?\];", UI).group(0))
+check("No limit button sends point_clear", "No limit" in UI and "point_clear" in UI)
+fav = UI[UI.index("function buildFavoritesView"):UI.index("function _updateFavoritesRings")]
+check("Favorites buttons hold-to-try via attachHoldBehavior", "attachHoldBehavior(" in fav)
+check("...and no onclick (a release would also toggle the favorite)", "onclick" not in fav)
+ahb = UI[UI.index("function attachHoldBehavior"):UI.index("async function tap()")]
+check("attachHoldBehavior takes options", re.search(r"function attachHoldBehavior\(btn, sceneName, opts", ahb) is not None)
+
 print("\n%s" % ("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED)))
 sys.exit(1 if FAILED else 0)

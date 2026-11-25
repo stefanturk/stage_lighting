@@ -401,6 +401,7 @@
                      border: 1px solid #2a2a2a; border-radius: 8px; font-weight: 700; font-size: 13px; }
     .pt-row button.on { background: #262626; color: #fff; border-color: #ddd; }
     .pt-row button.saved::after { content: " \2022"; color: #8c8; }
+    .pt-row button:disabled { opacity: 0.45; cursor: default; }   /* No limit, with none set */
     .pt-label { color: #777; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
     .pt-aim { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
     .pt-pad { position: relative; width: min(340px, 80vw); aspect-ratio: 1; background: #141414;
@@ -4116,7 +4117,12 @@
     const grid = document.getElementById('favorites-grid');
     grid.innerHTML = '';
     let section = null;
-    const favAttach = fav => (btn) => { btn.onclick = () => tapFavorite(fav, btn); btn.dataset.fav = fav; };
+    // A tap toggles the favorite; a hold plays that scene until you let go (attachHoldBehavior).
+    // Each half of a pair is its own scene, held on its own.
+    const favAttach = fav => (btn, sceneId) => {
+      btn.dataset.fav = fav;
+      attachHoldBehavior(btn, sceneId, { onTap: () => tapFavorite(fav, btn), noTapChase: true });
+    };
     SCENES.forEach(s => {
       if (s.section !== undefined) { section = s.section; return; }
       if (!FAV_SECTIONS.includes(section)) return;
@@ -4454,7 +4460,7 @@
     if (data.scene !== undefined) {
       if (data.scene !== currentScene) {
         currentScene = data.scene;
-        document.querySelectorAll('.sb').forEach(el => {
+        _boardSceneBtns().forEach(el => {
           el.classList.toggle('active', el.id === `btn-${currentScene}`);
         });
         _updateDriftLabel();
@@ -4775,7 +4781,19 @@
   }
 
   // ── Actions ──────────────────────────────────────────────────────────
-  function attachHoldBehavior(btn, sceneName) {
+  // The main board's scene buttons: the "playing" ring. The Favorites window draws the same
+  // buttons (same btn-<scene> ids) where the ring means "favorited", so a scene change must
+  // never repaint those.
+  function _boardSceneBtns() {
+    return [...document.querySelectorAll('.sb')].filter(el => !el.closest('#favorites-grid'));
+  }
+
+  // opts (2026-11-24, the Favorites window: "Holding down on a scene while the favorites menu is
+  // up, should change the scene temporary to that while you are holding down, then go back to
+  // the show when you release"):
+  //   onTap       a quick tap calls this instead of switching scenes for good
+  //   noTapChase  holding the scene already playing does nothing (no tap chase)
+  function attachHoldBehavior(btn, sceneName, opts = {}) {
     let _holdTimer = null;
     let _released = false;
     let _holdFired = false;   // the hold threshold elapsed → this press is a HOLD, not a tap
@@ -4809,7 +4827,7 @@
       // The actual scene fire is DEFERRED until we know tap vs hold — a tap rolls out, a hold
       // snaps. (Firing on press would force every tap to skip its roll-out too.)
       _sceneLockedUntil = Date.now() + 5000;
-      document.querySelectorAll('.sb').forEach(el => {
+      _boardSceneBtns().forEach(el => {
         el.classList.toggle('active', el.id === `btn-${sceneName}`);
       });
       _holdTimer = setTimeout(() => {
@@ -4819,6 +4837,7 @@
         // tap chase swept across the stage) from holding a DIFFERENT scene (preview-and-revert,
         // handled below unchanged) — branch here rather than falling into the recolor/preview path.
         _holdIsTapChase = (sceneName === _myPrevScene);
+        if (_holdIsTapChase && opts.noTapChase) return;    // nothing to try: it's already on
         if (_holdIsTapChase) {
           fetch('/tapchase/start', { method: 'POST' });
           return;
@@ -4836,13 +4855,16 @@
         setScene(sceneName, true, null, true);   // confirmed hold → snap the preview in, no roll-out
       }, HOLD_THRESHOLD_MS);
     });
-    function onRelease() {
+    function onRelease(ev) {
       if (_released) return;   // pointerup + lostpointercapture can both fire
       _released = true;
       clearTimeout(_holdTimer);
       btn.classList.remove('holding');
       _holdActive = Math.max(0, _holdActive - 1);
-      if (_holdFired && _holdIsTapChase) {
+      if (_holdFired && _holdIsTapChase && opts.noTapChase) {
+        // Held the playing scene where that does nothing: nothing to undo.
+        _sceneLockedUntil = 0;
+      } else if (_holdFired && _holdIsTapChase) {
         // Tap chase: the scene never changed, so there's nothing to revert — just stop the sweep.
         fetch('/tapchase/stop', { method: 'POST' });
       } else if (_holdFired) {
@@ -4873,6 +4895,15 @@
           setScene(_myPrevScene, true,
                    prev ? { r: prev.r, g: prev.g, b: prev.b, idx: _myPrevSwatch } : null);
         }
+      } else if (opts.onTap) {
+        // A tap here is not a scene change (Favorites: toggle the favorite). Put the board's
+        // "playing" ring back on the scene that really is playing.
+        _sceneLockedUntil = 0;
+        _boardSceneBtns().forEach(el => {
+          el.classList.toggle('active', el.id === `btn-${currentScene}`);
+        });
+        // A scroll that started on the button cancels the press: not a tap.
+        if (!(ev && ev.type === 'pointercancel')) opts.onTap();
       } else {
         // Tap: a permanent change — fire it WITH its roll-out (hold is the only thing that
         // skips), and clear the repeat-hold color memory: the stage has a new baseline now.
@@ -4932,7 +4963,7 @@
     // Immediately update scene button; lock polls out until both POSTs complete
     _sceneLockedUntil = Date.now() + 5000; // long failsafe; cleared below when done
     currentScene = name;
-    document.querySelectorAll('.sb').forEach(el => {
+    _boardSceneBtns().forEach(el => {
       el.classList.toggle('active', el.id === `btn-${name}`);
     });
     _updateDriftLabel();
@@ -7063,7 +7094,22 @@
   let _ptUndo = [], _ptLocal = {}, _ptAlive = null;
   const PT_SPOTS = [['disco', 'Disco Ball'], ['audience', 'Audience'], ['stage', 'Stage'],
                     ['background', 'Background'], ['mic1', 'Mic 1'], ['mic2', 'Mic 2'],
-                    ['mic3', 'Mic 3'], ['mic4', 'Mic 4']];
+                    ['mic3', 'Mic 3'], ['mic4', 'Mic 4'],
+                    // last, so on the iPad the two wrap onto a line of their own
+                    ['limit_l', 'Left limit'], ['limit_r', 'Right limit']];
+  // Left limit / Right limit (2026-11-24): how far a swivel may turn each way in the scenes
+  // (a wall beside it). Only the turn counts; the lean just shows where the beam lands. A
+  // swivel with no saved limit there has none -- its scenes turn freely that way.
+  const PT_LIMIT_SPOTS = ['limit_l', 'limit_r'];
+  const _ptSaved = (spot, head) => ((headPoint && headPoint.saved && headPoint.saved[spot]) || [])
+    .includes(String(head));
+  // What Undo goes back to: the angle before, or null = "never set" for a limit (no limit).
+  const _ptPrev = (spot, head) => (PT_LIMIT_SPOTS.includes(spot) && !_ptSaved(spot, head)
+    && !(_ptLocal[spot] && _ptLocal[spot][head])) ? null : _ptAngle(spot, head);
+  function _ptClear(spot, head) {
+    if (_ptLocal[spot]) delete _ptLocal[spot][head];
+    _postHeads({ point_clear: { spot, head } });
+  }
   const PT_PAD_PAN = 120, PT_PAD_TILT = 90;      // degrees across the whole pad
   const PT_STEP = 10;                            // an arrow tap: a medium nudge, degrees
   // The ONE place a finger direction becomes a head angle (2026-11-19). A drag and an arrow tap
@@ -7170,7 +7216,7 @@
       : '';
   }
   function _ptSet(head, pan, tilt, undoable) {
-    if (undoable) _ptUndo.push({ spot: _ptSpot, head, prev: _ptAngle(_ptSpot, head) });
+    if (undoable) _ptUndo.push({ spot: _ptSpot, head, prev: _ptPrev(_ptSpot, head) });
     pan = Math.max(-220, Math.min(220, pan));
     tilt = Math.max(-90, Math.min(90, tilt));
     (_ptLocal[_ptSpot] = _ptLocal[_ptSpot] || {})[head] = [pan, tilt];
@@ -7195,7 +7241,7 @@
     const sl = (headPoint && headPoint.spot_lights) || { cands: [], by_spot: {} };
     const mine = new Set(sl.by_spot[_ptSpot] || []);
     const key = [_ptSpot, _ptHead, [...off].join(), sl.cands.map(c => c.addr).join(),
-                 [...mine].join()].join('|');
+                 [...mine].join(), _ptSaved(_ptSpot, _ptHead)].join('|');
     if (box.dataset.k === key || box.contains(document.activeElement)) return;
     box.dataset.k = key;
     box.innerHTML = '';
@@ -7224,6 +7270,24 @@
       else note(_ptSpot === 'disco'
         ? 'Disco Ball lights stay completely dark until the Disco Ball switch or scene calls them.'
         : 'These stay ordinary lights in every scene and turn bright white when this scene is called.');
+    } else if (PT_LIMIT_SPOTS.includes(_ptSpot) && _ptHead != null) {
+      const h = _ptHead, spot = _ptSpot;
+      const row = document.createElement('div');
+      row.className = 'pt-row';         // styled like the target and swivel buttons
+      const b = document.createElement('button');
+      row.appendChild(b);
+      b.textContent = 'No limit';
+      b.title = 'This swivel turns freely this way in the scenes (no wall beside it)';
+      b.disabled = !_ptSaved(spot, h);
+      b.onclick = () => {
+        _ptUndo.push({ spot, head: h, prev: _ptAngle(spot, h) });
+        _ptClear(spot, h);
+        _renderPointing();
+      };
+      box.appendChild(row);
+      note(_ptSaved(spot, h)
+        ? `Scenes keep Swivel ${_swivelNum(h)} from turning further ${spot === 'limit_l' ? 'left' : 'right'} than this.`
+        : `No limit: Swivel ${_swivelNum(h)} turns freely this way. Move it to set one.`);
     } else if (_ptSpot === 'disco' && _ptHead != null) {
       const h = _ptHead;
       const c = document.createElement('input');
@@ -7270,6 +7334,7 @@
     }
     const u = _ptUndo.pop();
     if (!u) return;
+    if (u.prev === null) { _ptClear(u.spot, u.head); _renderPointing(); return; }   // back to no limit
     (_ptLocal[u.spot] = _ptLocal[u.spot] || {})[u.head] = u.prev;
     _postHeads({ point_set: { spot: u.spot, head: u.head, pan: u.prev[0], tilt: u.prev[1] } });
     _renderPointing();
@@ -7359,7 +7424,7 @@
       e.preventDefault();
       try { pad.setPointerCapture(e.pointerId); } catch (_) {}
       const base = _ptAngle(_ptSpot, _ptHead);
-      _ptUndo.push({ spot: _ptSpot, head: _ptHead, prev: base });
+      _ptUndo.push({ spot: _ptSpot, head: _ptHead, prev: _ptPrev(_ptSpot, _ptHead) });
       drag = { x: e.clientX, y: e.clientY, base, head: _ptHead, moved: false };
     });
     // Which arrow a tap at (x, y) is on: the nearest edge, within the outer 30% of the pad.
