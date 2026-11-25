@@ -60,5 +60,82 @@ hm.spots = {"disco": {"70": [10, 10]}}
 check("limits_of none", hm._limits_of(70) is None)
 check("limit spots are Pointing targets", set(HM.LIMIT_SPOTS) <= set(HM.SPOTS))
 
+print("Moving heads (simulated rig, ticks driven by hand)")
+import tempfile                                                    # noqa: E402
+from pathlib import Path                                           # noqa: E402
+sl.SETTINGS_PATH = Path(tempfile.mkdtemp()) / "settings.json"
+sl.SETTINGS_PATH.write_text("{}")
+HM._loop = lambda self: None            # no background thread: this file drives every tick
+ENG = sl.SceneEngine(sl.VirtualDriver(6), None, sl.TapTempo())
+sl._engine_ref[0] = ENG
+ENG.sim_devices("2x1,2xhead", "drop")
+DMX = sl.dmx_output()
+A, B = DMX.head_starts[:2]
+
+
+def run(scene, spots=None, secs=30.0, setup=None, probe_at=None):
+    """{start: [(pan, tilt), ...]} for `secs` of `scene` on a fresh HeadMotion."""
+    hm = HM(ENG)
+    ENG.heads = hm
+    hm.spots = {k: dict(v) for k, v in (spots or {}).items()}
+    if setup:
+        setup(hm)
+    ENG.set_scene(scene, instant=True, reason="test")
+    t, out = 5000.0, {A: [], B: []}
+    for i in range(int(secs / 0.025)):
+        t += 0.025
+        if probe_at is not None and i == probe_at:
+            team = hm._team(DMX)
+            for s, (k, n, side, d) in team.items():
+                hm._pan_range(s, k, n, side, d, t, max(0.25, min(2.0, ENG.tap.beat_seconds)), ENG,
+                              (-60.0, 100.0))
+        hm._tick(DMX, t, 0.025)
+        for s in (A, B):
+            out[s].append(hm.pos.get(s))
+    return out, hm
+
+
+LIM = {"limit_l": {str(A): [100.0, 45.0]}, "limit_r": {str(A): [-60.0, 45.0]}}
+for scene in ("mirror", "rainbow", "radar"):
+    base, _ = run(scene)
+    other, _ = run(scene, {"limit_l": {str(B): [100.0, 45.0]}, "limit_r": {str(B): [-60.0, 45.0]}})
+    wide, _ = run(scene, {"limit_l": {str(A): [220.0, 45.0]}, "limit_r": {str(A): [-220.0, 45.0]}})
+    check("unlimited_head_unchanged (%s)" % scene, base[A] == other[A] and base[A] == wide[A])
+
+sq, _ = run("mirror", LIM)
+pans = [p[0] for p in sq[A][400:] if p]
+check("limited_spin_stays_inside", all(-60.0 - 1e-6 <= p <= 100.0 + 1e-6 for p in pans),
+      (round(min(pans), 1), round(max(pans), 1)))
+check("limited_spin_reaches_both_limits", min(pans) <= -57.0 and max(pans) >= 97.0,
+      (round(min(pans), 1), round(max(pans), 1)))
+check("...the other head still swings its full width",
+      min(p[0] for p in sq[B][400:] if p) < -150.0)
+
+rb, _ = run("rainbow", LIM)
+check("fold_negative_tilt (Rainbow never leans past upright)",
+      all(p[1] >= 0.0 for p in rb[A][400:] if p), min(p[1] for p in rb[A][400:] if p))
+check("...the unlimited head still does", min(p[1] for p in rb[B][400:] if p) < -45.0)
+
+dsp = dict(LIM, disco={str(A): [150.0, 10.0]})
+dc, _ = run("mirror", dsp, setup=lambda hm: setattr(hm, "disco", True))
+check("override_not_squeezed (Disco Ball goes to its spot outside the limits)",
+      dc[A][-1] is not None and abs(dc[A][-1][0] - 150.0) < 1.0, dc[A][-1])
+
+stp = dict(LIM, stage={str(A): [170.0, 50.0]})
+s_lim, _ = run("stage", stp)
+s_free, _ = run("stage", {"stage": {str(A): [170.0, 50.0]}})
+check("saved_spot_scene_exempt (Stage with a saved spot)", s_lim[A] == s_free[A])
+
+p0, _ = run("radar", LIM)
+p1, _ = run("radar", LIM, probe_at=600)
+check("sampling_restores_state", p0[A] == p1[A] and p0[B] == p1[B])
+
+hm = HM(ENG)
+hm.spots = {k: dict(v) for k, v in LIM.items()}
+hm.clear_spot("limit_l", A)
+check("clear_removes_limit", hm._limits_of(A) == (-60.0, HM.MAX_PAN_DEG), hm._limits_of(A))
+hm.clear_spot("limit_r", A)
+check("...both cleared: no limit", hm._limits_of(A) is None)
+
 print("\n%s" % ("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED)))
 sys.exit(1 if FAILED else 0)

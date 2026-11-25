@@ -674,6 +674,7 @@ class HeadMotion:
         if xw is not None and xw[0] == name and now - xw[1] < self.DIM_WAKE_S:
             woke = True
         self.scene = name
+        self.__dict__["_range_cache"] = {}      # limited heads measure the new move afresh
         self.spec = self.HEAD_MOVES.get(name, self._HOME)
         self.glide_from = dict(self.pos)
         self.glide_t0 = now
@@ -804,6 +805,15 @@ class HeadMotion:
         self.spots.setdefault(name, {})[str(int(start))] = [round(pan, 1), round(tilt, 1)]
         self._spots_save_at = time.monotonic() + self.SPOT_SAVE_S
         return pan, tilt
+
+    def clear_spot(self, name, start):
+        """Forget head `start`'s saved angle on `name` (Pointing's No limit, or Undo back to
+        never set): a limit goes away, a spot goes back to its default."""
+        v = self.spots.get(name) or {}
+        v.pop(str(int(start)), None)
+        if not v:
+            self.spots.pop(name, None)
+        self._spots_save_at = time.monotonic() + self.SPOT_SAVE_S
 
     def swap_spots(self, a, b):
         """Trade two saved spots on every head (Mic Light's Swap: a singer changed mics)."""
@@ -1901,6 +1911,59 @@ class HeadMotion:
         (p0, t0), (p1, t1) = arc(m, 1.0), arc(m + 1, 0.0)
         return p0 + (p1 - p0) * f, t0 + (t1 - t0) * f, 0.0
 
+    def _posed(self, start, k, n, side, d, now, beat_s, eng):
+        """_scene_pose turned into the head's real frame: the aim added, and a zone centre past
+        the back taken the other way round."""
+        spec = self.spec
+        pan, tilt, want = self._scene_pose(start, k, n, side, d, now, beat_s, eng)
+        pan += self._aim
+        if "az" in spec and spec["block"] in ("orbit", "swing", "spiral", "liss"):
+            # a zone centre turned past the back (Background: 180 + 45) is the same
+            # direction the other way round, inside the travel
+            c = spec["az"] * self._sign_lag(spec, k, n, side, d)[0] + self._aim
+            pan += -360.0 if c > 180.0 else 360.0 if c < -180.0 else 0.0
+        return pan, tilt, want
+
+    RANGE_CYCLES, RANGE_STEPS = 4, 100      # how a limited head measures a scene's pan range
+    FOLD_MIN_DEG = 5.0          # a lean this far past upright counts as facing the other way
+
+    @classmethod
+    def _faces_inside(cls, pan, lo, hi):
+        """Is the direction `pan` (any turn of it) inside the limits [lo, hi]?"""
+        return any(lo <= pan + m <= hi for m in (-720.0, -360.0, 0.0, 360.0, 720.0))
+
+    def _pan_range(self, start, k, n, side, d, now, beat_s, eng, lim):
+        """(lo, hi, fold): the pan the current scene's move sweeps on this head (real frame),
+        and whether its leans past upright must fold back -- a lean past upright faces pan + 180,
+        so fold when any of those, once squeezed, would face outside the limits `lim`. Measured once
+        per scene by running the move ahead RANGE_CYCLES cycles with every bit of state put
+        back afterwards, so the live move never notices. Random-waypoint moves (Drift) can wander
+        a little past it; _squeeze's final clamp keeps those inside the limits anyway."""
+        key = (self.scene, start, self._aim, tuple(lim))
+        cache = self.__dict__.setdefault("_range_cache", {})
+        if key in cache:
+            return cache[key]
+        saved = {kk: (v.copy() if isinstance(v, (dict, set, list)) else v)
+                 for kk, v in self.__dict__.items() if kk != "_range_cache"}
+        cyc_s = float(getattr(self, "_cycle_s", 0.0) or 4.0)
+        steps = self.RANGE_CYCLES * self.RANGE_STEPS
+        poses = []
+        try:
+            for j in range(steps + 1):
+                f = j / float(self.RANGE_STEPS)
+                self.phase = saved["phase"] + f
+                poses.append(self._posed(start, k, n, side, d, now + f * cyc_s, beat_s, eng)[:2])
+        finally:
+            for kk in [kk for kk in self.__dict__ if kk not in saved and kk != "_range_cache"]:
+                del self.__dict__[kk]
+            self.__dict__.update(saved)
+        a, b = min(p for p, _ in poses), max(p for p, _ in poses)
+        sq = self._squeeze(a, b, lim[0], lim[1])
+        fold = any(t < -self.FOLD_MIN_DEG and not self._faces_inside(sq(p) + 180.0, *lim)
+                   for p, t in poses)
+        cache[key] = (a, b, fold)
+        return cache[key]
+
     def _scene_pose(self, start, k, n, side, d, now, beat_s, eng):
         """(pan, tilt, beam 0..1) the scene's move wants for one head right now."""
         spec = self.spec
@@ -2229,18 +2292,22 @@ class HeadMotion:
         all_dark, lits = bool(team), []
         levels = {}
         for start, (k, n, side, d) in team.items():
-            pan, tilt, want = self._scene_pose(start, k, n, side, d, now, beat_s, eng)
-            pan += aim
-            if "az" in spec and block in ("orbit", "swing", "spiral", "liss"):
-                # a zone centre turned past the back (Background: 180 + 45) is the same
-                # direction the other way round, inside the travel
-                c = spec["az"] * self._sign_lag(spec, k, n, side, d)[0] + aim
-                pan += -360.0 if c > 180.0 else 360.0 if c < -180.0 else 0.0
+            pan, tilt, want = self._posed(start, k, n, side, d, now, beat_s, eng)
+            squeeze = None
             if name in self.SPOT_SCENES and str(start) in (self.spots.get(name) or {}):
-                # a saved spot: the scene's own sway, centred there instead
+                # a saved spot: the scene's own sway, centred there instead (aimed by hand, so
+                # the swivel's limits don't apply)
                 c = self._spot_default(name, side)
                 sp = self.spot(name, start, side)
                 pan, tilt = sp[0] + pan - c[0], sp[1] + tilt - c[1]
+            else:
+                lim = self._limits_of(start)
+                if lim is not None:
+                    # Left/right limits: the whole move squeezed inside them, and a lean past
+                    # upright folded back (it would face the other way, toward the wall)
+                    a, b, fold = self._pan_range(start, k, n, side, d, now, beat_s, eng, lim)
+                    squeeze = self._squeeze(a, b, lim[0], lim[1])
+                    pan, tilt = squeeze(pan), (abs(tilt) if fold else tilt)
             if name == "siren":
                 tints[start] = siren[(k + flip) % 2]
             if name in self.BEAM_TWINKLE:
@@ -2257,6 +2324,8 @@ class HeadMotion:
             ro = self._rollout_pose(start, side, now)
             if ro is not None:
                 (rp, rt), w, ro_lit = ro
+                if squeeze is not None:     # the wake-up X keeps inside the limits too
+                    rp, rt = squeeze(rp), (abs(rt) if fold else rt)
                 pan, tilt = pan + (rp - pan) * w, tilt + (rt - tilt) * w
                 if ro_lit:
                     want = 1.0

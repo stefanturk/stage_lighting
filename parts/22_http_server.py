@@ -1023,6 +1023,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if v.get("spot") in HeadMotion.SPOTS:
                         hm.set_spot(v["spot"], int(v["head"]), v["pan"], v["tilt"])
                         hm.point_seen_t = time.monotonic()
+                if "point_clear" in body:
+                    # {"spot", "head"}: forget that head's saved angle there (No limit, or Undo
+                    # back to never set)
+                    v = body["point_clear"] or {}
+                    if v.get("spot") in HeadMotion.SPOTS and v.get("head") is not None:
+                        hm.clear_spot(v["spot"], int(v["head"]))
+                        hm.point_seen_t = time.monotonic()
                 if "scorp_point" in body:
                     # Pointing > Lasers: {"laser": start, "limit": "hi"|"lo"} | null, re-sent as
                     # its keepalive; that laser holds at the limit, the scene plays on
