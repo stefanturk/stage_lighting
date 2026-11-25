@@ -413,7 +413,7 @@
                       -webkit-user-select: none; cursor: pointer; }
     .pt-keys button:active { background: #2a2a2a; color: #fff; }
     .pt-keys.off { opacity: 0.35; pointer-events: none; }
-    .pt-keys button.hidden { display: none; }
+    .pt-keys button.hidden, .pt-card button.hidden { display: none; }
     .pt-keys .k-u { grid-area: u; } .pt-keys .k-d { grid-area: d; }
     .pt-keys .k-l { grid-area: l; } .pt-keys .k-r { grid-area: r; }
     #pt-lasers-ui.hidden, #pt-lights-ui.hidden { display: none; }
@@ -433,6 +433,9 @@
     .pt-room-row button, .pt-card .pt-row button { min-height: 44px; background: #111; color: #ddd;
                       border: 1px solid #2a2a2a; border-radius: 8px; font-weight: 700; padding: 0 12px; }
     .pt-card button.danger { border-color: #a44; color: #f99; }
+    .pt-card .pt-row button.on { background: #2e5a2e; color: #fff; border-color: #8c8; }
+    .pt-card select { flex: 1 1 160px; min-height: 44px; background: #111; color: #fff;
+                      border: 1px solid #2a2a2a; border-radius: 8px; padding: 0 8px; font-size: 14px; }
     .pt-readout { color: #888; font-size: 13px; margin-top: 8px; font-variant-numeric: tabular-nums; }
     #laser-btn.hidden, .head-only-block.hidden, .device-dmx-hint.hidden { display: none; }
     #tap-btn.auto-locked {
@@ -3252,7 +3255,7 @@
 
   <!-- Pointing > Reset all / Rooms (2026-11-24): the same three ticks for both. Everything that
        changes asks "are you sure" first, in plain words. -->
-  <div id="pt-sheet" class="pt-sheet hidden">
+  <div id="pt-sheet" class="pt-sheet hidden" onclick="if (event.target === this) closeRoomSheet()">
     <div class="pt-card">
       <div id="pr-main">
         <h4 id="pr-title"></h4>
@@ -3264,14 +3267,19 @@
         </div>
         <div id="pr-rooms-box">
           <div class="pt-label">Rooms</div>
-          <div id="pr-list"></div>
+          <div class="pt-row">
+            <select id="pr-pick"></select>
+            <button id="pr-load" onclick="roomLoadAsk()">Load&hellip;</button>
+            <button id="pr-del" class="danger" onclick="roomDeleteAsk()">Delete&hellip;</button>
+          </div>
+          <div class="pt-readout" id="pr-pick-note"></div>
           <div class="pt-label">Save what you have now as</div>
           <div class="pt-row">
             <input type="text" id="pr-name" maxlength="40" placeholder="Room name" autocomplete="off">
             <button onclick="roomSaveAsk()">Save&hellip;</button>
           </div>
         </div>
-        <div class="pt-row"><button onclick="closeRoomSheet()">Close</button></div>
+        <div class="pt-row"><button onclick="closeRoomSheet()">Cancel</button></div>
       </div>
       <div id="pr-ask" class="hidden">
         <div class="pt-ask" id="pr-ask-text"></div>
@@ -7513,6 +7521,9 @@
   wireArrowButtons(document.getElementById('pt-pad'));
   wireArrowButtons(document.getElementById('pl-pad'));
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && _ptOpen && !document.getElementById('pt-sheet').classList.contains('hidden')) {
+      closeRoomSheet(); return;
+    }
     if (!_ptOpen || !document.getElementById('pt-sheet').classList.contains('hidden')) return;
     if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
     const dir = { ArrowLeft: 'l', ArrowRight: 'r', ArrowUp: 'u', ArrowDown: 'd' }[e.key];
@@ -7553,7 +7564,7 @@
     box.innerHTML = '';
     PR_PARTS.forEach(([k, label]) => {
       const b = document.createElement('button');
-      b.textContent = label;
+      b.textContent = (_prParts[k] ? '\u2713 ' : '') + label;
       b.title = PR_WHAT[k];
       b.classList.toggle('on', !!_prParts[k]);
       b.onclick = () => { _prParts[k] = !_prParts[k]; _renderRoomSheet(); };
@@ -7563,46 +7574,58 @@
     document.getElementById('pr-rooms-box').classList.toggle('hidden', _prMode !== 'rooms');
     document.getElementById('pr-reset-note').textContent = 'Clears ' + _prChosen().map(k => PR_WHAT[k]).join('; ')
       + '. Start fresh for a new show.';
-    const list = document.getElementById('pr-list');
     const rooms = (headPoint && headPoint.rooms) || {};
-    list.innerHTML = '';
+    const pick = document.getElementById('pr-pick'), keep = pick.value;
+    pick.innerHTML = '';
     Object.keys(rooms).sort().forEach(name => {
-      const row = document.createElement('div');
-      row.className = 'pt-room-row';
-      const use = _prChosen().filter(k => rooms[name].includes(k));
-      const ld = document.createElement('button');
-      ld.className = 'grow';
-      ld.textContent = name;
-      ld.title = 'Holds: ' + (_prSay(rooms[name]));
-      ld.disabled = !use.length;
-      ld.onclick = () => _prAsk(`Replace your current ${_prSay(use)} with Room "${name}"? `
-        + 'Undo takes it back right after.', () => {
-          _postHeads({ room_load: { name, parts: use } });
-          _afterRoomChange();
-        });
-      const info = document.createElement('span');
-      info.className = 'pt-readout';
-      info.textContent = _prSay(rooms[name]);
-      const del = document.createElement('button');
-      del.textContent = 'Delete';
-      del.className = 'danger';
-      del.onclick = () => _prAsk(`Delete Room "${name}"? This can't be undone.`, () => {
-        _postHeads({ room_delete: { name } }).then(_renderRoomSheet);
-        roomAskNo();
-      });
-      row.append(ld, info, del);
-      list.appendChild(row);
+      const o = document.createElement('option');
+      o.value = name;
+      o.textContent = `${name}  (${_prSay(rooms[name])})`;
+      pick.appendChild(o);
     });
-    if (!Object.keys(rooms).length) list.innerHTML = '<div class="pt-readout">No rooms saved yet.</div>';
+    if (!pick.options.length) {
+      const o = document.createElement('option');
+      o.textContent = 'No rooms saved yet';
+      pick.appendChild(o);
+    } else if (rooms[keep]) pick.value = keep;
+    const has = Object.keys(rooms).length > 0;
+    document.getElementById('pr-load').disabled = !has;
+    document.getElementById('pr-del').disabled = !has;
+    document.getElementById('pr-pick-note').textContent = has
+      ? 'Pick a room, then Load. It replaces only the ticked parts the room holds.' : '';
+  }
+  function roomLoadAsk() {
+    const name = document.getElementById('pr-pick').value;
+    const rooms = (headPoint && headPoint.rooms) || {};
+    if (!rooms[name]) return;
+    const use = _prChosen().filter(k => rooms[name].includes(k));
+    if (!use.length) {
+      _prAsk(`Room "${name}" holds ${_prSay(rooms[name])}, and none of that is ticked. Tick one to load it.`, null);
+      return;
+    }
+    _prAsk(`Replace your current ${_prSay(use)} with Room "${name}"? Undo takes it back right after.`, () => {
+      _postHeads({ room_load: { name, parts: use } });
+      _afterRoomChange();
+    });
+  }
+  function roomDeleteAsk() {
+    const name = document.getElementById('pr-pick').value;
+    if (!((headPoint && headPoint.rooms) || {})[name]) return;
+    _prAsk(`Delete Room "${name}"? This can't be undone.`, () => {
+      _postHeads({ room_delete: { name } }).then(_renderRoomSheet);
+      roomAskNo();
+    });
   }
   function _prAsk(text, yes) {
     _prYes = yes;
     document.getElementById('pr-ask-text').textContent = text;
     document.getElementById('pr-ask').classList.remove('hidden');
     document.getElementById('pr-main').classList.add('hidden');
-    document.getElementById('pr-yes').onclick = () => { const f = _prYes; _prYes = null; f && f(); };
+    const y = document.getElementById('pr-yes');
+    y.classList.toggle('hidden', !yes);
+    y.onclick = () => { const f = _prYes; _prYes = null; f && f(); };
   }
-  function roomAskNo() {
+  function roomAskNo() {            // also the Cancel of a plain message
     _prYes = null;
     document.getElementById('pr-ask').classList.add('hidden');
     document.getElementById('pr-main').classList.remove('hidden');

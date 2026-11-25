@@ -165,8 +165,8 @@ order = [bar.index(w) for w in ("pointUndo", "openRoomSheet('reset')", "openRoom
                                   "closePointing", "exitAdmin")]
 check("buttons run Undo, Reset all, Rooms, Cancel, Exit", order == sorted(order), order)
 check("keyboard arrows are handled", "ArrowLeft" in UI and "_ptStep(dir, PT_TAP)" in UI)
-check("every change asks first", all(w in UI for w in ("roomResetAsk", "roomSaveAsk", "_prAsk(`Delete Room",
-                                                           "_prAsk(`Replace your current")))
+check("every change asks first", all(w in UI for w in ("roomResetAsk", "roomSaveAsk", "roomDeleteAsk",
+                                                           "roomLoadAsk")))
 
 print("\n%s" % ("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED)))
 sys.exit(1 if FAILED else 0)
