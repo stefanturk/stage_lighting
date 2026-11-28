@@ -510,6 +510,11 @@ class DmxOutput:
         """How many pars are actually driven (0 while the Pars row is switched off)."""
         return min(self.count, self.max_count()) if self.pars_on else 0
 
+    def is_par(self, start):
+        """True when `start` is one of the live Fixed pars' own addresses."""
+        k, rem = divmod(start - self.start, self.spacing)
+        return rem == 0 and 0 <= k < self.live_pars()
+
     def is_head(self, start):
         return start in self._head_set
 
@@ -772,6 +777,9 @@ class DmxOutput:
                 self._dirty = True
             self._ensure_thread()
             return
+        if not self.is_par(start):
+            return                      # not a par's address (a switched-off laser, a type that
+                                        # isn't here): painting it would drive its other channels
         if base < 0 or base + self.footprint > 512:
             return
         rgb = [max(0, min(255, int(v))) for v in (r, g, b)]
