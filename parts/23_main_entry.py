@@ -109,7 +109,7 @@ def main():
         print(f"[settings] Prune failed (harmless, keys are ignored anyway): {e}")
     try:
         if _migrate_dmx_layout():
-            print("[settings] DMX addresses moved: heads 10, 30, 50, 70; pars from 100")
+            print("[settings] DMX addresses moved to layout 4 (Fixed 10.., 6-Color 200.., swivels 260.., lasers 380.., Background 420)")
     except (OSError, ValueError, TypeError) as e:
         print(f"[settings] DMX layout migration failed: {e}")
     # Talk to the wired lights straight away. A moving head with no DMX coming in runs its own
