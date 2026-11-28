@@ -151,9 +151,10 @@ class DmxOutput:
     (macOS's built-in FTDI driver) or /dev/ttyUSB* (Linux)."""
 
     SEND_HZ = 40.0
+    PAR_MAX = 19                    # Fixed pars that fit (A010-A190), layout 4
     KEEPALIVE_S = 1.0
     DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
-                "start": 100,
+                "start": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
                 "smooth_s": 0.1, "gamma": 2.2, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
                 "enabled": True}
@@ -178,7 +179,7 @@ class DmxOutput:
     #   ring/laser  0 = off, ring_on/laser_on when the engine turns them on
     #   fixed      strobe 0 (never used: flashes are software), auto/sound mode 0, reset 0
     HEAD_MAX = 4
-    HEAD_DEFAULTS = {"count": 0, "start": 10, "spacing": 20, "footprint": 13,
+    HEAD_DEFAULTS = {"count": 0, "start": 260, "spacing": 20, "footprint": 13,
                      "pan": 1, "tilt": 2, "speed": 3, "dimmer": 4, "rgbw": [6, 7, 8, 9],
                      "ring": 11, "laser": 10, "fixed": {"5": 0, "12": 0, "13": 0},
                      "motor_speed": 0, "ring_on": 128, "laser_on": 255,
@@ -197,7 +198,7 @@ class DmxOutput:
     # address 085 now ...)"): every one is set to the same address and they light as one, so the
     # count is only what Devices shows -- Map still places one Background. It's on while its
     # tick box is on and the count is above 0, like the swivels' row.
-    AMKI_DEFAULTS = {"on": False, "start": 85}
+    AMKI_DEFAULTS = {"on": False, "start": 420}
     AMKI_MAX = 4
     AMKI_FOOTPRINT = 11
     AMKI_CH = {"mode": 1, "red_l": 2, "red_r": 3, "green": 4, "blue": 5, "motor": 6, "uv": 7,
@@ -213,8 +214,8 @@ class DmxOutput:
     # 100-259 (16 of them), the Scorpions sit at 400/410. A Hex Par is a "par" everywhere a
     # par is (Map, Front White), but with its own brightness window ("hex", _bri_kind) and a
     # Blacklight box: its UV is on in the DARK scenes only (HeadMotion._tick_hex).
-    HEX_DEFAULTS = {"count": 0, "start": 260, "spacing": 10, "on": True, "uv": True}
-    HEX_MAX = 8
+    HEX_DEFAULTS = {"count": 0, "start": 200, "spacing": 10, "on": True, "uv": True}
+    HEX_MAX = 6
     HEX_FOOTPRINT = 8
     HEX_CH = {"rgb": (1, 2, 3), "white": 4, "amber": 5, "uv": 6, "dimmer": 7, "shutter": 8}
     HEX_SHUTTER_OPEN = 48
@@ -242,7 +243,7 @@ class DmxOutput:
     # linear: the Devices "Linear" box (2026-11-11). On = the flat line-ish shapes (safe with the
     # lasers facing the audience). Off = real shapes (star, plus, triangles...), for lasers
     # aimed straight up (HeadMotion.SCORP_SHAPES_ALT).
-    SCORP_DEFAULTS = {"count": 0, "start": 400, "spacing": 10, "on": True, "lasers": True,
+    SCORP_DEFAULTS = {"count": 0, "start": 380, "spacing": 10, "on": True, "lasers": True,
                       "glide": True, "linear": True}
     SCORP_MAX = 4
     SCORP_FOOTPRINT = 10
@@ -445,9 +446,9 @@ class DmxOutput:
             self.buf[st - 1 + self.SCORP_CH["pan"] - 1] = 64
 
     def addresses(self):
-        """The light_map addresses of the configured fixtures: the pars at dmx:110, dmx:120, ...
-        then the moving heads: dmx:10, dmx:30, ..., then the AMKI (dmx:85) when it's on, then
-        the Hex Pars (dmx:260, ...), then the Scorpions (dmx:400, ...)."""
+        """The light_map addresses of the configured fixtures, in Map order: the Fixed pars
+        (dmx:10, 20, ...), the swivels (dmx:260, 280, ...), the Background (dmx:420) when it's on,
+        the 6-Color pars (dmx:200, ...), then the Scorpions (dmx:380, ...). Layout 4, 2026-11-28."""
         if not self.enabled:
             return []
         return (["dmx:%d" % self.par_start(k) for k in range(self.live_pars())]
@@ -1053,56 +1054,135 @@ class DmxOutput:
 _DMX = [None]
 
 
+# Where each DMX layout put things: (start, spacing) per type. Layout 1: pars 10.., heads 300..;
+# layout 2: pars 110.., heads 10..; layout 3: pars 100.., heads 10.., Background 85, Hex 260..,
+# Scorpions 400..; layout 4 (2026-11-28, Fixed -> 6-Color -> swivels -> lasers): pars 10..,
+# 6-Color 200.., heads 260.., Scorpions 380.., Background 420. Frozen here on purpose: the
+# migration must not read DmxOutput's defaults, which are always the NEWEST layout.
+_DMX_LAYOUTS = {
+    1: {"par": (10, 10), "head": (300, 20)},
+    2: {"par": (110, 10), "head": (10, 20)},
+    3: {"par": (100, 10), "head": (10, 20), "amki": 85, "hex": (260, 10), "scorp": (400, 10)},
+    4: {"par": (10, 10), "head": (260, 20), "amki": 420, "hex": (200, 10), "scorp": (380, 10)},
+}
+_DMX_LAYOUT_NEWEST = 4
+_DMX_SLOTS = {"par": 19, "head": 4, "hex": 6, "scorp": 4}      # layout 4's room per type
+_DMX_OLD_SLOTS = {"par": 40, "head": 4, "hex": 8, "scorp": 4}  # what older layouts could hold
+
+
+def _dmx_layout_map(d, layout):
+    """{old address: layout-4 address} for every slot a layout-`layout` settings["dmx"] could have
+    used, found by RANGE (not by count) so a light that is switched off or beyond the count still
+    moves with its saved limits. An explicit start/spacing the user had saved is honoured as the
+    OLD position; the new ones are always the layout defaults. A hex slot past layout 4's room
+    (7th, 8th) is left out: it stays where it was, dark."""
+    old, new = _DMX_LAYOUTS[layout], _DMX_LAYOUTS[_DMX_LAYOUT_NEWEST]
+    out = {}
+
+    def span(kind, section):
+        st, sp = old[kind]
+        if section:
+            st, sp = int(section.get("start", st)), int(section.get("spacing", sp))
+        return st, sp
+
+    # heads first (below the pars), the Background, then the borrowed types, then the pars
+    claimed = set()
+    for kind in ("head", "scorp", "hex"):
+        if kind not in old:
+            continue
+        st, sp = span(kind, d.get({"head": "heads", "scorp": "scorp", "hex": "hex"}[kind]))
+        for k in range(_DMX_OLD_SLOTS[kind]):
+            if k < _DMX_SLOTS[kind]:
+                out[st + k * sp] = new[kind][0] + k * new[kind][1]
+            claimed.add(st + k * sp)
+    if "amki" in old:
+        st = int((d.get("amki") or {}).get("start", old["amki"]))
+        out[st] = new["amki"]
+        claimed.add(st)
+    st, sp = span("par", {k: d[k] for k in ("start", "spacing") if k in d})
+    for k in range(_DMX_OLD_SLOTS["par"]):
+        a = st + k * sp
+        if a not in claimed and k < _DMX_SLOTS["par"]:
+            out[a] = new["par"][0] + k * new["par"][1]
+    return {a: b for a, b in out.items() if a != b}
+
+
+def _dmx_layout_rekey(data, m):
+    """Rewrite everything settings.json keys by DMX address through `m` (old -> new): the Map's
+    light_map, swivel spots/limits, Stationary ticks, Disco-off ticks, laser limits, and the same
+    four inside every saved Room. Builds new dicts, so an old key landing on another old key
+    can't clobber it."""
+    def addr(a):                            # "dmx:N" strings; anything else (IPs) untouched
+        if isinstance(a, str) and is_dmx(a):
+            return "dmx:%d" % m.get(dmx_start(a), dmx_start(a))
+        return a
+
+    def key(k):                             # "<start>" keys
+        try:
+            return str(m.get(int(k), int(k)))
+        except (TypeError, ValueError):
+            return k
+
+    def lights(blob):
+        if not isinstance(blob, dict):
+            return blob
+        out = dict(blob)
+        if isinstance(blob.get("head_spots"), dict):
+            out["head_spots"] = {n: ({key(k): v for k, v in sp.items()} if isinstance(sp, dict) else sp)
+                                 for n, sp in blob["head_spots"].items()}
+        if isinstance(blob.get("spot_lights"), dict):
+            out["spot_lights"] = {n: ([addr(a) for a in v] if isinstance(v, list) else v)
+                                  for n, v in blob["spot_lights"].items()}
+        if isinstance(blob.get("head_disco_off"), list):
+            out["head_disco_off"] = [m.get(x, x) if isinstance(x, int) else x
+                                     for x in blob["head_disco_off"]]
+        return out
+
+    def lasers(blob):
+        if isinstance(blob, dict) and isinstance(blob.get("scorp_limits"), dict):
+            return dict(blob, scorp_limits={key(k): v for k, v in blob["scorp_limits"].items()})
+        return blob
+
+    if isinstance(data.get("light_map"), list):
+        data["light_map"] = [addr(a) for a in data["light_map"]]
+    top = lights({k: data[k] for k in ("head_spots", "spot_lights", "head_disco_off") if k in data})
+    data.update(top)
+    if isinstance(data.get("disco_lights"), list):      # the first version's key
+        data["disco_lights"] = [addr(a) for a in data["disco_lights"]]
+    if "scorp_limits" in data:
+        data["scorp_limits"] = lasers({"scorp_limits": data["scorp_limits"]})["scorp_limits"]
+    if isinstance(data.get("rooms"), dict):
+        data["rooms"] = {n: (dict(r, **{p: f(r[p]) for p, f in (("lights", lights), ("lasers", lasers))
+                                        if p in r}) if isinstance(r, dict) else r)
+                         for n, r in data["rooms"].items()}
+
+
 def _migrate_dmx_layout():
-    """Move a settings.json written with old DMX addresses to layout 3 (heads 10, 30, 50, 70;
-    pars 100, 110, ...). Layout 1 was pars 10, 20, ...; heads 300, 320, ...; layout 2 had the
-    pars from 110. The saved map's dmx: entries are renamed so every light keeps its place, and
-    an explicit old head start/spacing is dropped so the new defaults apply. Runs once per
-    step; returns True when it changed anything."""
+    """Move a settings.json written with an older DMX layout to the newest (4: Fixed pars 10..,
+    6-Color 200.., swivels 260.., Scorpions 380.., Background 420). Every light keeps its Map spot
+    and its saved limits (see _dmx_layout_rekey). Explicit start/spacing in the dmx block are
+    dropped so the new defaults apply, and the 6-Color / Fixed counts are clamped to layout 4's
+    room. Runs once; returns True when it changed anything."""
     changed = []
 
     def _mig(data):
         d = dict(data.get("dmx") or {})
-        if int(d.get("layout", 1)) >= 3:
+        layout = int(d.get("layout", 1))
+        if layout >= _DMX_LAYOUT_NEWEST:
             return
-        if int(d.get("layout", 1)) == 2:
-            # Pars 110.. -> 100.. (user, 2026-10-17: "first par on channel 100 instead of
-            # 110"). An explicit par start is the user's own and stays.
-            d["layout"] = 3
-            data["dmx"] = d
-            if "start" in d:
-                changed.append(True)
-                return
-            new = DmxOutput(dict(d, backend="null"))
-            lm = list(data.get("light_map") or [])
-            for i, a in enumerate(lm):
-                if isinstance(a, str) and is_dmx(a):
-                    st = dmx_start(a)
-                    if not new.is_head(st) and st >= 110 and st % 10 == 0:
-                        lm[i] = "dmx:%d" % (st - 10)
-            data["light_map"] = lm
-            changed.append(True)
-            return
-        h = dict(d.get("heads") or {})
-        old_hs, old_hsp = int(h.get("start", 300)), int(h.get("spacing", 20))
-        old_psp = int(d.get("spacing", 10))
+        m = _dmx_layout_map(d, layout)
+        _dmx_layout_rekey(data, m)
         for k in ("start", "spacing"):
-            h.pop(k, None)
-        d.pop("start", None)
-        d["heads"] = h
-        d["layout"] = 3
+            d.pop(k, None)
+        for sect in ("heads", "hex", "scorp", "amki"):
+            if isinstance(d.get(sect), dict):
+                d[sect] = {k: v for k, v in d[sect].items() if k not in ("start", "spacing")}
+        if isinstance(d.get("hex"), dict) and int(d["hex"].get("count", 0) or 0) > _DMX_SLOTS["hex"]:
+            d["hex"]["count"] = _DMX_SLOTS["hex"]
+        if int(d.get("count", 0) or 0) > _DMX_SLOTS["par"]:
+            d["count"] = _DMX_SLOTS["par"]
+        d["layout"] = _DMX_LAYOUT_NEWEST
         data["dmx"] = d
-        new = DmxOutput(dict(d, backend="null"))
-        lm = list(data.get("light_map") or [])
-        for i, a in enumerate(lm):
-            if not (isinstance(a, str) and is_dmx(a)):
-                continue
-            st = dmx_start(a)
-            if st >= old_hs and (st - old_hs) % old_hsp == 0:
-                lm[i] = "dmx:%d" % (new.head["start"] + (st - old_hs) // old_hsp * new.head_spacing)
-            elif st % old_psp == 0:
-                lm[i] = "dmx:%d" % new.par_start(st // old_psp - 1)
-        data["light_map"] = lm
         changed.append(True)
     mutate_settings(_mig)
     return bool(changed)

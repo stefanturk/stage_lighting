@@ -2926,7 +2926,7 @@
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
-          <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="40"
+          <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="19"
                  onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
         <span class="device-net">Wired</span>
       </div>
@@ -2994,7 +2994,7 @@
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
-          <input id="dmx-hex-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="8"
+          <input id="dmx-hex-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="6"
                  onchange="applyDmxHexCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
         <span class="device-net">Wired</span>
       </div>
@@ -6473,7 +6473,7 @@
       document.getElementById('dmx-amki-leds').checked = setResp.dmx_amki_leds !== false;
       document.getElementById('dmx-amki-uv').checked = setResp.dmx_amki_uv !== false;
       syncAllLasers();
-      amkiStart = setResp.dmx_amki_start || 85;
+      amkiStart = setResp.dmx_amki_start || 420;
       showAmkiAddr(!!setResp.dmx_amki_on);
       const hexIn = document.getElementById('dmx-hex-count');
       hexIn.max = setResp.dmx_hex_max || 8;
@@ -6706,7 +6706,7 @@
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }
 
-  let amkiStart = 85;
+  let amkiStart = 420;
   // Every DMX Background is set to the same address and they light as one (2026-10-18), so Map
   // places a single Background however many there are.
   function showAmkiAddr(on) {

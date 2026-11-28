@@ -23,12 +23,12 @@ def main():
     d = sl.DmxOutput({"backend": "null", "count": 3, "gamma": 1.0})
     before = bytes(d.buf)
     d.set_rgb(400, 255, 255, 255)           # a Scorpion's address with no Scorpion configured
-    d.set_rgb(105, 255, 255, 255)           # between two pars
-    d.set_rgb(130, 255, 255, 255)           # one past the last par
+    d.set_rgb(15, 255, 255, 255)           # between two pars
+    d.set_rgb(40, 255, 255, 255)           # one past the last par
     check("strangers write nothing", bytes(d.buf) == before)
-    d.set_rgb(110, 10, 20, 30)
+    d.set_rgb(20, 10, 20, 30)
     check("a real par still paints (dimmer 255, RGB on 2-4)",
-          list(d.buf[109:113]) == [255, 10, 20, 30], list(d.buf[109:113]))
+          list(d.buf[19:23]) == [255, 10, 20, 30], list(d.buf[19:23]))
     print("FAILED: %s" % FAILED if FAILED else "all ok")
     return 1 if FAILED else 0
 

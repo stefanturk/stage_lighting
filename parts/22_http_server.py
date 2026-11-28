@@ -217,7 +217,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_max": dmx_output().max_count(),
                             # So the panel can say what to set each fixture's address to.
                             "dmx_addresses": [dmx_start(a) for a in DmxOutput(
-                                dict(s.get("dmx") or {}, count=73, enabled=True, pars_on=True)).addresses()]})
+                                dict(s.get("dmx") or {}, count=DmxOutput.PAR_MAX, enabled=True, pars_on=True)).addresses()]})
             elif self.path == "/discover":
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash

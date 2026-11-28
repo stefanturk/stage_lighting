@@ -17,6 +17,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import stage_lighting as sl                                        # noqa: E402
+from hil._legacy_dmx import pin as _pin_legacy                 # noqa: E402
+_pin_legacy(sl)   # layout-3 addresses: these tests are about behaviour
 
 FAILED = []
 
