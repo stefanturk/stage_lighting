@@ -598,6 +598,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "beat_latency": engine.beat_latency,
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
+                    "auto_length": engine.auto_length,
                     **engine._auto_state_readout(),
                     "drift": engine.drift_amount,
                     "phase_origin": engine.phase_origin,
@@ -1126,6 +1127,13 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 ok, err = engine.set_favorite(scene, favorite)
                 self._json({"ok": ok, "error": err,
                             "favorite_scenes": engine.all_favorites()})
+            elif self.path == "/auto_length":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                if not engine.set_auto_length(body.get("value")):
+                    self.send_response(400); self.end_headers(); return
+                save_settings_keys(auto_length=engine.auto_length)
+                self._json({"auto_length": engine.auto_length})
             elif self.path == "/silence_fallback":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}

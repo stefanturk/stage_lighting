@@ -787,6 +787,9 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # blindly on a timer. A prolonged loss of lock naturally drags the average down to DARK with
     # no separate "how long has it been unlocked" timer needed. See _auto_choose_group.
     AUTO_WINDOW_BEATS = 64
+    # "Scene length": how many windows Auto Scene stays on one scene -- 1x = 16 bars, 2x = 32,
+    # 4x = 64 (see _auto_window_beats). Restored 2026-11-28 without the old "On Change".
+    AUTO_LENGTHS = {"1": 1, "2": 2, "4": 4}
     # 2026-09: raised from 0.30/0.60 — tracking got good enough that confidence sat above 0.60
     # almost all the time, so DARK had effectively stopped firing. Shifted the whole scheme up:
     # DARK now needs genuinely uncertain tracking (<0.70) to fire, and CRAZY only becomes
@@ -1109,6 +1112,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # average takes (CRAZY outright vs random(STANDARD, CRAZY) on every decision after). See
         # _auto_choose_group.
         self._auto_first_decision = True
+        self.auto_length = "1"          # Scene length: "1" | "2" | "4" (_auto_window_beats)
         # Last group a window boundary actually decided on ("DARK"/"STANDARD"/"CRAZY"), None before
         # the first decision. Published in /state (see _auto_state_readout) so the UI can show
         # what Auto Scene is doing, not just that it's on.

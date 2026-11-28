@@ -56,6 +56,9 @@ class _Eng(object):
     trap `stub-must-honour-the-collaborators-contract` records."""
     MANUAL_HOLD_SCENES = sl.SceneEngine.MANUAL_HOLD_SCENES
     AUTO_WINDOW_BEATS = sl.SceneEngine.AUTO_WINDOW_BEATS
+    AUTO_LENGTHS = sl.SceneEngine.AUTO_LENGTHS
+    auto_length = "1"
+    _auto_window_beats = sl.SceneEngine._auto_window_beats
     SCENE_GROUPS = sl.SceneEngine.SCENE_GROUPS
     AUTO_CONF_DARK_MAX = sl.SceneEngine.AUTO_CONF_DARK_MAX
     AUTO_CONF_NORMAL_MAX = sl.SceneEngine.AUTO_CONF_NORMAL_MAX

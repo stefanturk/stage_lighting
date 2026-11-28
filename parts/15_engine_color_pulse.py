@@ -407,7 +407,7 @@ class _EngineColorPulseMixin:
             pool = self._favorite_pool(group)
             candidates = [s for s in pool if s != restore] or pool
             bi = self._beat_index(max(0.05, self.tap.beat_seconds))
-            self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+            self._auto_window_next_beat = bi + self._auto_window_beats()
             self._auto_window_conf_sum = 0.0
             self._auto_window_conf_n = 0
             self._auto_first_decision = True
@@ -1059,7 +1059,7 @@ class _EngineColorPulseMixin:
                 # already did this and picked the actual scene; this just makes the same reset
                 # happen unconditionally, including with Auto Dim off (where nothing else does).
                 self._auto_current_group = "STANDARD"
-                self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                self._auto_window_next_beat = bi + self._auto_window_beats()
                 self._auto_window_conf_sum = 0.0
                 self._auto_window_conf_n = 0
                 self._auto_first_decision = True

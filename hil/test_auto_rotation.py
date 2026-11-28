@@ -45,6 +45,9 @@ class _Eng(object):
     """Enough SceneEngine to run the REAL _auto_loop body for one tick."""
     MANUAL_HOLD_SCENES = sl.SceneEngine.MANUAL_HOLD_SCENES
     AUTO_WINDOW_BEATS = sl.SceneEngine.AUTO_WINDOW_BEATS
+    AUTO_LENGTHS = sl.SceneEngine.AUTO_LENGTHS
+    auto_length = "1"
+    _auto_window_beats = sl.SceneEngine._auto_window_beats
     SCENE_GROUPS = sl.SceneEngine.SCENE_GROUPS
     AUTO_SCENES = sl.SceneEngine.AUTO_SCENES
     AUTO_CONF_DARK_MAX = sl.SceneEngine.AUTO_CONF_DARK_MAX

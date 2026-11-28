@@ -2858,6 +2858,17 @@
       </div>
     </div>
 
+    <!-- Scene length: how long Auto Scene stays on one scene (16 / 32 / 64 bars). -->
+    <div class="brightness-row">
+      <span class="drift-label">scene<br>length</span>
+      <div class="pt-row" id="auto-length-row" style="flex:1;margin:0"
+           title="How long Auto Scene stays on a scene: 16 bars (1x), 32 bars (2x) or 64 bars (4x)">
+        <button data-len="1" class="on" onclick="setAutoLength('1')" style="min-height:36px;flex-basis:50px">16 bars</button>
+        <button data-len="2" onclick="setAutoLength('2')" style="min-height:36px;flex-basis:50px">32 bars</button>
+        <button data-len="4" onclick="setAutoLength('4')" style="min-height:36px;flex-basis:50px">64 bars</button>
+      </div>
+    </div>
+
     <!-- Admin's buttons, pinned to the bottom edge of the screen like Map's toolbar. -->
     <div class="admin-footer">
     <!-- Views: Map / Devices / Health / Favorites / Audio — each opens a different view -->
@@ -4564,6 +4575,10 @@
       const spd = sceneSpeedCache[currentScene] ?? 1;
       updateSpeedBtns(spd);
     }
+    if (data.auto_length !== undefined && data.auto_length !== autoLength && !cmdHeld('auto_length')) {
+      autoLength = data.auto_length;
+      _paintAutoLength();
+    }
     if (data.auto !== undefined && data.auto !== autoMode && !cmdHeld('auto')) {
       autoMode = data.auto;
       const t = document.getElementById('auto-toggle');
@@ -5353,6 +5368,23 @@
   // Auto now runs on the server (one shared cycler), so every device agrees on
   // whether it's on and only ONE thing ever cycles the rig. This button just
   // toggles the shared flag; the scene/color changes arrive via the normal poll.
+  // Scene length: 16 / 32 / 64 bars (server: SceneEngine.set_auto_length)
+  let autoLength = '1';
+  function _paintAutoLength() {
+    document.querySelectorAll('#auto-length-row button').forEach(b =>
+      b.classList.toggle('on', b.dataset.len === autoLength));
+  }
+  function setAutoLength(v) {
+    holdCmd('auto_length');
+    autoLength = v;
+    _paintAutoLength();
+    fetch('/auto_length', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value: v }),
+    }).catch(() => {});
+  }
+
   let autoMode = false;   // mirrors the server's auto flag (synced in applyState)
 
   function setAutoMode(on) {

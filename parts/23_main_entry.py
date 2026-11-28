@@ -283,6 +283,8 @@ def main():
         engine.start_pulse()
         print("[pulse] Restoring Beat Light mode")
 
+    engine.auto_length = (str(settings.get("auto_length", "1"))
+                          if str(settings.get("auto_length", "1")) in SceneEngine.AUTO_LENGTHS else "1")
     engine.silence_fallback_enabled = bool(settings.get("silence_fallback_enabled", False))
     _pulse_style = settings.get("pulse_style")
     if _pulse_style not in ("soft", "medium", "hard", "reverse"):

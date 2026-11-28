@@ -845,7 +845,7 @@ class _EngineSetSceneMixin:
             # Snap the change targets to "the next beat grid position + a full interval"
             # so the first auto change is a full interval away, landing on a beat.
             bi = self._beat_index(self.tap.beat_seconds)
-            self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+            self._auto_window_next_beat = bi + self._auto_window_beats()
             self._auto_window_conf_sum = 0.0
             self._auto_window_conf_n = 0
             self._auto_first_decision = True
@@ -865,7 +865,7 @@ class _EngineSetSceneMixin:
         if not self.auto_on:
             return
         bi = self._beat_index(self.tap.beat_seconds)
-        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+        self._auto_window_next_beat = bi + self._auto_window_beats()
         self._auto_window_conf_sum = 0.0
         self._auto_window_conf_n = 0
 
@@ -896,7 +896,7 @@ class _EngineSetSceneMixin:
         if not self.auto_on:
             return
         bi = self._beat_index(max(0.05, self.tap.beat_seconds))
-        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+        self._auto_window_next_beat = bi + self._auto_window_beats()
         self._auto_window_conf_sum = 0.5
         self._auto_window_conf_n = 1
         self._auto_first_decision = False
@@ -914,6 +914,21 @@ class _EngineSetSceneMixin:
         r, g, b = self.AUTO_COLORS[idx]
         self._update_staged_color(r, g, b)
         self._apply_drift_to_scene(from_color_change=True)
+
+    def set_auto_length(self, value):
+        """Scene length: "1" | "2" | "4". Restarts the window from now so the new length
+        applies in full. False if not a length."""
+        value = str(value)
+        if value not in self.AUTO_LENGTHS:
+            return False
+        self.auto_length = value
+        bi = self._beat_index(max(0.05, self.tap.beat_seconds))
+        self._auto_window_next_beat = bi + self._auto_window_beats()
+        return True
+
+    def _auto_window_beats(self):
+        """Beats between Auto Scene picks: AUTO_WINDOW_BEATS x the Scene length (1/2/4)."""
+        return self.AUTO_WINDOW_BEATS * self.AUTO_LENGTHS.get(self.auto_length, 1)
 
     def _auto_choose_group(self):
         """Which scene GROUP the just-finished 16-bar window earns, per the auto-scene state
@@ -950,7 +965,7 @@ class _EngineSetSceneMixin:
         _auto_first_decision-gated CRAZY-outright rule in _auto_choose_group); the only thing a
         resume does differently is already done by the time this reads _auto_current_group, so
         there's nothing distinct left to show the operator."""
-        total_bars = self.AUTO_WINDOW_BEATS // 4
+        total_bars = self._auto_window_beats() // 4
         if self._auto_silent_active:
             return {
                 "auto_group": "SILENCE",
@@ -959,7 +974,7 @@ class _EngineSetSceneMixin:
                 "auto_window_conf": 0.0,
             }
         bi = self._beat_index(max(0.05, self.tap.beat_seconds))
-        start = self._auto_window_next_beat - self.AUTO_WINDOW_BEATS
+        start = self._auto_window_next_beat - self._auto_window_beats()
         bar = min(total_bars, max(0, int((bi - start) // 4)) + 1)
         n = self._auto_window_conf_n
         avg = (self._auto_window_conf_sum / n) if n else 0.0
@@ -1099,7 +1114,7 @@ class _EngineSetSceneMixin:
                     held = (self.current in self.MANUAL_HOLD_SCENES or self.current == "pulse"
                             or self._mapping_active or self._remap_active)
                     if parked or held:
-                        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                        self._auto_window_next_beat = bi + self._auto_window_beats()
                     # 16-bar confidence window (see the auto-scene state machine spec and
                     # _auto_choose_group): sample the instantaneous tempo confidence every tick,
                     # counting an unlocked PLL as 0, so a prolonged loss of lock drags the
@@ -1147,7 +1162,7 @@ class _EngineSetSceneMixin:
                         # things happening instead of one deliberate "new look."
                         self._auto_pick_color()
                         self._auto_first_decision = False
-                        self._auto_window_next_beat = bi + self.AUTO_WINDOW_BEATS
+                        self._auto_window_next_beat = bi + self._auto_window_beats()
                         self._auto_window_conf_sum = 0.0
                         self._auto_window_conf_n = 0
             except Exception as e:
