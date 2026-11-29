@@ -33,9 +33,11 @@ def ch5(d, k=0):
 
 print("the driver")
 d = D({"backend": "null", "count": 2, "enabled": True, "smooth_s": 0.0})
+check("always on (no setting)", d.hw_strobe_on)
+d.hw_strobe_on = False
 d.set_hw_strobe(8.0)
 d._apply_hw_strobe()
-check("off by default: a request does nothing", ch5(d) == 0 and not d.hw_strobe_on)
+check("with the switch forced off a request does nothing", ch5(d) == 0)
 
 d = D({"backend": "null", "count": 2, "enabled": True, "smooth_s": 0.0, "hw_strobe": True})
 d.set_rgb(10, 255, 0, 0)
@@ -81,6 +83,29 @@ d2 = sl.dmx_configure({"backend": "null", "count": 2, "enabled": True, "smooth_s
 d2._apply_hw_strobe()
 check("box unticked mid-strobe: reconfigure clears ch5 on every par",
       d2.buf[10 - 1 + 4] == 0 and d2.buf[20 - 1 + 4] == 0)
+
+print("swivels strobe too")
+d = D({"backend": "null", "count": 1, "enabled": True, "smooth_s": 0.0,
+       "heads": {"count": 1}, "wheel": {"count": 1}})
+d.set_rgb(260, 255, 0, 0)
+d.set_rgb(340, 255, 0, 0)
+d.set_hw_strobe(6.0)
+d._apply_hw_strobe()
+v = ch5(d)
+check("RGB swivel and Color-Wheel ch5 follow the pars", v > 10 and d.buf[260 - 1 + 4] == v and d.buf[340 - 1 + 4] == v,
+      (v, d.buf[259 + 4], d.buf[339 + 4]))
+d.set_rgb(260, 0, 0, 0)
+d.set_rgb(340, 0, 0, 0)
+check("black held back on the swivels while strobing (stay lit)", d.buf[340 - 1 + 5] > 0)
+d.set_hw_strobe(0)
+d._apply_hw_strobe()
+check("stop: swivel ch5 0 and the held-back black applied",
+      d.buf[259 + 4] == 0 and d.buf[339 + 4] == 0 and d.buf[340 - 1 + 5] == 0)
+check("RESET ch9 and auto ch8 untouched", d.buf[339 + 7] == 0 and d.buf[339 + 8] == 0)
+d2 = D({"backend": "null", "count": 0, "enabled": True, "heads": {"count": 1, "on": False}})
+d2.set_hw_strobe(6.0)
+d2._apply_hw_strobe()
+check("a switched-off swivel row is not strobed", d2.buf[259 + 4] == 0)
 
 print("lapse (a scene that dies can never leave the pars strobing)")
 d.set_hw_strobe(8.0)

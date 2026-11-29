@@ -50,8 +50,9 @@ for scene in ("mirror", "rainbow", "shift", "stars", "radar", "all", "strobe", "
     except Exception as e:                                    # noqa: BLE001
         err = repr(e)
     check("%-8s ticks without error" % scene, err is None, err or "")
-    check("%-8s RESET/auto/strobe/pattern stay 0" % scene,
-          all(dmx.buf[WH - 1 + n - 1] == 0 for n in (4, 5, 8, 9)))
+    # ch5 is the strobe: the Strobe scene (hardware strobe) legitimately drives it
+    check("%-8s RESET/auto/pattern stay 0%s" % (scene, "" if scene == "strobe" else ", strobe too"),
+          all(dmx.buf[WH - 1 + n - 1] == 0 for n in ((4, 8, 9) if scene == "strobe" else (4, 5, 8, 9))))
     check("%-8s colour channel never in the auto range" % scene, dmx.buf[WH - 1 + 2] <= 139)
     if scene in ("mirror", "rainbow", "shift"):
         check("%-8s the wheel head moves (pan or tilt range > 20)" % scene,

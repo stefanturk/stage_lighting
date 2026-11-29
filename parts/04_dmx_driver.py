@@ -157,12 +157,14 @@ class DmxOutput:
                 "start": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
                 "smooth_s": 0.1, "gamma": 2.2, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
-                "enabled": True, "hw_strobe": False}
-    # Hardware strobe for the Fixed 3-Color pars (opt-in, 2026-11-28; Devices > "HW strobe"):
-    # the Strobe SCENE sets the par's own strobe channel (ch5) instead of flashing the colour
-    # from software, so the flash rate is the light's own (steady, no 40 Hz frame limit) -- but
-    # it free-runs, NOT locked to the beat or to the bulbs/strips beside it. Betopper 7ch ch5:
-    # 0-10 off, 11-255 slow -> fast; the Hz range below is a GUESS to be tuned by eye at the rig.
+                "enabled": True}
+    # Hardware strobe (2026-11-28, always on): the Strobe SCENE sets the lights' own strobe
+    # channel (ch5 on the Fixed pars, the RGB+Laser swivels and the Color-Wheel swivels)
+    # instead of flashing the colour from software, so the flash rate is the light's own
+    # (steady, no 40 Hz frame limit) -- but it free-runs, NOT locked to the beat or to the
+    # bulbs/strips beside it. Betopper 7ch ch5: 0-10 off, 11-255 slow -> fast; the swivels' ch5
+    # is assumed the same (the RGB+Laser one was never tried). The Hz range below is a GUESS
+    # to be tuned by eye at the rig.
     # Beat-locked flashes (Beat Light, a held scene) stay software. One owner: the scene calls
     # set_hw_strobe() every tick, and it lapses by itself HW_STROBE_LAPSE_S after the last call,
     # so a scene that dies without cleaning up can never leave the pars strobing.
@@ -341,7 +343,7 @@ class DmxOutput:
         # ...and per type (Devices panel, one tick box a row like the Govee types): a par or head
         # switched off is skipped by Map and held dark; a head stays parked straight up.
         self.pars_on = bool(c.get("pars_on", True))
-        self.hw_strobe_on = bool(c.get("hw_strobe", False))     # the Devices tick box
+        self.hw_strobe_on = True            # always (a saved "hw_strobe" key is ignored)
         self._hw_hz = 0.0                   # what the Strobe scene last asked for
         self._hw_until = 0.0                # monotonic time that ask lapses
         self._hw_last = 0                   # ch5 value currently on the pars
@@ -589,26 +591,34 @@ class DmxOutput:
         f = max(0.0, min(1.0, (self._hw_hz - h0) / (h1 - h0)))
         return int(round(v0 + (v1 - v0) * f))
 
+    def _hw_strobe_slots(self):
+        """0-based buffer slots of every strobe channel: the live Fixed pars', and the ch5 of the
+        swivels whose row is switched on (RGB+Laser and Color-Wheel)."""
+        out = []
+        if self.PAR_STROBE_CH <= self.footprint:
+            out += [self.par_start(k) - 1 + self.PAR_STROBE_CH - 1 for k in range(self.live_pars())]
+        for st in self.head_starts:
+            if self.head_is_on(st):
+                out.append(st - 1 + 5 - 1)
+        return [i for i in out if 0 <= i < 512]
+
     def _apply_hw_strobe(self):
-        """Under no lock: put the current strobe value on every live par's ch5 when it changed."""
+        """Put the current strobe value on every strobe channel when it changed."""
         v = self._hw_value()
         if v == self._hw_last:
             return
+        pending = ()
         with self._lock:
-            for k in range(self.live_pars()):
-                i = self.par_start(k) - 1 + self.PAR_STROBE_CH - 1
-                if i < 512 and self.PAR_STROBE_CH <= self.footprint:
-                    self.buf[i] = v
-            if v == 0:
-                # Strobe over: a par whose black paint was held back while it strobed goes
-                # black now (nothing else may repaint it, the engine only sends on change)
-                for st in self._hw_black:
-                    for off in self.rgb:
-                        if 1 <= off <= self.footprint and st - 1 + off - 1 < 512:
-                            self.buf[st - 1 + off - 1] = 0
-                self._hw_black.clear()
+            for i in self._hw_strobe_slots():
+                self.buf[i] = v
             self._hw_last = v
+            if v == 0:
+                # Strobe over: a light whose black paint was held back while it strobed goes
+                # black now (nothing else may repaint it, the engine only sends on change)
+                pending, self._hw_black = tuple(self._hw_black), set()
             self._dirty = True
+        for st in pending:
+            self.set_rgb(st, 0, 0, 0)
 
     def is_head(self, start):
         return start in self._head_set
@@ -648,6 +658,8 @@ class DmxOutput:
                 fixed = h["fixed"] if wheel else self.head_fixed
                 for off, val in fixed.items():
                     off = int(off)
+                    if off == 5:
+                        val = self._hw_last     # the strobe channel: the Strobe scene's, else 0
                     if 1 <= off <= fp:
                         self.buf[base + off - 1] = max(0, min(255, int(val)))
                 # a Color-Wheel's dimmer IS its brightness: dark until a scene lights it. The
@@ -866,6 +878,11 @@ class DmxOutput:
             return
         if (not self.head_is_on(start)) if start in self._head_set else (not self.pars_on):
             return                      # that type is switched off in Devices: stay dark
+        if start in self._head_set and self._hw_last:
+            if max(r, g, b) == 0:       # hardware strobing: the swivels stay lit and flash
+                self._hw_black.add(start)
+                return
+            self._hw_black.discard(start)
         if start in self._wheel_set:
             self._set_wheel(start, r, g, b)
             return
@@ -932,7 +949,7 @@ class DmxOutput:
         lut = self._gamma_lut
         m = max(rgb)
         if m == 0 and self._hw_last:
-            self._hw_black.add(start)   # hardware strobing: the pars stay lit, the light flashes
+            self._hw_black.add(start)   # hardware strobing: the lights stay lit, they flash
             return                      # (a black held back here is applied when the strobe ends)
         self._hw_black.discard(start)
         if 0 < m and lut[m] < self.PAR_DMX_MIN:
@@ -946,7 +963,7 @@ class DmxOutput:
         with self._lock:
             for off, val in self.fixed.items():
                 if 1 <= off <= self.footprint:
-                    self.buf[base + off - 1] = self._hw_last if (off == self.PAR_STROBE_CH and self.hw_strobe_on) else val
+                    self.buf[base + off - 1] = self._hw_last if off == self.PAR_STROBE_CH else val
             for off, val in zip(self.rgb, out):
                 if 1 <= off <= self.footprint:
                     self.buf[base + off - 1] = val
