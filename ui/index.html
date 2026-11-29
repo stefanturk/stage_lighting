@@ -1629,6 +1629,7 @@
       text-align: center;
     }
     /* My lights dropdown (2026-11-28) */
+    .devices-section { margin: 18px 0 6px; font-size: 12px; letter-spacing: .14em; text-transform: uppercase; color: #8a9; font-weight: 600; }
     .mylights { position: relative; margin: 4px 0 10px; }
     .mylights-btn { min-height: 40px; padding: 6px 14px; border-radius: 10px; border: 1px solid #2a2a2a;
       background: #1c1c1c; color: #ddd; font-size: 14px; cursor: pointer; touch-action: manipulation; }
@@ -1637,7 +1638,7 @@
     .mylights-panel label { display: flex; align-items: center; gap: 10px; min-height: 40px; font-size: 14px; color: #ddd; }
     .mylights-panel input { width: 20px; height: 20px; }
     .mylights-panel .ml-note { color: #8a9; font-size: 12px; margin-left: auto; }
-    .my-light.ml-hidden { display: none; }
+    .my-light.ml-hidden, .mylights-panel.hidden { display: none; }
     /* Quantity steppers: big - and + so a finger can hit them (the browser's own spinners are tiny). */
     .qty-step { display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; }
     .qty-step .device-seg-input { width: 40px; -moz-appearance: textfield; appearance: textfield; }
@@ -2938,9 +2939,9 @@
           <span class="device-sku">All lasers</span>
         </label>
       </div>
+      <h4 class="devices-section">DMX lights</h4>
       <!-- "My lights" (2026-11-28): tick the kinds of light you own and only those rows show.
-           UI-only: nothing on the rig changes. A kind that has lights set up always shows (set its
-           qty to 0 to be able to hide it). Remembered on this device. -->
+           Unticking one that is set up also switches it off (its count is kept). Remembered on this device. -->
       <div class="mylights">
         <button type="button" id="mylights-btn" class="mylights-btn" onclick="toggleMyLights()" aria-expanded="false">My lights <span id="mylights-n"></span> &#9662;</button>
         <div id="mylights-panel" class="mylights-panel hidden"></div>
@@ -3065,6 +3066,7 @@
       </div>
       <div id="dmx-amki-hint" class="device-dmx-hint hidden"></div>
       </div>
+      <h4 class="devices-section">Wireless Govee lights</h4>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions page-actions">
         <!-- One button (2026-10-25: "Cancel and Save seems to do the same thing"): every box
@@ -6485,14 +6487,18 @@
     ['amki',  'Laser Background', 'dmx-amki-count'],
   ];
   const ML_LASERS = ['heads', 'scorp', 'amki'];
-  function _mlChosen() {
-    try { const v = JSON.parse(localStorage.getItem('myLights') || 'null'); if (Array.isArray(v)) return v; } catch (e) {}
-    return ['pars'];
+  // Stored as {key: true|false}. Unset: shown when lights of that kind are set up (Fixed 3-Color
+  // always shows to start with).
+  const ML_ON_BOX = {pars: 'dmx-pars-on', hex: 'dmx-hex-on', heads: 'dmx-heads-on',
+                     scorp: 'dmx-scorp-on', amki: 'dmx-amki-on'};
+  function _mlPrefs() {
+    try { const v = JSON.parse(localStorage.getItem('myLights2') || 'null'); if (v && !Array.isArray(v)) return v; } catch (e) {}
+    return {};
   }
   function _mlQty(id) { return parseInt((document.getElementById(id) || {}).value, 10) || 0; }
-  function _mlShown() {   // chosen, or already has lights set up
-    const ch = _mlChosen();
-    return MY_LIGHTS.filter(([k, , id]) => ch.includes(k) || _mlQty(id) > 0).map(m => m[0]);
+  function _mlShown() {
+    const pr = _mlPrefs();
+    return MY_LIGHTS.filter(([k, , id]) => k in pr ? pr[k] : (k === 'pars' || _mlQty(id) > 0)).map(m => m[0]);
   }
   function applyMyLights() {
     const shown = _mlShown();
@@ -6507,26 +6513,38 @@
   }
   function renderMyLights() {
     const panel = document.getElementById('mylights-panel');
-    const ch = _mlChosen();
+    const shown = _mlShown();
     panel.innerHTML = MY_LIGHTS.map(([k, name, id]) => {
       const q = _mlQty(id);
-      return `<label><input type="checkbox" ${q > 0 || ch.includes(k) ? 'checked' : ''} ${q > 0 ? 'disabled' : ''}
+      return `<label><input type="checkbox" ${shown.includes(k) ? 'checked' : ''}
         onchange="setMyLight('${k}', this.checked)"><span>${name}</span>${q > 0 ? `<span class="ml-note">${q} set up</span>` : ''}</label>`;
-    }).join('') + '<div class="device-dmx-hint">Tick what you own. To hide a kind you have set up, set its qty to 0 first.</div>';
+    }).join('') + '<div class="device-dmx-hint">Tick what you own. Unticking a kind switches it off and hides it; your count is kept.</div>';
   }
   function setMyLight(k, on) {
-    let ch = _mlChosen().filter(x => x !== k);
-    if (on) ch.push(k);
-    try { localStorage.setItem('myLights', JSON.stringify(ch)); } catch (e) {}
+    const pr = _mlPrefs(); pr[k] = on;
+    try { localStorage.setItem('myLights2', JSON.stringify(pr)); } catch (e) {}
+    // Unticking something that is set up also switches it off on the rig (the count is kept);
+    // ticking it back on switches it on again.
+    const m = MY_LIGHTS.find(x => x[0] === k);
+    const box = document.getElementById(ML_ON_BOX[k]);
+    if (m && box && _mlQty(m[2]) > 0 && box.checked !== on) {
+      box.checked = on;
+      box.dispatchEvent(new Event('change', { bubbles: true }));
+    }
     applyMyLights();
   }
-  function toggleMyLights() {
+  function toggleMyLights(force) {
     const panel = document.getElementById('mylights-panel');
-    const open = panel.classList.contains('hidden');
+    const open = typeof force === 'boolean' ? force : panel.classList.contains('hidden');
     panel.classList.toggle('hidden', !open);
     document.getElementById('mylights-btn').setAttribute('aria-expanded', open ? 'true' : 'false');
     if (open) renderMyLights();
   }
+  // a tap anywhere else closes it
+  document.addEventListener('click', e => {
+    const panel = document.getElementById('mylights-panel');
+    if (panel && !panel.classList.contains('hidden') && !e.target.closest('.mylights')) toggleMyLights(false);
+  });
   document.addEventListener('change', e => {
     if (e.target && e.target.closest && e.target.closest('#device-filter-modal')) applyMyLights();
   });
