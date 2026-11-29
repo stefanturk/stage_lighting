@@ -177,6 +177,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_enabled": dmx_output().enabled,
                             "dmx_head_max": DmxOutput.HEAD_MAX,
                             "dmx_pars_on": dmx_output().pars_on,
+                            "dmx_hw_strobe": dmx_output().hw_strobe_on,
                             "dmx_heads_on": dmx_output().heads_on,
                             "dmx_lasers_on": dmx_output().lasers_on,
                             "dmx_amki_on": dmx_output().amki_start is not None,
@@ -1214,6 +1215,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         or "dmx_amki_uv" in body or "dmx_amki_count" in body
                         or "dmx_hex_on" in body or "dmx_hex_count" in body
                         or "dmx_wheel_on" in body or "dmx_wheel_count" in body
+                        or "dmx_hw_strobe" in body
                         or "dmx_hex_uv" in body
                         or "dmx_scorp_on" in body or "dmx_scorp_count" in body
                         or "dmx_scorp_lasers" in body or "dmx_scorp_glide" in body
@@ -1223,6 +1225,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         d = dict(data.get("dmx") or {})
                         if "dmx_pars_on" in body:
                             d["pars_on"] = bool(body["dmx_pars_on"])
+                        if "dmx_hw_strobe" in body:
+                            d["hw_strobe"] = bool(body["dmx_hw_strobe"])
                         if "dmx_heads_on" in body:
                             d["heads"] = dict(d.get("heads") or {}, on=bool(body["dmx_heads_on"]))
                         if "dmx_lasers_on" in body:

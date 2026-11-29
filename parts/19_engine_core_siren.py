@@ -499,10 +499,16 @@ class _EngineCoreSirenMixin:
         # Every light on every flash. (2026-10-12 tried random half-rig clusters; the user read
         # them as lights being skipped and asked for all of them back, 2026-10-14.)
         n_slots = self._n_slots()
-        while not self._tls.stop.is_set() and self._is_current():
+        try:
+          while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             speed = self.scene_speeds.get('strobe', 1)
             half = max(0.03, self.tap.beat_seconds * self.SPEED_STROBE[speed] / 2)
+            # Fixed pars' own strobe (opt-in, DmxOutput.set_hw_strobe): told every tick, lapses
+            # by itself if this loop ever dies, and is stopped below on every way out.
+            d_ = _DMX[0]
+            if d_ is not None:
+                d_.set_hw_strobe(1.0 / (2.0 * half))
             tick = self._beat_index(half)
             if lit_parity is None:
                 lit_parity = tick % 2
@@ -526,6 +532,11 @@ class _EngineCoreSirenMixin:
                     # map never saw the dark half at all.
                     self._paint_reliable([None] * n_slots)
             self._tls.stop.wait(self._frame_wait_dt(half))
+        finally:
+            d_ = _DMX[0]
+            if d_ is not None:
+                d_.set_hw_strobe(0)
+                d_._apply_hw_strobe()       # off the wire now, not on the next 40 Hz tick
 
     # ── Hold-row scenes (2026-10-12) ──────────────────────────────────────────
     # Lightsabers, Wave, Siren and Stars: made to be HELD for a moment, never auto-picked

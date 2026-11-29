@@ -157,7 +157,19 @@ class DmxOutput:
                 "start": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
                 "smooth_s": 0.1, "gamma": 2.2, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
-                "enabled": True}
+                "enabled": True, "hw_strobe": False}
+    # Hardware strobe for the Fixed 3-Color pars (opt-in, 2026-11-28; Devices > "HW strobe"):
+    # the Strobe SCENE sets the par's own strobe channel (ch5) instead of flashing the colour
+    # from software, so the flash rate is the light's own (steady, no 40 Hz frame limit) -- but
+    # it free-runs, NOT locked to the beat or to the bulbs/strips beside it. Betopper 7ch ch5:
+    # 0-10 off, 11-255 slow -> fast; the Hz range below is a GUESS to be tuned by eye at the rig.
+    # Beat-locked flashes (Beat Light, a held scene) stay software. One owner: the scene calls
+    # set_hw_strobe() every tick, and it lapses by itself HW_STROBE_LAPSE_S after the last call,
+    # so a scene that dies without cleaning up can never leave the pars strobing.
+    PAR_STROBE_CH = 5
+    HW_STROBE_HZ = (1.0, 20.0)
+    HW_STROBE_VAL = (11, 255)
+    HW_STROBE_LAPSE_S = 0.6
     # Moving heads (settings "dmx" -> "heads"), a second fixture profile on the same universe.
     # 13-channel layout confirmed by eye on the first head, 2026-10-13 (address A010):
     #   1 pan (0..255 = ~450 deg)   2 tilt (128 = straight up; lower leans toward the plug side)
@@ -329,6 +341,10 @@ class DmxOutput:
         # ...and per type (Devices panel, one tick box a row like the Govee types): a par or head
         # switched off is skipped by Map and held dark; a head stays parked straight up.
         self.pars_on = bool(c.get("pars_on", True))
+        self.hw_strobe_on = bool(c.get("hw_strobe", False))     # the Devices tick box
+        self._hw_hz = 0.0                   # what the Strobe scene last asked for
+        self._hw_until = 0.0                # monotonic time that ask lapses
+        self._hw_last = 0                   # ch5 value currently on the pars
         h = dict(self.HEAD_DEFAULTS)
         h.update(c.get("heads") or {})
         self.head = h
@@ -553,6 +569,37 @@ class DmxOutput:
         """True when `start` is one of the live Fixed pars' own addresses."""
         k, rem = divmod(start - self.start, self.spacing)
         return rem == 0 and 0 <= k < self.live_pars()
+
+    def set_hw_strobe(self, hz):
+        """The Strobe scene asks the Fixed pars to strobe at `hz` flashes a second (0 = stop).
+        Ignored unless the Devices "HW strobe" box is on. Must be repeated: it lapses on its own."""
+        if not self.hw_strobe_on:
+            return
+        self._hw_hz = max(0.0, float(hz))
+        self._hw_until = time.monotonic() + self.HW_STROBE_LAPSE_S if hz > 0 else 0.0
+        if hz > 0:
+            self._ensure_thread()       # the sender thread is what puts it on the wire
+
+    def _hw_value(self):
+        """ch5 now: 0 unless a live Strobe-scene request is in force."""
+        if not self.hw_strobe_on or self._hw_hz <= 0 or time.monotonic() > self._hw_until:
+            return 0
+        (h0, h1), (v0, v1) = self.HW_STROBE_HZ, self.HW_STROBE_VAL
+        f = max(0.0, min(1.0, (self._hw_hz - h0) / (h1 - h0)))
+        return int(round(v0 + (v1 - v0) * f))
+
+    def _apply_hw_strobe(self):
+        """Under no lock: put the current strobe value on every live par's ch5 when it changed."""
+        v = self._hw_value()
+        if v == self._hw_last:
+            return
+        with self._lock:
+            for k in range(self.live_pars()):
+                i = self.par_start(k) - 1 + self.PAR_STROBE_CH - 1
+                if i < 512 and self.PAR_STROBE_CH <= self.footprint:
+                    self.buf[i] = v
+            self._hw_last = v
+            self._dirty = True
 
     def is_head(self, start):
         return start in self._head_set
@@ -875,6 +922,8 @@ class DmxOutput:
         rgb = [max(0, min(255, int(v))) for v in (r, g, b)]
         lut = self._gamma_lut
         m = max(rgb)
+        if m == 0 and self._hw_last:
+            return                      # hardware strobing: the pars stay lit, the light flashes
         if 0 < m and lut[m] < self.PAR_DMX_MIN:
             # A dim par stays dimly lit instead of rounding to off: the curve sends everything
             # under about 7% to 0 (5% -> 0.35), so the dim floor every scene rests at went
@@ -886,7 +935,7 @@ class DmxOutput:
         with self._lock:
             for off, val in self.fixed.items():
                 if 1 <= off <= self.footprint:
-                    self.buf[base + off - 1] = val
+                    self.buf[base + off - 1] = self._hw_last if (off == self.PAR_STROBE_CH and self.hw_strobe_on) else val
             for off, val in zip(self.rgb, out):
                 if 1 <= off <= self.footprint:
                     self.buf[base + off - 1] = val
@@ -983,6 +1032,7 @@ class DmxOutput:
         while not self._stop.is_set():
             _loop_cpu("dmx")
             now = time.monotonic()
+            self._apply_hw_strobe()
             with self._lock:
                 snap = bytes(self.buf) if self.enabled else self._off
                 dirty, self._dirty = self._dirty, False

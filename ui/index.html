@@ -2952,6 +2952,10 @@
           <input id="dmx-pars-on" type="checkbox" checked onchange="applyDmxTypeOn('pars', this)">
           <span class="device-sku">Fixed 3-Color</span>
         </label>
+        <label class="device-check" title="The Strobe scene flashes the Fixed 3-Color lights with their own strobe channel: steady at any speed, but NOT locked to the beat or to the bulbs and strips beside them. Off: the usual on-beat flash.">
+          <input id="dmx-hw-strobe" type="checkbox" onchange="applyDmxHwStrobe(this)">
+          <span class="device-sku">HW strobe</span>
+        </label>
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
@@ -6596,6 +6600,7 @@
       const allOn = setResp.dmx_enabled !== false;
       const parsOn = allOn && setResp.dmx_pars_on !== false;
       document.getElementById('dmx-pars-on').checked = parsOn;
+      document.getElementById('dmx-hw-strobe').checked = !!setResp.dmx_hw_strobe;
       dmxIn.disabled = !parsOn;
       dmxAddrs = setResp.dmx_addresses || [];
       showDmxAddrs(setResp.dmx_count || 0);
@@ -6905,6 +6910,12 @@
 
   // The Hex Pars' row (2026-11-02): on/off, Blacklight, qty.
   // Swivel Color-Wheel row (2026-11-28): on/off and qty, like the 6-Color row.
+  async function applyDmxHwStrobe(box) {
+    try {
+      await fetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                 body: JSON.stringify({ dmx_enabled: true, dmx_hw_strobe: box.checked }) });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
   let wheelAddrs = [];
   function showWheelAddrs() {
     const el = document.getElementById('dmx-wheel-hint');
