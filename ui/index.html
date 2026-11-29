@@ -3003,6 +3003,24 @@
       </div>
       <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
       </div>
+      <div class="my-light" data-light="wheel">
+      <!-- Swivel Color-Wheel (MINGJIE 60W, 9-channel mode, 2026-11-28): moves like the RGB+Laser
+           swivels, no lasers; its dimmer is its brightness and its colour is a wheel slot.
+           Set to A340, A350, ... -->
+      <div class="device-item">
+        <label class="device-check" title="Switch the Swivel Color-Wheel lights on/off. Off: dark, parked straight up, and Map skips them.">
+          <input id="dmx-wheel-on" type="checkbox" checked onchange="applyDmxWheel('on', this)">
+          <span class="device-sku">Swivel Color-Wheel</span>
+        </label>
+        <span style="flex:1"></span>
+        <span class="device-ips">qty</span>
+        <span class="device-seg">
+          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-wheel-count',-1)">−</button><input id="dmx-wheel-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
+                 onchange="applyDmxWheelCount(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-wheel-count',1)">+</button></span>lights</span>
+        <span class="device-net">Wired</span>
+      </div>
+      <div id="dmx-wheel-hint" class="device-dmx-hint hidden"></div>
+      </div>
       <div class="my-light" data-light="scorp">
       <!-- The borrowed Chauvet Scorpion aerial lasers (2026-11-02): their own thing, played by
            scene "feel" (HeadMotion.SCORP_FEEL), colour by the scene's vote. Placed on Map as a
@@ -6071,7 +6089,7 @@
         // The wired lights on their own line (2026-10-18): Fixed, Swivel and Background
         // together ("put DMX background on the same kind of text line as the other two").
         // .mapping-progress is white-space: pre-line.
-        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0) : '');
+        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0, mapping.found_wheel || 0) : '');
       document.getElementById('mapping-rescan-btn').classList.add('hidden');
       document.getElementById('mapping-scan-done-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
@@ -6110,7 +6128,7 @@
       document.getElementById('mapping-progress').textContent =
         `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`
         + ((mapping.found_dmx || 0) > 0
-            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0)})`
+            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0, mapping.found_wheel || 0)})`
             : '')
         + (cellsNeeded > mapping.found_count ? ` (${cellsNeeded} cells incl. strip segments)` : '')
         + ((mapping.lan_off || 0) > 0
@@ -6483,6 +6501,7 @@
     ['pars',  'Fixed 3-Color',    'dmx-count'],
     ['hex',   'Fixed 6-Color',    'dmx-hex-count'],
     ['heads', 'Swivel RGB+Laser', 'dmx-heads'],
+    ['wheel', 'Swivel Color-Wheel', 'dmx-wheel-count'],
     ['scorp', 'Laser Scorpion',   'dmx-scorp-count'],
     ['amki',  'Laser Background', 'dmx-amki-count'],
   ];
@@ -6490,7 +6509,7 @@
   // Stored as {key: true|false}. Unset: shown when lights of that kind are set up (Fixed 3-Color
   // always shows to start with).
   const ML_ON_BOX = {pars: 'dmx-pars-on', hex: 'dmx-hex-on', heads: 'dmx-heads-on',
-                     scorp: 'dmx-scorp-on', amki: 'dmx-amki-on'};
+                     scorp: 'dmx-scorp-on', amki: 'dmx-amki-on', wheel: 'dmx-wheel-on'};
   function _mlPrefs() {
     try { const v = JSON.parse(localStorage.getItem('myLights2') || 'null'); if (v && !Array.isArray(v)) return v; } catch (e) {}
     return {};
@@ -6605,6 +6624,13 @@
       hexIn.disabled = setResp.dmx_hex_on === false;
       document.getElementById('dmx-hex-uv').checked = setResp.dmx_hex_uv !== false;
       dmxOnMap = setResp.dmx_on_map || [];
+      const whIn = document.getElementById('dmx-wheel-count');
+      whIn.max = setResp.dmx_wheel_max || 4;
+      whIn.value = setResp.dmx_wheel_count || 0;
+      document.getElementById('dmx-wheel-on').checked = setResp.dmx_wheel_on !== false;
+      whIn.disabled = setResp.dmx_wheel_on === false;
+      wheelAddrs = setResp.dmx_wheel_addresses || [];
+      showWheelAddrs();
       hexAddrs = setResp.dmx_hex_addresses || [];
       showHexAddrs();
       const scIn = document.getElementById('dmx-scorp-count');
@@ -6746,13 +6772,14 @@
   // Map's "found" line: the wired count, naming the moving heads apart from the pars.
   // amki: the Laser Background (the AMKI laser) is counted in `total` but named on its own,
   // never as a Fixed light (2026-10-18).
-  function dmxFoundText(total, heads, amki, hex, scorp) {
-    const pars = Math.max(0, total - heads - (amki || 0) - (hex || 0) - (scorp || 0));
+  function dmxFoundText(total, heads, amki, hex, scorp, wheel) {
+    const pars = Math.max(0, total - heads - (amki || 0) - (hex || 0) - (scorp || 0) - (wheel || 0));
     const parts = [];
     if (pars) parts.push(`${pars} Fixed 3-Color`);
     if (heads) parts.push(`${heads} Swivel RGB+Laser`);
     if (amki) parts.push(`${amki} Laser Background`);
     if (hex) parts.push(`${hex} Fixed 6-Color`);
+    if (wheel) parts.push(`${wheel} Swivel Color-Wheel`);
     if (scorp) parts.push(`${scorp} Laser Scorpion`);
     return parts.join(' + ');
   }
@@ -6877,6 +6904,44 @@
   }
 
   // The Hex Pars' row (2026-11-02): on/off, Blacklight, qty.
+  // Swivel Color-Wheel row (2026-11-28): on/off and qty, like the 6-Color row.
+  let wheelAddrs = [];
+  function showWheelAddrs() {
+    const el = document.getElementById('dmx-wheel-hint');
+    const n = parseInt(document.getElementById('dmx-wheel-count').value, 10) || 0;
+    const on = document.getElementById('dmx-wheel-on').checked;
+    const list = on ? wheelAddrs.slice(0, n) : [];
+    el.classList.toggle('hidden', !list.length);
+    const unplaced = list.some(a => !dmxOnMap.includes(a));
+    el.textContent = list.length
+      ? 'Addresses ' + list.map(dmxA).join(', ') + (unplaced ? ' · not placed on Map' : '')
+      : '';
+  }
+  async function applyDmxWheel(part, box) {
+    const body = { dmx_enabled: true, dmx_wheel_on: box.checked };
+    const inp = document.getElementById('dmx-wheel-count');
+    inp.disabled = !box.checked;
+    if (box.checked && !(parseInt(inp.value, 10) > 0)) { inp.value = 1; body.dmx_wheel_count = 1; }
+    showWheelAddrs();
+    try {
+      await fetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                 body: JSON.stringify(body) });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+  async function applyDmxWheelCount(input) {
+    let n = parseInt(input.value, 10);
+    if (!Number.isFinite(n)) n = 0;
+    n = Math.max(0, Math.min(parseInt(input.max, 10) || 4, n));
+    input.value = n;
+    showWheelAddrs();
+    try {
+      await fetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                 body: JSON.stringify({ dmx_wheel_count: n }) });
+      input.classList.add('saved');
+      setTimeout(() => input.classList.remove('saved'), 600);
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
   let hexAddrs = [];
   let dmxOnMap = [];      // wired start addresses placed on Map (/settings dmx_on_map)
   function showHexAddrs() {

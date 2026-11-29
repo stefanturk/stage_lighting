@@ -185,6 +185,25 @@ class DmxOutput:
                      "motor_speed": 0, "ring_on": 128, "laser_on": 255,
                      "home_pan": 128, "home_tilt": 128, "pan_deg": 450, "tilt_deg": 180,
                      "pan_sign": 1, "tilt_sign": 1, "aim_offset_deg": -45.0}
+    # Swivel Color-Wheel (MINGJIE 60W moving head, 9-channel mode, 2026-11-28; from its manual):
+    #   1 pan  2 tilt  3 colour (0-139 picks a wheel slot, 140-255 = auto colour change)
+    #   4 pattern (0 = fixed)  5 strobe (0 = none)  6 dimmer  7 pan/tilt speed
+    #   8 auto mode (0 = off)  9 RESET (250-255 held 5 s resets the head: MUST stay 0)
+    # No RGB: brightness is the dimmer, colour is the nearest wheel slot. It moves exactly like
+    # the RGB+Laser swivels (it is one of the "heads": same pan/tilt/mirroring code), but has no
+    # laser or ring. Set its menu to bLAnd=bLAc (dark with no DMX) and SH 0.
+    # pan_deg 540 / tilt_deg 270 are GUESSES (typical for this class): check by eye and fix here.
+    WHEEL_MAX = 4
+    WHEEL_DEFAULTS = {"count": 0, "start": 340, "spacing": 10, "on": True}
+    WHEEL_PROFILE = {"footprint": 9, "pan": 1, "tilt": 2, "colour": 3, "dimmer": 6, "speed": 7,
+                     "rgbw": [], "ring": 0, "laser": 0, "fixed": {"4": 0, "5": 0, "8": 0, "9": 0},
+                     "motor_speed": 0, "home_pan": 128, "home_tilt": 128,
+                     "pan_deg": 540, "tilt_deg": 270, "pan_sign": 1, "tilt_sign": 1,
+                     "aim_offset_deg": -45.0}
+    # Wheel slots: (ch3 value, (r, g, b) it shows). Only the open/white slot is known; the rest
+    # are found by eye at the rig (the owner + Claude, with the rig itself driving -- never a second
+    # DMX sender) and added here. The nearest slot to the scene's colour is the one sent.
+    WHEEL_SLOTS = [(0, (255, 255, 255))]
     # The AMKI "15 Eyes" laser/LED party light (YSH-502), one of it, settings "dmx" -> "amki".
     # 11 channels, confirmed by eye 2026-10-17 (manual + poking, rig paused):
     #   1 mode (0 = DMX; higher = its own sound/auto shows)   2/3 red laser left/right
@@ -328,6 +347,22 @@ class DmxOutput:
         self.head_starts = [hs + k * self.head_spacing
                             for k in range(max(0, min(self.HEAD_MAX, int(h["count"]))))
                             if hs + k * self.head_spacing + self.head_footprint - 1 <= 512]
+        self.rgb_head_starts = list(self.head_starts)
+        # The Color-Wheel swivels join the same head machinery (pan/tilt/mirroring, the lists
+        # below) but keep their own channel table, found per start with profile().
+        wh = dict(self.WHEEL_DEFAULTS)
+        wh.update(c.get("wheel") or {})
+        self.wheel_on = bool(wh["on"])
+        self.wheel_count = max(0, min(self.WHEEL_MAX, int(wh["count"])))
+        wp = dict(self.WHEEL_PROFILE)
+        wp["fixed"] = dict(wp["fixed"])
+        self.wheel = wp
+        wsp = max(wp["footprint"], int(wh["spacing"]))
+        ws = max(1, int(wh["start"]))
+        self.wheel_starts = [ws + k * wsp for k in range(self.wheel_count)
+                             if ws + k * wsp + wp["footprint"] - 1 <= 512]
+        self._wheel_set = frozenset(self.wheel_starts)
+        self.head_starts = self.head_starts + self.wheel_starts
         self._head_set = frozenset(self.head_starts)
         self.head_fixed = {int(k): max(0, min(255, int(v))) for k, v in (h["fixed"] or {}).items()}
         a = dict(self.AMKI_DEFAULTS)
@@ -399,9 +434,9 @@ class DmxOutput:
         ease = {s - 1 + off - 1 for s in range(self.start, 513, self.spacing)
                 for off in self.rgb if 1 <= off <= self.footprint and s - 1 + off - 1 < 512}
         # a head's colour eases like a par's; its position is already glided by the engine
-        in_head = {s - 1 + k for s in self.head_starts for k in range(self.head_footprint)}
+        in_head = {s - 1 + k for s in self.head_starts for k in range(self.head_fp(s))}
         ease -= in_head
-        ease |= {s - 1 + int(off) - 1 for s in self.head_starts for off in h["rgbw"]}
+        ease |= {s - 1 + int(off) - 1 for s in self.rgb_head_starts for off in h["rgbw"]}
         if self.amki_start:         # the AMKI's LEDs ease like a par; its lasers/UV/motor don't
             am = set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
             ease -= am
@@ -435,10 +470,11 @@ class DmxOutput:
         # stays parked straight up instead, with its dimmer at 0.
         self._off = bytearray(512)
         for s in self.head_starts:
+            hp = self.profile(s)
             for key in ("pan", "tilt"):
-                off = int(h[key])
-                if 1 <= off <= self.head_footprint:
-                    self._off[s - 1 + off - 1] = max(0, min(255, int(h["home_" + key])))
+                off = int(hp[key])
+                if 1 <= off <= self.head_fp(s):
+                    self._off[s - 1 + off - 1] = max(0, min(255, int(hp["home_" + key])))
         self._off = bytes(self._off)
         self.prime_heads()
         for st in self.scorp_starts:    # dark (colour 0), DMX mode, aimed at home
@@ -447,12 +483,14 @@ class DmxOutput:
 
     def addresses(self):
         """The light_map addresses of the configured fixtures, in Map order: the Fixed pars
-        (dmx:10, 20, ...), the swivels (dmx:260, 280, ...), the Background (dmx:420) when it's on,
-        the 6-Color pars (dmx:200, ...), then the Scorpions (dmx:380, ...). Layout 4, 2026-11-28."""
+        (dmx:10, 20, ...), the swivels (dmx:260, 280, ...), the Color-Wheel swivels (dmx:340, ...), the
+        Background (dmx:420) when it's on, the 6-Color pars (dmx:200, ...), then the Scorpions
+        (dmx:380, ...). Layout 4, 2026-11-28."""
         if not self.enabled:
             return []
         return (["dmx:%d" % self.par_start(k) for k in range(self.live_pars())]
-                + (["dmx:%d" % s for s in self.head_starts] if self.heads_on else [])
+                + (["dmx:%d" % s for s in self.rgb_head_starts] if self.heads_on else [])
+                + (["dmx:%d" % s for s in self.wheel_starts] if self.wheel_on else [])
                 + (["dmx:%d" % self.amki_start] if self.amki_start else [])
                 + ["dmx:%d" % s for s in self.hex_starts]
                 + ["dmx:%d" % s for s in self.scorp_starts])
@@ -519,26 +557,52 @@ class DmxOutput:
     def is_head(self, start):
         return start in self._head_set
 
+    def is_wheel(self, start):
+        return start in self._wheel_set
+
+    def profile(self, start):
+        """The channel table of the head at `start`: the RGB+Laser swivels' or the Color-Wheel's."""
+        return self.wheel if start in self._wheel_set else self.head
+
+    def head_fp(self, start):
+        """How many channels the head at `start` owns."""
+        return int(self.profile(start)["footprint"])
+
+    @property
+    def any_heads_on(self):
+        """True while any kind of swivel is switched on (the RGB+Laser row or the Color-Wheel row)."""
+        return bool(self.heads_on or (self.wheel_on and self.wheel_starts))
+
+    def head_is_on(self, start):
+        return self.wheel_on if start in self._wheel_set else self.heads_on
+
     def prime_heads(self, only=None):
         """Write every head's constant channels and park it at home (straight up), so a head
         that no scene has painted yet still sits still, dark, and pointing up. `only`: just
         these starts (a reconfigure must not yank the heads already dancing back home)."""
-        h = self.head
         with self._lock:
             for s in (self.head_starts if only is None else only):
+                h = self.profile(s)
+                fp = self.head_fp(s)
+                wheel = s in self._wheel_set
                 base = s - 1
                 self._head_dim.pop(s, None)
                 self._head_lvl.pop(s, None)
                 self._head_cut.discard(s)
-                for off, val in self.head_fixed.items():
-                    if 1 <= off <= self.head_footprint:
-                        self.buf[base + off - 1] = val
-                for key, val in (("dimmer", 255), ("speed", h["motor_speed"]),
+                fixed = h["fixed"] if wheel else self.head_fixed
+                for off, val in fixed.items():
+                    off = int(off)
+                    if 1 <= off <= fp:
+                        self.buf[base + off - 1] = max(0, min(255, int(val)))
+                # a Color-Wheel's dimmer IS its brightness: dark until a scene lights it. The
+                # RGB heads' dimmer is held full (their colour carries the level).
+                for key, val in (("dimmer", 0 if wheel else 255), ("speed", h["motor_speed"]),
+                                 ("colour", self.wheel_colour_dmx(255, 255, 255)),
                                  ("pan", h["home_pan"] + h["pan_sign"] * float(
                                      h.get("aim_offset_deg", 0.0) or 0.0) / h["pan_deg"] * 255),
                                  ("tilt", h["home_tilt"]), ("ring", 0), ("laser", 0)):
-                    off = int(h[key])
-                    if 1 <= off <= self.head_footprint:
+                    off = int(h.get(key, 0))
+                    if 1 <= off <= fp and not (key == "colour" and not wheel):
                         self.buf[base + off - 1] = max(0, min(255, int(val)))
             self._dirty = True
 
@@ -551,18 +615,34 @@ class DmxOutput:
     # faint glow on these pars; raise it if they still read as off.
     PAR_DMX_MIN = 3
 
+    @classmethod
+    def wheel_colour_dmx(cls, r, g, b):
+        """ch3 for a Color-Wheel swivel showing (r, g, b): the nearest slot in WHEEL_SLOTS (never
+        the 140-255 auto-change range, which no slot may use)."""
+        best = min(cls.WHEEL_SLOTS, key=lambda sl: sum((a - c) ** 2 for a, c in zip(sl[1], (r, g, b))))
+        return max(0, min(139, int(best[0])))
+
     def _write_head_dimmer(self, start):
         """Under self._lock: the dimmer channel from the asked-for dimmer, cut near black."""
         dim = self._head_dim.get(start, 1.0)
         lvl = dim * self._head_lvl.get(start, 1.0)
+        wheel = start in self._wheel_set
         if not self.beam_cut:
             self._head_cut.discard(start)
         elif lvl < self.BEAM_CUT[0]:
             self._head_cut.add(start)
         elif lvl > self.BEAM_CUT[1]:
             self._head_cut.discard(start)
-        out = 0.0 if start in self._head_cut else dim
-        self.buf[start - 1 + int(self.head["dimmer"]) - 1] = max(0, min(255, int(round(out * 255))))
+        if start in self._head_cut:
+            out = 0.0
+        elif wheel:
+            out = lvl           # no RGB: the dimmer carries the whole brightness (and its curve)
+        else:
+            out = dim
+        v = max(0, min(255, int(round(out * 255))))
+        if wheel:
+            v = self._gamma_lut[v]
+        self.buf[start - 1 + int(self.profile(start)["dimmer"]) - 1] = v
 
     # A laser level 0..1 on the wire: off below LASER_OFF_LV, else from LASER_DMX_LO (the
     # faintest step that shows: 40 by eye on the AMKI, 20 is off; GUESSED the same for the
@@ -584,7 +664,7 @@ class DmxOutput:
         one head; None = leave."""
         if start not in self._head_set:
             return
-        h = self.head
+        h = self.profile(start)
         base = start - 1
         with self._lock:
             for key, val in (("pan", pan), ("tilt", tilt)):
@@ -592,8 +672,8 @@ class DmxOutput:
                     self.buf[base + int(h[key]) - 1] = max(0, min(255, int(round(val))))
             # ring: True/False or a raw pattern value; laser: True/False or a 0..1 level
             for key, val in (("ring", ring), ("laser", laser)):
-                if val is None:
-                    continue
+                if val is None or not int(h.get(key, 0)):
+                    continue            # (a Color-Wheel swivel has neither)
                 if val is True or val is False:
                     val = int(h[key + "_on"]) if val else 0
                 elif key == "laser":
@@ -630,7 +710,8 @@ class DmxOutput:
 
     def set_ring_speed(self, start, val):
         """The ring's spin speed (ch12, 0..255) on one head; normally held 0 as a fixed channel."""
-        if start not in self._head_set or "12" not in {str(k) for k in self.head["fixed"]}:
+        if start not in self._head_set or start in self._wheel_set \
+                or "12" not in {str(k) for k in self.head["fixed"]}:
             return
         with self._lock:
             i = start - 1 + 12 - 1
@@ -645,7 +726,12 @@ class DmxOutput:
         a beam Chase/Sparkle switched off reads black."""
         if start not in self._head_set:
             return "#000000", False
-        h, base = self.head, start - 1
+        h, base = self.profile(start), start - 1
+        if start in self._wheel_set:            # no RGB: the beam is the dimmer's grey
+            with self._lock:
+                v = self._gamma_lut.index(self.buf[base + int(h["dimmer"]) - 1]) \
+                    if self.buf[base + int(h["dimmer"]) - 1] in self._gamma_lut else 0
+            return "#%02x%02x%02x" % (v, v, v), False
         with self._lock:
             r, g, b, w = (self.buf[base + int(c) - 1] for c in h["rgbw"])
             dim = self.buf[base + int(h["dimmer"]) - 1] / 255.0
@@ -722,8 +808,11 @@ class DmxOutput:
             # spot only places it (and takes a finger), so the pixel stops here -- the par
             # path below would write a par's channels over its pattern/colour/strobe.
             return
-        if (not self.heads_on) if start in self._head_set else (not self.pars_on):
+        if (not self.head_is_on(start)) if start in self._head_set else (not self.pars_on):
             return                      # that type is switched off in Devices: stay dark
+        if start in self._wheel_set:
+            self._set_wheel(start, r, g, b)
+            return
         if start in self._head_set:
             # A spin scene lights the head by its own turn (HeadMotion): hold the last lit
             # colour through the scene's dark moments, and a tint (Siren) replaces the colour
@@ -801,6 +890,40 @@ class DmxOutput:
             for off, val in zip(self.rgb, out):
                 if 1 <= off <= self.footprint:
                     self.buf[base + off - 1] = val
+            self._dirty = True
+        self._ensure_thread()
+
+    def _set_wheel(self, start, r, g, b):
+        """One Color-Wheel swivel's colour: no LEDs to mix, so brightness is the dimmer and the
+        colour is the nearest wheel slot. The same overrides as the RGB swivels (a mic's spot, a
+        location scene at full) set the level; hold-through-dark and tints work the same."""
+        if max(r, g, b) > 0:
+            self._head_last[start] = (r, g, b)
+        elif self.head_hold:
+            r, g, b = self._head_last.get(start, (0, 0, 0))
+        tint = self.head_tint.get(start)
+        if tint:
+            lvl = max(r, g, b) / 255.0
+            r, g, b = (int(round(c * lvl)) for c in tint)
+        ov = self.head_override.get(start)
+        if ov is not None:
+            lvl, (r, g, b) = int(ov[0]) / 255.0, (255, 255, 255)
+        elif start in self.head_blank:
+            lvl = 0.0                   # beam dark by design (it has no laser/ring to show)
+        elif self.head_full in ("white", "full"):
+            lvl, (r, g, b) = 1.0, (255, 255, 255)
+        elif self.head_full == "colour":
+            if max(r, g, b) == 0:
+                r, g, b = self._head_last.get(start, (255, 255, 255))
+            lvl = 1.0
+        else:
+            lvl = max(r, g, b) / 255.0
+        with self._lock:
+            off = int(self.wheel["colour"])
+            self.buf[start - 1 + off - 1] = self.wheel_colour_dmx(r, g, b) if max(r, g, b) else \
+                self.buf[start - 1 + off - 1]       # dark: keep the slot, no wheel swing
+            self._head_lvl[start] = lvl
+            self._write_head_dimmer(start)
             self._dirty = True
         self._ensure_thread()
 
@@ -898,9 +1021,10 @@ class DmxOutput:
             for off in self.rgb:
                 if 1 <= off <= self.footprint and base + off - 1 < 512:
                     f[base + off - 1] = 0
-        off = int(self.head["dimmer"])
-        for st in self.head_starts:
-            f[st - 1 + off - 1] = 0
+        for st in self.rgb_head_starts:
+            f[st - 1 + int(self.head["dimmer"]) - 1] = 0
+        for st in self.wheel_starts:        # its dimmer is its brightness
+            f[st - 1 + int(self.wheel["dimmer"]) - 1] = 0
         if self.amki_start:
             for off in self.AMKI_CH["rgb"]:
                 f[self.amki_start - 1 + off - 1] = 0
@@ -1208,25 +1332,27 @@ def dmx_configure(cfg):
         # removed head keeps its position, so it doesn't swing to pan 0 / tilt 0 as it goes dark.
         owned = {new.par_start(k) - 1 + j
                  for k in range(new.live_pars()) for j in range(new.footprint)}
-        owned |= {s - 1 + j for s in new.head_starts for j in range(new.head_footprint)}
+        owned |= {s - 1 + j for s in new.head_starts for j in range(new.head_fp(s))}
         owned |= new.extras_owned()
         for s in old.head_starts:
             if s not in new._head_set:
-                owned |= {s - 1 + int(old.head[k]) - 1 for k in ("pan", "tilt")}
+                owned |= {s - 1 + int(old.profile(s)[k]) - 1 for k in ("pan", "tilt")}
         for i in range(512):
             if i not in owned:
                 new.buf[i] = 0
         # a head that was just added starts at home, not 0,0
         new.prime_heads(only=[s for s in new.head_starts if s not in old._head_set])
         if not new.heads_on:            # switched off: home, beam dark
-            new.prime_heads()
+            new.prime_heads(only=new.rgb_head_starts)
             with new._lock:
-                for s in new.head_starts:
+                for s in new.rgb_head_starts:
                     for off in new.head["rgbw"]:
                         new.buf[s - 1 + int(off) - 1] = 0
+        if not new.wheel_on and new.wheel_starts:
+            new.prime_heads(only=new.wheel_starts)
     if not new.lasers_on:               # lasers switched off: out at once, not on the next tick
         with new._lock:
-            for s in new.head_starts:
+            for s in new.rgb_head_starts:
                 new.buf[s - 1 + int(new.head["laser"]) - 1] = 0
     if new.amki_start and not (new.amki_lasers_on and new.amki_leds_on and new.amki_uv_on):
         with new._lock:

@@ -168,12 +168,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "row_count": len(engine._rows()),
                             # Wired DMX fixtures Map adds to its line (DmxOutput).
                             "dmx_count": dmx_output().count,
-                            "dmx_heads": len(dmx_output().head_starts),
+                            "dmx_heads": len(dmx_output().rgb_head_starts),
                             "dmx_head_addresses": DmxOutput(dict(
                                 s.get("dmx") or {}, heads=dict(
                                     (s.get("dmx") or {}).get("heads") or {},
                                     count=DmxOutput.HEAD_MAX))
-                            ).head_starts,
+                            ).rgb_head_starts,
                             "dmx_enabled": dmx_output().enabled,
                             "dmx_head_max": DmxOutput.HEAD_MAX,
                             "dmx_pars_on": dmx_output().pars_on,
@@ -189,6 +189,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                 s.get("dmx") or {}, amki=dict(
                                     (s.get("dmx") or {}).get("amki") or {}, on=True))
                             ).amki_start,
+                            "dmx_wheel_on": dmx_output().wheel_on,
+                            "dmx_wheel_count": len(dmx_output().wheel_starts),
+                            "dmx_wheel_max": DmxOutput.WHEEL_MAX,
+                            "dmx_wheel_addresses": DmxOutput(dict(
+                                s.get("dmx") or {}, wheel=dict(
+                                    (s.get("dmx") or {}).get("wheel") or {}, on=True,
+                                    count=DmxOutput.WHEEL_MAX))
+                            ).wheel_starts,
                             "dmx_hex_on": dmx_output().hex_on,
                             "dmx_hex_count": dmx_output().hex_count,
                             "dmx_hex_max": DmxOutput.HEX_MAX,
@@ -454,7 +462,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "pulse_enabled": engine.pulse_enabled,
                     # Moving heads: the UI shows the laser button + Disco Ball only when > 0.
                     "heads": (len(dmx_output().head_starts)
-                              if dmx_output().enabled and dmx_output().heads_on else 0),
+                              if dmx_output().enabled and dmx_output().any_heads_on else 0),
                     "laser_on": engine.heads.laser_on,
                     "lasers_allowed": dmx_output().lasers_on,
                     "head_point": dict(engine.heads.point_state(),
@@ -684,8 +692,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         # line shows them separately and the grid step's found_count includes them.
                         "found_dmx": len(dmx_output().addresses()),
                         # ...of which moving heads, so the readout can name them apart
-                        "found_heads": (len(dmx_output().head_starts)
+                        "found_heads": (len(dmx_output().rgb_head_starts)
                                         if dmx_output().enabled else 0),
+                        "found_wheel": (len(dmx_output().wheel_starts)
+                                        if dmx_output().enabled and dmx_output().wheel_on else 0),
                         # ...and the DMX Background (the AMKI laser), listed on its own
                         "found_amki": (1 if dmx_output().enabled and dmx_output().amki_start
                                        else 0),
@@ -1203,6 +1213,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         or "dmx_amki_lasers" in body or "dmx_amki_leds" in body
                         or "dmx_amki_uv" in body or "dmx_amki_count" in body
                         or "dmx_hex_on" in body or "dmx_hex_count" in body
+                        or "dmx_wheel_on" in body or "dmx_wheel_count" in body
                         or "dmx_hex_uv" in body
                         or "dmx_scorp_on" in body or "dmx_scorp_count" in body
                         or "dmx_scorp_lasers" in body or "dmx_scorp_glide" in body
@@ -1247,6 +1258,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             if "dmx_scorp_" + key in body:
                                 d["scorp"] = dict(d.get("scorp") or {},
                                                   **{key: bool(body["dmx_scorp_" + key])})
+                        # The Color-Wheel swivels' row (2026-11-28): on, qty
+                        if "dmx_wheel_on" in body:
+                            d["wheel"] = dict(d.get("wheel") or {}, on=bool(body["dmx_wheel_on"]))
+                        if "dmx_wheel_count" in body:
+                            try:
+                                n = max(0, min(DmxOutput.WHEEL_MAX, int(body["dmx_wheel_count"])))
+                            except (TypeError, ValueError):
+                                n = None
+                            if n is not None:
+                                d["wheel"] = dict(d.get("wheel") or {}, count=n)
                         if "dmx_scorp_count" in body:
                             try:
                                 n = max(0, min(DmxOutput.SCORP_MAX, int(body["dmx_scorp_count"])))

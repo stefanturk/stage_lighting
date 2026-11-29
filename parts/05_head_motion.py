@@ -1661,7 +1661,7 @@ class HeadMotion:
         last = time.monotonic()
         while True:
             dmx = _DMX[0]
-            heads = bool(dmx is not None and dmx.head_starts and dmx.enabled and dmx.heads_on)
+            heads = bool(dmx is not None and dmx.head_starts and dmx.enabled and dmx.any_heads_on)
             amki = bool(dmx is not None and dmx.amki_start and dmx.enabled)
             hexes = bool(dmx is not None and dmx.hex_starts and dmx.enabled)
             scorps = bool(dmx is not None and dmx.scorp_starts and dmx.enabled)
@@ -2298,7 +2298,6 @@ class HeadMotion:
             siren = (SceneEngine._hue_rgb(hs[0], hs[1]), SceneEngine._hue_rgb(hue_add(hs[0], 0.5), hs[1]))
             per = self.SIREN_FLIPS[max(0, min(3, eng.scene_speeds.get("siren", 1)))]
             flip = eng._beat_index(beat_s / per) % 2
-        h = dmx.head
         turn = self._turn(name)
         all_dark, lits = bool(team), []
         levels = {}
@@ -2410,6 +2409,7 @@ class HeadMotion:
                 dmx.set_rgb(start, *self._rgb(start))
             all_dark = all_dark and dark
             lits.append(1.0 if dmx.head_full else self._lit(start))
+            h = dmx.profile(start)          # an RGB+Laser swivel's channels, or a Color-Wheel's
             dmx.set_head(start,
                          pan=h["home_pan"] + h["pan_sign"] * pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + h["tilt_sign"] * tilt / float(h["tilt_deg"]) * 255.0,
