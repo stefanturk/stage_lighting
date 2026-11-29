@@ -436,7 +436,8 @@ class _EngineHbPulseMixin:
                     slot = row[ci]
                     if slot not in live:
                         continue
-                    w = slot_weight[slot]
+                    # (slots can outnumber the weights for a moment while strips attach at startup)
+                    w = slot_weight[slot] if slot < len(slot_weight) else 0.5
                     if washing:
                         # cell_rgb reads h, s, v from this scope when it is called, so setting
                         # them per slot is what gives each slot its place in a colour wash.
