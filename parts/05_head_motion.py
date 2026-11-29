@@ -1964,6 +1964,17 @@ class HeadMotion:
         cache[key] = (a, b, fold)
         return cache[key]
 
+    def _fold_tilt(self, tilt):
+        """A lean past upright, folded back for a head whose limits forbid facing the other way.
+        A pendulum (Shift, Rainbow: tilt = amp * sin) is stretched onto the allowed side -- 0 to
+        amp, one smooth swing per cycle, so it goes out AND back. abs() bounced it off upright at
+        double speed, which read as "swings up but not back" (2026-11-28). Other moves: abs()."""
+        spec = self.spec
+        if spec.get("block") == "swing":
+            amp = float(spec["amp"])
+            return (max(-amp, min(amp, tilt)) + amp) / 2.0
+        return abs(tilt)
+
     def _scene_pose(self, start, k, n, side, d, now, beat_s, eng):
         """(pan, tilt, beam 0..1) the scene's move wants for one head right now."""
         spec = self.spec
@@ -2307,7 +2318,7 @@ class HeadMotion:
                     # upright folded back (it would face the other way, toward the wall)
                     a, b, fold = self._pan_range(start, k, n, side, d, now, beat_s, eng, lim)
                     squeeze = self._squeeze(a, b, lim[0], lim[1])
-                    pan, tilt = squeeze(pan), (abs(tilt) if fold else tilt)
+                    pan, tilt = squeeze(pan), (self._fold_tilt(tilt) if fold else tilt)
             if name == "siren":
                 tints[start] = siren[(k + flip) % 2]
             if name in self.BEAM_TWINKLE:
@@ -2325,7 +2336,7 @@ class HeadMotion:
             if ro is not None:
                 (rp, rt), w, ro_lit = ro
                 if squeeze is not None:     # the wake-up X keeps inside the limits too
-                    rp, rt = squeeze(rp), (abs(rt) if fold else rt)
+                    rp, rt = squeeze(rp), (self._fold_tilt(rt) if fold else rt)
                 pan, tilt = pan + (rp - pan) * w, tilt + (rt - tilt) * w
                 if ro_lit:
                     want = 1.0
