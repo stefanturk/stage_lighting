@@ -801,7 +801,7 @@ class _EngineCoreSirenMixin:
                     # the burst's opposite colour fades in rather than flipping at full
                     turn = self._smooth(g / self.STARS_TURN)
                 if lvl < 0.03:
-                    self._set_slot(s_, 0, 0, 0)
+                    self._set_slot(s_, 0, 0, 0, on=False)   # truly dark, not "on at black"
                 elif turn <= 0.0:
                     self._set_slot(s_, *self._hue_rgb(h, sat, min(1.0, lvl)))
                 else:
