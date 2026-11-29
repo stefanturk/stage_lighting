@@ -1628,6 +1628,16 @@
       padding: 4px 6px;
       text-align: center;
     }
+    /* Quantity steppers: big - and + so a finger can hit them (the browser's own spinners are tiny). */
+    .qty-step { display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; }
+    .qty-step .device-seg-input { width: 40px; -moz-appearance: textfield; appearance: textfield; }
+    .qty-step .device-seg-input::-webkit-outer-spin-button,
+    .qty-step .device-seg-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    .qty-btn { width: 40px; height: 36px; font-size: 22px; line-height: 1; padding: 0; color: #ddd;
+      background: #1c1c1c; border: 1px solid #2a2a2a; border-radius: 8px; cursor: pointer;
+      touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+    .qty-btn:active { background: #2a2a2a; border-color: #4a9; }
+    .qty-step:has(input:disabled) .qty-btn { opacity: .3; pointer-events: none; }
     .device-seg-input:focus { outline: none; border-color: #4a9; }
     /* Flashed green by applySegCount when the change has landed on the rig. */
     .device-seg-input.saved { border-color: #4a9; }
@@ -2926,8 +2936,8 @@
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
-          <input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="19"
-                 onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-count',-1)">−</button><input id="dmx-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="19"
+                 onchange="applyDmxCount(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-count',1)">+</button></span>lights</span>
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-addr-hint" class="device-dmx-hint hidden"></div>
@@ -2945,8 +2955,8 @@
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
-          <input id="dmx-heads" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
-                 onchange="applyDmxHeads(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-heads',-1)">−</button><input id="dmx-heads" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
+                 onchange="applyDmxHeads(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-heads',1)">+</button></span>lights</span>
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
@@ -2975,8 +2985,8 @@
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
-          <input id="dmx-amki-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
-                 onchange="applyDmxAmkiCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-amki-count',-1)">−</button><input id="dmx-amki-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
+                 onchange="applyDmxAmkiCount(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-amki-count',1)">+</button></span>lights</span>
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-amki-hint" class="device-dmx-hint hidden"></div>
@@ -2994,8 +3004,8 @@
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
-          <input id="dmx-hex-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="6"
-                 onchange="applyDmxHexCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-hex-count',-1)">−</button><input id="dmx-hex-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="6"
+                 onchange="applyDmxHexCount(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-hex-count',1)">+</button></span>lights</span>
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-hex-hint" class="device-dmx-hint hidden"></div>
@@ -3023,8 +3033,8 @@
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
         <span class="device-seg">
-          <input id="dmx-scorp-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
-                 onchange="applyDmxScorpCount(this)" onkeydown="if (event.key === 'Enter') this.blur()">lights</span>
+          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-scorp-count',-1)">−</button><input id="dmx-scorp-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
+                 onchange="applyDmxScorpCount(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-scorp-count',1)">+</button></span>lights</span>
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-scorp-hint" class="device-dmx-hint hidden"></div>
@@ -6437,6 +6447,19 @@
 
   function escAttr(s) {
     return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  // Big - / + buttons beside a quantity box: step, clamp to the box's own min/max, then fire the
+  // same change handler typing a number would.
+  function qtyStep(id, d) {
+    const inp = document.getElementById(id);
+    if (!inp || inp.disabled) return;
+    const lo = inp.min === '' ? 0 : parseInt(inp.min, 10);
+    const hi = inp.max === '' ? 999 : parseInt(inp.max, 10);
+    const v = Math.max(lo, Math.min(hi, (parseInt(inp.value, 10) || 0) + d));
+    if (String(v) === inp.value) return;
+    inp.value = v;
+    inp.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
   async function openDeviceFilter() {
