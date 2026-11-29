@@ -169,7 +169,7 @@ class DmxOutput:
     PAR_STROBE_CH = 5
     HW_STROBE_HZ = (1.0, 20.0)
     HW_STROBE_VAL = (11, 255)
-    HW_STROBE_LAPSE_S = 0.6
+    HW_STROBE_LAPSE_S = 1.5
     # Moving heads (settings "dmx" -> "heads"), a second fixture profile on the same universe.
     # 13-channel layout confirmed by eye on the first head, 2026-10-13 (address A010):
     #   1 pan (0..255 = ~450 deg)   2 tilt (128 = straight up; lower leans toward the plug side)
@@ -345,6 +345,7 @@ class DmxOutput:
         self._hw_hz = 0.0                   # what the Strobe scene last asked for
         self._hw_until = 0.0                # monotonic time that ask lapses
         self._hw_last = 0                   # ch5 value currently on the pars
+        self._hw_black = set()              # pars whose black paint was held back while strobing
         h = dict(self.HEAD_DEFAULTS)
         h.update(c.get("heads") or {})
         self.head = h
@@ -598,6 +599,14 @@ class DmxOutput:
                 i = self.par_start(k) - 1 + self.PAR_STROBE_CH - 1
                 if i < 512 and self.PAR_STROBE_CH <= self.footprint:
                     self.buf[i] = v
+            if v == 0:
+                # Strobe over: a par whose black paint was held back while it strobed goes
+                # black now (nothing else may repaint it, the engine only sends on change)
+                for st in self._hw_black:
+                    for off in self.rgb:
+                        if 1 <= off <= self.footprint and st - 1 + off - 1 < 512:
+                            self.buf[st - 1 + off - 1] = 0
+                self._hw_black.clear()
             self._hw_last = v
             self._dirty = True
 
@@ -709,8 +718,8 @@ class DmxOutput:
     def set_head(self, start, pan=None, tilt=None, ring=None, laser=None, dimmer=None):
         """Position (0-255 each), the ring/laser effects (bool) and the beam's dimmer (0..1) of
         one head; None = leave."""
-        if start not in self._head_set:
-            return
+        if start not in self._head_set or not self.head_is_on(start):
+            return              # (a swivel row switched off stays parked, dark and quiet)
         h = self.profile(start)
         base = start - 1
         with self._lock:
@@ -757,7 +766,7 @@ class DmxOutput:
 
     def set_ring_speed(self, start, val):
         """The ring's spin speed (ch12, 0..255) on one head; normally held 0 as a fixed channel."""
-        if start not in self._head_set or start in self._wheel_set \
+        if start not in self._head_set or start in self._wheel_set or not self.heads_on \
                 or "12" not in {str(k) for k in self.head["fixed"]}:
             return
         with self._lock:
@@ -923,7 +932,9 @@ class DmxOutput:
         lut = self._gamma_lut
         m = max(rgb)
         if m == 0 and self._hw_last:
-            return                      # hardware strobing: the pars stay lit, the light flashes
+            self._hw_black.add(start)   # hardware strobing: the pars stay lit, the light flashes
+            return                      # (a black held back here is applied when the strobe ends)
+        self._hw_black.discard(start)
         if 0 < m and lut[m] < self.PAR_DMX_MIN:
             # A dim par stays dimly lit instead of rounding to off: the curve sends everything
             # under about 7% to 0 (5% -> 0.35), so the dim floor every scene rests at went
@@ -1377,6 +1388,7 @@ def dmx_configure(cfg):
         old.stop()
         with old._lock:
             new.buf[:] = old.buf        # keep the picture: the engine only re-sends on change
+        new._hw_last = old._hw_last     # ch5 came across in the buffer: let it be cleared if due
         # A fixture that was just taken out of the count would otherwise hold its last colour
         # forever (nothing writes to it any more): blank every channel no fixture owns now. A
         # removed head keeps its position, so it doesn't swing to pan 0 / tilt 0 as it goes dark.

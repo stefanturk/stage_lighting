@@ -2221,7 +2221,8 @@ class HeadMotion:
             glide_s = self.ENTRY_GLIDE_S if (block == "spin" and spec.get("kind") == "reset") \
                 else self.GLIDE_S
             g = self._ease((now - self.glide_t0) / glide_s)
-        team = self._team(dmx)
+        # only the swivel rows that are switched on move (the loop runs while ANY row is on)
+        team = {s: t for s, t in self._team(dmx).items() if dmx.head_is_on(s)}
         sides = {s: t[2] for s, t in team.items()}
         ring, lasers = self.effects(name, sides, now)
         if not dmx.lasers_on:           # Devices: lasers switched off (set_head enforces it too)
@@ -2327,8 +2328,10 @@ class HeadMotion:
             if g < 1.0 and start in self.glide_from:
                 p0, t0 = self.glide_from[start]
                 pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
-            if role in ("ring_only", "laser_ring", "dark"):
+            if role == "dark" or (role in ("ring_only", "laser_ring")
+                                  and not dmx.is_wheel(start)):
                 want = 0.0                  # the ring (and lasers) alone: beam dark
+                # (a Color-Wheel swivel has no ring or laser to show instead: it keeps its beam)
             if dmx.head_full or repaint:    # full brightness even if the scene is dim
                 dmx.set_rgb(start, *self._rgb(start))
             ro = self._rollout_pose(start, side, now)
@@ -2398,7 +2401,7 @@ class HeadMotion:
             # dimmer gates its laser.
             blank = ((role in ("ring_only", "laser_ring") and not held
                       and start not in hand) or lv >= DmxOutput.LASER_OFF_LV) \
-                and not ovr and self.pose_try is None
+                and not ovr and self.pose_try is None and not dmx.is_wheel(start)
             # (self.beam stays the beam as seen -- dark -- so the next scene fades up from black)
             if blank != (start in dmx.head_blank):
                 if blank:
@@ -2454,7 +2457,7 @@ class HeadMotion:
                 dmx.set_head(start, ring=0 if start in self._ov_now else ring_val)
                 dmx.set_ring_speed(start, ring_speed)
         dmx.head_tint = tints
-        self.laser_starts = {s for s, lv in levels.items() if lv > 0.3}
+        self.laser_starts = {s for s, lv in levels.items() if lv > 0.3 and not dmx.is_wheel(s)}
         self.laser_on = bool(self.laser_starts)
 
 

@@ -62,6 +62,26 @@ check("stop: ch5 back to 0 at once", ch5(d) == 0 and ch5(d, 1) == 0)
 d.set_rgb(10, 0, 0, 0)
 check("...and black paints work again", d.buf[10 - 1 + 1] == 0 and d.buf[10 - 1 + 2] == 0)
 
+print("review findings")
+d = D({"backend": "null", "count": 2, "enabled": True, "smooth_s": 0.0, "hw_strobe": True})
+d.set_rgb(10, 255, 0, 0)
+d.set_rgb(20, 255, 0, 0)
+d.set_hw_strobe(5.0)
+d._apply_hw_strobe()
+d.set_rgb(20, 0, 0, 0)                     # held back while strobing
+d.set_hw_strobe(0)
+d._apply_hw_strobe()
+check("a black held back during the strobe is applied when it ends",
+      d.buf[20 - 1 + 1] == 0 and d.buf[10 - 1 + 1] > 0)
+d.set_hw_strobe(5.0)
+d._apply_hw_strobe()
+sl._DMX[0] = d
+d2 = sl.dmx_configure({"backend": "null", "count": 2, "enabled": True, "smooth_s": 0.0,
+                       "hw_strobe": False})
+d2._apply_hw_strobe()
+check("box unticked mid-strobe: reconfigure clears ch5 on every par",
+      d2.buf[10 - 1 + 4] == 0 and d2.buf[20 - 1 + 4] == 0)
+
 print("lapse (a scene that dies can never leave the pars strobing)")
 d.set_hw_strobe(8.0)
 d._apply_hw_strobe()

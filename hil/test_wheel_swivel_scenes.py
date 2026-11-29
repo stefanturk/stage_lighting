@@ -57,5 +57,42 @@ for scene in ("mirror", "rainbow", "shift", "stars", "radar", "all", "strobe", "
         check("%-8s the wheel head moves (pan or tilt range > 20)" % scene,
               max(max(pans) - min(pans), max(tilts) - min(tilts)) > 20,
               (min(pans), max(pans), min(tilts), max(tilts)))
+print("rows switched off stay quiet (review finding)")
+dmx2 = sl.dmx_configure({"backend": "null", "enabled": True, "heads": {"count": 1, "on": False},
+                         "wheel": {"count": 1}})
+RGBH, WH = dmx2.rgb_head_starts[0], dmx2.wheel_starts[0]
+ENG.set_scene("mirror", instant=True, reason="test")
+hm2 = HM(ENG)
+ENG.heads = hm2
+rgb0 = bytes(dmx2.buf[RGBH - 1:RGBH + 12])
+t = 9000.0
+for _ in range(int(4.0 / 0.025)):
+    t += 0.025
+    hm2._tick(dmx2, t, 0.025)
+check("RGB swivel row off: not moved, no laser, no ring", bytes(dmx2.buf[RGBH - 1:RGBH + 12]) == rgb0)
+check("...while the wheel row on still moves", dmx2.buf[WH - 1] != 0)
+dmx3 = sl.dmx_configure({"backend": "null", "enabled": True, "wheel": {"count": 1, "on": False}})
+hm3 = HM(ENG)
+ENG.heads = hm3
+w0 = bytes(dmx3.buf[WH - 1:WH + 8])
+for _ in range(int(2.0 / 0.025)):
+    t += 0.025
+    hm3._tick(dmx3, t, 0.025)
+check("wheel row off: parked and dark", bytes(dmx3.buf[WH - 1:WH + 8]) == w0 and dmx3.buf[WH - 1 + 5] == 0)
+
+print("a laser moment does not blank a wheel swivel")
+dmx4 = sl.dmx_configure({"backend": "null", "enabled": True, "heads": {"count": 1},
+                         "wheel": {"count": 1}})
+WH = dmx4.wheel_starts[0]
+hm4 = HM(ENG)
+ENG.heads = hm4
+ENG.set_scene("sparkle", instant=True, reason="test")
+lit = 0
+for _ in range(int(10.0 / 0.025)):
+    t += 0.025
+    hm4._tick(dmx4, t, 0.025)
+    lit += 1 if dmx4.buf[WH - 1 + 5] > 0 else 0
+check("Sparkle: the wheel swivel keeps its beam (lit in most ticks)", lit > 100, lit)
+check("wheel never counts as a laser", WH not in hm4.laser_starts)
 print("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED))
 sys.exit(1 if FAILED else 0)
