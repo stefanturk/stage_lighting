@@ -1964,6 +1964,13 @@ class _AudioCaptureWorker:
                     nxt = dsp.read(chunk_bytes)
                     if not nxt:
                         break
+                    if isinstance(device, str):
+                        # the dongle hands over ~0.5 s in bursts of 16 chunks: every one is the show's sound for video_streamer, not just the first (2026-11-28)
+                        try:
+                            import ui24_audio as _vtap
+                            _vtap.TAP.send_mono(nxt, capture_rate)
+                        except Exception:
+                            pass
                     pending.append(nxt)
                 if learn_iters > 0:
                     # Learning: measure, never drop. One fragment arriving intact is the common
