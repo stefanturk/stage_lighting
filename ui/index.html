@@ -240,7 +240,7 @@
       justify-content: center;
       touch-action: none;   /* hold-to-highlight: don't scroll/zoom on a press */
     }
-    /* Lights that aren't round (/state light_shapes): the DMX Background is a pentagon. Add a shape
+    /* Lights that aren't round (/state light_shapes): the Laser Background is a pentagon. Add a shape
        here and in LIGHT_SHAPES. The clip trims the glow to the outline. */
     .light.shape-pentagon { border-radius: 0;
       clip-path: polygon(50% 0%, 100% 38%, 81% 100%, 19% 100%, 0% 38%); }
@@ -1628,6 +1628,16 @@
       padding: 4px 6px;
       text-align: center;
     }
+    /* My lights dropdown (2026-11-28) */
+    .mylights { position: relative; margin: 4px 0 10px; }
+    .mylights-btn { min-height: 40px; padding: 6px 14px; border-radius: 10px; border: 1px solid #2a2a2a;
+      background: #1c1c1c; color: #ddd; font-size: 14px; cursor: pointer; touch-action: manipulation; }
+    .mylights-btn[aria-expanded="true"] { border-color: #4a9; }
+    .mylights-panel { margin-top: 6px; padding: 6px 10px; border: 1px solid #2a2a2a; border-radius: 10px; background: #141414; }
+    .mylights-panel label { display: flex; align-items: center; gap: 10px; min-height: 40px; font-size: 14px; color: #ddd; }
+    .mylights-panel input { width: 20px; height: 20px; }
+    .mylights-panel .ml-note { color: #8a9; font-size: 12px; margin-left: auto; }
+    .my-light.ml-hidden { display: none; }
     /* Quantity steppers: big - and + so a finger can hit them (the browser's own spinners are tiny). */
     .qty-step { display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; }
     .qty-step .device-seg-input { width: 40px; -moz-appearance: textfield; appearance: textfield; }
@@ -2558,7 +2568,7 @@
             <button type="button" id="sim-seg-42" onclick="simSegPick(42)">42 seg</button>
           </div>
         </div>
-        <div class="sim-extra-row"><span class="grid-config-label">DMX Swivel</span>
+        <div class="sim-extra-row"><span class="grid-config-label">Swivel RGB+Laser</span>
           <div class="grid-config-stepper">
             <button type="button" onclick="simExtraAdjust('heads', -1)">−</button>
             <span id="sim-heads-val">0</span>
@@ -2749,7 +2759,7 @@
       <!-- Disco Ball (2026-10-14): every moving head throws bright white onto the ball (its
            spot is set in Admin > Pointing), ring and lasers hard off. The bulbs keep playing. -->
       <div class="pulse-block head-only-block hidden" id="disco-block"
-           title="DMX Swivel lights: bright white onto the disco ball, nothing else. Aim it in Admin > Pointing">
+           title="Swivel RGB+Laser lights: bright white onto the disco ball, nothing else. Aim it in Admin > Pointing">
         <label class="pulse-toggle">
           <input type="checkbox" id="disco-toggle" onchange="setDisco(this.checked)">
           <span class="pulse-slider"></span>
@@ -2797,7 +2807,7 @@
            pattern the scene plays with them; let go and the scene's pattern comes back. Only shown
            once heads are set up in Devices. -->
       <button id="laser-btn" class="status-side-btn hidden"
-              title="Hold: the DMX Swivel lights' green lasers on, steady, over whatever the scene is doing with them">LASER</button>
+              title="Hold: the Swivel RGB+Laser lights' green lasers on, steady, over whatever the scene is doing with them">LASER</button>
       <button id="tap-btn" class="status-side-btn" onclick="tap()">TAP</button>
     </div>
 
@@ -2829,7 +2839,7 @@
     </div>
     <!-- Wired DMX pars: their own window (2026-10-10). Hidden while no DMX lights are set up. -->
     <div class="brightness-row hidden" id="bri-dmx-row">
-      <span class="drift-label">DMX<br>fixed<br>bright</span>
+      <span class="drift-label">Fixed<br>3-Color<br>bright</span>
       <div class="range-rail" id="bri-dmx-rail">
         <div class="range-track"></div>
         <div class="range-fill" id="bri-dmx-fill"></div>
@@ -2839,7 +2849,7 @@
     </div>
     <!-- Moving heads' beams: their own window (2026-10-12). Hidden while no heads are set up. -->
     <div class="brightness-row hidden" id="bri-head-row">
-      <span class="drift-label">DMX<br>swivel<br>bright</span>
+      <span class="drift-label">Swivel<br>RGB+Laser<br>bright</span>
       <div class="range-rail" id="bri-head-rail">
         <div class="range-track"></div>
         <div class="range-fill" id="bri-head-fill"></div>
@@ -2849,7 +2859,7 @@
     </div>
     <!-- The Hex Pars: their own window (2026-11-02). Hidden while none are set up. -->
     <div class="brightness-row hidden" id="bri-hex-row">
-      <span class="drift-label">DMX<br>hex<br>bright</span>
+      <span class="drift-label">Fixed<br>6-Color<br>bright</span>
       <div class="range-rail" id="bri-hex-rail">
         <div class="range-track"></div>
         <div class="range-fill" id="bri-hex-fill"></div>
@@ -2895,7 +2905,7 @@
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
               title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
       <button class="map-btn" id="pointing-btn" onclick="openPointing()"
-              title="Aim the DMX Swivel lights at real places: audience, stage, each singer, the disco ball">Pointing</button>
+              title="Aim the Swivel RGB+Laser lights at real places: audience, stage, each singer, the disco ball">Pointing</button>
       <button class="map-btn" id="saving-btn" onclick="openRoomSheet('rooms')"
               title="Save the Pointing, laser and audio setup as a named room, and load it later">Saving</button>
     </div>
@@ -2922,16 +2932,24 @@
       <!-- Every laser at once (2026-10-25: "There needs to be button to turn off or on all
            lasers, in the devices window"): the Swivel and Background Lasers boxes together.
            Ticked only while both are on. -->
-      <div class="device-item">
-        <label class="device-check" title="Switch every laser on/off at once: the DMX Swivel, DMX Background and DMX Scorpion lasers.">
+      <div class="device-item" id="dmx-all-lasers-row">
+        <label class="device-check" title="Switch every laser on/off at once: the Swivel RGB+Laser, Laser Background and Laser Scorpion lasers.">
           <input id="dmx-all-lasers" type="checkbox" checked onchange="applyAllLasers(this)">
           <span class="device-sku">All lasers</span>
         </label>
       </div>
+      <!-- "My lights" (2026-11-28): tick the kinds of light you own and only those rows show.
+           UI-only: nothing on the rig changes. A kind that has lights set up always shows (set its
+           qty to 0 to be able to hide it). Remembered on this device. -->
+      <div class="mylights">
+        <button type="button" id="mylights-btn" class="mylights-btn" onclick="toggleMyLights()" aria-expanded="false">My lights <span id="mylights-n"></span> &#9662;</button>
+        <div id="mylights-panel" class="mylights-panel hidden"></div>
+      </div>
+      <div class="my-light" data-light="pars">
       <div class="device-item">
-        <label class="device-check" title="Switch the DMX Fixed lights on/off. Off: dark, and Map skips them.">
+        <label class="device-check" title="Switch the Fixed 3-Color lights on/off. Off: dark, and Map skips them.">
           <input id="dmx-pars-on" type="checkbox" checked onchange="applyDmxTypeOn('pars', this)">
-          <span class="device-sku">DMX Fixed</span>
+          <span class="device-sku">Fixed 3-Color</span>
         </label>
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
@@ -2941,63 +2959,16 @@
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-addr-hint" class="device-dmx-hint hidden"></div>
-      <div class="device-item">
-        <label class="device-check" title="Switch the DMX Swivel lights on/off. Off: dark, parked straight up, and Map skips them.">
-          <input id="dmx-heads-on" type="checkbox" checked onchange="applyDmxTypeOn('heads', this)">
-          <span class="device-sku">DMX Swivel</span>
-        </label>
-        <!-- Lasers on/off for every swivel (2026-10-16: "a way to turn off lasers entirely, if
-             someone told us not to"). The server holds the laser channel at 0 while it's off. -->
-        <label class="device-check" title="Allow the green lasers on the DMX Swivel lights. Off: their lasers never come on, LASER button included. (The DMX Background has its own box.)">
-          <input id="dmx-lasers-on" type="checkbox" checked onchange="applyDmxLasersOn(this); syncAllLasers()">
-          <span class="device-sku">Lasers</span>
-        </label>
-        <span style="flex:1"></span>
-        <span class="device-ips">qty</span>
-        <span class="device-seg">
-          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-heads',-1)">−</button><input id="dmx-heads" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
-                 onchange="applyDmxHeads(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-heads',1)">+</button></span>lights</span>
-        <span class="device-net">Wired</span>
       </div>
-      <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
-      <!-- The AMKI laser light (2026-10-17). On: Remap offers it as a new light; its LEDs paint
-           like a Fixed light, its lasers follow the swivels'. Its own Lasers and LEDs boxes
-           (2026-10-18), separate from the swivels'. A qty since 2026-10-18: every one is set to
-           the same address and they light as one, so Map still places a single Background. -->
-      <div class="device-item">
-        <label class="device-check" title="Switch the DMX Background light on/off. Off: dark, and Map skips it.">
-          <input id="dmx-amki-on" type="checkbox" onchange="applyDmxAmkiOn(this)">
-          <span class="device-sku">DMX Background</span>
-        </label>
-        <label class="device-check" title="Allow the DMX Background's lasers. Off: its lasers never come on, LASER button included.">
-          <input id="dmx-amki-lasers" type="checkbox" checked onchange="applyDmxAmkiPart('lasers', this); syncAllLasers()">
-          <span class="device-sku">Lasers</span>
-        </label>
-        <label class="device-check" title="Allow the DMX Background's coloured LEDs. Off: only its lasers and blacklight.">
-          <input id="dmx-amki-leds" type="checkbox" checked onchange="applyDmxAmkiPart('leds', this)">
-          <span class="device-sku">LEDs</span>
-        </label>
-        <!-- 2026-10-18: its UV is now on at full all the time, every scene and Off/Dim too. -->
-        <label class="device-check" title="Allow the DMX Background's blacklight (UV). On: full all the time, in every scene and in Off and Dim. Off: never.">
-          <input id="dmx-amki-uv" type="checkbox" checked onchange="applyDmxAmkiPart('uv', this)">
-          <span class="device-sku">Blacklight</span>
-        </label>
-        <span style="flex:1"></span>
-        <span class="device-ips">qty</span>
-        <span class="device-seg">
-          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-amki-count',-1)">−</button><input id="dmx-amki-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
-                 onchange="applyDmxAmkiCount(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-amki-count',1)">+</button></span>lights</span>
-        <span class="device-net">Wired</span>
-      </div>
-      <div id="dmx-amki-hint" class="device-dmx-hint hidden"></div>
+      <div class="my-light" data-light="hex">
       <!-- The borrowed ADJ Mega Hex Pars (2026-11-02): pars with six LEDs, set to 8-channel mode
            at 260, 270, ... Own brightness slider in Admin; blacklight in the Dark scenes. -->
       <div class="device-item">
-        <label class="device-check" title="Switch the DMX Hex Par lights on/off. Off: dark, and Map skips them.">
+        <label class="device-check" title="Switch the Fixed 6-Color lights on/off. Off: dark, and Map skips them.">
           <input id="dmx-hex-on" type="checkbox" checked onchange="applyDmxHex('on', this)">
-          <span class="device-sku">DMX Hex Par</span>
+          <span class="device-sku">Fixed 6-Color</span>
         </label>
-        <label class="device-check" title="Allow the Hex Pars' blacklight (UV). On: in the Dark scenes only. Off: never.">
+        <label class="device-check" title="Allow the 6-Color lights' blacklight (UV). On: in the Dark scenes only. Off: never.">
           <input id="dmx-hex-uv" type="checkbox" checked onchange="applyDmxHex('uv', this)">
           <span class="device-sku">Blacklight</span>
         </label>
@@ -3009,14 +2980,37 @@
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-hex-hint" class="device-dmx-hint hidden"></div>
+      </div>
+      <div class="my-light" data-light="heads">
+      <div class="device-item">
+        <label class="device-check" title="Switch the Swivel RGB+Laser lights on/off. Off: dark, parked straight up, and Map skips them.">
+          <input id="dmx-heads-on" type="checkbox" checked onchange="applyDmxTypeOn('heads', this)">
+          <span class="device-sku">Swivel RGB+Laser</span>
+        </label>
+        <!-- Lasers on/off for every swivel (2026-10-16: "a way to turn off lasers entirely, if
+             someone told us not to"). The server holds the laser channel at 0 while it's off. -->
+        <label class="device-check" title="Allow the green lasers on the Swivel RGB+Laser lights. Off: their lasers never come on, LASER button included. (The Laser Background has its own box.)">
+          <input id="dmx-lasers-on" type="checkbox" checked onchange="applyDmxLasersOn(this); syncAllLasers()">
+          <span class="device-sku">Lasers</span>
+        </label>
+        <span style="flex:1"></span>
+        <span class="device-ips">qty</span>
+        <span class="device-seg">
+          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-heads',-1)">−</button><input id="dmx-heads" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
+                 onchange="applyDmxHeads(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-heads',1)">+</button></span>lights</span>
+        <span class="device-net">Wired</span>
+      </div>
+      <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
+      </div>
+      <div class="my-light" data-light="scorp">
       <!-- The borrowed Chauvet Scorpion aerial lasers (2026-11-02): their own thing, played by
            scene "feel" (HeadMotion.SCORP_FEEL), colour by the scene's vote. Placed on Map as a
            pentagon; a finger on one turns its laser on. Their own Lasers box; All lasers and
            the LASER button include them. -->
       <div class="device-item">
-        <label class="device-check" title="Switch the DMX Scorpion lasers on/off. Off: dark.">
+        <label class="device-check" title="Switch the Laser Scorpion lasers on/off. Off: dark.">
           <input id="dmx-scorp-on" type="checkbox" checked onchange="applyDmxScorp('on', this)">
-          <span class="device-sku">DMX Scorpion</span>
+          <span class="device-sku">Laser Scorpion</span>
         </label>
         <label class="device-check" title="Allow the Scorpions' lasers. Off: they never come on, LASER button included.">
           <input id="dmx-scorp-lasers" type="checkbox" checked onchange="applyDmxScorp('lasers', this); syncAllLasers()">
@@ -3038,6 +3032,39 @@
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-scorp-hint" class="device-dmx-hint hidden"></div>
+      </div>
+      <div class="my-light" data-light="amki">
+      <!-- The AMKI laser light (2026-10-17). On: Remap offers it as a new light; its LEDs paint
+           like a Fixed light, its lasers follow the swivels'. Its own Lasers and LEDs boxes
+           (2026-10-18), separate from the swivels'. A qty since 2026-10-18: every one is set to
+           the same address and they light as one, so Map still places a single Background. -->
+      <div class="device-item">
+        <label class="device-check" title="Switch the Laser Background light on/off. Off: dark, and Map skips it.">
+          <input id="dmx-amki-on" type="checkbox" onchange="applyDmxAmkiOn(this)">
+          <span class="device-sku">Laser Background</span>
+        </label>
+        <label class="device-check" title="Allow the Laser Background's lasers. Off: its lasers never come on, LASER button included.">
+          <input id="dmx-amki-lasers" type="checkbox" checked onchange="applyDmxAmkiPart('lasers', this); syncAllLasers()">
+          <span class="device-sku">Lasers</span>
+        </label>
+        <label class="device-check" title="Allow the Laser Background's coloured LEDs. Off: only its lasers and blacklight.">
+          <input id="dmx-amki-leds" type="checkbox" checked onchange="applyDmxAmkiPart('leds', this)">
+          <span class="device-sku">LEDs</span>
+        </label>
+        <!-- 2026-10-18: its UV is now on at full all the time, every scene and Off/Dim too. -->
+        <label class="device-check" title="Allow the Laser Background's blacklight (UV). On: full all the time, in every scene and in Off and Dim. Off: never.">
+          <input id="dmx-amki-uv" type="checkbox" checked onchange="applyDmxAmkiPart('uv', this)">
+          <span class="device-sku">Blacklight</span>
+        </label>
+        <span style="flex:1"></span>
+        <span class="device-ips">qty</span>
+        <span class="device-seg">
+          <span class="qty-step"><button type="button" class="qty-btn" aria-label="fewer" onclick="qtyStep('dmx-amki-count',-1)">−</button><input id="dmx-amki-count" class="device-seg-input" type="number" inputmode="numeric" min="0" max="4"
+                 onchange="applyDmxAmkiCount(this)" onkeydown="if (event.key === 'Enter') this.blur()"><button type="button" class="qty-btn" aria-label="more" onclick="qtyStep('dmx-amki-count',1)">+</button></span>lights</span>
+        <span class="device-net">Wired</span>
+      </div>
+      <div id="dmx-amki-hint" class="device-dmx-hint hidden"></div>
+      </div>
       <div id="device-filter-list"></div>
       <div class="device-filter-actions page-actions">
         <!-- One button (2026-10-25: "Cancel and Save seems to do the same thing"): every box
@@ -3227,7 +3254,7 @@
   <div id="pointing-modal" class="device-filter-modal page-modal hidden">
     <div class="device-filter-inner wide-panel page-inner">
       <h3>Pointing</h3>
-      <!-- Lights | Lasers (2026-11-05): Lasers sets each DMX Scorpion's highest / lowest aim.
+      <!-- Lights | Lasers (2026-11-05): Lasers sets each Laser Scorpion's highest / lowest aim.
            The picked laser lights and holds at that limit, the scene keeps playing, and the
            pad moves it up/down only. -->
       <div class="pt-row" id="pt-mode">
@@ -6449,6 +6476,61 @@
     return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
+  // ---- My lights: which kinds of DMX light this owner has (UI only) ----
+  const MY_LIGHTS = [   // [key, name, qty input id], in address order
+    ['pars',  'Fixed 3-Color',    'dmx-count'],
+    ['hex',   'Fixed 6-Color',    'dmx-hex-count'],
+    ['heads', 'Swivel RGB+Laser', 'dmx-heads'],
+    ['scorp', 'Laser Scorpion',   'dmx-scorp-count'],
+    ['amki',  'Laser Background', 'dmx-amki-count'],
+  ];
+  const ML_LASERS = ['heads', 'scorp', 'amki'];
+  function _mlChosen() {
+    try { const v = JSON.parse(localStorage.getItem('myLights') || 'null'); if (Array.isArray(v)) return v; } catch (e) {}
+    return ['pars'];
+  }
+  function _mlQty(id) { return parseInt((document.getElementById(id) || {}).value, 10) || 0; }
+  function _mlShown() {   // chosen, or already has lights set up
+    const ch = _mlChosen();
+    return MY_LIGHTS.filter(([k, , id]) => ch.includes(k) || _mlQty(id) > 0).map(m => m[0]);
+  }
+  function applyMyLights() {
+    const shown = _mlShown();
+    document.querySelectorAll('.my-light').forEach(el =>
+      el.classList.toggle('ml-hidden', !shown.includes(el.dataset.light)));
+    const row = document.getElementById('dmx-all-lasers-row');
+    if (row) row.classList.toggle('ml-hidden', !ML_LASERS.some(k => shown.includes(k)));
+    const n = document.getElementById('mylights-n');
+    if (n) n.textContent = '(' + shown.length + ')';
+    const panel = document.getElementById('mylights-panel');
+    if (panel && !panel.classList.contains('hidden')) renderMyLights();
+  }
+  function renderMyLights() {
+    const panel = document.getElementById('mylights-panel');
+    const ch = _mlChosen();
+    panel.innerHTML = MY_LIGHTS.map(([k, name, id]) => {
+      const q = _mlQty(id);
+      return `<label><input type="checkbox" ${q > 0 || ch.includes(k) ? 'checked' : ''} ${q > 0 ? 'disabled' : ''}
+        onchange="setMyLight('${k}', this.checked)"><span>${name}</span>${q > 0 ? `<span class="ml-note">${q} set up</span>` : ''}</label>`;
+    }).join('') + '<div class="device-dmx-hint">Tick what you own. To hide a kind you have set up, set its qty to 0 first.</div>';
+  }
+  function setMyLight(k, on) {
+    let ch = _mlChosen().filter(x => x !== k);
+    if (on) ch.push(k);
+    try { localStorage.setItem('myLights', JSON.stringify(ch)); } catch (e) {}
+    applyMyLights();
+  }
+  function toggleMyLights() {
+    const panel = document.getElementById('mylights-panel');
+    const open = panel.classList.contains('hidden');
+    panel.classList.toggle('hidden', !open);
+    document.getElementById('mylights-btn').setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) renderMyLights();
+  }
+  document.addEventListener('change', e => {
+    if (e.target && e.target.closest && e.target.closest('#device-filter-modal')) applyMyLights();
+  });
+
   // Big - / + buttons beside a quantity box: step, clamp to the box's own min/max, then fire the
   // same change handler typing a number would.
   function qtyStep(id, d) {
@@ -6520,6 +6602,7 @@
       showScorpAddrs();
       headAddrs = setResp.dmx_head_addresses || [];
       showHeadAddrs(setResp.dmx_heads || 0);
+      applyMyLights();
       const whitelist = setResp.sku_whitelist || [];
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
@@ -6643,16 +6726,16 @@
   }
 
   // Map's "found" line: the wired count, naming the moving heads apart from the pars.
-  // amki: the DMX Background (the AMKI laser) is counted in `total` but named on its own,
+  // amki: the Laser Background (the AMKI laser) is counted in `total` but named on its own,
   // never as a Fixed light (2026-10-18).
   function dmxFoundText(total, heads, amki, hex, scorp) {
     const pars = Math.max(0, total - heads - (amki || 0) - (hex || 0) - (scorp || 0));
     const parts = [];
-    if (pars) parts.push(`${pars} DMX Fixed`);
-    if (heads) parts.push(`${heads} DMX Swivel`);
-    if (amki) parts.push(`${amki} DMX Background`);
-    if (hex) parts.push(`${hex} DMX Hex Par`);
-    if (scorp) parts.push(`${scorp} DMX Scorpion`);
+    if (pars) parts.push(`${pars} Fixed 3-Color`);
+    if (heads) parts.push(`${heads} Swivel RGB+Laser`);
+    if (amki) parts.push(`${amki} Laser Background`);
+    if (hex) parts.push(`${hex} Fixed 6-Color`);
+    if (scorp) parts.push(`${scorp} Laser Scorpion`);
     return parts.join(' + ');
   }
 
@@ -6730,7 +6813,7 @@
   }
 
   let amkiStart = 420;
-  // Every DMX Background is set to the same address and they light as one (2026-10-18), so Map
+  // Every Laser Background is set to the same address and they light as one (2026-10-18), so Map
   // places a single Background however many there are.
   function showAmkiAddr(on) {
     const el = document.getElementById('dmx-amki-hint');
@@ -6876,7 +6959,7 @@
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }
 
-  // The DMX Background's own Lasers / LEDs / Blacklight boxes (2026-10-18).
+  // The Laser Background's own Lasers / LEDs / Blacklight boxes (2026-10-18).
   async function applyDmxAmkiPart(part, box) {
     const body = {};
     body['dmx_amki_' + part] = box.checked;
@@ -7275,7 +7358,7 @@
                           stat: _ptHead === 'stat' }, scorp_point: null });
   }
 
-  // ── Pointing > Lasers: each DMX Scorpion's highest / lowest aim, -100..100 ──
+  // ── Pointing > Lasers: each Laser Scorpion's highest / lowest aim, -100..100 ──
   let _ptMode = 'lights', _plLaser = null, _plLimit = 'hi', _plLocal = {}, _plUndo = [];
   function _plState() { return (headPoint && headPoint.scorp) || { lasers: [], limits: {} }; }
   function _plValue(laser, limit) {
@@ -7323,7 +7406,7 @@
         b.onclick = () => pickLaser(l.start);
         row.appendChild(b);
       });
-      if (!ls.length) row.textContent = 'No DMX Scorpion set up (Devices).';
+      if (!ls.length) row.textContent = 'No Laser Scorpion set up (Devices).';
     }
     document.getElementById('pl-hi').classList.toggle('on', _plLimit === 'hi');
     document.getElementById('pl-lo').classList.toggle('on', _plLimit === 'lo');
@@ -7524,7 +7607,7 @@
         b.onclick = () => pickPointHead('stat');
         hb.appendChild(b);
       }
-      if (!heads.length && !statOk) hb.textContent = 'No DMX Swivel lights set up (Devices).';
+      if (!heads.length && !statOk) hb.textContent = 'No Swivel RGB+Laser lights set up (Devices).';
     }
     _renderPtRole(heads);
     const live = _ptEdit && _ptHead != null && _ptHead !== 'stat';
@@ -8108,7 +8191,7 @@
         // Its own id prefix. buildStageMap() owns `light-<pos>` and a set of single-instance
         // diff caches, so a second map on the page has to keep out of its way entirely.
         html += `<div class="${cls.join(' ')}" id="micdot-${d.idx}" onclick="toggleMicLight(${d.idx})"
-                      title="${({head: 'DMX Swivel', par: 'DMX Fixed', laser: 'DMX Scorpion'})[d.kind] || d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
+                      title="${({head: 'Swivel RGB+Laser', par: 'Fixed 3-Color', laser: 'Laser Scorpion'})[d.kind] || d.kind}${d.segments > 1 ? ' · ' + d.segments + ' segments' : ''}">${d.idx + 1}</div>`;
       }
       html += '</div>';
     }
