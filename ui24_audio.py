@@ -592,6 +592,7 @@ class Ui24Source:
             TAP.channels = [7, 8]
         # settings.json ui24.video_tap_multitrack: desk channels sent as 24-bit multitrack for recording (VST2, port 9411; [] = off)
         TAP.multitrack = parse_multitrack(cfg)
+        self.last_block_at = time.monotonic()   # when the reader last got a block: reads that simply stop (a dead card) never raise
         self.kick = _Consumer("kick")
         self.snare = _Consumer("snare") if self.beat_mode == "split" else None
         self._gates = [_MicGate() for _ in range(MIC_SLOTS)]
@@ -709,6 +710,12 @@ class Ui24Source:
         still perfectly healthy at that point, so .error says nothing about it."""
         return any(c is not None and c.closed for c in (self.kick, self.snare))
 
+    def stalled(self, limit_s):
+        """True when no block has arrived for limit_s. After a desk unplug PortAudio can spin on the dead card while stream.read() blocks
+        forever, so .error never gets set and the dead-source rebuild never starts (2026-11-30, Pi: the show sound stayed dead until
+        stage_lighting was restarted)."""
+        return not self._closed and time.monotonic() - self.last_block_at > limit_s
+
     def close(self):
         """Idempotent: the first caller tears down, every later one returns. Two capture threads
         closing the same source at once freed PortAudio's stream twice -- "double free or
@@ -723,13 +730,19 @@ class Ui24Source:
         for c in (self.kick, self.snare):
             if c is not None:
                 c.close()
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            # On a dead card stop()/close() can block inside PortAudio too: give it a thread and 2 s, then abandon it (a leaked
+            # handle is better than a capture child that never rebuilds).
+            def _teardown():
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+            th = threading.Thread(target=_teardown, name="ui24-teardown", daemon=True)
+            th.start()
+            th.join(timeout=2.0)
 
     # -- the reader -----------------------------------------------------------
     def _decimate(self, key, mono):
@@ -829,6 +842,7 @@ class Ui24Source:
                 time.sleep(0.1)
                 continue
             t1 = time.monotonic()
+            self.last_block_at = t1
             self._note_read(t1 - t0, (t0 - last_read) if last_read is not None else 0.0, bool(_overflow))
             last_read = t1
             try:

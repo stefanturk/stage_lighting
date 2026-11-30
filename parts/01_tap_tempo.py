@@ -697,6 +697,7 @@ AUDIO_UI24_DEAD_S = 3.0        # how long Ui24Source.error may stay set before _
                                # the source down and reopens it. Long enough to ride out a hiccup,
                                # short enough that a replugged cable comes back while you are still
                                # holding it. See _ui24_source.
+AUDIO_UI24_STALL_S = 3.0       # no block from the desk for this long = the reads are stuck (a dead card never raises): rebuild the source
 AUDIO_REOPEN_SETTLE_S = 0.75   # after (re)opening the capture device, ignore level readings for
                                # this long before letting them register as "sound" for Auto Dim.
                                # Live-confirmed 2026-08-24: the self-heal's "silent 60s, reopening"

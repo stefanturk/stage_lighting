@@ -63,9 +63,13 @@ class _FakeSrc(object):
         self.error = None
         self.closed = False
         self.feeds_closed = False
+        self.stall = False
         self.on_mic = None
         self.beat_channels, self.beat_mode = [9, 10], "split"
         self.mic_slots = [{"channel": 21, "threshold": 25.0}]
+
+    def stalled(self, limit_s):
+        return self.stall
 
     def close(self):
         self.closed = True
@@ -177,6 +181,49 @@ def main():
     check("...and a later good block clears it", live.error is None,
           "latched .error would kill every source 3s after its first blip")
     check("...and the loop kept processing", len(seen) >= 3, "%d blocks" % len(seen))
+
+    print("a source whose reads simply stop is rebuilt (2026-11-30: PortAudio spun on the dead card, read() never raised)")
+    # The trap: after the desk vanished, stream.read() blocked forever instead of raising, so .error stayed None, every health signal
+    # said "working", and the show sound (and the lights' beat) stayed dead until the app was restarted.
+    _FakeSrc.opened = 0
+    d = _detector()
+    src = d._ui24_source()
+    check("a source still delivering blocks is kept", d._ui24_source() is src and _FakeSrc.opened == 1)
+    src.stall = True
+    rebuilt = d._ui24_source()
+    check("a source with no block for the stall limit is rebuilt", rebuilt is not None and rebuilt is not src and _FakeSrc.opened == 2)
+    check("...and the stuck one is closed", src.closed)
+
+    print("Ui24Source knows its own reads stopped")
+    st = u.Ui24Source.__new__(u.Ui24Source)
+    st._closed = False
+    st.last_block_at = time.monotonic()
+    check("a fresh block is not a stall", not st.stalled(3.0))
+    st.last_block_at = time.monotonic() - 3.5
+    check("3.5 s with no block is a stall", st.stalled(3.0))
+    st._closed = True
+    check("a source already closed is not reported again", not st.stalled(3.0))
+
+    print("closing a source whose stream will not stop does not hang the capture child")
+    gate = threading.Event()
+
+    class _Stuck(object):
+        def stop(self):
+            gate.wait(30)
+        close = stop
+
+    cl = u.Ui24Source.__new__(u.Ui24Source)
+    cl._close_lock = threading.Lock()
+    cl._closed = False
+    cl._stop = threading.Event()
+    cl._thread = None
+    cl.kick = cl.snare = None
+    cl._stream = _Stuck()
+    t0 = time.monotonic()
+    cl.close()
+    took = time.monotonic() - t0
+    gate.set()
+    check("close() returns while PortAudio is stuck", took < 5.0, "%.1fs" % took)
 
     print("a closed beat feed is rebuilt even though the source looks healthy")
     # The trap this covers: the reader thread is fine and .error is None, so every health signal

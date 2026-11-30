@@ -1133,6 +1133,17 @@ class _AudioCaptureWorker:
                 self._ui24 = None
                 self._ui24_error_since = None
                 self._ui24_next_try = 0.0   # fall straight through to the reopen below
+            elif self._ui24.stalled(AUDIO_UI24_STALL_S):
+                # reads stopped without an error (the desk vanished and PortAudio spun on the dead card): rebuild now, no grace
+                _diag_record("AUDIO-HEAL", "ui24 reads stopped for over %.0fs, rebuilding" % AUDIO_UI24_STALL_S)
+                try:
+                    self._ui24.close()
+                except Exception:
+                    pass
+                self._zero_desk_levels()
+                self._ui24 = None
+                self._ui24_error_since = None
+                self._ui24_next_try = 0.0
             elif self._ui24.error is None:
                 self._ui24_error_since = None
                 return self._ui24
