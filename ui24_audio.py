@@ -615,6 +615,8 @@ class Ui24Source:
         # not trial and error against a running show.
         self.channel_levels = []
         self.on_levels = None
+        self.on_diag = None        # callable(text): slow/overflowing desk reads, rate limited (see _note_read); None = not logged
+        self._rstat = self._new_rstat(time.monotonic())
         self._lvl_hold = None      # peak-hold across blocks, see _process
         self._lvl_t = 0.0
         self.error = None
@@ -775,15 +777,60 @@ class Ui24Source:
         self._tail[key] = padded[-(ntap - 1):]
         return out
 
+    SLOW_READ_S = 0.15          # a desk read (one 8 ms block) taking this long is a pause the video hears (2026-11-29)
+    READ_LOG_EVERY_S = 5.0      # at most one UI24-READ line per this, with the counts since the last one
+
+    def _note_read(self, read_s, work_s, overflow, err=None):
+        """Logging only (2026-11-29, video_streamer heard 2 s holes in the desk feed while the lights' CPU was idle): a slow read,
+        an overflow (PortAudio lost input) or a read error goes to on_diag, rate limited. A read that blocks long = the desk / USB
+        stopped delivering; reads that are fast while `work_s` (our own processing between reads) is long = this process was slow."""
+        st = getattr(self, "_rstat", None)
+        if st is None:
+            st = self._rstat = self._new_rstat(time.monotonic())
+        st["n"] += 1
+        if read_s > self.SLOW_READ_S:
+            st["slow"] += 1; st["slow_max"] = max(st["slow_max"], read_s)
+        if work_s > self.SLOW_READ_S:
+            st["work"] += 1; st["work_max"] = max(st["work_max"], work_s)
+        if overflow:
+            st["over"] += 1
+        if err:
+            st["err"] += 1; st["last_err"] = err
+        if not (st["slow"] or st["work"] or st["over"] or st["err"]):
+            return
+        now = time.monotonic()
+        if now - st["t"] < self.READ_LOG_EVERY_S:
+            return
+        cb = getattr(self, "on_diag", None)
+        if cb is not None:
+            try:
+                cb("slow_reads=%d max=%dms slow_work=%d max=%dms overflows=%d errors=%d%s (of %d reads)"
+                   % (st["slow"], st["slow_max"] * 1000, st["work"], st["work_max"] * 1000, st["over"], st["err"],
+                      (" last=" + st["last_err"][:80]) if st["err"] else "", st["n"]))
+            except Exception:
+                pass
+        self._rstat = self._new_rstat(now)
+
+    @staticmethod
+    def _new_rstat(now):
+        return {"t": now, "n": 0, "slow": 0, "slow_max": 0.0, "work": 0, "work_max": 0.0, "over": 0, "err": 0, "last_err": ""}
+
     def _run(self):
         np = self._np
+        last_read = None            # when the previous read returned: from then to the next read is our own work on that block
         while not self._stop.is_set():
+            t0 = time.monotonic()
             try:
                 data, _overflow = self._stream.read(BLOCK_FRAMES)
             except Exception as e:
                 self.error = repr(e)
+                self._note_read(time.monotonic() - t0, 0.0, False, repr(e))
+                last_read = None
                 time.sleep(0.1)
                 continue
+            t1 = time.monotonic()
+            self._note_read(t1 - t0, (t0 - last_read) if last_read is not None else 0.0, bool(_overflow))
+            last_read = t1
             try:
                 TAP.send_desk(np, data)     # the show's sound for video_streamer: never raises, never blocks
             except Exception:

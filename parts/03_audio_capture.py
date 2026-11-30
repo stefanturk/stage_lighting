@@ -1185,6 +1185,7 @@ class _AudioCaptureWorker:
 
         src.on_mic = _publish
         src.on_levels = _publish_levels
+        src.on_diag = lambda text: _diag_record("UI24-READ", text)    # logging only: slow desk reads, for video_streamer's 2 s holes (2026-11-29)
         src.thresh_scale = lambda: shared.mic_thresh_scale or 1.0
         self._ui24 = src
         _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s mics=%s"
