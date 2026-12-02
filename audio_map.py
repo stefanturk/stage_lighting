@@ -12,10 +12,18 @@ stage_lighting/audio_map.py; a test in each checks the other), so both apps read
 Rules: a channel is a mix or an input, never both; drums are inputs; the stream comes from the mixes; the beat from the mixes or
 the inputs; a role is one or two channels. A missing part takes today's value quietly. A broken part takes today's value and
 says what was wrong, so a bad edit can never stop a show. `rev` counts saves (for the later editing step: a save that was
-based on an older rev is refused). `device` is the sound card the channels belong to; "" means the desk, found as today."""
+based on an older rev is refused).
+
+Sound cards (step 4, the owner 2026-12-02: each card keeps its own labels; only a card plugged in can be picked):
+    "device":   the PREFERRED card, picked by the user; "" = the desk (a Ui24), found as today
+    "in_use":   the card the lights really have open, whose labels are the groups/names/roles above ("" = the desk)
+    "channels": how many inputs that card has (0 = not known); a save naming a channel past it is refused
+    "cards":    {name: {groups, names, roles, channels}}: the labels of every other card seen, kept for when it comes back
+Readers that only want the channels in use (the video app) read the top level, as before."""
 import copy
 import json
 import os
+import re
 import tempfile
 
 try:
@@ -28,6 +36,7 @@ DEFAULT_PATH = os.path.join(os.path.expanduser("~"), ".config", "steezy", "audio
 MAX_CHANNEL = 64
 NAME_MAX = 40
 DEVICE_MAX = 120
+MAX_CARDS = 32               # stored cards kept (step 4): plenty for every interface ever plugged in
 GROUPS = ("mixes", "inputs", "drums")
 ROLES = ("stream", "beat")
 
@@ -42,12 +51,15 @@ _DEFAULTS = {
     "version": VERSION,
     "rev": 0,
     "device": "",
+    "in_use": "",
+    "channels": 0,
     "groups": {"mixes": list(range(1, 11)),                   # the desk's mixes on USB 1-10
                "inputs": list(range(11, 33)),                 # its inputs on USB 11-32 (video_streamer records these)
                "drums": [20, 25, 26, 27, 28, 29, 30]},       # Tom F, Kick, Snare, OH L, OH R, Tom L, Tom R
     "names": {str(c): n for c, n in zip(range(11, 33), _INPUT_NAMES)},
     "roles": {"stream": [7, 8],                               # the show mix: streamed, and put in the USB camera's file
               "beat": [9, 10]},                               # the owner 2026-12-02: the lights follow 9+10 on his Pi
+    "cards": {},
 }
 
 
@@ -154,8 +166,57 @@ def validate(obj):
     roles_raw = roles_raw or {}
     roles = {"stream": _role("stream", roles_raw.get("stream"), set(groups["mixes"]), problems),
              "beat": _role("beat", roles_raw.get("beat"), set(groups["mixes"]) | set(groups["inputs"]), problems)}
-    return ({"version": VERSION, "rev": rev, "device": device.strip(), "groups": groups,
-             "names": _names(obj.get("names"), problems), "roles": roles}, problems)
+    in_use = obj.get("in_use", "")
+    if not isinstance(in_use, str) or len(in_use) > DEVICE_MAX:
+        problems.append("in_use: not a sound card's name; using the desk")
+        in_use = ""
+    channels = obj.get("channels", 0)
+    if not _count(channels):
+        problems.append("channels: not a count from 0 to %d; using 0 (not known)" % MAX_CHANNEL)
+        channels = 0
+    return ({"version": VERSION, "rev": rev, "device": device.strip(), "in_use": in_use.strip(), "channels": channels,
+             "groups": groups, "names": _names(obj.get("names"), problems), "roles": roles,
+             "cards": _cards(obj.get("cards"), problems)}, problems)
+
+
+def _count(v):
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_CHANNEL
+
+
+def _labels(raw, problems):
+    """One card's labels {groups, names, roles, channels}, checked by the same rules as the card in use."""
+    groups = _groups(raw.get("groups"), problems)
+    roles_raw = raw.get("roles") if isinstance(raw.get("roles"), dict) else {}
+    if raw.get("roles") is not None and not isinstance(raw.get("roles"), dict):
+        problems.append("roles: not a list of roles")
+    roles = {"stream": _role("stream", roles_raw.get("stream"), set(groups["mixes"]), problems),
+             "beat": _role("beat", roles_raw.get("beat"), set(groups["mixes"]) | set(groups["inputs"]), problems)}
+    channels = raw.get("channels", 0)
+    if not _count(channels):
+        problems.append("channels: not a count")
+        channels = 0
+    return {"groups": groups, "names": _names(raw.get("names"), problems), "roles": roles, "channels": channels}
+
+
+def _cards(raw, problems):
+    """The labels of the cards not in use. A broken entry is dropped (and said); it never touches the card in use."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        problems.append("cards: not a list of sound cards; none kept")
+        return {}
+    out = {}
+    for name, labels in raw.items():
+        if len(out) >= MAX_CARDS:
+            problems.append("cards: more than %d; the rest dropped" % MAX_CARDS)
+            break
+        mine = []
+        got = _labels(labels, mine) if isinstance(labels, dict) and isinstance(name, str) and len(name) <= DEVICE_MAX else None
+        if got is None or mine:
+            problems.append("cards: %r dropped (%s)" % (name, "; ".join(mine) or "not a card's labels"))
+            continue
+        out[name] = got
+    return out
 
 
 def load(path=None):
@@ -210,6 +271,61 @@ def from_lights(ui24, base=None):
     return validate(m)
 
 
+def card_name(raw):
+    """A card's name without ALSA's numbers, which change from boot to boot: "mixer Ui24: USB Audio (hw:3,0)" ->
+    "mixer Ui24"."""
+    s = re.sub(r"\s*\(hw:[^)]*\)\s*$", "", " ".join(str(raw or "").split()))
+    return s.split(":", 1)[0].strip() if ":" in s else s
+
+
+def _card_key(raw):
+    return card_name(raw).lower()
+
+
+def same_card(a, b):
+    """True when two names are the same card (case, ALSA's numbers, and the short name ignored). "" is the desk (a Ui24)."""
+    ka, kb = _card_key(a), _card_key(b)
+    if not ka or not kb:
+        return "ui24" in (ka or kb) if (ka or kb) else True
+    return ka == kb or ka in kb or kb in ka
+
+
+def fresh_labels(channels, name=""):
+    """Labels for a card seen for the first time. A Ui24 gets the owner's desk; 1-2 channels are mixes; with more, 1+2 are
+    the mix and the rest inputs. Stream and beat start on the first one or two."""
+    n = channels if _count(channels) and channels > 0 else 2
+    if "ui24" in _card_key(name) and (not channels or channels >= 32):
+        d = defaults()
+        return {"groups": d["groups"], "names": d["names"], "roles": d["roles"], "channels": channels if _count(channels) else 0}
+    mixes = list(range(1, min(n, 2) + 1))
+    return {"groups": {"mixes": mixes, "inputs": list(range(3, n + 1)), "drums": []}, "names": {},
+            "roles": {"stream": list(mixes), "beat": list(mixes)}, "channels": channels if _count(channels) else 0}
+
+
+def _highest(labels):
+    chans = [c for g in GROUPS for c in labels["groups"][g]] + [c for r in ROLES for c in labels["roles"][r]]
+    chans += [int(k) for k in labels["names"]]
+    return max(chans) if chans else 0
+
+
+def switch_card(m, name, channels):
+    """The map with `name` as the card in use: the labels in use now are stored under their card, and the new card's own
+    labels (or fresh ones) come to the top. The same card again only updates the channel count."""
+    m = copy.deepcopy(m)
+    count = channels if _count(channels) else 0
+    if same_card(m.get("in_use", ""), name):
+        m["channels"] = count
+        return m
+    cards = m.setdefault("cards", {})
+    cards[m.get("in_use", "")] = {"groups": m["groups"], "names": m["names"], "roles": m["roles"], "channels": m.get("channels", 0)}
+    key = next((k for k in cards if k != m.get("in_use", "") and same_card(k, name)), None)
+    labels = cards.pop(key) if key is not None else None
+    if labels is None or (count and _highest(labels) > count):
+        labels = fresh_labels(count, name)
+    m.update(groups=labels["groups"], names=labels["names"], roles=labels["roles"], channels=count, in_use=card_name(name))
+    return m
+
+
 class Conflict(Exception):
     """The file was saved by someone else since the rev this save was based on. `current` is the map as it is now."""
     def __init__(self, current):
@@ -223,6 +339,8 @@ def save(m, path=None, base_rev=None):
     the new one, never half. A lock file beside it keeps two apps' saves from crossing."""
     path = path or DEFAULT_PATH
     m, problems = validate(m)
+    if not problems and m["channels"] and _highest(m) > m["channels"]:
+        problems = ["the card in use has only %d channels; channel %d is past them" % (m["channels"], _highest(m))]
     if problems:
         raise ValueError("; ".join(problems))
     folder = os.path.dirname(path) or "."
