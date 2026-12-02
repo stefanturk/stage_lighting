@@ -1046,12 +1046,12 @@ class _AudioCaptureWorker:
     def set_card(self, device, beat, tap):
         """Open another sound card (2026-12-02, group 3 step 4) with that card's own kick/snare and stream channels: one
         rebuild, the same path as a kick/snare change. The same card and channels again never interrupt the show."""
-        cfg = dict(self.ui24_cfg, device=device or "Ui24")
+        cfg = dict(self.ui24_cfg, device=device or "Ui24", enabled=True)   # a picked card is listened to, even on a rig started with it off
         if beat:
             cfg["beat_channels"] = [int(c) for c in beat]
         if tap:
             cfg["video_tap_channels"] = [int(c) for c in tap]
-        keys = ("device", "beat_channels", "video_tap_channels")
+        keys = ("device", "enabled", "beat_channels", "video_tap_channels")
         if all(cfg.get(k) == self.ui24_cfg.get(k) for k in keys):
             return
         self.ui24_cfg = cfg

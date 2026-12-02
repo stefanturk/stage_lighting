@@ -242,6 +242,10 @@ def capture():
     w._ui24 = src2 = _Src()
     w.set_card("Scarlett 2i2 USB", [1, 2], [1, 2])
     check("the same card again never interrupts the show", not src2.closed)
+    w.ui24_cfg = {"beat_channels": [9, 10], "video_tap_channels": [7, 8]}      # started with the desk input off (the Mac)
+    w._ui24 = None
+    w.set_card("Scarlett 2i2 USB", [1, 2], [1, 2])
+    check("a pick switches the desk input on in the running child too", w.ui24_cfg.get("enabled") is True)
     old = sl._asound_cards_text
     try:
         sl._asound_cards_text = lambda: CARDS
