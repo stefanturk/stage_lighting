@@ -101,6 +101,7 @@ _HUB_PARTS = (
     "21_scene_engine",
     "21b_rooms",
     "21c_audio_map",
+    "21d_sound_cards",
     "22_http_server",
     "23_main_entry",
 )

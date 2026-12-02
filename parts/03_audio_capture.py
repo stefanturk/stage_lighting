@@ -662,6 +662,15 @@ class AudioTempoDetector:
         except Exception:
             return False
 
+    def set_card(self, device, beat, tap):
+        """Another sound card (parts/21d_sound_cards.py): its name, kick/snare and stream channels in ONE command, so the
+        switch is one rebuild. Same best-effort contract as set_beat_channels."""
+        try:
+            self.cmd_q.put_nowait(("set_card", str(device or ""), list(beat or []), list(tap or [])))
+            return True
+        except Exception:
+            return False
+
     def set_mic_slots(self, slots):
         """Re-point a mic light's channel or threshold in the capture child, mid-show. Same
         best-effort contract as set_beat_channels: a full queue means the child is wedged, and
@@ -854,6 +863,7 @@ class _AudioCaptureWorker:
         self._aux_gain = 10 ** (float(aux_gain_db) / 20.0)
         self.cmd_q = cmd_q
         self.ui24_cfg = ui24_cfg or {}   # multichannel desk feed; see ui24_audio.open_source
+        set_desk_card(self.ui24_cfg.get("device") or "")     # a picked sound card is never taken for an aux dongle
         self._ui24 = None
         self._ui24_next_try = 0.0       # monotonic cooldown; replaces a one-shot latch that never
                                         # retried a failed open again for the life of the process
@@ -994,6 +1004,8 @@ class _AudioCaptureWorker:
                 self.set_beat_channels(msg[1])
             elif kind == "set_tap_channels":
                 self.set_tap_channels(msg[1])
+            elif kind == "set_card":
+                self.set_card(msg[1], msg[2], msg[3])
             elif kind == "mic_cfg":
                 # Applied straight to the live source: channel and threshold take effect without
                 # reopening the stream, so a mic can be re-aimed while the band is playing.
@@ -1029,6 +1041,23 @@ class _AudioCaptureWorker:
             return
         self.ui24_cfg = dict(self.ui24_cfg, video_tap_channels=chans)
         _diag_record("AUDIO-HEAL", "stream channels -> %s, rebuilding source" % (chans,))
+        self._rebuild_ui24_source()
+
+    def set_card(self, device, beat, tap):
+        """Open another sound card (2026-12-02, group 3 step 4) with that card's own kick/snare and stream channels: one
+        rebuild, the same path as a kick/snare change. The same card and channels again never interrupt the show."""
+        cfg = dict(self.ui24_cfg, device=device or "Ui24")
+        if beat:
+            cfg["beat_channels"] = [int(c) for c in beat]
+        if tap:
+            cfg["video_tap_channels"] = [int(c) for c in tap]
+        keys = ("device", "beat_channels", "video_tap_channels")
+        if all(cfg.get(k) == self.ui24_cfg.get(k) for k in keys):
+            return
+        self.ui24_cfg = cfg
+        set_desk_card(cfg["device"])
+        _diag_record("AUDIO-HEAL", "sound card -> %s (kick/snare %s, stream %s), rebuilding source"
+                     % (cfg["device"], cfg.get("beat_channels"), cfg.get("video_tap_channels")))
         self._rebuild_ui24_source()
 
     def _rebuild_ui24_source(self):

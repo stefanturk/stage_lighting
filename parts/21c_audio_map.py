@@ -75,7 +75,17 @@ def audio_map_at_start(ui24):
                 _am_note("audio map ignored, the lights keep their own channels: %s" % "; ".join(problems))
                 return ui24, False
             _am_note("")
-            return _ui24_with_roles(ui24, m)
+            if (ui24 or {}).get("enabled") and _cards_ok():
+                # Step 4: open the preferred card first time if it is plugged in (else the desk), with its own labels.
+                card = choose_card(list_sound_cards(), m["device"], m["in_use"])
+                if card is not None and not (audio_map.same_card(card["name"], m["in_use"])
+                                             and card.get("channels", 0) == m["channels"]):
+                    try:
+                        m = audio_map.save(audio_map.switch_card(m, card["name"], card.get("channels", 0)), path,
+                                           base_rev=m["rev"])
+                    except (audio_map.Conflict, ValueError, OSError) as e:
+                        _am_note("sound card not chosen at start: %s" % e)
+            return _card_ui24(ui24, m) if _cards_ok() else _ui24_with_roles(ui24, m)
     except Exception as e:
         _am_note("audio map not used at start: %s" % e)
         return ui24, False
@@ -114,12 +124,12 @@ def audio_map_follow_lights(ui24):
 def audio_map_apply(engine, m):
     """A saved map's stream and kick/snare into settings.json and the running capture. {"beat_live", "stream_live"}."""
     before = dict(load_settings().get("ui24") or {})
-    after, changed = _ui24_with_roles(before, m)
+    after, changed = _card_ui24(before, m)
     out = {"beat_live": False, "stream_live": False}
     if not changed:
         return out
 
-    keys = [k for k in ("beat_channels", "video_tap_channels") if k in after and after[k] != before.get(k)]
+    keys = [k for k in ("device", "beat_channels", "video_tap_channels") if k in after and after[k] != before.get(k)]
 
     def _put(data):
         u = dict(data.get("ui24") or {})
@@ -127,6 +137,10 @@ def audio_map_apply(engine, m):
             u[k] = after[k]
         data["ui24"] = u
     mutate_settings(_put)
+    if "device" in keys:                    # another card: one command, one rebuild
+        engine._beat_channels = list(after.get("beat_channels", engine._beat_channels))
+        live = engine.audio_tempo.set_card(after["device"], audio_map.beat_channels(m), audio_map.stream_channels(m))
+        return {"beat_live": live, "stream_live": live}
     if "beat_channels" in keys:
         engine._beat_channels = list(after["beat_channels"])
         out["beat_live"] = engine.audio_tempo.set_beat_channels(engine._beat_channels)
@@ -149,9 +163,28 @@ def audio_map_post(engine, body):
     if not isinstance(body, dict) or not isinstance(body.get("map"), dict):
         return 400, {"problems": ["no map sent"]}
     rev = body.get("rev")
+    new = dict(body["map"])
     try:
         with _audio_map_lock:
-            saved = audio_map.save(body["map"], _am_path(), base_rev=rev if isinstance(rev, int) else None)
+            cur, _ = audio_map.load(_am_path())
+            for k in ("in_use", "channels", "cards"):      # the lights keep these: an editor only changes labels and the pick
+                if k in cur:
+                    new[k] = cur[k]
+            picked = new.get("device", "")
+            if not isinstance(picked, str):
+                return 400, {"problems": ["device: not a sound card's name"]}
+            repick = picked.strip() != cur["device"] if not _cards_ok() else (
+                not audio_map.same_card(picked, cur["device"]) or (picked == "") != (cur["device"] == ""))
+            if repick and picked:
+                if not _cards_ok():
+                    return 400, {"problems": ["this install's audio_map.py is too old for picking a sound card"]}
+                listed = list_sound_cards()
+                if listed is None:
+                    return 400, {"problems": ["the sound cards cannot be listed here, so a new one cannot be picked"]}
+                if not any(audio_map.same_card(picked, c["name"]) for c in listed):
+                    return 400, {"problems": ["%s is not plugged in: only a card plugged in now can be picked" % picked]}
+                new["device"] = audio_map.card_name(picked)
+            saved = audio_map.save(new, _am_path(), base_rev=rev if isinstance(rev, int) else None)
     except audio_map.Conflict as c:
         return 409, {"map": c.current, "error": "changed by someone else since you opened it"}
     except ValueError as e:
@@ -159,4 +192,11 @@ def audio_map_post(engine, body):
     except OSError as e:
         return 500, {"error": "could not save: %s" % e}
     _am_note("")
+    if repick:
+        def _on(data):
+            data["ui24"] = dict(data.get("ui24") or {}, enabled=True)     # a pick means: listen to that card
+        mutate_settings(_on)
+        card = choose_card(list_sound_cards(), saved["device"], saved["in_use"])
+        if card is not None and audio_card_switch(engine, card):
+            return 200, {"map": audio_map.load(_am_path())[0], "applied": {"beat_live": True, "stream_live": True, "card": True}}
     return 200, {"map": saved, "applied": audio_map_apply(engine, saved)}

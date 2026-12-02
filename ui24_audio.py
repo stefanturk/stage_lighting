@@ -674,8 +674,9 @@ class Ui24Source:
     def _open_stream(self, sd, fresh):
         np = self._np
         idx, info = _find_device(sd, self.device, fresh=fresh)
-        mic_channels = [s["channel"] for s in self.mic_slots if s["channel"] is not None]
-        need = max(self.beat_channels + mic_channels) if mic_channels else max(self.beat_channels)
+        # Only kick/snare must fit (2026-12-02, sound-card picker): a mic light past a smaller card's channels hears silence
+        # (_process feeds its gate 0), so picking a 2-channel interface never fails on the desk's mic slots.
+        need = max(self.beat_channels)
         if info["max_input_channels"] < need:
             raise RuntimeError("%s offers %d input channels, need at least %d"
                                % (info["name"], info["max_input_channels"], need))

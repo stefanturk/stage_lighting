@@ -166,7 +166,7 @@ def main():
         if _am_changed:
             def _am_put(data, _u=_ui24):
                 u = dict(data.get("ui24") or {})
-                for _k in ("beat_channels", "video_tap_channels"):
+                for _k in ("device", "beat_channels", "video_tap_channels"):
                     if _k in _u:
                         u[_k] = _u[_k]
                 data["ui24"] = u
@@ -254,6 +254,8 @@ def main():
     # the dongle isn't plugged in yet. The mode itself is persisted (never the BPM, which always
     # relocks live) so the rig comes back up the way it was left.
     engine.audio_tempo.start()
+    # The picked sound card plugged in late, or pulled out: switch over by itself (parts/21d_sound_cards.py, every 15 s).
+    audio_card_watch_start(engine)
     # Before anything can hear a chunk. The shared block is initialised to AUDIO_SOUND_FLOOR in
     # AudioTempoDetector.__init__, so a rig with no setting yet behaves exactly as it always has;
     # this only replaces it when the operator has moved the slider at some point.

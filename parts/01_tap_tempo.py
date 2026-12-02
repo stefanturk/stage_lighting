@@ -1022,6 +1022,14 @@ def _device_name(device):
     return "ui24:%s" % getattr(device, "name", "?")
 
 
+_DESK_CARD = [""]   # the sound card the desk input opens (ui24 "device"; "" = the Ui24): never taken for an aux dongle
+
+
+def set_desk_card(name):
+    """The capture child's desk card changed (set_card, or its settings at start)."""
+    _DESK_CARD[0] = "" if (name or "").strip().lower() in ("", "ui24") else name.strip()
+
+
 def _detect_usb_dongle_dsp_paths():
     """Map the two mono-to-USB dongles to their OSS-compat /dev/dsp<N> nodes, in ascending ALSA
     card-index order -- L/kick first, R/snare second, matching how they're wired.
@@ -1048,6 +1056,8 @@ def _detect_usb_dongle_dsp_paths():
             continue
         if "USB-Audio" not in line or "Ui24" in line:
             continue
+        if _DESK_CARD[0] and _DESK_CARD[0].lower() in line.lower():
+            continue        # the picked sound card (step 4) is the desk input, not a dongle
         paths.append("/dev/dsp%d" % idx)
     return paths
 

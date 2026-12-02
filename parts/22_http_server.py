@@ -147,6 +147,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/audio_map":
                 # The shared audio map (parts/21c_audio_map.py): what both apps read, and why it is not in use if it is not.
                 self._json(audio_map_get())
+            elif self.path == "/audio_devices":
+                # The sound cards plugged in now, which is picked and which in use (parts/21d_sound_cards.py).
+                self._json(audio_devices_get())
             elif self.path == "/settings":
                 s = load_settings()
                 self._json({"sku_whitelist": s.get("sku_whitelist", []),
