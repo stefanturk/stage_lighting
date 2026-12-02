@@ -3253,12 +3253,21 @@
       </div>
       </section>
 
+      <section id="audio-sec-ch" hidden>
+      <h3>Channels</h3>
+      <p class="device-filter-hint">The desk's channels, shared with the video app: which are mixes, which are inputs (and
+        drums), their names, the stream pair and kick/snare, and the sound card the lights listen to. Tap a group to open it,
+        tap a channel to see what you can do with it.</p>
+      <div id="ch-ui"></div>
+      </section>
+
       <!-- Two views and a way out, in the shape the Map footer already taught: the buttons that
            SWITCH what you are looking at lead, the one that backs out trails. The lit button is
            the only thing that says which view you are in besides its heading. -->
       <div class="device-filter-actions page-actions">
         <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light</button>
         <button id="audio-tab-bpm" class="audio-tab" onclick="setAudioTab('bpm')">BPM Detect</button>
+        <button id="audio-tab-ch" class="audio-tab" onclick="setAudioTab('ch')">Channels</button>
         <button class="device-filter-cancel" onclick="closeAudioPanel()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeAudioPanel)">Exit</button>
       </div>
@@ -7184,7 +7193,19 @@
   const DESK_NAMES = ['Main Left','Main Right','Mon1','Mon2','Mon3','Mon4','Mon5','Mon6','Mon7','Mon8',
     'Guit1','Guit2','Guit3','Guit4','Bass','Trump','Sax','Keys','Keys','Tom F',
     'Vox F','Vox L','Vox R','Vox B','Kick','Snare','OH L','OH R','Tom L','Tom R','Aux L','Aux R'];
-  function deskName(ch) { return DESK_NAMES[ch - 1] || ''; }
+  // The shared audio map's names win (typed in either app); the card in use is the desk unless the map says otherwise.
+  let _audioMap = null;
+  function _useAudioMap(map) {
+    _audioMap = map || null;
+    if (map && map.roles && map.roles.beat && map.roles.beat.length) beatChannels = map.roles.beat.slice();
+    if (_bpmPanelOpen) _buildBeatSelects(channelLevels.length);
+  }
+  fetch('/audio_map').then(r => r.json()).then(a => { if (a && a.available) _useAudioMap(a.map); }).catch(() => {});
+  function deskName(ch) {
+    const m = _audioMap, own = m && m.names ? m.names[String(ch)] : '';
+    const desk = !m || !m.in_use || /ui24/i.test(m.in_use);
+    return own || (desk ? DESK_NAMES[ch - 1] || '' : '');
+  }
   function deskLabel(ch) { const n = deskName(ch); return n ? `${ch} ${n}` : `${ch}`; }
 
   function _inputRoles() {
@@ -7356,6 +7377,199 @@
     } catch (e) { if (note) note.textContent = 'failed'; }
   }
 
+// ==== channels-ui: the same block in video_streamer vsapp/ui/index.html and stage_lighting ui/index.html (a test checks) ====
+// The desk's channels (group 3, step 4; the owner 2026-12-02): the shared audio map as three groups you open with a tap
+// (Mixes, Inputs, Drums), a tap on a channel shows what you can do with it (move it to the other group first), and the
+// sound card in use with the cards plugged in now (only those can be picked; the pick is the preferred card).
+// ChannelsUI.mount(el, {load, save, confirmStream, onSaved}):
+//   load() -> {map, problems, note, devices: null | {listed, cards: [{name, channels, preferred, in_use}], preferred}}
+//   save(map, rev) -> {status, body}   (200 {map}, 409 {map, error}, 400 {problems}, else {error})
+//   confirmStream() -> true to go on with a change to what viewers hear;  onSaved(map) after every save.
+const ChannelsUI = (() => {
+  const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
+  const CSS = `.chui{font-size:14px;line-height:1.35}.chui .chcard{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:4px 0 10px}
+.chui select{font:inherit;background:#1a1a1a;color:#e0e0e0;border:1px solid #333;border-radius:8px;padding:6px 8px;max-width:100%}
+.chui .chnote{color:#999;font-size:12px;margin:2px 0 8px}.chui .chwarn{color:#e0a030}.chui .chbad{color:#e06060}
+.chui .chroles{color:#bbb;margin:0 0 8px}.chui .chgrp{display:flex;justify-content:space-between;width:100%;text-align:left;
+background:#151515;border:1px solid #2a2a2a;border-radius:10px;padding:10px 12px;margin:6px 0 0;color:#e0e0e0;font:inherit;cursor:pointer}
+.chui .chgrp i{font-style:normal;color:#888}.chui .chlist{border-left:2px solid #2a2a2a;margin:0 0 4px 10px;padding:2px 0 2px 8px}
+.chui .chrow{display:flex;gap:8px;align-items:center;width:100%;text-align:left;background:none;border:0;color:#e0e0e0;font:inherit;
+padding:7px 4px;border-bottom:1px solid #1c1c1c;cursor:pointer}.chui .chrow b{width:28px;color:#888;font-weight:600}
+.chui .chrow.sel{background:#1d1d1d}.chui .chtag{font-size:11px;border-radius:6px;padding:1px 6px;background:#24324a;color:#9cc0ff}
+.chui .chtag.k{background:#3a2a14;color:#f0b060}.chui .chtag.d{background:#2a2a2a;color:#bbb}
+.chui .chacts{display:flex;flex-wrap:wrap;gap:6px;padding:8px 4px 10px}.chui .chacts button{font:inherit;font-size:13px;
+background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padding:7px 10px;cursor:pointer}
+.chui .chacts button.on{background:#e0e0e0;color:#080808}.chui .chacts button.first{border-color:#f5c400;color:#f5c400}
+.chui .chacts input{font:inherit;background:#111;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padding:6px 8px;width:150px}
+.chui .chmsg{min-height:18px;font-size:12px;color:#8c8;margin-top:8px}`;
+  let styled = false;
+
+  function mount(el, io) {
+    if (!styled) { const st = document.createElement("style"); st.textContent = CSS; document.head.appendChild(st); styled = true; }
+    const st = {data: null, open: {}, sel: null, renaming: false, msg: "", bad: false, busy: false};
+    el.classList.add("chui");
+
+    const copy = m => JSON.parse(JSON.stringify(m));
+    const nameOf = (m, ch) => m.names[String(ch)] || "";
+    const joinCh = a => a && a.length ? a.join("+") : "none";
+
+    async function reload(msg, bad) {
+      try { st.data = await io.load(); } catch (e) { st.data = null; msg = "Could not read the channels: " + e.message; bad = true; }
+      st.msg = msg || ""; st.bad = !!bad;
+      paint();
+    }
+
+    function cardLine(d) {
+      const m = d.map, dv = d.devices, inUse = m.in_use || "the desk (Ui24)";
+      const count = m.channels ? ` · ${m.channels} channels` : "";
+      if (!dv || !dv.listed) {
+        return `<div class="chcard"><span>Sound card: <b>${esc(inUse)}</b>${esc(count)}</span></div>` +
+          `<div class="chnote">${esc(dv ? "The sound cards cannot be listed here." : "The card is picked in the lights app (open it to change the card).")}</div>`;
+      }
+      const opts = dv.cards.map((c, i) => `<option value="${i}" ${c.preferred || (!dv.cards.some(x => x.preferred) && c.in_use) ? "selected" : ""}>${esc(c.name)} · ${c.channels} ch${c.in_use ? " (in use)" : ""}</option>`).join("");
+      const missing = m.device && !dv.cards.some(c => c.preferred);
+      return `<div class="chcard"><span>Sound card</span><select data-card>${opts || "<option>none plugged in</option>"}</select></div>` +
+        (missing ? `<div class="chnote chwarn">Picked ${esc(m.device)}, not plugged in: using ${esc(inUse)}. It switches over by itself when plugged in.</div>`
+                 : `<div class="chnote">In use: ${esc(inUse)}${esc(count)}. Only cards plugged in now are listed.</div>`);
+    }
+
+    function rowHtml(m, ch, group) {
+      const tags = [];
+      const s = m.roles.stream.indexOf(ch), b = m.roles.beat.indexOf(ch);
+      if (s >= 0) tags.push(`<span class="chtag">${m.roles.stream.length === 1 ? "stream" : s ? "stream R" : "stream L"}</span>`);
+      if (b >= 0) tags.push(`<span class="chtag k">${m.roles.beat.length === 1 ? "beat" : b ? "snare" : "kick"}</span>`);
+      if (group !== "drums" && m.groups.drums.includes(ch)) tags.push(`<span class="chtag d">drum</span>`);
+      const sel = st.sel && st.sel.ch === ch && st.sel.group === group;
+      let html = `<button class="chrow${sel ? " sel" : ""}" data-ch="${ch}" data-group="${group}"><b>${ch}</b><span style="flex:1">${esc(nameOf(m, ch)) || "<span style='color:#666'>no name</span>"}</span>${tags.join("")}</button>`;
+      if (sel) html += actsHtml(m, ch);
+      return html;
+    }
+
+    function actsHtml(m, ch) {
+      const mix = m.groups.mixes.includes(ch), drum = m.groups.drums.includes(ch);
+      const on = (cond) => cond ? " on" : "";
+      if (st.renaming) {
+        return `<div class="chacts"><input data-name value="${esc(nameOf(m, ch))}" maxlength="40" placeholder="name"><button data-act="name-save">Save name</button><button data-act="name-cancel">Cancel</button></div>`;
+      }
+      const b = [`<button class="first" data-act="move">Move to ${mix ? "Inputs" : "Mixes"}</button>`];
+      if (mix) {
+        b.push(`<button data-act="streamL" class="${on(m.roles.stream[0] === ch)}">Stream L</button>`);
+        b.push(`<button data-act="streamR" class="${on(m.roles.stream[1] === ch)}">Stream R</button>`);
+      } else {
+        b.push(`<button data-act="drum" class="${on(drum)}">Drum${drum ? " ✓" : ""}</button>`);
+      }
+      b.push(`<button data-act="kick" class="${on(m.roles.beat[0] === ch)}">Kick</button>`);
+      b.push(`<button data-act="snare" class="${on(m.roles.beat[1] === ch)}">Snare</button>`);
+      b.push(`<button data-act="rename">Rename</button>`);
+      return `<div class="chacts">${b.join("")}</div>`;
+    }
+
+    function paint() {
+      const d = st.data;
+      if (!d || !d.map) { el.innerHTML = `<div class="chmsg chbad">${esc(st.msg || "No channels to show.")}</div>`; return; }
+      const m = d.map;
+      const groups = [["mixes", "Mixes", m.groups.mixes], ["inputs", "Inputs", m.groups.inputs], ["drums", "Drums", m.groups.drums]];
+      let html = cardLine(d);
+      html += `<div class="chroles">Stream ${esc(joinCh(m.roles.stream))} · Kick/snare ${esc(joinCh(m.roles.beat))}</div>`;
+      if (d.problems && d.problems.length) html += `<div class="chnote chbad">The saved list has problems, so the usual channels are used: ${esc(d.problems.join("; "))}</div>`;
+      for (const [key, title, chans] of groups) {
+        const open = !!st.open[key];
+        html += `<button class="chgrp" data-grp="${key}"><span>${open ? "▾" : "▸"} ${title} (${chans.length})</span><i>${key === "drums" ? "inside Inputs" : esc(chans.length ? chans[0] + "–" + chans[chans.length - 1] : "none")}</i></button>`;
+        if (open) html += `<div class="chlist">${chans.map(ch => rowHtml(m, ch, key)).join("") || "<div class='chnote'>none</div>"}</div>`;
+      }
+      html += `<div class="chmsg ${st.bad ? "chbad" : ""}">${esc(st.msg)}</div>`;
+      el.innerHTML = html;
+      const inp = el.querySelector("[data-name]");
+      if (inp) { inp.focus(); inp.select(); inp.onkeydown = e => { if (e.key === "Enter") act("name-save"); if (e.key === "Escape") act("name-cancel"); }; }
+    }
+
+    async function commit(m, okMsg) {
+      if (st.busy) return;
+      st.busy = true; st.msg = "saving…"; st.bad = false; paint();
+      const newCard = m.device !== st.data.map.device;
+      let r;
+      try { r = await io.save(m, st.data.map.rev); } catch (e) { r = {status: 0, body: {error: e.message}}; }
+      st.busy = false;
+      const body = r.body || {};
+      if (r.status === 200 && body.map) {
+        st.data.map = body.map; st.msg = okMsg; st.bad = false;
+        if (io.onSaved) io.onSaved(body.map);
+        if (newCard) return reload(okMsg);                   // which card is in use changed: list the cards again
+        return paint();
+      }
+      if (r.status === 409) return reload("Changed in the other app meanwhile: reloaded. Try again.", true);
+      st.msg = (body.problems || [body.error || "Not saved"]).join("; "); st.bad = true; paint();
+    }
+
+    function act(what) {
+      const m = copy(st.data.map), ch = st.sel && st.sel.ch;
+      const g = m.groups, roles = m.roles;
+      if (what === "rename") { st.renaming = true; return paint(); }
+      if (what === "name-cancel") { st.renaming = false; return paint(); }
+      if (what === "name-save") {
+        const v = (el.querySelector("[data-name]") || {}).value || "";
+        if (v.trim()) m.names[String(ch)] = v.trim(); else delete m.names[String(ch)];
+        st.renaming = false;
+        return commit(m, `Channel ${ch} renamed.`);
+      }
+      if (what === "move") {
+        const mix = g.mixes.includes(ch);
+        if (mix && roles.stream.includes(ch)) { st.msg = `${ch} carries the stream: make other mixes Stream L/R first.`; st.bad = true; return paint(); }
+        if (mix) { g.mixes = g.mixes.filter(c => c !== ch); g.inputs = [...g.inputs, ch].sort((a, b) => a - b); }
+        else { g.inputs = g.inputs.filter(c => c !== ch); g.drums = g.drums.filter(c => c !== ch); g.mixes = [...g.mixes, ch].sort((a, b) => a - b); }
+        st.sel = {ch, group: mix ? "inputs" : "mixes"}; st.open[st.sel.group] = true;
+        return commit(m, `${ch} moved to ${mix ? "Inputs" : "Mixes"}.`);
+      }
+      if (what === "drum") {
+        g.drums = g.drums.includes(ch) ? g.drums.filter(c => c !== ch) : [...g.drums, ch].sort((a, b) => a - b);
+        if (st.sel.group === "drums" && !g.drums.includes(ch)) st.sel = null;
+        return commit(m, g.drums.includes(ch) ? `${ch} is a drum.` : `${ch} is no longer a drum.`);
+      }
+      if (what === "streamL" || what === "streamR") {
+        const i = what === "streamL" ? 0 : 1, s = roles.stream.slice();
+        if (s[i] === ch) return;
+        s[i] = ch;
+        const other = s[1 - i];
+        roles.stream = other == null || other === ch ? [ch] : (i === 0 ? [ch, other] : [other, ch]);
+        if (io.confirmStream && !io.confirmStream()) return;
+        return commit(m, `Stream is now ${joinCh(roles.stream)}.`);
+      }
+      if (what === "kick" || what === "snare") {
+        const i = what === "kick" ? 0 : 1, b = roles.beat.slice();
+        if (b[i] === ch) return;
+        b[i] = ch;
+        const other = b[1 - i];
+        roles.beat = other == null || other === ch ? [ch] : (i === 0 ? [ch, other] : [other, ch]);
+        return commit(m, `Kick/snare is now ${joinCh(roles.beat)}.`);
+      }
+    }
+
+    el.onclick = e => {
+      if (!st.data || !st.data.map || st.busy) return;
+      const grp = e.target.closest("[data-grp]"), row = e.target.closest("[data-ch]"), a = e.target.closest("[data-act]");
+      if (grp) { st.open[grp.dataset.grp] = !st.open[grp.dataset.grp]; return paint(); }
+      if (a) return act(a.dataset.act);
+      if (row) {
+        const ch = +row.dataset.ch, group = row.dataset.group;
+        st.sel = st.sel && st.sel.ch === ch && st.sel.group === group ? null : {ch, group};
+        st.renaming = false; st.msg = ""; return paint();
+      }
+    };
+    el.onchange = e => {
+      const s = e.target.closest("[data-card]");
+      if (!s || !st.data.devices) return;
+      const c = st.data.devices.cards[+s.value];
+      if (!c || c.preferred) return;
+      if (!confirm(`Listen to ${c.name}? The lights' and the stream's sound stop for a moment while it switches.`)) return paint();
+      const m = copy(st.data.map); m.device = c.name;
+      commit(m, `Switching to ${c.name}…`);
+    };
+    reload();
+    return {reload};
+  }
+  return {mount};
+})();
+// ==== end channels-ui ====
   // ── The Audio page ────────────────────────────────────────
   // One overlay, two views, one on screen at a time. Deliberately does NOT throttle the poll the
   // way openHealth does -- the meters in both views ARE the poll.
@@ -7366,13 +7580,39 @@
   // applyBeatChannels), and with one view up at a time they are now literally true rather than
   // nearly true -- the hidden view costs nothing per poll.
   function setAudioTab(tab) {
-    const mic = tab !== 'bpm';
-    document.getElementById('audio-sec-mic').hidden = !mic;
-    document.getElementById('audio-sec-bpm').hidden = mic;
-    document.getElementById('audio-tab-mic').classList.toggle('on', mic);
-    document.getElementById('audio-tab-bpm').classList.toggle('on', !mic);
-    if (mic) { _closeBpmSection(); _openMicLightSection(); }
-    else     { _closeMicLightSection(); _openBpmSection(); }
+    if (tab !== 'bpm' && tab !== 'ch') tab = 'mic';
+    for (const t of ['mic', 'bpm', 'ch']) {
+      document.getElementById('audio-sec-' + t).hidden = t !== tab;
+      document.getElementById('audio-tab-' + t).classList.toggle('on', t === tab);
+    }
+    if (tab !== 'mic') _closeMicLightSection();
+    if (tab !== 'bpm') _closeBpmSection();
+    if (tab === 'mic') _openMicLightSection();
+    else if (tab === 'bpm') _openBpmSection();
+    else _openChannelsSection();
+  }
+
+  // ── Channels (2026-12-02, group 3 step 4): the shared audio map, the same screen as in the video app (the
+  // channels-ui block). Saves go to POST /audio_map, which applies kick/snare, the stream pair and a new card at once.
+  let _channelsUI = null;
+  async function _jsonOf(url) { const r = await fetch(url); if (!r.ok) throw new Error(url + ' ' + r.status); return r.json(); }
+  function _openChannelsSection() {
+    const io = {
+      load: async () => {
+        const [a, d] = await Promise.all([_jsonOf('/audio_map'), _jsonOf('/audio_devices').catch(() => null)]);
+        if (!a.available) throw new Error(a.note || 'no audio map here');
+        return {map: a.map, problems: a.problems, note: a.note, devices: d && d.available ? d : {listed: false, cards: []}};
+      },
+      save: async (map, rev) => {
+        const r = await fetch('/audio_map', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                             body: JSON.stringify({map, rev})});
+        return {status: r.status, body: await r.json().catch(() => ({}))};
+      },
+      confirmStream: () => confirm('This changes what viewers of the stream hear, straight away. Go on?'),
+      onSaved: map => { _useAudioMap(map); },
+    };
+    if (_channelsUI) _channelsUI.reload();
+    else _channelsUI = ChannelsUI.mount(document.getElementById('ch-ui'), io);
   }
 
   function openAudioPanel() {
