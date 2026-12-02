@@ -144,6 +144,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 _bp = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
                 self._json({ip: {"sku": sku, "net": _device_net(ip, _bp)}
                             for ip, sku in _last_scan_devices.items()})
+            elif self.path == "/audio_map":
+                # The shared audio map (parts/21c_audio_map.py): what both apps read, and why it is not in use if it is not.
+                self._json(audio_map_get())
             elif self.path == "/settings":
                 s = load_settings()
                 self._json({"sku_whitelist": s.get("sku_whitelist", []),
@@ -1443,6 +1446,15 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "strip_recipes": recipes,
                             "beat_edge_snap": snap,
                             "strip_flush_hz": round(sflush, 1)})
+            elif self.path == "/audio_map":
+                # Save an edited audio map {"map", "rev"}: 409 if someone saved since that rev, 400 if it breaks a rule.
+                length = int(self.headers.get("Content-Length", 0))
+                try:
+                    body = json.loads(self.rfile.read(length)) if length else {}
+                except ValueError:
+                    body = None
+                _code, _out = audio_map_post(engine, body)
+                self._json_code(_code, _out)
             elif self.path in ("/mic_lights", "/vox"):
                 # Assign lights to any instrument's mic or line input, up to 4 slots, each with
                 # its OWN threshold. /vox is the old name, kept so an existing bookmark or script
@@ -1513,6 +1525,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if "beat_channels" in body:
                     engine._beat_channels = [int(c) for c in _cfg.get("beat_channels", [])]
                     _live = engine.audio_tempo.set_beat_channels(engine._beat_channels)
+                    audio_map_follow_lights(_cfg)          # the shared audio map follows the picker
                 self._json({"ui24": _cfg,
                             "mic_light_enabled": engine.mic_light_enabled,
                                     "device_to_mic_slots": {str(k): v for k, v
@@ -1747,7 +1760,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # shipped by scp, on a path with none of this route's auth, size cap or restart.
                 # Found 2026-09-21, shipping a gain change that lives entirely in that file.
                 ALLOWED = {'stage_lighting.py', 'strip_worker.py', 'run.py', 'ui24_audio.py',
-                           'ui/index.html'}
+                           'audio_map.py', 'ui/index.html'}
                 # parts/NN_name.py: the program is being split into part files that stage_lighting.py
                 # (the hub) execs into its own namespace. Exact-shape match, never a path join of
                 # whatever the caller sent: no '..', no nesting, no other extension.
@@ -1784,6 +1797,15 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
 
         def _json(self, data):
             self._json_bytes(json.dumps(data).encode())
+
+        def _json_code(self, code, data):
+            body = json.dumps(data).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", len(body))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
 
         def _json_bytes(self, body):
             self.send_response(200)

@@ -160,6 +160,20 @@ def main():
         # Which lights belong to which singer. Lives under the same ui24 key as the channel
         # numbers it refers to, so a re-patch at the desk moves both together.
         _ui24 = settings.get("ui24", {}) or {}
+        # The shared audio map (parts/21c_audio_map.py): made from these settings the first time; after that its stream and
+        # kick/snare channels win (it may have been edited in the video app). Saved here, before the capture child reads them.
+        _ui24, _am_changed = audio_map_at_start(_ui24)
+        if _am_changed:
+            def _am_put(data, _u=_ui24):
+                u = dict(data.get("ui24") or {})
+                for _k in ("beat_channels", "video_tap_channels"):
+                    if _k in _u:
+                        u[_k] = _u[_k]
+                data["ui24"] = u
+            try:
+                mutate_settings(_am_put)
+            except Exception as _e:          # the lights still start on the map's channels; only the next start may differ
+                print("[audio_map] could not save the map's channels into settings.json: %s" % _e)
         engine.mic_light_enabled = bool(_ui24.get("mic_light_enabled", True))
         engine.set_mic_lights(_migrate_mic_lights(_ui24))
         # Held on the engine rather than re-read per /state: the desk channels carrying the beat

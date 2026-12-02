@@ -653,6 +653,15 @@ class AudioTempoDetector:
         except Exception:
             return False
 
+    def set_tap_channels(self, channels):
+        """The desk channels sent to video_streamer as the show's sound (the shared audio map's stream pair). Same best-effort
+        contract as set_beat_channels."""
+        try:
+            self.cmd_q.put_nowait(("set_tap_channels", list(channels or [])))
+            return True
+        except Exception:
+            return False
+
     def set_mic_slots(self, slots):
         """Re-point a mic light's channel or threshold in the capture child, mid-show. Same
         best-effort contract as set_beat_channels: a full queue means the child is wedged, and
@@ -983,6 +992,8 @@ class _AudioCaptureWorker:
                 self.reset_on_silence(msg[1])
             elif kind == "set_beat_channels":
                 self.set_beat_channels(msg[1])
+            elif kind == "set_tap_channels":
+                self.set_tap_channels(msg[1])
             elif kind == "mic_cfg":
                 # Applied straight to the live source: channel and threshold take effect without
                 # reopening the stream, so a mic can be re-aimed while the band is playing.
@@ -1007,6 +1018,21 @@ class _AudioCaptureWorker:
             return
         self.ui24_cfg = dict(self.ui24_cfg, beat_channels=chans)
         _diag_record("AUDIO-HEAL", "beat channels -> %s, rebuilding source" % (chans,))
+        self._rebuild_ui24_source()
+
+    def set_tap_channels(self, channels):
+        """The shared audio map's stream pair changed (2026-12-02): the desk channels sent to video_streamer are set when the
+        source opens (ui24_audio.Ui24Source sets TAP.channels), so it is rebuilt the same way as for kick/snare. Re-sending
+        the same pair, or none, must never interrupt the show."""
+        chans = [int(c) for c in (channels or [])]
+        if not chans or chans == [int(c) for c in self.ui24_cfg.get("video_tap_channels", [7, 8])]:
+            return
+        self.ui24_cfg = dict(self.ui24_cfg, video_tap_channels=chans)
+        _diag_record("AUDIO-HEAL", "stream channels -> %s, rebuilding source" % (chans,))
+        self._rebuild_ui24_source()
+
+    def _rebuild_ui24_source(self):
+        """Close the open desk source so both capture loops reopen it with self.ui24_cfg, at once (no cooldown)."""
         with self._ui24_lock:
             src = self._ui24
             if src is None:

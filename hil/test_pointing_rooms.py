@@ -28,6 +28,7 @@ def check(label, ok, detail=""):
 
 sl.SETTINGS_PATH = Path(tempfile.mkdtemp()) / "settings.json"
 sl.SETTINGS_PATH.write_text("{}")
+sl.AUDIO_MAP_PATH = os.path.join(tempfile.mkdtemp(), "audio_map.json")   # Rooms write the shared audio map: never the real one
 sl.HeadMotion._loop = lambda self: None
 ENG = sl.SceneEngine(sl.VirtualDriver(6), None, sl.TapTempo())
 sl._engine_ref[0] = ENG

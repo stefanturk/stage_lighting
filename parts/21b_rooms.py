@@ -99,6 +99,7 @@ def room_apply(engine, snap, parts):
                 u["mic_lights"], u["beat_channels"] = slots, beats
                 data["ui24"] = u
             mutate_settings(_ui24)
+            audio_map_follow_lights(dict(load_settings().get("ui24") or {}))   # the shared audio map too
             try:                                  # the running capture child follows at once
                 engine.audio_tempo.set_mic_slots(
                     [{"channel": s["channel"], "threshold": s["threshold"], "filter": s["filter"]}

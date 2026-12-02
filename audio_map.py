@@ -1,7 +1,7 @@
 """The desk's channel labels, shared by video_streamer and stage_lighting (the owner, 2026-12-02).
 
-ONE file, ~/.config/steezy/audio_map.json, that either app may read. This module only READS it (step 1): nothing writes it yet,
-and no part of either app acts on it yet. Byte-for-byte the same file lives in both repos (vsapp/audio_map.py and
+ONE file, ~/.config/steezy/audio_map.json, that either app may read. The lights write it (step 2): they make it from their own
+settings the first time, keep it up to date when kick/snare change, and follow it when it is edited. Byte-for-byte the same file lives in both repos (vsapp/audio_map.py and
 stage_lighting/audio_map.py; a test in each checks the other), so both apps read the map the same way. Standard library only.
 
     {"version": 1, "rev": 0, "device": "",
@@ -16,6 +16,12 @@ based on an older rev is refused). `device` is the sound card the channels belon
 import copy
 import json
 import os
+import tempfile
+
+try:
+    import fcntl
+except ImportError:            # not on Windows: saves there are not locked between apps
+    fcntl = None
 
 VERSION = 1
 DEFAULT_PATH = os.path.join(os.path.expanduser("~"), ".config", "steezy", "audio_map.json")
@@ -24,6 +30,10 @@ NAME_MAX = 40
 DEVICE_MAX = 120
 GROUPS = ("mixes", "inputs", "drums")
 ROLES = ("stream", "beat")
+
+# The lights' own code defaults (stage_lighting ui24_audio.py): what they use when settings.json names no channels.
+LIGHTS_BEAT = [25, 26]
+LIGHTS_STREAM = [7, 8]
 
 # the owner's channel list (2026-11-25; also video_streamer's settings "channel_names"): USB 11-32 are the desk's inputs 1-22.
 _INPUT_NAMES = ["Guit1", "Guit2", "Guit3", "Guit4", "Bass", "Trump", "Sax", "Keys", "Keys", "Tom F", "Vox F",
@@ -183,3 +193,59 @@ def stream_channels(m):
 
 def beat_channels(m):
     return list(m["roles"]["beat"])
+
+
+def same_roles(a, b):
+    return a["roles"] == b["roles"]
+
+
+def from_lights(ui24, base=None):
+    """(map, problems): `base` (default today's map) with the roles the lights use now (their settings.json "ui24" block: beat_channels,
+    video_tap_channels, else their code defaults). Problems say which of the lights' channels break the rules."""
+    m = copy.deepcopy(base) if base is not None else defaults()
+    ui24 = ui24 if isinstance(ui24, dict) else {}
+    m.setdefault("roles", {})
+    m["roles"]["beat"] = ui24.get("beat_channels", LIGHTS_BEAT)
+    m["roles"]["stream"] = ui24.get("video_tap_channels", LIGHTS_STREAM)
+    return validate(m)
+
+
+class Conflict(Exception):
+    """The file was saved by someone else since the rev this save was based on. `current` is the map as it is now."""
+    def __init__(self, current):
+        Exception.__init__(self, "the audio map changed (now rev %d)" % current["rev"])
+        self.current = current
+
+
+def save(m, path=None, base_rev=None):
+    """Write `m` as the next rev and return what was written. Refused with ValueError (the problems, in words) when `m` breaks a
+    rule, and with Conflict when `base_rev` is given and the file is no longer at that rev. Atomic: a reader sees the old file or
+    the new one, never half. A lock file beside it keeps two apps' saves from crossing."""
+    path = path or DEFAULT_PATH
+    m, problems = validate(m)
+    if problems:
+        raise ValueError("; ".join(problems))
+    folder = os.path.dirname(path) or "."
+    os.makedirs(folder, exist_ok=True)
+    with open(path + ".lock", "a") as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        current, _ = load(path)
+        if base_rev is not None and current["rev"] != base_rev:
+            raise Conflict(current)
+        m["rev"] = current["rev"] + 1
+        fd, tmp = tempfile.mkstemp(prefix=".audio_map.", dir=folder)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(m, f, indent=1, sort_keys=True)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    return m
