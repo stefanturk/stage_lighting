@@ -21,10 +21,17 @@ _MAC_LISTER = ("import json, sounddevice as sd\n"
                "for d in sd.query_devices()]))\n")
 
 
+def aux_entry(dongles):
+    """The USB Aux input made of `dongles` mono dongles (2026-12-02: two dongles are one stereo input)."""
+    return {"name": AUX_CARD, "channels": min(2, dongles), "dongles": dongles,
+            "label": "USB Aux (2 dongles, stereo)" if dongles >= 2 else "USB Aux (1 dongle)"}
+
+
 def parse_asound_cards(cards_text, read_stream):
     """[{"name", "channels"}] for the USB cards that can record, from /proc/asound/cards and each card's stream0.
-    The Pi's own outputs (headphones, HDMI) and playback-only USB boxes are left out."""
-    out = []
+    The Pi's own outputs (headphones, HDMI) and playback-only USB boxes are left out. The mono aux dongles are ONE entry,
+    USB Aux (the capture opens them the way it always has: kick/left = the first, snare/right = the second)."""
+    out, dongles, at = [], 0, None
     for line in (cards_text or "").splitlines():
         s = line.strip()
         if not s or not s[0].isdigit() or "USB-Audio" not in s or " - " not in s:
@@ -34,19 +41,14 @@ def parse_asound_cards(cards_text, read_stream):
         except ValueError:
             continue
         name = s.split(" - ", 1)[1].strip()
-        text = read_stream(idx) or ""
-        if "Capture:" not in text:
-            continue
-        chans = 0
-        for ln in text.split("Capture:", 1)[1].splitlines():
-            ln = ln.strip()
-            if ln.startswith("Channels:"):
-                try:
-                    chans = max(chans, int(ln.split(":", 1)[1]))
-                except ValueError:
-                    pass
-        if chans > 0:
+        chans = capture_channels_of(read_stream(idx))
+        if chans == 1 and "ui24" not in name.lower():
+            dongles += 1
+            at = len(out) if at is None else at
+        elif chans > 0:
             out.append({"name": name, "channels": chans})
+    if dongles:
+        out.insert(at, aux_entry(dongles))
     return out
 
 
@@ -56,14 +58,6 @@ def parse_mac_cards(text):
         devs = json.loads(text)
         return [{"name": str(d["name"]), "channels": int(d["max_input_channels"])}
                 for d in devs if int(d.get("max_input_channels", 0)) > 0]
-    except Exception:
-        return None
-
-
-def _read_stream0(idx):
-    try:
-        with open("/proc/asound/card%d/stream0" % idx) as f:
-            return f.read()
     except Exception:
         return None
 

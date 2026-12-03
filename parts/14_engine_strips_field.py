@@ -1120,6 +1120,7 @@ class _EngineStripsFieldMixin:
         return {
             "audio_source": at.source_name,
             "audio_inputs": at.source_inputs,
+            "audio_card": getattr(at, "card_name", ""),
             "audio_lost": at.lost_source_name,
             "audio_no_signal": at.no_signal,
             "lights_total": len(mapped),

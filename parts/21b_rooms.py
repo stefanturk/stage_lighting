@@ -56,6 +56,22 @@ def _empty_part(engine, p):
             "beat_channels": list(DEFAULT_BEAT_CHANNELS)}
 
 
+def _beats_that_fit(beats):
+    """A room's (or Reset's) kick/snare, unless the input in use is too small for them (2026-12-02: a mixer room or
+    Reset's 25/26 on USB Aux or a 2-channel card made the capture refuse the card). Then the input keeps its own; the
+    mixer's stay stored in the audio map for when it is back."""
+    try:
+        if audio_map is None:
+            return beats
+        m, problems = audio_map.load(_am_path())
+        width = int(m.get("channels") or 0)
+        if problems or not m.get("in_use") or not width or all(1 <= c <= width for c in beats):
+            return beats
+        return list(audio_map.beat_channels(m))
+    except Exception:
+        return beats
+
+
 def room_apply(engine, snap, parts):
     """Put the ticked parts of `snap` into the live program and settings.json. A part the
     snapshot lacks is left alone."""
@@ -90,7 +106,7 @@ def room_apply(engine, snap, parts):
                       "enabled": bool(s.get("enabled", True)),
                       "filter": _mic_filter(s.get("filter")), **_mic_learned(s)}
                      for s in (d.get("mic_lights") or [])][:ui24_audio.MIC_SLOTS]
-            beats = [int(c) for c in (d.get("beat_channels") or DEFAULT_BEAT_CHANNELS)]
+            beats = _beats_that_fit([int(c) for c in (d.get("beat_channels") or DEFAULT_BEAT_CHANNELS)])
             engine.set_mic_lights(slots)
             engine._beat_channels = beats
 

@@ -252,6 +252,37 @@ class AudioTempoDetector:
         """"mixer" (the desk over USB), "Aux" (the dongles) or "none"."""
         return AUDIO_SOURCE_NAMES.get(self.shared.source_kind, "none")
 
+    def _card_device(self):
+        """The card the desk input opens (ui24 "device"), as last told by set_card, else as settings.json has it."""
+        dev = getattr(self, "_card_dev", None)
+        if dev is None:
+            dev = self._card_dev = str((load_settings().get("ui24") or {}).get("device") or "")
+        return dev
+
+    @property
+    def card_name(self):
+        """The input in use as people call it (2026-12-02): "mixer Ui24", "USB Aux", a picked card's own name
+        ("Scarlett 2i2 USB"), or "" when nothing is live. audio_source stays "mixer"/"Aux"/"none" for old pages."""
+        kind = self.shared.source_kind
+        if kind == AUDIO_SOURCE_AUX:
+            return AUX_CARD
+        if kind != AUDIO_SOURCE_DESK:
+            return ""
+        dev = self._card_device().strip()
+        if dev.lower() in ("", "ui24"):
+            return "mixer Ui24"
+        return audio_map.card_name(dev) if audio_map is not None else dev
+
+    @property
+    def card_channels(self):
+        """How many channels the input in use has: the desk feed's width, USB Aux's dongles (1 or 2), 0 with none."""
+        kind = self.shared.source_kind
+        if kind == AUDIO_SOURCE_AUX:
+            return int(self.shared.source_ch)
+        if kind != AUDIO_SOURCE_DESK:
+            return 0
+        return int(self.shared.channel_count)
+
     @property
     def lost_source_name(self):
         """What we were listening to before the input went away, while it is still away: the
@@ -665,6 +696,7 @@ class AudioTempoDetector:
     def set_card(self, device, beat, tap):
         """Another sound card (parts/21d_sound_cards.py): its name, kick/snare and stream channels in ONE command, so the
         switch is one rebuild. Same best-effort contract as set_beat_channels."""
+        self._card_dev = str(device or "")
         try:
             self.cmd_q.put_nowait(("set_card", str(device or ""), list(beat or []), list(tap or [])))
             return True
@@ -872,6 +904,7 @@ class _AudioCaptureWorker:
         # capture threads see feeds_closed and close the same Ui24Source at once -> PortAudio
         # "double free or corruption", exit -6 (Pi, 2026-09-23). One owner of the teardown.
         self._ui24_lock = threading.RLock()
+        self._aux_gen = 0               # USB Aux: bumped when which dongle is left/kick changes, so both dongle loops reopen
         self._ui24_error_since = None   # monotonic time the live source started erroring, so a dead
                                         # stream (desk unplugged) gets rebuilt rather than handed
                                         # back broken forever. See _ui24_source.
@@ -1030,6 +1063,7 @@ class _AudioCaptureWorker:
             return
         self.ui24_cfg = dict(self.ui24_cfg, beat_channels=chans)
         _diag_record("AUDIO-HEAL", "beat channels -> %s, rebuilding source" % (chans,))
+        self._aux_changed()
         self._rebuild_ui24_source()
 
     def set_tap_channels(self, channels):
@@ -1041,6 +1075,7 @@ class _AudioCaptureWorker:
             return
         self.ui24_cfg = dict(self.ui24_cfg, video_tap_channels=chans)
         _diag_record("AUDIO-HEAL", "stream channels -> %s, rebuilding source" % (chans,))
+        self._aux_changed()
         self._rebuild_ui24_source()
 
     def set_card(self, device, beat, tap):
@@ -1054,11 +1089,42 @@ class _AudioCaptureWorker:
         keys = ("device", "enabled", "beat_channels", "video_tap_channels")
         if all(cfg.get(k) == self.ui24_cfg.get(k) for k in keys):
             return
+        was_aux = is_aux_card(self.ui24_cfg.get("device"))
         self.ui24_cfg = cfg
         set_desk_card(cfg["device"])
         _diag_record("AUDIO-HEAL", "sound card -> %s (kick/snare %s, stream %s), rebuilding source"
                      % (cfg["device"], cfg.get("beat_channels"), cfg.get("video_tap_channels")))
+        if was_aux or is_aux_card(cfg["device"]):
+            self._aux_gen += 1          # onto, off or within USB Aux: the dongle loops reopen with the new order
+            self._ui24_next_try = 0.0   # back to the mixer: try it at once
         self._rebuild_ui24_source()
+
+    def _aux_changed(self):
+        if is_aux_card(self.ui24_cfg.get("device")):
+            self._aux_gen += 1
+
+    def _aux_dongle(self, i):
+        """The /dev/dsp node of the kick (i=0) or snare (i=1) dongle, or None. On USB Aux the map's kick/snare say which
+        dongle is which ([2, 1] = swapped); otherwise the first is the kick, as always."""
+        cfg = self.ui24_cfg or {}
+        if is_aux_card(cfg.get("device")):
+            beat = [int(c) for c in (cfg.get("beat_channels") or [])]
+            if sorted(beat) == [1, 2]:
+                i = beat[i] - 1
+        return _dongle_dsp_path(i, AUDIO_DSP_DEVICE_SNARE if i else AUDIO_DSP_DEVICE_KICK)
+
+    def _aux_side(self, device):
+        """Which side of the stream a dongle is (0 left, 1 right). On USB Aux the map's stream pair says ([2, 1] = swapped)."""
+        cfg = self.ui24_cfg or {}
+        left = 0
+        if is_aux_card(cfg.get("device")):
+            tap = [int(c) for c in (cfg.get("video_tap_channels") or [])]
+            if tap and tap[0] in (1, 2):
+                left = tap[0] - 1
+        paths = _detect_usb_dongle_dsp_paths()
+        if len(paths) < 2:
+            return 0
+        return 0 if device == paths[left] else 1
 
     def _rebuild_ui24_source(self):
         """Close the open desk source so both capture loops reopen it with self.ui24_cfg, at once (no cooldown)."""
@@ -1131,7 +1197,7 @@ class _AudioCaptureWorker:
             return None
         if self.device:
             return self.device if os.path.exists(self.device) else None
-        device = _dongle_dsp_path(0, AUDIO_DSP_DEVICE_KICK)
+        device = self._aux_dongle(0)
         return device if device and os.path.exists(device) else None
 
     def _zero_desk_levels(self):
@@ -1219,6 +1285,8 @@ class _AudioCaptureWorker:
                 self._ui24_next_try = 0.0   # rebuild now, not after another cooldown
         if now < self._ui24_next_try:
             return None
+        if is_aux_card(self.ui24_cfg.get("device")):
+            return None                 # USB Aux is the pick: the dongles, not the mixer
         self._ui24_next_try = now + AUDIO_UI24_RETRY_S
         if not self.ui24_cfg.get("enabled"):
             return None
@@ -1302,7 +1370,7 @@ class _AudioCaptureWorker:
             return None
         if self.snare_device:
             return self.snare_device if os.path.exists(self.snare_device) else None
-        device = _dongle_dsp_path(1, AUDIO_DSP_DEVICE_SNARE)
+        device = self._aux_dongle(1)
         return device if device and os.path.exists(device) else None
 
     def _usb_desk_present(self):
@@ -1352,7 +1420,7 @@ class _AudioCaptureWorker:
         """
         if not isinstance(device, str):
             return False        # already on the desk; nothing outranks it
-        if not self.ui24_cfg.get("enabled"):
+        if not self.ui24_cfg.get("enabled") or is_aux_card(self.ui24_cfg.get("device")):
             return False
         if not self._usb_desk_present():
             return False
@@ -1402,7 +1470,7 @@ class _AudioCaptureWorker:
             if self.snare_device:
                 snare = self.snare_device
             else:
-                snare = _dongle_dsp_path(1, AUDIO_DSP_DEVICE_SNARE)
+                snare = self._aux_dongle(1)
             ch = 2 if snare and os.path.exists(snare) else 1
         self.shared.source_ch = ch
         if kind == was:
@@ -1417,8 +1485,11 @@ class _AudioCaptureWorker:
             _diag_record("AUDIO-GONE", "lost the %s input" % AUDIO_SOURCE_NAMES[was])
         else:
             self._source_gone_t = None
+            dev = str((self.ui24_cfg or {}).get("device") or "").strip()
+            label = AUX_CARD if kind == AUDIO_SOURCE_AUX else (
+                dev if kind == AUDIO_SOURCE_DESK and dev.lower() not in ("", "ui24") else AUDIO_SOURCE_NAMES[kind])
             _diag_record("AUDIO-SOURCE", "listening to %s%s%s" % (
-                AUDIO_SOURCE_NAMES[kind],
+                label,
                 " (%d inputs)" % ch if kind == AUDIO_SOURCE_AUX else "",
                 (" — no sound for %s" % _fmt_dur(time.monotonic() - gone_t))
                 if gone_t is not None else ""))
@@ -1615,6 +1686,10 @@ class _AudioCaptureWorker:
             dsp.channels(1)
             capture_rate = float(dsp.speed(AUDIO_SAMPLE_RATE)) or float(AUDIO_SAMPLE_RATE)
             self._apply_mixer_gain(device)
+            aux_gen, aux_side = getattr(self, "_aux_gen", 0), 0
+            if isinstance(device, str):     # a dongle: its side of the USB Aux stream (2026-12-02), counted from now
+                aux_side = self._aux_side(device)
+                AUX_STEREO.restart(aux_side, min(2, max(1, len(_detect_usb_dongle_dsp_paths()))))
 
             t0 = time.time()
             skew_lo = None
@@ -1644,6 +1719,8 @@ class _AudioCaptureWorker:
 
             last_data_wall = t0        # see AUDIO_FEED_STALL_S
             while self._enabled:
+                if aux_gen != getattr(self, "_aux_gen", 0) and isinstance(device, str):
+                    break       # USB Aux's left/right changed: reopen in the new order
                 ready, _, _ = select.select([dsp], [], [], 0.5)
                 if not ready:
                     if time.time() - last_data_wall >= AUDIO_FEED_STALL_S:
@@ -1655,6 +1732,8 @@ class _AudioCaptureWorker:
                 if not raw:
                     break   # device closed/unplugged
                 last_data_wall = time.time()
+                if isinstance(device, str):
+                    AUX_STEREO.push(aux_side, raw, capture_rate)     # the other half of the USB Aux stream
 
                 pending = [raw]
                 while len(pending) < drain_max_chunks:
@@ -1664,6 +1743,8 @@ class _AudioCaptureWorker:
                     nxt = dsp.read(chunk_bytes)
                     if not nxt:
                         break
+                    if isinstance(device, str):
+                        AUX_STEREO.push(aux_side, nxt, capture_rate)
                     pending.append(nxt)
                 if learn_iters > 0:
                     learn_bursts.append(min(len(pending), learn_cap))
@@ -1799,6 +1880,10 @@ class _AudioCaptureWorker:
             # the return value used to be discarded, which made a silent rate substitution
             # indistinguishable from a working capture.
             capture_rate = float(dsp.speed(AUDIO_SAMPLE_RATE)) or float(AUDIO_SAMPLE_RATE)
+            aux_gen, aux_side = getattr(self, "_aux_gen", 0), 0
+            if isinstance(device, str):     # a dongle: its side of the USB Aux stream (2026-12-02), counted from now
+                aux_side = self._aux_side(device)
+                AUX_STEREO.restart(aux_side, min(2, max(1, len(_detect_usb_dongle_dsp_paths()))))
             # Decimate before any of the DSP runs. The router's CPU cannot run this loop's
             # per-sample filter/onset chain at the capture rate — measured live, it managed
             # 0.23x real time, i.e. it was deriving the tempo from under a quarter of the audio
@@ -1975,6 +2060,8 @@ class _AudioCaptureWorker:
             so_last_onset_t = -1e9
             so_last_seen_t = -1e9      # cursor: bins newer than this haven't been checked yet
             while self._enabled:
+                if aux_gen != getattr(self, "_aux_gen", 0) and isinstance(device, str):
+                    break       # USB Aux's left/right changed: reopen in the new order
                 # Poll with a timeout instead of a bare blocking read, so this loop notices
                 # _enabled going False (set by stop()) within half a second even during genuine
                 # silence, rather than sitting in read() until the next sample arrives.
@@ -1994,11 +2081,7 @@ class _AudioCaptureWorker:
                 last_data_wall = time.time()
                 if isinstance(device, str):
                     # the aux dongle is the live source: it is the show's sound for video_streamer too (the desk sends its own)
-                    try:
-                        import ui24_audio as _vtap
-                        _vtap.TAP.send_mono(raw, capture_rate)
-                    except Exception:
-                        pass
+                    AUX_STEREO.push(aux_side, raw, capture_rate)
 
                 # ---- catch up with the room -------------------------------------------------
                 # /dev/dsp buffers whatever this loop was too slow to collect, and until this
@@ -2033,11 +2116,7 @@ class _AudioCaptureWorker:
                         break
                     if isinstance(device, str):
                         # the dongle hands over ~0.5 s in bursts of 16 chunks: every one is the show's sound for video_streamer, not just the first (2026-11-28)
-                        try:
-                            import ui24_audio as _vtap
-                            _vtap.TAP.send_mono(nxt, capture_rate)
-                        except Exception:
-                            pass
+                        AUX_STEREO.push(aux_side, nxt, capture_rate)
                     pending.append(nxt)
                 if learn_iters > 0:
                     # Learning: measure, never drop. One fragment arriving intact is the common

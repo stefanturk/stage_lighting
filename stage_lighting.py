@@ -80,6 +80,7 @@ from strip_worker import (STRIP_MAX_DEVICES, STRIP_MAX_SEGS, STRIP_MAX_WORKERS,
 _HUB_PARTS = (
     "01_tap_tempo",
     "02_audio_dsp",
+    "02b_aux_stereo",
     "03_audio_capture",
     "04_dmx_driver",
     "05_head_motion",

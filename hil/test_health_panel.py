@@ -357,7 +357,7 @@ def part_names_and_durations():
         w._source_gone_t -= 4.0                     # the desk was unplugged 4 seconds ago
         w._publish_source("/dev/dsp3")
         check("coming back says how long it was gone",
-              seen[-1] == ("AUDIO-SOURCE", "listening to Aux (1 inputs) — no sound for 4s"),
+              seen[-1] == ("AUDIO-SOURCE", "listening to USB Aux (1 inputs) — no sound for 4s"),
               seen[-1:])
         w._publish_source(object())
         check("a straight switch (no gap) says nothing about a gap", "no sound" not in seen[-1][1],

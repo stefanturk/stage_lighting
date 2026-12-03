@@ -72,7 +72,7 @@ def main():
     from _src import stage_source
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ui24_audio.py")).read()
     check("desk reader thread sends each block", "TAP.send_desk(np, data)" in src.split("def _run(self):")[1].split("def _process")[0])
-    check("aux capture loop sends what it reads", "TAP.send_mono(raw, capture_rate)" in stage_source())
+    check("aux capture loops send what they read (USB Aux stereo, 2026-12-02)", stage_source().count("AUX_STEREO.push(aux_side, raw, capture_rate)") == 2)
 
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0

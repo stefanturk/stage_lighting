@@ -1024,10 +1024,45 @@ def _device_name(device):
 
 _DESK_CARD = [""]   # the sound card the desk input opens (ui24 "device"; "" = the Ui24): never taken for an aux dongle
 
+# The two mono aux dongles are ONE input, "USB Aux" (2026-12-02, the owner): the first is the left side and the kick, the
+# second the right side and the snare (the map's roles say which, so "Swap left/right" is just swapped roles).
+AUX_CARD = "USB Aux"
+
+
+def is_aux_card(name):
+    """True for the USB Aux input. Not by the dongles' own name: a real 2-channel interface may call itself
+    "USB Audio Device" too, and must stay a card of its own."""
+    return " ".join(str(name or "").split()).lower() == AUX_CARD.lower()
+
 
 def set_desk_card(name):
-    """The capture child's desk card changed (set_card, or its settings at start)."""
-    _DESK_CARD[0] = "" if (name or "").strip().lower() in ("", "ui24") else name.strip()
+    """The capture child's desk card changed (set_card, or its settings at start). USB Aux IS the dongles: no card to skip."""
+    n = (name or "").strip()
+    _DESK_CARD[0] = "" if n.lower() in ("", "ui24") or is_aux_card(n) else n
+
+
+def _read_stream0(idx):
+    try:
+        with open("/proc/asound/card%d/stream0" % idx) as f:
+            return f.read()
+    except Exception:
+        return None
+
+
+def capture_channels_of(stream_text):
+    """How many channels a card records, from its /proc/asound/cardN/stream0 text; 0 when it cannot record."""
+    text = stream_text or ""
+    if "Capture:" not in text:
+        return 0
+    chans = 0
+    for ln in text.split("Capture:", 1)[1].splitlines():
+        ln = ln.strip()
+        if ln.startswith("Channels:"):
+            try:
+                chans = max(chans, int(ln.split(":", 1)[1]))
+            except ValueError:
+                pass
+    return chans
 
 
 def _detect_usb_dongle_dsp_paths():
@@ -1056,8 +1091,8 @@ def _detect_usb_dongle_dsp_paths():
             continue
         if "USB-Audio" not in line or "Ui24" in line:
             continue
-        if _DESK_CARD[0] and _DESK_CARD[0].lower() in line.lower():
-            continue        # the picked sound card (step 4) is the desk input, not a dongle
+        if _DESK_CARD[0] and _DESK_CARD[0].lower() in line.lower() and capture_channels_of(_read_stream0(idx)) != 1:
+            continue        # the picked sound card (step 4) is the desk input, not a dongle (a mono card is always a dongle)
         paths.append("/dev/dsp%d" % idx)
     return paths
 

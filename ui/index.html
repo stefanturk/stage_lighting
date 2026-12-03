@@ -7426,7 +7426,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
         return `<div class="chcard"><span>Sound card: <b>${esc(inUse)}</b>${esc(count)}</span></div>` +
           `<div class="chnote">${esc(dv ? "The sound cards cannot be listed here." : "The card is picked in the lights app (open it to change the card).")}</div>`;
       }
-      const opts = dv.cards.map((c, i) => `<option value="${i}" ${c.preferred || (!dv.cards.some(x => x.preferred) && c.in_use) ? "selected" : ""}>${esc(c.name)} · ${c.channels} ch${c.in_use ? " (in use)" : ""}</option>`).join("");
+      const opts = dv.cards.map((c, i) => `<option value="${i}" ${c.preferred || (!dv.cards.some(x => x.preferred) && c.in_use) ? "selected" : ""}>${esc(c.label || c.name)}${c.label ? "" : " · " + c.channels + " ch"}${c.in_use ? " (in use)" : ""}</option>`).join("");
       const missing = m.device && !dv.cards.some(c => c.preferred);
       return `<div class="chcard"><span>Sound card</span><select data-card>${opts || "<option>none plugged in</option>"}</select></div>` +
         (missing ? `<div class="chnote chwarn">Picked ${esc(m.device)}, not plugged in: using ${esc(inUse)}. It switches over by itself when plugged in.</div>`
@@ -7471,6 +7471,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       const groups = [["mixes", "Mixes", m.groups.mixes], ["inputs", "Inputs", m.groups.inputs], ["drums", "Drums", m.groups.drums]];
       let html = cardLine(d);
       html += `<div class="chroles">Stream ${esc(joinCh(m.roles.stream))} · Kick/snare ${esc(joinCh(m.roles.beat))}</div>`;
+      if (m.channels === 2) html += `<div class="chacts"><button data-act="swap">Swap left/right</button></div>`;   // a 2-channel input: stream sides and kick/snare together
       if (d.problems && d.problems.length) html += `<div class="chnote chbad">The saved list has problems, so the usual channels are used: ${esc(d.problems.join("; "))}</div>`;
       for (const [key, title, chans] of groups) {
         const open = !!st.open[key];
@@ -7504,6 +7505,11 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     function act(what) {
       const m = copy(st.data.map), ch = st.sel && st.sel.ch;
       const g = m.groups, roles = m.roles;
+      if (what === "swap") {
+        roles.stream = roles.stream.slice().reverse(); roles.beat = roles.beat.slice().reverse();
+        if (io.confirmStream && !io.confirmStream()) return;
+        return commit(m, `Swapped: left is now ${roles.stream[0]}, kick is ${roles.beat[0]}.`);
+      }
       if (what === "rename") { st.renaming = true; return paint(); }
       if (what === "name-cancel") { st.renaming = false; return paint(); }
       if (what === "name-save") {
@@ -7560,9 +7566,9 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       if (!s || !st.data.devices) return;
       const c = st.data.devices.cards[+s.value];
       if (!c || c.preferred) return;
-      if (!confirm(`Listen to ${c.name}? The lights' and the stream's sound stop for a moment while it switches.`)) return paint();
+      if (!confirm(`Listen to ${c.label || c.name}? The lights' and the stream's sound stop for a moment while it switches.`)) return paint();
       const m = copy(st.data.map); m.device = c.name;
-      commit(m, `Switching to ${c.name}…`);
+      commit(m, `Switching to ${c.label || c.name}…`);
     };
     reload();
     return {reload};

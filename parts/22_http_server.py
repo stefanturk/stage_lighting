@@ -598,6 +598,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # are coming from when there is no desk to meter.
                     "audio_source": engine.audio_tempo.source_name,
                     "audio_inputs": engine.audio_tempo.source_inputs,
+                    # The input in use by its own name and width (2026-12-02): both apps' pages key off these.
+                    "audio_card": engine.audio_tempo.card_name,
+                    "audio_channels": engine.audio_tempo.card_channels,
                     "beat_channels": engine._beat_channels,
                     "motion_slew_s": round(engine.strip_motion_slew_s, 3),
                     # Lever B master switch — off by default. See SceneEngine.strip_recipes_enabled.

@@ -562,6 +562,12 @@ class VideoTap(object):
             return
         self._send(bytes(raw), rate, 1, self.AUX)
 
+    def send_aux(self, pcm, rate, nch):
+        """USB Aux (the two dongles as one input, 2026-12-02): 1 = mono S16_LE, 2 = stereo frames L,R, at the dongles' rate."""
+        if not self.channels or not pcm or nch not in (1, 2):
+            return
+        self._send(bytes(pcm), rate, nch, self.AUX)
+
 
 TAP = VideoTap()          # the one the capture child uses (desk reader thread and aux capture loop)
 
