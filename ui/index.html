@@ -2645,7 +2645,7 @@
          control. Kick and Snare are on top and never move: a configured mic slot adds a row
          BELOW them. -->
   <div class="admin-side">
-    <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel desk feed is attached.">
+    <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel interface like the mixer is in use.">
       <div class="level-meter-row">
         <span class="level-meter-row-label" style="text-transform:none">dB</span>
         <div class="level-meter-ruler" id="level-meter-ruler" title="dB below clipping. 0 would be the loudest the input can carry."></div>
@@ -2904,7 +2904,7 @@
               title="Session performance: what broke, when, and what you were doing">Health</button>
       <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which scenes show on the board (up to 4 a row). Dark/Normal/Crazy favorites are also what Auto Scene picks from">Favorites</button>
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
-              title="Mic Light and BPM Detect: which desk channels the rig listens to">Audio</button>
+              title="Inputs, Mic Light and BPM Detect: the audio interface the rig listens to">Audio</button>
       <button class="map-btn" id="pointing-btn" onclick="openPointing()"
               title="Aim the Swivel RGB+Laser lights at real places: audience, stage, each singer, the disco ball">Pointing</button>
       <button class="map-btn" id="saving-btn" onclick="openRoomSheet('rooms')"
@@ -3230,11 +3230,12 @@
 
       <section id="audio-sec-bpm" hidden>
       <h3>BPM Detect</h3>
-      <p class="device-filter-hint">Which channels the beat detector listens to. Hit the kick and watch which bar moves — that is the kick channel.</p>
+      <p class="device-filter-hint">The beat detector listens to the Kick and Snare set in Inputs. Hit the kick and watch its bar move.</p>
       <div id="bpm-grid" class="inputs-grid"></div>
-      <div class="inputs-assign">
-        <label>Kick <select id="kick-ch-select" onchange="applyBeatChannels()"></select></label>
-        <label>Snare <select id="snare-ch-select" onchange="applyBeatChannels()"></select></label>
+      <!-- Kick/snare are set in one place, Inputs (2026-12-02): here they are only said. -->
+      <div class="inputs-assign" id="beat-roles">
+        <span id="beat-roles-line"></span>
+        <button class="audio-tab" onclick="setAudioTab('ch')">Change ›</button>
         <span class="inputs-assign-note" id="inputs-assign-note"></span>
       </div>
       <!-- Always visible, and deliberately NOT inside a per-channel detail panel: one number
@@ -3254,10 +3255,7 @@
       </section>
 
       <section id="audio-sec-ch" hidden>
-      <h3>Channels</h3>
-      <p class="device-filter-hint">The desk's channels, shared with the video app: which are mixes, which are inputs (and
-        drums), their names, the stream pair and kick/snare, and the sound card the lights listen to. Tap a group to open it,
-        tap a channel to see what you can do with it.</p>
+      <h3>Inputs</h3>
       <div id="ch-ui"></div>
       </section>
 
@@ -3265,9 +3263,9 @@
            SWITCH what you are looking at lead, the one that backs out trails. The lit button is
            the only thing that says which view you are in besides its heading. -->
       <div class="device-filter-actions page-actions">
+        <button id="audio-tab-ch" class="audio-tab" onclick="setAudioTab('ch')">Inputs</button>
         <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light</button>
         <button id="audio-tab-bpm" class="audio-tab" onclick="setAudioTab('bpm')">BPM Detect</button>
-        <button id="audio-tab-ch" class="audio-tab" onclick="setAudioTab('ch')">Channels</button>
         <button class="device-filter-cancel" onclick="closeAudioPanel()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeAudioPanel)">Exit</button>
       </div>
@@ -4731,6 +4729,7 @@
       channelLevels = data.channel_levels ?? channelLevels;
       audioSource = data.audio_source ?? audioSource;
       audioInputs = data.audio_inputs ?? audioInputs;
+      audioCard = data.audio_card ?? audioCard;
       beatChannels = data.beat_channels ?? beatChannels;
       // Only adopt the server's slot list while the panel is CLOSED. With it open the local
       // copy is the one being edited, and a 30Hz poll would fight every drag of the slider.
@@ -5503,7 +5502,7 @@
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
   let micLevelRaw = [], micThreshold = [], micEnv = [], micSlots = [], micHeld = [];
   let micThresholdScale = 1;
-  let audioSource = 'none', audioInputs = 0;   // /state: "mixer" | "Aux" | "none"   // 0.5 while the Dim scene is on (server: MIC_DIM_THRESH_SCALE)
+  let audioSource = 'none', audioInputs = 0, audioCard = '';   // /state: "mixer" | "Aux" | "none"   // 0.5 while the Dim scene is on (server: MIC_DIM_THRESH_SCALE)
   // Post-filter, short peak-held — the number the gate actually decides on. Separate from
   // micLevelRaw on purpose; see the mic_live_raw comment in stage_lighting.py.
   let micLiveRaw = [];
@@ -5839,9 +5838,7 @@
     if (_bpmPanelOpen) {
       _updateMeterGrid('bpm-grid', 'bpm', false);
       _paintSoundFloor();       // the "now" readout is the poll, same as every meter here
-      // The desk can appear while the panel is up; an empty picker would stay empty.
-      const ks = document.getElementById('kick-ch-select');
-      if (ks && ks.options.length !== channelLevels.length + 1) _buildBeatSelects(channelLevels.length);
+      _buildBeatSelects(channelLevels.length);     // kick/snare can change in the other app while this is up
     }
   }
   // Mic Light's master switch. Both colour facts are decided server-side (SceneEngine.mic_state)
@@ -7190,21 +7187,17 @@
   // What each channel is currently doing, by desk channel number. Built from the same /state
   // fields the rest of the page uses, so it cannot drift from what is actually configured.
   // What is written on the mixer for each desk channel (1-based). Shown next to the number everywhere a channel is named.
-  const DESK_NAMES = ['Main Left','Main Right','Mon1','Mon2','Mon3','Mon4','Mon5','Mon6','Mon7','Mon8',
-    'Guit1','Guit2','Guit3','Guit4','Bass','Trump','Sax','Keys','Keys','Tom F',
-    'Vox F','Vox L','Vox R','Vox B','Kick','Snare','OH L','OH R','Tom L','Tom R','Aux L','Aux R'];
-  // The shared audio map's names win (typed in either app); the card in use is the desk unless the map says otherwise.
+  // The names are the shared audio map's (typed in either app, 2026-12-02: one list, no second built-in one).
   let _audioMap = null;
   function _useAudioMap(map) {
     _audioMap = map || null;
     if (map && map.roles && map.roles.beat && map.roles.beat.length) beatChannels = map.roles.beat.slice();
-    if (_bpmPanelOpen) _buildBeatSelects(channelLevels.length);
+    _buildBeatSelects(channelLevels.length);
   }
   fetch('/audio_map').then(r => r.json()).then(a => { if (a && a.available) _useAudioMap(a.map); }).catch(() => {});
   function deskName(ch) {
-    const m = _audioMap, own = m && m.names ? m.names[String(ch)] : '';
-    const desk = !m || !m.in_use || /ui24/i.test(m.in_use);
-    return own || (desk ? DESK_NAMES[ch - 1] || '' : '');
+    const m = _audioMap;
+    return (m && m.names ? m.names[String(ch)] : '') || '';
   }
   function deskLabel(ch) { const n = deskName(ch); return n ? `${ch} ${n}` : `${ch}`; }
 
@@ -7301,16 +7294,14 @@
   // stereo input Kick and Snare come from its two sides (_detect_usb_dongle_dsp_paths: L/kick
   // first, R/snare second), and there is nothing to pick, so say that instead of looking empty.
   function _noDeskMessage() {
+    const mics = '<br>Mic lights need a multichannel interface like the mixer. Their settings are kept for when it is back.';
+    const swapped = _audioMap && _audioMap.in_use === 'USB Aux' && _audioMap.roles && _audioMap.roles.beat[0] === 2;
     if (audioSource === 'Aux' && audioInputs >= 2)
-      return 'No mixer plugged in. The USB stereo input is, so Kick and Snare come from it:'
-           + ' <b>Kick on the left</b>, <b>Snare on the right</b>.'
-           + '<br>Mic lights need the mixer. Their settings are kept for when it is back.';
+      return 'Using a 2-channel input (USB Aux): it feeds the stream and beat detection'
+           + (swapped ? ' (<b>kick right</b>, <b>snare left</b>).' : ' (<b>kick left</b>, <b>snare right</b>).') + mics;
     if (audioSource === 'Aux')
-      return 'No mixer plugged in. Only one side of the USB stereo input is, so the beat'
-           + ' comes from <b>Kick (left)</b> alone.'
-           + '<br>Mic lights need the mixer. Their settings are kept for when it is back.';
-    return 'Nothing plugged in to listen to. Plug in the mixer, or the USB stereo input'
-         + ' (Kick on the left, Snare on the right).';
+      return 'Using a 1-channel input (USB Aux, one dongle): it feeds the stream and beat detection (kick only).' + mics;
+    return 'Nothing plugged in to listen to. Plug in an audio interface like the mixer, or the USB Aux dongles.';
   }
 
   function _buildInputsPanel() { _buildMeterGrid('inputs-grid', 'input', true); }
@@ -7378,11 +7369,12 @@
   }
 
 // ==== channels-ui: the same block in video_streamer vsapp/ui/index.html and stage_lighting ui/index.html (a test checks) ====
-// The desk's channels (group 3, step 4; the owner 2026-12-02): the shared audio map as three groups you open with a tap
-// (Mixes, Inputs, Drums), a tap on a channel shows what you can do with it (move it to the other group first), and the
-// sound card in use with the cards plugged in now (only those can be picked; the pick is the preferred card).
+// Inputs (group 3 step 4; test feedback 2026-12-02): the shared audio map as two groups you open with a tap (Mixes,
+// Instruments; drums, kick and snare are tags on a channel), a tap on a channel shows what you can do with it (move it to
+// the other group first), and the audio input in use with the ones plugged in now (only those can be picked; the pick is
+// the preferred one). A 2-channel input and an interface it does not know each get one line saying so.
 // ChannelsUI.mount(el, {load, save, confirmStream, onSaved}):
-//   load() -> {map, problems, note, devices: null | {listed, cards: [{name, channels, preferred, in_use}], preferred}}
+//   load() -> {map, problems, note, devices: null | {listed, cards: [{name, label?, channels, guessed?, preferred, in_use}], preferred}}
 //   save(map, rev) -> {status, body}   (200 {map}, 409 {map, error}, 400 {problems}, else {error})
 //   confirmStream() -> true to go on with a change to what viewers hear;  onSaved(map) after every save.
 const ChannelsUI = (() => {
@@ -7403,6 +7395,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
 .chui .chacts input{font:inherit;background:#111;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padding:6px 8px;width:150px}
 .chui .chmsg{min-height:18px;font-size:12px;color:#8c8;margin-top:8px}`;
   let styled = false;
+  const ABOUT = "Configure audio interface monitor mix and/or input channels to be used for beat detection and auto-dim, mic light, and video too. Tap a channel to change how its treated";
 
   function mount(el, io) {
     if (!styled) { const st = document.createElement("style"); st.textContent = CSS; document.head.appendChild(st); styled = true; }
@@ -7420,25 +7413,25 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     }
 
     function cardLine(d) {
-      const m = d.map, dv = d.devices, inUse = m.in_use || "the desk (Ui24)";
+      const m = d.map, dv = d.devices, inUse = m.in_use || "mixer Ui24";
       const count = m.channels ? ` · ${m.channels} channels` : "";
       if (!dv || !dv.listed) {
-        return `<div class="chcard"><span>Sound card: <b>${esc(inUse)}</b>${esc(count)}</span></div>` +
-          `<div class="chnote">${esc(dv ? "The sound cards cannot be listed here." : "The card is picked in the lights app (open it to change the card).")}</div>`;
+        return `<div class="chcard"><span>Audio Inputs: <b>${esc(inUse)}</b>${esc(count)}</span></div>` +
+          `<div class="chnote">${esc(dv ? "The audio inputs cannot be listed here." : "The input is picked in the lights app (open it to change it).")}</div>`;
       }
       const opts = dv.cards.map((c, i) => `<option value="${i}" ${c.preferred || (!dv.cards.some(x => x.preferred) && c.in_use) ? "selected" : ""}>${esc(c.label || c.name)}${c.label ? "" : " · " + c.channels + " ch"}${c.in_use ? " (in use)" : ""}</option>`).join("");
       const missing = m.device && !dv.cards.some(c => c.preferred);
-      return `<div class="chcard"><span>Sound card</span><select data-card>${opts || "<option>none plugged in</option>"}</select></div>` +
+      return `<div class="chcard"><span>Audio Inputs</span><select data-card>${opts || "<option>none plugged in</option>"}</select></div>` +
         (missing ? `<div class="chnote chwarn">Picked ${esc(m.device)}, not plugged in: using ${esc(inUse)}. It switches over by itself when plugged in.</div>`
-                 : `<div class="chnote">In use: ${esc(inUse)}${esc(count)}. Only cards plugged in now are listed.</div>`);
+                 : `<div class="chnote">In use: ${esc(inUse)}${esc(count)}. Only inputs plugged in now are listed.</div>`);
     }
 
     function rowHtml(m, ch, group) {
       const tags = [];
       const s = m.roles.stream.indexOf(ch), b = m.roles.beat.indexOf(ch);
-      if (s >= 0) tags.push(`<span class="chtag">${m.roles.stream.length === 1 ? "stream" : s ? "stream R" : "stream L"}</span>`);
-      if (b >= 0) tags.push(`<span class="chtag k">${m.roles.beat.length === 1 ? "beat" : b ? "snare" : "kick"}</span>`);
-      if (group !== "drums" && m.groups.drums.includes(ch)) tags.push(`<span class="chtag d">drum</span>`);
+      if (s >= 0) tags.push(`<span class="chtag">${m.roles.stream.length === 1 ? "STREAM" : s ? "STREAM R" : "STREAM L"}</span>`);
+      if (b >= 0) tags.push(`<span class="chtag k">${m.roles.beat.length === 1 ? "BEAT" : b ? "SNARE" : "KICK"}</span>`);
+      if (m.groups.drums.includes(ch)) tags.push(`<span class="chtag d">DRUM</span>`);
       const sel = st.sel && st.sel.ch === ch && st.sel.group === group;
       let html = `<button class="chrow${sel ? " sel" : ""}" data-ch="${ch}" data-group="${group}"><b>${ch}</b><span style="flex:1">${esc(nameOf(m, ch)) || "<span style='color:#666'>no name</span>"}</span>${tags.join("")}</button>`;
       if (sel) html += actsHtml(m, ch);
@@ -7451,7 +7444,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       if (st.renaming) {
         return `<div class="chacts"><input data-name value="${esc(nameOf(m, ch))}" maxlength="40" placeholder="name"><button data-act="name-save">Save name</button><button data-act="name-cancel">Cancel</button></div>`;
       }
-      const b = [`<button class="first" data-act="move">Move to ${mix ? "Inputs" : "Mixes"}</button>`];
+      const b = [`<button class="first" data-act="move">Move to ${mix ? "Instruments" : "Mixes"}</button>`];
       if (mix) {
         b.push(`<button data-act="streamL" class="${on(m.roles.stream[0] === ch)}">Stream L</button>`);
         b.push(`<button data-act="streamR" class="${on(m.roles.stream[1] === ch)}">Stream R</button>`);
@@ -7468,20 +7461,34 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       const d = st.data;
       if (!d || !d.map) { el.innerHTML = `<div class="chmsg chbad">${esc(st.msg || "No channels to show.")}</div>`; return; }
       const m = d.map;
-      const groups = [["mixes", "Mixes", m.groups.mixes], ["inputs", "Inputs", m.groups.inputs], ["drums", "Drums", m.groups.drums]];
-      let html = cardLine(d);
+      const groups = [["mixes", "Mixes", m.groups.mixes], ["inputs", "Instruments", m.groups.inputs]];
+      let html = `<div class="chnote">${esc(ABOUT)}</div>` + cardLine(d);
       html += `<div class="chroles">Stream ${esc(joinCh(m.roles.stream))} · Kick/snare ${esc(joinCh(m.roles.beat))}</div>`;
+      const small = hint(d);
+      if (small) html += `<div class="chnote chwarn">${esc(small)}</div>`;
       if (m.channels === 2) html += `<div class="chacts"><button data-act="swap">Swap left/right</button></div>`;   // a 2-channel input: stream sides and kick/snare together
       if (d.problems && d.problems.length) html += `<div class="chnote chbad">The saved list has problems, so the usual channels are used: ${esc(d.problems.join("; "))}</div>`;
       for (const [key, title, chans] of groups) {
         const open = !!st.open[key];
-        html += `<button class="chgrp" data-grp="${key}"><span>${open ? "▾" : "▸"} ${title} (${chans.length})</span><i>${key === "drums" ? "inside Inputs" : esc(chans.length ? chans[0] + "–" + chans[chans.length - 1] : "none")}</i></button>`;
+        html += `<button class="chgrp" data-grp="${key}"><span>${open ? "▾" : "▸"} ${title} (${chans.length})</span><i>${esc(chans.length ? chans[0] + "–" + chans[chans.length - 1] : "none")}</i></button>`;
         if (open) html += `<div class="chlist">${chans.map(ch => rowHtml(m, ch, key)).join("") || "<div class='chnote'>none</div>"}</div>`;
       }
+      html += `<div class="chnote">Kick and Snare: beat detection · Drum: video angle choices</div>`;
       html += `<div class="chmsg ${st.bad ? "chbad" : ""}">${esc(st.msg)}</div>`;
       el.innerHTML = html;
       const inp = el.querySelector("[data-name]");
       if (inp) { inp.focus(); inp.select(); inp.onkeydown = e => { if (e.key === "Enter") act("name-save"); if (e.key === "Escape") act("name-cancel"); }; }
+    }
+
+    // One line when the input in use leaves most of this screen empty or was guessed at (2026-12-02).
+    function hint(d) {
+      const m = d.map, cards = (d.devices && d.devices.cards) || [];
+      const using = cards.find(c => c.in_use) || {};
+      const name = using.label || m.in_use || "mixer Ui24";
+      if (m.channels === 2) return `Using a 2-channel input (${name}): it feeds the stream and beat detection (${m.roles.beat[0] === 2 ? "kick right, snare left" : "kick left, snare right"}).`;
+      if (m.channels === 1) return `Using a 1-channel input (${name}): it feeds the stream and beat detection.`;
+      if (using.guessed) return "Unknown interface: 1+2 guessed as the mix. Tap a channel to fix.";
+      return "";
     }
 
     async function commit(m, okMsg) {
@@ -7524,7 +7531,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
         if (mix) { g.mixes = g.mixes.filter(c => c !== ch); g.inputs = [...g.inputs, ch].sort((a, b) => a - b); }
         else { g.inputs = g.inputs.filter(c => c !== ch); g.drums = g.drums.filter(c => c !== ch); g.mixes = [...g.mixes, ch].sort((a, b) => a - b); }
         st.sel = {ch, group: mix ? "inputs" : "mixes"}; st.open[st.sel.group] = true;
-        return commit(m, `${ch} moved to ${mix ? "Inputs" : "Mixes"}.`);
+        return commit(m, `${ch} moved to ${mix ? "Instruments" : "Mixes"}.`);
       }
       if (what === "drum") {
         g.drums = g.drums.includes(ch) ? g.drums.filter(c => c !== ch) : [...g.drums, ch].sort((a, b) => a - b);
@@ -8610,44 +8617,15 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
 
   // Rebuilt with the grid, not per frame: an option list that re-renders 30 times a second
   // closes itself the instant you try to use it.
+  // Kick/snare are only SAID here (2026-12-02: one place to set them, Inputs). The name is called with the grid, never per frame.
   function _buildBeatSelects(n) {
-    // Desk channels only. On the USB stereo input the sides are fixed (left kick, right snare)
-    // and the grid's message says so, so two empty pickers would only look broken.
-    const assign = document.getElementById('kick-ch-select')?.closest('.inputs-assign');
-    if (assign) assign.hidden = !n;
-    for (const [id, idx] of [['kick-ch-select', 0], ['snare-ch-select', 1]]) {
-      const sel = document.getElementById(id);
-      const want = String(beatChannels[idx] ?? '');
-      let html = '<option value="">—</option>';
-      for (let ch = 1; ch <= n; ch++) html += `<option value="${ch}">${deskLabel(ch)}</option>`;
-      sel.innerHTML = html;
-      sel.value = want;
-    }
-  }
-
-  async function applyBeatChannels() {
-    const kick = document.getElementById('kick-ch-select').value;
-    const snare = document.getElementById('snare-ch-select').value;
-    const note = document.getElementById('inputs-assign-note');
-    if (!kick || !snare) { note.textContent = 'pick both'; return; }
-    if (kick === snare) { note.textContent = 'kick and snare must differ'; return; }
-    note.textContent = 'applying…';
-    try {
-      const r = await fetch('/mic_lights', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ beat_channels: [Number(kick), Number(snare)] })
-      }).then(x => x.json());
-      beatChannels = r.ui24?.beat_channels || beatChannels;
-      // Say which it was. A change that saved but did not reach the running capture child
-      // behaves exactly like a wrong channel, and guessing between those is the trap.
-      note.textContent = r.beat_channels_applied_live ? 'applied live' : 'saved — restart to apply';
-      // The role captions ("kick"/"snare") just changed, so both grids are stale.
-      _buildMeterGrid('bpm-grid', 'bpm', false);
-      _updateMeterGrid('bpm-grid', 'bpm', false);
-      if (_inputsPanelOpen) { _buildInputsPanel(); _updateInputsPanel(); }
-    } catch (e) {
-      note.textContent = 'failed';
-    }
+    const line = document.getElementById('beat-roles-line');
+    if (!line) return;
+    const two = _audioMap && (_audioMap.channels === 2 || _audioMap.channels === 1);
+    const sides = (ch) => two ? (ch === 1 ? 'left' : 'right') : deskLabel(ch);
+    const k = beatChannels[0], s = beatChannels[1];
+    line.textContent = k == null ? 'Kick/snare: none set' :
+      s == null ? `Beat: ${sides(k)}` : `Kick: ${sides(k)} · Snare: ${sides(s)}`;
   }
 
   function closeRowPanel() {
@@ -9443,13 +9421,13 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     // SOUND — which input we are listening to, and whether it is keeping up.
     const src = h.audio_source || 'none';
     const backlog = _last('audio_backlog_s'), shed = _last('audio_shed_rate');
-    let s = { key: 'sound', name: 'SOUND', dot: 'ok', main: src, sub: 'hearing music',
+    let s = { key: 'sound', name: 'SOUND', dot: 'ok', main: h.audio_card || src, sub: 'hearing music',
               series: ['audio_backlog_s', 'how far behind the music, seconds', 's'] };
     if (src === 'none' && h.audio_lost) { s.dot = 'bad'; s.main = h.audio_lost + ' lost'; s.sub = 'reconnecting…'; }
     else if (src === 'none') { s.dot = 'bad'; s.main = 'No input'; s.sub = 'nothing to listen to'; }
     else if (shed > 0.001) { s.dot = 'bad'; s.sub = 'losing sound'; }
     else if (backlog > 1.0) { s.dot = 'warn'; s.sub = backlog.toFixed(1) + 's behind the music'; }
-    else if (src === 'Aux' && h.audio_inputs === 1) { s.dot = 'warn'; s.sub = 'only 1 of 2 inputs'; }
+    else if (src === 'Aux' && h.audio_inputs === 1) { s.dot = 'warn'; s.sub = 'only 1 of 2 dongles'; }
     else if (h.audio_no_signal) { s.sub = 'quiet — no music'; }
     tiles.push(s);
 

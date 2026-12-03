@@ -340,10 +340,22 @@ def rooms():
     check("on the mixer a room's kick/snare apply as before", e._beat_channels == [25, 26], "%s" % e._beat_channels)
 
 
+def guessed():
+    print("an interface the lights do not know is said to be guessed")
+    sl.AUDIO_MAP_PATH = os.path.join(tempfile.mkdtemp(), "steezy", "audio_map.json")
+    am.save(am.defaults(), sl.AUDIO_MAP_PATH)
+    _fake_settings({"enabled": True})
+    sl.SOUND_CARDS_LISTER = lambda: [dict(UI24), dict(AUX), {"name": "Mystery 16", "channels": 16}]
+    got = {c["name"]: c.get("guessed") for c in sl.audio_devices_get()["cards"]}
+    check("unknown 16-channel interface: guessed; the mixer and USB Aux: not",
+          got == {"mixer Ui24": False, "USB Aux": False, "Mystery 16": True}, "%s" % got)
+
+
 def main():
     old = sl.SOUND_CARDS_LISTER
     try:
         rooms()
+        guessed()
         naming()
         listing()
         choosing()

@@ -191,7 +191,9 @@ def audio_devices_get():
         return {"available": False, "note": "this install's audio_map.py is too old for picking a sound card"}
     m, problems = audio_map.load(_am_path())
     listed = list_sound_cards()
+    known = getattr(audio_map, "known_interface", lambda n: True)
     cards = [dict(c, preferred=audio_map.same_card(m["device"], c["name"]),
-                  in_use=audio_map.same_card(m["in_use"], c["name"])) for c in (listed or [])]
+                  in_use=audio_map.same_card(m["in_use"], c["name"]),
+                  guessed=c.get("channels", 0) > 2 and not known(c["name"])) for c in (listed or [])]
     return {"available": True, "listed": listed is not None, "cards": cards, "preferred": m["device"], "in_use": m["in_use"],
             "enabled": bool((load_settings().get("ui24") or {}).get("enabled")), "problems": problems}

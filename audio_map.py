@@ -290,15 +290,45 @@ def same_card(a, b):
     return ka == kb or ka in kb or kb in ka
 
 
+# Interfaces whose USB layout is known (2026-12-02). "main": the main mix comes last (the Zoom LiveTraks) or at 17/18 (the
+# Behringer XR18 / X18 and Midas MR18); "plain": an interface with inputs only (1+2 are taken as the mix, as for any other).
+# Anything else is guessed the same way as "plain", and the Inputs screen says it was guessed. The Behringer X32's USB card has
+# no fixed main-mix slot, so it is left out (guessed).
+_KNOWN = (("ui24", "ui24"), ("xr18", "17-18"), ("mr18", "17-18"), ("x18", "17-18"), ("livetrak", "last"), ("zoom l-", "last"),
+          ("scarlett", "plain"), ("focusrite", "plain"), ("clarett", "plain"), ("motu", "plain"), ("presonus", "plain"),
+          ("audient", "plain"), ("apollo", "plain"), ("babyface", "plain"), ("fireface", "plain"), ("ssl", "plain"),
+          ("usb aux", "plain"))
+
+
+def _known(name):
+    k = _card_key(name)
+    for pat, kind in _KNOWN:
+        if k and pat in k:
+            return kind
+    return None
+
+
+def known_interface(name):
+    """True when the interface's layout is known (the table above), so its first labels were not a guess."""
+    return _known(name) is not None
+
+
 def fresh_labels(channels, name=""):
-    """Labels for a card seen for the first time. A Ui24 gets the owner's desk; 1-2 channels are mixes; with more, 1+2 are
-    the mix and the rest inputs. Stream and beat start on the first one or two."""
+    """Labels for a card seen for the first time. A Ui24 gets the owner's desk; a known mixer its main mix where that mixer puts
+    it; otherwise 1-2 channels are mixes, and with more, 1+2 are the mix and the rest inputs. Stream and beat start on the
+    mix."""
     n = channels if _count(channels) and channels > 0 else 2
-    if "ui24" in _card_key(name) and (not channels or channels >= 32):
+    kind = _known(name)
+    if kind == "ui24" and (not channels or channels >= 32):
         d = defaults()
         return {"groups": d["groups"], "names": d["names"], "roles": d["roles"], "channels": channels if _count(channels) else 0}
-    mixes = list(range(1, min(n, 2) + 1))
-    return {"groups": {"mixes": mixes, "inputs": list(range(3, n + 1)), "drums": []}, "names": {},
+    if kind == "17-18" and n >= 18:
+        mixes = [17, 18]
+    elif kind == "last" and n >= 4:
+        mixes = [n - 1, n]
+    else:
+        mixes = list(range(1, min(n, 2) + 1))
+    return {"groups": {"mixes": mixes, "inputs": [c for c in range(1, n + 1) if c not in mixes], "drums": []}, "names": {},
             "roles": {"stream": list(mixes), "beat": list(mixes)}, "channels": channels if _count(channels) else 0}
 
 

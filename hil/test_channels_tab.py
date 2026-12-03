@@ -90,10 +90,16 @@ def main():
         pg.goto("http://lights.test/")
         pg.wait_for_function("typeof ChannelsUI === 'object' && typeof setAudioTab === 'function'")
 
-        print("the Channels tab")
+        print("the Inputs tab")
+        check("Inputs is the first tab", pg.evaluate("document.querySelector('.page-actions .audio-tab').id") == "audio-tab-ch"
+              and pg.inner_text("#audio-tab-ch") == "Inputs")
         pg.evaluate("openAudioPanel(); setAudioTab('ch')")
         pg.wait_for_selector("#ch-ui .chgrp")
-        check("three groups", pg.locator("#ch-ui .chgrp").count() == 3)
+        check("two groups: Mixes and Instruments", pg.locator("#ch-ui .chgrp span").all_inner_texts() == ["▸ Mixes (10)", "▸ Instruments (22)"],
+              "%s" % pg.locator("#ch-ui .chgrp span").all_inner_texts())
+        check("the description, word for word", "Configure audio interface monitor mix and/or input channels to be used for beat "
+              "detection and auto-dim, mic light, and video too. Tap a channel to change how its treated" in pg.inner_text("#ch-ui"))
+        check("the tags are explained", "Kick and Snare: beat detection · Drum: video angle choices" in pg.inner_text("#ch-ui"))
         check("the card picker lists the cards plugged in now", pg.locator("#ch-ui [data-card] option").count() == 2)
         check("the other two views are hidden", pg.is_hidden("#audio-sec-mic") and pg.is_hidden("#audio-sec-bpm"))
         pg.click("#ch-ui [data-grp=inputs]")
@@ -113,11 +119,16 @@ def main():
         print("names")
         check("the map's names are the page's names", pg.evaluate("deskName(31)") == "Ipod L" and pg.evaluate("deskName(11)") == "Guit1",
               "%s %s" % (pg.evaluate("deskName(31)"), pg.evaluate("deskName(11)")))
-        check("a desk channel the map leaves unnamed keeps the desk's name", pg.evaluate("deskName(1)") == "Main Left")
+        check("a channel the map leaves unnamed has no name (one list: the map's)", pg.evaluate("deskName(1)") == "")
         pg.evaluate("_useAudioMap(Object.assign({}, _audioMap, {in_use: 'Scarlett 2i2 USB', names: {}}))")
         check("another card: no desk names", pg.evaluate("deskName(1)") == "")
+        pg.evaluate("_useAudioMap(Object.assign({}, _audioMap, {in_use: '', channels: 32, names: {'9': 'Mon7', '10': 'Mon8'}})); beatChannels = [9, 10]")
         pg.evaluate("setAudioTab('bpm')")
-        check("back to BPM Detect hides Channels", pg.is_hidden("#audio-sec-ch") and not pg.is_hidden("#audio-sec-bpm"))
+        check("back to BPM Detect hides Inputs", pg.is_hidden("#audio-sec-ch") and not pg.is_hidden("#audio-sec-bpm"))
+        check("BPM Detect says kick/snare, read only", pg.inner_text("#beat-roles-line") == "Kick: 9 Mon7 · Snare: 10 Mon8"
+              and pg.locator("#audio-sec-bpm select").count() == 0, pg.inner_text("#beat-roles-line"))
+        pg.click("#beat-roles button")
+        check("Change › opens Inputs", not pg.is_hidden("#audio-sec-ch"))
         check("no errors on the page", not errors, "%s" % errors[:3])
         b.close()
 

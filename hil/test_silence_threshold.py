@@ -218,8 +218,8 @@ def main():
     print("the UI: one slider under the selects, one line where it means something")
     ui = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ui",
                            "index.html"), encoding="utf-8").read()
-    check("the slider is in the BPM Detect section, after both channel selects",
-          ui.index('id="silence-slider"') > ui.index('id="snare-ch-select"')
+    check("the slider is in the BPM Detect section, after the kick/snare line",
+          ui.index('id="silence-slider"') > ui.index('id="beat-roles-line"')
           and ui.index('id="silence-slider"') < ui.index('id="audio-sec-bpm"')
               + ui[ui.index('id="audio-sec-bpm"'):].index("</section>"))
     check("it is always on screen -- no hidden attribute, no detail panel to open",
