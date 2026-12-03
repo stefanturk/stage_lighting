@@ -163,6 +163,13 @@ def capture():
         check("...nor does it take over from the dongles", not w._better_source_available("/dev/dsp4"))
     finally:
         u.open_source = old_open
+    import ui24_audio as _u
+    _u.TAP.multitrack = []
+    w.ui24_cfg = {"enabled": True, "beat_channels": [9, 10], "video_tap_channels": [7, 8], "video_tap_multitrack": [1, 2, 11, 12]}
+    w.set_card("USB Aux", [1, 2], [1, 2])
+    check("USB Aux with no mixer ever opened still tells the tap what to record (else Ch01/Ch02 are never made)",
+          _u.TAP.multitrack == [1, 2, 11, 12], "%s" % _u.TAP.multitrack)
+    _u.TAP.multitrack = []
     g = w._aux_gen
     w.set_card("USB Aux", [2, 1], [2, 1])
     check("a swap reopens the dongles (new generation)", w._aux_gen > g)

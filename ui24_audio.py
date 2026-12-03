@@ -23,6 +23,7 @@ job with its own retune.
 """
 
 import os
+import array
 import socket
 import struct
 import sys
@@ -485,6 +486,8 @@ class VideoTap(object):
         self._mt_sock = None
         self._mt_list = None
         self._mt_runs = []
+        self._aux_rem = bytearray()         # USB Aux's recording: the part of a burst that is not yet a whole packet
+        self._aux_rem_rate = None
 
     @property
     def multitrack(self):
@@ -567,6 +570,40 @@ class VideoTap(object):
         if not self.channels or not pcm or nch not in (1, 2):
             return
         self._send(bytes(pcm), rate, nch, self.AUX)
+        self._aux_record(pcm, rate, nch)
+
+    AUX_REC_FRAMES = 384                # frames per recorded packet (8 ms at 48 kHz, as the desk's blocks), so block numbers stay even
+
+    def _aux_record(self, pcm, rate, nch):
+        """USB Aux for the recorder (2026-12-03, the owner: a 2-channel input is recorded as the stream pair): the same sound as 24-bit
+        channels 1+2 (VST2, source aux) in fixed 384-frame packets with consecutive numbers, so video_streamer's multitrack recorder
+        writes Ch01/Ch02 like any run of channels. Off with the rest of the multitrack (no channels named). A mono chunk (one dongle
+        talking) goes on both channels, so the files never change shape mid-show. Never raises."""
+        if not self._mt_runs:
+            return
+        try:
+            if nch == 1:
+                a = array.array("h", bytes(pcm))
+                both = array.array("h", bytes(4 * len(a)))
+                both[0::2] = a
+                both[1::2] = a
+                pcm = both.tobytes()
+            if self._aux_rem_rate != rate:
+                self._aux_rem, self._aux_rem_rate = bytearray(), rate
+            self._aux_rem += pcm
+            step = self.AUX_REC_FRAMES * 4
+            while len(self._aux_rem) >= step:
+                chunk = bytes(self._aux_rem[:step])
+                del self._aux_rem[:step]
+                wide = bytearray(len(chunk) // 2 * 3)
+                wide[1::3] = chunk[0::2]
+                wide[2::3] = chunk[1::2]
+                self._mt_send(VST2_HEADER.pack(b"VST2", self.mt_seq & 0xFFFFFFFF, int(rate), 2, 24, self.AUX, 1) + bytes(wide))
+                self.mt_seq += 1
+            if len(self._aux_rem) > 8 * step:               # nothing is reading: never grow
+                self._aux_rem = bytearray()
+        except Exception:
+            self.mt_dropped += 1
 
 
 TAP = VideoTap()          # the one the capture child uses (desk reader thread and aux capture loop)

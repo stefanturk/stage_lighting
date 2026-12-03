@@ -194,6 +194,44 @@ def main():
     check("...and still sends the stereo block", "TAP.send_desk(np, data)" in run)
     check("Ui24Source reads ui24.video_tap_multitrack", "TAP.multitrack = parse_multitrack(cfg)" in src)
 
+    print("USB Aux (2 channels) is recorded too: the same pair as 24-bit channels 1+2 (2026-12-03, recording follows what is plugged in)")
+    import array
+    tap = u.VideoTap(); tap.channels = [7, 8]
+    fake = FakeSock(); tap._mt_sock = fake
+    tap.send_aux(array.array("h", [1, -1] * 1000).tobytes(), 48000, 2)
+    check("multitrack off (no channels named): nothing goes to the recorder", fake.sent == [])
+    tap.multitrack = list(range(11, 33))
+    frames = [(i % 200) - 100 for i in range(1000)]
+    pcm = array.array("h", [v for f in frames for v in (f, -f)]).tobytes()           # L = f, R = -f, 1000 frames
+    tap.send_aux(pcm, 48000, 2)
+    pk = [parse(d) for d, _a in fake.sent]
+    check("fixed 384-frame packets, the 232 left over wait", len(pk) == 2 and all(len(p[7]) == 384 * 2 * 3 for p in pk), [len(p[7]) for p in pk])
+    check("channels 1+2, 24-bit, source aux, the rate the dongles granted", all(p[0] == b"VST2" and p[3] == 2 and p[4] == 24 and
+          p[5] == u.VideoTap.AUX and p[6] == 1 and p[2] == 48000 for p in pk), [p[:7] for p in pk])
+    check("numbers follow on one by one", pk[1][1] == pk[0][1] + 1, [p[1] for p in pk])
+    got = s24(pk[0][7] + pk[1][7])
+    check("16-bit samples are the top of the 24-bit ones, frame by frame L,R", got[0::2] == [f * 256 for f in frames[:768]] and
+          got[1::2] == [-f * 256 for f in frames[:768]])
+    tap.send_aux(pcm, 48000, 2)
+    pk2 = [parse(d) for d, _a in fake.sent][2:]
+    check("the leftover starts the next packet: 232 + 1000 = 3 more whole packets", len(pk2) == 3, len(pk2))
+    check("...with no sample lost or repeated at the join", s24(pk2[0][7])[0::2][:232] == [f * 256 for f in frames[768:1000]] and
+          s24(pk2[0][7])[0::2][232:240] == [f * 256 for f in frames[:8]])
+    check("the stereo stream to the show is still sent", tap.sent == 3 and tap.dropped >= 0, tap.sent)
+
+    print("one dongle talking (mono) is recorded as the same two channels, both sides alike, so the files do not change shape")
+    tap = u.VideoTap(); tap.channels = [7, 8]; tap.multitrack = [1, 2]
+    fake = FakeSock(); tap._mt_sock = fake
+    tap.send_aux(array.array("h", [5, 6] * 384).tobytes()[:384 * 2], 48000, 1)
+    pk = [parse(d) for d, _a in fake.sent]
+    check("a mono chunk fills a 2-channel packet", len(pk) == 1 and pk[0][3] == 2, [p[:7] for p in pk])
+    v = s24(pk[0][7])
+    check("left and right are the same samples", v[0::2] == v[1::2] and v[0] == 5 * 256, v[:4])
+    check("a bad send is counted, never raised", u.VideoTap().mt_dropped == 0)
+    broken = u.VideoTap(); broken.multitrack = [1, 2]; broken._mt_sock = FakeSock(fail=OSError("full"))
+    broken.send_aux(array.array("h", [1, 2] * 1000).tobytes(), 48000, 2)
+    check("a full socket only counts drops", broken.mt_dropped > 0, broken.mt_dropped)
+
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
 

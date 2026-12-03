@@ -896,6 +896,7 @@ class _AudioCaptureWorker:
         self.cmd_q = cmd_q
         self.ui24_cfg = ui24_cfg or {}   # multichannel desk feed; see ui24_audio.open_source
         set_desk_card(self.ui24_cfg.get("device") or "")     # a picked sound card is never taken for an aux dongle
+        self._tell_tap_multitrack()
         self._ui24 = None
         self._ui24_next_try = 0.0       # monotonic cooldown; replaces a one-shot latch that never
                                         # retried a failed open again for the life of the process
@@ -1092,12 +1093,22 @@ class _AudioCaptureWorker:
         was_aux = is_aux_card(self.ui24_cfg.get("device"))
         self.ui24_cfg = cfg
         set_desk_card(cfg["device"])
+        self._tell_tap_multitrack()
         _diag_record("AUDIO-HEAL", "sound card -> %s (kick/snare %s, stream %s), rebuilding source"
                      % (cfg["device"], cfg.get("beat_channels"), cfg.get("video_tap_channels")))
         if was_aux or is_aux_card(cfg["device"]):
             self._aux_gen += 1          # onto, off or within USB Aux: the dongle loops reopen with the new order
             self._ui24_next_try = 0.0   # back to the mixer: try it at once
         self._rebuild_ui24_source()
+
+    def _tell_tap_multitrack(self):
+        """Which channels the recorder gets. Ui24Source sets it when the mixer opens; on USB Aux that never happens, and USB Aux's
+        own recording (VideoTap._aux_record) is off while the list is empty, so it is set from the settings here (2026-12-03)."""
+        try:
+            import ui24_audio
+            ui24_audio.TAP.multitrack = ui24_audio.parse_multitrack(self.ui24_cfg or {})
+        except Exception:
+            pass
 
     def _aux_changed(self):
         if is_aux_card(self.ui24_cfg.get("device")):
@@ -1485,7 +1496,7 @@ class _AudioCaptureWorker:
             _diag_record("AUDIO-GONE", "lost the %s input" % AUDIO_SOURCE_NAMES[was])
         else:
             self._source_gone_t = None
-            dev = str((self.ui24_cfg or {}).get("device") or "").strip()
+            dev = str((getattr(self, "ui24_cfg", None) or {}).get("device") or "").strip()
             label = AUX_CARD if kind == AUDIO_SOURCE_AUX else (
                 dev if kind == AUDIO_SOURCE_DESK and dev.lower() not in ("", "ui24") else AUDIO_SOURCE_NAMES[kind])
             _diag_record("AUDIO-SOURCE", "listening to %s%s%s" % (
