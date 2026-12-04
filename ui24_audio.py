@@ -36,6 +36,10 @@ import time
 # 20ms does not feel instant. 8ms does.
 BLOCK_FRAMES = 384
 CAPTURE_RATE = 48000
+# Buffer the sound card may hold before a late reader overflows it. The default was 48 ms: at a loaded Pi's load of 5 one late read
+# overflowed it and PortAudio spent ~2.07 s restarting the capture (2026-12-03, UI24-READ max=2066ms). 250 ms rides that out; nothing
+# waits on it while the reader keeps up.
+CAPTURE_LATENCY_S = 0.25
 DECIM = 3
 OUTPUT_RATE = CAPTURE_RATE // DECIM          # 16000, matching AUDIO_SAMPLE_RATE
 
@@ -739,7 +743,7 @@ class Ui24Source:
         self._tail = {}
         stream = sd.InputStream(device=idx, channels=info["max_input_channels"],
                                 samplerate=CAPTURE_RATE, blocksize=BLOCK_FRAMES,
-                                dtype="float32")
+                                dtype="float32", latency=CAPTURE_LATENCY_S)
         return idx, info, stream
 
     @property
