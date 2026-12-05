@@ -196,6 +196,22 @@ class _EngineBrightnessCrossfadeMixin:
         k = 255.0 / m
         return int(round(wr * k)), int(round(wg * k)), int(round(wb * k))
 
+    # The Disco Ball scene cycles colour (2026-12-05, "make the Disco Ball scene cycle colors, with
+    # all the ball lights the same color at once"): one hue for every Disco Ball light and every
+    # swivel, a full turn every DISCO_BALL_CYCLE_S, in DISCO_BALL_STEPS steps so a repaint is only
+    # sent when the colour really changed. Guesses to tune by eye.
+    DISCO_BALL_CYCLE_S = 24.0
+    DISCO_BALL_STEPS = 96
+
+    def disco_ball_rgb(self):
+        """(r, g, b) every Disco Ball light and swivel shows now, or None outside the Disco Ball
+        scene (the DISCO switch over another scene stays warm white)."""
+        if self.current != "discoball":
+            return None
+        n = self.DISCO_BALL_STEPS
+        k = int(time.monotonic() / self.DISCO_BALL_CYCLE_S * n) % n
+        return self._hue_rgb(k / float(n))
+
     def _spot_light_addrs(self):
         out = set()
         for v in self.spot_lights.values():
@@ -227,8 +243,13 @@ class _EngineBrightnessCrossfadeMixin:
         addr = self.light_map[index]
         if addr is None:
             return r, g, b, on
-        if addr in self._pointing_white() or any(
-                addr in v and self._spot_called(k) for k, v in self.spot_lights.items()):
+        if addr in self._pointing_white():
+            wr, wg, wb = self._full_warm_white()
+            return wr, wg, wb, True
+        if any(addr in v and self._spot_called(k) for k, v in self.spot_lights.items()):
+            ball = self.disco_ball_rgb() if addr in self.spot_lights.get("disco", ()) else None
+            if ball is not None:
+                return ball[0], ball[1], ball[2], True
             wr, wg, wb = self._full_warm_white()
             return wr, wg, wb, True
         if addr in self.spot_lights.get("disco", ()):

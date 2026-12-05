@@ -844,13 +844,20 @@ class _EngineCoreSirenMixin:
         for i, a in enumerate(self.light_map):
             if a and is_dmx(a) and dmx is not None and dmx.is_head(dmx_start(a)):
                 heads.update(self._dev_slot_list(i))
+        last = None
         while not self._tls.stop.is_set() and self._is_current():
             for s_ in range(self._n_slots()):
                 if s_ in heads:
                     self._set_slot(s_, 255, 255, 255)
                 else:
                     self._set_slot(s_, 0, 0, 0, on=False)
-            self._tls.stop.wait(0.5)
+            # the Disco Ball lights cycle colour together: repaint them (through _set_light, where
+            # the override lives) only when the shared colour stepped
+            rgb = self.disco_ball_rgb()
+            if rgb != last:
+                last = rgb
+                self.refresh_spot_lights()
+            self._tls.stop.wait(0.25)
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 

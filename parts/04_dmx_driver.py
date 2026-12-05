@@ -838,6 +838,12 @@ class DmxOutput:
                 r = g = b = w = int(ov[0])
                 if ov[1]:               # ...or a mic's: the white LED alone
                     r = g = b = 0
+                elif len(ov) > 2 and ov[2]:
+                    # the Disco Ball scene's cycling colour (2026-12-05): its RGB at the level, the
+                    # white LED off, the same colour the Disco Ball lights show
+                    k = int(ov[0]) / 255.0
+                    r, g, b = (int(round(c * k)) for c in ov[2])
+                    w = 0
             elif blank:
                 r = g = b = w = 0
             elif self.head_full == "white":
@@ -907,7 +913,7 @@ class DmxOutput:
             r, g, b = (int(round(c * lvl)) for c in tint)
         ov = self.head_override.get(start)
         if ov is not None:
-            lvl, (r, g, b) = int(ov[0]) / 255.0, (255, 255, 255)
+            lvl, (r, g, b) = int(ov[0]) / 255.0, (ov[2] if len(ov) > 2 and ov[2] else (255, 255, 255))
         elif start in self.head_blank:
             lvl = 0.0                   # beam dark by design (it has no laser/ring to show)
         elif self.head_full in ("white", "full"):

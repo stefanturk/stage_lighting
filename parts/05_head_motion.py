@@ -959,6 +959,13 @@ class HeadMotion:
         # swivel to the disco ball", 2026-11-15).
         white = ((int(round(255 * ov[1])), ov[2] == "mic")
                  if ov is not None and not (ov[2] == "disco" and ov[1] <= 0.0) else None)
+        if white is not None and ov[2] == "disco":
+            # the Disco Ball scene's cycling colour, the one its lights show (None: the DISCO
+            # switch over another scene stays white)
+            try:
+                white += (self.engine.disco_ball_rgb(),)
+            except Exception:                   # noqa: BLE001
+                pass
         if dmx.head_override.get(start) != white:      # (a rebuilt DmxOutput starts empty)
             if white is None:
                 dmx.head_override.pop(start, None)

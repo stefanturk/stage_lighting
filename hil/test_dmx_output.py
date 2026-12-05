@@ -232,7 +232,8 @@ def main():
         check("Siren: the two-colour ring holding its main hue (or its twin)",
               len(rings) == 1 and rings <= {pair, sl.HeadMotion.RING_TWIN.get(pair, pair)},
               (rings, pair))
-        # Heartbeat (2026-10-17): laser and light take clean turns, never both, gaps between
+        # Heartbeat (2026-10-17): laser and light took clean turns. Since 2026-12-05 the swivels
+        # are lights only (no swivel laser): the beam still pulses with gaps between.
         eng.set_scene("heartbeat", instant=True, reason="test")
         time.sleep(3.0)
         samples = []
@@ -245,9 +246,10 @@ def main():
         lit_n = sum(1 for sm in samples if sm[0][1] > 0.5)
         dark_n = sum(1 for sm in samples if sm[0][0] < 0.05 and sm[0][1] < 0.05)
         check("Heartbeat: laser and light never on together", both == 0, both)
-        check("Heartbeat: both take turns, with dark gaps between",
-              las_n > 0 and lit_n > 0 and dark_n > 0
-              and lit_n < 0.5 * len(samples), (las_n, lit_n, dark_n, len(samples)))
+        check("Heartbeat: the swivels are lights only (no swivel laser)", las_n == 0, las_n)
+        check("Heartbeat: the beam pulses, with dark gaps between",
+              lit_n > 0 and dark_n > 0 and lit_n < 0.5 * len(samples),
+              (las_n, lit_n, dark_n, len(samples)))
         # Holding a Standard scene sends comets, no strobe (2026-10-18)
         eng.set_scene("rainbow", instant=True, reason="test")
         time.sleep(0.5)
@@ -365,8 +367,11 @@ def main():
         hm.disco = False
         eng.set_scene("discoball", instant=True, reason="test")
         time.sleep(4.0)
-        check("Disco Ball SCENE: every head, ticked or not, is on the ball in white",
-              all(dmx.buf[s + 4:s + 8] == bytearray([255] * 4) for s in two),
+        # Since 2026-12-05 the scene cycles colour: every head shows the SAME bright colour (RGB,
+        # the white LED off); the DISCO switch over another scene stays white (above).
+        cols = [bytes(dmx.buf[s + 4:s + 7]) for s in two]
+        check("Disco Ball SCENE: every head, ticked or not, is on the ball in one bright colour",
+              len(set(cols)) == 1 and max(cols[0]) == 255 and all(dmx.buf[s + 7] == 0 for s in two),
               [chans(dmx, "dmx:%d" % s) for s in two])
         check("...and it is a Hold scene", "discoball" in sl.SceneEngine.HOLD_SCENES
               and "discoball" in sl.SceneEngine.SCENE_NAMES)
