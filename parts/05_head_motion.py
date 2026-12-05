@@ -101,8 +101,11 @@ class HeadMotion:
         # wipe front by Map position (block "follow"), which read as erratic.
         "split": dict(block="spin", kind="pendulum", team="mirror", beats=16, pan=45,
                       lean=65, nod=0, steady=True),
-        # Checkers: hold, dark, hop, lit -- every 2 bars, the heads opposite each other.
-        "checkers": dict(block="hop", team="mirror", beats=8, pan=(0, 90), lean=(65, 12)),
+        # Checkers: hold, dark, hop, lit -- every bar now (was every 2 bars: "Checkers needs to
+        # move the swivels more", 2026-12-05), wider pan and lean, the heads opposite each other.
+        # The cycle can't go below LIT_MIN_S + the dark move (about 3.3 s), so at slow tempos it
+        # hops as often as it can.
+        "checkers": dict(block="hop", team="mirror", beats=4, pan=(0, 110), lean=(60, 18)),
         # Heartbeat: a small sway, high (it lasers).
         "heartbeat": dict(block="orbit", team="mirror", beats=16, az=0, pan=10, lean=35, nod=5),
         # Disco: straight up, swinging all the way left then all the way right, fast ("lights
@@ -238,6 +241,10 @@ class HeadMotion:
     # stretches (the dark fade/move/wait keep their length, so the motor still arrives before
     # the light comes back). "Im okay with them turning off like 25% of the time", 2026-10-31.
     LIT_SHARE_MIN = 0.75
+    # Checkers' hop may spend less of its cycle lit (2026-12-05, "Checkers needs to move the
+    # swivels more"): the 0.75 floor made the cycle at least 8.2 s whatever its beats said. The
+    # still wait before the light returns is kept, so it never lights while moving.
+    LIT_SHARE_HOP = 0.6
     LIT_MIN_S = 1.2             # stroke / hop: lit at least this long a cycle
     # The fastest a lit beam is asked to travel ("We dont want super fast movement with light
     # on"); a scene whose move would go faster at this tempo and speed is slowed to it.
@@ -1793,8 +1800,9 @@ class HeadMotion:
             return max(4.0 * self._spin_r(spec) / v + self._dark_s("spin"),
                        self._dark_s("spin") / (1.0 - self.LIT_SHARE_MIN))
         if block in ("stroke", "hop"):
+            share = self.LIT_SHARE_HOP if block == "hop" else self.LIT_SHARE_MIN
             return max(self.LIT_MIN_S + self._dark_s(block),
-                       self._dark_s(block) / (1.0 - self.LIT_SHARE_MIN))
+                       self._dark_s(block) / (1.0 - share))
         return 0.0                      # sweep: caps its own rate (_sweep)
 
     def _dark_s(self, block):
