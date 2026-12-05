@@ -218,10 +218,11 @@ def main():
     print("the UI: one slider under the selects, one line where it means something")
     ui = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ui",
                            "index.html"), encoding="utf-8").read()
-    check("the slider is in the BPM Detect section, after the kick/snare line",
+    check("the slider is in the Light Controls section, after the kick/snare line",
           ui.index('id="silence-slider"') > ui.index('id="beat-roles-line"')
-          and ui.index('id="silence-slider"') < ui.index('id="audio-sec-bpm"')
-              + ui[ui.index('id="audio-sec-bpm"'):].index("</section>"))
+          and ui.index('id="audio-sec-mic"') < ui.index('id="silence-slider"')
+          and ui.index('id="silence-slider"') < ui.index('id="audio-sec-mic"')
+              + ui[ui.index('id="audio-sec-mic"'):].index("</section>"))
     check("it is always on screen -- no hidden attribute, no detail panel to open",
           "silence-row" in ui and 'id="silence-slider"' in ui
           and not re.search(r'id="silence-slider"[^>]*hidden', ui))
@@ -236,7 +237,7 @@ def main():
     check("...on the meter's own linear scale, not the slider's curve",
           "(soundFloor / LEVEL_METER_MAX) * 100" in ui)
     check("a drag moves the line immediately rather than waiting for the POST",
-          "_updateMeterGrid('bpm-grid', 'bpm', false);" in
+          "_updateMeterGrid('inputs-grid', 'input', true);" in
           ui[ui.index("function onSoundFloorInput"):ui.index("async function applySoundFloor")])
     check("and the 30Hz poll cannot overwrite the slider mid-drag",
           "if (!_bpmPanelOpen) soundFloor = data.audio_sound_floor" in ui)

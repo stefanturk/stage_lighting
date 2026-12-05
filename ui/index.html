@@ -2911,7 +2911,7 @@
               title="Session performance: what broke, when, and what you were doing">Health</button>
       <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which scenes show on the board (up to 4 a row). Dark/Normal/Crazy favorites are also what Auto Scene picks from">Favorites</button>
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
-              title="Inputs, Mic Light and BPM Detect: the audio interface the rig listens to">Audio</button>
+              title="Inputs and Light Controls (mic lights, the silence line): the audio interface the rig listens to">Audio</button>
       <button class="map-btn" id="pointing-btn" onclick="openPointing()"
               title="Aim the Swivel RGB+Laser lights at real places: audience, stage, each singer, the disco ball">Pointing</button>
       <button class="map-btn" id="saving-btn" onclick="openRoomSheet('rooms')"
@@ -3165,9 +3165,32 @@
            slider, below the bottom of the iPad. Goes back to stacked on a narrow screen. -->
       <div class="mic-split">
       <div class="mic-split-left">
-      <h3>Mic Light</h3>
-      <p class="device-filter-hint">Sing into a channel and watch which bar moves — that is the channel to tap.</p>
+      <h3>Light Controls</h3>
+      <p class="device-filter-hint">Sing into a channel and watch which bar moves — that is the channel to tap. The amber line is where the rig calls the room silent; it sits on the Kick and Snare bars.</p>
       <div id="inputs-grid" class="inputs-grid"></div>
+      <!-- Light Controls (2026-12-05): Mic Light and BPM Detect were one panel's worth of
+           controls on two tabs; the silence line is the only thing BPM Detect had, so it lives
+           under the channel meters now, drawn on the Kick and Snare bars. -->
+      <!-- Kick/snare are set in one place, Inputs (2026-12-02): here they are only said. -->
+      <div class="inputs-assign" id="beat-roles">
+        <span id="beat-roles-line"></span>
+        <button class="audio-tab" onclick="setAudioTab('ch')">Change ›</button>
+        <span class="inputs-assign-note" id="inputs-assign-note"></span>
+      </div>
+      <!-- Always visible, and deliberately NOT inside a per-channel detail panel: one number
+           gates both feeds, so there is nothing to select before you can set it. -->
+      <div class="silence-row">
+        <div class="silence-head">
+          <span>Anything quieter than this is silence</span>
+          <span class="silence-now" id="silence-now">now 0</span>
+          <b id="silence-thresh">5000</b>
+        </div>
+        <input type="range" id="silence-slider" min="0" max="1000" step="1" value="0"
+               oninput="onSoundFloorInput()">
+        <p class="silence-hint">The amber line on the kick and snare meters above. Play at the
+          volume you will actually be at, then drag the line to just under where those two bars
+          sit — below it the rig calls the room silent, and Auto Dim parks the stage.</p>
+      </div>
       <!-- Mic Lights. Tapping a channel above opens this for that channel; everything about it
            is then on one screen, next to the meter that tells you whether the number is right.
            The on/off switch that used to sit here was removed 2026-09-13: it POSTed the same
@@ -3235,32 +3258,6 @@
       </div>
       </section>
 
-      <section id="audio-sec-bpm" hidden>
-      <h3>BPM Detect</h3>
-      <p class="device-filter-hint">The beat detector listens to the Kick and Snare set in Inputs. Hit the kick and watch its bar move.</p>
-      <div id="bpm-grid" class="inputs-grid"></div>
-      <!-- Kick/snare are set in one place, Inputs (2026-12-02): here they are only said. -->
-      <div class="inputs-assign" id="beat-roles">
-        <span id="beat-roles-line"></span>
-        <button class="audio-tab" onclick="setAudioTab('ch')">Change ›</button>
-        <span class="inputs-assign-note" id="inputs-assign-note"></span>
-      </div>
-      <!-- Always visible, and deliberately NOT inside a per-channel detail panel: one number
-           gates both feeds, so there is nothing to select before you can set it. -->
-      <div class="silence-row">
-        <div class="silence-head">
-          <span>Anything quieter than this is silence</span>
-          <span class="silence-now" id="silence-now">now 0</span>
-          <b id="silence-thresh">5000</b>
-        </div>
-        <input type="range" id="silence-slider" min="0" max="1000" step="1" value="0"
-               oninput="onSoundFloorInput()">
-        <p class="silence-hint">The amber line on the kick and snare meters above. Play at the
-          volume you will actually be at, then drag the line to just under where those two bars
-          sit — below it the rig calls the room silent, and Auto Dim parks the stage.</p>
-      </div>
-      </section>
-
       <section id="audio-sec-ch" hidden>
       <h3>Inputs</h3>
       <div id="ch-ui"></div>
@@ -3271,8 +3268,7 @@
            the only thing that says which view you are in besides its heading. -->
       <div class="device-filter-actions page-actions">
         <button id="audio-tab-ch" class="audio-tab" onclick="setAudioTab('ch')">Inputs</button>
-        <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light</button>
-        <button id="audio-tab-bpm" class="audio-tab" onclick="setAudioTab('bpm')">BPM Detect</button>
+        <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Light Controls</button>
         <button class="device-filter-cancel" onclick="closeAudioPanel()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeAudioPanel)">Exit</button>
       </div>
@@ -5843,7 +5839,6 @@
     }
     if (_inputsPanelOpen) { _updateInputsPanel(); _paintMicStage(); }
     if (_bpmPanelOpen) {
-      _updateMeterGrid('bpm-grid', 'bpm', false);
       _paintSoundFloor();       // the "now" readout is the poll, same as every meter here
       _buildBeatSelects(channelLevels.length);     // kick/snare can change in the other app while this is up
     }
@@ -7169,6 +7164,7 @@
   // repaints, _paintMicStage, applyBeatChannels) actually care about.
   async function _openMicLightSection() {
     _inputsPanelOpen = true;
+    _openBpmSection();        // the silence line and the kick/snare line live here now
     _buildInputsPanel();
     _updateInputsPanel();
     // The stage map and the slot list are fetched once per open rather than tracked on every
@@ -7189,6 +7185,7 @@
   // you were tuning. closeAudioPanel clears it, because leaving the page really is done with it.
   function _closeMicLightSection() {
     _inputsPanelOpen = false;
+    _closeBpmSection();
   }
 
   // What each channel is currently doing, by desk channel number. Built from the same /state
@@ -7286,7 +7283,7 @@
       // _updateLevelMeterBar.
       const tick = document.getElementById(`${prefix}-tick-${ch}`);
       if (tick) {
-        const judged = !tappable && (ch === beatChannels[0] || ch === beatChannels[1]);
+        const judged = ch === beatChannels[0] || ch === beatChannels[1];
         tick.hidden = !judged;
         // The grid's own LINEAR scale, not the slider's cubed one. The tick has to line up with
         // the bar it is drawn on; matching the slider's curve instead would put the line
@@ -7325,8 +7322,6 @@
 
   function _openBpmSection() {
     _bpmPanelOpen = true;
-    _buildMeterGrid('bpm-grid', 'bpm', false);
-    _updateMeterGrid('bpm-grid', 'bpm', false);
     _buildBeatSelects(channelLevels.length);
     _paintSoundFloor();
   }
@@ -7355,7 +7350,7 @@
     soundFloor = _sliderToRaw(Number(document.getElementById('silence-slider').value));
     _paintSoundFloor();
     // Dragging must move the line NOW, not a POST later.
-    _updateMeterGrid('bpm-grid', 'bpm', false);
+    _updateMeterGrid('inputs-grid', 'input', true);
     // ...and the POST must not wait for `change`, which on an iPad may never come.
     _commitSlider('floor', applySoundFloor);
   }
@@ -7600,15 +7595,13 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   // applyBeatChannels), and with one view up at a time they are now literally true rather than
   // nearly true -- the hidden view costs nothing per poll.
   function setAudioTab(tab) {
-    if (tab !== 'bpm' && tab !== 'ch') tab = 'mic';
-    for (const t of ['mic', 'bpm', 'ch']) {
+    if (tab !== 'ch') tab = 'mic';        // ('bpm' was folded into Light Controls 2026-12-05)
+    for (const t of ['mic', 'ch']) {
       document.getElementById('audio-sec-' + t).hidden = t !== tab;
       document.getElementById('audio-tab-' + t).classList.toggle('on', t === tab);
     }
     if (tab !== 'mic') _closeMicLightSection();
-    if (tab !== 'bpm') _closeBpmSection();
     if (tab === 'mic') _openMicLightSection();
-    else if (tab === 'bpm') _openBpmSection();
     else _openChannelsSection();
   }
 
