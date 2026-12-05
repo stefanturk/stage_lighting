@@ -202,9 +202,12 @@ class HeadMotion:
     #   ring       beam + ring; faces the audience
     #   ring_only  the ring alone, beam dark, toward the audience
     #   laser_ring lasers + ring, beam dark (Sparkle: "only lasers and maybe ring light on")
+    #   laser_only the swivel lasers alone, beam dark (Ocean, 2026-12-05: "I don't actually like
+    #              the scenes with lasers AND lights when they are alternating on and off" -- one
+    #              or the other per scene, so Ocean is the lasers, Shift and Heartbeat the lights)
     #   dark       nothing at all (Dim: "disco ball lights should be off, and spinning circle
     #              should be off", 2026-10-14)
-    HEAD_ROLE = {"ocean": "laser", "sparkle": "laser_ring", "heartbeat": "laser", "stars": "laser",
+    HEAD_ROLE = {"ocean": "laser_only", "sparkle": "laser_ring", "stars": "laser",
                  "aurora": "ring_only", "pulse": "dark", "normie": "dark",
                  "rainbow": "ring", "disco": "ring", "siren": "ring",
                  "audience": "ring", "stage": "ring", "strobe": "ring"}
@@ -387,8 +390,9 @@ class HeadMotion:
     # A step is SPEED_BEATS / LASER_STEP_DIV beats, so the speed knob scales it like the scenes.
     # Only HEAD_ROLE "laser" scenes play one (2026-10-13), plus Sparkle and Shift.
     #   top       on while the head points within LASER_TOP_DEG of straight up (Shift)
-    LASER_PATTERNS = {"ocean": "pingpong", "stars": "solid", "sparkle": "solid",
-                      "heartbeat": "blip", "shift": "top"}
+    # Heartbeat and Shift lost theirs 2026-12-05 (their swivels are lights only now: the beam
+    # used to go dark while the laser played). The patterns "blip" and "top" are kept in _laser.
+    LASER_PATTERNS = {"ocean": "pingpong", "stars": "solid", "sparkle": "solid"}
     # Shift's lasers: only through the top of the swing, never toward the band or the crowd
     # ("turn lasers on only in the 160 degree swing, in the middle (when facing upward, not
     # toward band or audience)", 2026-10-31). Judged on the head's final tilt, so a glide, the
@@ -2249,12 +2253,12 @@ class HeadMotion:
                                       self.LASER_LIFT_IN_S, self.LASER_LIFT_OUT_S)
         lift = 1.0 - (1.0 - self.LASER_LIFT) * self._ease(self._lift_w)
         role = self.HEAD_ROLE.get(name, "light")
-        if role == "laser_ring" and not dmx.lasers_on:
+        if role in ("laser_ring", "laser_only") and not dmx.lasers_on:
             # Lasers switched off in Devices: a laser scene's beam lights instead of sitting dark
             # behind lasers that never come ("If swivels laser is disabled, it should replace
             # scenes that don't have any light (such as sparkle) with some light, not
             # necessarily a moving new animation", 2026-10-25). Same move, same ring.
-            role = "ring"
+            role = "ring" if role == "laser_ring" else "light"
         if self.held is not None and (self.held[0] != name
                                       or now - self.held[1] > self.HELD_MAX_S):
             self.held = None
@@ -2336,7 +2340,7 @@ class HeadMotion:
             if g < 1.0 and start in self.glide_from:
                 p0, t0 = self.glide_from[start]
                 pan, tilt = p0 + (pan - p0) * g, t0 + (tilt - t0) * g
-            if role == "dark" or (role in ("ring_only", "laser_ring")
+            if role == "dark" or (role in ("ring_only", "laser_ring", "laser_only")
                                   and not dmx.is_wheel(start)):
                 want = 0.0                  # the ring (and lasers) alone: beam dark
                 # (a Color-Wheel swivel has no ring or laser to show instead: it keeps its beam)
@@ -2407,7 +2411,7 @@ class HeadMotion:
             # ("In scenes with both lights and lasers on the swivel, need to alternate lasers and
             # lights", 2026-10-16) -- the same blank as a laser/ring role, since the head's
             # dimmer gates its laser.
-            blank = ((role in ("ring_only", "laser_ring") and not held
+            blank = ((role in ("ring_only", "laser_ring", "laser_only") and not held
                       and start not in hand) or lv >= DmxOutput.LASER_OFF_LV) \
                 and not ovr and self.pose_try is None and not dmx.is_wheel(start)
             # (self.beam stays the beam as seen -- dark -- so the next scene fades up from black)
