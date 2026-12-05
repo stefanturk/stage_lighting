@@ -143,8 +143,15 @@
       background: rgba(14, 14, 14, 0.92); border-top: 1px solid #1a1a1a;
     }
     .admin-footer .view-row { width: auto; }
-    .admin-footer .view-row .map-btn { flex: 0 0 auto; padding-left: 22px; padding-right: 22px; }
-    .admin-footer .admin-cancel { padding: 10px 22px; }
+    /* Slightly smaller than the main page's buttons so Cancel fits on the same row, even on an
+       upright iPad (about 834px): seven labels + Cancel have to fit in the width less the padding. */
+    .admin-footer .view-row .map-btn { flex: 0 0 auto; padding-left: 14px; padding-right: 14px; letter-spacing: 1.5px; }
+    .admin-footer .admin-cancel { padding: 10px 14px; letter-spacing: 2px; }
+    @media (max-width: 700px) {
+      .admin-footer { padding-left: 8px; padding-right: 8px; gap: 6px; }
+      .admin-footer .view-row .map-btn { padding-left: 8px; padding-right: 8px; letter-spacing: 1px; font-size: 9px; }
+      .admin-footer .admin-cancel { padding: 10px 10px; letter-spacing: 1px; font-size: 10px; }
+    }
     .admin-cancel {
       background: #111; border: 1px solid #633; border-radius: 8px; color: #c66;
       padding: 10px; font-size: 11px; font-weight: 800; letter-spacing: 3px; text-transform: uppercase;
