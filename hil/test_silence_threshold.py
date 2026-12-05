@@ -232,10 +232,10 @@ def main():
           and "_rawToSlider(soundFloor)" in ui)
     check("the line is drawn only on the kick and snare channels",
           "ch === beatChannels[0] || ch === beatChannels[1]" in ui)
-    # The tick sits on the grid's bar, and that bar is linear -- borrowing the slider's cubed
-    # curve here would put the line where the bar never reaches.
-    check("...on the meter's own linear scale, not the slider's curve",
-          "(soundFloor / LEVEL_METER_MAX) * 100" in ui)
+    # The tick sits on the grid's bar, and that bar is on the dB scale (2026-12-05) -- the line
+    # has to use the bar's own scale to sit where the bar would reach.
+    check("...on the meter's own dB scale (dbPct), the one the bar is drawn on",
+          "tick.style.left = `${dbPct(soundFloor)}%`" in ui)
     check("a drag moves the line immediately rather than waiting for the POST",
           "_updateMeterGrid('inputs-grid', 'input', true);" in
           ui[ui.index("function onSoundFloorInput"):ui.index("async function applySoundFloor")])

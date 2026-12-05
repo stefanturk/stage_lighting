@@ -893,10 +893,10 @@
       background: #555;
     }
     .level-meter-fill.above { background: #44e07a; }
-    /* dB ruler over the meters (2026-11-03, user: "not sure it's 10dB or 100dB total"). The bars
-       stay LINEAR in raw int16 units up to LEVEL_METER_MAX; the ruler only names where -10, -20
-       and -30dB below clipping (32767) land on that linear scale, so the marks bunch to the left
-       on purpose -- that bunching is what a linear bar really does to quiet sound. */
+    /* dB ruler over the meters (2026-11-03, user: "not sure it's 10dB or 100dB total"). Since
+       2026-12-05 the bars are on a dB scale too, the same -60..0 dB-below-clipping (32767) one
+       video_streamer uses ("the new fader look and dB scale"), so the marks are evenly spaced
+       and a quiet mic is no longer a sliver. */
     .level-meter-ruler {
       position: relative;
       flex: 1;
@@ -5515,13 +5515,23 @@
   // not derived from the current gate/level, so the bars don't rescale themselves as the room's
   // volume changes and stay a stable reference to compare hits against over a set.
   const LEVEL_METER_MAX = 20000;
-  // The dB ruler above the meters: where -10/-20/-30dB below clipping (32767 raw) fall on the
-  // bars' linear 0..LEVEL_METER_MAX scale (52%, 16%, 5%). Built once; the scale is fixed.
+  // dB scale (2026-12-05), the same maths as video_streamer's meters: dB below clipping
+  // (int16 full scale 32767), -60 dB at the left edge and 0 dB at the right, so every bar,
+  // threshold line and ruler mark is one evenly spaced scale. The raw numbers on the wire are
+  // unchanged; only what is drawn and what the readouts say.
+  const METER_DB_LO = -60;
+  function levelDb(raw) { return raw > 0 ? 20 * Math.log10(raw / 32767) : -Infinity; }
+  function dbPct(raw) {
+    const db = levelDb(raw);
+    return Math.max(0, Math.min(100, (db - METER_DB_LO) / -METER_DB_LO * 100));
+  }
+  function dbText(raw) { const db = levelDb(raw); return db > -99 ? `${Math.round(db)} dB` : '-∞ dB'; }
+  // The dB ruler above the meters: -10/-20/-30/-40/-50 dB below clipping. Built once.
   (function _buildLevelRuler() {
     const ruler = document.getElementById('level-meter-ruler');
     if (!ruler) return;
-    for (const db of [-10, -20, -30]) {
-      const pct = 32767 * Math.pow(10, db / 20) / LEVEL_METER_MAX * 100;
+    for (const db of [-10, -20, -30, -40, -50]) {
+      const pct = (db - METER_DB_LO) / -METER_DB_LO * 100;
       const m = document.createElement('span');
       m.className = 'level-meter-ruler-mark';
       m.style.left = `${pct.toFixed(1)}%`;
@@ -5753,7 +5763,7 @@
     const fill = document.getElementById(prefix + '-level-fill');
     const tick = document.getElementById(prefix + '-level-tick');
     if (!fill || !tick) return;
-    const pct = v => `${Math.max(0, Math.min(100, (v / LEVEL_METER_MAX) * 100))}%`;
+    const pct = v => `${dbPct(v)}%`;
     fill.style.width = pct(shown);
     const liveEl = document.getElementById(prefix + '-level-live');
     if (liveEl) liveEl.style.width = pct(live);
@@ -5761,14 +5771,14 @@
     // Dim's silence gate, while each mic slot has its OWN open threshold. Hard-coding
     // audioGate here would have drawn a mic tick in a place that means nothing for that mic.
     const g = (gate === undefined) ? audioGate : gate;
-    tick.style.left = `${Math.max(0, Math.min(100, (g / LEVEL_METER_MAX) * 100))}%`;
+    tick.style.left = pct(g);
     // Mic rows only: on Dim the gate opens at g * micThresholdScale, drawn as a dashed second
     // line, and "above" is judged against that line because it is the one deciding.
     const tick2 = document.getElementById(prefix + '-level-tick2');
     const k = (tick2 && micThresholdScale < 1) ? micThresholdScale : 1;
     if (tick2) {
       tick2.hidden = k >= 1;
-      tick2.style.left = `${Math.max(0, Math.min(100, (g * k / LEVEL_METER_MAX) * 100))}%`;
+      tick2.style.left = pct(g * k);
     }
     fill.classList.toggle('above', shown >= g * k);
   }
@@ -7267,7 +7277,7 @@
       const raw = channelLevels[ch - 1] || 0;
       const bar = document.getElementById(`${prefix}-bar-${ch}`);
       if (!bar) continue;
-      bar.style.width = `${Math.max(0, Math.min(100, (raw / LEVEL_METER_MAX) * 100))}%`;
+      bar.style.width = `${dbPct(raw)}%`;
       // "Hot" is deliberately a low bar, not a gate: the question this panel answers is
       // "is ANYTHING arriving here", and a mic at low desk gain reads in the tens.
       const cell = document.getElementById(`${prefix}-cell-${ch}`);
@@ -7285,11 +7295,9 @@
       if (tick) {
         const judged = ch === beatChannels[0] || ch === beatChannels[1];
         tick.hidden = !judged;
-        // The grid's own LINEAR scale, not the slider's cubed one. The tick has to line up with
-        // the bar it is drawn on; matching the slider's curve instead would put the line
-        // somewhere the bar never reaches.
-        if (judged) tick.style.left =
-          `${Math.max(0, Math.min(100, (soundFloor / LEVEL_METER_MAX) * 100))}%`;
+        // The grid's own dB scale (dbPct), the one the bar is drawn on, so the line sits exactly
+        // where the bar would reach at that level.
+        if (judged) tick.style.left = `${dbPct(soundFloor)}%`;
       }
     }
   }
@@ -7338,8 +7346,8 @@
     const now = Math.max(audioKickLevelRaw || 0, audioSnareLevelRaw || 0);
     const nowEl = document.getElementById('silence-now');
     const thEl = document.getElementById('silence-thresh');
-    if (nowEl) nowEl.textContent = `now ${Math.round(now)}`;
-    if (thEl) thEl.textContent = String(Math.round(soundFloor));
+    if (nowEl) nowEl.textContent = `now ${dbText(now)}`;
+    if (thEl) thEl.textContent = dbText(soundFloor);
     const sl = document.getElementById('silence-slider');
     // Never while it is being dragged -- writing .value under the finger is what makes a slider
     // jump back a step every poll.
@@ -8244,17 +8252,28 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   const MIC_SLIDER_MAX_RAW = 20000;
   const MIC_SLIDER_POSITIONS = 1000;
   const MIC_THRESH_STEP = 100;
+  // dB-linear since 2026-12-05 (was a cubed curve): position 0 is raw 0, then METER_DB_LO..the dB of
+  // MIC_SLIDER_MAX_RAW in equal steps, still landing on multiples of MIC_THRESH_STEP.
+  // (self-contained on purpose: hil/test_mic_slot_decoupling runs this block on its own in node)
+  const MIC_SLIDER_DB_LO = -60;       // = METER_DB_LO, the meters' left edge
+  const MIC_SLIDER_DB_HI = 20 * Math.log10(MIC_SLIDER_MAX_RAW / 32767);
   function _sliderToRaw(v) {
     v = Number(v) || 0;
     if (v <= 0) return 0;
-    const raw = MIC_SLIDER_MAX_RAW * Math.pow(v / MIC_SLIDER_POSITIONS, 3);
-    return Math.max(MIC_THRESH_STEP, Math.round(raw / MIC_THRESH_STEP) * MIC_THRESH_STEP);
+    const db = MIC_SLIDER_DB_LO + (v / MIC_SLIDER_POSITIONS) * (MIC_SLIDER_DB_HI - MIC_SLIDER_DB_LO);
+    const raw = 32767 * Math.pow(10, db / 20);
+    return Math.min(MIC_SLIDER_MAX_RAW,
+                    Math.max(MIC_THRESH_STEP, Math.round(raw / MIC_THRESH_STEP) * MIC_THRESH_STEP));
   }
   function _rawToSlider(r) {
-    return Math.round(MIC_SLIDER_POSITIONS * Math.pow(Math.min(1, (r || 0) / MIC_SLIDER_MAX_RAW), 1 / 3));
+    r = Math.min(MIC_SLIDER_MAX_RAW, r || 0);
+    if (r <= 0) return 0;
+    const f = (20 * Math.log10(r / 32767) - MIC_SLIDER_DB_LO) / (MIC_SLIDER_DB_HI - MIC_SLIDER_DB_LO);
+    return Math.max(0, Math.min(MIC_SLIDER_POSITIONS, Math.round(MIC_SLIDER_POSITIONS * f)));
   }
-  // Same curve as a 0-100 percentage, for the tuning bar and its tick. Kept separate from
-  // _rawToSlider so widening the slider cannot silently turn the bar into a 10%-wide sliver.
+  // Same scale as a 0-100 percentage, for the tuning bar and its tick (so the line sits where the
+  // slider is). Kept separate from _rawToSlider so widening the slider cannot silently turn the
+  // bar into a 10%-wide sliver.
   function _rawToPct(r) { return _rawToSlider(r) / (MIC_SLIDER_POSITIONS / 100); }
 
   // The default a channel starts at when it has never been tuned. Read from /state so it is the
@@ -8331,7 +8350,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     const thresh = slot >= 0 ? micSlots[slot].threshold : _micDefaultThreshold();
     document.getElementById('mic-thresh-slider').value = _rawToSlider(thresh);
     document.getElementById('mic-thresh-slider').disabled = !_micCanEdit();
-    document.getElementById('mic-tune-thresh').textContent = `threshold ${Math.round(thresh)}`;
+    document.getElementById('mic-tune-thresh').textContent = `threshold ${dbText(thresh)}`;
     const en = document.getElementById('mic-slot-enable');
     const armed = slot < 0 || micSlots[slot].enabled !== false;
     en.textContent = armed ? 'Enabled' : 'Disabled';
@@ -8407,7 +8426,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     fill.classList.toggle('over', slot >= 0 && raw >= thresh);
     tick.style.left = `${Math.min(100, _rawToPct(thresh))}%`;
     tick.hidden = !_micCanEdit();       // shown at the default before the first drag
-    document.getElementById('mic-tune-now').textContent = `now ${Math.round(raw)}`;
+    document.getElementById('mic-tune-now').textContent = `now ${dbText(raw)}`;
   }
 
   // ── Learn ──────────────────────────────────────────────────
@@ -8488,7 +8507,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     const slot = _ensureMicSlot();
     if (slot < 0) return;
     micSlots[slot].threshold = _sliderToRaw(Number(document.getElementById('mic-thresh-slider').value));
-    document.getElementById('mic-tune-thresh').textContent = `threshold ${Math.round(micSlots[slot].threshold)}`;
+    document.getElementById('mic-tune-thresh').textContent = `threshold ${dbText(micSlots[slot].threshold)}`;
     _updateMicTune();                          // dragging must move the line, not wait for a POST
     _commitSlider('mic', applyMicSlots);       // ...and the POST must not wait for `change`
   }
