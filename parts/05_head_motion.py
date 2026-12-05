@@ -2286,6 +2286,13 @@ class HeadMotion:
         dmx.white_only = name in self.WHITE_LED
         dmx.head_hold = block == "spin"
         waking = self._rollout is not None and self._rollout[0] == name    # the X: full colour too
+        # The X's colour when nothing has painted yet (right after a restart a head has no last
+        # colour, and the X came out pure white): the engine's live colour instead.
+        lc = getattr(eng, "live_color", None)
+        try:
+            dmx.head_fallback = tuple(int(c) for c in lc) if lc and max(lc) > 0 else (255, 255, 255)
+        except (TypeError, ValueError):
+            dmx.head_fallback = (255, 255, 255)
         dmx.head_full = "colour" if (held or waking) and self.HEAD_FULL.get(name) not in ("white", "full") \
             else self.HEAD_FULL.get(name)
         looks = (dmx.white_only, dmx.head_hold, dmx.head_full)

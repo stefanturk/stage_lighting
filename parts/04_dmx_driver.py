@@ -417,6 +417,10 @@ class DmxOutput:
         # All four LEDs, or the white LED alone for a mic ("Make mic light just be white light,
         # no RGB, for the swivel", 2026-10-17). Per head, which the global flags here can't say.
         self.head_override = {}
+        # The colour a head shows in "full colour" (the wake-up X, a held scene) when the scene has
+        # painted none yet and the head has no last colour: after a restart that was pure white.
+        # HeadMotion keeps it at the engine's live colour (2026-12-05).
+        self.head_fallback = (255, 255, 255)
         # Heads whose beam is dark by design while their laser/ring play (Sparkle, Aurora): the
         # colour goes to black but the dimmer stays at full. The head's master dimmer seems to
         # dim the laser too -- Sparkle's lasers never showed with the dimmer at 0 (2026-10-14,
@@ -851,7 +855,7 @@ class DmxOutput:
             elif self.head_full == "full":
                 r, g, b, w = 255, 255, 255, 255
             elif self.head_full == "colour":
-                r, g, b = self._head_last.get(start, (255, 255, 255)) if max(r, g, b) == 0 \
+                r, g, b = self._head_last.get(start, self.head_fallback) if max(r, g, b) == 0 \
                     else (r, g, b)
                 k = 255.0 / max(1, r, g, b)
                 r, g, b = (int(round(c * k)) for c in (r, g, b))
@@ -920,7 +924,7 @@ class DmxOutput:
             lvl, (r, g, b) = 1.0, (255, 255, 255)
         elif self.head_full == "colour":
             if max(r, g, b) == 0:
-                r, g, b = self._head_last.get(start, (255, 255, 255))
+                r, g, b = self._head_last.get(start, self.head_fallback)
             lvl = 1.0
         else:
             lvl = max(r, g, b) / 255.0
