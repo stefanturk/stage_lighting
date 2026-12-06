@@ -134,7 +134,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     DENSITY_STEPS = [16, 28, 44, 60, 84]
     # Location cascade: beat fractions per light (front/back/ocean).  Default idx=2 → 0.25 beats/light
     SPEED_LOCATION = [1.0, 0.5, 0.25, 0.08]
-    SPEED_BEATS   = [8.0, 4.0, 2.0, 1.0]   # halved 2026-08-27 (was [16,8,4,2]) — user reported the
+    SPEED_BEATS   = [16.0, 8.0, 4.0, 2.0]   # (halved speed 2026-12-06, was [8,4,2,1]); halved 2026-08-27 (was [16,8,4,2]) — user reported the
                                             # beat-flash cadence (Ocean/heartbeat/Subdivide's beat-
                                             # locked cycle length) read as too slow at every one of
                                             # the 4 speed presets; halving beats/cycle doubles the
@@ -144,7 +144,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # Ultra re-anchored to the OLD Med value (2026-07: Chase at Ultra read as too frantic vs.
     # Sparkle); Slow held fixed and Med/Fast re-spaced geometrically between them so all four
     # levels stay distinct and monotonic — was a flat halving [2.0,1.0,0.5,0.25].
-    SPEED_CHASE   = [2.0, 1.587, 1.26, 1.0]
+    SPEED_CHASE   = [4.0, 3.174, 2.52, 2.0]    # (2x slower 2026-12-06, was [2.0, 1.587, 1.26, 1.0])
     SPEED_CHASE_MIN = [0.30, 0.20, 0.10, 0.0]   # background floor, inversely ∝ speed (slow→ultra)
     # Strip-blob drift multiplier on the base (2.5,5.0) cells/sec range. Briefly compressed the
     # same way as SPEED_CHASE above (Ultra = old Med) AND shared with Sparkle's old strip comet-
@@ -154,23 +154,23 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # cells over 1.5s at BOTH Slow and Ultra). Restored to its original full range.
     # 2026-09-15: doubled (user request, "Chase's animation on the strips should be 2x faster") —
     # was [0.3, 0.5, 0.85, 1.4]. Blob drift only; the turn interval and the bulb dots are unchanged.
-    SPEED_CHASE_STRIP = [0.6, 1.0, 1.7, 2.8]
+    SPEED_CHASE_STRIP = [0.3, 0.5, 0.85, 1.4]   # (2x slower 2026-12-06, was [0.6, 1.0, 1.7, 2.8])
     # Sparkle (2026-09 ground-up rewrite): beats a slot stays lit / dark, Slow->Ultra. Faster
     # speeds mean shorter on/off spans, so slots turn over more often — "sparklier." See
     # _sparkle_loop.
-    SPARKLE_ON_BEATS  = [3.0, 2.0, 1.2, 0.6]
-    SPARKLE_OFF_BEATS = [5.0, 3.2, 2.0, 1.0]
+    SPARKLE_ON_BEATS  = [6.0, 4.0, 2.4, 1.2]    # (2x slower 2026-12-06, was [3.0, 2.0, 1.2, 0.6])
+    SPARKLE_OFF_BEATS = [10.0, 6.4, 4.0, 2.0]   # (2x slower 2026-12-06, was [5.0, 3.2, 2.0, 1.0])
     # 2026-09-15: halved (user request, "Strobe could be 2x as fast, now that we figured out the
     # latency issues") — was [4.0, 2.0, 1.0, 0.5]. Ultra at 120 BPM is a 62ms half-period, still
     # above GoveeDriver.MIN_SEND_S (50ms); _strobe_loop's 30ms floor is unchanged.
     SPEED_STROBE     = [2.0, 1.0, 0.5, 0.25]
     # Hold-row scenes (2026-10-12). Slow/Med/Fast/Ultra.
-    SPEED_LIGHTSABERS = [2.0, 1.0, 0.5, 0.25]   # beats each side holds before the swap
-    SPEED_WAVE        = [4.0, 2.0, 1.0, 0.5]    # beats for one pass across the stage (4x faster 2026-10-12)
-    SPEED_SIREN       = [8.0, 4.0, 2.0, 1.0]    # beats for a full left + right cycle (a burst each)
-    SPEED_STARS       = [6.0, 4.0, 2.0, 1.0]    # beats a star takes to twinkle in and out
+    SPEED_LIGHTSABERS = [4.0, 2.0, 1.0, 0.5]   # (2x slower 2026-12-06) beats each side holds before the swap
+    SPEED_WAVE        = [8.0, 4.0, 2.0, 1.0]    # (2x slower 2026-12-06) beats for one pass across the stage (4x faster 2026-10-12)
+    SPEED_SIREN       = [16.0, 8.0, 4.0, 2.0]   # (2x slower 2026-12-06) beats for a full left + right cycle (a burst each)
+    SPEED_STARS       = [12.0, 8.0, 4.0, 2.0]   # (2x slower 2026-12-06) beats a star takes to twinkle in and out
     SIREN_ON_FRACTION = 0.5                     # share of a Siren burst each light stays lit
-    SPEED_EVERYWHERE = [2, 1, 0.5, 0.25]   # beats per location switch (slow→ultra); halved 2026-09-16, "twice as fast"
+    SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # (2x slower 2026-12-06) beats per location switch (slow→ultra); halved 2026-09-16, "twice as fast"
     SPEED_PULSE   = [64.0, 32.0, 16.0, 8.0]   # 2x'd across the board — was too fast for a breathing scene
     # beats per pulse cycle (== spread): Slow = 2 bars, Med = 1 bar (kept — the "right ratio"
     # reference), Fast = half a bar, Ultra = every beat. Slow raised from 6->8 beats so comets
@@ -178,8 +178,8 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # 2026-08-27: halved across the board (user request, "reduce the speed of fireworks and
     # sparkle by 2x") — this is beats-per-blast, so bigger == slower; doubled from [8,4,2,1].
     # Shared by both the bulb blast cycle and _fireworks_strips' comet spawn/tail pacing.
-    SPEED_EXPLODE = [16.0, 8.0, 4.0, 2.0]
-    SPEED_DISCO   = [0.5, 1.0, 2.0, 4.0]   # changes per beat (bigger = faster) — 2x'd across Slow-Ultra
+    SPEED_EXPLODE = [32.0, 16.0, 8.0, 4.0]   # (2x slower 2026-12-06, was [16, 8, 4, 2])
+    SPEED_DISCO   = [0.25, 0.5, 1.0, 2.0]   # (2x slower 2026-12-06, was [0.5,1,2,4]) changes per beat (bigger = faster) — 2x'd across Slow-Ultra
     # Beats per full hue cycle (2026-08: was flat wall-clock seconds — doubled from the old
     # second values so a ~120bpm beat (0.5s) reproduces the prior feel, now scales with tempo).
     SPEED_RAINBOW = [120.0, 80.0, 40.0, 20.0]
@@ -201,7 +201,9 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # speeds 4x faster", alongside the continuous glide) — was [8.0, 6.4, 4.8, 3.2]. Now beats per
     # one diagonal cell of stripe travel. 2026-09-23: doubled (user request, "the moving lights
     # ... could be slowed down by a factor of 2") — was [2.0, 1.6, 1.2, 0.8].
-    SPEED_SUBDIVIDE = [4.0, 3.2, 2.4, 1.6]
+    SPEED_SUBDIVIDE = [8.0, 6.4, 4.8, 3.2]   # (2x slower 2026-12-06, was [4.0, 3.2, 2.4, 1.6])
+    # Disco's roll-out while a scene fills in stays as fast as before the 2026-12-06 slowdown:
+    DISCO_FILL_CHANGES_PER_BEAT = 8.0
     # Drift color-change speed is WALL-CLOCK (independent of BPM) but DOES scale with the
     # slow→ultra speed slider: DRIFT_HUE_PER_SEC is the slow-end rate, multiplied by
     # DRIFT_SPEED_MULT[speed] (ultra = 4x slow). Drift AMOUNT sets only how FAR the hue wanders

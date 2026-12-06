@@ -63,11 +63,12 @@ def tables():
           repr(sl.SceneEngine.SPEED_STROBE))
     check("...and Ultra still clears the bulb send cap at 120 BPM",
           0.5 * sl.SceneEngine.SPEED_STROBE[3] / 2 > sl.GoveeDriver.MIN_SEND_S)
-    check("Chase strip blobs are 2x at every speed",
-          sl.SceneEngine.SPEED_CHASE_STRIP == [0.6, 1.0, 1.7, 2.8],
+    # 2026-12-06: every scene speed but Split/Strobe/the slow ones was halved (team board item 7).
+    check("Chase strip blobs are at the halved speeds (2026-12-06)",
+          sl.SceneEngine.SPEED_CHASE_STRIP == [0.3, 0.5, 0.85, 1.4],
           repr(sl.SceneEngine.SPEED_CHASE_STRIP))
     # 2026-09-15 made it 4x faster; 2026-09-23 halved that ("slowed down by a factor of 2").
-    check("Subdivide is 2x at every speed", sl.SceneEngine.SPEED_SUBDIVIDE == [4.0, 3.2, 2.4, 1.6],
+    check("Subdivide is at the halved speeds (2026-12-06)", sl.SceneEngine.SPEED_SUBDIVIDE == [8.0, 6.4, 4.8, 3.2],
           repr(sl.SceneEngine.SPEED_SUBDIVIDE))
     # The outside-row accent recurs every EDGE_EVERY_NTH stripe steps, a step being
     # SPEED_SUBDIVIDE beats — so its period in beats is the product. 2026-09-23: "the pulsing of
@@ -77,8 +78,8 @@ def tables():
     nth = eval(re.search(r"EDGE_EVERY_NTH = (\{[^}]*\})", src).group(1))
     old_period = [a * b for a, b in zip([6, 4, 3, 2], [2.0, 1.6, 1.2, 0.8])]
     ratio = [nth[i] * sl.SceneEngine.SPEED_SUBDIVIDE[i] / old_period[i] for i in range(4)]
-    check("Subdivide's accent pulse is 4x rarer at every speed",
-          all(abs(r - 4.0) < 1e-9 for r in ratio), repr(ratio))
+    check("Subdivide's accent pulse is 8x rarer than before 2026-09-23 (4x, then the 2026-12-06 halving)",
+          all(abs(r - 8.0) < 1e-9 for r in ratio), repr(ratio))
 
 
 def sparkle(eng):

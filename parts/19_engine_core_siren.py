@@ -384,7 +384,7 @@ class _EngineCoreSirenMixin:
         while not self._tls.stop.is_set() and self._is_current():
             r, g, b = self.live_color
             h, _, _ = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
-            changes_per_beat = self.SPEED_DISCO[3] * 2 if filling else self.SPEED_DISCO[self.scene_speeds.get('disco', 1)]
+            changes_per_beat = self.DISCO_FILL_CHANGES_PER_BEAT if filling else self.SPEED_DISCO[self.scene_speeds.get('disco', 1)]
             interval = self.tap.beat_seconds / changes_per_beat
             variation = 0.1 + self.drift_amount * 0.4
             now = time.time()

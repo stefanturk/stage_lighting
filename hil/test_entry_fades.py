@@ -211,7 +211,9 @@ def main():
             # one blast interval (~4.0s) after the switch, so the far end can legitimately be
             # taken over as late as ~7.2s. The old 5.0s window only looked sufficient because the
             # old measurement below fired early — see there.
-            samples = _capture("fireworks", 9.0)
+            # 2026-12-06: Fireworks runs at half speed (SPEED_EXPLODE doubled), so the same crossing
+            # and the same wait for the first blast take twice as long: 18.0s, not 9.0.
+            samples = _capture("fireworks", 18.0)
             key = max(prev_strips, key=lambda k: len(prev_strips[k]))
             was = prev_strips[key]
             n = len(was)
