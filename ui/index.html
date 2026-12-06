@@ -1286,9 +1286,9 @@
     /* Favorites' "all scenes" speed row (2026-10-18): one tap sets every scene's speed. Its
        buttons are .spd-all, not .spd, because updateSpeedBtns repaints every .spd by index. */
     .speed-all-row { display: flex; align-items: center; justify-content: center; gap: 6px;
-                     margin: 14px auto 4px; }
+                     margin: 0; flex: 1; }
     .speed-all-row .pulse-style-label { margin: 0 6px 0 0; }
-    .speed-all-row .spd-all { width: 70px; font-size: 8px; }
+    .speed-all-row .spd-all { flex: 1; min-height: 36px; font-size: 9px; }
     .favorites-grid > .sb, .favorites-grid > .sb-pair { height: 64px; }
     /* One line per row (2026-10-18, "make each line ... have one line instead of multiple"):
        as many columns as the biggest pool (Hold, 8), each shrinking to fit a narrow screen. */
@@ -2927,6 +2927,13 @@
       </div>
     </div>
 
+    <!-- All scenes' speed (moved here from Favorites 2026-12-06): every scene to one speed at once.
+         Lit when every scene already has it. buildSpeedAllBtns() fills it. -->
+    <div class="brightness-row" style="margin-top: 10px">
+      <span class="drift-label">all scenes<br>speed</span>
+      <div class="speed-all-row" id="speed-all-row"></div>
+    </div>
+
     <!-- Dashboard QR (2026-12-05): hand a few people this page. The QR is the link: tap it to open
          the dashboard in a new tab, or scan it from another device. Drawn when Admin opens, from
          the address this page is being viewed at, so it works off the router too. -->
@@ -3168,10 +3175,6 @@
       <h3>Favorites</h3>
       <p class="device-filter-hint">What shows on the board, up to 4 a row. Every row keeps at least one. Dark, Standard and Crazy favorites are also what Auto Scene picks from; Hold scenes are only ever yours.</p>
       <div class="scenes favorites-grid" id="favorites-grid"></div>
-      <!-- Every scene to one speed at once (2026-10-18). Lit when every scene already has it. -->
-      <div class="speed-all-row" id="speed-all-row">
-        <span class="pulse-style-label">all scenes speed</span>
-      </div>
       <div class="device-filter-actions page-actions">
         <button class="device-filter-cancel" onclick="closeFavorites()" style="flex: 1;">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeFavorites)" style="flex: 1;">Exit</button>
@@ -6429,7 +6432,7 @@ var qrcode = function() {
     });
   }
 
-  // Favorites' "all scenes speed" row: every scene, favorited or not, to speed idx.
+  // Admin's "all scenes speed" row (it was in Favorites until 2026-12-06): every scene, favorited or not, to speed idx.
   function buildSpeedAllBtns() {
     const row = document.getElementById('speed-all-row');
     SPEED_LABELS.forEach((lbl, i) => {
