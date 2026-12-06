@@ -1551,6 +1551,13 @@
     .mic-split { display: grid; grid-template-columns: minmax(300px, 380px) 1fr; gap: 24px;
                  align-items: start; }
     .mic-split .inputs-grid { grid-template-columns: repeat(5, 1fr); }
+    /* Panels shouldn't scroll on a landscape iPad (2026-12-06): the kick/snare line is a small
+       note, not a heading, and the gaps around the grid are tighter. */
+    .mic-split .inputs-grid { margin-bottom: 8px; }
+    .mic-split .inputs-assign { margin-bottom: 6px; gap: 8px; }
+    #beat-roles-line { font-size: 11px; color: #888; }
+    .mic-split .silence-row { padding-top: 8px; }
+    .mic-split .silence-hint { margin-top: 4px; }
     .mic-split .mic-detail { border-top: none; margin-top: 0; padding-top: 0;
                              border-left: 1px solid #242424; padding-left: 24px; min-width: 0; }
     .mic-split .mic-detail-cols { grid-template-columns: 1fr; }
@@ -3203,9 +3210,8 @@
         </div>
         <input type="range" id="silence-slider" min="0" max="1000" step="1" value="0"
                oninput="onSoundFloorInput()">
-        <p class="silence-hint">The amber line on the kick and snare meters above. Play at the
-          volume you will actually be at, then drag the line to just under where those two bars
-          sit — below it the rig calls the room silent, and Auto Dim parks the stage.</p>
+        <p class="silence-hint">Play at show volume, then drag the line to just under the kick and
+          snare bars. Below it the rig calls the room silent and Auto Dim parks the stage.</p>
       </div>
       <!-- Mic Lights. Tapping a channel above opens this for that channel; everything about it
            is then on one screen, next to the meter that tells you whether the number is right.
