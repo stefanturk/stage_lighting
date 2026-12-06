@@ -83,9 +83,53 @@ class T(unittest.TestCase):
         open(os.path.join(d, "lan_access"), "w").close()
         self.assertTrue(launcher.lan_access(d))
 
-    def test_no_pi_ever_used_skips_the_start_page(self):
-        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher.py")).read()
-        self.assertIn('not _shared().should_ask(data_dir())', src)
+    def _run_main(self, option=False, saved_pi="", pi_up=False, argv=()):
+        """main() with a fake webview, a fake pi_or_mac and a fake server: returns (windows made, saved memory, rc)."""
+        d = tempfile.mkdtemp()
+        mem = {"pi": saved_pi} if saved_pi else {}
+        os.environ["STAGE_LIGHTING_DATA"] = d
+        self.addCleanup(os.environ.pop, "STAGE_LIGHTING_DATA", None)
+        made, saved = [], {}
+        class Win:
+            def expose(s, *fns): pass
+        wv = types.ModuleType("webview")
+        wv.create_window = lambda *a, **k: (made.append((a, k)), Win())[1]
+        wv.start = lambda **k: None
+        shared = types.SimpleNamespace(
+            option_held=lambda: option, page=lambda n: "<html>start</html>",
+            Start=lambda *a: types.SimpleNamespace(attach=lambda w: w),
+            load_memory=lambda dd: dict(mem), save_memory=lambda dd, **c: saved.update(c),
+            looks_like=lambda *a, **k: True, lights_state=None,
+            find_pi=lambda cands, probe: ("http://pi.lan" if pi_up else None))
+        local = lambda: (True, "http://127.0.0.1:9100/")
+        local.stop = lambda: None
+        old = (launcher._shared, launcher.Local)
+        launcher._shared, launcher.Local = (lambda: shared), (lambda argv=None: local)
+        sys.modules["webview"] = wv
+        try:
+            rc = launcher.main(list(argv))
+        finally:
+            launcher._shared, launcher.Local = old
+            sys.modules.pop("webview", None)
+        return made, saved, rc
+
+    def test_no_saved_pi_goes_straight_to_this_macs_lights(self):
+        made, saved, rc = self._run_main()
+        self.assertEqual(0, rc); self.assertEqual("http://127.0.0.1:9100/", made[0][0][1]); self.assertNotIn("html", made[0][1])
+
+    def test_a_saved_pi_that_answers_opens_without_any_page_and_one_that_does_not_falls_back_to_the_mac(self):
+        made, saved, rc = self._run_main(saved_pi="http://pi.lan", pi_up=True)
+        self.assertEqual("http://pi.lan/", made[0][0][1]); self.assertNotIn("html", made[0][1]); self.assertEqual({"last": "pi"}, saved)
+        made, saved, rc = self._run_main(saved_pi="http://pi.lan", pi_up=False)
+        self.assertEqual("http://127.0.0.1:9100/", made[0][0][1]); self.assertEqual({}, saved)
+
+    def test_option_held_still_shows_the_pi_or_mac_page(self):
+        made, saved, rc = self._run_main(option=True, saved_pi="http://pi.lan", pi_up=True)
+        self.assertEqual("<html>start</html>", made[0][1]["html"]); self.assertIn("js_api", made[0][1])
+
+    def test_sim_never_looks_for_a_pi(self):
+        made, saved, rc = self._run_main(saved_pi="http://pi.lan", pi_up=True, argv=["--sim", "4x15"])
+        self.assertEqual("http://127.0.0.1:9100/", made[0][0][1])
 
     def test_port_is_not_the_pis(self):
         self.assertNotEqual(launcher.PORT, 9000)

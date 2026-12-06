@@ -196,6 +196,17 @@ def log_tail(lines: int = 6) -> str:
         return ""
 
 
+def find_saved_pi(P, data: str, opener=urllib.request.urlopen) -> str:
+    """The page of the Pi this app used before, if it answers now ("" otherwise). No page is shown while looking (a
+    few seconds at most, all addresses asked at once); with no Pi ever used there is no search at all."""
+    mem = P.load_memory(data)
+    if not mem.get("pi"):
+        return ""
+    probe = lambda url: P.looks_like(url, P.lights_state, opener=opener)
+    found = P.find_pi([mem["pi"]] + PI_ADDRESSES, probe)
+    return found.rstrip("/") + "/" if found else ""
+
+
 def main(argv: list) -> int:
     if argv and argv[0] == "--serve":
         serve(argv[1:])
@@ -204,19 +215,25 @@ def main(argv: list) -> int:
     try:
         import webview                     # imported late so the helpers above work without it
         size = dict(width=1280, height=860, min_size=(800, 560))
-        # Straight in with simulated devices (they can't fight a Pi), or when no Pi has ever been used from this app and
-        # Option isn't held (pi_or_mac.should_ask): a Mac-only person never sees the Pi-or-Mac page.
-        if "--sim" in argv or not _shared().should_ask(data_dir()):
-            ok, where = local()
-            if not ok:
-                show_problem(where)
-                return 1
-            webview.create_window(APP_NAME, where, **size)
-        else:
+        P = _shared()
+        data = data_dir()
+        # Simulated devices can't fight a Pi: straight in on this Mac. Option held: the Pi-or-Mac page, the one
+        # place the choice is still shown. Otherwise the saved Pi if it answers, else this Mac, with no page shown.
+        if "--sim" not in argv and P.option_held():
             start = make_start(local)
             # attach() takes `start` back out of pywebview and exposes only the start page's four functions by
             # name (pi_or_mac.Start.attach): a js_api object would let any page in this window walk to its internals.
-            start.attach(webview.create_window(APP_NAME, html=_shared().page(APP_NAME), js_api=start, **size))
+            start.attach(webview.create_window(APP_NAME, html=P.page(APP_NAME), js_api=start, **size))
+        else:
+            where = "" if "--sim" in argv else find_saved_pi(P, data)
+            if where:
+                P.save_memory(data, last="pi")
+            else:
+                ok, where = local()
+                if not ok:
+                    show_problem(where)
+                    return 1
+            webview.create_window(APP_NAME, where, **size)
         webview.start()
     finally:
         local.stop()
