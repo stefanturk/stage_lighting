@@ -1395,6 +1395,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         engine.scene_drifts[name] = amount
                     if body.get("apply_current", True):
                         engine.set_drift(amount)
+                elif body.get("scene") and body["scene"] != engine.current:
+                    # Admin undo puts one scene's drift back (2026-12-06): that scene is not running,
+                    # so only its saved value changes.
+                    engine.scene_drifts[str(body["scene"])] = max(0.0, min(1.0, amount))
                 else:
                     engine.scene_drifts[engine.current] = amount
                     engine.set_drift(amount)

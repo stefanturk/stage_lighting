@@ -134,6 +134,14 @@
       display: block; position: absolute; top: 0; left: 0;
       font-size: 12px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; color: #aaa;
     }
+    /* Admin undo (2026-12-06): steps back the last change made on the Admin screen itself (brightness,
+       warmth, scene length, all-scenes speed and colour drift); never a scene or colour pick. */
+    #admin-undo { display: none; position: absolute; top: -6px; left: 80px; z-index: 7;
+                  padding: 5px 12px; font-size: 10px; font-weight: 700; letter-spacing: 1.5px;
+                  text-transform: uppercase; background: #111; color: #aaa;
+                  border: 1px solid #2a2a2a; border-radius: 8px; cursor: pointer; }
+    body.admin-mode #admin-undo { display: block; }
+    #admin-undo:disabled { opacity: 0.35; cursor: default; }
     /* Admin's dashboard QR: one tappable card, the QR and one line (2026-12-05); pinned bottom-left,
        just above the buttons bar (2026-12-06). */
     .dash-qr { display: inline-flex; flex-direction: column; align-items: center; gap: 6px;
@@ -2677,6 +2685,7 @@
     <!-- Shown only in Admin, where the scene grid is hidden but keeps its width so the stage
          does not slide sideways. -->
     <div class="admin-title">Admin</div>
+    <button id="admin-undo" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen">Undo</button>
     <!-- Admin only: the audio meters, laid over the hidden scene grid left of the stage. They
          lived under the scene grid until 2026-10-01; they are a setup diagnostic, not a show
          control. Kick and Snare are on top and never move: a configured mic slot adds a row
@@ -2930,7 +2939,7 @@
     <!-- All scenes' colour drift (2026-12-06): one knob for every scene's drift, like the speed row
          below it. Drag and every scene's own drift follows (and the main page's slider). -->
     <div class="brightness-row">
-      <span class="drift-label">all scenes<br>color drift</span>
+      <span class="drift-label">all scenes<br>drift</span>
       <input type="range" id="drift-all-slider" class="drift-slider" min="0" max="100" value="50" step="1">
     </div>
     <!-- All scenes' speed (moved here from Favorites 2026-12-06): every scene to one speed at once.
@@ -6476,6 +6485,17 @@ var qrcode = function() {
 
   function setSpeedAll(idx) {
     holdCmd('speed');
+    const was = {};
+    for (const s of SCENES) was[s.id] = sceneSpeedCache[s.id] ?? 1;
+    adminPush(() => {                 // Admin undo: each scene gets its own old speed back
+      for (const s of SCENES) {
+        sceneSpeedCache[s.id] = was[s.id];
+        fetch('/speed', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ scene: s.id, speed: was[s.id] }) }).catch(() => {});
+      }
+      updateSpeedBtns(sceneSpeedCache[currentScene] ?? 1);
+      updateSpeedAllBtns();
+    });
     for (const s of SCENES) sceneSpeedCache[s.id] = idx;
     updateSpeedBtns(idx);
     updateSpeedAllBtns();
@@ -6691,7 +6711,45 @@ var qrcode = function() {
       box.innerHTML = q.createSvgTag({cellSize: 6, margin: 4, scalable: true});
     } catch (e) { box.innerHTML = ''; }
   }
-  function openAdmin()  { document.body.classList.add('admin-mode'); renderDashQr(); syncDriftAllSlider(); }
+  function openAdmin()  { document.body.classList.add('admin-mode'); _undoStack.length = 0; _paintUndo(); renderDashQr(); syncDriftAllSlider(); }
+
+  // ── Admin undo (2026-12-06, team board item 10) ────────────────────────
+  // Each change made on the Admin screen pushes a function that puts the old value back; Undo pops
+  // and runs the last one. Cleared every time Admin opens, so it only ever reaches back into this
+  // visit. Scene presses and colour picks are not Admin changes and are never recorded.
+  const _undoStack = [];
+  let _undoing = false;               // an undo's own writes are not new changes to undo
+  function adminPush(undoFn) {
+    if (_undoing || !document.body.classList.contains('admin-mode')) return;
+    _undoStack.push(undoFn);
+    if (_undoStack.length > 50) _undoStack.shift();
+    _paintUndo();
+  }
+  function _paintUndo() {
+    const b = document.getElementById('admin-undo');
+    if (b) b.disabled = _undoStack.length === 0;
+  }
+  function adminUndo() {
+    const fn = _undoStack.pop();
+    _paintUndo();
+    if (!fn) return;
+    _undoing = true;
+    try { fn(); } finally { _undoing = false; }
+  }
+  // The pre-gesture value of a slider: taken when a press starts, pushed when it is released only
+  // if the value really moved ('change' fires on release, and on a keyboard step).
+  function watchForUndo(el, read, restore) {
+    let before = null;
+    const start = () => { if (before === null) before = read(); };
+    el.addEventListener('pointerdown', start);
+    el.addEventListener('keydown', start);
+    el.addEventListener('change', () => {
+      const was = before; before = null;
+      if (was === null) return;
+      const now = read();
+      if (JSON.stringify(was) !== JSON.stringify(now)) adminPush(() => restore(was));
+    });
+  }
   function closeAdmin() { document.body.classList.remove('admin-mode'); }
   // Exit: close the window you are in AND Admin under it, straight back to the main screen.
   function exitAdmin(closeWindow) { closeWindow(); closeAdmin(); }
@@ -7664,6 +7722,29 @@ var qrcode = function() {
       body: JSON.stringify({ all: true, amount: v, apply_current: !noDrift }),
     }).catch(() => {});
   });
+  // Admin undo for the all-scenes drift knob: every scene's old drift goes back, one by one
+  // (they may differ), and the main slider and this knob follow.
+  (function() {
+    let before = null;
+    const snap = () => { const m = {}; for (const s of SCENES) m[s.id] = sceneDriftCache[s.id] ?? 0.5; return m; };
+    driftAllSlider.addEventListener('pointerdown', () => { if (before === null) before = snap(); });
+    driftAllSlider.addEventListener('keydown', () => { if (before === null) before = snap(); });
+    driftAllSlider.addEventListener('change', () => {
+      const was = before; before = null;
+      if (!was) return;
+      adminPush(() => {
+        for (const s of SCENES) {
+          sceneDriftCache[s.id] = was[s.id];
+          fetch('/drift', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ scene: s.id, amount: was[s.id] }) }).catch(() => {});
+        }
+        _driftCommandedAt = Date.now();
+        const cur = was[currentScene] ?? 0.5;
+        if (!PRESETS[selectedSwatch]?.noDrift) driftSlider.value = Math.round(cur * 100);
+        syncDriftAllSlider();
+      });
+    });
+  })();
   // Opening Admin shows the drift every scene shares; with mixed values the knob keeps where it was.
   function syncDriftAllSlider() {
     const vals = SCENES.map(s => sceneDriftCache[s.id]).filter(v => v !== undefined);
@@ -7737,6 +7818,12 @@ var qrcode = function() {
       el.addEventListener('mouseup',    () => { state.isDragging = false; });
       el.addEventListener('touchend',   () => { state.isDragging = false; });
     });
+    // Admin undo: both thumbs of the rail are one change
+    const readBri = () => [+min.value, +max.value];
+    const restoreBri = (v) => {
+      min.value = v[0]; max.value = v[1]; updateFill(); commit();
+    };
+    [min, max].forEach(el => watchForUndo(el, readBri, restoreBri));
     updateFill();
     return { min, max, updateFill, state };
   }
@@ -7766,6 +7853,9 @@ var qrcode = function() {
     slider.addEventListener('touchstart', () => { state.isDragging = true; }, { passive: true });
     slider.addEventListener('mouseup',    () => { state.isDragging = false; });
     slider.addEventListener('touchend',   () => { state.isDragging = false; });
+    watchForUndo(slider, () => +slider.value, (v) => {
+      slider.value = v; whiteWarmth = v / 100; refreshWhiteSwatchTile(); commit();
+    });
     return { slider, state };
   }
   const warmth = makeWarmthControl();
@@ -7839,6 +7929,7 @@ var qrcode = function() {
   }
   function setAutoLength(v) {
     holdCmd('auto_length');
+    if (v !== autoLength) { const was = autoLength; adminPush(() => setAutoLength(was)); }
     autoLength = v;
     _paintAutoLength();
     fetch('/auto_length', {

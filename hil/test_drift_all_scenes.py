@@ -81,6 +81,15 @@ try:
     st = _get("/state")
     check("every scene is 0.6", set(st["scene_drifts"].values()) == {0.6})
     check("the running scene's live drift was left alone", abs(st.get("drift", -1) - 0.25) < 1e-6, st.get("drift"))
+    print("one named scene (Admin undo puts scenes back one by one)")
+    cur = _get("/state")["scene"] if "scene" in _get("/state") else None
+    other = next(n for n in _get("/state")["scene_drifts"] if n != cur)
+    _post("/drift", {"scene": other, "amount": 0.9})
+    time.sleep(0.4)
+    st = _get("/state")
+    check("that scene changed", st["scene_drifts"][other] == 0.9, st["scene_drifts"][other])
+    check("the others stayed at 0.6", sum(1 for v in st["scene_drifts"].values() if v == 0.6) == len(st["scene_drifts"]) - 1)
+    check("and the running scene's live drift was not touched", abs(st.get("drift", -1) - 0.25) < 1e-6, st.get("drift"))
 finally:
     proc.kill()
     shutil.rmtree(work, ignore_errors=True)
