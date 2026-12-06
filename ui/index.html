@@ -2927,6 +2927,12 @@
       </div>
     </div>
 
+    <!-- All scenes' colour drift (2026-12-06): one knob for every scene's drift, like the speed row
+         below it. Drag and every scene's own drift follows (and the main page's slider). -->
+    <div class="brightness-row">
+      <span class="drift-label">all scenes<br>color drift</span>
+      <input type="range" id="drift-all-slider" class="drift-slider" min="0" max="100" value="50" step="1">
+    </div>
     <!-- All scenes' speed (moved here from Favorites 2026-12-06): every scene to one speed at once.
          Lit when every scene already has it. buildSpeedAllBtns() fills it. -->
     <div class="brightness-row" style="margin-top: 10px">
@@ -6671,7 +6677,7 @@ var qrcode = function() {
       box.innerHTML = q.createSvgTag({cellSize: 6, margin: 4, scalable: true});
     } catch (e) { box.innerHTML = ''; }
   }
-  function openAdmin()  { document.body.classList.add('admin-mode'); renderDashQr(); }
+  function openAdmin()  { document.body.classList.add('admin-mode'); renderDashQr(); syncDriftAllSlider(); }
   function closeAdmin() { document.body.classList.remove('admin-mode'); }
   // Exit: close the window you are in AND Admin under it, straight back to the main screen.
   function exitAdmin(closeWindow) { closeWindow(); closeAdmin(); }
@@ -7629,6 +7635,26 @@ var qrcode = function() {
       body: JSON.stringify({ amount: this.value / 100 }),
     }).catch(() => {});
   });
+
+  // Admin's "all scenes colour drift" knob: every scene's drift to one value in a single POST.
+  const driftAllSlider = document.getElementById('drift-all-slider');
+  driftAllSlider.addEventListener('input', function() {
+    const v = this.value / 100;
+    _driftCommandedAt = Date.now();
+    for (const s of SCENES) sceneDriftCache[s.id] = v;
+    const noDrift = !!PRESETS[selectedSwatch]?.noDrift;
+    if (!noDrift && !isDraggingDrift) driftSlider.value = this.value;
+    fetch('/drift', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ all: true, amount: v, apply_current: !noDrift }),
+    }).catch(() => {});
+  });
+  // Opening Admin shows the drift every scene shares; with mixed values the knob keeps where it was.
+  function syncDriftAllSlider() {
+    const vals = SCENES.map(s => sceneDriftCache[s.id]).filter(v => v !== undefined);
+    if (vals.length && vals.every(v => v === vals[0])) driftAllSlider.value = Math.round(vals[0] * 100);
+  }
 
   // `let`, not const: the Health panel drops this to 200ms while it is open (the stage map is
   // behind a full-screen overlay then, so 30Hz buys nothing) and restores it on close.

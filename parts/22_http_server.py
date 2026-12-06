@@ -1386,8 +1386,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
                 amount = float(body["amount"])
-                engine.scene_drifts[engine.current] = amount
-                engine.set_drift(amount)
+                if body.get("all"):
+                    # Admin's "all scenes colour drift" knob (2026-12-06): every scene at once, like the
+                    # speed row. The running scene follows too unless the page says its colour can't drift
+                    # (a colour with noDrift holds still whatever the knob says).
+                    amount = max(0.0, min(1.0, amount))
+                    for name in set(SceneEngine.SCENE_NAMES) | {engine.current}:
+                        engine.scene_drifts[name] = amount
+                    if body.get("apply_current", True):
+                        engine.set_drift(amount)
+                else:
+                    engine.scene_drifts[engine.current] = amount
+                    engine.set_drift(amount)
                 save_presets(engine.scene_speeds, engine.scene_drifts)
                 self._json({"drift": engine.drift_amount})
             elif self.path == "/brightness":
