@@ -2916,12 +2916,12 @@
     <div class="admin-footer">
     <!-- Views: Map / Devices / Health / Favorites / Audio — each opens a different view -->
     <div class="view-row">
-      <!-- Order is the owner's, set 2026-10-07: Map leads, then Devices (moved here out of Map's
+      <!-- Order is the owner's (Devices left of Map since 2026-12-06; Map led from 2026-10-07): Devices, then Map (moved here out of Map's
            toolbar, so DMX count and segment counts don't need a Map running), then the rest.
            .view-row is flex with .map-btn{flex:1}, so the buttons just split the row. -->
-      <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
       <button class="map-btn" id="devices-btn" onclick="openDeviceFilter()"
               title="Device types, strip segment counts and wired DMX lights">Devices</button>
+      <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
       <button class="map-btn" id="health-btn" onclick="openHealth()"
               title="Session performance: what broke, when, and what you were doing">Health</button>
       <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which scenes show on the board (up to 4 a row). Dark/Normal/Crazy favorites are also what Auto Scene picks from">Favorites</button>
