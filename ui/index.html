@@ -2217,7 +2217,14 @@
                                  font-size: 11px; color: #888; margin-bottom: 6px; }
     .silence-row .silence-head b { color: #e0a944; font-weight: 600; }
     .silence-row .silence-head span.silence-now { color: #6a8; }
-    .silence-row input[type=range] { width: 100%; }
+    /* The same look as the other fader meters (2026-12-06): a dark track and an amber handle in
+       the colour of the silence line it moves, not the browser's blue slider. */
+    .silence-row input[type=range] { width: 100%; -webkit-appearance: none; appearance: none;
+                                     height: 22px; border-radius: 4px; background: #1a1a1a; outline: none; margin: 0; }
+    .silence-row input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 30px;
+                                     border-radius: 3px; background: #e0a944; border: none; cursor: pointer; }
+    .silence-row input[type=range]::-moz-range-thumb { width: 10px; height: 30px; border-radius: 3px;
+                                     background: #e0a944; border: none; cursor: pointer; }
     .silence-hint { font-size: 10px; color: #666; margin: 6px 0 0; line-height: 1.45; }
     /* Disabled position dot in mapping assign step (cross out with ✕) */
     .mapping-dot.disabled-pos {
