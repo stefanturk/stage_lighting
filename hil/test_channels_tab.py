@@ -101,7 +101,7 @@ def main():
               "detection and auto-dim, mic light, and video too. Tap a channel to change how its treated" in pg.inner_text("#ch-ui"))
         check("the tags are explained", "Kick and Snare: beat detection · Drum: video angle choices" in pg.inner_text("#ch-ui"))
         check("the card picker lists the cards plugged in now", pg.locator("#ch-ui [data-card] option").count() == 2)
-        check("the other view (Light Controls) is hidden", pg.is_hidden("#audio-sec-mic")
+        check("the other view (Mic Light Config) is hidden", pg.is_hidden("#audio-sec-mic")
               and pg.query_selector("#audio-sec-bpm") is None)
         pg.click("#ch-ui [data-grp=inputs]")
         pg.click("#ch-ui [data-ch='25']")
@@ -125,8 +125,8 @@ def main():
         check("another card: no mixer names", pg.evaluate("deskName(1)") == "")
         pg.evaluate("_useAudioMap(Object.assign({}, _audioMap, {in_use: '', channels: 32, names: {'9': 'Mon7', '10': 'Mon8'}})); beatChannels = [9, 10]")
         pg.evaluate("setAudioTab('mic')")
-        check("back to Light Controls hides Inputs", pg.is_hidden("#audio-sec-ch") and not pg.is_hidden("#audio-sec-mic"))
-        check("Light Controls says kick/snare, read only", pg.inner_text("#beat-roles-line") == "Kick: 9 Mon7 · Snare: 10 Mon8"
+        check("back to Mic Light Config hides Inputs", pg.is_hidden("#audio-sec-ch") and not pg.is_hidden("#audio-sec-mic"))
+        check("Mic Light Config says kick/snare, read only", pg.inner_text("#beat-roles-line") == "Kick: 9 Mon7 · Snare: 10 Mon8"
               and pg.locator("#audio-sec-mic select").count() == 0, pg.inner_text("#beat-roles-line"))
         pg.click("#beat-roles button")
         check("Change › opens Inputs", not pg.is_hidden("#audio-sec-ch"))

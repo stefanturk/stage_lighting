@@ -218,7 +218,7 @@ def main():
     print("the UI: one slider under the selects, one line where it means something")
     ui = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ui",
                            "index.html"), encoding="utf-8").read()
-    check("the slider is in the Light Controls section, after the kick/snare line",
+    check("the slider is in the Mic Light Config section, after the kick/snare line",
           ui.index('id="silence-slider"') > ui.index('id="beat-roles-line"')
           and ui.index('id="audio-sec-mic"') < ui.index('id="silence-slider"')
           and ui.index('id="silence-slider"') < ui.index('id="audio-sec-mic"')

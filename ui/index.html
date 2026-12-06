@@ -2926,7 +2926,7 @@
               title="Session performance: what broke, when, and what you were doing">Health</button>
       <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which scenes show on the board (up to 4 a row). Dark/Normal/Crazy favorites are also what Auto Scene picks from">Favorites</button>
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
-              title="Inputs and Light Controls (mic lights, the silence line): the audio interface the rig listens to">Audio</button>
+              title="Inputs and Mic Light Config (mic lights, the silence threshold): the audio interface the rig listens to">Audio</button>
       <button class="map-btn" id="pointing-btn" onclick="openPointing()"
               title="Aim the Swivel RGB+Laser lights at real places: audience, stage, each singer, the disco ball">Pointing</button>
       <button class="map-btn" id="saving-btn" onclick="openRoomSheet('rooms')"
@@ -3180,7 +3180,7 @@
            slider, below the bottom of the iPad. Goes back to stacked on a narrow screen. -->
       <div class="mic-split">
       <div class="mic-split-left">
-      <h3>Light Controls</h3>
+      <h3>Mic Light Config</h3>
       <p class="device-filter-hint">Sing into a channel and watch which bar moves — that is the channel to tap. The amber line is where the rig calls the room silent; it sits on the Kick and Snare bars.</p>
       <div id="inputs-grid" class="inputs-grid"></div>
       <!-- Light Controls (2026-12-05): Mic Light and BPM Detect were one panel's worth of
@@ -3196,7 +3196,7 @@
            gates both feeds, so there is nothing to select before you can set it. -->
       <div class="silence-row">
         <div class="silence-head">
-          <span>Anything quieter than this is silence</span>
+          <span>Silence threshold</span>
           <span class="silence-now" id="silence-now">now 0</span>
           <b id="silence-thresh">5000</b>
         </div>
@@ -3283,7 +3283,7 @@
            the only thing that says which view you are in besides its heading. -->
       <div class="device-filter-actions page-actions">
         <button id="audio-tab-ch" class="audio-tab" onclick="setAudioTab('ch')">Inputs</button>
-        <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Light Controls</button>
+        <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light Config</button>
         <button class="device-filter-cancel" onclick="closeAudioPanel()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeAudioPanel)">Exit</button>
       </div>
@@ -9933,7 +9933,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   // applyBeatChannels), and with one view up at a time they are now literally true rather than
   // nearly true -- the hidden view costs nothing per poll.
   function setAudioTab(tab) {
-    if (tab !== 'ch') tab = 'mic';        // ('bpm' was folded into Light Controls 2026-12-05)
+    if (tab !== 'ch') tab = 'mic';        // ('bpm' was folded into Mic Light Config 2026-12-05)
     for (const t of ['mic', 'ch']) {
       document.getElementById('audio-sec-' + t).hidden = t !== tab;
       document.getElementById('audio-tab-' + t).classList.toggle('on', t === tab);
