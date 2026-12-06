@@ -2508,6 +2508,14 @@
        at the end of the script), centred whichever way has room left over. The iPad never gets
        .fit, so its layout is unchanged. */
     body.fit { justify-content: center; }
+    /* Any room the uniform scale leaves over is handed to the board itself (2026-12-06), so a
+       16:9 window or full screen is filled instead of letterboxed: fitBoard sets --xw (extra width
+       per scene column), --rw (extra width of the right column) and --xh (extra height per scene row),
+       all 0px when the window has the iPad's proportions. */
+    body.fit .scenes { grid-template-columns: repeat(4, calc(90px + var(--xw, 0px)));
+                       grid-template-rows: repeat(5, 18px calc(72px + var(--xh, 0px)));
+                       grid-auto-rows: calc(72px + var(--xh, 0px)); }
+    body.fit .right-col { width: calc(420px + var(--rw, 0px)); }
 
     /* Devices as a full window like Favorites and Health (2026-11-19): Done sits in the pinned
        bar instead of at the end of the list, which ran off the bottom of the iPad. The list no
@@ -12363,9 +12371,16 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     b.width = (window.innerWidth / z) + 'px'; b.height = (window.innerHeight / z) + 'px';
     b.transformOrigin = '0 0';
     b.transform = `scale(${z})`;
+    // Spend the leftover on the board: width goes 60/40 to the scene columns and the right column,
+    // height to the scene rows (the board is 838 x 580 board-pixels at z = 1).
+    const ew = Math.max(0, window.innerWidth / z - BOARD_W), eh = Math.max(0, window.innerHeight / z - BOARD_H);
+    b.setProperty('--xw', (ew * 0.6 / 4) + 'px');
+    b.setProperty('--rw', (ew * 0.4) + 'px');
+    const ehUsed = Math.min(eh, 5 * 50);          // (rows never get taller than ~120 board-px: a tall, thin window centres the board instead)
+    b.setProperty('--xh', (ehUsed / 5) + 'px');
     // A tall, thin window has height to spare: move the whole board down to the middle rather
     // than centring each column on its own, which would put them out of line.
-    b.paddingTop = (12 + Math.max(0, (window.innerHeight / z - BOARD_H) / 2)) + 'px';
+    b.paddingTop = (12 + (eh - ehUsed) / 2) + 'px';
   }
   window.addEventListener('resize', fitBoard);
   fitBoard();
