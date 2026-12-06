@@ -6299,7 +6299,20 @@ var qrcode = function() {
         (p.noDrift ? ' no-drift' : '');
       el.style.background = `rgb(${p.r},${p.g},${p.b})`;
       if (p.isWhite) el.id = 'swatch-white';
-      el.onclick = () => { _pickedSinceRelease = true; selectColor(i, p.r, p.g, p.b, !!p.isWhite); };
+      const pick = () => { _pickedSinceRelease = true; selectColor(i, p.r, p.g, p.b, !!p.isWhite); };
+      // A tap waits COLOR_APPLY_DELAY_MS (so a scene tapped right after opens in the new colour);
+      // HOLDING the swatch applies it at once, with its roll-out (2026-12-06, team board item 11).
+      let holdTimer = null, heldFired = false;
+      el.addEventListener('pointerdown', () => {
+        heldFired = false;
+        clearTimeout(holdTimer);
+        holdTimer = setTimeout(() => { heldFired = true; pick(); flushPendingColor(); }, SWATCH_HOLD_MS);
+      });
+      const endHold = () => clearTimeout(holdTimer);
+      el.addEventListener('pointerup', endHold);
+      el.addEventListener('pointerleave', endHold);
+      el.addEventListener('pointercancel', endHold);
+      el.onclick = () => { if (heldFired) { heldFired = false; return; } pick(); };
       sw.appendChild(el);
     });
   }
@@ -6369,6 +6382,7 @@ var qrcode = function() {
   // selectedSwatch !== _appliedSwatch. A tap on the scene already playing just sends it now
   // (flushPendingColor): same bloom, sooner.
   const COLOR_APPLY_DELAY_MS = 1000;
+  const SWATCH_HOLD_MS = 150;     // a press this long is a hold: the colour goes out now
   let _pendingColorTimer = null;
   let _pendingColorIdx = null;
   let _pendingColorSend = null;
