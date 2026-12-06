@@ -1299,7 +1299,7 @@ class _AudioCaptureWorker:
         if is_aux_card(self.ui24_cfg.get("device")):
             return None                 # USB Aux is the pick: the dongles, not the mixer
         self._ui24_next_try = now + AUDIO_UI24_RETRY_S
-        if not self.ui24_cfg.get("enabled"):
+        if not (self.ui24_cfg or {}).get("enabled", True):    # ui24_audio.desk_on; the module is imported just below
             return None
         try:
             import ui24_audio
@@ -1431,7 +1431,7 @@ class _AudioCaptureWorker:
         """
         if not isinstance(device, str):
             return False        # already on the desk; nothing outranks it
-        if not self.ui24_cfg.get("enabled") or is_aux_card(self.ui24_cfg.get("device")):
+        if not ui24_audio.desk_on(self.ui24_cfg) or is_aux_card(self.ui24_cfg.get("device")):
             return False
         if not self._usb_desk_present():
             return False

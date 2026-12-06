@@ -390,6 +390,18 @@ class _EngineMappingRemapMixin:
                 wifi = {i: ip for i, ip in enumerate(lm)
                         if (ip is not None and ip not in sw._AIR_IPS and not is_dmx(ip))
                         or (ip is None and want_ids.get(i))}
+                if not wifi:
+                    # A fresh rig (no wifi light ever mapped, e.g. a new Mac): take in what answers,
+                    # so the lights work without opening Map first (the owner, 2026-12-06).
+                    passes += 1
+                    stop = threading.Event()
+                    threading.Timer(BOOT_SEARCH_MAX_S, stop.set).start()
+                    found = discover_govee_until(stop, hint_ips=[], quiet_s=BOOT_SEARCH_QUIET_S,
+                                                 max_s=BOOT_SEARCH_MAX_S)
+                    stop.set()
+                    if not self._adopt_new_lights(found or []):
+                        time.sleep(BOOT_SEARCH_GAP_S)
+                    continue
                 missing = [i for i, ip in wifi.items()
                            if ip is None or ip not in self._light_heard_t]
                 if not missing:
@@ -702,7 +714,7 @@ class _EngineMappingRemapMixin:
             # (bulb-send-rate-does-not-stress-the-bulbs), and the airtime a bridged bulb uses is
             # the venue's, not our AP's. Local lan_off and every off_network stay quiet.
             if self.real is not None:
-                _bp = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+                _bp = _bridge_prefixes()
                 self.real.quiet_ips = frozenset(
                     f["ip"] for f in faults
                     if f["ip"] and (f["state"] == "off_network"
@@ -733,8 +745,7 @@ class _EngineMappingRemapMixin:
                 # Refreshed BEFORE the simulated bail-out: signal_levels() reads it on every
                 # /state rebuild to label each light's network, and a None here sends that call
                 # back to load_settings() instead.
-                self._cached_bridge_prefixes = [
-                    p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+                self._cached_bridge_prefixes = _bridge_prefixes()
                 if self._simulated:
                     continue
                 try:          # a telemetry fault must not stop the signal sampling below
@@ -863,7 +874,7 @@ class _EngineMappingRemapMixin:
         offline = self.offline_indices
         bridge_prefixes = self._cached_bridge_prefixes
         if bridge_prefixes is None:
-            bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+            bridge_prefixes = _bridge_prefixes()
         # Resolve IP→MAC via leases AND ARP: a bulb associated to the AP with a healthy
         # signal but holding no current DHCP lease must still show its level (was a
         # blind spot — lease-only keying hid half the rig from the signal display).
@@ -896,6 +907,43 @@ class _EngineMappingRemapMixin:
                       else "fair" if snr < self.SIGNAL_FAIR_DB else "good")
             out.append({"snr": snr, "status": status, "net": net})
         return out
+
+    def _adopt_new_lights(self, found):
+        """Put the wifi lights in `found` on the stage, after what is mapped, but ONLY on a rig with no wifi light mapped
+        yet (a fresh install; the owner 2026-12-06: "add them by themselves"). A rig someone has mapped is never changed:
+        a light new to it waits for Map, as before. Nothing happens while Map, Remap, a simulation or the air test owns
+        the map. Returns how many lights were added."""
+        if (self._mapping_active or self._mapping_scanning or self._remap_active or self._simulated
+                or self._sim_devices or getattr(self, "_air", None) is not None):
+            return 0
+        with _move_lights_lock:
+            lm = list(self.light_map)
+            if any(ip and ip not in sw._AIR_IPS and not is_dmx(ip) for ip in lm):
+                return 0
+            new = []
+            for ip in found:
+                if ip and not is_dmx(ip) and ip not in lm and ip not in new:
+                    new.append(ip)
+            if not new:
+                return 0
+            new_map = lm + new
+            self.light_map = new_map
+            self.real = GoveeDriver(new_map)
+            self.virtual.resize(len(new_map))
+            self.offline_indices = set()
+            self.requires_remap = False
+            self._resolve_seg_counts()
+            self._build_slots()
+        ids = dict(load_settings().get('device_id_map', {}) or {})
+        for i, ip in enumerate(new_map):
+            if ip in new and _last_scan_ids.get(ip):
+                ids[str(i)] = _last_scan_ids[ip]
+        save_settings(new_map)
+        save_settings_keys(device_id_map=ids)
+        _diag_record("AUTO-ADD", "fresh rig: %d light(s) found and put on the stage: %s" % (len(new), ", ".join(new)))
+        _tm_event("AUTO-ADD", "found %d light%s and put %s on the stage. Open Map to place them."
+                  % (len(new), "" if len(new) == 1 else "s", "it" if len(new) == 1 else "them"), sev=1, gap=0)
+        return len(new)
 
     def _finish_mapping(self):
         grid_size = self._mapping_grid_size if self._mapping_grid_size > 0 else len(self._mapping_ips)

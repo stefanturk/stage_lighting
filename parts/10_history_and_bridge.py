@@ -399,13 +399,18 @@ def _iface_broadcasts():
         results.append(('', '255.255.255.255'))
     return results
 
-def _lan_iface():
-    """Return (src_ip, broadcast_ip, prefix) for the travel router LAN interface
-    (br-lan on the GL.iNet router), or None when it can't be found (e.g. running
-    off-router in dev). Used to scope discovery to the LAN so we never broadcast
-    to, grab, or spray bulbs on the WAN/house side. `prefix` is e.g. "192.168.8.".
-    Honors settings.lan_iface (default "br-lan")."""
-    name = load_settings().get('lan_iface', 'br-lan')
+def _bridge_prefixes():
+    """settings.bridge_prefixes, the subnets reached across the router's bridge (see discover_govee).
+
+    With no setting, the Pi/router keep the house wifi's 192.168.68. as always. A Mac gets none
+    (2026-12-06): it sits on the lights' own wifi, nothing on its side relays a bridged light's
+    reply to it, and a default sweep there only sprays 1024 probes at whatever house it is in."""
+    default = [] if sys.platform == "darwin" else ["192.168.68."]
+    return [p for p in load_settings().get('bridge_prefixes', default) if p]
+
+
+def _iface_addr(name):
+    """(src_ip, broadcast_ip, prefix) of interface `name`, or None. Linux `ip`, then macOS `ifconfig`."""
     try:
         out = subprocess.check_output(['ip', 'addr', 'show', name],
                                       universal_newlines=True, stderr=subprocess.DEVNULL)
@@ -415,15 +420,6 @@ def _lan_iface():
             return src, brd, src.rsplit('.', 1)[0] + '.'
     except Exception:
         pass
-    # macOS fallback, the same one _iface_broadcasts already carries. Without it, running
-    # off-router leaves `lan` None, and allowed_prefixes then collapses to bridge_prefixes
-    # alone — so discovery REJECTS every responder on the actual stage LAN and the rig comes
-    # up empty. Measured 2026-09-10 driving the rig from a Mac. The tempting workaround is to
-    # add the LAN's own prefix to bridge_prefixes, and it is a trap: bridge_prefixes also picks
-    # the tighter STRIP_WATCH_MISSES_BRIDGE threshold and (until 2026-09-16) drove a periodic
-    # razer-ON that made an H61D3 rope visibly blink — the whole rig flashed every 10s until it
-    # was fixed properly. Set settings.lan_iface (e.g. "en0") to point this at the right
-    # interface.
     try:
         out = subprocess.check_output(['ifconfig', name], universal_newlines=True,
                                       stderr=subprocess.DEVNULL)
@@ -434,6 +430,45 @@ def _lan_iface():
     except Exception:
         pass
     return None
+
+
+def _default_route_iface():
+    """The interface the default route leaves by ("en0", "wlan0"), or None."""
+    for cmd, pat in ((['ip', 'route', 'show', 'default'], r'\bdev (\S+)'),
+                     (['route', '-n', 'get', 'default'], r'interface:\s*(\S+)')):
+        try:
+            out = subprocess.check_output(cmd, universal_newlines=True,
+                                          stderr=subprocess.DEVNULL, timeout=3)
+        except Exception:
+            continue
+        m = re.search(pat, out)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _lan_iface():
+    """Return (src_ip, broadcast_ip, prefix) for the travel router LAN interface
+    (br-lan on the GL.iNet router), or None when it can't be found. Used to scope discovery
+    to the LAN so we never broadcast to, grab, or spray bulbs on the WAN/house side.
+    `prefix` is e.g. "192.168.8.". Honors settings.lan_iface (default "br-lan").
+
+    Without a LAN, allowed_prefixes collapses to bridge_prefixes alone, so discovery REJECTS
+    every responder on the actual stage LAN and the rig comes up empty (measured 2026-09-10 and
+    again 2026-12-06 on the Mac app: 4 lights in the ARP table, 0 found). The tempting
+    workaround is to add the LAN's own prefix to bridge_prefixes, and it is a trap:
+    bridge_prefixes also picks the tighter STRIP_WATCH_MISSES_BRIDGE threshold. So when no
+    lan_iface is set and there is no br-lan (a Mac, a fresh Pi), the interface the default
+    route leaves by is the LAN: the network this computer is actually on. Looked up per
+    call, so switching wifi is followed on the next scan."""
+    settings = load_settings()
+    name = settings.get('lan_iface', 'br-lan')
+    got = _iface_addr(name)
+    if got is None and 'lan_iface' not in settings:
+        route = _default_route_iface()
+        if route and route != name:
+            got = _iface_addr(route)
+    return got
 
 # The router's client-mode ("bridge") interface, by name. sta1 is what this GL.iNet actually
 # calls it — verified live 2026-09-16, `wireless.sta.ifname='sta1'` on radio1. The other two are
@@ -547,7 +582,7 @@ def _ensure_bridge_prefixes_detected():
     detected = _bridge_iface_prefixes() or _router_uplink_prefixes()
     if not detected:
         return
-    existing = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+    existing = _bridge_prefixes()
     new = [p for p in detected if p not in existing]
     if not new:
         return
@@ -622,7 +657,7 @@ def _device_net(ip, bridge_prefixes=None):
     settings.bridge_prefixes, otherwise 'local' (the rig's own AP). Same test the scanner and the
     strip watchdog already use — see discover_govee / _strip_watchdog_loop."""
     if bridge_prefixes is None:
-        bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+        bridge_prefixes = _bridge_prefixes()
     return "bridged" if any(ip.startswith(p) for p in bridge_prefixes) else "local"
 
 def _arp_ips():
@@ -1101,7 +1136,7 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
         lan_prefix = lan[2] if lan else None
         # Default covers the Venue B bridge subnet even if settings.json is missing/fresh
         # (e.g. after a router firmware reset wipes it) — settings.json can still override.
-        bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+        bridge_prefixes = _bridge_prefixes()
         # The set of subnet prefixes we'll broadcast to / accept responders from. Empty only
         # off-router with no bridge configured → no filter (dev: accept all).
         allowed_prefixes = ([lan_prefix] if lan_prefix else []) + bridge_prefixes
@@ -1362,7 +1397,7 @@ _move_lights_lock = threading.RLock()
 
 def _bridged_set(ips):
     """Which of `ips` sit under settings.bridge_prefixes (reached over the bridge)."""
-    prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+    prefixes = _bridge_prefixes()
     return {ip for ip in ips if ip and any(ip.startswith(p) for p in prefixes)}
 
 

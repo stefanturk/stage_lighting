@@ -1015,7 +1015,7 @@ class _EngineStripsFieldMixin:
         shows the router's MAC, so it could never flip. Returns the ips warned about this call,
         for a test; the I/O is the caller's."""
         now = time.monotonic() if now is None else now
-        bp = self._cached_bridge_prefixes or ["192.168.68."]
+        bp = self._cached_bridge_prefixes if self._cached_bridge_prefixes is not None else _bridge_prefixes()
         warned = []
         for i, ip in enumerate(list(self.light_map)):
             if ip is None or ip in sw._AIR_IPS or any(ip.startswith(p) for p in bp):
@@ -1051,7 +1051,7 @@ class _EngineStripsFieldMixin:
         not again for BRIDGE_WEAK_GAP_S."""
         now = time.monotonic() if now is None else now
         b = bridge_verdict(router, rtts, sent)
-        bp = self._cached_bridge_prefixes or ["192.168.68."]
+        bp = self._cached_bridge_prefixes if self._cached_bridge_prefixes is not None else _bridge_prefixes()
         idx = [i for i, ip in enumerate(self.light_map)
                if ip is not None and any(ip.startswith(p) for p in bp)]
         b["lights_total"] = len(idx)
@@ -1574,7 +1574,7 @@ class _EngineStripsFieldMixin:
             _loop_cpu("stripwatch")
             self._strip_watch_stop.wait(self.STRIP_WATCH_S)
             try:
-                bridge_prefixes = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+                bridge_prefixes = _bridge_prefixes()
                 # Refresh _strip_flush_loop's bridge-ip cache here (this loop already pays the
                 # load_settings() disk read every STRIP_WATCH_S) so the 40Hz flush loop never
                 # touches disk to pick a strip's keepalive. Covers every mapped strip, not just

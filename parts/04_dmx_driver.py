@@ -125,7 +125,7 @@ class DmxOutput:
     22 ... -- numbers you can set on a fixture's menu without working anything out. The unused
     channels in between cost nothing (8 pars still reach only channel 86 of 512).
 
-    Backends: "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs),
+    Backends: "auto" (the default: "serial" when a USB cable is plugged in, else "ola"), "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs),
     "serial" (a dumb FTDI USB-DMX cable such as the DSD TECH SH-RS09B, driven directly with
     pyserial: no OLA, works on the Mac and the Pi) and "null" (keeps frames in memory: the
     simulator and tests). A failing backend logs once and keeps retrying quietly; the rest of the
@@ -153,7 +153,7 @@ class DmxOutput:
     SEND_HZ = 40.0
     PAR_MAX = 19                    # Fixed pars that fit (A010-A190), layout 4
     KEEPALIVE_S = 1.0
-    DEFAULTS = {"backend": "ola", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
+    DEFAULTS = {"backend": "auto", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "start": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
                 "smooth_s": 0.1, "gamma": 2.2, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
@@ -295,7 +295,12 @@ class DmxOutput:
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
         c.update(cfg or {})
-        self.backend = str(c["backend"])
+        # "auto" (the default since 2026-12-06): the USB cable when one is plugged in, else OLA. A Mac has no OLA, and
+        # with "ola" as the default a fresh Mac never drove the cable sitting right there. Re-decided while nothing is
+        # connected (see _send), so a cable plugged in late is picked up.
+        self._backend_cfg = str(c["backend"])
+        self.port = str(c["port"])
+        self.backend = self._resolve_backend()
         self.universe = int(c["universe"])
         self.count = max(0, int(c["count"]))
         self.footprint = max(1, int(c["footprint"]))
@@ -303,7 +308,6 @@ class DmxOutput:
         self.start = max(1, int(c["start"]))
         self.rgb = [int(x) for x in c["rgb"]][:3]
         self.fixed = {int(k): max(0, min(255, int(v))) for k, v in (c["fixed"] or {}).items()}
-        self.port = str(c["port"])
         self.smooth_s = max(0.0, float(c["smooth_s"]))
         # Brightness curve for every colour channel (pars and heads). A par or head is linear --
         # half the number is half the power, which the eye sees as nearly full -- while a Govee
@@ -990,6 +994,17 @@ class DmxOutput:
         moving = False
         hist = deque()              # (t, buf snapshot), oldest first
         delayed = played = bytes(512)
+        try:
+            self._loop_body(dt, last, moving, hist, delayed, played)
+        finally:
+            if self._serial is not None:      # stopped: let the cable go (stop() may have raced a reopen)
+                try:
+                    self._serial.close()
+                except Exception:
+                    pass
+                self._serial = None
+
+    def _loop_body(self, dt, last, moving, hist, delayed, played):
         while not self._stop.is_set():
             _loop_cpu("dmx")
             now = time.monotonic()
@@ -1045,6 +1060,13 @@ class DmxOutput:
             f[st - 1 + self.SCORP_CH["colour"] - 1] = 0
         return bytes(f)
 
+    def _resolve_backend(self):
+        if self._backend_cfg != "auto":
+            return self._backend_cfg
+        if self.port != "auto" or glob.glob("/dev/cu.usbserial-*") or glob.glob("/dev/ttyUSB*"):
+            return "serial"
+        return "ola"
+
     def _serial_port(self):
         if self.port != "auto":
             return self.port
@@ -1055,9 +1077,14 @@ class DmxOutput:
 
     def _send_serial(self, frame):
         if self._serial is None:
+            if self._stop.is_set():
+                raise IOError("stopped")     # a replaced output never takes the cable back
             import serial
+            # exclusive: a second opener of the cable (another copy of the app, a leftover output) is refused instead
+            # of mixing its frames into ours.
             self._serial = serial.Serial(self._serial_port(), baudrate=250000, bytesize=8,
-                                         parity="N", stopbits=2, timeout=1, write_timeout=1)
+                                         parity="N", stopbits=2, timeout=1, write_timeout=1,
+                                         exclusive=True)
         s = self._serial
         # flush() is no proof the frame left: on the Mac it returns at once (measured 0.04ms for
         # a 22.6ms frame), so the next BREAK could land on the tail of the frame still going
@@ -1085,6 +1112,8 @@ class DmxOutput:
 
     def _send(self, frame):
         self.last_frame = frame
+        if self._backend_cfg == "auto" and self._serial is None and self._client is None:
+            self.backend = self._resolve_backend()
         if self.backend not in ("ola", "serial"):
             self.sent += 1
             return
@@ -1322,15 +1351,28 @@ def _migrate_dmx_layout():
     return bool(changed)
 
 
+# One DmxOutput per process, ever (2026-12-06). Without this lock two threads asking at once (the Mac app starts
+# everything together) each built one: the engine painted one, and the other kept sending its stale frame on the same
+# cable, so its frames went out between the real ones -- the pars flashed red and the lasers blipped every 1-10 s.
+# lsof showed the cable open twice in the one process, both handles writing.
+_DMX_LOCK = threading.RLock()
+
+
 def dmx_output():
     """The process's DmxOutput, built from settings on first use (count 0 = no fixtures)."""
-    if _DMX[0] is None:
-        _DMX[0] = DmxOutput(load_settings().get("dmx"))
-    return _DMX[0]
+    with _DMX_LOCK:
+        if _DMX[0] is None:
+            _DMX[0] = DmxOutput(load_settings().get("dmx"))
+        return _DMX[0]
 
 
 def dmx_configure(cfg):
     """Replace the DmxOutput (settings changed, or the simulator wants a null one)."""
+    with _DMX_LOCK:
+        return _dmx_configure_locked(cfg)
+
+
+def _dmx_configure_locked(cfg):
     old = _DMX[0]
     new = DmxOutput(cfg)
     if old is not None:

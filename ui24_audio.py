@@ -26,6 +26,7 @@ import os
 import array
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -613,6 +614,31 @@ class VideoTap(object):
 TAP = VideoTap()          # the one the capture child uses (desk reader thread and aux capture loop)
 
 
+# A Mac's own microphone in a concert (the owner 2026-12-06: "lower input a lot, maybe 20dB or more"): it gets none of the
+# desk's +20 dB, and while it is the input the Mac's input level is held at BUILTIN_MIC_INPUT_VOLUME (of 100) and put back
+# when it closes. Whether that level acts before the converter is Apple's business (not documented); it is the only knob.
+BUILTIN_MIC_GAIN_DB = 0.0
+BUILTIN_MIC_INPUT_VOLUME = 20
+_BUILTIN_MIC_HINTS = ("macbook", "imac", "built-in", "studio display", "mac mini", "mac studio")
+
+
+def is_builtin_mic(name):
+    n = (name or "").lower()
+    return "microphone" in n and any(h in n for h in _BUILTIN_MIC_HINTS)
+
+
+def _mac_input_volume(set_to=None, run=None):
+    """The Mac's input level (0-100) for the default input, read or set; None when it can't be (not a Mac)."""
+    run = run or subprocess.run
+    try:
+        if set_to is not None:
+            run(["osascript", "-e", "set volume input volume %d" % int(set_to)], capture_output=True, timeout=3)
+        r = run(["osascript", "-e", "input volume of (get volume settings)"], capture_output=True, text=True, timeout=3)
+        return int(r.stdout.strip())
+    except Exception:
+        return None
+
+
 class Ui24Source:
     """One input stream, fanned out to beat consumers and mic-light gates."""
 
@@ -630,6 +656,10 @@ class Ui24Source:
         # Bounded: a typo in settings.json must not be able to hand the detector a signal 60dB
         # hot (every block clipped, every gate open, every mic light stuck on).
         gain_db = max(-20.0, min(20.0, gain_db))
+        self.builtin_mic = is_builtin_mic(self.device)
+        if self.builtin_mic:
+            gain_db = BUILTIN_MIC_GAIN_DB
+        self._mic_volume_was = None
         self.input_gain_db = gain_db
         self.input_gain = 10.0 ** (gain_db / 20.0)
         # settings.json ui24.video_tap_channels: which desk channels are the show's sound for the video (1-based; [] = off)
@@ -714,6 +744,11 @@ class Ui24Source:
             # rescan here fixes it; a desk that really is away just fails again, as before.
             idx, info, self._stream = self._open_stream(sd, fresh=True)
         self._stream.start()
+        if self.builtin_mic and sys.platform == "darwin":
+            was = _mac_input_volume()
+            if was is not None and was > BUILTIN_MIC_INPUT_VOLUME:
+                self._mic_volume_was = was
+                _mac_input_volume(BUILTIN_MIC_INPUT_VOLUME)
         self._thread = threading.Thread(target=self._run, name="ui24", daemon=True)
         self._thread.start()
         return self
@@ -773,6 +808,9 @@ class Ui24Source:
                 return
             self._closed = True
         self._stop.set()
+        if self._mic_volume_was is not None:      # the Mac's mic level back to what it was
+            _mac_input_volume(self._mic_volume_was)
+            self._mic_volume_was = None
         if self._thread is not None:
             self._thread.join(timeout=2.0)
         for c in (self.kick, self.snare):
@@ -1067,6 +1105,12 @@ def _find_device(sd, name_hint, fresh=False):
     return idx, sd.query_devices(idx)
 
 
+def desk_on(cfg):
+    """Is the desk input (settings ui24) on? On unless settings say "enabled": false (2026-12-06): a fresh install has
+    no ui24 block at all, and it used to stay deaf with the Ui24 plugged in until someone typed the key in by hand."""
+    return bool((cfg or {}).get("enabled", True))
+
+
 def open_source(cfg):
     """Open a Ui24Source, or return (None, reason) when it cannot be used.
 
@@ -1074,8 +1118,9 @@ def open_source(cfg):
     leave the rig running exactly as it would with no dongle attached -- the capture loops
     already poll forever for a device that is not there, which is the correct behaviour here too.
     """
-    if not cfg or not cfg.get("enabled"):
+    if not desk_on(cfg):
         return None, "not enabled"
+    cfg = cfg or {}
     src = None
     try:
         src = Ui24Source(cfg)

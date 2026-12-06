@@ -17,8 +17,9 @@ _SOUND_CARDS_CACHE = [0.0, None]
 _SOUND_CARDS_CACHE_S = 5.0
 
 _MAC_LISTER = ("import json, sounddevice as sd\n"
-               "print(json.dumps([{'name': d['name'], 'max_input_channels': d['max_input_channels']} "
-               "for d in sd.query_devices()]))\n")
+               "dflt = sd.default.device[0]\n"
+               "print(json.dumps([{'name': d['name'], 'max_input_channels': d['max_input_channels'], 'default': i == dflt} "
+               "for i, d in enumerate(sd.query_devices())]))\n")
 
 
 def aux_entry(dongles):
@@ -52,14 +53,55 @@ def parse_asound_cards(cards_text, read_stream):
     return out
 
 
-def parse_mac_cards(text):
-    """The Mac helper's JSON -> [{"name", "channels"}] for every input device, or None when it is not that."""
+# Inputs that are other apps' virtual devices, not sound coming into the Mac: Zoom's and Teams' meeting audio, loopback
+# drivers, streaming tools (2026-12-06: "ZoomAudioDevice" showed up as a card and would have been a fallback input).
+_VIRTUAL_INPUTS = ("zoomaudiodevice", "microsoft teams", "blackhole", "soundflower", "loopback audio", "instagram",
+                   "obs virtual", "krisp", "descript", "camtasia")
+
+
+def is_virtual_input(name):
+    n = (name or "").lower()
+    return any(v in n for v in _VIRTUAL_INPUTS)
+
+
+def parse_mac_cards(text, kinds=None):
+    """The Mac helper's JSON -> [{"name", "channels"[, "default"][, "kind"]}] for every input device, or None when it is not
+    that. `kinds` is name -> how it is connected ("usb", "builtin", "bluetooth", "virtual", ...; see _mac_kinds). Virtual
+    inputs (another app's device, by kind or by name) are left out."""
+    kinds = kinds or {}
     try:
-        devs = json.loads(text)
-        return [{"name": str(d["name"]), "channels": int(d["max_input_channels"])}
-                for d in devs if int(d.get("max_input_channels", 0)) > 0]
+        out = []
+        for d in json.loads(text):
+            name = str(d["name"])
+            if int(d.get("max_input_channels", 0)) <= 0 or kinds.get(name) == "virtual" or is_virtual_input(name):
+                continue
+            c = {"name": name, "channels": int(d["max_input_channels"])}
+            if d.get("default"):
+                c["default"] = True
+            if kinds.get(name):
+                c["kind"] = kinds[name]
+            out.append(c)
+        return out
     except Exception:
         return None
+
+
+def parse_mac_kinds(text):
+    """system_profiler SPAudioDataType -json -> {device name: "usb" | "builtin" | "bluetooth" | "virtual" | ...}."""
+    try:
+        items = json.loads(text)["SPAudioDataType"][0]["_items"]
+        return {str(x["_name"]): str(x.get("coreaudio_device_transport", "")).replace("coreaudio_device_type_", "")
+                for x in items if x.get("_name")}
+    except Exception:
+        return {}
+
+
+def _mac_kinds():
+    try:
+        r = _sc_subprocess.run(["system_profiler", "SPAudioDataType", "-json"], capture_output=True, text=True, timeout=4.0)
+        return parse_mac_kinds(r.stdout) if r.returncode == 0 else {}
+    except Exception:
+        return {}
 
 
 def _list_sound_cards_now():
@@ -70,7 +112,7 @@ def _list_sound_cards_now():
         r = _sc_subprocess.run([sys.executable, "-c", _MAC_LISTER], capture_output=True, text=True, timeout=4.0)
     except Exception:
         return None
-    return parse_mac_cards(r.stdout) if r.returncode == 0 else None
+    return parse_mac_cards(r.stdout, _mac_kinds()) if r.returncode == 0 else None
 
 
 def list_sound_cards(fresh=False):
@@ -90,8 +132,10 @@ def _cards_ok():
     return audio_map is not None and hasattr(audio_map, "switch_card")
 
 
-def choose_card(listed, preferred, in_use):
-    """The card the lights should use: the preferred one if plugged in, else the desk if plugged in, else None (no change)."""
+def choose_card(listed, preferred, in_use, platform=None):
+    """The card the lights should use: the preferred one if plugged in, else the desk if plugged in, else on a Mac the next
+    best (the owner 2026-12-06: Desk > other USB > Computer output > Mic): another USB interface, then the built-in mic. A
+    Bluetooth headset's mic is never picked by itself (it would drop the headphones into call quality). Else None."""
     listed = listed or []
     if preferred:
         for c in listed:
@@ -100,6 +144,14 @@ def choose_card(listed, preferred, in_use):
     for c in listed:
         if audio_map.same_card("", c["name"]):
             return c
+    if (platform or sys.platform) == "darwin":
+        usb = [c for c in listed if c.get("kind") == "usb"]
+        if usb:
+            return usb[0]
+        # "Computer output" goes here once it exists (plan item 9).
+        builtin = [c for c in listed if c.get("kind") == "builtin"] or \
+                  [c for c in listed if not c.get("kind") and c.get("default")]
+        return builtin[0] if builtin else None
     return None
 
 
@@ -161,7 +213,7 @@ def audio_card_tick(engine):
     if not _cards_ok():
         return False
     try:
-        if not (load_settings().get("ui24") or {}).get("enabled"):
+        if not ui24_audio.desk_on(load_settings().get("ui24")):
             return False                              # the desk input is off in the lights: not ours to switch
         m, problems = audio_map.load(_am_path())
         if problems:
@@ -196,4 +248,4 @@ def audio_devices_get():
                   in_use=audio_map.same_card(m["in_use"], c["name"]),
                   guessed=c.get("channels", 0) > 2 and not known(c["name"])) for c in (listed or [])]
     return {"available": True, "listed": listed is not None, "cards": cards, "preferred": m["device"], "in_use": m["in_use"],
-            "enabled": bool((load_settings().get("ui24") or {}).get("enabled")), "problems": problems}
+            "enabled": ui24_audio.desk_on(load_settings().get("ui24")), "problems": problems}

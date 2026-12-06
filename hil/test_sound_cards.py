@@ -165,7 +165,7 @@ def watching():
     sl.SOUND_CARDS_LISTER = lambda: None
     check("cards that cannot be listed: no change", not sl.audio_card_tick(e))
     fresh_map(device="Scarlett 2i2 USB")
-    _fake_settings({"beat_channels": [9, 10]})
+    _fake_settings({"enabled": False, "beat_channels": [9, 10]})   # off only when said so (2026-12-06: no key = on)
     plugged(UI24, SCARLETT)
     check("the desk input switched off in the lights: hands off", not sl.audio_card_tick(e))
     with open(sl.AUDIO_MAP_PATH, "w") as f:
@@ -186,7 +186,7 @@ def at_start():
     got, changed = sl.audio_map_at_start({"enabled": True, "beat_channels": [9, 10], "video_tap_channels": [7, 8]})
     check("nothing picked: exactly as before", not changed and "device" not in got, "%s" % got)
     fresh_map(device="Scarlett 2i2 USB")
-    got, changed = sl.audio_map_at_start({"beat_channels": [9, 10], "video_tap_channels": [7, 8]})
+    got, changed = sl.audio_map_at_start({"enabled": False, "beat_channels": [9, 10], "video_tap_channels": [7, 8]})
     check("desk input off in the lights: no card switch", "device" not in got, "%s" % got)
 
 

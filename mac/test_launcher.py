@@ -83,6 +83,10 @@ class T(unittest.TestCase):
         open(os.path.join(d, "lan_access"), "w").close()
         self.assertTrue(launcher.lan_access(d))
 
+    def test_no_pi_ever_used_skips_the_start_page(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher.py")).read()
+        self.assertIn('not _shared().should_ask(data_dir())', src)
+
     def test_port_is_not_the_pis(self):
         self.assertNotEqual(launcher.PORT, 9000)
 

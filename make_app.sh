@@ -42,7 +42,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 RES="$APP/Contents/Resources"
 
-cp "$REPO/stage_lighting.py" "$REPO/strip_worker.py" "$REPO/ui24_audio.py" "$RES/"
+# audio_map.py: the sound-card picker and the labels shared with Video Streamer (without it the Mac app never picks a card).
+cp "$REPO/stage_lighting.py" "$REPO/strip_worker.py" "$REPO/ui24_audio.py" "$REPO/audio_map.py" "$RES/"
 cp -R "$REPO/parts" "$RES/parts"
 cp -R "$REPO/ui" "$RES/ui"
 cp "$REPO/mac/launcher.py" "$RES/launcher.py"
@@ -138,7 +139,8 @@ exit \$status
 LAUNCHER
 
 chmod +x "$APP/Contents/MacOS/Stage Lighting"
-codesign --force --deep --sign - "$APP" 2>/dev/null || true
+# The Steezy Studio certificate when there is one, so macOS asks for the mic once, not after every rebuild.
+if declare -F steezy_sign >/dev/null; then steezy_sign "$APP"; else codesign --force --deep --sign - "$APP" 2>/dev/null || true; fi
 
 # Swap the finished app in with no gap (a Dock pin that looks while it's half-built shows a ?),
 # then move any old copy's Dock pin across and remove it.

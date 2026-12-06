@@ -92,9 +92,16 @@ def main():
     check("the map is made from the lights' channels", os.path.exists(p) and m["roles"] == {"stream": [7, 8], "beat": [9, 10]}
           and not problems, "%s" % m["roles"])
     p = fresh_map_path()
-    got, changed = sl.audio_map_at_start({})
-    check("settings with no channels: the lights' code defaults stay", got == {} and not changed)
-    check("...and go in the map", am.load(p)[0]["roles"] == {"stream": [7, 8], "beat": [25, 26]})
+    lister, sl.SOUND_CARDS_LISTER = sl.SOUND_CARDS_LISTER, (lambda: [])     # nothing plugged in: no card switch
+    try:
+        got, changed = sl.audio_map_at_start({})
+    finally:
+        sl.SOUND_CARDS_LISTER = lister
+    # 2026-12-06: a blank install starts on the map's defaults (beat 9+10, the mix the Pi follows), not the lights' old
+    # code defaults 25-26 (Kick and Snare), and the lights get them on that same first start.
+    check("settings with no channels: the map's defaults go in the map", am.load(p)[0]["roles"] == {"stream": [7, 8], "beat": [9, 10]},
+          "%s" % am.load(p)[0]["roles"])
+    check("...and reach the lights on the first start", changed and got.get("beat_channels") == [9, 10], "%s" % got)
 
     print("first start, the lights' channels break the map's rules")
     p = fresh_map_path()

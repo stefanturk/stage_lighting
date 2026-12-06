@@ -141,7 +141,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # 'bridged' = the network the router joined as a client). The Devices panel shows
                 # it instead of an IP address — an SSID is something the operator recognises, a
                 # 10.x/192.168.x is not. Prefixes are loaded once for the whole response.
-                _bp = [p for p in load_settings().get('bridge_prefixes', ["192.168.68."]) if p]
+                _bp = _bridge_prefixes()
                 self._json({ip: {"sku": sku, "net": _device_net(ip, _bp)}
                             for ip, sku in _last_scan_devices.items()})
             elif self.path == "/audio_map":

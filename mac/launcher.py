@@ -14,7 +14,8 @@ read-only, and it turns off two Pi habits that don't belong on a laptop:
   - it doesn't pop a browser tab; the window is the page.
 
 It starts REAL (finds Govee bulbs, drives a wired DMX box) unless started on purpose with
---sim, exactly like the Pi. Two senders fight, so the window opens on the shared Steezy start
+--sim, exactly like the Pi. With no Pi ever used from this app it goes straight in (hold Option
+while opening to choose). Once a Pi has been used, two senders could fight, so the window opens on the shared Steezy start
 page (pi_or_mac.py, the same one Video Streamer uses): it looks for a Pi running the lights
 (the address used last, then host.local:9000 and host.local) and offers "Use the Pi" (its page,
 nothing runs here) or "Run on this Mac"; with no Pi found you can type your own Pi's address.
@@ -203,7 +204,9 @@ def main(argv: list) -> int:
     try:
         import webview                     # imported late so the helpers above work without it
         size = dict(width=1280, height=860, min_size=(800, 560))
-        if "--sim" in argv:                # simulated devices can't fight the Pi: straight in
+        # Straight in with simulated devices (they can't fight a Pi), or when no Pi has ever been used from this app and
+        # Option isn't held (pi_or_mac.should_ask): a Mac-only person never sees the Pi-or-Mac page.
+        if "--sim" in argv or not _shared().should_ask(data_dir()):
             ok, where = local()
             if not ok:
                 show_problem(where)

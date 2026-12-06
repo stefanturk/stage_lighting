@@ -61,13 +61,17 @@ def audio_map_at_start(ui24):
         with _audio_map_lock:
             path = _am_path()
             if not os.path.exists(path):
-                m, problems = audio_map.from_lights(ui24)
+                # Channels the lights' settings don't name come from the map's own defaults (beat 9+10, the mix the Pi follows),
+                # not the lights' old code defaults: a blank install used to start the map on 25-26, Kick and Snare (2026-12-06).
+                seed, d = dict(ui24 or {}), audio_map.defaults()["roles"]
+                seed.setdefault("beat_channels", list(d["beat"]))
+                seed.setdefault("video_tap_channels", list(d["stream"]))
+                m, problems = audio_map.from_lights(seed)
                 if problems:
                     _am_note("no audio map made: the lights' channels break its rules (%s)" % "; ".join(problems))
                     return ui24, False
                 try:
-                    audio_map.save(m, path, base_rev=0)
-                    return ui24, False
+                    audio_map.save(m, path, base_rev=0)   # then on below like any map: its channels and card reach the lights
                 except audio_map.Conflict:
                     pass                    # made by someone else a moment ago: read theirs below
             m, problems = audio_map.load(path)
@@ -75,7 +79,7 @@ def audio_map_at_start(ui24):
                 _am_note("audio map ignored, the lights keep their own channels: %s" % "; ".join(problems))
                 return ui24, False
             _am_note("")
-            if (ui24 or {}).get("enabled") and _cards_ok():
+            if ui24_audio.desk_on(ui24) and _cards_ok():
                 # Step 4: open the preferred card first time if it is plugged in (else the desk), with its own labels.
                 card = choose_card(list_sound_cards(), m["device"], m["in_use"])
                 if card is not None and not (audio_map.same_card(card["name"], m["in_use"])
