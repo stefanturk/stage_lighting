@@ -28,6 +28,7 @@ class _Eng:
     _full_warm_white = sl.SceneEngine._full_warm_white
     _pointing_white = sl.SceneEngine._pointing_white
     _disco_light_override = sl.SceneEngine._disco_light_override
+    disco_ball_rgb = lambda self: None      # (the cycling colour is only in the Disco Ball scene; see test_disco_ball_cycle.py)
     def _warm_white(self): return (200, 180, 120)
     def __init__(self):
         self.light_map = ["a0", "a1", "a2", "a3"]

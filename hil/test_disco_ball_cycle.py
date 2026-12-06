@@ -55,6 +55,34 @@ try:
     skew[0] += ENG.DISCO_BALL_CYCLE_S
     check("and comes back round after one cycle", ENG.disco_ball_rgb() in (start, ) + tuple(seen))
 
+    print("white and speed (2026-12-06)")
+    ENG._live_color_is_white = True
+    check("the white swatch picked: no cycling colour, bright white", ENG.disco_ball_rgb() is None)
+    r, g, b_, on = ENG._disco_light_override(len(ENG.light_map) - 1, 5, 5, 5, False)
+    check("...and a Disco Ball light shows the warm white", (r, g, b_) == ENG._full_warm_white() and on)
+    ENG._live_color_is_white = False
+
+    def turns_in(speed, secs=24.0):
+        """How many full hue turns the colour makes over `secs` seconds at a speed setting."""
+        ENG.scene_speeds["discoball"] = speed
+        ENG.disco_ball_rgb()
+        last_h, turned = None, 0.0
+        n = int(secs / 0.25)
+        for _ in range(n):
+            skew[0] += 0.25
+            rgb = ENG.disco_ball_rgb()
+            h = sl.colorsys.rgb_to_hsv(*(c / 255.0 for c in rgb))[0]
+            if last_h is not None:
+                d = (h - last_h) % 1.0
+                turned += d if d < 0.5 else 0.0
+            last_h = h
+        return turned
+    t_slow, t_med, t_ultra = turns_in(0), turns_in(1), turns_in(3)
+    check("Slow turns about half a turn in 24 s", 0.4 < t_slow < 0.6, round(t_slow, 2))
+    check("Med turns about one turn in 24 s", 0.9 < t_med < 1.1, round(t_med, 2))
+    check("Ultra turns about four turns in 24 s", 3.6 < t_ultra < 4.4, round(t_ultra, 2))
+    ENG.scene_speeds["discoball"] = 1
+
     print("the Disco Ball lights")
     skew[0] += 8.0
     want = ENG.disco_ball_rgb()

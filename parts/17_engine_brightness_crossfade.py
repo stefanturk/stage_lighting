@@ -200,16 +200,29 @@ class _EngineBrightnessCrossfadeMixin:
     # all the ball lights the same color at once"): one hue for every Disco Ball light and every
     # swivel, a full turn every DISCO_BALL_CYCLE_S, in DISCO_BALL_STEPS steps so a repaint is only
     # sent when the colour really changed. Guesses to tune by eye.
-    DISCO_BALL_CYCLE_S = 24.0
+    # 2026-12-06 (team board item 12): the scene's speed buttons set the cycle (seconds per full turn,
+    # Slow..Ultra; Med is the old 24 s guess) and a white colour pick gives plain bright white.
+    DISCO_BALL_CYCLE_S_BY_SPEED = [48.0, 24.0, 12.0, 6.0]
+    DISCO_BALL_CYCLE_S = 24.0                 # (the Med value, kept for older callers)
     DISCO_BALL_STEPS = 96
 
     def disco_ball_rgb(self):
-        """(r, g, b) every Disco Ball light and swivel shows now, or None outside the Disco Ball
-        scene (the DISCO switch over another scene stays warm white)."""
-        if self.current != "discoball":
+        """(r, g, b) every Disco Ball light and swivel shows now, or None when they should just be
+        bright white: outside the Disco Ball scene (the DISCO switch over another scene stays warm
+        white) and while the white swatch is the picked colour. The hue advances with the scene's
+        speed setting without jumping when the speed changes (a running phase, not the clock)."""
+        if self.current != "discoball" or self._live_color_is_white:
+            self._disco_ball_t = None
             return None
+        now = time.monotonic()
+        last = getattr(self, "_disco_ball_t", None)
+        speed = max(0, min(3, int(self.scene_speeds.get("discoball", 1))))
+        if last is not None:
+            self._disco_ball_phase = (getattr(self, "_disco_ball_phase", 0.0)
+                                      + min(1.0, now - last) / self.DISCO_BALL_CYCLE_S_BY_SPEED[speed]) % 1.0
+        self._disco_ball_t = now
         n = self.DISCO_BALL_STEPS
-        k = int(time.monotonic() / self.DISCO_BALL_CYCLE_S * n) % n
+        k = int(getattr(self, "_disco_ball_phase", 0.0) * n) % n
         return self._hue_rgb(k / float(n))
 
     def _spot_light_addrs(self):
