@@ -53,7 +53,7 @@ def main():
     m = am.defaults(); m["rev"] = 5; m["names"]["31"] = "Ipod L"
     srv = {"map": m, "posts": []}
     devices = {"available": True, "listed": True, "preferred": "", "in_use": "", "enabled": True, "problems": [],
-               "cards": [{"name": "mixer Ui24", "channels": 32, "preferred": False, "in_use": True},
+               "cards": [{"name": "Ui24", "channels": 32, "preferred": False, "in_use": True},
                          {"name": "Scarlett 2i2 USB", "channels": 2, "preferred": False, "in_use": False}]}
     html = open(page_path, encoding="utf-8").read()
 
@@ -122,7 +122,7 @@ def main():
               "%s %s" % (pg.evaluate("deskName(31)"), pg.evaluate("deskName(11)")))
         check("a channel the map leaves unnamed has no name (one list: the map's)", pg.evaluate("deskName(1)") == "")
         pg.evaluate("_useAudioMap(Object.assign({}, _audioMap, {in_use: 'Scarlett 2i2 USB', names: {}}))")
-        check("another card: no desk names", pg.evaluate("deskName(1)") == "")
+        check("another card: no mixer names", pg.evaluate("deskName(1)") == "")
         pg.evaluate("_useAudioMap(Object.assign({}, _audioMap, {in_use: '', channels: 32, names: {'9': 'Mon7', '10': 'Mon8'}})); beatChannels = [9, 10]")
         pg.evaluate("setAudioTab('mic')")
         check("back to Light Controls hides Inputs", pg.is_hidden("#audio-sec-ch") and not pg.is_hidden("#audio-sec-mic"))

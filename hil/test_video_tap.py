@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The video tap: desk channels 1+2 (or the aux dongle) handed to video_streamer over local UDP for the show's sound.
+"""The video tap: mixer channels 1+2 (or the aux dongle) handed to video_streamer over local UDP for the show's sound.
 
 It must never be able to slow the lights: nobody listening, a full socket or a bad config all just drop the audio.
 
@@ -68,7 +68,7 @@ def main():
     off.send_desk(np, block)
     check("no channels configured = off, quietly", off.sent == 0)
 
-    print("the capture child really sends: the desk reader and the aux loop both call the tap")
+    print("the capture child really sends: the mixer reader and the aux loop both call the tap")
     from _src import stage_source
     src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ui24_audio.py")).read()
     check("desk reader thread sends each block", "TAP.send_desk(np, data)" in src.split("def _run(self):")[1].split("def _process")[0])

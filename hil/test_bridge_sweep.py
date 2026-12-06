@@ -57,7 +57,7 @@ def main():
           "startswith() matching depends on that dot elsewhere too")
 
     print("a wide uplink is capped")
-    # HomeNet hands the router a /22 — 1016 host addresses. _bridge_iface_prefixes turns that
+    # the home network hands the router a /22 — 1016 host addresses. _bridge_iface_prefixes turns that
     # into four prefixes, and without a ceiling every Map scan would sweep all of them.
     wide = ["192.168.68.", "192.168.69.", "192.168.70.", "192.168.71."]
     t4 = sl._bridge_sweep_targets(wide)
@@ -125,7 +125,7 @@ def main():
           "%d sweeps — the watchdog must stay cheap" % len(quiet["sweeps"]))
 
     print("on the Pi, the bridged subnet is read from the router")
-    # HomeNet itself is a /22 (router uplink 192.168.68.61/22, 2026-09-28), and so was
+    # the home network itself is a /22 (router uplink 192.168.68.61/22, 2026-09-28), and so was
     # Bryan's venue. On the Pi there is no uplink interface to read locally, so detection used
     # to return nothing and 69-71.x lights were never accepted.
     saved = (sl._bridge_iface_prefixes, sl._router_run, sl._on_router, sl.load_settings,

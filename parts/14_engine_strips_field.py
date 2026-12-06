@@ -1536,12 +1536,12 @@ class _EngineStripsFieldMixin:
         self-limiting.
 
         A strip whose ip falls under settings.bridge_prefixes uses STRIP_WATCH_MISSES_BRIDGE (1)
-        instead of STRIP_WATCH_MISSES (2) — see that constant's comment. 2026-08-28: the HomeNet
+        instead of STRIP_WATCH_MISSES (2) — see that constant's comment. 2026-08-28: the the home network
         strip sat frozen, mid-show, for the length of a whole contention episode on the router's
         wifi, while this exact probe kept answering the whole time (proven live via /diag: `lan=Y`
         never flipped) — so on its own this loop would never have called rearm() at all, since a
         probe that never registers a miss never crosses ANY threshold. The root cause there was
-        the router's AP and its HomeNet bridge uplink sharing one radio (now split), which this
+        the router's AP and its the home network bridge uplink sharing one radio (now split), which this
         loop can't detect or fix by itself — no Govee LAN command round-trips the exact channel
         colorwc/razer frames use, so a probe reply can never fully prove frames are landing. A
         tighter threshold for exactly the one population that crosses a second wifi hop is the
@@ -3095,7 +3095,7 @@ class _EngineStripsFieldMixin:
     # 10-20). Fix: reasserts run UNFORCED mid-ramp (dirty check + rate cap in charge, no-change
     # packets never sent), strip frames aren't reasserted at all mid-ramp (the 40 Hz flush loop
     # propagates the blend itself via frame()'s post-blend wire-byte dirty check), and only a
-    # ramp's final step / hard's edges force. Full narrative: SESSION_NOTES.md.
+    # ramp's final step / hard's edges force.
     PULSE_DECAY_FRACTION = 0.92   # of beat_seconds — margin avoids racing the next beat's peak
     PULSE_DECAY_MIN_S = 0.05
     # Hard bound on the LENGTH of a ramp list, nothing more — 400 steps at PULSE_STEP_MIN_S is

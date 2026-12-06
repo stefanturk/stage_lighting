@@ -158,7 +158,7 @@ def main():
             engine.grid_cols = max(0, int(settings.get("grid_cols", 0)))
         # Restore each strip's persisted traveling-light direction (keyed by stage index).
         # Which lights belong to which singer. Lives under the same ui24 key as the channel
-        # numbers it refers to, so a re-patch at the desk moves both together.
+        # numbers it refers to, so a re-patch at the mixer moves both together.
         _ui24 = settings.get("ui24", {}) or {}
         # The shared audio map (parts/21c_audio_map.py): made from these settings the first time; after that its stream and
         # kick/snare channels win (it may have been edited in the video app). Saved here, before the capture child reads them.
@@ -176,7 +176,7 @@ def main():
                 print("[audio_map] could not save the map's channels into settings.json: %s" % _e)
         engine.mic_light_enabled = bool(_ui24.get("mic_light_enabled", True))
         engine.set_mic_lights(_migrate_mic_lights(_ui24))
-        # Held on the engine rather than re-read per /state: the desk channels carrying the beat
+        # Held on the engine rather than re-read per /state: the mixer channels carrying the beat
         # are config, not state, and /state is rebuilt 10x a second.
         engine._beat_channels = [int(c) for c in _ui24.get("beat_channels", [25, 26])]
         if isinstance(settings.get("strip_dir"), dict):
@@ -320,9 +320,9 @@ def main():
         # Before the discovery/adopt machinery below, so it never races the sim map.
         try:
             engine.sim_devices(args.sim, args.sim_wire)
-            # A simulated rig has no desk, so give it a fake one. Without this every mic-light
+            # A simulated rig has no mixer, so give it a fake one. Without this every mic-light
             # meter, threshold and gate is dead in --sim and none of the feature is testable
-            # away from the Funk Venue A.
+            # away from the Boom Boom Room.
             engine.audio_tempo.sim_desk_enable()
         except (ValueError, TypeError) as e:
             print(f"[Sim] bad --sim spec {args.sim!r}: {e}")

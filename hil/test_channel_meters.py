@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every input gets a live meter, whether or not it is assigned to anything.
 
-Picking which desk channel carries the kick has been trial and error against a running show,
+Picking which mixer channel carries the kick has been trial and error against a running show,
 twice costing a whole debugging session to a channel that turned out to be silent all along.
 The fix is a peak per input published every block, so choosing a channel is "watch which bar
 moves". That only helps if three things hold, and each has its own silent failure mode:
@@ -10,7 +10,7 @@ moves". That only helps if three things hold, and each has its own silent failur
   - channel N lands at index N-1 (config counts from 1, the array from 0; an off-by-one here
     points every meter at its neighbour and looks entirely plausible)
   - the reader trims to the channel count the device reported (a fixed 32 would draw sixteen
-    dead bars under a 16-input desk and invite exactly the wrong conclusion)
+    dead bars under a 16-input mixer and invite exactly the wrong conclusion)
 
 No hardware needed.
 
@@ -89,14 +89,14 @@ def main():
     check("...and stops at the real channel count", len(out) == 30,
           "not the struct's fixed 32, which would draw 2 dead bars")
 
-    print("a desk bigger than the struct does not corrupt it")
-    # The struct is a fixed 32 doubles in BOTH processes; a 64-input desk must be truncated by
+    print("a mixer bigger than the struct does not corrupt it")
+    # The struct is a fixed 32 doubles in BOTH processes; a 64-input mixer must be truncated by
     # the writer, not allowed to run off the end of shared memory.
     _publish_levels([float(i) for i in range(64)])
-    check("a 64-input desk is truncated to 32", det_len(det) == 32, "%d" % det_len(det))
+    check("a 64-input mixer is truncated to 32", det_len(det) == 32, "%d" % det_len(det))
     check("...and the last kept channel is right", abs(det.channel_levels[31] - 31.0) < 0.001)
 
-    print("with no desk attached there is nothing to draw")
+    print("with no mixer attached there is nothing to draw")
     empty = sl.AudioTempoDetector.__new__(sl.AudioTempoDetector)
     empty.shared = sl._AudioShared()
     check("no source means an empty list, not 32 zero bars", empty.channel_levels == [])

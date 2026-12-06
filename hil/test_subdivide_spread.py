@@ -26,7 +26,7 @@ for the same fixture and why it is the hard case):
    backwards (step -3) wherever a row changed length, replaying part of the pattern mid-strip.
    It is now the slot's real position.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_subdivide_spread.py
 """

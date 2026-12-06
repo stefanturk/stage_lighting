@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ui24_audio: the capture buffer is big enough to ride out a late reader (2026-12-03: the mixer's ALSA buffer was 48 ms, so at a
+"""ui24_audio: the capture buffer is big enough to ride out a late reader (2026-12-03: the the mixer's ALSA buffer was 48 ms, so at a
 loaded Pi's load of 5 one late read overflowed it and PortAudio spent ~2.07 s restarting; video_streamer heard it as a 2 s hole in the
 show sound). The stream is asked for CAPTURE_LATENCY_S of buffer.
 
@@ -28,11 +28,11 @@ def main():
     import numpy as np
     src = u.Ui24Source.__new__(u.Ui24Source)
     src._np = np
-    src.device, src.beat_channels = "mixer", (1, 2)
+    src.device, src.beat_channels = "ui24", (1, 2)
     src.mic_slots = []
     sd = FakeSd()
     real = u._find_device
-    u._find_device = lambda sd_, dev, fresh=False: (3, {"name": "mixer Ui24", "max_input_channels": 32})
+    u._find_device = lambda sd_, dev, fresh=False: (3, {"name": "Ui24", "max_input_channels": 32})
     try:
         src._open_stream(sd, fresh=False)
     except Exception as e:                                         # only the stream open matters, not the rest of the setup

@@ -23,7 +23,7 @@ What this file pins:
   * the floor survives a restart, is clamped, and falls back to the constant when unset;
   * the UI posts it, and draws its line on the two channels it judges, on the meter's own scale.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_silence_threshold.py
 """

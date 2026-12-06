@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A desk unplug must not crash the capture child, and a relaunched child must not steal strip
+"""A mixer unplug must not crash the capture child, and a relaunched child must not steal strip
 replies.
 
 Both seen live on the Pi, 2026-09-23, one causing the other:
@@ -131,7 +131,7 @@ def test_relaunch_does_not_inherit_the_probe_socket():
 
 
 class _ClosingSrc(object):
-    """A Ui24Source whose beat feed has been closed (desk unplugged). close() is slow, like the
+    """A Ui24Source whose beat feed has been closed (mixer unplugged). close() is slow, like the
     real one (it joins the reader thread for up to 2s), so two unlocked callers overlap."""
 
     def __init__(self):

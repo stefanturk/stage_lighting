@@ -125,7 +125,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._file(ui_file, "text/html")
             elif self.path.split("?")[0] in ("/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
                 # Safari asks the host for these by name and ignores icons inlined in the page. Without
-                # them host.local showed whatever the router's own site had given Safari for that name.
+                # them that name showed whatever the router's own site had given Safari for that name.
                 body = _page_icon_png()
                 if body is None:
                     self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
@@ -591,11 +591,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # exactly like a broken feed from there.
                     "mic_held": sorted(engine._mic_held),
                     # Every input channel's live peak, assigned or not, so the config panels can
-                    # show which one is actually carrying signal. Empty list with no desk.
+                    # show which one is actually carrying signal. Empty list with no mixer.
                     "channel_levels": [int(v) for v in engine.audio_tempo.channel_levels],
-                    # Which input is live ("mixer" / "Aux" / "none") and, for Aux, how many
+                    # Which input is live ("Mixer" / "Aux" / "none") and, for Aux, how many
                     # of its two sides are plugged in. The Audio page says where Kick and Snare
-                    # are coming from when there is no desk to meter.
+                    # are coming from when there is no mixer to meter.
                     "audio_source": engine.audio_tempo.source_name,
                     "audio_inputs": engine.audio_tempo.source_inputs,
                     # The input in use by its own name and width (2026-12-02): both apps' pages key off these.
@@ -1524,9 +1524,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if _k in body:
                         _cfg[_k] = body[_k]
                 save_settings_keys(ui24=_cfg)
-                # Kick/snare channels DO reach the running capture child (it rebuilds the desk
+                # Kick/snare channels DO reach the running capture child (it rebuilds the mixer
                 # source in place), so picking one takes effect while you are still standing at
-                # the desk.
+                # the mixer.
                 _live = False
                 if "beat_channels" in body:
                     engine._beat_channels = [int(c) for c in _cfg.get("beat_channels", [])]
@@ -1597,7 +1597,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 except (ValueError, TypeError, KeyError, OSError) as e:
                     self._json({"error": str(e)})
             elif self.path == "/sim/mic":
-                # Drive one fake desk channel's level. Deliberately NOT auth-gated the way /sim
+                # Drive one fake mixer channel's level. Deliberately NOT auth-gated the way /sim
                 # is: /sim can replace the light map, this cannot do anything at all unless the
                 # rig is already simulated — sim_desk_set refuses outright otherwise, so there is
                 # no state on a real stage for it to reach.
@@ -1750,7 +1750,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path.startswith("/deploy"):
                 # Unauthenticated code push = root RCE for anyone who can reach this port
                 # (which, per the wan-zone firewall config, is anyone on whatever network
-                # this router is bridged into, not just travel router guests) — gated below.
+                # this router is bridged into, not just the rig's router guests) — gated below.
                 # Never called by the iPad UI, so gating it can't brick a live show.
                 if not _check_deploy_auth(self):
                     self.send_response(401); self.end_headers(); return

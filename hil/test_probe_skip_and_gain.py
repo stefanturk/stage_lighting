@@ -3,7 +3,7 @@
 
 Three live findings from the rig on 2026-09-20, all pinned here.
 
-1. The HomeNet rope re-armed (a visible blackout — the H61D3 re-inits on re-arm) roughly once
+1. The the home network rope re-armed (a visible blackout — the H61D3 re-inits on re-arm) roughly once
    a minute. Root cause: `discover_govee` returned `[]` both when nobody answered AND when it
    could not take `_discovery_lock` within 5s and never put a probe on the wire at all. The strip
    watchdog counted the second case as every armed strip having gone silent. Proof from the Pi's
@@ -22,7 +22,7 @@ Three live findings from the rig on 2026-09-20, all pinned here.
    AUDIO_MIC_GAIN has never once been applied since the move off the router. ALSA reports the
    dongles at +8.00dB where AUDIO_MIC_GAIN=8 asks for -9.00dB.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_probe_skip_and_gain.py
 """

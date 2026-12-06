@@ -22,7 +22,7 @@
      live: `/state` read `silence_active: true` on every sample while `/diag` was 200 consecutive
      `dim-enter fired` lines spanning four seconds.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_scene_freeze_and_undim.py
 """

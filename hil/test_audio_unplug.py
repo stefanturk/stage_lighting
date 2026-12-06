@@ -13,8 +13,8 @@ The cause is a gap between two pieces that each looked complete:
     `select(...)` -> `if not ready: continue` for ever, with nothing to read and no way out.
   * _AudioCaptureWorker._ui24_source() has a perfectly good rebuild-on-.error path, but the only
     callers are _find_device / _find_snare_device (reached only BETWEEN capture loops) and
-    _better_source_available, which returns False immediately once the desk is the device. While
-    the desk is live, nothing ever asks whether it is still alive.
+    _better_source_available, which returns False immediately once the mixer is the device. While
+    the mixer is live, nothing ever asks whether it is still alive.
 
 So the loop cannot end, and the only thing that could end it is never called. Everything the
 capture loop publishes -- level, silent_for, mic_env, channel_levels -- then holds its last value
@@ -28,9 +28,9 @@ What this file pins:
   * a loop still being fed is NOT given up on, so the stall break cannot fire on a quiet room;
   * with no device to open at all, the published picture goes quiet and stays honest instead of
     freezing -- silent_for grows, level/mic/channel readouts zero, no_signal is set;
-  * the desk's readouts are blanked when the desk is torn down, so a dead desk looks dead.
+  * the desk's readouts are blanked when the mixer is torn down, so a dead mixer looks dead.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_audio_unplug.py
 """
@@ -84,14 +84,14 @@ def _worker():
     w.heard_sound_ever = False
     w._ui24 = None
     w._ui24_error_since = None
-    w._ui24_next_try = time.monotonic() + 1e6    # never try to open a real desk from a test
+    w._ui24_next_try = time.monotonic() + 1e6    # never try to open a real mixer from a test
     w._desk_hint_warned = False
     return w
 
 
 def _silent_feed(name, chunks=4):
     """A real _Consumer, primed with a little audio and then abandoned -- exactly the state an
-    unplugged desk leaves behind: pipe open, reader thread alive, nothing ever written again."""
+    unplugged mixer leaves behind: pipe open, reader thread alive, nothing ever written again."""
     c = ui24_audio._Consumer(name)
     c._push(b"\x11\x00" * sl.AUDIO_CAPTURE_CHUNK * chunks)
     return c
@@ -124,7 +124,7 @@ def main():
 
     print("...but a feed that is still arriving is never given up on")
     # The dangerous false positive: a quiet ROOM still streams (zeros), and mistaking that for a
-    # dead device would tear the desk down in the middle of a song every few seconds.
+    # dead device would tear the mixer down in the middle of a song every few seconds.
     w = _worker()
     feed = ui24_audio._Consumer("kick")
     stop = threading.Event()
@@ -180,7 +180,7 @@ def main():
           w.shared.silent_for >= sl.AUDIO_DIM_QUIET_S,
           "%.1fs vs AUDIO_DIM_QUIET_S %.2fs" % (w.shared.silent_for, sl.AUDIO_DIM_QUIET_S))
 
-    print("a torn-down desk blanks the readouts only IT writes")
+    print("a torn-down mixer blanks the readouts only IT writes")
     w = _worker()
     w.shared.channel_count = 6
     for i in range(6):
@@ -189,12 +189,12 @@ def main():
         w.shared.mic_env[i] = 1.0
         w.shared.mic_live_raw[i] = 4444.0
     w._zero_desk_levels()
-    check("channel meters and mic gates are cleared when the desk goes",
+    check("channel meters and mic gates are cleared when the mixer goes",
           w.shared.channel_count == 0
           and not any(w.shared.channel_levels[i] for i in range(6))
           and not any(w.shared.mic_env[i] or w.shared.mic_live_raw[i] for i in range(8)))
     src = inspect.getsource(sl._AudioCaptureWorker._ui24_source_locked)
-    check("both desk teardown paths blank them — a rebuild and a closed feed alike",
+    check("both mixer teardown paths blank them — a rebuild and a closed feed alike",
           src.count("self._zero_desk_levels()") == 2,
           "found %d call sites" % src.count("self._zero_desk_levels()"))
 

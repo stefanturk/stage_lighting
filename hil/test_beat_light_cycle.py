@@ -12,7 +12,7 @@ Reported 2026-09-13, three symptoms with one root shape:
     make sure to only stop doing the pulse at the bottom of the pulse."
   * "Start the next kind of beat light after doing a complete cycle, so it doesnt glitch."
 
-Nothing here needs lights, a desk, or the router. It DOES run real ramp threads with real
+Nothing here needs lights, a mixer, or the router. It DOES run real ramp threads with real
 sleeps, so it takes a couple of seconds.
 
     python3 hil/test_beat_light_cycle.py

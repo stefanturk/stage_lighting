@@ -21,7 +21,7 @@ The map is the live rig's, read off the Pi's settings.json on 2026-09-20 (4 rows
 at light_map 2/16/17/18 = 45/12/42/42 segments). The slot table is built by the REAL _build_slots,
 not a captured literal, so a layout change shows up here too.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_ocean_continuity.py
 """

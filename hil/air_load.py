@@ -7,7 +7,7 @@ their normal traffic. This script is the catcher: it counts what arrives and rep
 back, so the Pi can put "how much the air lost" on the Health panel next to how the real lights
 are doing. It also prints one line every 5 seconds.
 
-Run it from a laptop joined to travel router wifi on the 2.4 GHz band (the lights' band):
+Run it from a laptop joined to the rig's wifi on the 2.4 GHz band (the lights' band):
 
     python3 hil/air_load.py --strips 20
     python3 hil/air_load.py --ramp 5,10,20,40          # step up every 2 minutes

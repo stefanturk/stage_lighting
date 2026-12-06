@@ -95,7 +95,7 @@ TM_SERIES_MAX = frozenset((
 _TM_AUDIO_EVENT_KINDS = {
     "AUDIO-DROP": 3, "AUDIO-LAG": 3, "AUDIO-LAG-SNARE": 2, "AUDIO-WARMUP": 2,
     "AUDIO-ERR": 3, "AUDIO-HEAL": 1, "AUDIO-SILENCE": 1, "AUDIO-LOCK": 1,
-    # The input itself: gone (cable out, desk off) and which one we are now listening to. Both
+    # The input itself: gone (cable out, mixer off) and which one we are now listening to. Both
     # emitted by _AudioCaptureWorker._run. AUDIO-GONE is what the Health panel counts as an
     # "audio loss" — AUDIO-DROP is only the beat lock letting go, which every song ending does.
     "AUDIO-GONE": 3, "AUDIO-SOURCE": 1,

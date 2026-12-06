@@ -1,6 +1,6 @@
 """The shared audio map (2026-12-02): ~/.config/steezy/audio_map.json, shared with video_streamer.
 
-The lights own the desk, so they keep the map and their own settings in step:
+The lights own the mixer, so they keep the map and their own settings in step:
   - first start with no map: the map is made from the lights' settings, and nothing about the lights changes;
   - at start, a good map's stream and kick/snare channels win (it may have been edited in the video app);
   - the Mic Light kick/snare picker and Rooms write their change into the map;
@@ -80,7 +80,7 @@ def audio_map_at_start(ui24):
                 return ui24, False
             _am_note("")
             if ui24_audio.desk_on(ui24) and _cards_ok():
-                # Step 4: open the preferred card first time if it is plugged in (else the desk), with its own labels.
+                # Step 4: open the preferred card first time if it is plugged in (else the mixer), with its own labels.
                 card = choose_card(list_sound_cards(), m["device"], m["in_use"])
                 if card is not None and not (audio_map.same_card(card["name"], m["in_use"])
                                              and card.get("channels", 0) == m["channels"]):

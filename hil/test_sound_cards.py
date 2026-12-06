@@ -31,26 +31,26 @@ def check(label, ok, detail=""):
         FAILED.append(label)
 
 
-# What a Pi with the desk, a Scarlett, a playback-only USB box and its own outputs shows in /proc/asound.
+# What a Pi with the mixer, a Scarlett, a playback-only USB box and its own outputs shows in /proc/asound.
 CARDS = """ 0 [Headphones     ]: bcm2835_headpho - bcm2835 Headphones
                       bcm2835 Headphones
  1 [vc4hdmi0       ]: vc4-hdmi - vc4-hdmi-0
                       vc4-hdmi-0
- 3 [Ui24           ]: USB-Audio - mixer Ui24
-                      mixer mixer Ui24 at usb-xhci-hcd.0-1.2, high speed
+ 3 [Ui24           ]: USB-Audio - Ui24
+                      Ui24 at usb-xhci-hcd.0-1.2, high speed
  4 [USB            ]: USB-Audio - Scarlett 2i2 USB
                       Focusrite Scarlett 2i2 USB at usb-xhci-hcd.0-1.3, high speed
  5 [Speaker        ]: USB-Audio - USB Speaker
                       Generic USB Speaker at usb-xhci-hcd.0-1.4, full speed
 """
 STREAMS = {
-    3: "mixer Ui24 at usb\n\nPlayback:\n  Interface 1\n    Altset 1\n    Channels: 32\n\nCapture:\n  Interface 2\n"
+    3: "Ui24 at usb\n\nPlayback:\n  Interface 1\n    Altset 1\n    Channels: 32\n\nCapture:\n  Interface 2\n"
        "    Altset 1\n    Format: S32_LE\n    Channels: 32\n",
     4: "Scarlett\n\nPlayback:\n  Interface 1\n    Channels: 2\n\nCapture:\n  Status: Stop\n  Interface 2\n    Altset 1\n"
        "    Channels: 2\n",
     5: "Speaker\n\nPlayback:\n  Interface 1\n    Channels: 2\n",
 }
-UI24 = {"name": "mixer Ui24", "channels": 32}
+UI24 = {"name": "Ui24", "channels": 32}
 SCARLETT = {"name": "Scarlett 2i2 USB", "channels": 2}
 
 
@@ -105,7 +105,7 @@ def listing():
     check("nothing to read: an empty list", sl.parse_asound_cards("", lambda i: None) == [])
     mac = json.dumps([{"name": "MacBook Pro Microphone", "max_input_channels": 1},
                       {"name": "MacBook Pro Speakers", "max_input_channels": 0},
-                      {"name": "mixer Ui24", "max_input_channels": 32}])
+                      {"name": "Ui24", "max_input_channels": 32}])
     got = sl.parse_mac_cards(mac)
     check("the Mac: every input device, with its channels", got == [{"name": "MacBook Pro Microphone", "channels": 1}, UI24],
           "%s" % got)
@@ -142,7 +142,7 @@ def switching():
     m = am.load(p)[0]
     check("its own labels come back", (m["names"].get("11"), m["roles"]) == ("Lead", {"stream": [7, 8], "beat": [9, 10]}),
           "%s" % m["roles"])
-    check("...and the capture opens it with them", e.audio_tempo.cards[-1] == ("mixer Ui24", [9, 10], [7, 8]),
+    check("...and the capture opens it with them", e.audio_tempo.cards[-1] == ("Ui24", [9, 10], [7, 8]),
           "%s" % e.audio_tempo.cards[-1:])
     n = len(e.audio_tempo.cards)
     check("the same card again does nothing", not sl.audio_card_switch(e, UI24) and len(e.audio_tempo.cards) == n)
@@ -154,12 +154,12 @@ def watching():
     _fake_settings({"enabled": True, "beat_channels": [9, 10], "video_tap_channels": [7, 8]})
     e = _Engine()
     plugged(UI24)
-    check("picked card not plugged in: the desk stays", not sl.audio_card_tick(e) and not e.audio_tempo.cards)
+    check("picked card not plugged in: the mixer stays", not sl.audio_card_tick(e) and not e.audio_tempo.cards)
     plugged(UI24, SCARLETT)
     check("plugged in late: the lights switch to it", sl.audio_card_tick(e) and am.load(p)[0]["in_use"] == "Scarlett 2i2 USB")
     check("the next look does nothing (no loop)", not sl.audio_card_tick(e) and len(e.audio_tempo.cards) == 1)
     plugged(UI24)
-    check("pulled out: back to the desk, with its labels", sl.audio_card_tick(e) and am.load(p)[0]["roles"]["beat"] == [9, 10])
+    check("pulled out: back to the mixer, with its labels", sl.audio_card_tick(e) and am.load(p)[0]["roles"]["beat"] == [9, 10])
     plugged()
     check("nothing plugged in: no change", not sl.audio_card_tick(e))
     sl.SOUND_CARDS_LISTER = lambda: None
@@ -167,7 +167,7 @@ def watching():
     fresh_map(device="Scarlett 2i2 USB")
     _fake_settings({"enabled": False, "beat_channels": [9, 10]})   # off only when said so (2026-12-06: no key = on)
     plugged(UI24, SCARLETT)
-    check("the desk input switched off in the lights: hands off", not sl.audio_card_tick(e))
+    check("the mixer input switched off in the lights: hands off", not sl.audio_card_tick(e))
     with open(sl.AUDIO_MAP_PATH, "w") as f:
         f.write("{broken")
     _fake_settings({"enabled": True})
@@ -212,7 +212,7 @@ def posting():
     _fake_settings({"beat_channels": [9, 10]})
     m = am.load(p)[0]; m["device"] = ""
     code, out = sl.audio_map_post(e, {"map": m, "rev": m["rev"]})
-    check("picking a card switches the desk input on", code == 200 and SETTINGS["ui24"].get("enabled") is True, "%s" % SETTINGS)
+    check("picking a card switches the mixer input on", code == 200 and SETTINGS["ui24"].get("enabled") is True, "%s" % SETTINGS)
     sl.SOUND_CARDS_LISTER = lambda: None
     m = am.load(p)[0]; m["device"] = "Scarlett 2i2 USB"
     code, out = sl.audio_map_post(e, {"map": m, "rev": m["rev"]})
@@ -242,15 +242,15 @@ def capture():
     w._ui24 = src2 = _Src()
     w.set_card("Scarlett 2i2 USB", [1, 2], [1, 2])
     check("the same card again never interrupts the show", not src2.closed)
-    w.ui24_cfg = {"beat_channels": [9, 10], "video_tap_channels": [7, 8]}      # started with the desk input off (the Mac)
+    w.ui24_cfg = {"beat_channels": [9, 10], "video_tap_channels": [7, 8]}      # started with the mixer input off (the Mac)
     w._ui24 = None
     w.set_card("Scarlett 2i2 USB", [1, 2], [1, 2])
-    check("a pick switches the desk input on in the running child too", w.ui24_cfg.get("enabled") is True)
+    check("a pick switches the mixer input on in the running child too", w.ui24_cfg.get("enabled") is True)
     old = sl._asound_cards_text
     try:
         sl._asound_cards_text = lambda: CARDS
         sl.set_desk_card("")
-        check("dongles: the desk is never one", sl._detect_usb_dongle_dsp_paths() == ["/dev/dsp4", "/dev/dsp5"],
+        check("dongles: the mixer is never one", sl._detect_usb_dongle_dsp_paths() == ["/dev/dsp4", "/dev/dsp5"],
               "%s" % sl._detect_usb_dongle_dsp_paths())
         sl.set_desk_card("Scarlett 2i2 USB")
         check("dongles: nor is the picked card", sl._detect_usb_dongle_dsp_paths() == ["/dev/dsp5"],

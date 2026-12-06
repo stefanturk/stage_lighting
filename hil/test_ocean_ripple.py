@@ -10,7 +10,7 @@ That independence is the feature, so it is what these tests pin down: a colour f
 that varies across the stage, that deforms rather than sliding rigidly, and that runs on a clock
 which can never lock to the swell's.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_ocean_ripple.py
 """

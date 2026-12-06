@@ -10,7 +10,7 @@ of the three output paths (sim driver, real bulb driver, strip worker) skips the
 Pulse/"Dim" is deliberately NOT in that set: it is one breathing whole-device color with no
 hero pixel to single out, so it keeps flashing its floor in sync exactly as before.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_beat_light_resting.py
 """

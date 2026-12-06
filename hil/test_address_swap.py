@@ -10,7 +10,7 @@ Covers SceneEngine._serial_moves (the decision) and SceneEngine._move_lights (ca
 per-address thing with the light, in two phases so a swap cannot hand one light's state to the
 other). settings.json is redirected to a temp file: _move_lights writes it.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_address_swap.py
 """

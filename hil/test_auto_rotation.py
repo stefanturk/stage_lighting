@@ -16,7 +16,7 @@ What must NOT change: the park/hold guards. Auto Dim parking the stage on Pulse,
 hold on Off/All, both still stand the cycler down — that behaviour was reviewed and confirmed
 correct in the same conversation.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_auto_rotation.py
 """

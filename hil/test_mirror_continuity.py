@@ -19,7 +19,7 @@ break the OLD formula, so a future refactor can't quietly make the test vacuous.
 The map and the rig fixture come from hil/test_ocean_continuity.py — the same live map, built by
 the REAL _build_slots, so a layout change shows up in both at once.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_mirror_continuity.py
 """

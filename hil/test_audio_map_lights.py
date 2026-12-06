@@ -151,7 +151,7 @@ def main():
     check("kick/snare follow live", e._beat_channels == [25, 26] and e.audio_tempo.beat == [[25, 26]])
     check("settings.json keeps it for the next start", SETTINGS["ui24"]["beat_channels"] == [25, 26]
           and SETTINGS["ui24"]["enabled"] is True)
-    check("an unchanged stream does not rebuild the desk feed", e.audio_tempo.tap == [])
+    check("an unchanged stream does not rebuild the mixer feed", e.audio_tempo.tap == [])
     d = am.load(p)[0]; d["roles"]["stream"] = [1, 2]
     code, out = sl.audio_map_post(e, {"map": d, "rev": d["rev"]})
     check("a new stream pair reaches the feed", code == 200 and e.audio_tempo.tap == [[1, 2]]
@@ -181,7 +181,7 @@ def main():
     check("...the built-in stream is left as it is", e.audio_tempo.tap == []
           and SETTINGS["ui24"].get("video_tap_channels", [7, 8]) == [7, 8])
 
-    print("the capture child rebuilds the desk feed for a new stream pair")
+    print("the capture child rebuilds the mixer feed for a new stream pair")
     w = _worker()
     src = w._ui24
     w.set_tap_channels([1, 2])

@@ -35,7 +35,7 @@ to wait: three states now, and the first one offers no advice at all.
 
 Every one of the seven false alarms lasted 32.0s and would now live and die as not_replying.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_lan_off_false_alarm.py
 """

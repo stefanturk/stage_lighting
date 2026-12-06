@@ -675,7 +675,7 @@
       background: #e0475f;
     }
     /* No mixer on USB: mic lights have nothing to hear. The switch shows OFF with a red
-       knob and can't be tapped; the saved setting comes back when the desk is plugged in
+       knob and can't be tapped; the saved setting comes back when the mixer is plugged in
        (2026-10-17). */
     .mic-light-block.no-desk .pulse-slider { background: #3a1a1e; border-color: #8a2a3a; }
     .mic-light-block.no-desk .pulse-slider::before { background: #e0475f; }
@@ -2100,7 +2100,7 @@
     .mic-dot.other { outline: 3px solid #b8863a; outline-offset: 1px; }
     .mic-dot.empty { border-style: dashed; border-color: #2a2a2a; background: transparent; cursor: default; }
     .mic-panel-empty { color: #666; font-size: 12px; text-align: center; padding: 18px; }
-    /* Inputs panel: one live bar per desk channel, assigned or not. The whole point is to make
+    /* Inputs panel: one live bar per mixer channel, assigned or not. The whole point is to make
        "which channel is the kick actually on" a thing you SEE rather than guess, so the grid
        stays dense enough that all 30 fit without scrolling on a phone. */
     .inputs-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 14px; }
@@ -2531,7 +2531,7 @@
 <body>
 
   <!-- Server offline banner -->
-  <div id="offline-banner">Reconnect to travel router WiFi — buttons won't work</div>
+  <div id="offline-banner">Reconnect to the lights' WiFi — buttons won't work</div>
 
   <!-- Remap, phase 1 of 2: the PICK screen. The show carries on running behind this — tapping a
        light only colours a dot, nothing is sent to any bulb until Place.
@@ -7255,7 +7255,7 @@ var qrcode = function() {
             html += ` · <span class="lan-off-warn">⚠️ ${lanOff} on Wi-Fi but LAN Control is off — see Govee app settings</span>`;
           }
           if (dropped > 0) {
-            html += ` · <span class="lan-off-warn">⚠️ ${dropped} light${dropped === 1 ? '' : 's'} off the network — check power, or reconnect to travel router wifi</span>`;
+            html += ` · <span class="lan-off-warn">⚠️ ${dropped} light${dropped === 1 ? '' : 's'} off the network — check power, or reconnect to the lights' wifi</span>`;
           }
           st.innerHTML = html;
           st.className = 'lights-status found';
@@ -7536,9 +7536,9 @@ var qrcode = function() {
       if (_pollFailures >= 5) {
         document.getElementById('offline-banner').style.display = 'block';
         const st = document.getElementById('lights-status');
-        // Almost always caused by the phone dropping off travel router WiFi (the server itself
+        // Almost always caused by the phone dropping off the rig's WiFi (the server itself
         // rarely crashes) — so tell the operator what to actually do, not just "offline".
-        if (st) { st.textContent = 'reconnect to travel router WiFi'; st.className = 'lights-status offline'; }
+        if (st) { st.textContent = 'reconnect to the lights' WiFi'; st.className = 'lights-status offline'; }
       }
       return;
     }
@@ -7835,7 +7835,7 @@ var qrcode = function() {
   let audioKickLevelRaw = 0, audioSnareLevelRaw = 0;
   let micLevelRaw = [], micThreshold = [], micEnv = [], micSlots = [], micHeld = [];
   let micThresholdScale = 1;
-  let audioSource = 'none', audioInputs = 0, audioCard = '';   // /state: "mixer" | "Aux" | "none"   // 0.5 while the Dim scene is on (server: MIC_DIM_THRESH_SCALE)
+  let audioSource = 'none', audioInputs = 0, audioCard = '';   // /state: "Mixer" | "Aux" | "none"   // 0.5 while the Dim scene is on (server: MIC_DIM_THRESH_SCALE)
   // Post-filter, short peak-held — the number the gate actually decides on. Separate from
   // micLevelRaw on purpose; see the mic_live_raw comment in stage_lighting.py.
   let micLiveRaw = [];
@@ -8154,7 +8154,7 @@ var qrcode = function() {
       // meter you cannot act on, and four of them were showing on a rig with one mic light
       // configured. With nothing configured this hides every one, so the two-dongle rig looks
       // exactly as it did.
-      // ...and only while the desk is here. On the USB stereo input there are no desk channels,
+      // ...and only while the mixer is here. On the USB stereo input there are no mixer channels,
       // so a "Ch 21" bar would sit at zero under a threshold of 0 and look broken. The slot's
       // settings are untouched; the row comes back as it was when the mixer does.
       if (!slot || slot.channel === null || slot.channel === undefined
@@ -8191,10 +8191,10 @@ var qrcode = function() {
     const el = document.getElementById('mic-light-block');
     if (!el) return;
     const input = document.getElementById('mic-light-toggle');
-    input.checked = micDesk && micLightEnabled;   // no desk: shows off, the setting is kept
+    input.checked = micDesk && micLightEnabled;   // no mixer: shows off, the setting is kept
     input.disabled = !micDesk;
     el.classList.toggle('no-desk', !micDesk);
-    el.style.display = micDesk ? '' : 'none';   // no desk = nothing to show, not a red switch
+    el.style.display = micDesk ? '' : 'none';   // no mixer = nothing to show, not a red switch
     el.classList.toggle('not-armed', micDesk && micLightEnabled && !micArmed);
     el.classList.toggle('lit', micDesk && micLightEnabled && micLit);
   }
@@ -9528,9 +9528,9 @@ var qrcode = function() {
     _closeBpmSection();
   }
 
-  // What each channel is currently doing, by desk channel number. Built from the same /state
+  // What each channel is currently doing, by mixer channel number. Built from the same /state
   // fields the rest of the page uses, so it cannot drift from what is actually configured.
-  // What is written on the mixer for each desk channel (1-based). Shown next to the number everywhere a channel is named.
+  // What is written on the mixer for each mixer channel (1-based). Shown next to the number everywhere a channel is named.
   // The names are the shared audio map's (typed in either app, 2026-12-02: one list, no second built-in one).
   let _audioMap = null;
   function _useAudioMap(map) {
@@ -9600,7 +9600,7 @@ var qrcode = function() {
   function _updateMeterGrid(gridId, prefix, tappable) {
     const grid = document.getElementById(gridId);
     if (!grid) return;
-    // The desk can appear (or change channel count) while the panel is open.
+    // The mixer can appear (or change channel count) while the panel is open.
     if (grid._n !== channelLevels.length
         || (!channelLevels.length && grid._msg !== _noDeskMessage())) _buildMeterGrid(gridId, prefix, tappable);
     for (let ch = 1; ch <= channelLevels.length; ch++) {
@@ -9609,7 +9609,7 @@ var qrcode = function() {
       if (!bar) continue;
       bar.style.width = `${dbPct(raw)}%`;
       // "Hot" is deliberately a low bar, not a gate: the question this panel answers is
-      // "is ANYTHING arriving here", and a mic at low desk gain reads in the tens.
+      // "is ANYTHING arriving here", and a mic at low mixer gain reads in the tens.
       const cell = document.getElementById(`${prefix}-cell-${ch}`);
       cell.classList.toggle('hot', raw >= 20);
       // "Open" is the honest signal: this channel's own gate is through, right now. A tall bar
@@ -9632,18 +9632,18 @@ var qrcode = function() {
     }
   }
 
-  // What the Audio page says in place of the channel grid when there is no desk. On the USB
+  // What the Audio page says in place of the channel grid when there is no mixer. On the USB
   // stereo input Kick and Snare come from its two sides (_detect_usb_dongle_dsp_paths: L/kick
   // first, R/snare second), and there is nothing to pick, so say that instead of looking empty.
   function _noDeskMessage() {
-    const mics = '<br>Mic lights need a multichannel interface like the mixer. Their settings are kept for when it is back.';
+    const mics = '<br>Mic lights need a multichannel interface like a mixer. Their settings are kept for when it is back.';
     const swapped = _audioMap && _audioMap.in_use === 'USB Aux' && _audioMap.roles && _audioMap.roles.beat[0] === 2;
     if (audioSource === 'Aux' && audioInputs >= 2)
       return 'Using a 2-channel input (USB Aux): it feeds the stream and beat detection'
            + (swapped ? ' (<b>kick right</b>, <b>snare left</b>).' : ' (<b>kick left</b>, <b>snare right</b>).') + mics;
     if (audioSource === 'Aux')
       return 'Using a 1-channel input (USB Aux, one dongle): it feeds the stream and beat detection (kick only).' + mics;
-    return 'Nothing plugged in to listen to. Plug in an audio interface like the mixer, or the USB Aux dongles.';
+    return 'Nothing plugged in to listen to. Plug in an audio interface like a mixer, or the USB Aux dongles.';
   }
 
   function _buildInputsPanel() { _buildMeterGrid('inputs-grid', 'input', true); }
@@ -9753,7 +9753,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     }
 
     function cardLine(d) {
-      const m = d.map, dv = d.devices, inUse = m.in_use || "mixer Ui24";
+      const m = d.map, dv = d.devices, inUse = m.in_use || "Ui24";
       const count = m.channels ? ` · ${m.channels} channels` : "";
       if (!dv || !dv.listed) {
         return `<div class="chcard"><span>Audio Inputs: <b>${esc(inUse)}</b>${esc(count)}</span></div>` +
@@ -9824,7 +9824,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     function hint(d) {
       const m = d.map, cards = (d.devices && d.devices.cards) || [];
       const using = cards.find(c => c.in_use) || {};
-      const name = using.label || m.in_use || "mixer Ui24";
+      const name = using.label || m.in_use || "Ui24";
       if (m.channels === 2) return `Using a 2-channel input (${name}): it feeds the stream and beat detection (${m.roles.beat[0] === 2 ? "kick right, snare left" : "kick left, snare right"}).`;
       if (m.channels === 1) return `Using a 1-channel input (${name}): it feeds the stream and beat detection.`;
       if (using.guessed) return "Unknown interface: 1+2 guessed as the mix. Tap a channel to fix.";
@@ -10549,7 +10549,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   }
 
   // Thresholds are raw int16 and the useful range is wildly different per channel -- a quiet
-  // vocal mic lives in the tens, a hot desk feed in the low thousands. A LINEAR 0-20000 slider
+  // vocal mic lives in the tens, a hot mixer feed in the low thousands. A LINEAR 0-20000 slider
   // would put every vocal channel inside the first pixel, so the travel is cubic: the low end
   // gets most of it and the top still reaches a hot line feed.
   //

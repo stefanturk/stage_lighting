@@ -1,7 +1,7 @@
 """Picking the sound card (2026-12-02, group 3 step 4; the owner's rulings):
   - only a card plugged in now can be picked; the pick is the PREFERRED card (the shared audio map's "device");
   - when several are plugged in the preferred one wins; plugged in late, the lights switch to it by themselves;
-    until then they use what they find, as today (the Ui24 desk, else the aux dongles / the default input);
+    until then they use what they find, as today (the Ui24 mixer, else the aux dongles / the default input);
   - each card keeps its own labels: the map's top level is the card in use, the others wait in "cards".
 
 The parent decides which card the capture opens and tells it in ONE command (card + its kick/snare + stream), so a switch
@@ -12,7 +12,7 @@ Listing never opens a card: on the Pi it reads /proc/asound; on the Mac a short-
 import subprocess as _sc_subprocess
 
 SOUND_CARDS_LISTER = None      # tests: a callable -> [{"name", "channels"}] or None (cannot list)
-SOUND_CARDS_WATCH_S = 15.0     # how often the watch looks for the preferred card (the same pace as the aux -> desk recheck)
+SOUND_CARDS_WATCH_S = 15.0     # how often the watch looks for the preferred card (the same pace as the aux -> mixer recheck)
 _SOUND_CARDS_CACHE = [0.0, None]
 _SOUND_CARDS_CACHE_S = 5.0
 
@@ -133,8 +133,8 @@ def _cards_ok():
 
 
 def choose_card(listed, preferred, in_use, platform=None):
-    """The card the lights should use: the preferred one if plugged in, else the desk if plugged in, else on a Mac the next
-    best (the owner 2026-12-06: Desk > other USB > Computer output > Mic): another USB interface, then the built-in mic. A
+    """The card the lights should use: the preferred one if plugged in, else the mixer if plugged in, else on a Mac the next
+    best (the owner 2026-12-06: Mixer > other USB > Computer output > Mic): another USB interface, then the built-in mic. A
     Bluetooth headset's mic is never picked by itself (it would drop the headphones into call quality). Else None."""
     listed = listed or []
     if preferred:
@@ -156,7 +156,7 @@ def choose_card(listed, preferred, in_use, platform=None):
 
 
 def _card_ui24(ui24, m):
-    """ui24 settings with the map's card in use (when it is not the plain desk) and its kick/snare and stream."""
+    """ui24 settings with the map's card in use (when it is not the plain mixer) and its kick/snare and stream."""
     new, changed = _ui24_with_roles(ui24, m)
     if m.get("in_use") and new.get("device") != m["in_use"]:
         new["device"] = m["in_use"]
@@ -214,7 +214,7 @@ def audio_card_tick(engine):
         return False
     try:
         if not ui24_audio.desk_on(load_settings().get("ui24")):
-            return False                              # the desk input is off in the lights: not ours to switch
+            return False                              # the mixer input is off in the lights: not ours to switch
         m, problems = audio_map.load(_am_path())
         if problems:
             return False

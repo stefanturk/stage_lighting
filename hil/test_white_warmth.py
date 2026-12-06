@@ -6,7 +6,7 @@ one "white" concept and it is continuous — a slider from fully warm (HIGHLIGHT
 the bulb hold-to-highlight color that already existed) to fully bright (COOL_WHITE_RGB), read
 live by _warm_white() from every place in the rig that used to hold a fixed white literal.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_white_warmth.py
 """

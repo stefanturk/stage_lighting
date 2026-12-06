@@ -21,7 +21,7 @@ Those three are the reason this file exists. Everything is driven through the re
 methods; the only things stubbed are their collaborators — drivers, disk, and the identify
 chase — never a method under test.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_remap.py
 """

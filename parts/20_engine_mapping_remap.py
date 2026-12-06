@@ -295,7 +295,7 @@ class _EngineMappingRemapMixin:
             self.real.unheard_gate = True
             # Learn the bridged wifi's whole subnet now, not only when Map opens: the reconnect
             # scan and every reply filter use bridge_prefixes, and a /22 venue (Bryan's, and
-            # HomeNet itself: 192.168.68.61/22) hands out 69-71.x too. One SSH, backgrounded.
+            # the home network itself: 192.168.68.61/22) hands out 69-71.x too. One SSH, backgrounded.
             threading.Thread(target=_ensure_bridge_prefixes_detected, daemon=True).start()
 
         def _startup_listen():

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mic Lights: the per-slot band filter (Vox / Toms / None).
 
-THE BUG THIS EXISTS FOR. A mic light fired on the raw full-band peak of one desk channel, so on
+THE BUG THIS EXISTS FOR. A mic light fired on the raw full-band peak of one mixer channel, so on
 a loud stage the kick drum opened the singer's light as readily as the singer did. Each slot now
 picks a band: "vox" (300-1500Hz plus a leak test), "toms" (80-400Hz), or "none" (the old
 behaviour, byte for byte).
@@ -13,7 +13,7 @@ reading is more than the low band could have seeped through the filter's skirt. 
 below are that table, and the last of them -- singing UNDERNEATH a much louder thump -- is the
 one the wrong version broke.
 
-No desk, no numpy tricks, no rig: synthetic tones straight into _process.
+No mixer, no numpy tricks, no rig: synthetic tones straight into _process.
 
     python3 hil/test_mic_filters.py
 """
@@ -35,11 +35,11 @@ def check(label, ok, detail=""):
 
 
 def _src(np, slots):
-    """A source primed to run _process with no desk attached.
+    """A source primed to run _process with no mixer attached.
 
     open() is what normally installs the taps and the per-feed tail state; these tests drive
     _process directly, so they stand in for exactly that much of it and nothing else."""
-    # Unity input gain on purpose: DEFAULT_INPUT_GAIN_DB exists to line the desk up with the aux
+    # Unity input gain on purpose: DEFAULT_INPUT_GAIN_DB exists to line the mixer up with the aux
     # dongle, and every absolute level asserted below was measured before it existed. Testing the
     # filters through a gain stage would only mean neither is pinned.
     src = u.Ui24Source({"beat_channels": [9, 10], "beat_mode": "split", "mic_lights": slots,
@@ -79,7 +79,7 @@ def _step(np, src, data, slot=0):
     real time -- eight hundred blocks arrive inside one hold window, so nothing ever decays and
     the very first block's filter-startup ramp would be reported as the steady-state level for
     the rest of the run. Zeroing the hold first makes each reading the block's own peak, which
-    is the number the filters are actually being tested on. (On a real desk the blocks arrive
+    is the number the filters are actually being tested on. (On a real mixer the blocks arrive
     8ms apart and the hold does its job; that behaviour is pinned in test_mic_thresholds.)"""
     src.mic_live[slot] = 0.0
     src._process(np, data)

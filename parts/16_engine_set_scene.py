@@ -1447,8 +1447,8 @@ class _EngineSetSceneMixin:
         """Is the mixer feeding us over USB? Mic lights hear its per-channel levels and
         nothing else, so without it the switch is off and red and can't be tapped ("Make mic
         light not selectable when USB mixer is not connected", 2026-10-17). The saved
-        setting is left alone, so it comes back as it was when the desk is plugged in."""
-        return getattr(self.audio_tempo, "source_name", None) == "mixer"
+        setting is left alone, so it comes back as it was when the mixer is plugged in."""
+        return getattr(self.audio_tempo, "source_name", None) == "Mixer"
 
     def mic_state(self):
         """(armed, lit) for the Mic Light switch, decided HERE rather than in the browser.

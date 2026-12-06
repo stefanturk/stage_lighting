@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The multitrack video tap: many desk channels as 24-bit, one UDP packet per block (VST2), for recording every input to its own file.
+"""The multitrack video tap: many mixer channels as 24-bit, one UDP packet per block (VST2), for recording every input to its own file.
 
 Same promise as the stereo tap: it must never be able to slow the lights. Off until settings.json names channels, a full socket or
 nobody listening just counts a drop, and the old VST1 stereo stream is left exactly as it was.
@@ -85,7 +85,7 @@ def main():
     check("one packet", len(fake.sent) == 1, len(fake.sent))
     pkt, addr = fake.sent[0]
     magic, seq, rate, ch, bits, src, first, pcm = parse(pkt)
-    check("header: VST2, 48 kHz, 22 channels, 24 bit, desk, from channel 11", (magic, rate, ch, bits, src, first) ==
+    check("header: VST2, 48 kHz, 22 channels, 24 bit, mixer, from channel 11", (magic, rate, ch, bits, src, first) ==
           (b"VST2", 48000, 22, 24, 1, 11), (magic, rate, ch, bits, src, first))
     check("packet is 16 + 22*3*384 bytes", len(pkt) == 16 + 22 * 3 * 384, len(pkt))
     check("goes to its own port, not the stereo one", addr == ("127.0.0.1", u.VIDEO_TAP_MULTITRACK_PORT) and

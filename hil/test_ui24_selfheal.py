@@ -3,7 +3,7 @@
 
 Two separate latches used to make an unplug permanent, and neither one logged anything:
 
-  1. AudioTempoDetector._ui24_tried was set on the first attempt and never cleared, so a desk
+  1. AudioTempoDetector._ui24_tried was set on the first attempt and never cleared, so a mixer
      that was not up yet at boot was gone for the life of the process.
   2. A source that opened fine and then died (cable pulled) left Ui24Source._run() raising on
      every read against a sounddevice handle bound to a device index that no longer exists.
@@ -37,7 +37,7 @@ def check(label, ok, detail=""):
 class _FakeShared(object):
     """The shared-memory block, to the extent _ui24_source() touches it.
 
-    The mic/channel arrays are here because tearing a desk down BLANKS them (see
+    The mic/channel arrays are here because tearing a mixer down BLANKS them (see
     _zero_desk_levels): a stub that does not carry them would make this file fail for a reason
     that has nothing to do with what it tests, and a stub that silently absorbed the writes
     would hide whether the blanking happened at all."""
@@ -98,7 +98,7 @@ def main():
     print("a failed open is retried, not latched forever")
     _FakeSrc.opened = 0
     d = _detector(opens_ok=False)
-    check("a desk that is not there yet opens nothing", d._ui24_source() is None)
+    check("a mixer that is not there yet opens nothing", d._ui24_source() is None)
     check("...and is not re-probed on the very next poll", d._ui24_source() is None,
           "inside the %.0fs cooldown" % sl.AUDIO_UI24_RETRY_S)
 
@@ -109,7 +109,7 @@ def main():
     ui24_audio.open_source = lambda cfg: (_FakeSrc(), None)
     src = d._ui24_source()
     check("...but IS retried once the cooldown lapses", src is not None,
-          "the desk came up late and was picked up")
+          "the mixer came up late and was picked up")
     check("a healthy source is handed back as-is", d._ui24_source() is src)
 
     print("a live source that dies is rebuilt")
@@ -183,7 +183,7 @@ def main():
     check("...and the loop kept processing", len(seen) >= 3, "%d blocks" % len(seen))
 
     print("a source whose reads simply stop is rebuilt (2026-11-30: PortAudio spun on the dead card, read() never raised)")
-    # The trap: after the desk vanished, stream.read() blocked forever instead of raising, so .error stayed None, every health signal
+    # The trap: after the mixer vanished, stream.read() blocked forever instead of raising, so .error stayed None, every health signal
     # said "working", and the show sound (and the lights' beat) stayed dead until the app was restarted.
     _FakeSrc.opened = 0
     d = _detector()
@@ -228,7 +228,7 @@ def main():
     print("a closed beat feed is rebuilt even though the source looks healthy")
     # The trap this covers: the reader thread is fine and .error is None, so every health signal
     # says "working" while both capture loops spin on a closed pipe. Seen live 2026-09-12 after
-    # the 60s silence self-heal closed the consumer on a desk that was playing the whole time.
+    # the 60s silence self-heal closed the consumer on a mixer that was playing the whole time.
     _FakeSrc.opened = 0
     d = _detector()
     src = d._ui24_source()
@@ -241,9 +241,9 @@ def main():
     check("...and the old source is closed", src.closed)
 
     print("the silence self-heal leaves a Ui24 feed alone")
-    # Seen live 2026-09-14: ~60s into a quiet room the heal's "reopen" tore the desk feed down,
+    # Seen live 2026-09-14: ~60s into a quiet room the heal's "reopen" tore the mixer feed down,
     # the kick and snare loops knocked each other onto closed fds, and the rig was deaf for ~12s.
-    # Music returning inside that window took seconds to un-dim. A quiet desk is not a dead one.
+    # Music returning inside that window took seconds to un-dim. A quiet mixer is not a dead one.
     d = _detector()
     consumer = object()                    # anything that is not a /dev/dsp path string
     heal = sl._SilenceHeal()

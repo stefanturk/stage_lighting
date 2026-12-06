@@ -1,5 +1,5 @@
 # ── Self-supervision & crash instrumentation ───────────────────────────────────
-# A dead lighting server means host.local returns 502 mid-show. Two safeguards:
+# A dead lighting server means the lights page returns 502 mid-show. Two safeguards:
 #   1) procd must never permanently give up respawning us (init.d retry=0). We
 #      patch the live init script so this lands without re-running setup.sh / SSH.
 #   2) when the process *does* die, record WHY (traceback, or kernel OOM-kill) so

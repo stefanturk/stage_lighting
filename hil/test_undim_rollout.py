@@ -23,7 +23,7 @@ alone controls the roll-out (HOW it looks). So there is no separate mechanism to
 way for an undim to look different from a hand press. That equivalence is what this file pins —
 it is the entire argument for the change.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_undim_rollout.py
 """

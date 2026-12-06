@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import stage_lighting as sl                                        # noqa: E402
 
 LOCAL = "192.168.8.102"      # a strip on the router's own AP
-BRIDGE = "192.168.68.60"     # a strip across the HomeNet bridge (tighter miss threshold)
+BRIDGE = "192.168.68.60"     # a strip across the the home network bridge (tighter miss threshold)
 
 
 class _Bus(object):

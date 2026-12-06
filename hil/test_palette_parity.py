@@ -19,7 +19,7 @@ for the swatch row, and `SceneEngine.AUTO_COLORS` in stage_lighting.py for what 
 Nothing in the running system compares them, so if they drift apart Auto quietly picks colors that
 appear nowhere on the row, and the UI's swatch highlight (an exact-RGB findIndex) matches nothing.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_palette_parity.py
 """

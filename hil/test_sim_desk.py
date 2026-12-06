@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""The simulator can fake a mixing desk, so Mic Light is testable away from the rig.
+"""The simulator can fake a mixing mixer, so Mic Light is testable away from the rig.
 
 There is no Ui24 in --sim, so channel_levels/mic_env/mic_level_raw/mic_threshold were all empty
-and nothing about Mic Light could be exercised without standing at the desk. AudioTempoDetector
-now publishes a fake desk into exactly the same shared-memory fields the real Ui24 reader thread
+and nothing about Mic Light could be exercised without standing at the mixer. AudioTempoDetector
+now publishes a fake mixer into exactly the same shared-memory fields the real Ui24 reader thread
 writes, through the REAL ui24_audio._MicGate.
 
 The reuse is the point, and it is what this file checks hardest: a hand-rolled stand-in gate
 would only prove that the test agrees with itself. Every gate number below comes out of the
 shipping gate.
 
-Nothing here needs lights, a desk, or the router. It writes no settings.
+Nothing here needs lights, a mixer, or the router. It writes no settings.
 
     python3 hil/test_sim_desk.py
 """
@@ -33,7 +33,7 @@ def check(label, ok, detail=""):
 
 
 class _Eng(object):
-    """Just the two attributes the sim desk reads off the engine: whether this rig is simulated
+    """Just the two attributes the sim mixer reads off the engine: whether this rig is simulated
     (the refusal) and the live mic-slot config (channel + threshold per slot). Deliberately not a
     real SceneEngine — constructing one starts render threads this test has no use for."""
     def __init__(self, simulated=True, cfg=None):
@@ -61,7 +61,7 @@ def main():
           _refuses(lambda: d.sim_desk_set(21, 900)))
     check("...and nothing was published", d.channel_levels == [] and d.mic_env[0] == 0.0)
 
-    print("enabling publishes a desk the rest of the rig cannot tell from a real one")
+    print("enabling publishes a mixer the rest of the rig cannot tell from a real one")
     eng = _Eng(cfg=[{"channel": 21, "threshold": 400.0, "lights": [0, 6]}])
     d = _det(eng)
     d.sim_desk_enable(30)
@@ -109,7 +109,7 @@ def main():
 
         print("the gate is the REAL ui24_audio._MicGate, not a copy")
         # Run the shipping gate by hand on the same inputs and demand the same answer. If the sim
-        # desk ever grows its own arithmetic, these diverge and this check is what says so.
+        # mixer ever grows its own arithmetic, these diverge and this check is what says so.
         ref = ui24_audio._MicGate()
         now = time.monotonic()
         ref.update(900.0, now, 400.0)
@@ -123,7 +123,7 @@ def main():
         check("the hysteresis band matches it too", d.mic_env[0] == ref.value,
               "%s vs %s" % (d.mic_env[0], ref.value))
 
-        print("the fake desk drives the silence clock too")
+        print("the fake mixer drives the silence clock too")
         # Without this shared.silent_for sits at its zero-init 0.0 forever, which reads as "sound
         # was heard this instant" -- so Auto Dim and Mic Light's tuning suppression are both
         # permanently told the band is playing, and neither branch can be exercised in --sim.
@@ -141,7 +141,7 @@ def main():
               "AUDIO_SOUND_FLOOR" in _src.stage_source().split(
                   "def _sim_desk_publish")[1][:1200])
         d.sim_desk_off()
-        check("switching the desk off resets the clock rather than leaving it running",
+        check("switching the mixer off resets the clock rather than leaving it running",
               d.silent_for == 0.0, "%.2f" % d.silent_for)
         d.sim_desk_enable(30)
 
@@ -151,7 +151,7 @@ def main():
         check("the gate follows the slot to its new channel", d.mic_env[0] == 1.0)
         check("and to its new threshold", d.mic_threshold[0] == 50.0)
 
-        print("a channel outside the desk is refused, not silently ignored")
+        print("a channel outside the mixer is refused, not silently ignored")
         check("channel 0 is refused", _refuses(lambda: d.sim_desk_set(0, 100), ValueError))
         check("channel 31 is refused", _refuses(lambda: d.sim_desk_set(31, 100), ValueError))
 

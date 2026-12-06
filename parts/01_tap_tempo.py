@@ -652,18 +652,18 @@ AUDIO_HEAL_MAX_INTERVAL_S = 600.0  # ceiling on the self-heal's escalating retry
                                # the heal must never stop entirely — but it must not run at its
                                # opening cadence all night either: measured 66 AUDIO-HEAL records in
                                # 56 minutes in an empty room. See _SilenceHeal.
-AUDIO_UI24_RETRY_S = 5.0       # cooldown between attempts to open the Ui24 desk feed. Matches
-                               # _find_device's own 5s /dev/dsp poll, so a desk that comes up late
+AUDIO_UI24_RETRY_S = 5.0       # cooldown between attempts to open the Ui24 mixer feed. Matches
+                               # _find_device's own 5s /dev/dsp poll, so a mixer that comes up late
                                # is picked up on the same cadence a dongle is.
 AUDIO_SOURCE_RECHECK_S = 15.0  # while a /dev/dsp dongle (the aux input) is happily capturing, how
-                               # often to ask whether the Ui24 desk has been plugged in since. The
+                               # often to ask whether the Ui24 mixer has been plugged in since. The
                                # source used to be chosen ONCE per capture-loop entry, and a loop
-                               # that is hearing audio never ends -- so a desk plugged in mid-set
+                               # that is hearing audio never ends -- so a mixer plugged in mid-set
                                # was invisible until the process restarted (reported 2026-09-19:
                                # "it needs a restart for USB to work"). This is the whole reason
                                # that restart is no longer needed. 15s rather than the 5s
                                # _find_device polls at, because this runs INSIDE the realtime
-                               # capture loop: the desk waits a few extra seconds, and a rig that
+                               # capture loop: the mixer waits a few extra seconds, and a rig that
                                # is running fine pays a /proc read three times a minute. See
                                # _AudioCaptureWorker._better_source_available.
 AUDIO_FEED_STALL_S = 3.0       # a capture device that delivers NO bytes at all for this long is
@@ -678,7 +678,7 @@ AUDIO_FEED_STALL_S = 3.0       # a capture device that delivers NO bytes at all 
                                # exists; its _Consumer pipes stay OPEN, so the capture loops never
                                # see EOF, never break, and sit in `if not ready: continue` for
                                # ever. Nothing then calls _ui24_source() -- _better_source_available
-                               # returns False immediately when the desk is already the device --
+                               # returns False immediately when the mixer is already the device --
                                # so the rebuild-on-.error path it documents could never actually
                                # run, and the fallback to the aux dongle never happened. Worse,
                                # every published number (level, silent_for, mic_env, channel_levels)
@@ -689,7 +689,7 @@ AUDIO_FEED_STALL_S = 3.0       # a capture device that delivers NO bytes at all 
                                # because levels are pinned high").
                                #
                                # 3.0s, against a 0.5s select timeout: long enough that no scheduling
-                               # hiccup on a loaded Pi can trip it (the desk delivers a block every
+                               # hiccup on a loaded Pi can trip it (the mixer delivers a block every
                                # 8ms), short enough that a yanked cable costs a few seconds rather
                                # than the rest of the show.
 
@@ -697,7 +697,7 @@ AUDIO_UI24_DEAD_S = 3.0        # how long Ui24Source.error may stay set before _
                                # the source down and reopens it. Long enough to ride out a hiccup,
                                # short enough that a replugged cable comes back while you are still
                                # holding it. See _ui24_source.
-AUDIO_UI24_STALL_S = 3.0       # no block from the desk for this long = the reads are stuck (a dead card never raises): rebuild the source
+AUDIO_UI24_STALL_S = 3.0       # no block from the mixer for this long = the reads are stuck (a dead card never raises): rebuild the source
 AUDIO_REOPEN_SETTLE_S = 0.75   # after (re)opening the capture device, ignore level readings for
                                # this long before letting them register as "sound" for Auto Dim.
                                # Live-confirmed 2026-08-24: the self-heal's "silent 60s, reopening"
@@ -1013,7 +1013,7 @@ def _asound_cards_text():
 
 
 def _device_name(device):
-    """What to call a capture device in a log line: a /dev/dsp path, or the desk feed's name.
+    """What to call a capture device in a log line: a /dev/dsp path, or the mixer feed's name.
 
     A _Consumer has no path -- printing its repr would put an object address in the log, which
     tells the next reader nothing about which input just died."""
@@ -1022,7 +1022,7 @@ def _device_name(device):
     return "ui24:%s" % getattr(device, "name", "?")
 
 
-_DESK_CARD = [""]   # the sound card the desk input opens (ui24 "device"; "" = the Ui24): never taken for an aux dongle
+_DESK_CARD = [""]   # the sound card the mixer input opens (ui24 "device"; "" = the Ui24): never taken for an aux dongle
 
 # The two mono aux dongles are ONE input, "USB Aux" (2026-12-02, the owner): the first is the left side and the kick, the
 # second the right side and the snare (the map's roles say which, so "Swap left/right" is just swapped roles).
@@ -1036,7 +1036,7 @@ def is_aux_card(name):
 
 
 def set_desk_card(name):
-    """The capture child's desk card changed (set_card, or its settings at start). USB Aux IS the dongles: no card to skip."""
+    """The capture child's mixer card changed (set_card, or its settings at start). USB Aux IS the dongles: no card to skip."""
     n = (name or "").strip()
     _DESK_CARD[0] = "" if n.lower() in ("", "ui24") or is_aux_card(n) else n
 
@@ -1092,7 +1092,7 @@ def _detect_usb_dongle_dsp_paths():
         if "USB-Audio" not in line or "Ui24" in line:
             continue
         if _DESK_CARD[0] and _DESK_CARD[0].lower() in line.lower() and capture_channels_of(_read_stream0(idx)) != 1:
-            continue        # the picked sound card (step 4) is the desk input, not a dongle (a mono card is always a dongle)
+            continue        # the picked sound card (step 4) is the mixer input, not a dongle (a mono card is always a dongle)
         paths.append("/dev/dsp%d" % idx)
     return paths
 
@@ -1103,7 +1103,7 @@ def _dongle_dsp_path(i, fallback):
     The hardcoded fallback (/dev/dsp, /dev/dsp1) is only for a box whose card list cannot be
     read at all. Where it CAN be read, a missing dongle is missing: on the Pi /dev/dsp is the
     headphone jack and /dev/dsp1 an HDMI output, and both always exist -- so falling back to them
-    made the rig announce "listening to Aux (2 inputs)" 35s after the desk dropped, when no aux
+    made the rig announce "listening to Aux (2 inputs)" 35s after the mixer dropped, when no aux
     was plugged in at all. That hid the loss from Health and spun both capture loops on
     OSError 22/12 from outputs that cannot record (seen live 2026-09-25)."""
     if _asound_cards_text() is None:
@@ -1121,17 +1121,17 @@ AUDIO_MIC_GAIN = 0             # OSS mixer gain (0-100) for the dongle's mic-in.
                                 # step 8 = -4.00dB. +5dB, against the owner's "aux is okay but could
                                 # also be hotter, but not by quite as much" as the desk's 10dB.
                                 # Measured before the change: peak 20131 of 32767 (-4.2dBFS) with
-                                # clip=0, so the aux send at the desk wants ~5dB taken back OUT or
+                                # clip=0, so the aux send at the mixer wants ~5dB taken back OUT or
                                 # the loudest passages will start clipping. See _alsa_mic_gain --
                                 # on the Pi this goes through amixer, not /dev/mixer.
                                 # 23 -> 0 on 2026-10-31 (step 8 -> 0, -4.00dB -> -12.00dB, the
                                 # floor of the control): measured same song across a live aux ->
                                 # Ui24 switchover, /state audio_level_raw median 2734 on the aux vs
-                                # 355 on the desk (post its +15dB), 17.7dB apart. 8dB of that here,
+                                # 355 on the mixer (post its +15dB), 17.7dB apart. 8dB of that here,
                                 # the rest in software -- see AUX_INPUT_GAIN_DB.
 AUX_INPUT_GAIN_DB = 18.0       # -10 -> +5 (2026-11-02) -> +18 (2026-11-03). Re-matched with the
-                                # dongles' AGC OFF (see _alsa_mic_gain), same song, desk at 30:
-                                # desk mean ~1150 / rms ~1250, aux mean ~880 / rms ~900, so aux
+                                # dongles' AGC OFF (see _alsa_mic_gain), same song, mixer at 30:
+                                # mixer mean ~1150 / rms ~1250, aux mean ~880 / rms ~900, so aux
                                 # +3dB to match, then both +10 (user's call). Headroom now depends
                                 # on the aux send: at +6 a hot send peaked 25547 of 32767.
                                 # The 2026-10-31 notes below were measured WITH AGC on.

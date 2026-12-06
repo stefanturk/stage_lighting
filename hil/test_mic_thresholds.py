@@ -2,12 +2,12 @@
 """Mic Lights: every channel gets its OWN threshold, and it can move mid-show.
 
 The old Vox Lights mechanism opened at one global -42dB (~260 raw) for every vocal channel at
-once. Channel 21 on this desk peaks at 19-41 raw with someone singing into it -- live-measured
+once. Channel 21 on this mixer peaks at 19-41 raw with someone singing into it -- live-measured
 twice, 2026-09-11 and 2026-09-12 -- so a shared threshold either never fires for the quiet
 channel or fires constantly for the loud one. There is no single number that works, which is
 the whole reason this feature exists.
 
-None of this needs the desk plugged in.
+None of this needs the mixer plugged in.
 
     python3 hil/test_mic_thresholds.py
 """
@@ -30,7 +30,7 @@ def check(label, ok, detail=""):
 
 
 def _src(np, slots, **kw):
-    """A source primed to run _process without a desk attached.
+    """A source primed to run _process without a mixer attached.
 
     open() is what normally installs the filter taps and per-feed tail state; these tests drive
     _process directly so they have to stand in for that much of it, and nothing else."""
@@ -39,7 +39,7 @@ def _src(np, slots, **kw):
     # band filter correctly rejects entirely. Band behaviour has its own suite
     # (hil/test_mic_filters.py); mixing the two would only mean neither is pinned.
     slots = [dict(sl, **({} if "filter" in sl else {"filter": "none"})) for sl in slots]
-    # Unity input gain on purpose: DEFAULT_INPUT_GAIN_DB exists to line the desk up with the aux
+    # Unity input gain on purpose: DEFAULT_INPUT_GAIN_DB exists to line the mixer up with the aux
     # dongle, and every absolute level asserted below was measured before it existed. Testing the
     # filters through a gain stage would only mean neither is pinned.
     cfg = {"beat_channels": [9, 10], "beat_mode": "split", "mic_lights": slots,

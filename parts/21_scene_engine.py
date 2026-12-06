@@ -347,7 +347,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # a re-arm visibly re-inits an H61D3. 3 costs one extra probe interval of detection latency on
     # a strip that has genuinely gone away.
     STRIP_WATCH_MISSES = 3
-    # A strip reached over settings.bridge_prefixes (e.g. the HomeNet strip) sits on a second
+    # A strip reached over settings.bridge_prefixes (e.g. the the home network strip) sits on a second
     # wifi hop the local rig's strips never cross — real-world contention there proved able to
     # silently starve its razer stream for minutes while still answering this exact liveness probe
     # the whole time (2026-08-28: the router's own AP and the bridge uplink were sharing one 2.4GHz
@@ -1052,7 +1052,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # inverted form would make the picker reconstruct the operator's own input, which is how
         # a UI and a server start disagreeing about what was set.
         self._mic_lights_cfg = []
-        self._beat_channels = []   # desk channels carrying kick/snare; labels the Inputs meters
+        self._beat_channels = []   # mixer channels carrying kick/snare; labels the Inputs meters
         self.mic_light_enabled = True
         self._mic_held = set()     # devices currently held BY A LIVE MIC past its threshold
         # slot -> monotonic deadline. A slot whose gate has shut counts as live until its

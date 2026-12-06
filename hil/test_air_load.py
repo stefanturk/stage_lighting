@@ -11,7 +11,7 @@ them normally"):
   - the controls are auth-gated like /sim.
 
 A local --sim server stands in for the real rig (a real map on this Mac would mean broadcasting
-discovery onto the live travel router network). Run once with strip workers off and once with 2,
+discovery onto the live the rig's router network). Run once with strip workers off and once with 2,
 since the redirect has to reach the worker processes too.
 
     python3 hil/test_air_load.py

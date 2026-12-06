@@ -19,7 +19,7 @@ Everything here drives the real SceneEngine methods (skip_current_light, undo_ma
 _finish_mapping) bound onto a stub that supplies only their collaborators — the light drivers,
 the settings writer and the identify chase. Reimplementing any of the three would proved nothing.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_mapping_skip.py
 """

@@ -448,7 +448,7 @@ def _default_route_iface():
 
 
 def _lan_iface():
-    """Return (src_ip, broadcast_ip, prefix) for the travel router LAN interface
+    """Return (src_ip, broadcast_ip, prefix) for the the rig's router LAN interface
     (br-lan on the GL.iNet router), or None when it can't be found. Used to scope discovery
     to the LAN so we never broadcast to, grab, or spray bulbs on the WAN/house side.
     `prefix` is e.g. "192.168.8.". Honors settings.lan_iface (default "br-lan").
@@ -477,7 +477,7 @@ def _lan_iface():
 BRIDGE_IFACE_CANDIDATES = ('sta1', 'wlan-sta0', 'apcli0')
 
 # Ceiling on the bridged unicast sweep (see _bridge_sweep_targets). A /22 uplink — which is what
-# HomeNet hands out — is 1016 host addresses, and sweeping all of them would make every Map
+# the home network hands out — is 1016 host addresses, and sweeping all of them would make every Map
 # scan a multi-second flood of someone else's network for no added reach in practice. 512 is two
 # /24s' worth: enough for a normal home LAN, bounded enough to stay polite.
 BRIDGE_SWEEP_MAX = 512
@@ -499,7 +499,7 @@ def _bridge_sweep_targets(prefixes, cap=BRIDGE_SWEEP_MAX, skip=()):
     cannot make: a Govee device answers on fixed port 4002, not on the port the probe came from
     (measured against a live rope 2026-09-16), so its reply does not match the conntrack entry
     the probe created and arrives at the router's own uplink address instead, where nothing
-    relays it. See router-config/govee-bridge.md for the DNAT redirect that completes the path.
+    relays it. A DNAT redirect on the router completes the path.
     Until that is applied, this sweep is addressed correctly and still hears nothing back."""
     out = []
     for p in prefixes:
@@ -601,7 +601,7 @@ def _wifi_names():
     """Human names for the two networks the rig's lights can sit on, for the Devices panel.
 
     Returns {"local": <ap ssid>, "bridged": <upstream ssid or None>}. "Local" is the router's own
-    access point — the one the rig hosts, normally "travel router". "Bridged" is the network the
+    access point — the one the rig hosts, normally "the rig's router". "Bridged" is the network the
     router is joined to as a client (wireless.*.mode='sta'), e.g. a house wifi whose bulbs are
     reachable through settings.bridge_prefixes.
 
@@ -858,7 +858,7 @@ def read_wifi_signal(iface=None):
     return sig
 
 # `iwinfo <sta-iface> info` header, e.g.
-#   sta1      ESSID: "HomeNet"
+#   sta1      ESSID: "the home network"
 #             Tx-Power: 0 dBm  Link Quality: 60/70
 #             Signal: -50 dBm  Noise: unknown
 _UPLINK_QUAL_RE = re.compile(r'Link Quality:\s*(\d+)\s*/\s*(\d+)')
@@ -926,7 +926,7 @@ def _parse_uplink_info(out):
 # and needs no key at all. With no key it is the whole reading ("timing only").
 #
 # Checked live 2026-09-23: the bridge (sta1) is on 5 GHz, channel 40, which is RIGHT — the
-# lights are 2.4-only and travel router's AP is on the router's single 2.4 radio; a 2.4 bridge
+# lights are 2.4-only and the rig's router's AP is on the router's single 2.4 radio; a 2.4 bridge
 # would force both onto one channel and halve the lights' airtime. Hence warn on 2.4.
 BRIDGE_POLL_S = 30.0
 BRIDGE_PINGS = 5
@@ -1082,7 +1082,7 @@ def bridge_verdict(router, rtts, sent):
 
 def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
                    none_on_skip=False, rearm_on_new=True, bridge_sweep=True):
-    """Discover Govee bulbs on the travel router LAN via UDP scan. Returns list of IPs.
+    """Discover Govee bulbs on the the rig's router LAN via UDP scan. Returns list of IPs.
     hint_ips: previously known IPs to unicast in addition to the broadcast/ARP scan.
     on_found: optional callback(count) called each time a new bulb is found.
     broadcast: when False, skip the broadcast sweep + ARP probe and only unicast the
@@ -1091,7 +1091,7 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
         this call never got to put a probe on the wire. The two outcomes are NOT the same
         and callers that count consecutive misses must not confuse them: [] means "asked,
         nobody answered", None means "never asked, we learned nothing". Conflating them is
-        what made the HomeNet rope blink (live-diagnosed 2026-09-20): every
+        what made the the home network rope blink (live-diagnosed 2026-09-20): every
         "Discovery skipped — another scan in progress." line in service.log was immediately
         followed by "[Strips] 192.168.68.60 back after 1 missed probes — razer re-armed",
         i.e. a lock timeout was being scored as the strip having gone off the air, and the
@@ -1134,7 +1134,7 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
         # while the default guard still blocks every OTHER off-LAN bulb.
         lan = _lan_iface()
         lan_prefix = lan[2] if lan else None
-        # Default covers the Venue B bridge subnet even if settings.json is missing/fresh
+        # Default covers the the home network bridge subnet even if settings.json is missing/fresh
         # (e.g. after a router firmware reset wipes it) — settings.json can still override.
         bridge_prefixes = _bridge_prefixes()
         # The set of subnet prefixes we'll broadcast to / accept responders from. Empty only

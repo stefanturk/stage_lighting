@@ -1,4 +1,4 @@
-"""Multichannel capture from a mixer Ui24 (or any multichannel USB interface).
+"""Multichannel capture from a Ui24 (or any multichannel USB interface).
 
 WHY THIS IS A SEPARATE FILE. Every line added to stage_lighting.py is charged to the router on
 every restart -- it compiles 1.16MB of source at ~2.2KB of peak RSS per line against 12-20MB
@@ -62,7 +62,7 @@ def _lowpass_taps(np, ntaps=33, cutoff_hz=7200.0, rate=CAPTURE_RATE):
 
 # -- mic-light input filters ------------------------------------------------------------------
 #
-# WHY. A mic light fires on the peak of one desk channel. Unfiltered, that peak is whatever is
+# WHY. A mic light fires on the peak of one mixer channel. Unfiltered, that peak is whatever is
 # loudest on stage -- on a vocal mic that is very often the kick drum, not the singer. Giving
 # each slot a band tells the gate WHICH instrument it is aimed at.
 #
@@ -185,7 +185,7 @@ class _Consumer:
         self._r, self._w = os.pipe()
         # Non-blocking WRITE end only. A full pipe must never stall the reader thread, because
         # that thread also serves the other beat feed and every vocal gate -- one wedged consumer
-        # would take the whole desk down with it.
+        # would take the whole mixer down with it.
         os.set_blocking(self._w, False)
         self._closed = False
         self.dropped_bytes = 0
@@ -288,7 +288,7 @@ class _MicGate:
     def update(self, peak_raw, now, open_raw, allow=True):
         """`allow` is the band filter's veto (see MIC_FILTERS in this module).
 
-        Defaults True so every caller that does not filter -- the --sim desk, the HIL gate
+        Defaults True so every caller that does not filter -- the --sim mixer, the HIL gate
         tests -- is untouched. When it is False the gate is forced shut, but level_raw is still
         updated from peak_raw, because the meter's job is to report what arrived, not what the
         gate decided about it. A meter that went quiet whenever the veto fired would make the
@@ -325,18 +325,18 @@ LEVEL_HOLD_S = 0.4   # how long an input meter holds its peak before bleeding ba
 
 DEFAULT_INPUT_GAIN_DB = 40.0   # 15 -> 30 (2026-11-02) -> 40 (2026-11-03): both inputs raised together
                                # (user's call). At 30 a quiet song read mean ~1150 here.
-# Applied to the desk's samples once, before anything looks at them. The desk feed has always
+# Applied to the desk's samples once, before anything looks at them. The mixer feed has always
 # run at unity while the aux dongle runs through an ALSA capture control, so the two sources
 # arrive at the SAME fixed gate (AUDIO_LEVEL_GATE) and the SAME mic thresholds at levels that
 # are nothing like each other. Measured on the rig 2026-09-21 across a live hot-plug switchover,
 # same music through both within three minutes:
 #
 #     aux dongle (/dev/dsp3)   peak 20131  mean 18565  above 100%  no_signal never
-#     Ui24 desk (ch 9/10)      peak 13419  mean  6254  above  75%  no_signal flickering True
+#     Ui24 mixer (ch 9/10)      peak 13419  mean  6254  above  75%  no_signal flickering True
 #
-# ~10dB apart on the mean, which is exactly the trim the owner reports having to add at the desk to
+# ~10dB apart on the mean, which is exactly the trim the owner reports having to add at the mixer to
 # make the rig behave, and it is also why the silence detector kept declaring a quiet room in
-# the middle of a song on the desk feed.
+# the middle of a song on the mixer feed.
 #
 # Applied to the WHOLE block rather than to the beat feeds alone, deliberately: raising the mic
 # channels and then raising their thresholds by the same factor would be a no-op. Leaving the
@@ -344,8 +344,8 @@ DEFAULT_INPUT_GAIN_DB = 40.0   # 15 -> 30 (2026-11-02) -> 40 (2026-11-03): both 
 #
 # 10 -> 15dB on the owner's ask, "add 5db more for mixer so they are the same". That is the
 # arithmetic of the table above plus the aux dongle's own +5dB (AUDIO_MIC_GAIN 8 -> 23, -9.00dB
-# -> -4.00dB): the desk arrives 10dB down, so 15dB up against the aux's 5dB up puts BOTH sources
-# at the same place with the desk's sends left exactly where they are. No re-trim at the desk,
+# -> -4.00dB): the mixer arrives 10dB down, so 15dB up against the aux's 5dB up puts BOTH sources
+# at the same place with the desk's sends left exactly where they are. No re-trim at the mixer,
 # which is what he actually wanted -- the earlier 10dB only equalised them if he first pulled
 # 10dB back out of the USB sends.
 #
@@ -366,7 +366,7 @@ DEFAULT_MIC_THRESHOLD = 5000.0  # Raw int16, and only ever used where the file h
                                 # every channel already tuned keeps its own number.
                                 #
                                 # History, because this has moved twice for opposite reasons. It
-                                # was 5000/6400, which was ~150x above what the desk was then
+                                # was 5000/6400, which was ~150x above what the mixer was then
                                 # producing (7-8 raw idle, 19-41 raw with someone singing,
                                 # measured 2026-09-11/12), so mic lights presented as "the light
                                 # is broken" rather than as a tuning job; it went to 50 on that
@@ -446,7 +446,7 @@ def channel_runs(channels):
 
 
 def parse_multitrack(cfg):
-    """settings.json ui24.video_tap_multitrack: the desk channels (1-based) to send as 24-bit multitrack. Missing or nonsense = off."""
+    """settings.json ui24.video_tap_multitrack: the mixer channels (1-based) to send as 24-bit multitrack. Missing or nonsense = off."""
     raw = cfg.get("video_tap_multitrack") or []
     if not isinstance(raw, (list, tuple)):
         return []
@@ -460,13 +460,13 @@ def parse_multitrack(cfg):
 
 
 class VideoTap(object):
-    """Hands the show's sound to video_streamer on this machine: desk channels (default 1+2) as 16-bit stereo, or the aux dongle as
+    """Hands the show's sound to video_streamer on this machine: mixer channels (default 1+2) as 16-bit stereo, or the aux dongle as
     it comes, one UDP packet per block to 127.0.0.1:VIDEO_TAP_PORT (2026-11-19). Fire and forget: a non-blocking socket, every error
     swallowed and counted, so nobody listening (or a full socket) can never slow or stop the lights.
 
-    Packet: b"VST1", seq (u32), rate (u32), channels (u8), source (u8: 1 desk, 2 aux), then little-endian int16 samples.
+    Packet: b"VST1", seq (u32), rate (u32), channels (u8), source (u8: 1 mixer, 2 aux), then little-endian int16 samples.
 
-    Multitrack (2026-11-21, off unless ui24.video_tap_multitrack names channels): send_multitrack() sends those desk channels as
+    Multitrack (2026-11-21, off unless ui24.video_tap_multitrack names channels): send_multitrack() sends those mixer channels as
     24-bit to 127.0.0.1:VIDEO_TAP_MULTITRACK_PORT for video_streamer's per-channel WAV recorder. Packet: b"VST2", seq (u32, one per
     block, shared by every packet of that block), rate (u32), channels (u8), bits (u8, 24), source (u8), first_channel (u8, 1-based),
     then interleaved 24-bit little-endian samples of channels first_channel .. first_channel+channels-1. One packet per contiguous
@@ -515,7 +515,7 @@ class VideoTap(object):
         self.seq += 1
 
     def send_desk(self, np, data):
-        """One desk block (float32, frames x channels, as read): the chosen channels, one channel on both sides."""
+        """One mixer block (float32, frames x channels, as read): the chosen channels, one channel on both sides."""
         if not self.channels:
             return
         idx = [c - 1 for c in self.channels if c - 1 < data.shape[1]][:2]
@@ -527,7 +527,7 @@ class VideoTap(object):
         self._send(pcm, CAPTURE_RATE, 2, self.DESK)
 
     def send_multitrack(self, np, data):
-        """One desk block (float32, frames x channels, as read) -> the configured channels as 24-bit VST2 packets, one per contiguous
+        """One mixer block (float32, frames x channels, as read) -> the configured channels as 24-bit VST2 packets, one per contiguous
         run of channels, all carrying this block's number. A run too big for one UDP packet is split by channel range; a block so long
         that a single channel will not fit is skipped and counted. Never raises, never blocks; off (no runs) costs one test."""
         if not self._mt_runs:
@@ -611,7 +611,7 @@ class VideoTap(object):
             self.mt_dropped += 1
 
 
-TAP = VideoTap()          # the one the capture child uses (desk reader thread and aux capture loop)
+TAP = VideoTap()          # the one the capture child uses (mixer reader thread and aux capture loop)
 
 
 # A Mac's own microphone in a concert (the owner 2026-12-06: "lower input a lot, maybe 20dB or more"): it gets none of the
@@ -662,12 +662,12 @@ class Ui24Source:
         self._mic_volume_was = None
         self.input_gain_db = gain_db
         self.input_gain = 10.0 ** (gain_db / 20.0)
-        # settings.json ui24.video_tap_channels: which desk channels are the show's sound for the video (1-based; [] = off)
+        # settings.json ui24.video_tap_channels: which mixer channels are the show's sound for the video (1-based; [] = off)
         try:
             TAP.channels = [int(c) for c in cfg.get("video_tap_channels", [7, 8]) if int(c) >= 1]
         except (TypeError, ValueError):
             TAP.channels = [7, 8]
-        # settings.json ui24.video_tap_multitrack: desk channels sent as 24-bit multitrack for recording (VST2, port 9411; [] = off)
+        # settings.json ui24.video_tap_multitrack: mixer channels sent as 24-bit multitrack for recording (VST2, port 9411; [] = off)
         TAP.multitrack = parse_multitrack(cfg)
         self.last_block_at = time.monotonic()   # when the reader last got a block: reads that simply stop (a dead card) never raise
         self.kick = _Consumer("kick")
@@ -693,7 +693,7 @@ class Ui24Source:
         # not trial and error against a running show.
         self.channel_levels = []
         self.on_levels = None
-        self.on_diag = None        # callable(text): slow/overflowing desk reads, rate limited (see _note_read); None = not logged
+        self.on_diag = None        # callable(text): slow/overflowing mixer reads, rate limited (see _note_read); None = not logged
         self._rstat = self._new_rstat(time.monotonic())
         self._lvl_hold = None      # peak-hold across blocks, see _process
         self._lvl_t = 0.0
@@ -733,15 +733,15 @@ class Ui24Source:
             idx, info, self._stream = self._open_stream(sd, fresh=False)
         except Exception:
             # A miss has already rescanned inside _find_device; doing it again only doubles the
-            # PortAudio restart every 5s while the desk is away.
+            # PortAudio restart every 5s while the mixer is away.
             if not (self.device and _scan_devices(sd, self.device.lower())):
                 raise
-            # The desk dropped off USB and came back (or is still away). PortAudio's device list
+            # The mixer dropped off USB and came back (or is still away). PortAudio's device list
             # is the one it took at init, and it STILL lists the old "Ui24" entry, so the name
             # matches and _find_device never takes its rescan path -- the open then fails against
             # a card that is gone ("Illegal combination of I/O devices", "Cannot get card index
             # for 5"), every 5s, until someone power-cycles. Seen live 2026-09-25. One forced
-            # rescan here fixes it; a desk that really is away just fails again, as before.
+            # rescan here fixes it; a mixer that really is away just fails again, as before.
             idx, info, self._stream = self._open_stream(sd, fresh=True)
         self._stream.start()
         if self.builtin_mic and sys.platform == "darwin":
@@ -789,12 +789,12 @@ class Ui24Source:
         where the next pass just opens the path again, but a _Consumer cannot be reopened: the
         pipe is gone and only a new Ui24Source can make another one. Without this the caller
         hands the SAME closed pipe back forever and both loops spin on EBADF, which is exactly
-        what the 60s silence self-heal did to a live desk on 2026-09-12. The reader thread is
+        what the 60s silence self-heal did to a live mixer on 2026-09-12. The reader thread is
         still perfectly healthy at that point, so .error says nothing about it."""
         return any(c is not None and c.closed for c in (self.kick, self.snare))
 
     def stalled(self, limit_s):
-        """True when no block has arrived for limit_s. After a desk unplug PortAudio can spin on the dead card while stream.read() blocks
+        """True when no block has arrived for limit_s. After a mixer unplug PortAudio can spin on the dead card while stream.read() blocks
         forever, so .error never gets set and the dead-source rebuild never starts (2026-11-30, Pi: the show sound stayed dead until
         stage_lighting was restarted)."""
         return not self._closed and time.monotonic() - self.last_block_at > limit_s
@@ -802,7 +802,7 @@ class Ui24Source:
     def close(self):
         """Idempotent: the first caller tears down, every later one returns. Two capture threads
         closing the same source at once freed PortAudio's stream twice -- "double free or
-        corruption", a glibc abort that killed the whole capture child on a desk unplug."""
+        corruption", a glibc abort that killed the whole capture child on a mixer unplug."""
         with self._close_lock:
             if self._closed:
                 return
@@ -876,12 +876,12 @@ class Ui24Source:
         self._tail[key] = padded[-(ntap - 1):]
         return out
 
-    SLOW_READ_S = 0.15          # a desk read (one 8 ms block) taking this long is a pause the video hears (2026-11-29)
+    SLOW_READ_S = 0.15          # a mixer read (one 8 ms block) taking this long is a pause the video hears (2026-11-29)
     READ_LOG_EVERY_S = 5.0      # at most one UI24-READ line per this, with the counts since the last one
 
     def _note_read(self, read_s, work_s, overflow, err=None):
-        """Logging only (2026-11-29, video_streamer heard 2 s holes in the desk feed while the lights' CPU was idle): a slow read,
-        an overflow (PortAudio lost input) or a read error goes to on_diag, rate limited. A read that blocks long = the desk / USB
+        """Logging only (2026-11-29, video_streamer heard 2 s holes in the mixer feed while the lights' CPU was idle): a slow read,
+        an overflow (PortAudio lost input) or a read error goes to on_diag, rate limited. A read that blocks long = the mixer / USB
         stopped delivering; reads that are fast while `work_s` (our own processing between reads) is long = this process was slow."""
         st = getattr(self, "_rstat", None)
         if st is None:
@@ -1078,7 +1078,7 @@ def _find_device(sd, name_hint, fresh=False):
 
     Rescans once through a PortAudio restart if the hint matches nothing. PortAudio enumerates
     the audio devices ONCE, when it initialises, and query_devices() then keeps handing back that
-    same snapshot for the life of the process -- so a desk plugged in after the capture child
+    same snapshot for the life of the process -- so a mixer plugged in after the capture child
     started is invisible to it forever, no matter how often the caller retries. Measured live
     2026-09-12: the child retried every 5s for 13 minutes, matched nothing each time, and fell
     back to the built-in microphone ("MacBook Pro Microphone offers 1 input channel, need at
@@ -1086,8 +1086,8 @@ def _find_device(sd, name_hint, fresh=False):
     added in 602b98c was necessary but on its own could only rescan a stale list.
 
     Only on a miss, and only with a hint: terminating PortAudio is not free, and a rig that
-    found its desk on the first pass must never pay for it. `fresh` forces the rescan anyway,
-    for the one case a miss cannot catch: the stale list still HAS the desk, at a card that is
+    found its mixer on the first pass must never pay for it. `fresh` forces the rescan anyway,
+    for the one case a miss cannot catch: the stale list still HAS the mixer, at a card that is
     gone (see Ui24Source.open).
     """
     hint = (name_hint or "").lower()
@@ -1106,7 +1106,7 @@ def _find_device(sd, name_hint, fresh=False):
 
 
 def desk_on(cfg):
-    """Is the desk input (settings ui24) on? On unless settings say "enabled": false (2026-12-06): a fresh install has
+    """Is the mixer input (settings ui24) on? On unless settings say "enabled": false (2026-12-06): a fresh install has
     no ui24 block at all, and it used to stay deaf with the Ui24 plugged in until someone typed the key in by hand."""
     return bool((cfg or {}).get("enabled", True))
 
@@ -1114,7 +1114,7 @@ def desk_on(cfg):
 def open_source(cfg):
     """Open a Ui24Source, or return (None, reason) when it cannot be used.
 
-    Never raises: a missing library, a missing interface or a desk that has been unplugged must
+    Never raises: a missing library, a missing interface or a mixer that has been unplugged must
     leave the rig running exactly as it would with no dongle attached -- the capture loops
     already poll forever for a device that is not there, which is the correct behaviour here too.
     """
@@ -1130,7 +1130,7 @@ def open_source(cfg):
         return None, "missing library: %r" % (e,)
     except Exception as e:
         # 2026-11-19: the half-built source owns two beat pipes. Dropping it without close() leaked 4 handles every 5s retry
-        # while the desk was away, until the capture child hit "Too many open files" and could not open the desk at all.
+        # while the mixer was away, until the capture child hit "Too many open files" and could not open the mixer at all.
         _close_quietly(src)
         return None, repr(e)
 

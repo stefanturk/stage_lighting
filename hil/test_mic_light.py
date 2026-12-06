@@ -19,7 +19,7 @@ difference is checked here too — the two envelopes sharing one code path is wh
 to change one and silently change the other.
 
 Everything binds the real SceneEngine methods rather than reimplementing them. Nothing here
-needs lights, a desk, or the router, and it writes no settings.
+needs lights, a mixer, or the router, and it writes no settings.
 
     python3 hil/test_mic_light.py
 """

@@ -23,11 +23,11 @@ class T(unittest.TestCase):
         return launcher.make_start(lambda: (True, "http://127.0.0.1:9100/"), opener=opener)
 
     def test_start_page_finds_the_lights_pi(self):
-        s = self.start_with({"http://host.local/state": {"audio_kick_level_raw": 3}})
-        self.assertEqual(s.look()["found"], "http://host.local")
+        s = self.start_with({"http://steezy.local:9000/state": {"audio_kick_level_raw": 3}})
+        self.assertEqual(s.look()["found"], "http://steezy.local:9000")
 
     def test_start_page_ignores_a_pi_running_something_else(self):
-        s = self.start_with({"http://host.local:9000/state": {"mode": "logo", "angles": [], "bands": [], "audio_x": 1}})
+        s = self.start_with({"http://steezy.local:9000/state": {"mode": "logo", "angles": [], "bands": [], "audio_x": 1}})
         self.assertIsNone(s.look()["found"])
 
     def test_run_here_starts_one_server_however_often_it_is_pressed(self):

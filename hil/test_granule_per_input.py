@@ -57,8 +57,8 @@ def main():
     w._swap_granule(_Desk())
     w._lag_max_chunks = 12            # the desk's ceiling, as the loop would learn it
     w._learn_bursts.extend([1] * 60)
-    w._swap_granule(_Desk())          # a self-heal reopen: a NEW consumer object, same desk
-    check("reopening the desk keeps its ceiling", w._lag_max_chunks == 12)
+    w._swap_granule(_Desk())          # a self-heal reopen: a NEW consumer object, same mixer
+    check("reopening the mixer keeps its ceiling", w._lag_max_chunks == 12)
     w._swap_granule("/dev/dsp3")
     check("switching to aux does not keep the desk's ceiling", w._lag_max_chunks is None)
     check("...and learns aux from scratch", w._learn_bursts == [])
@@ -67,7 +67,7 @@ def main():
     w._swap_granule("/dev/dsp3")
     check("reopening aux keeps aux's ceiling", w._lag_max_chunks == 96)
     w._swap_granule(_Desk())
-    check("switching back to the desk restores its ceiling", w._lag_max_chunks == 12)
+    check("switching back to the mixer restores its ceiling", w._lag_max_chunks == 12)
     check("...and its learning", len(w._learn_bursts) == 60)
     w._swap_granule("/dev/dsp3")
     check("and aux gets its own back again", w._lag_max_chunks == 96 and w._learn_bursts == [16])

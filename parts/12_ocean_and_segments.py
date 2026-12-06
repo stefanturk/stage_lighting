@@ -275,7 +275,7 @@ SKU_SEGMENTS = {
     # reset settings file can't undo them. Too HIGH makes a strip unresponsive; too low only
     # makes its segments uneven, so lower a count here if a rope ever goes dead.
     "H61D3": 42,   # Stage Ropes
-    "H618F": 45,   # Venue A Overhead
+    "H618F": 45,   # Boom Boom Room Overhead
     "H619Z": 12,   # Pedalboard
     "H7057": 4, "H14A1": 1,
     "H3511": 42,
@@ -460,7 +460,7 @@ def _resolve_unknown_segments(skus):
                         engine._light_mapping_bulb(disc_idx)
                 else:
                     # Not in mapping: this resolve landed for the LIVE stage (e.g. boot-time
-                    # scan of a device new this session, like "Venue A" defaulting to a single
+                    # scan of a device new this session, like "boom boom room" defaulting to a single
                     # light until its cloud segment count came back). _resolve_seg_counts()
                     # rebuilt _strip_indices/_seg_counts synchronously at boot using the
                     # not-yet-resolved default, and nothing else ever revisits that — previously

@@ -19,7 +19,7 @@ Five parts: the events reach /metrics, the tally survives recovery, the audio so
 and a change of it is recorded, /metrics (unauthenticated) carries only the last octet of an
 address, and the panel lays out at iPad size in both orientations.
 
-Nothing here needs lights, a desk, or the router. The last two sections start a --sim server.
+Nothing here needs lights, a mixer, or the router. The last two sections start a --sim server.
 
     python3 hil/test_health_panel.py
 """
@@ -230,8 +230,8 @@ def part_audio_source():
         w._publish_source(None)
         check("nothing at boot is not a loss", not seen, seen)
         w._publish_source(object())                 # the Ui24 consumer object
-        check("the desk reads as mixer", w.shared.source_kind == sl.AUDIO_SOURCE_DESK
-              and sl.AUDIO_SOURCE_NAMES[w.shared.source_kind] == "mixer")
+        check("the mixer reads as mixer", w.shared.source_kind == sl.AUDIO_SOURCE_DESK
+              and sl.AUDIO_SOURCE_NAMES[w.shared.source_kind] == "Mixer")
         check("...and says so on the timeline",
               seen and seen[-1] == ("AUDIO-SOURCE", "listening to mixer"), seen[-1:])
         n = len(seen)
@@ -266,7 +266,7 @@ def part_audio_source():
             self.shared.source_kind = k
             self.shared.source_ch = 2
     check("the parent turns it back into a word",
-          [_D(k).source_name for k in (0, 1, 2, 9)] == ["none", "mixer", "Aux", "none"])
+          [_D(k).source_name for k in (0, 1, 2, 9)] == ["none", "Mixer", "Aux", "none"])
 
 
 def part_names_and_durations():
@@ -354,7 +354,7 @@ def part_names_and_durations():
         check("the first source at boot is not a comeback", seen[-1][1] == "listening to mixer",
               seen[-1:])
         w._publish_source(None)
-        w._source_gone_t -= 4.0                     # the desk was unplugged 4 seconds ago
+        w._source_gone_t -= 4.0                     # the mixer was unplugged 4 seconds ago
         w._publish_source("/dev/dsp3")
         check("coming back says how long it was gone",
               seen[-1] == ("AUDIO-SOURCE", "listening to USB Aux (1 inputs) — no sound for 4s"),

@@ -6,7 +6,7 @@ hostapd's AP-STA-CONNECTED (a device associated) and dnsmasq's DHCPACK (it got i
 A DHCPACK right after an association is a JOIN. A DHCPACK on its own is a lease renewal, and must
 do nothing -- reacting to one would blink a strip every few hours.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_net_join.py
 """

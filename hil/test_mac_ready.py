@@ -7,8 +7,8 @@ heard nothing. Each check below is one of the fixes:
   and every answer from the lights' own wifi was thrown away);
 - no house-wifi (192.168.68.) default on a Mac;
 - DMX "auto": the USB cable when one is plugged in, else OLA (a Mac has no OLA);
-- the desk input is on unless settings say "enabled": false;
-- with no desk and no picked card, a Mac listens to its built-in mic;
+- the mixer input is on unless settings say "enabled": false;
+- with no mixer and no picked card, a Mac listens to its built-in mic;
 - a fresh rig (no wifi light mapped) takes in the lights it finds; a mapped rig is never changed;
 - the Mac app carries audio_map.py.
 
@@ -161,9 +161,9 @@ def test_one_dmx_output():
 def test_builtin_mic():
     print("built-in mic")
     check("the MacBook mic is the built-in mic", u.is_builtin_mic("MacBook Pro Microphone"))
-    check("a USB interface is not", not u.is_builtin_mic("mixer Ui24") and not u.is_builtin_mic("Blue Yeti Microphone"))
+    check("a USB interface is not", not u.is_builtin_mic("Ui24") and not u.is_builtin_mic("Blue Yeti Microphone"))
     mic = u.Ui24Source({"enabled": True, "device": "MacBook Pro Microphone", "beat_channels": [1]})
-    desk = u.Ui24Source({"enabled": True, "device": "mixer Ui24"})
+    desk = u.Ui24Source({"enabled": True, "device": "Ui24"})
     check("the mic gets none of the desk's boost (20 dB+ lower)", desk.input_gain_db - mic.input_gain_db >= 20,
           "desk %+.0f dB, mic %+.0f dB" % (desk.input_gain_db, mic.input_gain_db))
     calls = []
@@ -185,14 +185,14 @@ def test_desk_on():
     check("enabled: false: not listening", not u.desk_on({"enabled": False}))
     check("enabled: true: listening", u.desk_on({"enabled": True}))
     src, why = u.open_source({"enabled": False})
-    check("open_source still refuses a desk turned off", src is None and why == "not enabled", why)
+    check("open_source still refuses a mixer turned off", src is None and why == "not enabled", why)
 
 
 MIC = {"name": "MacBook Pro Microphone", "channels": 1, "default": True, "kind": "builtin"}
 ZOOM = {"name": "ZoomAudioDevice", "channels": 2}
 SCARLETT = {"name": "Scarlett 2i2 USB", "channels": 2, "kind": "usb"}
 AIRPODS = {"name": "the owner's AirPods", "channels": 1, "kind": "bluetooth", "default": True}
-UI24 = {"name": "mixer Ui24", "channels": 32}
+UI24 = {"name": "Ui24", "channels": 32}
 
 
 def test_choose_card():
@@ -225,7 +225,7 @@ def test_choose_card():
     check("the Mac lister marks the default input", parsed == [MIC], repr(parsed))
     parsed = sl.parse_mac_cards('[{"name": "ZoomAudioDevice", "max_input_channels": 2},'
                                 ' {"name": "BlackHole 2ch", "max_input_channels": 2},'
-                                ' {"name": "mixer Ui24", "max_input_channels": 32}]')
+                                ' {"name": "Ui24", "max_input_channels": 32}]')
     check("virtual inputs (Zoom, loopbacks) are not cards", parsed == [UI24], repr(parsed))
 
 

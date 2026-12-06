@@ -17,7 +17,7 @@ It starts REAL (finds Govee bulbs, drives a wired DMX box) unless started on pur
 --sim, exactly like the Pi. With no Pi ever used from this app it goes straight in (hold Option
 while opening to choose). Once a Pi has been used, two senders could fight, so the window opens on the shared Steezy start
 page (pi_or_mac.py, the same one Video Streamer uses): it looks for a Pi running the lights
-(the address used last, then host.local:9000 and host.local) and offers "Use the Pi" (its page,
+(the address used last, then steezy.local:9000) and offers "Use the Pi" (its page,
 nothing runs here) or "Run on this Mac"; with no Pi found you can type your own Pi's address.
 
     python3 launcher.py                 the window (what the app runs)
@@ -39,7 +39,7 @@ import urllib.request
 APP_NAME = "Stage Lighting"
 PORT = 9100
 HOST = "127.0.0.1"
-PI_ADDRESSES = ["host.local:9000", "host.local"]     # where a Pi running the lights usually answers
+PI_ADDRESSES = ["steezy.local:9000"]     # where a Pi running the lights usually answers
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.expanduser("~/Library/Logs/stage_lighting.log")
 

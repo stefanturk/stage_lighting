@@ -15,8 +15,8 @@ says what was wrong, so a bad edit can never stop a show. `rev` counts saves (fo
 based on an older rev is refused).
 
 Sound cards (step 4, the owner 2026-12-02: each card keeps its own labels; only a card plugged in can be picked):
-    "device":   the PREFERRED card, picked by the user; "" = the desk (a Ui24), found as today
-    "in_use":   the card the lights really have open, whose labels are the groups/names/roles above ("" = the desk)
+    "device":   the PREFERRED card, picked by the user; "" = the mixer (a Ui24), found as today
+    "in_use":   the card the lights really have open, whose labels are the groups/names/roles above ("" = the mixer)
     "channels": how many inputs that card has (0 = not known); a save naming a channel past it is refused
     "cards":    {name: {groups, names, roles, channels}}: the labels of every other card seen, kept for when it comes back
 Readers that only want the channels in use (the video app) read the top level, as before."""
@@ -272,8 +272,8 @@ def from_lights(ui24, base=None):
 
 
 def card_name(raw):
-    """A card's name without ALSA's numbers, which change from boot to boot: "mixer Ui24: USB Audio (hw:3,0)" ->
-    "mixer Ui24"."""
+    """A card's name without ALSA's numbers, which change from boot to boot: "Ui24: USB Audio (hw:3,0)" ->
+    "Ui24"."""
     s = re.sub(r"\s*\(hw:[^)]*\)\s*$", "", " ".join(str(raw or "").split()))
     return s.split(":", 1)[0].strip() if ":" in s else s
 
@@ -283,7 +283,7 @@ def _card_key(raw):
 
 
 def same_card(a, b):
-    """True when two names are the same card (case, ALSA's numbers, and the short name ignored). "" is the desk (a Ui24)."""
+    """True when two names are the same card (case, ALSA's numbers, and the short name ignored). "" is the mixer (a Ui24)."""
     ka, kb = _card_key(a), _card_key(b)
     if not ka or not kb:
         return "ui24" in (ka or kb) if (ka or kb) else True
@@ -314,7 +314,7 @@ def known_interface(name):
 
 
 def fresh_labels(channels, name=""):
-    """Labels for a card seen for the first time. A Ui24 gets the owner's desk; a known mixer its main mix where that mixer puts
+    """Labels for a card seen for the first time. A Ui24 gets the owner's mixer; a known mixer its main mix where that mixer puts
     it; otherwise 1-2 channels are mixes, and with more, 1+2 are the mix and the rest inputs. Stream and beat start on the
     mix."""
     n = channels if _count(channels) and channels > 0 else 2

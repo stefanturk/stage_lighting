@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ui24_audio: the parts that are wrong silently.
 
-None of this needs the desk plugged in. Three of the four failures covered here produce no
+None of this needs the mixer plugged in. Three of the four failures covered here produce no
 error and no log line -- they just quietly degrade what the detector hears or how a light
 behaves, which is the class of bug this project keeps paying for.
 
@@ -87,7 +87,7 @@ def main():
     run(3.0, 0.2)
     check("silence reads zero", g.value == 0.0)
 
-    # Below the threshold is NOTHING, not a little bit. Measured on the live desk 2026-09-10: the
+    # Below the threshold is NOTHING, not a little bit. Measured on the live mixer 2026-09-10: the
     # loudest vocal peak was 2658 against a gate of 5000, so this is the difference between "the
     # light does not come on" and "the light comes on dimly" -- and the operator needs the former,
     # because it tells them to push more level rather than leaving them squinting at a faint bulb.
@@ -159,7 +159,7 @@ def main():
     print("a consumer that stalls is shed, not allowed to wedge the reader")
     c2 = u._Consumer("kick")
     # Never drained, so the pipe fills. The reader thread also serves the other beat feed and
-    # every vocal gate, so a blocking write here would take the whole desk down with it.
+    # every vocal gate, so a blocking write here would take the whole mixer down with it.
     for _ in range(400):
         c2._push(b"\x00\x01" * 512)
     check("writes keep returning once the pipe is full", c2.dropped_bytes > 0,
@@ -201,36 +201,36 @@ def main():
           src.mic_slots[0]["filter"] == u.DEFAULT_MIC_FILTER == "vox")
     check("an unconfigured slot has no channel at all",
           src.mic_slots[3]["channel"] is None)
-    # THE DEFAULT THAT HAS COST TWO SESSIONS, in both directions. It was 5000/6400 when the desk
+    # THE DEFAULT THAT HAS COST TWO SESSIONS, in both directions. It was 5000/6400 when the mixer
     # peaked at 19-41 raw, ~150x too high, and the feature presented as "the light is broken";
     # it went to 50. The desk's gain staging then changed and 50 became the opposite failure --
     # a channel that fires on room noise. The four channels configured on the live rig read
     # 1947/2212/2353/2500 off /state on 2026-09-14, so the bound is now both-sided: a default
     # that cannot reach what a singer produces is useless, and one under the idle floor is worse
-    # than useless. Widen this deliberately if the desk is re-gained again -- do not just move it
+    # than useless. Widen this deliberately if the mixer is re-gained again -- do not just move it
     # to whatever the constant happens to say, which would make this check prove nothing.
     check("the default threshold is under every threshold anyone has actually tuned",
           u.DEFAULT_MIC_THRESHOLD <= 1947.0, "%.0f raw" % u.DEFAULT_MIC_THRESHOLD)
     check("...and well clear of an idle channel's floor",
           u.DEFAULT_MIC_THRESHOLD >= 100.0, "%.0f raw" % u.DEFAULT_MIC_THRESHOLD)
 
-    print("the desk feed has an input gain, and it moves everything together")
+    print("the mixer feed has an input gain, and it moves everything together")
     # Why this exists: measured on the rig 2026-09-21 across a live hot-plug switchover, same
     # music through both sources within three minutes -- aux dongle peak 20131 / mean 18565, Ui24
-    # desk peak 13419 / mean 6254. ~10dB apart into the SAME fixed silence gate, which is why
-    # no_signal kept flickering True mid-song on the desk feed.
+    # mixer peak 13419 / mean 6254. ~10dB apart into the SAME fixed silence gate, which is why
+    # no_signal kept flickering True mid-song on the mixer feed.
     # Both-sided, and both sides are reasoned rather than copied off the constant. It has to
-    # at least close the measured 10dB gap -- anything less and the desk still arrives quieter
+    # at least close the measured 10dB gap -- anything less and the mixer still arrives quieter
     # than the aux into the same gate, which is the bug. The upper bound is headroom: the desk's
     # loudest measured transient was -7.8dBFS, so past ~18dB every kick clips solid rather than
-    # just topping out. Move these deliberately if the desk is re-gained; do not slide them to
+    # just topping out. Move these deliberately if the mixer is re-gained; do not slide them to
     # wherever the constant happens to sit, which would make this check prove nothing.
-    check("the desk comes up by at least the gap that was measured against the aux",
+    check("the mixer comes up by at least the gap that was measured against the aux",
           10.0 <= u.DEFAULT_INPUT_GAIN_DB <= 18.0,
           "%.1f dB" % u.DEFAULT_INPUT_GAIN_DB)
-    # The point of the number: desk gain minus the aux's own +5dB has to cancel the 10dB gap, so
-    # both sources land in the same place with NOTHING re-trimmed at the desk.
-    check("...so desk and aux arrive together, with the desk's sends left alone",
+    # The point of the number: mixer gain minus the aux's own +5dB has to cancel the 10dB gap, so
+    # both sources land in the same place with NOTHING re-trimmed at the mixer.
+    check("...so mixer and aux arrive together, with the desk's sends left alone",
           abs((u.DEFAULT_INPUT_GAIN_DB - 5.0) - 10.0) <= 1.0,
           "desk +%.0fdB vs aux +5dB over a 10dB gap" % u.DEFAULT_INPUT_GAIN_DB)
     src = u.Ui24Source({"beat_channels": [1, 2]})
@@ -333,13 +333,13 @@ class _FakeSD(object):
 
 
 def replug():
-    print("a desk that drops off USB and comes back is found again, without a restart")
+    print("a mixer that drops off USB and comes back is found again, without a restart")
     hp = {"name": "bcm2835 Headphones", "max_input_channels": 0}
-    old_desk = {"name": "mixer Ui24: USB Audio (hw:3,0)", "max_input_channels": 32}
-    new_desk = {"name": "mixer Ui24: USB Audio (hw:5,0)", "max_input_channels": 32}
+    old_desk = {"name": "Ui24: USB Audio (hw:3,0)", "max_input_channels": 32}
+    new_desk = {"name": "Ui24: USB Audio (hw:5,0)", "max_input_channels": 32}
     real_sd = sys.modules.get("sounddevice")
     try:
-        # PortAudio still lists the desk at its OLD card; the kernel has it at a new one.
+        # PortAudio still lists the mixer at its OLD card; the kernel has it at a new one.
         fake = _FakeSD([hp, old_desk], [hp, new_desk])
         sys.modules["sounddevice"] = fake
         src, err = u.open_source({"enabled": True})
@@ -347,12 +347,12 @@ def replug():
               err or "%d rescan" % fake.inits)
         if src is not None:
             src.close()
-        # Desk still away: the name misses, _find_device rescans once itself, and open() must
+        # Mixer still away: the name misses, _find_device rescans once itself, and open() must
         # not pay for a second PortAudio restart on top of it every 5s.
         fake = _FakeSD([hp], [hp])
         sys.modules["sounddevice"] = fake
         src, err = u.open_source({"enabled": True})
-        check("a desk that is really away still fails, with one rescan not two",
+        check("a mixer that is really away still fails, with one rescan not two",
               src is None and fake.inits == 1, "%s, %d rescans" % (err, fake.inits))
     finally:
         if real_sd is not None:
@@ -362,7 +362,7 @@ def replug():
 
 
 def no_leak_while_away():
-    print("a desk that stays away does not leak file handles on every 5s retry")
+    print("a mixer that stays away does not leak file handles on every 5s retry")
     hp = {"name": "bcm2835 Headphones", "max_input_channels": 0}
     real_sd = sys.modules.get("sounddevice")
     try:
@@ -372,7 +372,7 @@ def no_leak_while_away():
             u.open_source({"enabled": True})
         after = len(os.listdir("/dev/fd"))
         # 2026-11-19: each failed open left its two beat pipes open (4 handles); after ~20 min the capture child hit
-        # its 1024 limit ("Too many open files") and could not open the desk even once it was plugged in.
+        # its 1024 limit ("Too many open files") and could not open the mixer even once it was plugged in.
         check("50 failed opens leave no pipes behind", after - before <= 2, "%d -> %d open handles" % (before, after))
     finally:
         if real_sd is not None:

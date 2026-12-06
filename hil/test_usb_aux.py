@@ -35,8 +35,8 @@ def check(label, ok, detail=""):
 # the owner's Pi, 2026-12-02: the mixer and two C-Media mono dongles (same name), plus the Pi's own outputs.
 CARDS = """ 0 [Headphones     ]: bcm2835_headpho - bcm2835 Headphones
                       bcm2835 Headphones
- 3 [Ui24           ]: USB-Audio - mixer Ui24
-                      mixer mixer Ui24 at usb-0000:01:00.0-1.4, high speed
+ 3 [Ui24           ]: USB-Audio - Ui24
+                      Ui24 at usb-0000:01:00.0-1.4, high speed
  4 [Device         ]: USB-Audio - USB Audio Device
                       C-Media Electronics Inc. USB Audio Device at usb-0000:01:00.0-1.2.3.1, full spe
  5 [Device_1       ]: USB-Audio - USB Audio Device
@@ -44,7 +44,7 @@ CARDS = """ 0 [Headphones     ]: bcm2835_headpho - bcm2835 Headphones
 """
 MONO = "C-Media\n\nCapture:\n  Status: Stop\n  Interface 2\n    Altset 1\n    Format: S16_LE\n    Channels: 1\n"
 STREAMS = {3: "Ui24\n\nCapture:\n  Interface 2\n    Channels: 32\n", 4: MONO, 5: MONO}
-UI24 = {"name": "mixer Ui24", "channels": 32}
+UI24 = {"name": "Ui24", "channels": 32}
 AUX = {"name": "USB Aux", "channels": 2, "dongles": 2, "label": "USB Aux (2 dongles, stereo)"}
 
 
@@ -120,7 +120,7 @@ def switching():
           ("USB Aux", {"stream": [1, 2], "beat": [1, 2]}, 2), "%s %s" % (m["in_use"], m["roles"]))
     check("the capture is told in one command", e.audio_tempo.cards == [("USB Aux", [1, 2], [1, 2])], "%s" % e.audio_tempo.cards)
     check("back to the mixer with its own labels", sl.audio_card_switch(e, UI24) and
-          e.audio_tempo.cards[-1] == ("mixer Ui24", [9, 10], [7, 8]), "%s" % e.audio_tempo.cards[-1:])
+          e.audio_tempo.cards[-1] == ("Ui24", [9, 10], [7, 8]), "%s" % e.audio_tempo.cards[-1:])
 
 
 def swapping():
@@ -307,7 +307,7 @@ def naming():
         source_kind, source_ch, channel_count = sl.AUDIO_SOURCE_DESK, 1, 32
     d.shared = _Shared()
     d._card_dev = ""
-    check("the Ui24: mixer Ui24, 32 channels", (d.card_name, d.card_channels) == ("mixer Ui24", 32),
+    check("the Ui24: Ui24, 32 channels", (d.card_name, d.card_channels) == ("Ui24", 32),
           "%s %s" % (d.card_name, d.card_channels))
     import queue
     d.cmd_q = queue.Queue()
@@ -339,7 +339,7 @@ def rooms():
           SETTINGS["ui24"]["beat_channels"] == [1, 2] and told[-1:] == [[1, 2]], "%s %s %s" % (e._beat_channels, SETTINGS["ui24"], told))
     sl.room_apply(e, {"audio": {"mic_lights": [], "beat_channels": [9, 10]}}, ["audio"])
     check("a mixer room's kick/snare likewise", e._beat_channels == [1, 2], "%s" % e._beat_channels)
-    check("...and the mixer's own stay stored for when it is back",
+    check("...and the the mixer's own stay stored for when it is back",
           am.load(sl.AUDIO_MAP_PATH)[0]["cards"].get("", {}).get("roles", {}).get("beat") == [9, 10],
           "%s" % am.load(sl.AUDIO_MAP_PATH)[0]["cards"].get("", {}).get("roles"))
     sl.audio_card_switch(e, UI24)
@@ -355,7 +355,7 @@ def guessed():
     sl.SOUND_CARDS_LISTER = lambda: [dict(UI24), dict(AUX), {"name": "Mystery 16", "channels": 16}]
     got = {c["name"]: c.get("guessed") for c in sl.audio_devices_get()["cards"]}
     check("unknown 16-channel interface: guessed; the mixer and USB Aux: not",
-          got == {"mixer Ui24": False, "USB Aux": False, "Mystery 16": True}, "%s" % got)
+          got == {"Ui24": False, "USB Aux": False, "Mystery 16": True}, "%s" % got)
 
 
 def main():

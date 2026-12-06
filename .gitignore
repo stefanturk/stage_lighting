@@ -26,3 +26,17 @@ scratchpad/plots/*
 report.html
 telemetry/
 .pi_hop
+
+# Personal notes, experiments and router setup: kept on this Mac, not shared
+/scratchpad/
+/router-config/
+/SESSION_NOTES.md
+*.log
+*.log.1
+# Deploy and router tooling for the owner's own rig: kept on this Mac, not shared
+/deploy.sh
+/scripts/pi*.sh
+/scripts/radiowatch.sh
+/scripts/router_syslog.py
+/systemd/router-syslog.service
+/init.d/

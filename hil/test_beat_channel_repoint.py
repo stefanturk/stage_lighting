@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Choosing which desk channel carries the kick must take effect while you are still at the desk.
+"""Choosing which mixer channel carries the kick must take effect while you are still at the mixer.
 
 Beat channels are baked into Ui24Source when it opens -- they index columns of the audio block --
 so changing the setting alone does nothing to a running source. That failure is invisible: a

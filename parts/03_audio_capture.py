@@ -73,10 +73,10 @@ class _AudioShared(ctypes.Structure):
         # (see the peak-hold comment in ui24_audio._process), and it fails silently, as a
         # slider that does nothing sensible.
         ("mic_live_raw", ctypes.c_double * 8),
-        # Live peak of EVERY input channel the desk stream offers, regardless of assignment --
+        # Live peak of EVERY input channel the mixer stream offers, regardless of assignment --
         # what the config panels draw as a meter beside each channel, so choosing the right one
         # is "watch which bar moves" instead of trial and error against a running show. Fixed at
-        # 32 for the same layout reason as mic_env above; the desk offers 30 inputs.
+        # 32 for the same layout reason as mic_env above; the mixer offers 30 inputs.
         ("channel_levels", ctypes.c_double * 32),
         ("channel_count", ctypes.c_int),
         # WHICH input is live, for the Health panel's SOUND tile. Written only by
@@ -96,7 +96,7 @@ class _AudioShared(ctypes.Structure):
 
 
 AUDIO_SOURCE_NONE, AUDIO_SOURCE_DESK, AUDIO_SOURCE_AUX = 0, 1, 2
-AUDIO_SOURCE_NAMES = {AUDIO_SOURCE_NONE: "none", AUDIO_SOURCE_DESK: "mixer",
+AUDIO_SOURCE_NAMES = {AUDIO_SOURCE_NONE: "none", AUDIO_SOURCE_DESK: "Mixer",
                       AUDIO_SOURCE_AUX: "Aux"}
 
 
@@ -228,7 +228,7 @@ class AudioTempoDetector:
         self._shutting_down = False
         self._dead_since = None   # time.time() the watchdog first saw the child dead; see _watchdog
         self._poll_tick = 0   # see poll()'s POLL_SLOW_EVERY
-        # Simulator-only fake desk; None on a real rig and on a sim that never asked for one.
+        # Simulator-only fake mixer; None on a real rig and on a sim that never asked for one.
         # See sim_desk_enable.
         self._sim_desk = None
         self._sim_desk_thread = None
@@ -249,11 +249,11 @@ class AudioTempoDetector:
 
     @property
     def source_name(self):
-        """"mixer" (the desk over USB), "Aux" (the dongles) or "none"."""
+        """"Mixer" (the mixer over USB), "Aux" (the dongles) or "none"."""
         return AUDIO_SOURCE_NAMES.get(self.shared.source_kind, "none")
 
     def _card_device(self):
-        """The card the desk input opens (ui24 "device"), as last told by set_card, else as settings.json has it."""
+        """The card the mixer input opens (ui24 "device"), as last told by set_card, else as settings.json has it."""
         dev = getattr(self, "_card_dev", None)
         if dev is None:
             dev = self._card_dev = str((load_settings().get("ui24") or {}).get("device") or "")
@@ -261,8 +261,8 @@ class AudioTempoDetector:
 
     @property
     def card_name(self):
-        """The input in use as people call it (2026-12-02): "mixer Ui24", "USB Aux", a picked card's own name
-        ("Scarlett 2i2 USB"), or "" when nothing is live. audio_source stays "mixer"/"Aux"/"none" for old pages."""
+        """The input in use as people call it (2026-12-02): "Ui24", "USB Aux", a picked card's own name
+        ("Scarlett 2i2 USB"), or "" when nothing is live. audio_source stays "Mixer"/"Aux"/"none" for old pages."""
         kind = self.shared.source_kind
         if kind == AUDIO_SOURCE_AUX:
             return AUX_CARD
@@ -270,12 +270,12 @@ class AudioTempoDetector:
             return ""
         dev = self._card_device().strip()
         if dev.lower() in ("", "ui24"):
-            return "mixer Ui24"
+            return "Ui24"
         return audio_map.card_name(dev) if audio_map is not None else dev
 
     @property
     def card_channels(self):
-        """How many channels the input in use has: the desk feed's width, USB Aux's dongles (1 or 2), 0 with none."""
+        """How many channels the input in use has: the mixer feed's width, USB Aux's dongles (1 or 2), 0 with none."""
         kind = self.shared.source_kind
         if kind == AUDIO_SOURCE_AUX:
             return int(self.shared.source_ch)
@@ -344,19 +344,19 @@ class AudioTempoDetector:
 
     @property
     def channel_levels(self):
-        """Live peak of every input channel the desk offers, in the same raw 0..32767 units as
+        """Live peak of every input channel the mixer offers, in the same raw 0..32767 units as
         kick_level_raw. Empty with no multichannel source, and trimmed to the channel count the
         device actually reported rather than the struct's fixed 32 -- a meter for a channel that
         does not exist is worse than no meter."""
         n = int(self.shared.channel_count)
         return [float(v) for v in self.shared.channel_levels[:n]]
 
-    # ── simulator-only fake desk ───────────────────────────────────────────────────────────
+    # ── simulator-only fake mixer ───────────────────────────────────────────────────────────
     # There is no Ui24 in --sim, so channel_levels / mic_env / mic_level_raw / mic_threshold are
     # all empty and nothing about Mic Light can be exercised away from the rig. This publishes
     # into exactly the same shared-memory fields the real Ui24 reader thread writes, through the
     # REAL ui24_audio._MicGate, so every consumer downstream — the engine's hold loop, /state,
-    # the meters — is handed a desk it cannot tell from a real one.
+    # the meters — is handed a mixer it cannot tell from a real one.
     #
     # Reusing the shipping gate rather than reimplementing its arithmetic is the whole point: a
     # hand-rolled stand-in would only prove that the test agrees with itself.
@@ -365,17 +365,17 @@ class AudioTempoDetector:
     SIM_DESK_HZ = 20.0        # a real desk's blocks arrive at about this rate
 
     def sim_desk_enable(self, channels=30):
-        """Start publishing a fake desk of `channels` inputs. Idempotent; re-enabling with a
+        """Start publishing a fake mixer of `channels` inputs. Idempotent; re-enabling with a
         different count resizes it."""
         if not (self.engine._simulated or self.engine._sim_devices):
-            raise RuntimeError("sim desk refused: this rig is not simulated")
+            raise RuntimeError("sim mixer refused: this rig is not simulated")
         channels = max(1, min(32, int(channels)))
         import ui24_audio
         d = self._sim_desk
         if d is None:
             self._sim_desk = {"levels": [0.0] * channels,
                               "gates": [ui24_audio._MicGate() for _ in range(8)],
-                              # The fake desk drives the silence clock too. Without it
+                              # The fake mixer drives the silence clock too. Without it
                               # shared.silent_for sits at its zero-init 0.0 forever, which reads
                               # as "sound was heard just this instant" — so every consumer that
                               # asks whether the room is quiet (Auto Dim, and Mic Light's
@@ -392,7 +392,7 @@ class AudioTempoDetector:
         return self.sim_desk_state()
 
     def sim_desk_off(self):
-        """Stop the fake desk and blank everything it published, so a later real source (or a
+        """Stop the fake mixer and blank everything it published, so a later real source (or a
         later test) never inherits a level this one left behind."""
         self._sim_desk_stop.set()
         self._sim_desk = None
@@ -409,8 +409,8 @@ class AudioTempoDetector:
         return {"sim_desk": False}
 
     def sim_desk_set(self, channel, level):
-        """Set one channel's live peak, in the same raw 0..32767 int16 units the real desk
-        reports. Enables the desk on first use so a test is one call, not two."""
+        """Set one channel's live peak, in the same raw 0..32767 int16 units the real mixer
+        reports. Enables the mixer on first use so a test is one call, not two."""
         if self._sim_desk is None:
             self.sim_desk_enable()
         d = self._sim_desk
@@ -436,7 +436,7 @@ class AudioTempoDetector:
                 "mic_threshold": [round(v, 1) for v in self.mic_threshold]}
 
     def _sim_desk_loop(self):
-        # A real desk publishes continuously whether or not anything changed, and the gate's
+        # A real mixer publishes continuously whether or not anything changed, and the gate's
         # release is a function of elapsed time — so the tick is not optional decoration, it is
         # what makes the fade behave like the real one between /sim/mic calls.
         while not self._sim_desk_stop.wait(1.0 / self.SIM_DESK_HZ):
@@ -478,7 +478,7 @@ class AudioTempoDetector:
             # The sim has no band filter -- it injects a level, not a waveform -- so the live
             # number is the injected peak itself. Publishing it anyway matters: the threshold
             # slider reads mic_live_raw now, and a sim that left it at zero would make the
-            # slider untestable without a desk, which is the whole point of --sim.
+            # slider untestable without a mixer, which is the whole point of --sim.
             self.shared.mic_live_raw[slot] = peak
 
     @property
@@ -575,7 +575,7 @@ class AudioTempoDetector:
 
     # ── lifecycle ────────────────────────────────────────────────────────────────────────────
     def _ui24_settings(self):
-        """Multichannel desk config for the capture child, read HERE in the parent.
+        """Multichannel mixer config for the capture child, read HERE in the parent.
 
         Read in the parent and passed explicitly rather than letting the child read settings.json
         itself: the child is SPAWNED (see _AUDIO_MP), not forked, so it re-imports this module from
@@ -676,7 +676,7 @@ class AudioTempoDetector:
         return raw
 
     def set_beat_channels(self, channels):
-        """Re-point kick/snare at different desk channels in the capture child. Best-effort:
+        """Re-point kick/snare at different mixer channels in the capture child. Best-effort:
         a full queue means the child is wedged, and the config on disk still wins at restart."""
         try:
             self.cmd_q.put_nowait(("set_beat_channels", list(channels or [])))
@@ -685,7 +685,7 @@ class AudioTempoDetector:
             return False
 
     def set_tap_channels(self, channels):
-        """The desk channels sent to video_streamer as the show's sound (the shared audio map's stream pair). Same best-effort
+        """The mixer channels sent to video_streamer as the show's sound (the shared audio map's stream pair). Same best-effort
         contract as set_beat_channels."""
         try:
             self.cmd_q.put_nowait(("set_tap_channels", list(channels or [])))
@@ -894,22 +894,22 @@ class _AudioCaptureWorker:
         # Linear factor for the aux dongles only (a str /dev/dsp device); see AUX_INPUT_GAIN_DB.
         self._aux_gain = 10 ** (float(aux_gain_db) / 20.0)
         self.cmd_q = cmd_q
-        self.ui24_cfg = ui24_cfg or {}   # multichannel desk feed; see ui24_audio.open_source
+        self.ui24_cfg = ui24_cfg or {}   # multichannel mixer feed; see ui24_audio.open_source
         set_desk_card(self.ui24_cfg.get("device") or "")     # a picked sound card is never taken for an aux dongle
         self._tell_tap_multitrack()
         self._ui24 = None
         self._ui24_next_try = 0.0       # monotonic cooldown; replaces a one-shot latch that never
                                         # retried a failed open again for the life of the process
         # Both capture threads (kick and snare) call _ui24_source(), and the command thread
-        # tears the source down on a beat-channel repoint. Unlocked, a desk unplug made BOTH
+        # tears the source down on a beat-channel repoint. Unlocked, a mixer unplug made BOTH
         # capture threads see feeds_closed and close the same Ui24Source at once -> PortAudio
         # "double free or corruption", exit -6 (Pi, 2026-09-23). One owner of the teardown.
         self._ui24_lock = threading.RLock()
         self._aux_gen = 0               # USB Aux: bumped when which dongle is left/kick changes, so both dongle loops reopen
         self._ui24_error_since = None   # monotonic time the live source started erroring, so a dead
-                                        # stream (desk unplugged) gets rebuilt rather than handed
+                                        # stream (mixer unplugged) gets rebuilt rather than handed
                                         # back broken forever. See _ui24_source.
-        self._desk_hint_warned = False  # one-shot: the desk hint matched no USB-Audio card. See
+        self._desk_hint_warned = False  # one-shot: the mixer hint matched no USB-Audio card. See
                                         # _usb_desk_present -- a silent mismatch would quietly
                                         # disable hot-plug switching for the whole process.
         self.device = device   # explicit ALSA device (e.g. "plughw:1,0"), else auto-detected
@@ -963,9 +963,9 @@ class _AudioCaptureWorker:
                                   # `shared`) are published once an episode completes
         self._warmup_shed_at_start = 0.0
         self._warmup_last_behind_wall = 0.0
-        # Which input the learned granule above belongs to, and every other input's. The desk
+        # Which input the learned granule above belongs to, and every other input's. The mixer
         # and the aux dongles deliver in very different granules (measured on the Pi 2026-09-23:
-        # desk 0.016s, dongle 0.512s), so a ceiling learned on one is wrong for the other — see
+        # mixer 0.016s, dongle 0.512s), so a ceiling learned on one is wrong for the other — see
         # _swap_granule.
         self._granule_dev = None
         self._granule_saved = {}
@@ -983,7 +983,7 @@ class _AudioCaptureWorker:
 
         The granule is learned once per INPUT, not once per process. "Once per process" was right
         while the rig only ever had one kind of input, and it is what stops the ~60s self-heal
-        reopen from resetting the learning (see _capture_loop). But hot-swapping desk -> aux
+        reopen from resetting the learning (see _capture_loop). But hot-swapping mixer -> aux
         (2026-09-23) kept the desk's 0.19s ceiling on a dongle that delivers 0.51s at a time, so
         every burst was cut to 0.19s and 0.32s thrown away — 0.64s of every second, on both
         streams, for as long as aux ran. A reopen of the SAME input keeps its values, so the
@@ -1051,7 +1051,7 @@ class _AudioCaptureWorker:
                 self.ui24_cfg = dict(self.ui24_cfg, mic_lights=msg[1])
 
     def set_beat_channels(self, channels):
-        """Re-point kick/snare at different desk channels without restarting the engine.
+        """Re-point kick/snare at different mixer channels without restarting the engine.
 
         The channels are baked into Ui24Source at open (they index the block's columns), so the
         source has to be rebuilt. Closing it closes the kick and snare consumers with it, which
@@ -1068,7 +1068,7 @@ class _AudioCaptureWorker:
         self._rebuild_ui24_source()
 
     def set_tap_channels(self, channels):
-        """The shared audio map's stream pair changed (2026-12-02): the desk channels sent to video_streamer are set when the
+        """The shared audio map's stream pair changed (2026-12-02): the mixer channels sent to video_streamer are set when the
         source opens (ui24_audio.Ui24Source sets TAP.channels), so it is rebuilt the same way as for kick/snare. Re-sending
         the same pair, or none, must never interrupt the show."""
         chans = [int(c) for c in (channels or [])]
@@ -1138,7 +1138,7 @@ class _AudioCaptureWorker:
         return 0 if device == paths[left] else 1
 
     def _rebuild_ui24_source(self):
-        """Close the open desk source so both capture loops reopen it with self.ui24_cfg, at once (no cooldown)."""
+        """Close the open mixer source so both capture loops reopen it with self.ui24_cfg, at once (no cooldown)."""
         with self._ui24_lock:
             src = self._ui24
             if src is None:
@@ -1212,10 +1212,10 @@ class _AudioCaptureWorker:
         return device if device and os.path.exists(device) else None
 
     def _zero_desk_levels(self):
-        """Blank the desk-only readouts the moment the desk goes away.
+        """Blank the desk-only readouts the moment the mixer goes away.
 
         mic_env / mic_level_raw / mic_live_raw / channel_levels have exactly one writer -- the
-        Ui24 reader thread -- so a desk that dies leaves every mic light latched at whatever it
+        Ui24 reader thread -- so a mixer that dies leaves every mic light latched at whatever it
         was showing and every input meter frozen on its last bar. Zeroing here is what makes an
         unplug LOOK like an unplug in the UI instead of like a room that is still singing.
         Nothing else publishes these, so there is no writer to race with."""
@@ -1228,11 +1228,11 @@ class _AudioCaptureWorker:
         self.shared.channel_count = 0
 
     def _ui24_source(self):
-        """The multichannel desk feed, opened lazily and rebuilt on death, or None.
+        """The multichannel mixer feed, opened lazily and rebuilt on death, or None.
 
         A failed open is retried every AUDIO_UI24_RETRY_S (the same 5s cadence _find_device
         already polls the plain /dev/dsp path on) rather than only once ever. The old one-shot
-        latch meant a desk that was not up yet at boot, or any transient open failure, killed
+        latch meant a mixer that was not up yet at boot, or any transient open failure, killed
         the feed for the rest of the process's life.
 
         A LIVE source can go dead too: unplugging the USB interface leaves Ui24Source._run()
@@ -1266,7 +1266,7 @@ class _AudioCaptureWorker:
                 self._ui24_error_since = None
                 self._ui24_next_try = 0.0   # fall straight through to the reopen below
             elif self._ui24.stalled(AUDIO_UI24_STALL_S):
-                # reads stopped without an error (the desk vanished and PortAudio spun on the dead card): rebuild now, no grace
+                # reads stopped without an error (the mixer vanished and PortAudio spun on the dead card): rebuild now, no grace
                 _diag_record("AUDIO-HEAL", "ui24 reads stopped for over %.0fs, rebuilding" % AUDIO_UI24_STALL_S)
                 try:
                     self._ui24.close()
@@ -1330,7 +1330,7 @@ class _AudioCaptureWorker:
 
         src.on_mic = _publish
         src.on_levels = _publish_levels
-        src.on_diag = lambda text: _diag_record("UI24-READ", text)    # logging only: slow desk reads, for video_streamer's 2 s holes (2026-11-29)
+        src.on_diag = lambda text: _diag_record("UI24-READ", text)    # logging only: slow mixer reads, for video_streamer's 2 s holes (2026-11-29)
         src.thresh_scale = lambda: shared.mic_thresh_scale or 1.0
         self._ui24 = src
         _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s mics=%s"
@@ -1360,7 +1360,7 @@ class _AudioCaptureWorker:
         window waited seconds to un-dim; music that came back before the 60s mark was instant --
         the "Auto Dim falls asleep after a while" report.
 
-        A dead desk is not left undetected by this: Ui24Source.error (read failures, held
+        A dead mixer is not left undetected by this: Ui24Source.error (read failures, held
         AUDIO_UI24_DEAD_S) and feeds_closed already rebuild it, and neither is a guess from
         silence."""
         if not isinstance(device, str):
@@ -1387,14 +1387,14 @@ class _AudioCaptureWorker:
     def _usb_desk_present(self):
         """Cheap "has the Ui24 been plugged in?" probe: one /proc/asound/cards read, no PortAudio.
 
-        Deliberately NOT `_ui24_source()`. That opens the desk for real, and on a miss
+        Deliberately NOT `_ui24_source()`. That opens the mixer for real, and on a miss
         ui24_audio._find_device pays a full PortAudio _terminate()/_initialize() to defeat its
         cached device list -- hundreds of milliseconds, inside the realtime capture loop, which
         would splice the audio timeline and show up as AUDIO-LAG drops every recheck. This runs
         first so that price is only ever paid when there is actually something new to open.
 
         The match is the same hint ui24_audio.Ui24Source uses (cfg["device"], default "Ui24"),
-        looked for in the ALSA card name. That the desk appears in this file at all is already
+        looked for in the ALSA card name. That the mixer appears in this file at all is already
         relied on by _detect_usb_dongle_dsp_paths, which excludes it BY THAT NAME.
 
         A card list we cannot read at all (no /proc, i.e. not Linux) answers True: better to fall
@@ -1413,7 +1413,7 @@ class _AudioCaptureWorker:
         # so once per process, naming what WAS there, so it is a log line and not a mystery.
         if usb and not self._desk_hint_warned:
             self._desk_hint_warned = True
-            # AUDIO-SOURCE-DBG, not AUDIO-SOURCE: an unplugged desk trips this too (only the
+            # AUDIO-SOURCE-DBG, not AUDIO-SOURCE: an unplugged mixer trips this too (only the
             # aux dongle is listed), so on Health it read as an error during every replug. It is
             # a debugging line and stays in /diag and the log.
             _diag_record("AUDIO-SOURCE-DBG",
@@ -1421,16 +1421,16 @@ class _AudioCaptureWorker:
         return False
 
     def _better_source_available(self, device):
-        """True when we are on the aux dongle and the Ui24 desk is now open and live.
+        """True when we are on the aux dongle and the Ui24 mixer is now open and live.
 
-        One-directional on purpose. The desk is the preferred source (that is what _find_device
-        has always said), so it preempts a working dongle; a dongle never preempts the desk. A
-        desk that DIES is already handled without this -- Ui24Source.error / feeds_closed rebuild
+        One-directional on purpose. The mixer is the preferred source (that is what _find_device
+        has always said), so it preempts a working dongle; a dongle never preempts the mixer. A
+        mixer that DIES is already handled without this -- Ui24Source.error / feeds_closed rebuild
         it in _ui24_source(), and a closed _Consumer pipe hands the capture loop an empty read,
         which it already treats as "device closed/unplugged" and breaks on.
         """
         if not isinstance(device, str):
-            return False        # already on the desk; nothing outranks it
+            return False        # already on the mixer; nothing outranks it
         if not ui24_audio.desk_on(self.ui24_cfg) or is_aux_card(self.ui24_cfg.get("device")):
             return False
         if not self._usb_desk_present():
@@ -1466,7 +1466,7 @@ class _AudioCaptureWorker:
         """Say which input is live, and put a change of input on the timeline.
 
         Same desk-vs-dongle test _better_source_available uses: _find_device hands back the Ui24
-        consumer object for the desk and a /dev/dsp path STRING for a dongle. Called once per
+        consumer object for the mixer and a /dev/dsp path STRING for a dongle. Called once per
         device (re)open, so a routine self-heal reopen of the same input changes nothing and
         emits nothing — only a real change of what we are listening to does."""
         was = self.shared.source_kind
@@ -1476,7 +1476,7 @@ class _AudioCaptureWorker:
             kind, ch = AUDIO_SOURCE_DESK, 1
         else:
             kind = AUDIO_SOURCE_AUX
-            # _find_snare_device's dongle half, without its desk half: that would re-ask
+            # _find_snare_device's dongle half, without its mixer half: that would re-ask
             # _ui24_source, which on a miss is the expensive PortAudio re-init this loop avoids.
             if self.snare_device:
                 snare = self.snare_device
@@ -1600,7 +1600,7 @@ class _AudioCaptureWorker:
         applied since the app moved off the router — the dongles have been running at the driver
         default the whole time. Measured on the same box: the default reads +8.00dB where
         AUDIO_MIC_GAIN=8 asks for -9.00dB, a 17dB overshoot, which is the aux input the owner
-        reported having to pull ~20dB out of at the desk.
+        reported having to pull ~20dB out of at the mixer.
 
         /dev/dspN pairs with ALSA card N (the 1:1 mapping _detect_usb_dongle_dsp_paths already
         relies on via /proc/asound/oss/devices). The control is 'Mic' and is volume-joined on
@@ -1618,7 +1618,7 @@ class _AudioCaptureWorker:
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 # The C-Media dongles ship with 'Auto Gain Control' ON (both read [on] on the Pi
                 # 2026-11-02). It levels the input itself: the aux sat flat at peak~=mean~=5000
-                # however far the desk send was turned up, so the beat chain saw no dynamics and
+                # however far the mixer send was turned up, so the beat chain saw no dynamics and
                 # no gain we set meant anything. Off whenever we set the gain (loop entry and
                 # every self-heal). A dongle without the control just ignores this.
                 subprocess.call(["amixer", "-q", "-c", card, "sset", "Auto Gain Control", "off"],
@@ -1864,14 +1864,14 @@ class _AudioCaptureWorker:
                                  f"silent {self._heal_snare.quiet_for:.0f}s, reopening {device}")
                     break   # _run_snare reopens the device on the next pass
 
-                # Same desk hot-plug probe the kick loop runs, for the same reason. Both loops
+                # Same mixer hot-plug probe the kick loop runs, for the same reason. Both loops
                 # need it: they pick their devices independently, so leaving this one pinned to
-                # the snare dongle while the kick moved to the desk would mix two sources.
+                # the snare dongle while the kick moved to the mixer would mix two sources.
                 if wall >= next_src_check:
                     next_src_check = wall + AUDIO_SOURCE_RECHECK_S
                     if self._better_source_available(device):
                         _diag_record("AUDIO-SOURCE-SNARE",
-                                     f"Ui24 desk available, leaving {device} for it")
+                                     f"Ui24 mixer available, leaving {device} for it")
                         break   # _run_snare re-picks via _find_snare_device
         finally:
             self._snare_proc = None
@@ -2018,7 +2018,7 @@ class _AudioCaptureWorker:
             # each time meant the counter reset every ~60s while the loop needed longer than that
             # to finish, so on an idle rig the granule was never learned at all and nothing was
             # ever dropped. The fragment is a property of the dongle and the driver; it does not
-            # change when the file descriptor does. It DOES change when the input does (desk vs
+            # change when the file descriptor does. It DOES change when the input does (mixer vs
             # aux dongle) — _swap_granule keeps one learned ceiling per input.
             learn_cap = max(2, int(AUDIO_CAPTURE_LEARN_MAX_S / chunk_s))
             self._swap_granule(device)
@@ -2080,7 +2080,7 @@ class _AudioCaptureWorker:
                 if not ready:
                     # Nothing at all, for long enough that the device must be gone. See
                     # AUDIO_FEED_STALL_S -- this is the ONLY thing that ends this loop when the
-                    # desk is unplugged, because its pipe never closes.
+                    # mixer is unplugged, because its pipe never closes.
                     if time.time() - last_data_wall >= AUDIO_FEED_STALL_S:
                         _diag_record("AUDIO-ERR", "feed silent %.1fs on %s, giving it up"
                                      % (time.time() - last_data_wall, _device_name(device)))
@@ -2091,7 +2091,7 @@ class _AudioCaptureWorker:
                     break   # device closed/unplugged
                 last_data_wall = time.time()
                 if isinstance(device, str):
-                    # the aux dongle is the live source: it is the show's sound for video_streamer too (the desk sends its own)
+                    # the aux dongle is the live source: it is the show's sound for video_streamer too (the mixer sends its own)
                     AUX_STEREO.push(aux_side, raw, capture_rate)
 
                 # ---- catch up with the room -------------------------------------------------
@@ -2809,9 +2809,9 @@ class _AudioCaptureWorker:
                                  f"silent {self._heal.quiet_for:.0f}s, reopening {device}")
                     break   # _run reopens the device on the next pass
 
-                # Has the Ui24 desk turned up while we have been listening to the aux dongle?
+                # Has the Ui24 mixer turned up while we have been listening to the aux dongle?
                 # Without this the answer is only ever asked at loop ENTRY, and a loop that is
-                # hearing audio never exits -- which is why plugging the desk in used to need a
+                # hearing audio never exits -- which is why plugging the mixer in used to need a
                 # restart. Benign, like the self-heal reopen above: this is not an error and must
                 # not cost heard_sound_ever (see the comment block in _run).
                 if wall >= next_src_check:
@@ -2821,8 +2821,8 @@ class _AudioCaptureWorker:
                         # Not on Health: the "listening to …" line that follows is the one a
                         # person wants. This stays in /diag for debugging the switch itself.
                         _diag_record("AUDIO-SOURCE-DBG",
-                                     f"Ui24 desk available, leaving {device} for it")
-                        break   # _run re-picks, and _find_device prefers the desk
+                                     f"Ui24 mixer available, leaving {device} for it")
+                        break   # _run re-picks, and _find_device prefers the mixer
 
                 if AUDIO_LEVEL_LOG_S and wall - last_level_log >= AUDIO_LEVEL_LOG_S and lvl_chunks:
                     # The only window into what the mic is actually hearing. peak/mean/rms are raw

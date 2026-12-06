@@ -351,7 +351,7 @@ class StripDriver:
     KEEPALIVE_S = 1.0
     # There is deliberately NO separate keepalive or send-rate cap for bridge strips any more.
     #
-    # There were two, both added on theories about the HomeNet strip: BRIDGE_KEEPALIVE_S =
+    # There were two, both added on theories about the the home network strip: BRIDGE_KEEPALIVE_S =
     # 0.35 (2026-08-28, "a bridge hop needs faster healing" after the strip sat frozen through
     # sustained packet loss) and BRIDGE_MIN_SEND_S = 1/12 s (2026-09-02, "40 UDP frames/sec over
     # a double-hop bridge is overloading the link and tripping the strip's onboard green

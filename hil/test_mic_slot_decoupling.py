@@ -23,7 +23,7 @@ The server was always fine with an empty-lights slot; this pins both halves anyw
 UI is free to start posting them now and a later server "tidy-up" that dropped them would put the
 bug straight back.
 
-Nothing here needs lights, a desk, or the router. Node is used for the browser half if it is
+Nothing here needs lights, a mixer, or the router. Node is used for the browser half if it is
 installed; those checks are skipped (not failed) without it.
 
     python3 hil/test_mic_slot_decoupling.py

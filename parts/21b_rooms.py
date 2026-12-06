@@ -59,7 +59,7 @@ def _empty_part(engine, p):
 def _beats_that_fit(beats):
     """A room's (or Reset's) kick/snare, unless the input in use is too small for them (2026-12-02: a mixer room or
     Reset's 25/26 on USB Aux or a 2-channel card made the capture refuse the card). Then the input keeps its own; the
-    mixer's stay stored in the audio map for when it is back."""
+    the mixer's stay stored in the audio map for when it is back."""
     try:
         if audio_map is None:
             return beats

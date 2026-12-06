@@ -23,7 +23,7 @@ probe. The two auto loops were the gap. Both are closed here:
   * `_beat_pulse_loop` skips the whole dim enter/exit decision, so the mapper's `off` can never
     be armed as "the operator's own off" in the first place.
 
-Nothing here needs lights, a desk, or the router.
+Nothing here needs lights, a mixer, or the router.
 
     python3 hil/test_map_quiet.py
 """

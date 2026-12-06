@@ -55,7 +55,7 @@ ROUTE = "default via 192.168.68.1 dev sta1 proto static src 192.168.68.56 metric
 UCI = """wireless.default_radio0.device='radio0'
 wireless.default_radio0.network='lan'
 wireless.default_radio0.mode='ap'
-wireless.default_radio0.ssid='travel router'
+wireless.default_radio0.ssid='RigNet'
 wireless.guest2g.network='guest'
 wireless.guest2g.mode='ap'
 wireless.guest2g.ssid='GL-SFT1200-c75-Guest'
@@ -93,7 +93,7 @@ def part_parse():
     check("the house router's address from the default route", r["gateway"] == "192.168.68.1",
           r["gateway"])
     check("both network names from uci, guest AP ignored",
-          r["names"] == {"local": "travel router", "bridged": "HomeNet"}, r["names"])
+          r["names"] == {"local": "RigNet", "bridged": "HomeNet"}, r["names"])
     r = sl.parse_router_bridge(_router(INFO_24))
     check("2.4 GHz bridge reads as 2.4", (r["uplink"] or {}).get("ghz") == 2.462,
           (r["uplink"] or {}).get("ghz"))
