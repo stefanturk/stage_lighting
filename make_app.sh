@@ -120,6 +120,7 @@ cat > "$APP/Contents/MacOS/Stage Lighting" <<LAUNCHER
 LOG="\$HOME/Library/Logs/stage_lighting.log"
 mkdir -p "\$(dirname "\$LOG")"
 echo "--- \$(date) ---" >> "\$LOG"
+START=\$(wc -c < "\$LOG" | tr -d ' ')    # only what THIS run printed may be shown in the dialog
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:\$PATH"
 $PYHOME_LINE
@@ -129,7 +130,8 @@ cd "\$HERE/../Resources" || exit 1
 status=\$?
 
 if [ \$status -ne 0 ]; then
-    detail="\$(tail -n 3 "\$LOG" | tr '"' "'")"
+    detail="\$(tail -c +\$((START + 1)) "\$LOG" | grep -v -i "leaked semaphore\|resource_tracker" | tail -n 3 | tr '"' "'")"
+    [ -z "\$detail" ] && detail="It stopped at once (exit code \$status) without saying why."
     osascript -e "display dialog \"Stage Lighting could not start.
 
 \$detail

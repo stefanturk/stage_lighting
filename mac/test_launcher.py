@@ -1,3 +1,4 @@
+import os
 import io, json, os, sys, tempfile, types, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import launcher
@@ -58,6 +59,22 @@ class T(unittest.TestCase):
             def poll(self): return 1
         ok, msg = launcher.Local([], popen=lambda cmd: Dead(), wait=lambda c: False, port_busy=lambda p: False)()
         self.assertFalse(ok); self.assertIn("could not start", msg)
+
+    def test_failed_start_shows_this_runs_output_not_an_old_tail(self):
+        import tempfile
+        log = os.path.join(tempfile.mkdtemp(), "x.log")
+        open(log, "w").write("old run: boom from yesterday\n")
+        self.addCleanup(setattr, launcher, "LOG", launcher.LOG); launcher.LOG = log
+        since = launcher.log_size()
+        open(log, "a").write("OSError: [Errno 48] Address already in use\n"
+                             "resource_tracker: There appear to be 1 leaked semaphore objects\n")
+        class Dead:
+            def poll(self): return 1
+        why = launcher.why_not_started(Dead(), since, lambda p: False)
+        self.assertIn("Address already in use", why)
+        self.assertNotIn("yesterday", why); self.assertNotIn("leaked", why)
+        self.assertIn("exit code 1", launcher.why_not_started(Dead(), launcher.log_size(), lambda p: False))
+        self.assertIn("already used", launcher.why_not_started(Dead(), launcher.log_size(), lambda p: True))
 
     def fake_sl(self):
         class Base:

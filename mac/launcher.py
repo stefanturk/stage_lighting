@@ -169,9 +169,11 @@ class Local:
                 return False, ("Something else on this Mac is already using port %d (%s open twice?). "
                                "Close it and press Run on this Mac again." % (PORT, APP_NAME))
             os.makedirs(data_dir(), exist_ok=True)
+            self.log_from = log_size()
             self.child = self.popen([sys.executable, "-u", os.path.abspath(__file__), "--serve"] + self.argv)
         if not self.wait(self.child):
-            return False, "%s could not start.\n\n%s\n\nFull log: %s" % (APP_NAME, log_tail(), LOG)
+            return False, "%s could not start.\n\n%s\n\nFull log: %s" % (
+                APP_NAME, why_not_started(self.child, getattr(self, "log_from", 0), self.port_busy), LOG)
         return True, "http://%s:%d/" % (HOST, PORT)
 
     def stop(self) -> None:
@@ -189,12 +191,38 @@ def make_start(run_here, opener=urllib.request.urlopen):
                    lambda url: P.looks_like(url, P.lights_state, opener=opener), run_here, "the lights")
 
 
-def log_tail(lines: int = 6) -> str:
+def log_size() -> int:
     try:
-        with open(LOG, errors="replace") as f:
-            return "".join(f.readlines()[-lines:]).strip()
+        return os.path.getsize(LOG)
+    except OSError:
+        return 0
+
+
+def log_tail(lines: int = 6, since: int = 0) -> str:
+    """The last lines of the log written after byte `since` (so an old run's leftovers never show).
+    Python's harmless exit chatter about leaked semaphores is not a reason for anything."""
+    try:
+        with open(LOG, "rb") as f:
+            f.seek(since)
+            text = f.read().decode("utf-8", "replace")
     except OSError:
         return ""
+    keep = [l for l in text.splitlines()
+            if l.strip() and "leaked semaphore" not in l and "resource_tracker" not in l]
+    return "\n".join(keep[-lines:]).strip()
+
+
+def why_not_started(child, since: int, busy=None) -> str:
+    """The real reason for a failed start: what this run printed, else the port, else the exit code."""
+    tail = log_tail(since=since)
+    if tail:
+        return tail
+    if (busy or port_busy)(PORT) and child is not None and child.poll() is not None:
+        return "Port %d is already used by something else on this Mac." % PORT
+    code = child.poll() if child is not None else None
+    if code is not None:
+        return "It stopped at once (exit code %s) without saying why." % code
+    return "It did not answer within 40 seconds."
 
 
 def find_saved_pi(P, data: str, opener=urllib.request.urlopen) -> str:

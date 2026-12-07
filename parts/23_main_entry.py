@@ -29,6 +29,9 @@ def main():
                          "the unbiased replacement for cProfile on the render path, which was "
                          "measured lying about it. Off by default — do not leave it on.")
     args = ap.parse_args()
+    if args.sim and args.port == 9100:
+        # 9100 is the Mac app's port: a test copy squatting on it blocks the real app from starting.
+        ap.error("--sim must not use port 9100 (the Mac app's port); pick another, e.g. --port 9099")
 
     # BEFORE anything opens the sound card or the strips. A previous instance that died abruptly
     # leaves its audio child holding /dev/dsp (exclusive-open), which makes this instance
