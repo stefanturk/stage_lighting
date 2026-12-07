@@ -104,6 +104,34 @@ def _mac_kinds():
         return {}
 
 
+TAP_BAD_FOR_S = 300.0     # after the helper reported "waiting" or "silent", the automatic pick leaves it alone this long
+
+
+def computer_output_entry(status=None, now=None):
+    """The "Computer output" card, or None when this computer cannot offer it (not a Mac on 14.2+, or no helper in the app).
+    "ok" is False while the helper last said it is waiting for the macOS permission or heard nothing at all: the automatic
+    pick then skips it (it falls back to the mic) and the card's label says where to allow it. A bad report ages out after
+    TAP_BAD_FOR_S, so the next look tries again (a permission given in the meantime is found that way)."""
+    if ui24_audio.tap_helper_path() is None:
+        return None
+    st = status if status is not None else ui24_audio.read_tap_status()
+    now = time.time() if now is None else now
+    bad = bool(st) and st.get("state") in ("waiting", "silent", "unavailable") and now - st.get("t", 0) < TAP_BAD_FOR_S
+    label = "Computer output (what this Mac plays)"
+    if bad:
+        label = ("Computer output: allow it in System Settings > Privacy & Security > Screen & System Audio Recording "
+                 "(using the microphone until then)")
+    return {"name": ui24_audio.COMPUTER_CARD, "channels": 2, "kind": "computer", "label": label, "ok": not bad}
+
+
+def computer_output_added(cards):
+    """`cards` with the Computer output card added when this computer offers it (a Mac only). None stays None."""
+    if cards is None or sys.platform != "darwin":
+        return cards
+    entry = computer_output_entry()
+    return list(cards) + [entry] if entry and not any(c.get("kind") == "computer" for c in cards) else cards
+
+
 def _list_sound_cards_now():
     text = _asound_cards_text()
     if text is not None:
@@ -112,7 +140,8 @@ def _list_sound_cards_now():
         r = _sc_subprocess.run([sys.executable, "-c", _MAC_LISTER], capture_output=True, text=True, timeout=4.0)
     except Exception:
         return None
-    return parse_mac_cards(r.stdout, _mac_kinds()) if r.returncode == 0 else None
+    got = parse_mac_cards(r.stdout, _mac_kinds()) if r.returncode == 0 else None
+    return computer_output_added(got)
 
 
 def list_sound_cards(fresh=False):
@@ -148,7 +177,10 @@ def choose_card(listed, preferred, in_use, platform=None):
         usb = [c for c in listed if c.get("kind") == "usb"]
         if usb:
             return usb[0]
-        # "Computer output" goes here once it exists (plan item 9).
+        # Then the Mac's own sound, unless the helper says it has no permission yet (then the mic, below).
+        comp = [c for c in listed if c.get("kind") == "computer" and c.get("ok", True)]
+        if comp:
+            return comp[0]
         builtin = [c for c in listed if c.get("kind") == "builtin"] or \
                   [c for c in listed if not c.get("kind") and c.get("default")]
         return builtin[0] if builtin else None

@@ -89,6 +89,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Stage Lighting listens to the music (or your mixer) so the lights can follow the beat.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Stage Lighting listens to what this Mac is playing so the lights follow the music.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Stage Lighting talks to your lights on the local network.</string>
 </dict>
@@ -139,6 +141,9 @@ exit \$status
 LAUNCHER
 
 chmod +x "$APP/Contents/MacOS/Stage Lighting"
+# "Computer output": the small helper that captures what this Mac plays (needs macOS 14.2+ and swiftc; skipped quietly without).
+# Built BEFORE signing so the signature covers it. Info.plist above carries NSAudioCaptureUsageDescription for its permission prompt.
+if declare -F steezy_build_tap >/dev/null; then steezy_build_tap "$APP"; fi
 # The Steezy Studio certificate when there is one, so macOS asks for the mic once, not after every rebuild.
 if declare -F steezy_sign >/dev/null; then steezy_sign "$APP"; else codesign --force --deep --sign - "$APP" 2>/dev/null || true; fi
 

@@ -23,6 +23,10 @@ job with its own retune.
 """
 
 import os
+import re
+import json
+import platform
+import tempfile
 import array
 import socket
 import struct
@@ -627,6 +631,215 @@ def is_builtin_mic(name):
     return "microphone" in n and any(h in n for h in _BUILTIN_MIC_HINTS)
 
 
+# -- Computer output (2026-12-06): the sound this Mac is playing, as an input -------------------------
+# Steezy Studio builds a small helper, Contents/MacOS/steezy-tap, that captures what the Mac plays (a Core Audio
+# process tap, macOS 14.2+) and writes it to stdout: one header line "STEEZYTAP rate=<hz> ch=2 fmt=f32le\n", then raw
+# float32 little-endian interleaved stereo. stderr says "steezy-tap: waiting for System Audio Recording permission" while
+# macOS shows its prompt, then "steezy-tap: capturing". Exit 2 = macOS too old, 3 = tap refused, 4/5 = device errors.
+# A refused permission is NOT an error: the helper then delivers exact silence, so "never heard anything" is the tell.
+COMPUTER_CARD = "Computer output"
+COMPUTER_GAIN_DB = 0.0            # already a full-size signal: no boost
+TAP_SILENT_AFTER_S = 8.0          # capturing but not one non-zero sample for this long = permission refused (or nothing playing)
+TAP_STATUS_PATH = os.path.join(tempfile.gettempdir(), "stage_lighting_computer_output.json")
+
+
+def is_computer_output(name):
+    return (name or "").strip().lower() == COMPUTER_CARD.lower()
+
+
+def tap_helper_path():
+    """Where the helper is, or None: STEEZY_TAP (tests), else beside this Python in the app bundle (Contents/MacOS/steezy-tap).
+    An env override skips the macOS version check, so a fake helper can be tested anywhere."""
+    env = os.environ.get("STEEZY_TAP")
+    if env:
+        return env if os.access(env, os.X_OK) else None
+    if sys.platform != "darwin":
+        return None
+    try:
+        ver = tuple(int(x) for x in (platform.mac_ver()[0] or "0").split(".")[:2])
+    except ValueError:
+        ver = (0, 0)
+    if ver < (14, 2):
+        return None
+    for d in (os.path.dirname(os.path.abspath(sys.executable)),
+              os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "MacOS")):
+        cand = os.path.join(d, "steezy-tap")
+        if os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def write_tap_status(state, heard=False, path=None):
+    """state: "waiting" (permission prompt up), "capturing", "silent" (capturing, never heard anything), "unavailable"."""
+    try:
+        tmp = (path or TAP_STATUS_PATH) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"state": state, "heard": bool(heard), "t": time.time()}, f)
+        os.replace(tmp, path or TAP_STATUS_PATH)
+    except OSError:
+        pass
+
+
+def read_tap_status(path=None):
+    try:
+        with open(path or TAP_STATUS_PATH) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) and "state" in d else None
+    except (OSError, ValueError):
+        return None
+
+
+class _TapStream(object):
+    """The helper's output shaped like a sounddevice InputStream: start(), read(frames) -> (float32 frames x 2, overflow),
+    stop(), close(). Resamples to CAPTURE_RATE. While the helper has nothing to give (the permission prompt is up) read() hands
+    back silence at the stream's own pace, so the loop that calls it stays alive and no rebuild is triggered."""
+
+    def __init__(self, np, path, rate=CAPTURE_RATE):
+        self._np, self._path, self._rate = np, path, rate
+        self._proc = None
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        self._in_rate = None
+        self._exit_error = None
+        self._started = 0.0
+        self._heard = False
+        self._state = "waiting"
+        self._pos = 0.0                       # fractional read position (input samples) carried between blocks
+        self._tail = np.zeros((1, 2), dtype="float32")
+        self._closing = False
+
+    def start(self):
+        self._proc = subprocess.Popen([self._path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        self._started = time.monotonic()
+        write_tap_status("waiting")
+        threading.Thread(target=self._read_out, name="tap-out", daemon=True).start()
+        threading.Thread(target=self._read_err, name="tap-err", daemon=True).start()
+
+    def _set(self, state):
+        self._state = state
+        write_tap_status(state, self._heard)
+
+    def _read_err(self):
+        try:
+            for raw in iter(self._proc.stderr.readline, b""):
+                line = raw.decode("utf-8", "replace").strip()
+                if "waiting for System Audio Recording permission" in line:
+                    self._set("waiting")
+                elif "capturing" in line:
+                    self._set("capturing")
+        except (OSError, ValueError):
+            pass
+
+    def _read_out(self):
+        np = self._np
+        try:
+            head = b""
+            while not head.endswith(b"\n") and len(head) < 200:
+                c = self._proc.stdout.read(1)
+                if not c:
+                    raise EOFError
+                head += c
+            m = re.search(rb"rate=(\d+)", head)
+            if not head.startswith(b"STEEZYTAP") or not m:
+                raise ValueError("bad header %r" % head[:40])
+            self._in_rate = int(m.group(1))
+            if self._state == "waiting":
+                self._set("capturing")
+            while True:
+                chunk = self._proc.stdout.read(65536)
+                if not chunk:
+                    break
+                with self._lock:
+                    self._buf += chunk
+                    if len(self._buf) > 8 * 1024 * 1024:       # a stalled reader: drop the oldest, never grow
+                        del self._buf[:len(self._buf) - 4 * 1024 * 1024]
+        except Exception as e:
+            self._exit_error = repr(e)
+        rc = self._proc.poll() if self._proc else None
+        if rc is None and self._proc is not None:
+            try:
+                rc = self._proc.wait(timeout=1.0)
+            except Exception:
+                rc = None
+        if self._closing:
+            return                                   # we stopped it ourselves: not a failure
+        if rc not in (0, None) or self._exit_error:
+            msg = "steezy-tap exited %s %s" % (rc, self._exit_error or "")
+            self._set("unavailable")                 # before the error is visible, so a reader of both sees them agree
+            self._exit_error = msg
+        else:
+            self._exit_error = self._exit_error or "steezy-tap ended"
+
+    def read(self, frames):
+        np = self._np
+        step = None
+        out = None
+        # Like a sound card's read: wait for the audio (it comes in the helper's own chunk size, so a block can be a few ms short).
+        # Only a helper that has not started delivering yet (the permission prompt) gets silence at the block's own pace; one that
+        # was delivering and stops gets a quarter second of grace first.
+        deadline = time.monotonic() + (0.25 if self._in_rate else frames / float(self._rate))
+        while out is None:
+            if self._exit_error:
+                raise RuntimeError(self._exit_error)
+            with self._lock:
+                rate_in = self._in_rate
+                if rate_in:
+                    ratio = rate_in / float(self._rate)
+                    need_in = int(frames * ratio) + 2
+                    if len(self._buf) >= (need_in + 1) * 8:
+                        raw = bytes(self._buf[:need_in * 8])
+                        step = ratio
+                        # consume only what these output frames used
+                        used = int(frames * ratio)
+                        del self._buf[:used * 8]
+                        out = np.frombuffer(raw, dtype="<f4").reshape(-1, 2)
+                        carry = used
+            if out is None:
+                if time.monotonic() >= deadline:
+                    # Nothing to hand back yet: silence, at the stream's own pace (see class doc).
+                    self._maybe_silent()
+                    return np.zeros((frames, 2), dtype="float32"), False
+                time.sleep(0.002)
+        if step == 1.0:
+            block = np.array(out[:frames], dtype="float32")
+        else:
+            x = np.arange(frames) * step
+            i0 = x.astype(int)
+            fr = (x - i0).astype("float32")[:, None]
+            block = (out[i0] * (1.0 - fr) + out[i0 + 1] * fr).astype("float32")
+        if not self._heard and float(np.abs(block).max()) > 1e-6:
+            self._heard = True
+            self._set("capturing")
+        self._maybe_silent()
+        return block, False
+
+    def _maybe_silent(self):
+        if (not self._heard and self._state == "capturing"
+                and time.monotonic() - self._started > TAP_SILENT_AFTER_S):
+            self._set("silent")
+
+    def stop(self):
+        pass
+
+    def close(self):
+        self._closing = True
+        p, self._proc = self._proc, None
+        if p is not None:
+            try:
+                p.terminate()
+                p.wait(timeout=1.5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            for f in (p.stdout, p.stderr):
+                try:
+                    f.close()
+                except Exception:
+                    pass
+
+
 def _mac_input_volume(set_to=None, run=None):
     """The Mac's input level (0-100) for the default input, read or set; None when it can't be (not a Mac)."""
     run = run or subprocess.run
@@ -641,6 +854,7 @@ def _mac_input_volume(set_to=None, run=None):
 
 class Ui24Source:
     """One input stream, fanned out to beat consumers and mic-light gates."""
+    computer = False        # True for the Computer output card (see __init__); a class default so a bare instance still works
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -659,6 +873,13 @@ class Ui24Source:
         self.builtin_mic = is_builtin_mic(self.device)
         if self.builtin_mic:
             gain_db = BUILTIN_MIC_GAIN_DB
+        self.computer = is_computer_output(self.device)
+        if self.computer:
+            # The Mac's own sound: a stereo mix at full scale. One mixed-down feed (the snare is derived from it, as for a DJ
+            # mix), no mic lights (nobody is on a mic), no boost.
+            gain_db = COMPUTER_GAIN_DB
+            self.beat_mode = "mix"
+            self.beat_channels = [1, 2]
         self._mic_volume_was = None
         self.input_gain_db = gain_db
         self.input_gain = 10.0 ** (gain_db / 20.0)
@@ -726,7 +947,12 @@ class Ui24Source:
     # -- lifecycle ------------------------------------------------------------
     def open(self):
         import numpy as np
-        import sounddevice as sd
+        try:
+            import sounddevice as sd
+        except ImportError:
+            if not self.computer:
+                raise
+            sd = None
         self._np = np
 
         try:
@@ -734,7 +960,7 @@ class Ui24Source:
         except Exception:
             # A miss has already rescanned inside _find_device; doing it again only doubles the
             # PortAudio restart every 5s while the mixer is away.
-            if not (self.device and _scan_devices(sd, self.device.lower())):
+            if self.computer or not (self.device and _scan_devices(sd, self.device.lower())):
                 raise
             # The mixer dropped off USB and came back (or is still away). PortAudio's device list
             # is the one it took at init, and it STILL lists the old "Ui24" entry, so the name
@@ -755,7 +981,13 @@ class Ui24Source:
 
     def _open_stream(self, sd, fresh):
         np = self._np
-        idx, info = _find_device(sd, self.device, fresh=fresh)
+        if self.computer:
+            path = tap_helper_path()
+            if path is None:
+                raise RuntimeError("Computer output needs macOS 14.2 or newer and the steezy-tap helper in the app")
+            idx, info = -1, {"name": COMPUTER_CARD, "max_input_channels": 2}
+        else:
+            idx, info = _find_device(sd, self.device, fresh=fresh)
         # Only kick/snare must fit (2026-12-02, sound-card picker): a mic light past a smaller card's channels hears silence
         # (_process feeds its gate 0), so picking a 2-channel interface never fails on the desk's mic slots.
         need = max(self.beat_channels)
@@ -776,6 +1008,8 @@ class Ui24Source:
         # Filter state per decimated feed, so block boundaries do not produce a click that the
         # onset detector would happily report as a drum hit.
         self._tail = {}
+        if self.computer:
+            return idx, info, _TapStream(np, path)
         stream = sd.InputStream(device=idx, channels=info["max_input_channels"],
                                 samplerate=CAPTURE_RATE, blocksize=BLOCK_FRAMES,
                                 dtype="float32", latency=CAPTURE_LATENCY_S)
@@ -1008,7 +1242,7 @@ class Ui24Source:
         for i, slot in enumerate(slots):
             ch = slot["channel"]
             allow = True
-            if ch is None or ch > n_ch:
+            if ch is None or ch > n_ch or self.computer:
                 # Unassigned, or pointed past what this stream actually offers. Feed the gate
                 # silence rather than skipping it, so a gate that was open shuts instead of
                 # staying stuck on at whatever it last reached.
