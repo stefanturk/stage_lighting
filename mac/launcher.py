@@ -82,6 +82,7 @@ def apply_overrides(sl, data: str, lan: bool = False) -> None:
     sl.DIAG_LOG = d / "bulb_diag.log"
     sl.HIST_DIR = d / "telemetry"
     sl.webbrowser = None
+    sl.LISTEN_LOCAL_ONLY = not lan
     if not lan:
         base = sl.ThreadingHTTPServerImpl
 

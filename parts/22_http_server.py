@@ -366,6 +366,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 _cache["key"] = _key
                 _cache["body"] = body
                 self._json_bytes(body)
+            elif self.path == "/dash_addr":
+                # Where another device can open this dashboard (None = hide the Admin QR).
+                self._json({"url": _dash_address(self.server.server_address[1])})
             elif self.path == "/state":
                 _now_c = time.monotonic()
                 if (_state_cache["body"] is not None

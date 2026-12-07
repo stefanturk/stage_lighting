@@ -2981,7 +2981,7 @@
     <!-- Dashboard QR (2026-12-05): hand a few people this page. The QR is the link: tap it to open
          the dashboard in a new tab, or scan it from another device. Drawn when Admin opens, from
          the address this page is being viewed at, so it works off the router too. -->
-    <a id="dash-qr" class="dash-qr" href="/" target="_blank" rel="noopener">
+    <a id="dash-qr" class="dash-qr" href="/" target="_blank" rel="noopener" style="display:none">
       <span class="dash-qr-img" id="dash-qr-img"></span>
       <span>Play on this device</span>
     </a>
@@ -6736,16 +6736,20 @@ var qrcode = function() {
   // setup controls take the show controls' place under it. The four windows it opens sit over
   // it, so closing one of them lands back here; exitAdmin() is their way all the way out.
   // The /state poll keeps its normal rate here -- the meters and the stage are both live.
-  // The dashboard QR on the Admin page: the address this page is open at, as a QR you can scan or
-  // tap. Built each time Admin opens (cheap) so it follows the address if it changed.
-  function renderDashQr() {
+  // The dashboard QR on the Admin page: the LAN address the server reports (/dash_addr), as a QR you can scan or
+  // tap. Hidden when the server only listens on this computer. Built each time Admin opens.
+  async function renderDashQr() {
     const a = document.getElementById('dash-qr'), box = document.getElementById('dash-qr-img');
     if (!a || !box || typeof qrcode !== 'function') return;
-    const url = location.origin + '/';
+    a.style.display = 'none';                       // hidden until the server names an address
+    let url = null;
+    try { url = (await (await fetch('/dash_addr')).json()).url; } catch (e) {}
+    if (!url) { box.innerHTML = ''; return; }       // this computer only: nobody else can open it
     a.href = url;
     try {
       const q = qrcode(0, 'M'); q.addData(url); q.make();
       box.innerHTML = q.createSvgTag({cellSize: 6, margin: 4, scalable: true});
+      a.style.display = '';
     } catch (e) { box.innerHTML = ''; }
   }
   function openAdmin()  { document.body.classList.add('admin-mode'); _undoStack.length = 0; _paintUndo(); renderDashQr(); syncDriftAllSlider(); }

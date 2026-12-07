@@ -470,6 +470,27 @@ def _lan_iface():
             got = _iface_addr(route)
     return got
 
+# True when the server only listens on this computer (the Mac app, unless phone access is on).
+# mac/launcher.py sets it. Nothing else can open a localhost address, so the Admin QR hides then.
+LISTEN_LOCAL_ONLY = False
+
+
+def _dash_address(port):
+    """The address to put in the Admin "Play on this device" QR, or None when nobody else can
+    open it: None when the server listens on this computer only, and None when no LAN address is
+    found. The address is the one the default route leaves by (what _lan_iface finds), as a plain
+    IP, never a .lan or .local name (a phone often cannot resolve those)."""
+    if LISTEN_LOCAL_ONLY:
+        return None
+    try:
+        got = _lan_iface()
+    except Exception:
+        got = None
+    if not got or not got[0] or str(got[0]).startswith('127.'):
+        return None
+    return "http://%s:%d/" % (got[0], int(port))
+
+
 # The router's client-mode ("bridge") interface, by name. sta1 is what this GL.iNet actually
 # calls it — verified live 2026-09-16, `wireless.sta.ifname='sta1'` on radio1. The other two are
 # the names other OpenWrt/GL builds use, kept so a re-flash or a different box still self-detects.
