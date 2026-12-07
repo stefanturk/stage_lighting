@@ -176,7 +176,7 @@ class _EngineBrightnessCrossfadeMixin:
     # CALLED the light is bright warm white. A Disco Ball light is otherwise completely dark;
     # a light dedicated to Audience / Stage / Background is otherwise an ordinary light that
     # follows the scene.
-    SPOT_LIGHT_SPOTS = ("disco", "audience", "stage", "background")
+    SPOT_LIGHT_SPOTS = ("disco", "audience", "stage")
 
     def _spot_called(self, spot):
         """Is this spot called right now? Disco Ball: the switch or the scene, the same rule the

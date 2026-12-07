@@ -473,7 +473,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # Hollywood left for the fixed row 2026-10-31 ("Hollywood does not deserve to be a Hold
     # scene ... like a second Dim"): see WAKE_SCENES.
     HOLD_SCENES = ["stage", "everywhereallatonce", "lightsabers",
-                   "audience", "background", "siren", "strobe", "discoball"]
+                   "audience", "siren", "strobe", "discoball"]
     # The scenes Auto Dim treats as "already dim": sitting on one with Auto Dim on arms it in
     # place, and music wakes the stage into a scene from it. Hollywood joined Dim and Off
     # 2026-10-31 ("If Im in hollywood and the band starts playing, take it to a scene as if it
@@ -499,7 +499,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # caught offline rather than on stage.
     SCENE_NAMES = frozenset({
         "off", "all", "strobe", "pulse",
-        "stage", "everywhereallatonce", "audience", "background",
+        "stage", "everywhereallatonce", "audience",
         "lightsabers", "siren", "stars", "hollywood", "discoball",
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
@@ -524,7 +524,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # manual hold: the auto-cycler may still rotate away from either.
     PULSE_MUTE_SCENES = {"off", "strobe", "pulse", "lightsabers", "siren", "stars",
                          "hollywood", "discoball"}
-    SLEW_SCENES = {"all", "off", "stage", "audience", "background", "checkers",
+    SLEW_SCENES = {"all", "off", "stage", "audience", "checkers",
                    "everywhereallatonce"}
     STRIP_SLEW_S = 0.5
     # Inter-frame smoothing for the ANIMATED scenes — the ones that used to snap.
@@ -658,7 +658,6 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # Center Front) is the one location scene left.
         "stage":       {"kind": "location", "direction": "converge"},
         "audience":    {"kind": "location", "direction": "converge"},
-        "background":  {"kind": "location", "direction": "converge"},
         # Split blooms centre-out too (2026-10-07: "roll out the primary color (plus sparkles
         # animating) everywhere and then start the animation"). Its own device-paced wipe ran on
         # the beat and could be cut short; the split line now waits for this reveal to finish.
@@ -743,7 +742,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # their own schedule, a moving front, their own blast colour) or paint around _set_slot
     # (Pulse writes its bulbs with _set_light and fades its strips on its own thread).
     OWN_COLOR_WASH = frozenset({"ocean", "mirror", "subdivide", "checkers", "split", "stage",
-                                "audience", "background", "all", "everywhereallatonce",
+                                "audience", "all", "everywhereallatonce",
                                 "fireworks", "pulse", "off"})
     REMAP_FADE_BLEND_S = 0.6    # per-light blend for FADE_COLOR_SCENES (they used to melt over 2s)
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader

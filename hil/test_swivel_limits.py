@@ -157,7 +157,7 @@ m = re.search(r"const PT_SPOTS = (\[.*?\]);", UI, re.S)
 spots = m.group(1) if m else ""
 check("Left limit and Right limit are Pointing targets, after the others",
       "['limit_l', 'Left limit']" in spots and "['limit_r', 'Right limit']" in spots
-      and spots.index("'background'") < spots.index("'limit_l'") < spots.index("'limit_r'"), spots)
+      and spots.index("'mic4'") < spots.index("'limit_l'") < spots.index("'limit_r'"), spots)
 check("...no Stationary tab on them", "limit" not in re.search(r"const PT_STAT_SPOTS = \[.*?\];", UI).group(0))
 check("No limit button sends point_clear", "No limit" in UI and "point_clear" in UI)
 fav = UI[UI.index("function buildFavoritesView"):UI.index("function _updateFavoritesRings")]

@@ -359,13 +359,12 @@ class _EngineSetSceneMixin:
                     # speedup below. Frame-rate polling picks it up within ~1 frame (~25-40ms).
                     self._tls.stop.wait(self._frame_wait_dt())
             self._start(_all_thread)
-        elif name in ("stage", "audience", "background"):
+        elif name in ("stage", "audience"):
             # Stage lights both stage rows; Audience / Background (2026-10-12) light just their
             # row(s) -- 1 or 2 depending on the map, and none at all (everything rests dim) on a
             # map without that row. Everything else drops to the LOCATION_REST_MIN floor.
             zone_of = {"stage": self._stage_zone,
-                       "audience": lambda: self._slot_zone(SLOT_AUDIENCE),
-                       "background": lambda: self._slot_zone(SLOT_BACKGROUND)}[name]
+                       "audience": lambda: self._slot_zone(SLOT_AUDIENCE)}[name]
             def _mid_thread():
                 self._stop_drift()   # cascade owns the zone; drift would snap it all on at once
                 mid = zone_of()

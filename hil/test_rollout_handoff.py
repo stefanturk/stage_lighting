@@ -215,7 +215,7 @@ def main():
     eng = sl.SceneEngine(sl.VirtualDriver(8), None, sl.TapTempo())
     authored = set(eng.AUTHORED_REVEAL_SCENES)
     check("all the authored-rollout scenes are in the set",
-          authored == {"checkers", "stage", "audience", "background"},
+          authored == {"checkers", "stage", "audience"},
           "%s" % sorted(authored))
     check("...derived from SCENE_ROLLOUT, not hand-listed",
           "SCENE_ROLLOUT.items()" in _src.stage_source().split(

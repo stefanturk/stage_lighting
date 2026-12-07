@@ -73,6 +73,6 @@ check("a just-ticked light flashes white", O(3) == W)
 e._spot_flash["a3"] = time.monotonic() - 1.0
 check("...and the flash ends", O(3) == (9, 8, 7, True))
 check("Disco Ball scene and spots are known", "discoball" in sl.SceneEngine.FRONT_WHITE_SCENES
-      and sl.SceneEngine.SPOT_LIGHT_SPOTS == ("disco", "audience", "stage", "background"))
+      and sl.SceneEngine.SPOT_LIGHT_SPOTS == ("disco", "audience", "stage"))
 print("PASS" if not FAILED else "FAIL: %s" % ", ".join(FAILED))
 sys.exit(0 if not FAILED else 1)

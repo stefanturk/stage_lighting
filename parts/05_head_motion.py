@@ -133,10 +133,8 @@ class HeadMotion:
         "lightsabers": dict(block="spin", kind="reset", team="mirror", sync=True, half=True,
                             reverse=True, beats=6, lit_max=260.0, opening=1,
                             pan=MAX_PAN_DEG, lean=(50, 82), mode="rise"),
-        # Audience / Background: bright beams sweeping back and forth over that zone.
+        # Audience: bright beams sweeping back and forth over that zone.
         "audience": dict(block="orbit", team="mirror", beats=16, az=0, pan=60, lean=65, nod=6),
-        "background": dict(block="orbit", team="mirror", beats=16, az=180, pan=35, lean=60,
-                           nod=6),
         # Siren: low, swinging all the way round and back, lit both ways and never dark, flashing
         # between the colour and its opposite (2026-10-16: "keep flashing even when going to
         # the other way"; was a lit lap and a dark snap back in red / blue). SIREN_FLIPS.
@@ -221,7 +219,7 @@ class HeadMotion:
     # like 25% of the time"; sim measured Everywhere 23%, Checkers 52%, Lightsabers 56%,
     # Subdivide 71%, Fireworks 75%, Split 78% lit). Only their moves' dark travel is left
     # (LIT_SHARE_MIN).
-    HEAD_FULL = {"audience": "full", "stage": "full", "background": "colour", "siren": "colour",
+    HEAD_FULL = {"audience": "full", "stage": "full", "siren": "colour",
                  "radar": "colour", "ghosts": "colour",
                  "subdivide": "colour", "checkers": "colour", "everywhereallatonce": "colour",
                  "split": "colour", "fireworks": "colour", "lightsabers": "colour"}
@@ -753,8 +751,8 @@ class HeadMotion:
     # left limit is the top of the range.
     LIMIT_SPOTS = ("limit_l", "limit_r")
     LIMIT_MIN_W = 10.0          # a squeeze target narrower than this: use the whole limited range
-    SPOTS = ("audience", "background", "stage", "mic1", "mic2", "mic3", "mic4", "disco") + LIMIT_SPOTS
-    SPOT_SCENES = ("audience", "background", "stage")     # sway round their saved spot
+    SPOTS = ("audience", "stage", "mic1", "mic2", "mic3", "mic4", "disco") + LIMIT_SPOTS
+    SPOT_SCENES = ("audience", "stage")     # sway round their saved spot
     POINT_ALIVE_S = 10.0        # the Pointing page went quiet this long: heads back to the scene
     POINT_DIM = 0.3             # the heads not being aimed: dim white (over DmxOutput.BEAM_CUT)
     OV_IN_S, OV_OUT_S = 0.6, 1.5
@@ -803,7 +801,7 @@ class HeadMotion:
             return self._aim, 0.0
         if name in self.LIMIT_SPOTS:    # unset: a quarter turn off the audience, 30 degrees up
             return self._aim + (90.0 if name == "limit_l" else -90.0), 60.0
-        spec = self.HEAD_MOVES.get(name if name in ("audience", "background", "stage")
+        spec = self.HEAD_MOVES.get(name if name in ("audience", "stage")
                                    else "audience")
         sign = side if spec.get("team") == "mirror" else 1
         c = spec["az"] * sign + self._aim
@@ -1173,7 +1171,7 @@ class HeadMotion:
         "heartbeat": "heart", "radar": "plus", "split": "triangles", "checkers": "squares",
         "disco": "crazytri", "shift": "triangles",
         "everywhereallatonce": "tri", "siren": "ugly", "strobe": "star",
-        "lightsabers": "cactus", "stage": "plus", "audience": "holes", "background": "knee",
+        "lightsabers": "cactus", "stage": "plus", "audience": "holes",
         "all": "star", "discoball": "bowtie", "hollywood": "bowtie", "pulse": "bowtie", "off": "crazytri",
     }
     SCORP_SHAPES_BREATHE_S = 10.0   # Linear off: every shape breathes, slower than the 6 s linear one
@@ -1223,7 +1221,6 @@ class HeadMotion:
         "lightsabers": (True, "rainbowdots", "breathe",     "multi", "ripple"),
         "stage":     (False, "longlines",   "glide",        "match", "together"),
         "audience":  (False, "longlines",   "glide",        "match", "together"),
-        "background": (False, "longlines",  "glide",        "match", "together"),
         # Normal ("Make ALL's Laser just be flat and wide and stable at 0 degrees")
         "discoball": (False, "longlines",   "glide",        "match", "together"),
         "all":       (False, "longlines",   "flat",         "match", "together"),

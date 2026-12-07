@@ -59,7 +59,7 @@ class _EngineGlideIntroMixin:
             for i in bulb_idx:
                 self._set_light(i, *target[i])
 
-    LOCATION_SCENES = frozenset({'stage', 'audience', 'background'})
+    LOCATION_SCENES = frozenset({'stage', 'audience'})
 
     def _apply_drift_to_scene(self, from_color_change=False):
         # Location scenes: push the SAME flat frame the maintenance loop paints, over the

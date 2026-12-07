@@ -1388,7 +1388,7 @@
     .md.off  { background: #181818; border: 1px solid #222; }
 
     /* Scene appearances */
-    .s-stage, .s-everywhereallatonce, .s-audience, .s-background { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
+    .s-stage, .s-everywhereallatonce, .s-audience { background: #0d0d0d; border-color: #1a1a1a; color: #aaa; }
     /* Hold-row scenes (2026-10-12) */
     .s-lightsabers { background: linear-gradient(135deg, #3a0d12 0 50%, #0d1a3a 50% 100%); border-color: #2a2030; color: #ddd; }
     .s-discoball   { background: radial-gradient(circle at 50% 40%, #fff 0 8%, #8a93a8 9% 40%, #1a1d26 41%); color: #fff; }
@@ -5889,7 +5889,6 @@ var qrcode = function() {
     { id: 'everywhereallatonce', cls: 's-everywhereallatonce', label: 'Everywhere', icon: '✦' },
     { id: 'lightsabers', cls: 's-lightsabers', label: 'Lightsabers', icon: '⚔' },
     { id: 'audience',  cls: 's-audience', label: 'Audience',   icon: '👥' },
-    { id: 'background', cls: 's-background', label: 'Background', icon: '🌄' },
     { id: 'siren',     cls: 's-siren',    label: 'Siren',      icon: '🚨' },
     { id: 'strobe',    cls: 's-strobe',   label: 'Strobe',     icon: '⚡' },
     { id: 'discoball', cls: 's-discoball', label: 'Disco Ball', icon: '✨' },
@@ -10141,7 +10140,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   let _ptOpen = false, _ptSpot = 'disco', _ptHead = null, _ptEdit = false;
   let _ptUndo = [], _ptLocal = {}, _ptAlive = null;
   const PT_SPOTS = [['disco', 'Disco Ball'], ['audience', 'Audience'], ['stage', 'Stage'],
-                    ['background', 'Background'], ['mic1', 'Mic 1'], ['mic2', 'Mic 2'],
+                    ['mic1', 'Mic 1'], ['mic2', 'Mic 2'],
                     ['mic3', 'Mic 3'], ['mic4', 'Mic 4'],
                     // last, so on the iPad the two wrap onto a line of their own
                     ['limit_l', 'Left limit'], ['limit_r', 'Right limit']];
@@ -10263,7 +10262,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   }
 
   // Which spots can have stationary lights dedicated to them (not the mics).
-  const PT_STAT_SPOTS = ['disco', 'audience', 'stage', 'background'];
+  const PT_STAT_SPOTS = ['disco', 'audience', 'stage'];
   const _swivelNum = (start) => {
     const n = headPoint && headPoint.head_nums && headPoint.head_nums[String(start)];
     return n != null ? n : '?';
