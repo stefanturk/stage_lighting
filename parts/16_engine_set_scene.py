@@ -781,6 +781,10 @@ class _EngineSetSceneMixin:
             self._start(lambda: self._ghosts_loop(r, g, b))
         elif name == "radar":
             self._start(lambda: self._radar_loop(r, g, b))
+        elif name == "jellyfish":
+            self._start(lambda: self._jellyfish_loop(r, g, b))
+        elif name == "ripple":
+            self._start(lambda: self._ripple_loop(r, g, b))
         elif name == "disco":
             self._start(lambda: self._disco_loop(r, g, b))
         elif name == "strobe":

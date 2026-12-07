@@ -185,6 +185,13 @@ class HeadMotion:
         # Radar: both heads turn the way the wedge does, at its rate, lit; at the end of the
         # travel one goes dark and jumps back while the other is still lit (block "sweep").
         "radar": dict(block="sweep", team="together", beats=8, pan=MAX_PAN_DEG, lean=60),
+        # Jellyfish (2026-12-06): a slow drifting Lissajous like Ghosts but a little higher, so the
+        # beams float. Ripple: a mirrored pendulum, one way then the other, like the ripples'
+        # left / right turns.
+        "jellyfish": dict(block="liss", team="mirror", beats=48, az=0, pan=30, lean=60, nod=10,
+                          pace="calm"),
+        "ripple": dict(block="spin", kind="pendulum", team="mirror", beats=8, pan=60, lean=55,
+                       nod=0, steady=True),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -220,7 +227,7 @@ class HeadMotion:
     # Subdivide 71%, Fireworks 75%, Split 78% lit). Only their moves' dark travel is left
     # (LIT_SHARE_MIN).
     HEAD_FULL = {"audience": "full", "stage": "full", "siren": "colour",
-                 "radar": "colour", "ghosts": "colour",
+                 "radar": "colour", "ghosts": "colour", "jellyfish": "colour", "ripple": "colour",
                  "subdivide": "colour", "checkers": "colour", "everywhereallatonce": "colour",
                  "split": "colour", "fireworks": "colour", "lightsabers": "colour"}
     MAX_LEAN_DEG = 90.0         # the hard limit (level); Rainbow's arc goes all the way down
@@ -1166,6 +1173,7 @@ class HeadMotion:
     SCORP_SHAPES_ALT = {
         "ocean": "morecircles", "sparkle": "shortcircles", "aurora": "squares",
         "ghosts": "morecircles", "chase": "cactus", "stars": "star",
+        "jellyfish": "smallcircles", "ripple": "tri",
         "fireworks": "smallcircles", "subdivide": "triangles", "mirror": "plus",
         "rainbow": "holes", "layers": "knee", "core": "bigsquare", "normie": "smallcircles",
         "heartbeat": "heart", "radar": "plus", "split": "triangles", "checkers": "squares",
@@ -1197,6 +1205,8 @@ class HeadMotion:
         "sparkle":   (True,  "dots",        "breathe",      "match", "random"),
         "aurora":    (True,  "rainbowdots", "glide",        "multi", "mirror"),
         "ghosts":    (True,  "longlines",   "both",         "match", "mirror"),
+        "jellyfish": (True,  "sine",        "glide",        "match", "ripple_soft"),
+        "ripple":    (True,  "longlines",   "glide",        "match", "mirror"),
         "chase":     (False, "longlines",   "breathe",      "match", "ripple_soft"),
         "stars":     (True,  "dots",        "glide",        "match", "random"),
         # Standard

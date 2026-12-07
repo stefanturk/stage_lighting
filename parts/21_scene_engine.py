@@ -166,6 +166,8 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     SPEED_STROBE     = [2.0, 1.0, 0.5, 0.25]
     # Hold-row scenes (2026-10-12). Slow/Med/Fast/Ultra.
     SPEED_LIGHTSABERS = [4.0, 2.0, 1.0, 0.5]   # (2x slower 2026-12-06) beats each side holds before the swap
+    SPEED_JELLYFISH   = [48.0, 24.0, 12.0, 6.0]   # beats for one bell to run the length of a strip (Jellyfish, new 2026-12-06)
+    SPEED_RIPPLE      = [8.0, 4.0, 2.0, 1.0]      # beats between ripples; they alternate left / right (Ripple, new 2026-12-06)
     SPEED_WAVE        = [8.0, 4.0, 2.0, 1.0]    # (2x slower 2026-12-06) beats for one pass across the stage (4x faster 2026-10-12)
     SPEED_SIREN       = [16.0, 8.0, 4.0, 2.0]   # (2x slower 2026-12-06) beats for a full left + right cycle (a burst each)
     SPEED_STARS       = [12.0, 8.0, 4.0, 2.0]   # (2x slower 2026-12-06) beats a star takes to twinkle in and out
@@ -454,12 +456,12 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     SCENE_GROUPS = {
         # Stars moved here from Hold 2026-10-17 ("Stars doesnt need to be hold, should be dark").
         # Ghosts and Radar (2026-10-18): a 6th option each.
-        "DARK": ["ocean", "chase", "ghosts", "aurora", "sparkle", "stars"],
+        "DARK": ["ocean", "chase", "ghosts", "aurora", "sparkle", "stars", "jellyfish"],
         # Layers and Shift (2026-10-17): the row scenes, a 5th option each (_row_bands).
         # Normie joined from the fixed row 2026-10-31 ("Normie is actually probably a Standard
         # scene").
         "STANDARD": ["mirror", "subdivide", "layers", "rainbow", "normie", "core", "fireworks"],
-        "CRAZY": ["split", "checkers", "shift", "disco", "heartbeat", "radar"],
+        "CRAZY": ["split", "checkers", "shift", "disco", "heartbeat", "radar", "ripple"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"] + SCENE_GROUPS["CRAZY"]
     # The Hold row (2026-10-12, replaced Location; sits below Crazy): made-to-hold scenes, in
@@ -504,7 +506,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         "rainbow", "ocean", "split", "checkers",
         "sparkle", "chase", "fireworks", "disco",
         "aurora", "mirror", "subdivide", "heartbeat",
-        "shift", "layers", "normie", "core", "ghosts", "radar",
+        "shift", "layers", "normie", "core", "ghosts", "radar", "jellyfish", "ripple",
     })
     # Scenes the operator has PINNED by hand. Nothing automatic may move them, flash on them, or
     # park over them: picking one of these is an explicit statement that the rig should stop
@@ -654,6 +656,8 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         "core":        {"kind": "bloom", "gate_strips": True},
         "ghosts":      {"kind": "bloom", "gate_strips": True},
         "radar":       {"kind": "bloom", "gate_strips": True},
+        "jellyfish":   {"kind": "bloom", "gate_strips": True},
+        "ripple":      {"kind": "bloom", "gate_strips": True},
         # Front/Back/Left/Right/Center were retired 2026-10-12 for the Hold row. Stage (was
         # Center Front) is the one location scene left.
         "stage":       {"kind": "location", "direction": "converge"},
