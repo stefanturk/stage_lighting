@@ -227,9 +227,11 @@ def main():
           "silence-row" in ui and 'id="silence-slider"' in ui
           and not re.search(r'id="silence-slider"[^>]*hidden', ui))
     check("dragging it posts sound_floor", "JSON.stringify({ sound_floor: soundFloor })" in ui)
-    check("it uses the SAME curve as a mic light's threshold",
-          "_sliderToRaw(Number(document.getElementById('silence-slider').value))" in ui
-          and "_rawToSlider(soundFloor)" in ui)
+    # Since 2026-12-06 the handle sits on the meter's own dB scale (a segmented bar with a
+    # peak hold), not the mic light's curve, so it lands exactly where the bar would reach.
+    check("the handle is on the meter's own dB scale",
+          "_silSliderToRaw(document.getElementById('silence-slider').value)" in ui
+          and "_silRawToSlider(soundFloor)" in ui and 'id="sil-peak"' in ui)
     check("the line is drawn only on the kick and snare channels",
           "ch === beatChannels[0] || ch === beatChannels[1]" in ui)
     # The tick sits on the grid's bar, and that bar is on the dB scale (2026-12-05) -- the line

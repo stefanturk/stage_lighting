@@ -2225,13 +2225,29 @@
                                  font-size: 11px; color: #888; margin-bottom: 6px; }
     .silence-row .silence-head b { color: #e0a944; font-weight: 600; }
     .silence-row .silence-head span.silence-now { color: #6a8; }
-    /* The same look as the other fader meters (2026-12-06): a dark track and an amber handle in
-       the colour of the silence line it moves, not the browser's blue slider. */
-    .silence-row input[type=range] { width: 100%; -webkit-appearance: none; appearance: none;
-                                     height: 22px; border-radius: 4px; background: #1a1a1a; outline: none; margin: 0; }
-    .silence-row input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 10px; height: 30px;
+    /* The silence meter (2026-12-06): the same look as the channel meters. A segmented bar on the
+       dB scale shows the louder of Kick and Snare (green bar = level now, grey = held peak, which
+       falls after 3 s), the dB ruler sits under it, and the amber handle IS the threshold: it
+       sits where the bar would reach at that level, so the bar going past it means "not silent". */
+    .sil-meter { position: relative; height: 26px; }
+    .sil-track { position: absolute; inset: 0; background: #1a1a1a; border-radius: 4px; overflow: hidden; }
+    .sil-track i, .sil-track u { position: absolute; left: 0; top: 0; bottom: 0; width: 0%;
+                                 text-decoration: none; }
+    .sil-track i { background: #555; }
+    .sil-track i.above, .sil-track u.above { background: #44e07a; }
+    .sil-track u { background: #2bb3a0; }
+    .sil-track u.above { background: #44e07a; }
+    /* Segments: thin dark gaps every 2% of the scale laid over the bars. */
+    .sil-seg { position: absolute; inset: 0; pointer-events: none;
+               background: repeating-linear-gradient(90deg, transparent 0, transparent calc(2% - 2px), #1a1a1a calc(2% - 2px), #1a1a1a 2%); }
+    .sil-ruler { margin-top: 2px; flex: none; }
+    .silence-row input[type=range] { position: absolute; inset: 0; width: 100%; height: 26px; margin: 0;
+                                     -webkit-appearance: none; appearance: none; background: transparent; outline: none; }
+    .silence-row input[type=range]::-webkit-slider-runnable-track { background: transparent; height: 26px; }
+    .silence-row input[type=range]::-moz-range-track { background: transparent; height: 26px; }
+    .silence-row input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 6px; height: 34px; margin-top: -4px;
                                      border-radius: 3px; background: #e0a944; border: none; cursor: pointer; }
-    .silence-row input[type=range]::-moz-range-thumb { width: 10px; height: 30px; border-radius: 3px;
+    .silence-row input[type=range]::-moz-range-thumb { width: 6px; height: 34px; border-radius: 3px;
                                      background: #e0a944; border: none; cursor: pointer; }
     .silence-hint { font-size: 10px; color: #666; margin: 6px 0 0; line-height: 1.45; }
     /* Disabled position dot in mapping assign step (cross out with ✕) */
@@ -3241,8 +3257,15 @@
           <span class="silence-now" id="silence-now">now 0</span>
           <b id="silence-thresh">5000</b>
         </div>
-        <input type="range" id="silence-slider" min="0" max="1000" step="1" value="0"
-               oninput="onSoundFloorInput()">
+        <div class="sil-meter">
+          <div class="sil-track">
+            <i id="sil-peak"></i><u id="sil-live"></u>
+            <span class="sil-seg"></span>
+          </div>
+          <input type="range" id="silence-slider" min="0" max="1000" step="1" value="0"
+                 oninput="onSoundFloorInput()">
+        </div>
+        <div class="level-meter-ruler sil-ruler" id="sil-ruler" title="dB below clipping. 0 would be the loudest the input can carry."></div>
         <p class="silence-hint">Play at show volume, then drag the line to just under the kick and
           snare bars. Below it the rig calls the room silent and Auto Dim parks the stage.</p>
       </div>
@@ -8013,7 +8036,9 @@ var qrcode = function() {
   function dbText(raw) { const db = levelDb(raw); return db > -99 ? `${Math.round(db)} dB` : '-∞ dB'; }
   // The dB ruler above the meters: -10/-20/-30/-40/-50 dB below clipping. Built once.
   (function _buildLevelRuler() {
-    const ruler = document.getElementById('level-meter-ruler');
+    for (const id of ['level-meter-ruler', 'sil-ruler']) _buildRulerInto(document.getElementById(id));
+  })();
+  function _buildRulerInto(ruler) {
     if (!ruler) return;
     for (const db of [-10, -20, -30, -40, -50]) {
       const pct = (db - METER_DB_LO) / -METER_DB_LO * 100;
@@ -8023,7 +8048,7 @@ var qrcode = function() {
       m.textContent = String(db);
       ruler.appendChild(m);
     }
-  })();
+  }
 
   // Same tiers as AUDIO_CONF_LOW/AUDIO_CONF_MID/AUDIO_CONF_HIGH in stage_lighting.py — keep in
   // sync if those change. HIGH in particular is a CLAIM, not a decoration: green means "flashing
@@ -9827,20 +9852,42 @@ var qrcode = function() {
   // One number for both feeds, so there is no slot to create and nothing to select first. Same
   // cubed slider curve as a mic light's threshold (see _sliderToRaw): almost all of the useful
   // range is under 5000, and a linear slider spends 75% of its travel on values nobody wants.
+  const _silPeak = { val: 0, t: 0 };
+  // The handle sits on the SAME dB scale as the bar (slider 0..1000 = -60..0 dB), so it lands
+  // exactly where the bar would reach at that level. 0 = off; the server's own cap is 20000.
+  const SIL_MAX_RAW = 20000;
+  function _silSliderToRaw(v) {
+    v = Number(v) || 0;
+    if (v <= 0) return 0;
+    const raw = 32767 * Math.pow(10, (METER_DB_LO + v / 1000 * -METER_DB_LO) / 20);
+    return Math.min(SIL_MAX_RAW, Math.max(100, Math.round(raw / 100) * 100));
+  }
+  function _silRawToSlider(r) { return r > 0 ? Math.round(dbPct(Math.min(r, SIL_MAX_RAW)) * 10) : 0; }
   function _paintSoundFloor() {
     const now = Math.max(audioKickLevelRaw || 0, audioSnareLevelRaw || 0);
     const nowEl = document.getElementById('silence-now');
     const thEl = document.getElementById('silence-thresh');
     if (nowEl) nowEl.textContent = `now ${dbText(now)}`;
     if (thEl) thEl.textContent = dbText(soundFloor);
+    // Bars: live level and a 3 s held peak, both on the dB scale the ruler and handle use.
+    const pk = document.getElementById('sil-peak'), lv = document.getElementById('sil-live');
+    if (pk && lv) {
+      const t = Date.now();
+      if (now >= _silPeak.val || t - _silPeak.t > LEVEL_PEAK_HOLD_MS) { _silPeak.val = now; _silPeak.t = t; }
+      const shown = Math.max(_silPeak.val, now);
+      pk.style.width = `${dbPct(shown)}%`;
+      lv.style.width = `${dbPct(now)}%`;
+      pk.classList.toggle('above', shown >= soundFloor);
+      lv.classList.toggle('above', now >= soundFloor);
+    }
     const sl = document.getElementById('silence-slider');
     // Never while it is being dragged -- writing .value under the finger is what makes a slider
     // jump back a step every poll.
-    if (sl && document.activeElement !== sl) sl.value = String(_rawToSlider(soundFloor));
+    if (sl && document.activeElement !== sl) sl.value = String(_silRawToSlider(soundFloor));
   }
 
   function onSoundFloorInput() {
-    soundFloor = _sliderToRaw(Number(document.getElementById('silence-slider').value));
+    soundFloor = _silSliderToRaw(document.getElementById('silence-slider').value);
     _paintSoundFloor();
     // Dragging must move the line NOW, not a POST later.
     _updateMeterGrid('inputs-grid', 'input', true);
