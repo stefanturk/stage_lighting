@@ -156,7 +156,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "sku_names": s.get("sku_names", {}),
                             "bridge_prefixes": s.get("bridge_prefixes", []),
                             # Plug-and-play segment discovery: the learned per-SKU counts (so the
-                            # Devices menu can show + edit them). The Govee API key is baked in.
+                            # Devices menu can show + edit them). Unknown models get a built-in guess.
                             "sku_segments": s.get("sku_segments", {}),
                             "seed_segments": SKU_SEGMENTS,
                             # The clamp the Devices panel's segment box must honour. Published

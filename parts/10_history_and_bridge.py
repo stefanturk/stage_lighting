@@ -1275,8 +1275,8 @@ def discover_govee(timeout=3.0, hint_ips=None, on_found=None, broadcast=True,
     finally:
         _discovery_lock.release()
     # Plug-and-play: resolve the segment count for any SKU we've never seen, so a brand-new
-    # strip/multi-zone device integrates itself (zero-touch with a Govee API key; else it stays
-    # a safe single-zone flood until manually set). Best-effort + backgrounded — never blocks.
+    # strip/multi-zone device integrates itself (it gets a built-in guess, which Devices can
+    # correct). Best-effort + backgrounded — never blocks.
     try:
         _resolve_unknown_segments([_last_scan_devices.get(ip, "") for ip in found])
     except Exception:
