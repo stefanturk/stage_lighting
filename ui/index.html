@@ -141,7 +141,16 @@
                   text-transform: uppercase; background: #111; color: #aaa;
                   border: 1px solid #2a2a2a; border-radius: 8px; cursor: pointer; }
     body.admin-mode #admin-undo { display: block; }
-    #admin-undo:disabled { opacity: 0.35; cursor: default; }
+    #admin-undo:disabled, #win-undo:disabled { opacity: 0.35; cursor: default; }
+    /* The same Undo, on top of the Admin windows (Devices, Audio, Rows, Pointing, Map), which
+       cover the Admin title. Shown only while Admin is open AND one of them is up. */
+    #win-undo { display: none; position: fixed; top: 10px; right: 12px; z-index: 260;
+                padding: 8px 14px; font-size: 11px; font-weight: 700; letter-spacing: 1.5px;
+                text-transform: uppercase; background: #111; color: #ccc;
+                border: 1px solid #444; border-radius: 8px; cursor: pointer; }
+    body.admin-mode:has(#device-filter-modal:not(.hidden), #audio-modal:not(.hidden),
+                        #row-panel-modal:not(.hidden), #pointing-modal:not(.hidden),
+                        #pt-sheet:not(.hidden), #mapping-overlay:not(.hidden)) #win-undo { display: block; }
     /* Admin's dashboard QR: one tappable card, the QR and one line (2026-12-05); pinned bottom-left,
        just above the buttons bar (2026-12-06). */
     .dash-qr { display: inline-flex; flex-direction: column; align-items: center; gap: 6px;
@@ -2701,7 +2710,8 @@
     <!-- Shown only in Admin, where the scene grid is hidden but keeps its width so the stage
          does not slide sideways. -->
     <div class="admin-title">Admin</div>
-    <button id="admin-undo" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen">Undo</button>
+    <button id="win-undo" onclick="adminUndo()" disabled title="Undo the last change">Undo</button>
+    <button id="admin-undo" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
     <!-- Admin only: the audio meters, laid over the hidden scene grid left of the stage. They
          lived under the scene grid until 2026-10-01; they are a setup diagnostic, not a show
          control. Kick and Snare are on top and never move: a configured mic slot adds a row
@@ -6748,8 +6758,10 @@ var qrcode = function() {
     _paintUndo();
   }
   function _paintUndo() {
-    const b = document.getElementById('admin-undo');
-    if (b) b.disabled = _undoStack.length === 0;
+    for (const id of ['admin-undo', 'win-undo']) {
+      const b = document.getElementById(id);
+      if (b) b.disabled = _undoStack.length === 0;
+    }
   }
   function adminUndo() {
     const fn = _undoStack.pop();
@@ -6772,6 +6784,32 @@ var qrcode = function() {
       if (JSON.stringify(was) !== JSON.stringify(now)) adminPush(() => restore(was));
     });
   }
+  // Devices, Audio and Rows windows: every checkbox, dropdown, slider and text box is an Admin undo
+  // step. The old value is read as the press/focus starts; undo puts it back and fires the control's
+  // own input/change handlers, so the normal save path runs (and _undoing keeps that from being
+  // recorded again).
+  function watchWindowForUndo(win) {
+    if (!win) return;
+    const read = (el) => (el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value;
+    const isCtl = (el) => el && el.matches && el.matches('input, select, textarea') && el.type !== 'button';
+    const before = new WeakMap();
+    const snap = (e) => { const el = e.target; if (isCtl(el) && !before.has(el)) before.set(el, read(el)); };
+    ['pointerdown', 'focusin', 'keydown'].forEach(t => win.addEventListener(t, snap, true));
+    win.addEventListener('change', (e) => {
+      const el = e.target;
+      if (!isCtl(el) || _undoing) return;
+      const checky = el.type === 'checkbox' || el.type === 'radio';
+      const was = before.has(el) ? before.get(el) : (checky ? !el.checked : undefined);
+      before.delete(el);
+      if (was === undefined || was === read(el)) return;
+      adminPush(() => {
+        if (checky) el.checked = was; else el.value = was;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    });
+  }
+  ['device-filter-modal', 'audio-modal', 'row-panel-modal'].forEach(id => watchWindowForUndo(document.getElementById(id)));
   function closeAdmin() { document.body.classList.remove('admin-mode'); }
   // Exit: close the window you are in AND Admin under it, straight back to the main screen.
   function exitAdmin(closeWindow) { closeWindow(); closeAdmin(); }
@@ -10297,7 +10335,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       : '';
   }
   function _ptSet(head, pan, tilt, undoable) {
-    if (undoable) _ptUndo.push({ spot: _ptSpot, head, prev: _ptPrev(_ptSpot, head) });
+    if (undoable) _ptUndoPush({ spot: _ptSpot, head, prev: _ptPrev(_ptSpot, head) });
     pan = Math.max(-220, Math.min(220, pan));
     tilt = Math.max(-90, Math.min(90, tilt));
     (_ptLocal[_ptSpot] = _ptLocal[_ptSpot] || {})[head] = [pan, tilt];
@@ -10361,7 +10399,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       b.title = 'This swivel turns freely this way in the scenes (no wall beside it)';
       b.disabled = !_ptSaved(spot, h);
       b.onclick = () => {
-        _ptUndo.push({ spot, head: h, prev: _ptAngle(spot, h) });
+        _ptUndoPush({ spot, head: h, prev: _ptAngle(spot, h) });
         _ptClear(spot, h);
         _renderPointing();
       };
@@ -10414,17 +10452,37 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     if (_ptMode === 'lasers') {
       const u = _plUndo.pop();
       if (!u) return;
-      (_plLocal[u.laser] = _plLocal[u.laser] || {})[u.limit] = u.prev;
-      _plFlush(u.laser, u.limit);
-      _renderPointing();
+      _plApplyUndo(u);
       return;
     }
     const u = _ptUndo.pop();
     if (!u) return;
+    _ptApplyUndo(u);
+  }
+  function _plApplyUndo(u) {
+    (_plLocal[u.laser] = _plLocal[u.laser] || {})[u.limit] = u.prev;
+    _plFlush(u.laser, u.limit);
+    _renderPointing();
+  }
+  function _ptApplyUndo(u) {
     if (u.prev === null) { _ptClear(u.spot, u.head); _renderPointing(); return; }   // back to no limit
     (_ptLocal[u.spot] = _ptLocal[u.spot] || {})[u.head] = u.prev;
     _postHeads({ point_set: { spot: u.spot, head: u.head, pan: u.prev[0], tilt: u.prev[1] } });
     _renderPointing();
+  }
+  // Pointing keeps its own Undo; each entry is ALSO an Admin undo step. Whichever runs first takes
+  // the entry off the Pointing stack, so the other finds it gone and does nothing.
+  function _ptUndoPush(u) {
+    _ptUndo.push(u);
+    adminPush(() => { const i = _ptUndo.lastIndexOf(u); if (i >= 0) { _ptUndo.splice(i, 1); _ptApplyUndo(u); } });
+  }
+  function _plUndoPush(u) {
+    _plUndo.push(u);
+    adminPush(() => { const i = _plUndo.lastIndexOf(u); if (i >= 0) { _plUndo.splice(i, 1); _plApplyUndo(u); } });
+  }
+  // A Room Reset / Load / Save / Delete is one Admin undo step too (the server keeps one level).
+  function _roomUndoNote() {
+    adminPush(() => { _ptLocal = {}; _plLocal = {}; _prUndoReady = false; _postHeads({ room_undo: true }); });
   }
 
   function _micSpotLabel(i) {
@@ -10513,9 +10571,9 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   function _ptPress() {           // the start of one press (tap, hold or key): one Undo entry
     _prUndoReady = false;
     if (_ptMode === 'lasers') {
-      if (_plLaser != null) _plUndo.push({ laser: _plLaser, limit: _plLimit, prev: _plValue(_plLaser, _plLimit) });
+      if (_plLaser != null) _plUndoPush({ laser: _plLaser, limit: _plLimit, prev: _plValue(_plLaser, _plLimit) });
     } else if (_ptEdit && _ptHead != null && _ptHead !== 'stat') {
-      _ptUndo.push({ spot: _ptSpot, head: _ptHead, prev: _ptPrev(_ptSpot, _ptHead) });
+      _ptUndoPush({ spot: _ptSpot, head: _ptHead, prev: _ptPrev(_ptSpot, _ptHead) });
     }
   }
   function _ptStep(dir, amount) {
@@ -10648,7 +10706,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     document.getElementById('pr-del').disabled = !has;
   }
   function _afterRoomChange(text) {   // a Reset or Load changed the setup under the page
-    _ptLocal = {}; _plLocal = {}; _prUndoReady = true;
+    _ptLocal = {}; _plLocal = {}; _prUndoReady = true; _roomUndoNote();
     _prMsg(text);
     _renderRoomSheet();
     if (_ptOpen) _renderPointing();
@@ -10669,7 +10727,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     if (!((headPoint && headPoint.rooms) || {})[name]) return;
     _prConfirm(`Delete Room "${name}"? This can't be undone.`, 'Yes, delete', () => {
       _postHeads({ room_delete: { name } }).then(_renderRoomSheet);
-      _prUndoReady = true;
+      _prUndoReady = true; _roomUndoNote();
       _prMsg(`Deleted Room "${name}". Undo brings it back.`);
     });
   }
@@ -10683,7 +10741,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
                       : `Save what you have now (${_prSay(use)}) as Room "${name}"?`,
                exists ? 'Yes, replace' : 'Yes, save', () => {
       _postHeads({ room_save: { name, parts: use } }).then(_renderRoomSheet);
-      _prUndoReady = true;
+      _prUndoReady = true; _roomUndoNote();
       _prMsg(`Saved Room "${name}": ${_prSay(use)}. Undo takes it back.`);
     });
   }
@@ -11231,6 +11289,10 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   // background). Persists + shares with the server so every device matches, and re-renders both the
   // calibration preview and the live stage map.
   function setRowLayout(rows, variant) {
+    if (rows !== _rowLayout || (variant && variant !== _rowVariant)) {
+      const pr = _rowLayout, pv = _rowVariant;
+      adminPush(() => setRowLayout(pr, pv));
+    }
     _rowLayout = rows;
     if (variant) _rowVariant = variant;
     // The grid-config preview is open during BOTH the real mapping flow (_gridConfigOpen) and the
