@@ -1573,10 +1573,11 @@
     .mic-split .inputs-grid { grid-template-columns: repeat(5, 1fr); }
     /* Panels shouldn't scroll on a landscape iPad (2026-12-06): the kick/snare line is a small
        note, not a heading, and the gaps around the grid are tighter. */
-    .mic-split .inputs-grid { margin-bottom: 8px; }
+    /* Tighter (2026-12-07): the panel was 16-21px taller than a 1100x700 or iPad-landscape screen and scrolled for nothing. */
+    .mic-split .inputs-grid { margin-bottom: 4px; gap: 3px; }
     .mic-split .inputs-assign { margin-bottom: 6px; gap: 8px; }
     #beat-roles-line { font-size: 11px; color: #888; }
-    .mic-split .silence-row { padding-top: 8px; }
+    .mic-split .silence-row { padding-top: 4px; }
     .mic-split .silence-hint { margin-top: 4px; }
     .mic-split .mic-detail { border-top: none; margin-top: 0; padding-top: 0;
                              border-left: 1px solid #242424; padding-left: 24px; min-width: 0; }
@@ -2558,6 +2559,10 @@
     body.fit .scenes { grid-template-columns: repeat(4, calc(90px + var(--xw, 0px)));
                        grid-template-rows: repeat(5, 18px calc(72px + var(--xh, 0px)));
                        grid-auto-rows: calc(72px + var(--xh, 0px)); }
+    /* The Favorites window reuses .scenes but sizes its rows to their content, eight to a line: the
+       board's fixed tracks above must not apply to it (they made the rows overlap in the Mac window). */
+    body.fit .favorites-grid { grid-template-columns: repeat(8, minmax(0, 90px));
+                               grid-template-rows: none; grid-auto-rows: auto; }
     body.fit .right-col { width: calc(420px + var(--rw, 0px)); }
 
     /* Devices as a full window like Favorites and Health (2026-11-19): Done sits in the pinned
