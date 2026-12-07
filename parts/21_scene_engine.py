@@ -454,12 +454,12 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     SCENE_GROUPS = {
         # Stars moved here from Hold 2026-10-17 ("Stars doesnt need to be hold, should be dark").
         # Ghosts and Radar (2026-10-18): a 6th option each.
-        "DARK": ["ocean", "sparkle", "chase", "aurora", "stars", "ghosts"],
+        "DARK": ["ocean", "chase", "ghosts", "aurora", "sparkle", "stars"],
         # Layers and Shift (2026-10-17): the row scenes, a 5th option each (_row_bands).
         # Normie joined from the fixed row 2026-10-31 ("Normie is actually probably a Standard
         # scene").
-        "STANDARD": ["fireworks", "subdivide", "mirror", "rainbow", "layers", "core", "normie"],
-        "CRAZY": ["split", "checkers", "heartbeat", "disco", "shift", "radar"],
+        "STANDARD": ["mirror", "subdivide", "layers", "rainbow", "normie", "core", "fireworks"],
+        "CRAZY": ["split", "checkers", "shift", "disco", "heartbeat", "radar"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"] + SCENE_GROUPS["CRAZY"]
     # The Hold row (2026-10-12, replaced Location; sits below Crazy): made-to-hold scenes, in
@@ -472,8 +472,8 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # comets live on in Layers, running the other way.
     # Hollywood left for the fixed row 2026-10-31 ("Hollywood does not deserve to be a Hold
     # scene ... like a second Dim"): see WAKE_SCENES.
-    HOLD_SCENES = ["stage", "everywhereallatonce", "lightsabers",
-                   "audience", "siren", "strobe", "discoball"]
+    HOLD_SCENES = ["strobe", "everywhereallatonce", "siren", "discoball",
+                   "lightsabers", "stage", "audience"]
     # The scenes Auto Dim treats as "already dim": sitting on one with Auto Dim on arms it in
     # place, and music wakes the stage into a scene from it. Hollywood joined Dim and Off
     # 2026-10-31 ("If Im in hollywood and the band starts playing, take it to a scene as if it
