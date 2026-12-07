@@ -38,7 +38,7 @@ def check(label, ok, detail=""):
 def fake_helper(body, name="tap"):
     path = os.path.join(TMP, name)
     with open(path, "w") as f:
-        f.write("#!%s\nimport sys, time, struct, math\n" % sys.executable + textwrap.dedent(body))
+        f.write("#!/usr/bin/env python3\nimport sys, time, struct, math\n" + textwrap.dedent(body))
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
     os.environ["STEEZY_TAP"] = path
     return path

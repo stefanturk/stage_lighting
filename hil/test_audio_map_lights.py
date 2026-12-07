@@ -97,11 +97,11 @@ def main():
         got, changed = sl.audio_map_at_start({})
     finally:
         sl.SOUND_CARDS_LISTER = lister
-    # 2026-12-06: a blank install starts on the map's defaults (beat 9+10, the mix the Pi follows), not the lights' old
-    # code defaults 25-26 (Kick and Snare), and the lights get them on that same first start.
-    check("settings with no channels: the map's defaults go in the map", am.load(p)[0]["roles"] == {"stream": [7, 8], "beat": [9, 10]},
+    # 2026-12-06: a blank install starts on the map's defaults (the main mix, USB 1+2), not the lights' old code defaults
+    # 25-26 (Kick and Snare), and the lights get them on that same first start.
+    check("settings with no channels: the map's defaults go in the map", am.load(p)[0]["roles"] == {"stream": [1, 2], "beat": [1, 2]},
           "%s" % am.load(p)[0]["roles"])
-    check("...and reach the lights on the first start", changed and got.get("beat_channels") == [9, 10], "%s" % got)
+    check("...and reach the lights on the first start", changed and got.get("beat_channels") == [1, 2], "%s" % got)
 
     print("first start, the lights' channels break the map's rules")
     p = fresh_map_path()
@@ -145,7 +145,7 @@ def main():
     p = fresh_map_path()
     SETTINGS.clear(); SETTINGS.update({"ui24": {"beat_channels": [9, 10], "video_tap_channels": [7, 8], "enabled": True}})
     e = _Engine([9, 10])
-    d = am.defaults(); d["roles"]["beat"] = [25, 26]
+    d = am.defaults(); d["roles"]["beat"] = [25, 26]; d["roles"]["stream"] = [7, 8]   # the stream the settings already have
     code, out = sl.audio_map_post(e, {"map": d, "rev": 0})
     check("saved", code == 200 and out["map"]["rev"] == 1, "%s %s" % (code, out))
     check("kick/snare follow live", e._beat_channels == [25, 26] and e.audio_tempo.beat == [[25, 26]])
@@ -171,7 +171,7 @@ def main():
     fresh_map_path()
     SETTINGS.clear(); SETTINGS.update({"ui24": {"enabled": True}})
     e = _Engine([25, 26])
-    d = am.defaults(); d["roles"]["beat"] = [9, 10]
+    d = am.defaults(); d["roles"]["beat"] = [9, 10]; d["roles"]["stream"] = [7, 8]   # the lights' built-in stream, unchanged
     try:
         code, out = sl.audio_map_post(e, {"map": d, "rev": 0})
     except Exception as ex:

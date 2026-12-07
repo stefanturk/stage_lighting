@@ -28,12 +28,12 @@ def check(label, ok, detail=""):
 
 
 def main():
-    print("today's rig")
+    print("a mixer never seen before (the Ui24's factory USB layout)")
     m = am.defaults()
-    check("the stream is 7+8 (ui24.video_tap_channels default)", am.stream_channels(m) == [7, 8])
-    check("the beat is 9+10 (the owner's Pi)", am.beat_channels(m) == [9, 10])
-    check("Kick and Snare are drum inputs", am.is_drum(m, 25) and am.is_drum(m, 26)
-          and am.name_of(m, 25) == "Kick" and am.name_of(m, 26) == "Snare")
+    check("the stream is the main mix, 1+2", am.stream_channels(m) == [1, 2])
+    check("the beat is the main mix, 1+2", am.beat_channels(m) == [1, 2])
+    check("1+2 are Main L/R, 11 is Ch 1, no drums yet", am.name_of(m, 1) == "Main L" and am.name_of(m, 11) == "Ch 1"
+          and not am.is_drum(m, 25))
 
     print("the shared file")
     d = tempfile.mkdtemp()

@@ -44,21 +44,24 @@ ROLES = ("stream", "beat")
 LIGHTS_BEAT = [25, 26]
 LIGHTS_STREAM = [7, 8]
 
-# the owner's channel list (2026-11-25; also video_streamer's settings "channel_names"): USB 11-32 are the desk's inputs 1-22.
-_INPUT_NAMES = ["Guit1", "Guit2", "Guit3", "Guit4", "Bass", "Trump", "Sax", "Keys", "Keys", "Tom F", "Vox F",
-                "Vox L", "Vox R", "Vox B", "Kick", "Snare", "OH L", "OH R", "Tom L", "Tom R", "Ipod L", "Ipod R"]
+# A Ui24's factory USB layout (Ui24R user manual, 9.0.2 "Selecting input channels on your DAW"): USB 1-2 are the Master L/R
+# fader, 3-10 are AUX 1-8, 11-32 are channels 1-22 (inputs 1-20, then the stereo line in). A mixer the app has never seen
+# starts here: the lights and the stream follow the main mix (1+2) until someone picks other channels on the Channels screen,
+# which is saved. A saved map (its names and chosen channels) is never changed by these defaults.
+_FACTORY_NAMES = dict([("1", "Main L"), ("2", "Main R")] + [(str(c), "Aux %d" % (c - 2)) for c in range(3, 11)]
+                      + [(str(c), "Ch %d" % (c - 10)) for c in range(11, 33)])
 _DEFAULTS = {
     "version": VERSION,
     "rev": 0,
     "device": "",
     "in_use": "",
     "channels": 0,
-    "groups": {"mixes": list(range(1, 11)),                   # the desk's mixes on USB 1-10
-               "inputs": list(range(11, 33)),                 # its inputs on USB 11-32 (video_streamer records these)
-               "drums": [20, 25, 26, 27, 28, 29, 30]},       # Tom F, Kick, Snare, OH L, OH R, Tom L, Tom R
-    "names": {str(c): n for c, n in zip(range(11, 33), _INPUT_NAMES)},
-    "roles": {"stream": [7, 8],                               # the show mix: streamed, and put in the USB camera's file
-              "beat": [9, 10]},                               # the owner 2026-12-02: the lights follow 9+10 on his Pi
+    "groups": {"mixes": list(range(1, 11)),                   # Main L/R and AUX 1-8 on USB 1-10
+               "inputs": list(range(11, 33)),                 # the mixer's channels on USB 11-32 (video_streamer records these)
+               "drums": []},
+    "names": dict(_FACTORY_NAMES),
+    "roles": {"stream": [1, 2],                               # the main mix: streamed, and put in the USB camera's file
+              "beat": [1, 2]},                                # the lights follow the main mix too
     "cards": {},
 }
 
@@ -314,7 +317,7 @@ def known_interface(name):
 
 
 def fresh_labels(channels, name=""):
-    """Labels for a card seen for the first time. A Ui24 gets the owner's mixer; a known mixer its main mix where that mixer puts
+    """Labels for a card seen for the first time. A Ui24 gets its factory layout (main mix on 1+2); a known mixer its main mix where that mixer puts
     it; otherwise 1-2 channels are mixes, and with more, 1+2 are the mix and the rest inputs. Stream and beat start on the
     mix."""
     n = channels if _count(channels) and channels > 0 else 2

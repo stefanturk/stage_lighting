@@ -89,6 +89,7 @@ def _fake_settings(ui24):
 def fresh_map(**kw):
     sl.AUDIO_MAP_PATH = os.path.join(tempfile.mkdtemp(), "steezy", "audio_map.json")
     m = am.defaults(); m["names"]["11"] = "Lead"
+    m["roles"] = {"stream": [7, 8], "beat": [9, 10]}       # a saved map whose owner picked his own mixes (not the factory 1+2)
     m.update(kw)
     am.save(m, sl.AUDIO_MAP_PATH)
     return sl.AUDIO_MAP_PATH
