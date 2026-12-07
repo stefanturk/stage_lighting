@@ -1325,7 +1325,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if "sku_segments" in body:
                     # Plug-and-play segment discovery: manual per-SKU count override (the offline
                     # path — read the count off the Govee app, type it once, learned for that SKU).
-                    # The Govee Developer API key for zero-touch cloud auto-discovery is baked in.
+                    # An unknown SKU gets a built-in guess (GUESS_SEGMENTS); this is how it is corrected.
                     # sku_per_segment is deliberately NOT accepted here any more — per-segment
                     # placement is retired, see _per_segment_skus.
                     def _merge_skus(data):

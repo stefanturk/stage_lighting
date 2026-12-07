@@ -262,11 +262,8 @@ def save_settings_keys(**kwargs):
 #                                                       mis-driven; it works as one whole-device
 #                                                       color and upgrades to spatial the moment
 #                                                       its count resolves)
-# Zero-touch upgrade: discovery does ONE background HTTPS call to the Govee Developer API that
-# resolves every unknown SKU at once and caches it — so internet (router WAN) is only needed the
-# first time a new device is onboarded. The key lives in secrets.local.json (gitignored, not
-# committed) — see SECRETS_PATH above. Empty means Govee cloud lookup is silently skipped.
-GOVEE_API_KEY = _SECRETS.get("govee_api_key", "")
+# No cloud lookup and no Govee key: a SKU in neither place gets GUESS_SEGMENTS (below) the first
+# time it is seen, and that guess is saved into the learned cache, so it can be corrected in Devices.
 SKU_SEGMENTS = {
     # This rig's own hardware. H61D3/H618F/H619Z were counted by eye on the live rig 2026-09-16
     # (the Govee cloud says 15 for all three, but that is the app's segment-editor granularity,
@@ -358,92 +355,33 @@ def device_segments(sku):
     return max(SEG_MIN, min(SEG_MAX, n))
 
 
-def _segments_from_cloud(api_key, skus):
-    """One Govee Developer-API call resolving the segment count for every SKU it knows about.
-    Returns {sku: count}. Fully best-effort: ANY failure returns {} and never raises — discovery
-    and the show must never break on a cloud hiccup.
+GUESS_SEGMENTS = 15  # for a SKU that is in neither the learned cache nor SKU_SEGMENTS. 15 is Govee's
+                      # usual answer for a strip, kept LOW on purpose: an over-long frame makes a
+                      # strip unresponsive, while too few segments only makes them uneven. Better
+                      # "probably a strip" than silently mis-driving it as a single flood forever.
+                      # Wrong? Set the real count in Devices; that is saved and wins from then on.
 
-    Shells out to curl rather than using urllib/ssl: this embedded Python 3.6 build's _ssl module
-    is broken (ImportError relocating _ssl.cpython-36.so — OpenSSL/Python mismatch on this OpenWrt
-    image), so urlopen("https://...") can never succeed here even though the network path is fine.
-    curl links its own OpenSSL and works.
+def _guess_segments(skus):
+    """The count to use for each SKU that is not known yet: GUESS_SEGMENTS. Pure, no network."""
+    return {k: GUESS_SEGMENTS for k in set(skus) if k and k not in SKU_SEGMENTS}
 
-    Govee describes a device's segment field in one of two shapes depending on model: an enum with
-    an explicit `options` list (e.g. H618F), or an `Array` with `size.max` / `elementRange` bounds
-    (e.g. the H61D3 rope light — elementRange 0..14 = 15 addressable segments). Both are handled;
-    a device with no segmentedColorRgb capability at all is a single-zone flood (1)."""
-    try:
-        proc = subprocess.run(
-            ["curl", "-s", "-m", "6",
-             "-H", f"Govee-API-Key: {api_key}",
-             "-H", "Content-Type: application/json",
-             "https://openapi.api.govee.com/router/api/v1/user/devices"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8.0)
-        data = json.loads(proc.stdout.decode())
-    except Exception as e:            # curl/subprocess/json/timeout — never let it escape
-        print(f"[segments] cloud fetch skipped ({e})")
-        return {}
-    out = {}
-    for dev in (data.get("data") or []):
-        sku = dev.get("sku")
-        if not sku:
-            continue
-        count = 1
-        for cap in (dev.get("capabilities") or []):
-            if cap.get("instance") != "segmentedColorRgb":
-                continue
-            for field in (((cap.get("parameters") or {}).get("fields")) or []):
-                if field.get("fieldName") != "segment":
-                    continue
-                opts = field.get("options") or []
-                if opts:
-                    count = len(opts)
-                else:
-                    size_max = (field.get("size") or {}).get("max")
-                    if size_max:
-                        count = int(size_max)
-                    else:
-                        er = field.get("elementRange") or {}
-                        if "min" in er and "max" in er:
-                            count = int(er["max"]) - int(er["min"]) + 1
-        out[sku] = count
-    return out
-
-
-GUESS_SEGMENTS = 15  # auto-guess for a SKU the cloud can't resolve. The Govee Developer API only
-                      # ever returns devices registered to the baked-in key's OWN account — a
-                      # bridged guest's bulbs (a different house's own Govee account) can never
-                      # appear there no matter how long we wait, so there's no amount of retrying
-                      # that turns them into a real answer. 15 is Govee's usual cloud answer, kept
-                      # LOW on purpose: an over-long frame makes a strip unresponsive, while too
-                      # few segments only makes them uneven. Better "probably a strip" than
-                      # silently mis-driving it as a single flood forever.
 
 def _resolve_unknown_segments(skus):
-    """If any SKU isn't yet resolved (cache ∪ seed table), fetch counts for ALL of them in one
-    background call using the baked-in Govee API key, then auto-guess GUESS_SEGMENTS for whatever
-    the cloud still couldn't resolve (out-of-account devices) — never left stuck at the unresolved
-    default. All already known → no-op. Cached forever via sku_segments, so this only ever runs
-    once per new SKU."""
-    s = load_settings()
-    key = GOVEE_API_KEY
-    learned = s.get("sku_segments", {})
+    """If any SKU is not yet resolved (learned cache or built-in table), save a guess
+    (GUESS_SEGMENTS) for it once, in the background, so it shows up in Devices where it can be
+    corrected. All already known -> no-op. A saved count (guess or hand-set) is never overwritten."""
+    learned = load_settings().get("sku_segments", {})
     unknown = [k for k in set(skus) if k and k not in learned and k not in SKU_SEGMENTS]
     if not unknown:
         return
 
     def _go():
-        # The cloud answers for EVERY device on the account, not just the SKUs we asked about.
-        # Merging all of it overwrote hand-set counts: each new guest SKU (Bryan's H802A,
-        # 2026-09) re-saved the rig's own ropes at the cloud's 15 over the by-eye 42/45/12.
-        # Only ever fill in what was unknown.
-        counts = {k: v for k, v in _segments_from_cloud(key, unknown).items() if k in unknown}
-        for k in unknown:
-            counts.setdefault(k, GUESS_SEGMENTS)
+        counts = _guess_segments(unknown)
         merged = dict(load_settings().get("sku_segments", {}))
-        merged.update({k: int(v) for k, v in counts.items()})
+        for k, v in counts.items():
+            merged.setdefault(k, int(v))      # a count set meanwhile (Devices) wins
         save_settings_keys(sku_segments=merged)
-        print(f"[segments] resolved: {counts}")
+        print(f"[segments] guessed: {counts} (correct them in Devices)")
         # Self-heal the mapping-comet race: if the operator is still sitting on the device
         # whose SKU just resolved (and hasn't manually overridden its segment count since),
         # restart its identify chase so it picks up the real segment count instead of the
