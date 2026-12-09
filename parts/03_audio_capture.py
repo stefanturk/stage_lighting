@@ -850,6 +850,20 @@ class AudioTempoDetector:
                                              self.shared.confidence)
 
 
+def _watch_parent(parent_pid, poll_s=2.0, exit_fn=None, getppid=None, sleep=None):
+    """Run in the capture child (a thread): leave when the parent that started us is gone. A parent that is killed or force-quit leaves
+    its child behind, still reading the mixer and sending the show's sound to the video app: 2026-12-08, a Mac had 15 of them, 16 senders
+    at once, 16 times the sound. When the parent dies the child is handed to process 1, so its parent id changes."""
+    exit_fn = exit_fn or os._exit
+    getppid = getppid or os.getppid
+    sleep = sleep or time.sleep
+    while True:
+        sleep(poll_s)
+        if getppid() != parent_pid:
+            exit_fn(0)
+            return
+
+
 def _audio_capture_entry(shared, cmd_q, diag_q, device, snare_device, ui24_cfg=None,
                          aux_gain_db=AUX_INPUT_GAIN_DB):
     """multiprocessing.Process target: runs _AudioCaptureWorker for the life of the child
@@ -868,6 +882,7 @@ def _audio_capture_entry(shared, cmd_q, diag_q, device, snare_device, ui24_cfg=N
         if to_disk:
             _diag_write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))} {kind} {text}")
     _diag_record = _child_diag_record
+    threading.Thread(target=_watch_parent, args=(os.getppid(),), name="parent-watch", daemon=True).start()
     worker = _AudioCaptureWorker(shared, cmd_q, device, snare_device, ui24_cfg, aux_gain_db)
     worker.run_forever()
 
