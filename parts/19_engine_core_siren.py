@@ -210,6 +210,8 @@ class _EngineCoreSirenMixin:
             rv += (now - last) / (beat_s * self.SPEED_JELLYFISH[speed])
             last = now
             h, sat = self._hold_hue(t0, cycle_s=96.0)
+            # fade the whole scene in over its first 8 beats, so it never opens as a few stray lights
+            fade_in = self._smooth((now - t0) / (8.0 * beat_s))
             for i, (sl, x, _row) in enumerate(units):
                 rope = len(sl) > 1
                 # how white this light's tail goes: 0 (stays colour) in places, up to pale
@@ -222,7 +224,7 @@ class _EngineCoreSirenMixin:
                         self._set_slot(s_, 0, 0, 0)        # the dark between comets: true black
                         continue
                     q = f / COMET
-                    lv = self._smooth(f / ATTACK) * (1.0 - q) ** 1.2
+                    lv = self._smooth(f / ATTACK) * (1.0 - q) ** 1.2 * fade_in
                     white = wv * self._smooth(q * 1.4)
                     hue = hue_add(h, LEAN * math.sin(2 * math.pi * (rv * 0.5 - lag)))
                     self._set_slot(s_, *self._hue_rgb(hue, sat * (1.0 - white), lv))
@@ -251,7 +253,7 @@ class _EngineCoreSirenMixin:
         DARK_BY = 2.5                # rings until the dim part has faded to black
         HEAD_HOLD = 1.6              # swivels' ripple lasts this much longer than the others'
         HUE_STEP = 0.381966          # per ripple: golden-ratio steps, so no two live ripples share a colour
-        SWEEP_BEATS = 3.0            # beats a swivel takes over its one sweep (about a second and a half)
+        SWEEP_BEATS = 12.0           # beats a swivel takes over its one sweep (4x slower, 2026-12-08)
         LIFE_W = (SPREAD + 3.2 * DECAY) * 1.6   # stage widths one light takes to play out its own ripple
         # of a ripple's whole life between launches, per speed: more ripples at once on Slow (7)
         # than on Ultra (2-3), 2026-12-08 ("launch more when on slow than on ultra")

@@ -2118,8 +2118,14 @@ class HeadMotion:
                 want = last
             # low-pass: the head chases the wanted pose with a ~0.7 s lag, so a sweep is a smooth
             # medium-fast travel and never a snap (2026-12-08)
-            a_ = 1.0 / (self.HZ * 0.7)
-            last = last[0] + (want[0] - last[0]) * a_, last[1] + (want[1] - last[1]) * a_
+            # 2026-12-08 again ("glitchy, needs to move like 4x slower"): two filters in a row,
+            # each ~1.4 s, so the head eases in and out (about 2.8 s to settle) and never snaps.
+            a_ = 1.0 / (self.HZ * 1.4)
+            mids = self.__dict__.setdefault("_rip_mid", {})
+            mid = mids.get(start, last)
+            mid = mid[0] + (want[0] - mid[0]) * a_, mid[1] + (want[1] - mid[1]) * a_
+            mids[start] = mid
+            last = last[0] + (mid[0] - last[0]) * a_, last[1] + (mid[1] - last[1]) * a_
             self._rip_last[start] = last
             return last[0], last[1], 1.0
         return spec.get("pan", 0) * sign, spec.get("lean", 0), 1.0
