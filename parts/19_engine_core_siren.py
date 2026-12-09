@@ -201,6 +201,11 @@ class _EngineCoreSirenMixin:
                 for q, (members, _f) in enumerate(bands) for i in members}
         us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
         phase = {i: (i * 0.618034) % 1.0 for i in range(len(units))}    # each light its own place
+        def _is_head(sl):
+            d = self._slots[sl[0]][0] if self._slots else sl[0]
+            ip = self.light_map[d] if d < len(self.light_map) else None
+            return isinstance(ip, str) and ip.startswith("dmx:")
+        is_head = {i: _is_head(sl) for i, (sl, _x, _row) in enumerate(units)}    # swivels keep their old direction
         t0 = last = time.monotonic()
         rv = 0.0                     # passes so far, integrated so a tempo change can't jump it
         while not self._tls.stop.is_set() and self._is_current():
@@ -218,7 +223,12 @@ class _EngineCoreSirenMixin:
                 wv = 0.5 + 0.5 * math.sin(2 * math.pi * (rv * 0.12 + phase[i] * 3.0))
                 wv = max(0.0, (wv - 0.25) / 0.75)
                 for s_, u in zip(sl, us[i]):
-                    lag = (1.0 - u) * LEN if rope else X_LAG * x + ROW_LAG * rowq.get(i, 0.0)
+                    if rope:
+                        lag = (1.0 - u) * LEN
+                    elif is_head[i]:
+                        lag = X_LAG * x + ROW_LAG * rowq.get(i, 0.0)
+                    else:                                  # bulbs sweep the opposite way too (2026-12-08)
+                        lag = X_LAG * (1.0 - x) + ROW_LAG * (1.0 - rowq.get(i, 0.0))
                     f = (rv + phase[i] - lag) % 1.0       # 0 = the head, up to 1 = long gone
                     if f >= COMET:
                         self._set_slot(s_, 0, 0, 0)        # the dark between comets: true black
