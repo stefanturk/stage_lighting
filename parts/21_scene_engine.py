@@ -168,6 +168,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     SPEED_LIGHTSABERS = [4.0, 2.0, 1.0, 0.5]   # (2x slower 2026-12-06) beats each side holds before the swap
     SPEED_JELLYFISH   = [48.0, 24.0, 12.0, 6.0]   # beats for one bell to run the length of a strip (Jellyfish, new 2026-12-06)
     SPEED_RIPPLE      = [80.0, 40.0, 20.0, 10.0]  # beats for a ripple's crest to cross the stage (Ripple; was 5..0.6 until 2026-12-08, now 16x slower)
+    SPEED_RIPPLE_STAGE = [20.0, 10.0, 5.0, 3.0]   # beats for the Ripple wave to cross the whole stage (strips keep SPEED_RIPPLE's pace)
     SPEED_WAVE        = [8.0, 4.0, 2.0, 1.0]    # (2x slower 2026-12-06) beats for one pass across the stage (4x faster 2026-10-12)
     SPEED_SIREN       = [16.0, 8.0, 4.0, 2.0]   # (2x slower 2026-12-06) beats for a full left + right cycle (a burst each)
     SPEED_STARS       = [12.0, 8.0, 4.0, 2.0]   # (2x slower 2026-12-06) beats a star takes to twinkle in and out

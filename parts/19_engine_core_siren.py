@@ -238,17 +238,19 @@ class _EngineCoreSirenMixin:
         back, and round again. Each is a bright crest followed by a few dying
         rings with black between them, and every ripple has its own hue. A strip is laid along
         the wave's path, so a strip is one continuous moving shape. 
-        Speed = beats for a crest to cross the stage (Slow 80 .. Ultra 10, was 5 .. 0.6 before the
-        2026-12-08 slowdown). A new ripple starts every LAUNCH of a crossing. All sizes are
-        GUESSES."""
+        Two clocks (2026-12-08, "the strips are right but the whole-stage ripple needs to happen
+        faster"): SPEED_RIPPLE is how long a light takes over its own animation (Slow 80 .. Ultra 10
+        beats, the slowed pace the strips keep); SPEED_RIPPLE_STAGE is how long the wave takes to
+        get from one side of the stage to the other (Slow 20 .. Ultra 3 beats, about 10 s .. 1.5 s
+        at 130 BPM). All sizes are GUESSES."""
         SPREAD = 0.12                # of the stage width a strip's length adds to the wave's path
         LAMBDA = 0.42                # stage widths between rings
         DECAY = 0.45                 # stage widths for a ring to fade to 1/e
         ATTACK = 0.06                # stage widths a crest takes to rise in front of itself
         HUE_STEP = 0.17              # per ripple
-        LAUNCH = 1.3                 # of a crossing between one ripple and the next: at most 2 alive
-        ALIVE = 1.0 + SPREAD + 3.2 * DECAY      # stage widths until a ripple has faded out
-        NLIVE = int(math.ceil(ALIVE / LAUNCH))     # 2: the one crossing and the last one's tail
+        LIFE_W = SPREAD + 3.2 * DECAY   # stage widths one light takes to play out its own ripple
+        LAUNCH = 0.55                # of a ripple's whole life between launches: at most 2 alive
+        NLIVE = 2
         units = self._hold_units()
         bands = self._row_bands(units)
         nb = len(bands)
@@ -261,8 +263,9 @@ class _EngineCoreSirenMixin:
         while not self._tls.stop.is_set() and self._is_current():
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = max(0, min(3, self.scene_speeds.get('ripple', 1)))
-            cross = self.SPEED_RIPPLE[speed]
-            period = cross * LAUNCH
+            cross = self.SPEED_RIPPLE[speed]         # beats a light takes over its own animation
+            stage = self.SPEED_RIPPLE_STAGE[speed]   # beats for the wave to reach the far side
+            period = (stage + LIFE_W * cross) * LAUNCH
             beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
             k = int(math.floor(beats / period))
             h, sat = self._hold_hue(t0, cycle_s=48.0)
@@ -274,8 +277,10 @@ class _EngineCoreSirenMixin:
                     for kk in range(k, k - NLIVE, -1):
                         way = (kk // RUN) % 2 * 2 + kk % 2 if vertical else kk % 2
                         base = (x, 1.0 - x, 1.0 - q, q)[way]    # L->R, R->L, front->back, back->front
-                        d = base + (SPREAD * u if rope else 0.0)
-                        s = (beats - kk * period) / cross - d    # how far behind the crest this is
+                        # The wave reaches each light on the fast stage clock; once it has, the
+                        # light plays its own ripple on the slow clock, so lights overlap (one
+                        # fading while the next lights) and the wave isn't held up by the strips.
+                        s = (beats - kk * period - base * stage) / cross - (SPREAD * u if rope else 0.0)
                         if s < -ATTACK:
                             continue
                         if s < 0.0:
