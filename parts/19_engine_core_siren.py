@@ -252,8 +252,8 @@ class _EngineCoreSirenMixin:
         HEAD_HOLD = 1.6              # swivels' ripple lasts this much longer than the others'
         HUE_STEP = 0.17              # per ripple
         LIFE_W = (SPREAD + 3.2 * DECAY) * 1.6   # stage widths one light takes to play out its own ripple
-        LAUNCH = 0.55                # of a ripple's whole life between launches: at most 2 alive
-        NLIVE = 2
+        LAUNCH = 0.55 / 4.0          # of a ripple's whole life between launches (4x as often 2026-12-08)
+        NLIVE = int(math.ceil(1.0 / LAUNCH))     # ripples alive at once: 8
         units = self._hold_units()
         bands = self._row_bands(units)
         nb = len(bands)
