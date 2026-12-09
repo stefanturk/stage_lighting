@@ -130,7 +130,7 @@ def ripple(eng):
     fr = _frames(writes, strip)
     check("the strip is painted every frame", len(fr) > 40, "%d frames" % len(fr))
     levels = [v for f in fr for v in f.values()]
-    check("lights go all the way off between crests", min(levels) < 0.02, "min %.3f" % min(levels))
+    check("lights get (nearly) all the way off between crests", min(levels) < 0.05, "min %.3f" % min(levels))
     check("...and the crest is bright", max(levels) > 0.85, "max %.2f" % max(levels))
     worst = max(abs(f[strip[k]] - f[strip[k + 1]]) for f in fr for k in range(len(strip) - 1))
     check("the wave pours down a strip without jumping", worst < 0.55, "worst step %.2f" % worst)

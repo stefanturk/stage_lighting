@@ -250,10 +250,14 @@ class _EngineCoreSirenMixin:
         DIM = 0.3                    # how bright the dim part between crests is (was 0)
         DARK_BY = 2.5                # rings until the dim part has faded to black
         HEAD_HOLD = 1.6              # swivels' ripple lasts this much longer than the others'
-        HUE_STEP = 0.17              # per ripple
+        HUE_STEP = 0.381966          # per ripple: golden-ratio steps, so no two live ripples share a colour
+        SWEEP_BEATS = 3.0            # beats a swivel takes over its one sweep (about a second and a half)
         LIFE_W = (SPREAD + 3.2 * DECAY) * 1.6   # stage widths one light takes to play out its own ripple
-        LAUNCH = 0.55 / 4.0          # of a ripple's whole life between launches (4x as often 2026-12-08)
-        NLIVE = int(math.ceil(1.0 / LAUNCH))     # ripples alive at once: 8
+        # of a ripple's whole life between launches, per speed: more ripples at once on Slow (7)
+        # than on Ultra (2-3), 2026-12-08 ("launch more when on slow than on ultra")
+        LAUNCHES = (0.55 / 4.0, 0.55 / 3.0, 0.55 / 2.0, 0.55 / 1.5)
+        DONE = 3.5 * DECAY * HEAD_HOLD           # a swivel's ripple is over (faded to ~3%) after this
+        lock = {}                    # swivel unit -> the ripple that reached it first, till it's done
         units = self._hold_units()
         bands = self._row_bands(units)
         nb = len(bands)
@@ -282,6 +286,8 @@ class _EngineCoreSirenMixin:
             speed = max(0, min(3, self.scene_speeds.get('ripple', 1)))
             cross = self.SPEED_RIPPLE[speed]         # beats a light takes over its own animation
             stage = self.SPEED_RIPPLE_STAGE[speed]   # beats for the wave to reach the far side
+            LAUNCH = LAUNCHES[speed]
+            NLIVE = int(math.ceil(1.0 / LAUNCH))
             period = (stage + LIFE_W * cross) * LAUNCH
             beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
             k = int(math.floor(beats / period))
@@ -290,32 +296,52 @@ class _EngineCoreSirenMixin:
                 rope = len(sl) > 1
                 q = rowq.get(i, 0.0)
                 hold = HEAD_HOLD if is_head[i] else 1.0
+                head = is_head[i]
                 for s_, u in zip(sl, us[i]):
-                    best, bhue, bprog, bway = 0.0, h, 0.0, 0
-                    for kk in range(k, k - NLIVE, -1):
+                    def eval_kk(kk):
+                        """(level, s, way) of ripple kk at this light, or None before it arrives."""
                         way = (kk // RUN) % 2 * 2 + kk % 2 if vertical else kk % 2
                         base = (x, 1.0 - x, 1.0 - q, q)[way]    # L->R, R->L, front->back, back->front
                         # The wave reaches each light on the fast stage clock; once it has, the
                         # light plays its own ripple on the slow clock, so lights overlap (one
                         # fading while the next lights) and the wave isn't held up by the strips.
-                        s = (beats - kk * period - base * stage) / cross - (SPREAD * u if rope else 0.0)
-                        if s < -ATTACK:
-                            continue
-                        if s < 0.0:
-                            lv = self._smooth(1.0 + s / ATTACK)
-                        else:
-                            sh = s / hold               # a swivel's ripple plays out more slowly
-                            ring = 0.5 + 0.5 * math.cos(2 * math.pi * sh / LAMBDA)
-                            # the dim part between crests gets darker the older the ripple
-                            # is, all segments together, until it reaches true black at the end
-                            dim = DIM * max(0.0, 1.0 - sh / (DARK_BY * LAMBDA))
-                            lv = (dim + (1.0 - dim) * ring) * math.exp(-sh / DECAY)
-                        if lv > best:
-                            best, bhue = lv, hue_add(h, HUE_STEP * kk + 0.04 * max(0.0, s))
-                            bprog, bway = (s / hold + ATTACK) / (DECAY * 1.2), way
+                        sg = (beats - kk * period - base * stage) / cross - (SPREAD * u if rope else 0.0)
+                        if sg < -ATTACK:
+                            return None
+                        if sg < 0.0:
+                            return self._smooth(1.0 + sg / ATTACK), sg, way
+                        sh = sg / hold                  # a swivel's ripple plays out more slowly
+                        ring = 0.5 + 0.5 * math.cos(2 * math.pi * sh / LAMBDA)
+                        # the dim part between crests gets darker the older the ripple is, all
+                        # segments together, until it reaches true black at the end
+                        dim = DIM * max(0.0, 1.0 - sh / (DARK_BY * LAMBDA))
+                        return (dim + (1.0 - dim) * ring) * math.exp(-sh / DECAY), sg, way
+                    best, bhue, bprog, bway = 0.0, h, 0.0, 0
+                    if head:
+                        # a swivel finishes the ripple that reached it first (2026-12-08), then
+                        # takes the oldest one still running
+                        kk = lock.get(i)
+                        got = eval_kk(kk) if kk is not None and kk > k - NLIVE else None
+                        if got is None or got[1] > DONE:
+                            kk, got = None, None
+                            for cand in range(k - NLIVE + 1, k + 1):
+                                g_ = eval_kk(cand)
+                                if g_ is not None and g_[1] <= DONE:
+                                    kk, got = cand, g_
+                                    break
+                        lock[i] = kk
+                        if got is not None:
+                            best, bway = got[0], got[2]
+                            bhue = hue_add(h, HUE_STEP * kk + 0.04 * max(0.0, got[1]))
+                            bprog = (got[1] + ATTACK) * cross / SWEEP_BEATS
+                    else:
+                        for kk in range(k, k - NLIVE, -1):
+                            got = eval_kk(kk)
+                            if got is not None and got[0] > best:
+                                best, bhue = got[0], hue_add(h, HUE_STEP * kk + 0.04 * max(0.0, got[1]))
                     self._set_slot(s_, *self._hue_rgb(bhue, sat, best))
                 if i in head_start:
-                    self._ripple_head[head_start[i]] = (max(0.0, min(1.0, bprog)), bway, best > 0.08 and bprog < 1.0)
+                    self._ripple_head[head_start[i]] = (max(0.0, min(1.0, bprog)), bway, best > 0.02)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _normie_loop(self, r, g, b):

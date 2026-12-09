@@ -190,7 +190,7 @@ class HeadMotion:
         # left / right turns.
         "jellyfish": dict(block="spin", kind="reset", team="mirror", sync=True, beats=40,
                           pan=MAX_PAN_DEG, lean=(45, 80), mode="vary", pace="calm"),
-        "ripple": dict(block="ripple", team="together", az=0, pan=55, lean=55, lean_sweep=22),
+        "ripple": dict(block="ripple", team="together", az=0, pan=110, lean=55, lean_sweep=40),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -2107,13 +2107,19 @@ class HeadMotion:
             last = self._rip_last.get(start, (spec["az"], spec["lean"]))
             if rip is not None and rip[2]:
                 prog, way = rip[0], rip[1]
-                u = 2.0 * self._ease(prog) - 1.0         # -1 .. +1 over the lit time
+                u = 2.0 * self._ease(prog) - 1.0         # -1 .. +1 over the sweep
                 if way == 0 or way == 1:
                     u = u if way == 0 else -u
-                    last = spec["az"] + spec["pan"] * u, spec["lean"]
+                    want = spec["az"] + spec["pan"] * u, spec["lean"]
                 else:
                     u = u if way == 2 else -u
-                    last = spec["az"], spec["lean"] + spec["lean_sweep"] * u
+                    want = spec["az"], spec["lean"] + spec["lean_sweep"] * u
+            else:
+                want = last
+            # low-pass: the head chases the wanted pose with a ~0.7 s lag, so a sweep is a smooth
+            # medium-fast travel and never a snap (2026-12-08)
+            a_ = 1.0 / (self.HZ * 0.7)
+            last = last[0] + (want[0] - last[0]) * a_, last[1] + (want[1] - last[1]) * a_
             self._rip_last[start] = last
             return last[0], last[1], 1.0
         return spec.get("pan", 0) * sign, spec.get("lean", 0), 1.0
