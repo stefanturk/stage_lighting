@@ -248,7 +248,7 @@ class _EngineCoreSirenMixin:
         DECAY = 0.6                  # for a ring to fade to 1/e
         ATTACK = 0.06                # stage widths a crest takes to rise in front of itself
         DIM = 0.3                    # how bright the dim part between crests is (was 0)
-        DARK_P = 0.3                 # chance a segment goes fully dark in a given ring
+        DARK_BY = 2.5                # rings until the dim part has faded to black
         HEAD_HOLD = 1.6              # swivels' ripple lasts this much longer than the others'
         HUE_STEP = 0.17              # per ripple
         LIFE_W = (SPREAD + 3.2 * DECAY) * 1.6   # stage widths one light takes to play out its own ripple
@@ -306,10 +306,10 @@ class _EngineCoreSirenMixin:
                         else:
                             sh = s / hold               # a swivel's ripple plays out more slowly
                             ring = 0.5 + 0.5 * math.cos(2 * math.pi * sh / LAMBDA)
-                            lv = (DIM + (1.0 - DIM) * ring) * math.exp(-sh / DECAY)
-                            n = int(sh / LAMBDA)
-                            if n > 0 and not is_head[i] and ((s_ * 73856093 ^ n * 19349663) % 1000) < DARK_P * 1000:
-                                lv *= 1.0 - (1.0 - ring)     # this segment goes fully dark between crests
+                            # the dim part between crests gets darker the older the ripple
+                            # is, all segments together, until it reaches true black at the end
+                            dim = DIM * max(0.0, 1.0 - sh / (DARK_BY * LAMBDA))
+                            lv = (dim + (1.0 - dim) * ring) * math.exp(-sh / DECAY)
                         if lv > best:
                             best, bhue = lv, hue_add(h, HUE_STEP * kk + 0.04 * max(0.0, s))
                             bprog, bway = (s / hold + ATTACK) / (DECAY * 1.2), way

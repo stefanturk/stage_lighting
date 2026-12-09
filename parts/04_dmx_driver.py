@@ -848,10 +848,10 @@ class DmxOutput:
                     r = g = b = 0
                 elif len(ov) > 2 and ov[2]:
                     # the Disco Ball scene's cycling colour (2026-12-05): its RGB at the level, the
-                    # white LED off, the same colour the Disco Ball lights show
+                    # white LED kept on (2026-12-08), the same colour the Disco Ball lights show
                     k = int(ov[0]) / 255.0
                     r, g, b = (int(round(c * k)) for c in ov[2])
-                    w = 0
+                    w = int(ov[0])      # ...with the white LED kept on, so the head stays lit (2026-12-08)
             elif blank:
                 r = g = b = w = 0
             elif self.head_full == "white":
