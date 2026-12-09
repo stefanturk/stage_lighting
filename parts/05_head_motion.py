@@ -226,7 +226,7 @@ class HeadMotion:
     # Subdivide 71%, Fireworks 75%, Split 78% lit). Only their moves' dark travel is left
     # (LIT_SHARE_MIN).
     HEAD_FULL = {"audience": "full", "stage": "full", "siren": "colour",
-                 "radar": "colour", "ghosts": "colour", "jellyfish": "colour",
+                 "radar": "colour", "ghosts": "colour",
                  "subdivide": "colour", "checkers": "colour", "everywhereallatonce": "colour",
                  "split": "colour", "fireworks": "colour", "lightsabers": "colour"}
     MAX_LEAN_DEG = 90.0         # the hard limit (level); Rainbow's arc goes all the way down
