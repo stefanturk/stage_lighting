@@ -233,10 +233,11 @@ class _EngineCoreSirenMixin:
         like a low bass ripple"; 2026-12-08 "slow everything down by like 16x ... left to right
         then right to left, front to back and back to front"): ripples are launched one after
         another from alternating sides of the stage -- left, right, front, back, round again --
-        and each takes a long time to cross it. Each is a bright crest followed by a few dying
+        and each takes a long time to cross it. Only one or two are on the stage at a time, and each
+        runs straight along one axis, never diagonal: four ripples left / right, then four front /
+        back, and round again. Each is a bright crest followed by a few dying
         rings with black between them, and every ripple has its own hue. A strip is laid along
-        the wave's path, so a strip is one continuous moving shape. Three or four ripples are
-        on screen at once, from different directions, so they cross each other.
+        the wave's path, so a strip is one continuous moving shape. 
         Speed = beats for a crest to cross the stage (Slow 80 .. Ultra 10, was 5 .. 0.6 before the
         2026-12-08 slowdown). A new ripple starts every LAUNCH of a crossing. All sizes are
         GUESSES."""
@@ -245,16 +246,17 @@ class _EngineCoreSirenMixin:
         DECAY = 0.45                 # stage widths for a ring to fade to 1/e
         ATTACK = 0.06                # stage widths a crest takes to rise in front of itself
         HUE_STEP = 0.17              # per ripple
-        LAUNCH = 0.8                 # of a crossing between one ripple and the next
+        LAUNCH = 1.3                 # of a crossing between one ripple and the next: at most 2 alive
         ALIVE = 1.0 + SPREAD + 3.2 * DECAY      # stage widths until a ripple has faded out
-        NLIVE = int(math.ceil(ALIVE / LAUNCH)) + 1
+        NLIVE = int(math.ceil(ALIVE / LAUNCH))     # 2: the one crossing and the last one's tail
         units = self._hold_units()
         bands = self._row_bands(units)
         nb = len(bands)
         rowq = {i: (q / float(nb - 1) if nb > 1 else 0.0)
                 for q, (members, _f) in enumerate(bands) for i in members}
         us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
-        dirs = 4 if nb > 1 else 2    # one row on the map: only left / right to go on
+        vertical = nb > 1            # one row on the map: only left / right to go on
+        RUN = 4                      # ripples in a row on one axis, then the other axis
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             beat_s = max(0.1, self.tap.beat_seconds)
@@ -270,7 +272,7 @@ class _EngineCoreSirenMixin:
                 for s_, u in zip(sl, us[i]):
                     best, bhue = 0.0, h
                     for kk in range(k, k - NLIVE, -1):
-                        way = kk % dirs
+                        way = (kk // RUN) % 2 * 2 + kk % 2 if vertical else kk % 2
                         base = (x, 1.0 - x, 1.0 - q, q)[way]    # L->R, R->L, front->back, back->front
                         d = base + (SPREAD * u if rope else 0.0)
                         s = (beats - kk * period) / cross - d    # how far behind the crest this is
