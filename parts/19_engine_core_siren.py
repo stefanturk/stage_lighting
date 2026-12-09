@@ -218,7 +218,7 @@ class _EngineCoreSirenMixin:
                 wv = 0.5 + 0.5 * math.sin(2 * math.pi * (rv * 0.12 + phase[i] * 3.0))
                 wv = max(0.0, (wv - 0.25) / 0.75)
                 for s_, u in zip(sl, us[i]):
-                    lag = u * LEN if rope else X_LAG * x + ROW_LAG * rowq.get(i, 0.0)
+                    lag = (1.0 - u) * LEN if rope else X_LAG * x + ROW_LAG * rowq.get(i, 0.0)
                     f = (rv + phase[i] - lag) % 1.0       # 0 = the head, up to 1 = long gone
                     if f >= COMET:
                         self._set_slot(s_, 0, 0, 0)        # the dark between comets: true black
