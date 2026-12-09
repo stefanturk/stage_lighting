@@ -97,7 +97,7 @@ def _frames(writes, slots):
 
 
 def jellyfish(eng):
-    print("Jellyfish: continuous lines on strips, wide brightness swings, mild colour")
+    print("Jellyfish: comets on strips: full colour, pale tails, true black gaps")
     eng.scene_speeds["jellyfish"] = 3          # Ultra, so a few bells pass in the test window
     eng.drift_amount = 0.0
     eng._update_staged_color(255, 0, 0)
@@ -114,8 +114,10 @@ def jellyfish(eng):
     for _t, slot, c in writes:
         if slot in strip and max(c) > 60:
             sats.append(colorsys.rgb_to_hsv(*(x / 255.0 for x in c))[1])
-    check("the colour is mild (pale, not fully saturated)", sats and max(sats) < 0.75,
+    check("some lit lights are full colour (2026-12-08: not all pale)", sats and max(sats) > 0.9,
           "max saturation %.2f" % max(sats or [0]))
+    check("...and some go pale toward white", sats and min(sats) < 0.5,
+          "min saturation %.2f" % min(sats or [1]))
 
 
 def ripple(eng):

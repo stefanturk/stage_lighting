@@ -179,21 +179,21 @@ class _EngineCoreSirenMixin:
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _jellyfish_loop(self, r, g, b):
-        """Jellyfish (Dark row, 2026-12-06; "lines travelling through strips contiguously, mild
-        colour, strong brightness variation"): slow bells of light drift along every strip from its
-        inner end out -- a quick soft swell, then a long fade behind it -- so each strip is a
-        continuous moving line instead of changing as one block. A second, slower bell runs at a
-        different rate, and the whole light also swells and sinks on its own slow cycle, so the
-        brightness goes right down between bells and every strip is somewhere different. Bulbs
-        take the same bells across the stage (left to right, a little later row by row). The colour
-        stays mild: pale, and only leaning a few degrees either side of the scene colour.
-        Speed = beats for a bell to run the length of a strip (Slow 48 .. Ultra 6). All sizes are
-        GUESSES."""
-        FLOOR = 0.03                 # the dimmest a light gets
-        SWELL = 0.12                 # of a pass: the bell's quick rise; the rest is its long fade
-        LEN = 0.7                    # of a pass a bell takes to run a strip's length
+        """Jellyfish (Dark row, 2026-12-06; reworked 2026-12-08 -- "very uniform in colour and
+        brightness ... closer to white than full colour ... roll darkness by with the jellyfish"):
+        every strip carries slow comets, like a very slow shooting star. The head is solid
+        colour, the tail fades toward white and then to black, and between one comet and the next
+        there is TRUE black (no floor), so every strip always has a dark stretch rolling along
+        with the colour. How white the tail goes differs light to light and drifts over time --
+        some lights stay full colour, some go pale. Bulbs take the same comets across the stage
+        (left to right, a little later row by row), so some are bright, some pale, some dark.
+        Speed = beats for a comet to run the length of a strip (Slow 48 .. Ultra 6). All sizes
+        are GUESSES."""
+        COMET = 0.5                  # of a pass the lit comet takes; the rest is true black
+        ATTACK = 0.12                # of a pass: the head's rise (soft, so strips show a line)
+        LEN = 0.8                    # of a pass a comet takes to run a strip's length (> 1 - COMET)
         X_LAG, ROW_LAG = 0.35, 0.2   # of a pass, bulbs: per stage width, and per row back to front
-        SAT, LEAN = 0.6, 0.05        # mild colour: how much of the scene's saturation, and hue lean
+        LEAN = 0.04                  # hue lean either side of the scene colour
         units = self._hold_units()
         bands = self._row_bands(units)
         nb = len(bands)
@@ -201,12 +201,6 @@ class _EngineCoreSirenMixin:
                 for q, (members, _f) in enumerate(bands) for i in members}
         us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
         phase = {i: (i * 0.618034) % 1.0 for i in range(len(units))}    # each light its own place
-
-        def bell(f):
-            f %= 1.0
-            if f < SWELL:
-                return self._smooth(f / SWELL)
-            return 0.5 + 0.5 * math.cos(math.pi * (f - SWELL) / (1.0 - SWELL))
         t0 = last = time.monotonic()
         rv = 0.0                     # passes so far, integrated so a tempo change can't jump it
         while not self._tls.stop.is_set() and self._is_current():
@@ -218,49 +212,68 @@ class _EngineCoreSirenMixin:
             h, sat = self._hold_hue(t0, cycle_s=96.0)
             for i, (sl, x, _row) in enumerate(units):
                 rope = len(sl) > 1
-                sway = 0.5 + 0.5 * math.sin(2 * math.pi * (rv * 0.3 + phase[i]))
+                # how white this light's tail goes: 0 (stays colour) in places, up to pale
+                wv = 0.5 + 0.5 * math.sin(2 * math.pi * (rv * 0.12 + phase[i] * 3.0))
+                wv = max(0.0, (wv - 0.25) / 0.75)
                 for s_, u in zip(sl, us[i]):
                     lag = u * LEN if rope else X_LAG * x + ROW_LAG * rowq.get(i, 0.0)
-                    w = max(bell(rv + phase[i] - lag),
-                            0.7 * bell(rv * 0.63 + phase[i] * 1.7 - lag * 0.8))
-                    lv = FLOOR + (1.0 - FLOOR) * w * (0.45 + 0.55 * sway)
+                    f = (rv + phase[i] - lag) % 1.0       # 0 = the head, up to 1 = long gone
+                    if f >= COMET:
+                        self._set_slot(s_, 0, 0, 0)        # the dark between comets: true black
+                        continue
+                    q = f / COMET
+                    lv = self._smooth(f / ATTACK) * (1.0 - q) ** 1.2
+                    white = wv * self._smooth(q * 1.4)
                     hue = hue_add(h, LEAN * math.sin(2 * math.pi * (rv * 0.5 - lag)))
-                    self._set_slot(s_, *self._hue_rgb(hue, sat * SAT, lv))
+                    self._set_slot(s_, *self._hue_rgb(hue, sat * (1.0 - white), lv))
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _ripple_loop(self, r, g, b):
-        """Ripple (Crazy row, 2026-12-06; "contiguous strip waves, obvious and rhythmic, alternating
-        left/right origin, colour and brightness variation down to off, like a low bass ripple"):
-        on the beat grid a ripple is launched from the left end of the stage, the next one from
-        the right end, and so on. Each is a bright crest followed by a few dying rings with black
-        between them, and every ripple has its own hue. The wave pours down each strip as it
-        crosses (a strip is laid along the wave's path), so a strip is one continuous moving
-        shape. Two ripples are on screen at once -- the new one's crest and the last one's tail.
-        Speed = beats between ripples (Slow 8 .. Ultra 1). All sizes are GUESSES."""
+        """Ripple (Crazy row, 2026-12-06; "contiguous strip waves, obvious and rhythmic, ...
+        like a low bass ripple"; 2026-12-08 "slow everything down by like 16x ... left to right
+        then right to left, front to back and back to front"): ripples are launched one after
+        another from alternating sides of the stage -- left, right, front, back, round again --
+        and each takes a long time to cross it. Each is a bright crest followed by a few dying
+        rings with black between them, and every ripple has its own hue. A strip is laid along
+        the wave's path, so a strip is one continuous moving shape. Three or four ripples are
+        on screen at once, from different directions, so they cross each other.
+        Speed = beats for a crest to cross the stage (Slow 80 .. Ultra 10, was 5 .. 0.6 before the
+        2026-12-08 slowdown). A new ripple starts every LAUNCH of a crossing. All sizes are
+        GUESSES."""
         SPREAD = 0.12                # of the stage width a strip's length adds to the wave's path
-        TRAVEL = 1.6                 # stage widths a crest covers in one launch period
         LAMBDA = 0.42                # stage widths between rings
         DECAY = 0.45                 # stage widths for a ring to fade to 1/e
         ATTACK = 0.06                # stage widths a crest takes to rise in front of itself
         HUE_STEP = 0.17              # per ripple
+        LAUNCH = 0.8                 # of a crossing between one ripple and the next
+        ALIVE = 1.0 + SPREAD + 3.2 * DECAY      # stage widths until a ripple has faded out
+        NLIVE = int(math.ceil(ALIVE / LAUNCH)) + 1
         units = self._hold_units()
+        bands = self._row_bands(units)
+        nb = len(bands)
+        rowq = {i: (q / float(nb - 1) if nb > 1 else 0.0)
+                for q, (members, _f) in enumerate(bands) for i in members}
         us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
+        dirs = 4 if nb > 1 else 2    # one row on the map: only left / right to go on
         t0 = time.monotonic()
         while not self._tls.stop.is_set() and self._is_current():
             beat_s = max(0.1, self.tap.beat_seconds)
             speed = max(0, min(3, self.scene_speeds.get('ripple', 1)))
-            period = self.SPEED_RIPPLE[speed]
+            cross = self.SPEED_RIPPLE[speed]
+            period = cross * LAUNCH
             beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
             k = int(math.floor(beats / period))
             h, sat = self._hold_hue(t0, cycle_s=48.0)
             for i, (sl, x, _row) in enumerate(units):
                 rope = len(sl) > 1
+                q = rowq.get(i, 0.0)
                 for s_, u in zip(sl, us[i]):
                     best, bhue = 0.0, h
-                    for kk in (k, k - 1):
-                        age = beats / period - kk
-                        d = (x if kk % 2 == 0 else 1.0 - x) + (SPREAD * u if rope else 0.0)
-                        s = age * TRAVEL - d             # how far behind the crest this spot is
+                    for kk in range(k, k - NLIVE, -1):
+                        way = kk % dirs
+                        base = (x, 1.0 - x, 1.0 - q, q)[way]    # L->R, R->L, front->back, back->front
+                        d = base + (SPREAD * u if rope else 0.0)
+                        s = (beats - kk * period) / cross - d    # how far behind the crest this is
                         if s < -ATTACK:
                             continue
                         if s < 0.0:

@@ -185,12 +185,12 @@ class HeadMotion:
         # Radar: both heads turn the way the wedge does, at its rate, lit; at the end of the
         # travel one goes dark and jumps back while the other is still lit (block "sweep").
         "radar": dict(block="sweep", team="together", beats=8, pan=MAX_PAN_DEG, lean=60),
-        # Jellyfish (2026-12-06): a slow drifting Lissajous like Ghosts but a little higher, so the
-        # beams float. Ripple: a mirrored pendulum, one way then the other, like the ripples'
+        # Jellyfish (2026-12-06; 2026-12-08 "spin full complete circles in a cooler way"): slow full
+        # turns, a new lean each lap so the beams trace cones, not a flat disc. Ripple: a mirrored pendulum, one way then the other, like the ripples'
         # left / right turns.
-        "jellyfish": dict(block="liss", team="mirror", beats=48, az=0, pan=30, lean=60, nod=10,
-                          pace="calm"),
-        "ripple": dict(block="spin", kind="pendulum", team="mirror", beats=8, pan=60, lean=55,
+        "jellyfish": dict(block="spin", kind="reset", team="mirror", sync=True, beats=40,
+                          pan=MAX_PAN_DEG, lean=(45, 80), mode="vary", pace="calm"),
+        "ripple": dict(block="spin", kind="pendulum", team="mirror", beats=64, pan=60, lean=55,
                        nod=0, steady=True),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
