@@ -257,7 +257,7 @@ class _EngineCoreSirenMixin:
         LIFE_W = (SPREAD + 3.2 * DECAY) * 1.6   # stage widths one light takes to play out its own ripple
         # of a ripple's whole life between launches, per speed: more ripples at once on Slow (7)
         # than on Ultra (2-3), 2026-12-08 ("launch more when on slow than on ultra")
-        LAUNCHES = (0.55 / 4.0, 0.55 / 3.0, 0.55 / 2.0, 0.55 / 1.5)
+        LAUNCHES = (0.55 / 12.0, 0.55 / 9.0, 0.55 / 6.0, 0.55 / 4.5)   # 3x denser, 2026-12-08 ("stagewide ripple too rare")
         DONE = 3.5 * DECAY * HEAD_HOLD           # a swivel's ripple is over (faded to ~3%) after this
         lock = {}                    # swivel unit -> the ripple that reached it first, till it's done
         units = self._hold_units()
@@ -289,7 +289,7 @@ class _EngineCoreSirenMixin:
             cross = self.SPEED_RIPPLE[speed]         # beats a light takes over its own animation
             stage = self.SPEED_RIPPLE_STAGE[speed]   # beats for the wave to reach the far side
             LAUNCH = LAUNCHES[speed]
-            NLIVE = int(math.ceil(1.0 / LAUNCH))
+            NLIVE = min(16, int(math.ceil(1.0 / LAUNCH)))
             period = (stage + LIFE_W * cross) * LAUNCH
             beats = self._beat_index(beat_s) + self._beat_frac(beat_s)
             k = int(math.floor(beats / period))
