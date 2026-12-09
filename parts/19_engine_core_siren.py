@@ -244,11 +244,14 @@ class _EngineCoreSirenMixin:
         get from one side of the stage to the other (Slow 20 .. Ultra 3 beats, about 10 s .. 1.5 s
         at 130 BPM). All sizes are GUESSES."""
         SPREAD = 0.12                # of the stage width a strip's length adds to the wave's path
-        LAMBDA = 0.42                # stage widths between rings
-        DECAY = 0.45                 # stage widths for a ring to fade to 1/e
+        LAMBDA = 0.6                 # of a light's own ripple between rings (was 0.42: spread out)
+        DECAY = 0.6                  # for a ring to fade to 1/e
         ATTACK = 0.06                # stage widths a crest takes to rise in front of itself
+        DIM = 0.3                    # how bright the dim part between crests is (was 0)
+        DARK_P = 0.3                 # chance a segment goes fully dark in a given ring
+        HEAD_HOLD = 1.6              # swivels' ripple lasts this much longer than the others'
         HUE_STEP = 0.17              # per ripple
-        LIFE_W = SPREAD + 3.2 * DECAY   # stage widths one light takes to play out its own ripple
+        LIFE_W = (SPREAD + 3.2 * DECAY) * 1.6   # stage widths one light takes to play out its own ripple
         LAUNCH = 0.55                # of a ripple's whole life between launches: at most 2 alive
         NLIVE = 2
         units = self._hold_units()
@@ -257,6 +260,20 @@ class _EngineCoreSirenMixin:
         rowq = {i: (q / float(nb - 1) if nb > 1 else 0.0)
                 for q, (members, _f) in enumerate(bands) for i in members}
         us = {i: self._seg_u(len(sl)) for i, (sl, _x, _row) in enumerate(units)}
+        def _is_head(sl):
+            d = self._slots[sl[0]][0] if self._slots else sl[0]
+            ip = self.light_map[d] if d < len(self.light_map) else None
+            return isinstance(ip, str) and ip.startswith("dmx:")
+        is_head = {i: _is_head(sl) for i, (sl, _x, _row) in enumerate(units)}
+        head_start = {}
+        for i, (sl, _x, _row) in enumerate(units):
+            if is_head[i]:
+                d = self._slots[sl[0]][0] if self._slots else sl[0]
+                try:
+                    head_start[i] = int(self.light_map[d][4:])
+                except (ValueError, TypeError):
+                    pass
+        self._ripple_head = {}       # head start -> (progress, way, lit) for the swivels' sweep
         vertical = nb > 1            # one row on the map: only left / right to go on
         RUN = 4                      # ripples in a row on one axis, then the other axis
         t0 = time.monotonic()
@@ -272,8 +289,9 @@ class _EngineCoreSirenMixin:
             for i, (sl, x, _row) in enumerate(units):
                 rope = len(sl) > 1
                 q = rowq.get(i, 0.0)
+                hold = HEAD_HOLD if is_head[i] else 1.0
                 for s_, u in zip(sl, us[i]):
-                    best, bhue = 0.0, h
+                    best, bhue, bprog, bway = 0.0, h, 0.0, 0
                     for kk in range(k, k - NLIVE, -1):
                         way = (kk // RUN) % 2 * 2 + kk % 2 if vertical else kk % 2
                         base = (x, 1.0 - x, 1.0 - q, q)[way]    # L->R, R->L, front->back, back->front
@@ -286,10 +304,18 @@ class _EngineCoreSirenMixin:
                         if s < 0.0:
                             lv = self._smooth(1.0 + s / ATTACK)
                         else:
-                            lv = max(0.0, math.cos(2 * math.pi * s / LAMBDA)) * math.exp(-s / DECAY)
+                            sh = s / hold               # a swivel's ripple plays out more slowly
+                            ring = 0.5 + 0.5 * math.cos(2 * math.pi * sh / LAMBDA)
+                            lv = (DIM + (1.0 - DIM) * ring) * math.exp(-sh / DECAY)
+                            n = int(sh / LAMBDA)
+                            if n > 0 and not is_head[i] and ((s_ * 73856093 ^ n * 19349663) % 1000) < DARK_P * 1000:
+                                lv *= 1.0 - (1.0 - ring)     # this segment goes fully dark between crests
                         if lv > best:
                             best, bhue = lv, hue_add(h, HUE_STEP * kk + 0.04 * max(0.0, s))
+                            bprog, bway = (s / hold + ATTACK) / (DECAY * 1.2), way
                     self._set_slot(s_, *self._hue_rgb(bhue, sat, best))
+                if i in head_start:
+                    self._ripple_head[head_start[i]] = (max(0.0, min(1.0, bprog)), bway, best > 0.08 and bprog < 1.0)
             self._tls.stop.wait(self._frame_wait_dt())
 
     def _normie_loop(self, r, g, b):

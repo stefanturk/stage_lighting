@@ -190,8 +190,7 @@ class HeadMotion:
         # left / right turns.
         "jellyfish": dict(block="spin", kind="reset", team="mirror", sync=True, beats=40,
                           pan=MAX_PAN_DEG, lean=(45, 80), mode="vary", pace="calm"),
-        "ripple": dict(block="spin", kind="pendulum", team="mirror", beats=64, pan=60, lean=55,
-                       nod=0, steady=True),
+        "ripple": dict(block="ripple", team="together", az=0, pan=55, lean=55, lean_sweep=22),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
@@ -227,7 +226,7 @@ class HeadMotion:
     # Subdivide 71%, Fireworks 75%, Split 78% lit). Only their moves' dark travel is left
     # (LIT_SHARE_MIN).
     HEAD_FULL = {"audience": "full", "stage": "full", "siren": "colour",
-                 "radar": "colour", "ghosts": "colour", "jellyfish": "colour", "ripple": "colour",
+                 "radar": "colour", "ghosts": "colour", "jellyfish": "colour",
                  "subdivide": "colour", "checkers": "colour", "everywhereallatonce": "colour",
                  "split": "colour", "fireworks": "colour", "lightsabers": "colour"}
     MAX_LEAN_DEG = 90.0         # the hard limit (level); Rainbow's arc goes all the way down
@@ -491,6 +490,7 @@ class HeadMotion:
         self._lit_from = {}         # reset spin: head start -> first lap it may light (scene entry)
         self._ring = None           # (ring pattern, monotonic time it came on), every head
         self._ring_spd = None       # the rings' eased spin speed, every head
+        self._rip_last = {}         # head start -> last (pan, lean) of Ripple's sweep
         self._follow = {}           # head start -> eased lean toward Split's wipe front
         self._rollout = None        # (scene, monotonic start, {start: pose it began from})
         self.held = None            # (scene, monotonic time) while its button is held down
@@ -2099,6 +2099,23 @@ class HeadMotion:
             return spec["az"] * sign, spec["lean"] + spec["kick"] * e, 0.0 if frac < 0.1 else 1.0
         if block == "follow":
             return spec["az"], self._follow_tilt(start, spec), 1.0
+        if block == "ripple":
+            # Ripple (2026-12-08, "move left to right, right to left, front to back during their
+            # lit second"): while the wave's ripple is lit on this head it sweeps the beam the way
+            # the wave runs, left / right by pan, front / back by lean; between ripples it waits.
+            rip = getattr(eng, "_ripple_head", {}).get(start)
+            last = self._rip_last.get(start, (spec["az"], spec["lean"]))
+            if rip is not None and rip[2]:
+                prog, way = rip[0], rip[1]
+                u = 2.0 * self._ease(prog) - 1.0         # -1 .. +1 over the lit time
+                if way == 0 or way == 1:
+                    u = u if way == 0 else -u
+                    last = spec["az"] + spec["pan"] * u, spec["lean"]
+                else:
+                    u = u if way == 2 else -u
+                    last = spec["az"], spec["lean"] + spec["lean_sweep"] * u
+            self._rip_last[start] = last
+            return last[0], last[1], 1.0
         return spec.get("pan", 0) * sign, spec.get("lean", 0), 1.0
 
     @staticmethod
