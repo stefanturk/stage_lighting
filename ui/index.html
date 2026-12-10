@@ -2584,6 +2584,8 @@
     /* The arrow pad shrinks to the height left above the button bar (it was cut off at 800x560 and at 1194x834). */
     #pt-lights-ui .pt-keys { align-self: stretch; max-height: 244px; grid-template-rows: repeat(3, minmax(40px, 1fr)); }
     #pt-lights-ui > .pt-aim { min-height: 150px; }
+    /* Spots in equal columns: with flex-wrap the last button (Right limit) wrapped alone and stretched across the whole row. */
+    #pt-spots { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); }
 
     /* Maximum legibility: force ALL text bright white with a black outline so it
        reads on any surface (bright stage, light wall, sunlight). Overrides the
