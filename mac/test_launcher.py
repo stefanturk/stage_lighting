@@ -134,6 +134,36 @@ class T(unittest.TestCase):
         made, saved, rc = self._run_main()
         self.assertEqual(0, rc); self.assertEqual("http://127.0.0.1:9100/", made[0][0][1]); self.assertNotIn("html", made[0][1])
 
+    def test_a_pi_that_answers_is_used_even_the_first_time_and_nothing_starts_here(self):
+        # No saved Pi at all, but one answers: open it, and the local engine (DMX/Govee sender) must never be started.
+        made, saved, rc = self._run_main(pi_up=True)
+        self.assertEqual("http://pi.lan/", made[0][0][1]); self.assertEqual({"last": "pi"}, saved)
+        self.assertNotIn("127.0.0.1", made[0][0][1])
+        # and the real Local class is never even constructed into a running child
+        self.assertIsNone(launcher.Local("x").child)
+
+    def test_pi_answering_means_no_local_sender_process(self):
+        calls = []
+        d = tempfile.mkdtemp(); os.environ["STAGE_LIGHTING_DATA"] = d
+        self.addCleanup(os.environ.pop, "STAGE_LIGHTING_DATA", None)
+        wv = types.ModuleType("webview"); wv.create_window = lambda *a, **k: types.SimpleNamespace(expose=lambda *f: None)
+        wv.start = lambda **k: None
+        shared = types.SimpleNamespace(option_held=lambda: False, load_memory=lambda dd: {}, save_memory=lambda dd, **c: None,
+                                       looks_like=lambda *a, **k: True, lights_state=None, find_pi=lambda c, p: "http://pi.lan")
+        old = (launcher._shared, launcher.Local.__call__)
+        launcher._shared = lambda: shared
+        launcher.Local.__call__ = lambda self: calls.append("started") or (True, "http://127.0.0.1:9100/")
+        sys.modules["webview"] = wv
+        try:
+            launcher.main([])
+        finally:
+            launcher._shared, launcher.Local.__call__ = old
+            sys.modules.pop("webview", None)
+        self.assertEqual([], calls)          # the local server was never asked to start
+
+    def test_the_default_pi_addresses_include_stagepi(self):
+        self.assertIn("192.168.8.161:9000", launcher.PI_ADDRESSES)
+
     def test_a_saved_pi_that_answers_opens_without_any_page_and_one_that_does_not_falls_back_to_the_mac(self):
         made, saved, rc = self._run_main(saved_pi="http://pi.lan", pi_up=True)
         self.assertEqual("http://pi.lan/", made[0][0][1]); self.assertNotIn("html", made[0][1]); self.assertEqual({"last": "pi"}, saved)

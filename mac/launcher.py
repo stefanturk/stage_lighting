@@ -14,11 +14,11 @@ read-only, and it turns off two Pi habits that don't belong on a laptop:
   - it doesn't pop a browser tab; the window is the page.
 
 It starts REAL (finds Govee bulbs, drives a wired DMX box) unless started on purpose with
---sim, exactly like the Pi. With no Pi ever used from this app it goes straight in (hold Option
-while opening to choose). Once a Pi has been used, two senders could fight, so the window opens on the shared Steezy start
-page (pi_or_mac.py, the same one Video Streamer uses): it looks for a Pi running the lights
-(the address used last, then steezy.local:9000) and offers "Use the Pi" (its page,
-nothing runs here) or "Run on this Mac"; with no Pi found you can type your own Pi's address.
+--sim, exactly like the Pi, but only when no Pi answers: if a Pi running the lights answers (the address
+used last, then steezy.local:9000 and 192.168.8.161:9000), the window just opens that Pi's page and nothing
+runs on this Mac (no engine, no DMX, no Govee), because two senders on one rig fight. Hold Option while opening
+for the shared Steezy start page (pi_or_mac.py, the same one Video Streamer uses): "Use the Pi" or "Run on
+this Mac"; with no Pi found you can type your own Pi's address.
 
     python3 launcher.py                 the window (what the app runs)
     python3 launcher.py --sim 4x15,1x1  the window, simulated devices, nothing real is touched
@@ -39,7 +39,7 @@ import urllib.request
 APP_NAME = "Stage Lighting"
 PORT = 9100
 HOST = "127.0.0.1"
-PI_ADDRESSES = ["steezy.local:9000"]     # where a Pi running the lights usually answers
+PI_ADDRESSES = ["steezy.local:9000", "192.168.8.161:9000"]     # where a Pi running the lights usually answers (name, then the stagepi address)
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.expanduser("~/Library/Logs/stage_lighting.log")
 
@@ -226,13 +226,12 @@ def why_not_started(child, since: int, busy=None) -> str:
 
 
 def find_saved_pi(P, data: str, opener=urllib.request.urlopen) -> str:
-    """The page of the Pi this app used before, if it answers now ("" otherwise). No page is shown while looking (a
-    few seconds at most, all addresses asked at once); with no Pi ever used there is no search at all."""
+    """The page of a Pi running the lights, if one answers now ("" otherwise): the address used last, then the usual
+    ones, so a Pi that answers is used even the first time (two senders on one rig fight and flicker the lights).
+    No page is shown while looking (a few seconds at most, all addresses asked at once)."""
     mem = P.load_memory(data)
-    if not mem.get("pi"):
-        return ""
     probe = lambda url: P.looks_like(url, P.lights_state, opener=opener)
-    found = P.find_pi([mem["pi"]] + PI_ADDRESSES, probe)
+    found = P.find_pi(([mem["pi"]] if mem.get("pi") else []) + PI_ADDRESSES, probe)
     return found.rstrip("/") + "/" if found else ""
 
 
