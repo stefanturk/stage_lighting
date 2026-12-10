@@ -3,7 +3,7 @@ __pycache__/
 *.pyc
 .DS_Store
 crash.log*
-bulb_diag.log
+bulb_diag.log*
 settings.json
 secrets.local.json
 
