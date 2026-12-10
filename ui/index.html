@@ -1810,6 +1810,8 @@
     /* Column flex only so the button row can sit on the bottom edge (margin-top:auto) when the
        content is short. Children must not shrink, or a tall night squashes instead of scrolls. */
     .health-inner > * { flex-shrink: 0; }
+    /* Short windows (the Mac app at 800x560): a tighter margin so the content fits without a 4px scroll. */
+    @media (max-height: 640px) { .health-inner { margin: 8px; } }
     .health-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; }
     .health-head h3 { margin: 0; font-size: 12px; color: #aaa; text-transform: uppercase;
                       letter-spacing: 2px; font-weight: 700; }
@@ -2579,6 +2581,9 @@
     #pt-lights-ui > .pt-aim { flex: 1 1 auto; min-height: 180px; align-items: flex-start;
                               flex-wrap: nowrap; }
     .pt-side { flex: 1; min-width: 0; }
+    /* The arrow pad shrinks to the height left above the button bar (it was cut off at 800x560 and at 1194x834). */
+    #pt-lights-ui .pt-keys { align-self: stretch; max-height: 244px; grid-template-rows: repeat(3, minmax(40px, 1fr)); }
+    #pt-lights-ui > .pt-aim { min-height: 150px; }
 
     /* Maximum legibility: force ALL text bright white with a black outline so it
        reads on any surface (bright stage, light wall, sunlight). Overrides the
