@@ -559,6 +559,7 @@ class HeadMotion:
         self.point_seen_t = 0.0     # the page's last keepalive
         self.disco = False          # the DISCO button: every head on its Disco Ball spot
         self.disco_off = set()      # head starts that SKIP the Disco switch (Pointing); settings head_disco_off
+        self.upside_down = set()    # head starts hung upside down (Pointing, per swivel); settings head_upside_down
         self._ov_w = {}             # head start -> 0..1 how far into its pointing override
         self._ov_pos = {}           # head start -> (pan, tilt) the override is at (slewed)
         self._ov_tgt = {}           # head start -> its last override target (to glide out from)
@@ -878,6 +879,7 @@ class HeadMotion:
                 "saved": {n: sorted(v) for n, v in self.spots.items() if v},
                 "preview": self.point_preview, "edit": self.point_edit, "disco": self.disco,
                 "disco_off": sorted(self.disco_off),
+                "upside_down": sorted(self.upside_down),
                 "head_nums": self._head_nums(dmx),
                 "scorp": self.scorp_state(dmx)}
 
@@ -931,6 +933,25 @@ class HeadMotion:
         """Does this head join the Disco Ball? Every head does in the Disco Ball scene; on the
         switch, only the ones left ticked in Pointing (2026-11-19)."""
         return name == "discoball" or start not in self.disco_off
+
+    def set_upside_down(self, start, on):
+        (self.upside_down.add if on else self.upside_down.discard)(int(start))
+        save_settings_keys(head_upside_down=sorted(self.upside_down))
+
+    def to_hung(self, start, pan, tilt, half_pan=225.0, half_tilt=90.0):
+        """(pan, tilt) to SEND for a head that hangs upside down, given the (pan, tilt) a standing head would be
+        sent for the same beam. Everything upstream (scenes, spots, Pointing, limits) stays in the standing frame, so
+        left stays left, front stays front and a spot aimed once stays on its place; this is the one place the
+        mount shows. Turning the head over about the audience axis negates the turn measured from the audience
+        (pan -> 2*aim - pan) and puts the swivel's axis straight down, so the lean from straight up becomes
+        180 - lean (a lean past upright is the same beam as 180 degrees round, so it is folded first). A tilt the
+        fixture cannot reach (past +-half_tilt) is held at its end: such a head cannot aim above level."""
+        if tilt < 0.0:
+            pan, tilt = pan + 180.0, -tilt
+        pan = 2.0 * self._aim - pan
+        pan = (pan + 180.0) % 360.0 - 180.0 if abs(pan) > half_pan else pan
+        return (max(-half_pan, min(half_pan, pan)),
+                max(-half_tilt, min(half_tilt, 180.0 - tilt)))
 
     def set_disco_head(self, start, on):
         (self.disco_off.discard if on else self.disco_off.add)(int(start))
@@ -2520,6 +2541,8 @@ class HeadMotion:
             all_dark = all_dark and dark
             lits.append(1.0 if dmx.head_full else self._lit(start))
             h = dmx.profile(start)          # an RGB+Laser swivel's channels, or a Color-Wheel's
+            if start in self.upside_down:   # hung from the truss: see to_hung
+                pan, tilt = self.to_hung(start, pan, tilt, h["pan_deg"] / 2.0, h["tilt_deg"] / 2.0)
             dmx.set_head(start,
                          pan=h["home_pan"] + h["pan_sign"] * pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + h["tilt_sign"] * tilt / float(h["tilt_deg"]) * 255.0,

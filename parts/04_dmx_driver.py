@@ -1296,9 +1296,9 @@ def _dmx_layout_rekey(data, m):
         if isinstance(blob.get("spot_lights"), dict):
             out["spot_lights"] = {n: ([addr(a) for a in v] if isinstance(v, list) else v)
                                   for n, v in blob["spot_lights"].items()}
-        if isinstance(blob.get("head_disco_off"), list):
-            out["head_disco_off"] = [m.get(x, x) if isinstance(x, int) else x
-                                     for x in blob["head_disco_off"]]
+        for k in ("head_disco_off", "head_upside_down"):
+            if isinstance(blob.get(k), list):
+                out[k] = [m.get(x, x) if isinstance(x, int) else x for x in blob[k]]
         return out
 
     def lasers(blob):
@@ -1308,7 +1308,7 @@ def _dmx_layout_rekey(data, m):
 
     if isinstance(data.get("light_map"), list):
         data["light_map"] = [addr(a) for a in data["light_map"]]
-    top = lights({k: data[k] for k in ("head_spots", "spot_lights", "head_disco_off") if k in data})
+    top = lights({k: data[k] for k in ("head_spots", "spot_lights", "head_disco_off", "head_upside_down") if k in data})
     data.update(top)
     if isinstance(data.get("disco_lights"), list):      # the first version's key
         data["disco_lights"] = [addr(a) for a in data["disco_lights"]]

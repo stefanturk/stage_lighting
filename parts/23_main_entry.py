@@ -291,6 +291,10 @@ def main():
     engine.spot_lights = _sl
     engine._spot_prev = set(engine._spot_light_addrs())
     try:
+        engine.heads.upside_down = {int(x) for x in (settings.get("head_upside_down") or [])}
+    except (TypeError, ValueError):
+        print("[heads] Ignoring malformed head_upside_down")
+    try:
         engine.heads.disco_off = {int(x) for x in (settings.get("head_disco_off") or [])}
     except (TypeError, ValueError):
         print("[heads] Ignoring malformed head_disco_off")

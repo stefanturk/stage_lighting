@@ -10493,6 +10493,21 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       c.onchange = () => _postHeads({ disco_head: { head: h, on: c.checked } });
       add(c, 'On the Disco Ball switch');
     }
+    if (_ptHead != null && _ptHead !== 'stat') {
+      // Per swivel, in the mapping of what it is: hung from the truss with its base up. Everything stays in the
+      // standing frame (left is left, front is front); only the numbers sent to the head are turned over.
+      const hung = document.createElement('input');
+      hung.type = 'checkbox';
+      const hh = _ptHead;
+      hung.checked = ((headPoint && headPoint.upside_down) || []).includes(Number(hh));
+      hung.onchange = () => _postHeads({ upside_down: { head: hh, on: hung.checked } });
+      const l = document.createElement('label');
+      l.style.cssText = 'display:block;margin-top:8px';
+      l.title = 'This swivel hangs upside down. Beams still land where they would for a standing one (left stays left, front stays front).';
+      l.appendChild(hung);
+      l.appendChild(document.createTextNode(' Hung upside down'));
+      box.appendChild(l);
+    }
     if (_ptSpot === 'disco') {
       const none = document.createElement('button');
       none.className = 'audio-tab';

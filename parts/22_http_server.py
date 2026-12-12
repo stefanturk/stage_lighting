@@ -1111,6 +1111,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 if "spot_light" in body:
                     v = body["spot_light"] or {}
                     engine.set_spot_light(str(v["spot"]), str(v["addr"]), bool(v["on"]))
+                if "upside_down" in body:
+                    v = body["upside_down"] or {}
+                    hm.set_upside_down(int(v["head"]), bool(v["on"]))
                 if "disco_head" in body:
                     v = body["disco_head"] or {}
                     hm.set_disco_head(int(v["head"]), bool(v["on"]))
