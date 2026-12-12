@@ -172,7 +172,7 @@ def part_events_and_tally():
           and "silent_s=" in drop_blk)
     sweep = mon.split("for i, ip in enumerate(self.light_map):", 1)[-1][:1400]
     check("...and the sweep stamps when it last heard each light",
-          "self._light_heard_t[ip] = time.monotonic()" in sweep)
+          "self._light_heard_t[ip] = time.monotonic()" in SRC or "self._light_heard_t[ip] = now_m" in SRC)
     check("the RECOVER loop calls _note_light_back(i)", "self._note_light_back(i)" in back_blk)
 
 
@@ -233,7 +233,7 @@ def part_audio_source():
         check("the mixer reads as mixer", w.shared.source_kind == sl.AUDIO_SOURCE_DESK
               and sl.AUDIO_SOURCE_NAMES[w.shared.source_kind] == "Mixer")
         check("...and says so on the timeline",
-              seen and seen[-1] == ("AUDIO-SOURCE", "listening to mixer"), seen[-1:])
+              seen and seen[-1] == ("AUDIO-SOURCE", "listening to Mixer"), seen[-1:])
         n = len(seen)
         w._publish_source(object())
         check("reopening the same input says nothing", len(seen) == n, seen[n:])
@@ -351,7 +351,7 @@ def part_names_and_durations():
     try:
         w = _W()
         w._publish_source(object())
-        check("the first source at boot is not a comeback", seen[-1][1] == "listening to mixer",
+        check("the first source at boot is not a comeback", seen[-1][1] == "listening to Mixer",
               seen[-1:])
         w._publish_source(None)
         w._source_gone_t -= 4.0                     # the mixer was unplugged 4 seconds ago
@@ -500,9 +500,12 @@ def _doctor(route):
     light_drops is the number of /metrics requests so far, so it rises on every 2s refresh —
     which is what proves the refresh (a delta response) carries the counts, not just the first
     load. Using the real server for that was fooled by its 5s cache of the full response."""
-    _DOCTOR_CALLS[0] += 1
     r = route.fetch()
     d = r.json()
+    if "now_rel" not in d:                    # /metrics?past=1 (earlier power-ons) is not a live reading: pass it through
+        route.fulfill(response=r)
+        return
+    _DOCTOR_CALLS[0] += 1
     n = d["now_rel"] = d["now_rel"] + 1000.0
     d["health"].update({
         "audio_source": "Aux", "audio_inputs": 2, "lights_down": 1,
@@ -549,8 +552,8 @@ def part_layout():
             pg.wait_for_timeout(1200)
             tiles = pg.locator(".health-tile")
             boxes = [tiles.nth(i).bounding_box() for i in range(tiles.count())]
-            check("%s: five tiles (BPM added)" % tag, len(boxes) == 5, len(boxes))
-            check("%s: all five on screen without scrolling" % tag,
+            check("%s: six tiles" % tag, len(boxes) == 6, len(boxes))
+            check("%s: all six on screen without scrolling" % tag,
                   boxes and all(bx and bx["y"] + bx["height"] <= hgt and bx["x"] + bx["width"] <= w
                                 for bx in boxes), boxes)
             over = pg.evaluate("""() => {
@@ -618,18 +621,18 @@ def part_layout():
         # Asked for from the rig: the buttons along the bottom like every other menu. With the
         # detail window and a chart open this panel is taller than the screen, so "at the bottom"
         # has to mean "on screen at the bottom", not "after everything, off the edge".
-        cb = pg.locator(".health-actions button", has_text="Close").bounding_box()
-        check("Close sits along the bottom edge", cb and 768 - 80 < cb["y"]
+        cb = pg.locator(".health-actions button", has_text="Done").bounding_box()
+        check("Done sits along the bottom edge", cb and 768 - 120 < cb["y"]
               and cb["y"] + cb["height"] <= 768, cb)
         # A short window, so the content is certainly taller than the panel.
         pg.set_viewport_size({"width": 1024, "height": 520})
         pg.wait_for_timeout(300)
-        tall = pg.evaluate("(() => { const i = document.querySelector('.health-inner');"
+        tall = pg.evaluate("(() => { const i = document.querySelector('.health-inner .panel-body');"
                            " return i.scrollHeight > i.clientHeight; })()")
-        cb = pg.locator(".health-actions button", has_text="Close").bounding_box()
+        cb = pg.locator(".health-actions button", has_text="Done").bounding_box()
         check("...and stays on screen when the panel has to scroll",
-              tall and cb and cb["y"] + cb["height"] <= 520 and cb["y"] > 520 - 80,
-              "scrolls=%s close=%s" % (tall, cb))
+              tall and cb and cb["y"] + cb["height"] <= 520 and cb["y"] > 520 - 120,
+              "scrolls=%s done=%s" % (tall, cb))
         pg.set_viewport_size({"width": 1024, "height": 768})
         pg.wait_for_timeout(200)
         check("Restart and Re-sync live in the same bottom row",

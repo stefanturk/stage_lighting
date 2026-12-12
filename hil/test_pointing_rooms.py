@@ -175,12 +175,12 @@ check("the drag pads are gone", 'class="pt-pad' not in UI and "wirePointPad" not
 check("lights have four arrow buttons, lasers two",
       len(re.findall(r'data-dir="[lrud]"', UI[UI.index('id="pt-pad"'):UI.index('<!-- The role ticks')])) == 4
       and len(re.findall(r'data-dir="[ud]"', UI[UI.index('id="pl-pad"'):UI.index('id="pl-readout"')])) == 2)
-bar = UI[UI.index('<div class="device-filter-actions page-actions">', UI.index('id="pointing-modal"')):]
-bar = bar[:bar.index("</div>")]
-order = [bar.index(w) for w in ("pointUndo", "openRoomSheet('reset')", "closePointing", "exitAdmin")]
-check("Pointing's buttons run Undo, Reset all, Cancel, Exit", order == sorted(order), order)
-menu = UI[UI.index('id="pointing-btn"'):UI.index('class="admin-cancel"')]
-check("Saving sits in the main menu between Pointing and Cancel",
+bar = UI[UI.index('<div class="panel-footer device-filter-actions page-actions">', UI.index('id="pointing-modal"')):]
+bar = bar[:bar.index('</div>\n    </div>')]
+order = [bar.index(w) for w in ("openRoomSheet('reset')", "exitAdmin", "adminUndo", "closePointing()")]
+check("Pointing's buttons run Reset all, Exit, then the Undo + Done pair", order == sorted(order), order)
+menu = UI[UI.index('id="pointing-btn"'):UI.index('class="bar-pair"', UI.index('id="pointing-btn"'))]
+check("Saving sits in the main menu between Pointing and Undo/Done",
       'id="saving-btn"' in menu and "openRoomSheet('rooms')" in menu and "Saving</button>" in menu)
 check("keyboard arrows are handled", "ArrowLeft" in UI and "_ptStep(dir, PT_TAP)" in UI)
 check("Saving is a full page, not a popup", 'id="pt-sheet" class="device-filter-modal page-modal' in UI)

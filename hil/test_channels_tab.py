@@ -50,7 +50,9 @@ def main():
         print("  skip the page (no playwright)")
         return 1 if FAILED else 0
 
-    m = am.defaults(); m["rev"] = 5; m["names"]["31"] = "Ipod L"
+    m = am.defaults(); m["rev"] = 5
+    m["names"] = {"31": "Ipod L", "11": "Guit1"}      # the defaults are neutral now ("Ch 1"); this test wants a known set
+    m["roles"]["beat"] = [1, 10]                        # (kick on 1, snare on 10)
     srv = {"map": m, "posts": []}
     devices = {"available": True, "listed": True, "preferred": "", "in_use": "", "enabled": True, "problems": [],
                "cards": [{"name": "Ui24", "channels": 32, "preferred": False, "in_use": True},
