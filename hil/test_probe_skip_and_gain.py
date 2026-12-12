@@ -83,6 +83,7 @@ class _Eng(object):
     _strip_watchdog_loop = sl.SceneEngine._strip_watchdog_loop
     _stamp_rearm = sl.SceneEngine._stamp_rearm
     _rearmed_recently = sl.SceneEngine._rearmed_recently
+    _auto_rearm_blocked = sl.SceneEngine._auto_rearm_blocked      # the miss branch asks it (Auto Re-arm switch); a missing one was swallowed silently
 
     def __init__(self, armed, ticks):
         self._strip_watch_stop = _Ev(ticks)
@@ -98,6 +99,7 @@ class _Eng(object):
         # it used to make the loop raise into its own `except Exception: pass` and re-arm nothing,
         # with no message anywhere -- which is why that handler now records the fault.
         self._strip_probe_ok_t = {}
+        self._strip_watch_last_err = None      # the watchdog compares its last error text to this (added with the fault message)
 
     def _armed_strip_ips(self):
         return self._armed
@@ -147,6 +149,16 @@ def _run_watchdog(armed, answers, prime=True, pings=False, **eng_attrs):
 LOCAL, ROPE = "192.168.8.99", "192.168.68.60"
 
 
+def _beyond_first_arm(lst, armed):
+    """The re-arms after each strip's FIRST-ARM. Since 2026-10-18 a strip's first answer in a run arms it once (so
+    every case below starts with one arm per strip); these cases are about the arms that come after that."""
+    rest = list(lst)
+    for ip in armed:
+        if ip in rest:
+            rest.remove(ip)
+    return rest
+
+
 def main():
     print("power-up ladder: a strip first heard at boot is re-armed again, a few times only")
     eng, _ = _run_watchdog([LOCAL], [[LOCAL]] * 5, prime=False, BOOT_REARM_AT_S=(0.0, 0.0))
@@ -164,9 +176,10 @@ def main():
     eng, calls = _run_watchdog([LOCAL, ROPE], [None, [LOCAL, ROPE]])
     check("the watchdog asks discover_govee to distinguish a skip", all(calls),
           "none_on_skip per call: %s" % (calls,))
-    check("a skipped probe then a good one re-arms NOTHING", eng.strips.rearmed == [],
+    check("a skipped probe then a good one re-arms NOTHING (beyond the first arm)",
+          _beyond_first_arm(eng.strips.rearmed, [LOCAL, ROPE]) == [],
           "re-armed %s" % (eng.strips.rearmed,))
-    check("...and the worker is left alone too", eng.worker_rearmed == [])
+    check("...and the worker is left alone too", _beyond_first_arm(eng.worker_rearmed, [LOCAL, ROPE]) == [])
     # Behaviourally, deleting this guard is almost invisible: set(None) raises, the loop's
     # blanket `except Exception: pass` eats it, and the miss counters go untouched either way --
     # which is the same OUTCOME as the guard. The difference that matters is that one is a
@@ -183,8 +196,8 @@ def main():
     # rope re-arms on the very next answered probe.
     eng, _ = _run_watchdog([LOCAL, ROPE], [[], [LOCAL, ROPE]])
     check("a genuinely unanswered probe IS still a miss (the mechanism still works)",
-          eng.strips.rearmed == [] if sl.SceneEngine.STRIP_WATCH_MISSES_BRIDGE > 1 else
-          eng.strips.rearmed == [ROPE],
+          _beyond_first_arm(eng.strips.rearmed, [LOCAL, ROPE]) == [] if sl.SceneEngine.STRIP_WATCH_MISSES_BRIDGE > 1 else
+          _beyond_first_arm(eng.strips.rearmed, [LOCAL, ROPE]) == [ROPE],
           "re-armed %s at threshold %d" % (eng.strips.rearmed,
                                            sl.SceneEngine.STRIP_WATCH_MISSES_BRIDGE))
 
@@ -193,16 +206,17 @@ def main():
           "= %d" % sl.SceneEngine.STRIP_WATCH_MISSES_BRIDGE)
     n = sl.SceneEngine.STRIP_WATCH_MISSES_BRIDGE
     eng, _ = _run_watchdog([ROPE], [[]] * (n - 1) + [[ROPE]])
-    check("%d consecutive losses is NOT enough to re-arm" % (n - 1), eng.strips.rearmed == [],
+    check("%d consecutive losses is NOT enough to re-arm" % (n - 1), _beyond_first_arm(eng.strips.rearmed, [ROPE]) == [],
           "re-armed %s" % (eng.strips.rearmed,))
     eng, _ = _run_watchdog([ROPE], [[]] * n + [[ROPE]])
     check("%d IS — a rope that really went away still comes back" % n,
-          eng.strips.rearmed == [ROPE] and eng.worker_rearmed == [ROPE],
+          _beyond_first_arm(eng.strips.rearmed, [ROPE]) == [ROPE]
+          and _beyond_first_arm(eng.worker_rearmed, [ROPE]) == [ROPE],
           "re-armed %s / worker %s" % (eng.strips.rearmed, eng.worker_rearmed))
     # A run of misses broken by an answer must start the count over, or a slow trickle of
     # unrelated single losses would eventually add up to a spurious re-arm.
     eng, _ = _run_watchdog([ROPE], [[], [ROPE], [], [ROPE], [], [ROPE]])
-    check("isolated losses never accumulate into one", eng.strips.rearmed == [],
+    check("isolated losses never accumulate into one", _beyond_first_arm(eng.strips.rearmed, [ROPE]) == [],
           "re-armed %s" % (eng.strips.rearmed,))
 
     print("a local strip tolerates a burst of lost probes too")
@@ -243,8 +257,10 @@ def main():
     check("off the network at start (no ping): re-armed the moment it first answers",
           eng.strips.rearmed == [ROPE], "re-armed %s" % (eng.strips.rearmed,))
     eng, _ = _run_watchdog([LOCAL], [[], [LOCAL]], prime=False, pings=True)
-    check("...but a lost first reply from a strip that pings re-arms nothing",
-          eng.strips.rearmed == [], "re-armed %s" % (eng.strips.rearmed,))
+    # Since 2026-10-18 (FIRST-ARM) a strip's first answer arms it once whether or not it pings, so "nothing" became
+    # "exactly the one first arm": a lost first reply from a strip that pings must not add anything on top of it.
+    check("...but a lost first reply from a strip that pings gets only the one first arm",
+          eng.strips.rearmed == [LOCAL], "re-armed %s" % (eng.strips.rearmed,))
 
     print("the health monitor makes the same distinction")
     mon = SRC.split("def start_health_monitor", 1)[1].split("\n        def _signal_monitor", 1)[0]
