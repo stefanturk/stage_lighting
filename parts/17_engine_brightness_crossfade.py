@@ -217,13 +217,42 @@ class _EngineBrightnessCrossfadeMixin:
         now = time.monotonic()
         last = getattr(self, "_disco_ball_t", None)
         speed = max(0, min(3, int(self.scene_speeds.get("discoball", 1))))
-        if last is not None:
+        # Colour drift at its minimum is a stable colour (2026-12-11): the phase stops where it is
+        # and the ball keeps that hue. Any drift above 0 runs the cycle at the scene's speed.
+        if last is not None and self.drift_amount > 0:
             self._disco_ball_phase = (getattr(self, "_disco_ball_phase", 0.0)
                                       + min(1.0, now - last) / self.DISCO_BALL_CYCLE_S_BY_SPEED[speed]) % 1.0
         self._disco_ball_t = now
         n = self.DISCO_BALL_STEPS
         k = int(getattr(self, "_disco_ball_phase", 0.0) * n) % n
         return self._hue_rgb(k / float(n))
+
+    def disco_configured(self):
+        """Is there a disco ball set up? Yes once any swivel has a saved Disco Ball spot or any
+        single light is ticked for it (Admin > Pointing). Until then the Disco Ball scene and the
+        main-menu switch are not allowed (2026-12-11); "There is no disco ball" undoes it."""
+        try:
+            if self.heads.spots.get("disco"):
+                return True
+        except Exception:
+            pass
+        return bool(self.spot_lights.get("disco"))
+
+    def no_disco_ball(self):
+        """"There is no disco ball": forget every Disco Ball spot and light, put every swivel's
+        Disco Ball tick back to its default, switch the DISCO switch off, and leave the scene
+        if it is the one showing."""
+        hm = self.heads
+        hm.disco = False
+        hm.spots.pop("disco", None)
+        hm._spots_save_at = time.monotonic() + hm.SPOT_SAVE_S
+        hm.disco_off.clear()
+        save_settings_keys(head_disco_off=[])
+        self.spot_lights.pop("disco", None)
+        save_settings_keys(spot_lights={k: sorted(v) for k, v in self.spot_lights.items() if v})
+        self.refresh_spot_lights()
+        if self.current == "discoball":
+            self.request_scene("pulse", instant=True, reason="no-disco-ball")
 
     def _spot_light_addrs(self):
         out = set()

@@ -478,6 +478,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                        spot_lights=engine.spot_light_state(),
                                        rooms=room_list()),
                     "disco_lights_n": len(engine.spot_lights.get("disco", ())),
+                    "disco_configured": engine.disco_configured(),
                     # Map positions drawn as a shape other than a circle, by kind of light
                     # (2026-11-06): Background = pentagon, Scorpion = star, Hex Par = hexagon,
                     # Fixed par = rounded square; swivels and bulbs stay round. The UI keeps the
@@ -884,6 +885,12 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # appear is how a stale client stays broken quietly.
                 if name not in SceneEngine.SCENE_NAMES:
                     self.send_response(400); self.end_headers(); return
+                if name == "discoball" and not engine.disco_configured():
+                    # Answered like a normal tap but nothing switches; the page shows the message.
+                    self._json({"scene": engine.current, "scene_gen": engine._gen,
+                                "bpm": round(tap.bpm, 1), "drift": engine.drift_amount,
+                                "scene_refused": "Configure the disco ball first: Admin > Pointing > Disco Ball."})
+                    return
                 # 2026-08-28: back to a direct, synchronous request_scene() call — the
                 # request_scene_async/_switch_worker indirection this used to go through existed
                 # ONLY to keep a switch's cost (~0.3-0.5s: thread joins, entry setup, first sends)
@@ -1095,8 +1102,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         hm.set_scorp_limit(int(v["laser"]), v["limit"], float(v["value"]))
                         hm.scorp_point_t = time.monotonic()
                 if "disco" in body:
-                    hm.disco = bool(body["disco"])
+                    # No disco ball set up: the switch cannot go on (2026-12-11).
+                    hm.disco = bool(body["disco"]) and engine.disco_configured()
                     engine.refresh_spot_lights()
+                if body.get("no_disco_ball"):
+                    engine.no_disco_ball()
                 if "spot_light" in body:
                     v = body["spot_light"] or {}
                     engine.set_spot_light(str(v["spot"]), str(v["addr"]), bool(v["on"]))

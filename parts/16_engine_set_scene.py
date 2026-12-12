@@ -919,7 +919,7 @@ class _EngineSetSceneMixin:
         self._apply_drift_to_scene(from_color_change=True)
 
     def set_auto_length(self, value):
-        """Scene length: "1" | "2" | "4". Restarts the window from now so the new length
+        """Scene length: "1" | "2" | "4" | "song" (whole song). Restarts the window from now so the new length
         applies in full. False if not a length."""
         value = str(value)
         if value not in self.AUTO_LENGTHS:
@@ -930,8 +930,13 @@ class _EngineSetSceneMixin:
         return True
 
     def _auto_window_beats(self):
-        """Beats between Auto Scene picks: AUTO_WINDOW_BEATS x the Scene length (1/2/4)."""
-        return self.AUTO_WINDOW_BEATS * self.AUTO_LENGTHS.get(self.auto_length, 1)
+        """Beats between Auto Scene picks: AUTO_WINDOW_BEATS x the Scene length (1/2/4).
+        "Whole song" has no timed window at all: the boundary is pushed out of reach, so the only
+        pick left is the one Auto Dim makes when the lights un-dim (_exit_pulse_fallback)."""
+        mult = self.AUTO_LENGTHS.get(self.auto_length, 1)
+        if mult == 0:
+            return self.AUTO_SONG_WINDOW_BEATS
+        return self.AUTO_WINDOW_BEATS * mult
 
     def _auto_choose_group(self):
         """Which scene GROUP the just-finished 16-bar window earns, per the auto-scene state
@@ -968,7 +973,7 @@ class _EngineSetSceneMixin:
         _auto_first_decision-gated CRAZY-outright rule in _auto_choose_group); the only thing a
         resume does differently is already done by the time this reads _auto_current_group, so
         there's nothing distinct left to show the operator."""
-        total_bars = self._auto_window_beats() // 4
+        total_bars = 0 if self.auto_length == "song" else self._auto_window_beats() // 4
         if self._auto_silent_active:
             return {
                 "auto_group": "SILENCE",
@@ -1011,6 +1016,8 @@ class _EngineSetSceneMixin:
         deliberate — it weights the draw by how many scenes are favorited in each row, which is
         what "dependent on favorites" asks for."""
         names = (self.AUTO_SCENES if group is None else self.SCENE_GROUPS[group])
+        # Auto Scene never picks Disco Ball while there is no disco ball set up.
+        names = [s for s in names if s != "discoball" or self.disco_configured()] or list(names)
         return [s for s in names if s in self.favorite_scenes] or list(names)
 
     def all_favorites(self):

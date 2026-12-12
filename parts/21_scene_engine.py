@@ -795,7 +795,8 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     AUTO_WINDOW_BEATS = 64
     # "Scene length": how many windows Auto Scene stays on one scene -- 1x = 16 bars, 2x = 32,
     # 4x = 64 (see _auto_window_beats). Restored 2026-11-28 without the old "On Change".
-    AUTO_LENGTHS = {"1": 1, "2": 2, "4": 4}
+    AUTO_SONG_WINDOW_BEATS = 10 ** 9      # "Whole song": a window no real set reaches
+    AUTO_LENGTHS = {"1": 1, "2": 2, "4": 4, "song": 0}   # "song": 0 = no timed window, see _auto_window_beats
     # 2026-09: raised from 0.30/0.60 — tracking got good enough that confidence sat above 0.60
     # almost all the time, so DARK had effectively stopped firing. Shifted the whole scheme up:
     # DARK now needs genuinely uncertain tracking (<0.70) to fire, and CRAZY only becomes
@@ -1118,7 +1119,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # average takes (CRAZY outright vs random(STANDARD, CRAZY) on every decision after). See
         # _auto_choose_group.
         self._auto_first_decision = True
-        self.auto_length = "1"          # Scene length: "1" | "2" | "4" (_auto_window_beats)
+        self.auto_length = "1"          # Scene length: "1" | "2" | "4" | "song" (_auto_window_beats)
         # Last group a window boundary actually decided on ("DARK"/"STANDARD"/"CRAZY"), None before
         # the first decision. Published in /state (see _auto_state_readout) so the UI can show
         # what Auto Scene is doing, not just that it's on.
@@ -1388,11 +1389,10 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         self._joining = set()              # ips _on_light_joined is already handling
         self._joining_lock = threading.Lock()
         self._rearm_t = {}                 # ip -> monotonic time of its last re-arm; see REARM_DEDUPE_S
-        # Health panel switch "Auto re-arm strips" (settings strip_auto_rearm, default on). Off
-        # stops the re-arms the rig does BY ITSELF when a strip seems to come back (watchdog,
-        # rejoin, address move, new device on the LAN) — to test whether they were needed.
-        # Map's own re-arms, a segment-count change and the Re-sync Strips button still run.
-        self.strip_auto_rearm = load_settings().get("strip_auto_rearm", True) is not False
+        # Automatic strip re-arming is always on. The Health panel switch that could turn it off
+        # was removed 2026-12-11 (never helpful); an old saved strip_auto_rearm=false is ignored.
+        # Map's own re-arms, a segment-count change and the Re-sync Strips button run regardless.
+        self.strip_auto_rearm = True
         self._miss_counts = {}         # ip -> consecutive failed probe cycles (hysteresis)
         self._light_heard_t = {}       # ip -> monotonic time the health sweep last heard it; the
                                        # LIGHT-DROP line says how long it had been silent

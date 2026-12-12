@@ -1835,13 +1835,6 @@
     .health-restart > span.hold-label { position: relative; z-index: 1; }
     .health-resync { color: #6a6; background: #111; border-color: #2a5a2a !important; }
     .health-resync:disabled { color: #555; border-color: #262626 !important; }
-    /* Auto re-arm switch: green when the rig re-arms strips by itself, amber when that is off. */
-    .health-rearm { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-                    padding: 9px; border-radius: 8px; border: 1px solid #2a5a2a; font-size: 11px;
-                    font-weight: 700; letter-spacing: 1px; cursor: pointer; color: #6a6; background: #111; }
-    .health-rearm.off { color: #d93; border-color: #6a4a1a; }
-    .health-rearm input { margin: 0; accent-color: #6a6; }
-    .health-rearm.off input { accent-color: #d93; }
     /* Built for a two-second glance mid-show, and for "what did I miss" afterwards. Four tiles
        that never move, a one-line count of tonight's trouble, a timeline read for SHAPE (detail
        only on tap), and a problem-lights list that does not exist on a good night. The old panel
@@ -2966,14 +2959,15 @@
       </div>
     </div>
 
-    <!-- Scene length: how long Auto Scene stays on one scene (16 / 32 / 64 bars). -->
+    <!-- Scene length: how long Auto Scene stays on one scene (16 / 32 / 64 bars / whole song). -->
     <div class="brightness-row">
       <span class="drift-label">scene<br>length</span>
       <div class="pt-row" id="auto-length-row" style="flex:1;margin:0"
-           title="How long Auto Scene stays on a scene: 16 bars (1x), 32 bars (2x) or 64 bars (4x)">
+           title="How long Auto Scene stays on a scene: 16, 32 or 64 bars, or the whole song (it only picks a new scene when the lights un-dim)">
         <button data-len="1" class="on" onclick="setAutoLength('1')" style="min-height:36px;flex-basis:50px">16 bars</button>
         <button data-len="2" onclick="setAutoLength('2')" style="min-height:36px;flex-basis:50px">32 bars</button>
         <button data-len="4" onclick="setAutoLength('4')" style="min-height:36px;flex-basis:50px">64 bars</button>
+        <button data-len="song" onclick="setAutoLength('song')" style="min-height:36px;flex-basis:50px">Whole song</button>
       </div>
     </div>
 
@@ -3538,13 +3532,6 @@
                 title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart (hold)</span></button>
         <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
                 title="Force every strip back into streaming mode. Use when a strip is stuck on one colour.">Re-sync Strips</button>
-        <!-- 2026-10-11: off stops the re-arms the rig does by itself when a strip seems to come
-             back (each one is a visible blink). Skipped ones still show on the timeline. -->
-        <label class="health-rearm" id="health-rearm"
-               title="Unticked: strips are never re-armed automatically. Re-sync Strips still works.">
-          <input type="checkbox" id="health-rearm-box" checked onchange="setStripAutoRearm(this.checked)">
-          <span>Auto Re-arm</span>
-        </label>
         <button class="device-filter-cancel" onclick="closeHealth()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeHealth)">Exit</button>
       </div>
@@ -7286,7 +7273,8 @@ var qrcode = function() {
     }
     if (data.heads !== undefined) {
       const has = data.heads > 0 || (data.disco_lights_n || 0) > 0;
-      document.getElementById('disco-block')?.classList.toggle('hidden', !has);
+      // The main-menu Disco Ball switch only exists once a disco ball is set up (Admin > Pointing).
+      document.getElementById('disco-block')?.classList.toggle('hidden', !(has && data.disco_configured !== false));
       document.getElementById('laser-btn')?.classList.toggle('hidden', !has);
       document.getElementById('laser-btn')?.classList.toggle('on', !!data.laser_on);
       // Lasers switched off in Devices: the button stays but greys out (it does nothing).
@@ -7684,6 +7672,13 @@ var qrcode = function() {
       if (_mySeq !== _sceneReqSeq) return;
       if (data.scene_gen !== undefined && data.scene_gen > _lastKnownSceneGen) {
         _lastKnownSceneGen = data.scene_gen;
+      }
+      if (data.scene_refused) {            // nothing switched: put the board back and say why
+        currentScene = data.scene;
+        _sceneLockedUntil = 0;
+        _boardSceneBtns().forEach(el => el.classList.toggle('active', el.id === `btn-${currentScene}`));
+        alert(data.scene_refused);
+        return;
       }
       applyState(data);
       if (p?.noDrift) {
@@ -8301,7 +8296,9 @@ var qrcode = function() {
       return;
     }
     const label = autoGroup || '…';
-    el.textContent = `${label} ${autoWindowBar}/${autoWindowBars} · ${Math.round(autoWindowConf * 100)}%`;
+    el.textContent = autoLength === 'song'
+      ? `${label} · whole song · ${Math.round(autoWindowConf * 100)}%`
+      : `${label} ${autoWindowBar}/${autoWindowBars} · ${Math.round(autoWindowConf * 100)}%`;
   }
 
   // Small debug readout next to the Auto Dim toggle: current level / current silence gate, raw
@@ -10444,6 +10441,20 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       c.onchange = () => _postHeads({ disco_head: { head: h, on: c.checked } });
       add(c, 'On the Disco Ball switch');
     }
+    if (_ptSpot === 'disco') {
+      const none = document.createElement('button');
+      none.className = 'audio-tab';
+      none.style.marginTop = '8px';
+      none.textContent = 'There is no disco ball';
+      none.title = 'Forget the Disco Ball aim and lights, put the ticks back to default and turn the Disco Ball off';
+      none.onclick = () => {
+        if (!confirm('There is no disco ball: reset its aim, lights and ticks, and turn it off?')) return;
+        _ptLocal.disco = {};
+        _postHeads({ no_disco_ball: true });
+        _renderPointing();
+      };
+      box.appendChild(none);
+    }
   }
 
   function openPointing() {
@@ -11766,25 +11777,10 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     // record, not from this poll.
     if (_healthPollSaved === null) { _healthPollSaved = _pollIntervalMs; _pollIntervalMs = 200; }
     _healthFetch();
-    fetch('/settings').then(r => r.json())
-      .then(s => _showStripAutoRearm(s.strip_auto_rearm !== false)).catch(() => {});
     if (_healthTimer) clearInterval(_healthTimer);
     // 2s, because the server samples at 1Hz — polling faster returns nothing new, and would
     // repeat the mistake that made /diag itself a source of lag.
     _healthTimer = setInterval(_healthFetch, 2000);
-  }
-
-  function _showStripAutoRearm(on) {
-    document.getElementById('health-rearm-box').checked = on;
-    document.getElementById('health-rearm').classList.toggle('off', !on);
-  }
-  function setStripAutoRearm(on) {
-    _showStripAutoRearm(on);
-    fetch('/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ strip_auto_rearm: on }),
-    }).catch(() => {});
   }
 
   function closeHealth() {
