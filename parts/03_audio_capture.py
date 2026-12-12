@@ -92,6 +92,12 @@ class _AudioShared(ctypes.Structure):
         # thresholds published in mic_threshold stay the operator's own numbers, so the meter
         # can draw both lines. 0.0 (zero-init) is read as 1.0.
         ("mic_thresh_scale", ctypes.c_double),
+        # Whether the capture child must run the mic-light band filters (2 vox FIRs cost ~10 points of a Pi core,
+        # 2026-12-11 profile). On when the mic-light switch is on (mic_master) OR a Light Controls/audio panel was open
+        # in the last few seconds (mic_meter_until, wall-clock seconds), so the meters keep working. Same shared-memory
+        # reasoning as sound_floor: no queue, lands on a running loop.
+        ("mic_master", ctypes.c_bool),
+        ("mic_meter_until", ctypes.c_double),
     ]
 
 
@@ -215,6 +221,8 @@ class AudioTempoDetector:
         self.shared.snare_period = 1
         self.shared.snare_contrast = 1.0
         self.shared.mic_thresh_scale = 1.0
+        self.shared.mic_master = True            # filters run until the engine says the switch is off
+        self.shared.mic_meter_until = 0.0
         # Queues come from the SPAWN context the child is launched with (see _AUDIO_MP): a
         # fork-context SemLock handed to a spawned child raises at start().
         self.cmd_q = _AUDIO_MP.Queue()
@@ -335,6 +343,14 @@ class AudioTempoDetector:
 
     def set_mic_threshold_scale(self, k):
         self.shared.mic_thresh_scale = float(k)
+
+    def set_mic_master(self, on):
+        """The mic-light switch, for the capture child: off lets it skip the band filters unless a meter is open."""
+        self.shared.mic_master = bool(on)
+
+    def note_mic_meter(self, seconds=8.0):
+        """A panel with mic meters is open (the UI pings every few seconds): keep the band filters running for a while."""
+        self.shared.mic_meter_until = time.time() + float(seconds)
 
     @property
     def mic_live_raw(self):
@@ -1347,6 +1363,7 @@ class _AudioCaptureWorker:
         src.on_levels = _publish_levels
         src.on_diag = lambda text: _diag_record("UI24-READ", text)    # logging only: slow mixer reads, for video_streamer's 2 s holes (2026-11-29)
         src.thresh_scale = lambda: shared.mic_thresh_scale or 1.0
+        src.mic_needed = lambda: bool(shared.mic_master) or time.time() < shared.mic_meter_until
         self._ui24 = src
         _diag_record("AUDIO-HEAL", "ui24 source open: beat=%s mode=%s mics=%s"
                      % (src.beat_channels, src.beat_mode,

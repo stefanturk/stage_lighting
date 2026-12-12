@@ -178,6 +178,7 @@ def main():
             except Exception as _e:          # the lights still start on the map's channels; only the next start may differ
                 print("[audio_map] could not save the map's channels into settings.json: %s" % _e)
         engine.mic_light_enabled = bool(_ui24.get("mic_light_enabled", True))
+        engine.audio_tempo.set_mic_master(engine.mic_light_enabled)
         engine.set_mic_lights(_migrate_mic_lights(_ui24))
         # Held on the engine rather than re-read per /state: the mixer channels carrying the beat
         # are config, not state, and /state is rebuilt 10x a second.

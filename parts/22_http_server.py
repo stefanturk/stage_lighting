@@ -1478,6 +1478,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     body = None
                 _code, _out = audio_map_post(engine, body)
                 self._json_code(_code, _out)
+            elif self.path == "/mic_meter":
+                # Heartbeat from an open audio panel: keep the capture child's mic band filters running a few more seconds.
+                engine.audio_tempo.note_mic_meter()
+                self._json({"ok": True})
             elif self.path in ("/mic_lights", "/vox"):
                 # Assign lights to any instrument's mic or line input, up to 4 slots, each with
                 # its OWN threshold. /vox is the old name, kept so an existing bookmark or script
@@ -1494,6 +1498,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # is real and deliberate: a threshold dragged mid-song now fires its lights.
                 if "on" in body:
                     engine.mic_light_enabled = bool(body.get("on"))
+                    engine.audio_tempo.set_mic_master(engine.mic_light_enabled)
                     _cfg["mic_light_enabled"] = engine.mic_light_enabled
                     engine._mic_wake.set()      # arming must not wait out the idle poll
                 # Mic Light is always binary now. The old "fade" look (brightness proportional

@@ -10228,8 +10228,14 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     else _channelsUI = ChannelsUI.mount(document.getElementById('ch-ui'), io);
   }
 
+  // While the audio panel is open its mic meters need the server's band filters (which sleep when mic lights are off).
+  let _micMeterTimer = null;
+  function _micMeterPing() { fetch('/mic_meter', {method: 'POST'}).catch(() => {}); }
+
   function openAudioPanel() {
     document.getElementById('audio-modal').classList.remove('hidden');
+    _micMeterPing();
+    if (!_micMeterTimer) _micMeterTimer = setInterval(_micMeterPing, 4000);
     setAudioTab('mic');   // always opens on Mic Light, whichever view you left it on
   }
 
@@ -10237,6 +10243,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     _closeMicLightSection();
     _closeBpmSection();
     _micSel = null;
+    if (_micMeterTimer) { clearInterval(_micMeterTimer); _micMeterTimer = null; }
     document.getElementById('audio-modal').classList.add('hidden');
   }
 

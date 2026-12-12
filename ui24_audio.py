@@ -906,6 +906,7 @@ class Ui24Source:
         # Optional callable -> float multiplying every slot's threshold (0.5 on the Dim scene).
         # The capture child points it at shared memory; None means 1.0.
         self.thresh_scale = None
+        self.mic_needed = None        # callable -> bool: False lets _process skip the mic band filters (switch off, no meter open); None = always run
         self.mic = [0.0] * MIC_SLOTS
         self.mic_raw = [0.0] * MIC_SLOTS
         # The FILTERED live level per slot, peak-held over LEVEL_HOLD_S like channel_levels --
@@ -1248,6 +1249,7 @@ class Ui24Source:
         self._mic_live_t = now
         dec16, dec4 = {}, {}
         k_thresh = self.thresh_scale() if self.thresh_scale is not None else 1.0
+        filters_on = True if self.mic_needed is None else bool(self.mic_needed())
         for i, slot in enumerate(slots):
             ch = slot["channel"]
             allow = True
@@ -1258,7 +1260,9 @@ class Ui24Source:
                 peak_raw = 0.0
             else:
                 filt = slot["filter"]
-                if filt == "none":
+                if filt != "none" and not filters_on:
+                    peak_raw = 0.0       # mic lights are off and no meter is open: do not pay for the band filters
+                elif filt == "none":
                     peak_raw = float(np.abs(data[:, ch - 1]).max()) * 32767.0
                 else:
                     d16 = dec16.get(ch)
