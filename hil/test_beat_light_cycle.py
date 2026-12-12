@@ -187,6 +187,7 @@ class _LoopEng(object):
         self.silence_fallback_enabled = False
         self._pulse_fallback_active = False
         self._pulse_fallback_scene = None
+        self._dim_wait_quiet = False        # Auto Dim waits for quiet before parking (read by the loop)
         self._mapping_active = False
         self._remap_active = False
         self._dim_resumed_t = 0.0
