@@ -76,9 +76,6 @@ def main():
     check("a nonsense setting is off, not a crash", u.parse_multitrack({"video_tap_multitrack": "lots"}) == [] and
           u.parse_multitrack({"video_tap_multitrack": 7}) == [])
 
-    check("a list of all 32 is cut to the lowest 8 (CPU cap)", u.parse_multitrack({"video_tap_multitrack": list(range(32, 0, -1))}) == list(range(1, 9)) and
-          u.MULTITRACK_MAX_CHANNELS == 8)
-    check("exactly 8 is untouched, in order", u.parse_multitrack({"video_tap_multitrack": [9, 10, 7, 8, 21, 22, 1, 2]}) == [9, 10, 7, 8, 21, 22, 1, 2])
 
     print("the allocation-free pack is byte-identical to pack_s24 (2026-12-11)")
     rng = np.random.default_rng(7)

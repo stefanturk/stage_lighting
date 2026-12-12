@@ -476,14 +476,10 @@ def channel_runs(channels):
 
 
 READ_ERRORS_BEFORE_RELEASE = 10     # failed reads in a row (about a second) before the reader lets go of its PCM
-MULTITRACK_MAX_CHANNELS = 8      # the most channels the lights ever pack as 24-bit for the recorder (2026-12-11, the Pi ran out of CPU:
-                                 # packing all 32 cost ~65% of the tap's time, 8 cost a quarter of that). The video app records the rest itself.
 
 
 def parse_multitrack(cfg):
-    """settings.json ui24.video_tap_multitrack: the mixer channels (1-based) to send as 24-bit multitrack. Missing or nonsense = off.
-    Never more than MULTITRACK_MAX_CHANNELS: a longer list keeps its lowest channels and drops the rest, so an old settings.json that
-    names all 32 cannot bring the CPU cost back."""
+    """settings.json ui24.video_tap_multitrack: the mixer channels (1-based) to send as 24-bit multitrack. Missing or nonsense = off."""
     raw = cfg.get("video_tap_multitrack") or []
     if not isinstance(raw, (list, tuple)):
         return []
@@ -493,9 +489,6 @@ def parse_multitrack(cfg):
             out.append(int(c))
         except (TypeError, ValueError):
             pass
-    good = sorted(set(c for c in out if 1 <= c <= 255))
-    if len(good) > MULTITRACK_MAX_CHANNELS:
-        return good[:MULTITRACK_MAX_CHANNELS]
     return out
 
 
