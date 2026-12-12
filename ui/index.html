@@ -468,7 +468,7 @@
     #pt-sheet input::placeholder { color: #8f7bb8; }
     #pt-sheet select option { background: #1d1430; color: #eadcff; }
     #pt-sheet .hidden, #pr-confirm.hidden { display: none !important; }
-    #pt-sheet .page-inner > .pt-label { margin-top: 2px; }
+    #pt-sheet .panel-body > .pt-label { margin-top: 2px; }
     #pt-sheet .pt-row { margin: 4px 0 8px; }
     .pt-room-row { display: flex; gap: 8px; margin: 6px 0; align-items: center; }
     .pt-room-row .grow { flex: 1; text-align: left; }
@@ -1824,6 +1824,19 @@
     .health-actions, .page-actions { position: sticky; bottom: -14px; background: #0b0b0b;
                       margin: auto -16px -14px; padding: 10px 16px 14px;
                       border-top: 1px solid #1c1c1c; }
+    /* ONE panel layout (2026-12-12): every window is [scrolling body][pinned footer]. The footer is a sibling of
+       the scrolling element, not sticky inside it, so no amount of content can scroll it away or push it below the
+       edge (Audio with 32 channels did). Panels with no footer simply have no .panel-footer. The panel itself never
+       scrolls; min-height:0 lets the body shrink to the window instead of the panel growing past it. */
+    .panel { display: flex; flex-direction: column; overflow: hidden; padding: 0 !important; min-height: 0; }
+    .panel > .panel-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+                           padding: 14px 16px; }
+    .device-filter-inner.panel:not(.page-inner) > .panel-body { padding: 20px; }
+    .panel > .panel-footer { flex: none; position: static; margin: 0; background: #0b0b0b;
+                             border-top: 1px solid #1c1c1c;
+                             padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
+    .device-filter-inner.panel:not(.page-inner) > .panel-footer { background: #161616; padding-left: 20px; padding-right: 20px; }
+    .health-inner.panel { max-height: calc(100% - 28px); }
     .health-restart { position: relative; overflow: hidden; color: #c55; background: #111;
                       border-color: #5a2a2a !important; }
     .health-restart:disabled { color: #555; border-color: #262626 !important; }
@@ -3029,7 +3042,8 @@
 
   <!-- Device filter modal -->
   <div id="device-filter-modal" class="device-filter-modal page-modal hidden">
-    <div class="device-filter-inner devices-panel page-inner">
+    <div class="panel device-filter-inner devices-panel page-inner">
+      <div class="panel-body">
       <h3>Device Filter</h3>
       <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Strip segment counts are auto-detected. Run a scan first to see devices.</p>
       <!-- Wired DMX lights: one row per type, styled like the Govee types below (2026-10-12).
@@ -3195,7 +3209,8 @@
       </div>
       <h4 class="devices-section">Wireless Govee lights</h4>
       <div id="device-filter-list"></div>
-      <div class="device-filter-actions page-actions">
+      </div>
+      <div class="panel-footer device-filter-actions page-actions">
         <!-- One button (2026-10-25: "Cancel and Save seems to do the same thing"): every box
              here applies the moment it changes, so there is nothing left to save or undo. -->
         <button class="device-filter-cancel" onclick="closeDeviceFilter()" style="flex: 1;">Done</button>
@@ -3207,11 +3222,13 @@
        Applies immediately on toggle (same live-apply pattern as the Strip checkbox) — Close is just
        a close, there's nothing to Save. -->
   <div id="row-panel-modal" class="device-filter-modal hidden">
-    <div class="device-filter-inner">
+    <div class="panel device-filter-inner">
+      <div class="panel-body">
       <h3>Rows</h3>
       <p class="device-filter-hint">Uncheck a row to freeze it at its current color and stop sending it updates — useful mid-show if a row loses power or needs servicing. Rows stay usable for mapping either way.</p>
       <div id="row-panel-list"></div>
-      <div class="device-filter-actions">
+      </div>
+      <div class="panel-footer device-filter-actions">
         <button class="device-filter-cancel" onclick="closeRowPanel()" style="flex: 1;">Close</button>
       </div>
     </div>
@@ -3228,11 +3245,13 @@
        favorite status instead of switching scenes, and the white ring means "favorited" rather
        than "playing". Nothing here can change what is on stage. -->
   <div id="favorites-modal" class="device-filter-modal page-modal hidden">
-    <div class="device-filter-inner page-inner">
+    <div class="panel device-filter-inner page-inner">
+      <div class="panel-body">
       <h3>Favorites</h3>
       <p class="device-filter-hint">What shows on the board, up to 4 a row. Every row keeps at least one. Dark, Standard and Crazy favorites are also what Auto Scene picks from; Hold scenes are only ever yours.</p>
       <div class="scenes favorites-grid" id="favorites-grid"></div>
-      <div class="device-filter-actions page-actions">
+      </div>
+      <div class="panel-footer device-filter-actions page-actions">
         <button class="device-filter-cancel" onclick="closeFavorites()" style="flex: 1;">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeFavorites)" style="flex: 1;">Exit</button>
       </div>
@@ -3253,7 +3272,8 @@
        Mic Light was renamed from "Inputs" 2026-09-13; the function names behind it still say
        inputs. BPM Detect was split out of it the same day. -->
   <div id="audio-modal" class="device-filter-modal page-modal hidden">
-    <div class="device-filter-inner wide-panel page-inner">
+    <div class="panel device-filter-inner wide-panel page-inner">
+      <div class="panel-body">
       <!-- One section on screen at a time, chosen by the footer below. They are siblings rather
            than two overlays because they are two views of the SAME thing (the desk's channels),
            and because a panel over a panel is how you end up unable to see what you are tuning. -->
@@ -3371,7 +3391,8 @@
       <!-- Two views and a way out, in the shape the Map footer already taught: the buttons that
            SWITCH what you are looking at lead, the one that backs out trails. The lit button is
            the only thing that says which view you are in besides its heading. -->
-      <div class="device-filter-actions page-actions">
+      </div>
+      <div class="panel-footer device-filter-actions page-actions">
         <button id="audio-tab-ch" class="audio-tab" onclick="setAudioTab('ch')">Inputs</button>
         <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light Config</button>
         <button class="device-filter-cancel" onclick="closeAudioPanel()">Cancel</button>
@@ -3387,7 +3408,8 @@
        are the mic lights' spots: a head on a mic (Audio > Mic Light) points at its own spot for
        that mic when the singer sings. -->
   <div id="pointing-modal" class="device-filter-modal page-modal hidden">
-    <div class="device-filter-inner wide-panel page-inner">
+    <div class="panel device-filter-inner wide-panel page-inner">
+      <div class="panel-body">
       <h3>Pointing</h3>
       <!-- Lights | Lasers (2026-11-05): Lasers sets each Laser Scorpion's highest / lowest aim.
            The picked laser lights and holds at that limit, the scene keeps playing, and the
@@ -3437,7 +3459,8 @@
         </div>
       </div>
       </div>
-      <div class="device-filter-actions page-actions">
+      </div>
+      <div class="panel-footer device-filter-actions page-actions">
         <button class="audio-tab" onclick="pointUndo()">Undo</button>
         <button class="audio-tab" onclick="openRoomSheet('reset')">Reset all</button>
         <button class="device-filter-cancel" onclick="closePointing()">Cancel</button>
@@ -3452,7 +3475,8 @@
   <!-- Saving (2026-11-24): a full page like Favorites and Audio. Picking things changes nothing;
        only Save, Load, Delete and Reset all open the small Yes / No window. -->
   <div id="pt-sheet" class="device-filter-modal page-modal hidden">
-    <div class="device-filter-inner wide-panel page-inner">
+    <div class="panel device-filter-inner wide-panel page-inner">
+      <div class="panel-body">
       <h3 id="pr-title">Saving</h3>
       <p class="device-filter-hint" id="pr-hint">Save the lights, lasers and audio setup as a named room and bring it back later. Shared by every iPad and Mac.</p>
       <div class="pt-ask hidden" id="pr-msg"></div>
@@ -3477,7 +3501,8 @@
         <div class="pt-readout" id="pr-reset-note"></div>
         <div class="pt-row"><button class="danger" onclick="roomReset()">Reset all</button></div>
       </div>
-      <div class="device-filter-actions page-actions">
+      </div>
+      <div class="panel-footer device-filter-actions page-actions">
         <button class="audio-tab" id="pr-undo" onclick="roomUndo()">Undo</button>
         <button class="device-filter-cancel" onclick="closeRoomSheet()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeRoomSheet)">Exit</button>
@@ -3498,7 +3523,8 @@
 
   <!-- Health panel (opened by the Health button) -->
   <div id="health-modal" class="health-modal hidden">
-    <div class="health-inner">
+    <div class="panel health-inner">
+      <div class="panel-body">
       <div class="health-head">
         <h3>Health</h3>
         <span class="health-sub" id="health-uptime"></span>
@@ -3534,7 +3560,8 @@
            mode and is frozen on one colour. Nothing can detect that state, so this cannot be
            automatic — the periodic version of it blinked the rope every 10s and was removed
            2026-09-16. Lives here because Health is the "something looks wrong" panel. -->
-      <div class="device-filter-actions health-actions">
+      </div>
+      <div class="panel-footer device-filter-actions health-actions">
         <button class="health-restart" id="health-restart-btn"
                 title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart (hold)</span></button>
         <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
