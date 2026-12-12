@@ -214,7 +214,7 @@ def main():
     # untouched.
     check("a file already on the new shape keeps everything it set",
           kept == [{"channel": 9, "threshold": 3000.0, "lights": [1], "enabled": True,
-                    "filter": "vox"}],
+                    "filter": "vox", "vox_level": None, "band_level": None}],
           "%s" % kept)
 
     print("the engine inverts slots to a per-device lookup the render path can use")

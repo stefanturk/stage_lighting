@@ -21,6 +21,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import stage_lighting as sl                                        # noqa: E402
 import audio_map as am                                             # noqa: E402
 
+# audio_map_at_start asks the machine's real sound cards and switches the map to one (2026-12-02); on a Mac with a
+# 1-channel input that made channel 7 "past the card". These cases are about the map, not the host: no cards.
+sl.list_sound_cards = lambda: []
+
 FAILED = []
 
 

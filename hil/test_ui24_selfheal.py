@@ -164,6 +164,8 @@ def main():
             return np.zeros((n, 1), dtype="float32"), False
 
     live = u.Ui24Source.__new__(u.Ui24Source)
+
+    live._mic_volume_was = None      # set by __init__; a bare instance needs it for close()
     live._np = np
     live._stop = threading.Event()
     live._stream = _Stream()
@@ -196,6 +198,7 @@ def main():
 
     print("Ui24Source knows its own reads stopped")
     st = u.Ui24Source.__new__(u.Ui24Source)
+    st._mic_volume_was = None      # set by __init__; a bare instance needs it for close()
     st._closed = False
     st.last_block_at = time.monotonic()
     check("a fresh block is not a stall", not st.stalled(3.0))
@@ -213,6 +216,8 @@ def main():
         close = stop
 
     cl = u.Ui24Source.__new__(u.Ui24Source)
+
+    cl._mic_volume_was = None      # set by __init__; a bare instance needs it for close()
     cl._close_lock = threading.Lock()
     cl._closed = False
     cl._stop = threading.Event()

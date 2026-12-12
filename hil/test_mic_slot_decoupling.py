@@ -312,10 +312,11 @@ def server_checks():
     # Migration ADDS one key the posted shape has not got: the band filter, defaulted. That is
     # deliberate and is what makes filtering arrive on every slot already on the rig.
     check("_migrate_mic_lights preserves all three, lights and thresholds included",
-          [{k: v for k, v in m.items() if k != "filter"} for m in migrated] == posted,
+          [{k: v for k, v in m.items() if k not in ("filter", "vox_level", "band_level")} for m in migrated] == posted,
           "%s" % (migrated,))
-    check("...and defaults the band filter it did not have",
-          [m["filter"] for m in migrated] == ["vox"] * 3)
+    check("...and defaults the band filter and its two levels (None = the automatic level) it did not have",
+          [m["filter"] for m in migrated] == ["vox"] * 3
+          and all(m["vox_level"] is None and m["band_level"] is None for m in migrated))
     check("...including the empty light list", migrated[0]["lights"] == [])
 
     print("every slot the server accepts is a slot the capture child can fire")

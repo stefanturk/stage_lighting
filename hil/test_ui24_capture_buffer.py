@@ -28,6 +28,7 @@ def main():
     import numpy as np
     src = u.Ui24Source.__new__(u.Ui24Source)
     src._np = np
+    src.cfg = {}                       # _open_stream reads cfg["shared_device"] (shared capture)
     src.device, src.beat_channels = "ui24", (1, 2)
     src.mic_slots = []
     sd = FakeSd()

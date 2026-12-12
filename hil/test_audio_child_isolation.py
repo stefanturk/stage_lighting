@@ -198,6 +198,8 @@ def test_ui24source_close_is_idempotent():
             self.closes += 1
 
     src = ui24_audio.Ui24Source.__new__(ui24_audio.Ui24Source)
+
+    src._mic_volume_was = None      # set by __init__; a bare instance needs it for close()
     src._close_lock = threading.Lock()
     src._closed = False
     src._stop = threading.Event()
