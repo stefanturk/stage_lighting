@@ -86,6 +86,7 @@ def _worker():
     w._ui24_error_since = None
     w._ui24_next_try = time.monotonic() + 1e6    # never try to open a real mixer from a test
     w._desk_hint_warned = False
+    w._aux_gain = 1.0                  # the aux dongles' software gain (2026-11-02); __init__ sets it, a bare worker needs it
     return w
 
 
@@ -194,8 +195,9 @@ def main():
           and not any(w.shared.channel_levels[i] for i in range(6))
           and not any(w.shared.mic_env[i] or w.shared.mic_live_raw[i] for i in range(8)))
     src = inspect.getsource(sl._AudioCaptureWorker._ui24_source_locked)
-    check("both mixer teardown paths blank them — a rebuild and a closed feed alike",
-          src.count("self._zero_desk_levels()") == 2,
+    # Three since 2026-11-30 (e506107): a closed feed, reads that stopped (stall), and a dead source each blank them.
+    check("every mixer teardown path blanks them — a closed feed, a stall and a dead source alike",
+          src.count("self._zero_desk_levels()") == 3,
           "found %d call sites" % src.count("self._zero_desk_levels()"))
 
     print("the stall break is in BOTH loops, and is what ends them")

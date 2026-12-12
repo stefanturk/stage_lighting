@@ -77,6 +77,7 @@ def _worker():
     w._ui24_error_since = None
     w._ui24_next_try = time.monotonic() + 1e6
     w._desk_hint_warned = False
+    w._aux_gain = 1.0                  # the aux dongles' software gain (2026-11-02); __init__ sets it, a bare worker needs it
     return w
 
 

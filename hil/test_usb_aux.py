@@ -111,7 +111,9 @@ class _Engine(object):
 def switching():
     print("switching to USB Aux and back")
     sl.AUDIO_MAP_PATH = os.path.join(tempfile.mkdtemp(), "steezy", "audio_map.json")
-    am.save(am.defaults(), sl.AUDIO_MAP_PATH)
+    d0 = am.defaults()
+    d0["roles"] = {"stream": [7, 8], "beat": [9, 10]}      # the mixer's own labels (the shipped defaults are neutral, 1/2, now)
+    am.save(d0, sl.AUDIO_MAP_PATH)
     _fake_settings({"enabled": True, "beat_channels": [9, 10], "video_tap_channels": [7, 8]})
     e = _Engine()
     check("switch to USB Aux", sl.audio_card_switch(e, AUX))
@@ -324,7 +326,9 @@ def naming():
 def rooms():
     print("Rooms / Reset all on a 2-channel input")
     sl.AUDIO_MAP_PATH = os.path.join(tempfile.mkdtemp(), "steezy", "audio_map.json")
-    am.save(am.defaults(), sl.AUDIO_MAP_PATH)
+    d0 = am.defaults()
+    d0["roles"] = {"stream": [7, 8], "beat": [9, 10]}      # the mixer's own labels (the shipped defaults are neutral, 1/2, now)
+    am.save(d0, sl.AUDIO_MAP_PATH)
     _fake_settings({"enabled": True, "beat_channels": [9, 10], "video_tap_channels": [7, 8]})
     e = _Engine()
     sl.audio_card_switch(e, AUX)
