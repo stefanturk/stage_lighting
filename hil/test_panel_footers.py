@@ -83,6 +83,10 @@ def main():
                       "bottom %.0f of %d" % (info["bottom"], info["vh"]))
                 check(tag + " footer did not move with the scroll", abs(info["top"] - info["before"]) < 0.5)
                 check(tag + " footer below the body, not over it", info["bodyBottom"] <= info["top"] + 0.5)
+                small = pg.evaluate("""(mid) => [...document.getElementById(mid).querySelectorAll('button, select')]
+                  .filter(e => e.offsetParent && (e.offsetHeight < 44 || e.offsetWidth < 44))
+                  .map(e => (e.textContent || e.id).trim().slice(0, 20) + ' ' + e.offsetWidth + 'x' + e.offsetHeight)""", mid)
+                check(tag + " every button is at least 44x44", not small, str(small[:4]))
                 pg.evaluate("document.getElementById('%s').classList.add('hidden')" % mid)
             check("%dx%d no script errors" % (w, h), not errs, str(errs)[:120])
             pg.close()
