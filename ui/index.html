@@ -2826,6 +2826,16 @@
         </label>
         <div class="silence-fallback-label" id="silence-fallback-label" title="red: a manual Pulse/Off pick is holding off Auto Dim's own undim">auto dim</div>
       </div>
+      <!-- Disco Ball (2026-10-14): every moving head throws bright white onto the ball (its
+           spot is set in Admin > Pointing), ring and lasers hard off. The bulbs keep playing. -->
+      <div class="pulse-block head-only-block hidden" id="disco-block"
+           title="Swivel RGB+Laser lights: bright white onto the disco ball, nothing else. Aim it in Admin > Pointing">
+        <label class="pulse-toggle">
+          <input type="checkbox" id="disco-toggle" onchange="setDisco(this.checked)">
+          <span class="pulse-slider"></span>
+        </label>
+        <div class="pulse-label">disco ball</div>
+      </div>
       <!-- Mic Light's master switch. Borrows the .pulse-* structure classes on purpose so it is
            exactly the same size and shape as the four beside it; only the knob COLOURS below are
            its own. -->
@@ -2836,16 +2846,6 @@
           <span class="pulse-slider"></span>
         </label>
         <div class="pulse-label">mic light</div>
-      </div>
-      <!-- Disco Ball (2026-10-14): every moving head throws bright white onto the ball (its
-           spot is set in Admin > Pointing), ring and lasers hard off. The bulbs keep playing. -->
-      <div class="pulse-block head-only-block hidden" id="disco-block"
-           title="Swivel RGB+Laser lights: bright white onto the disco ball, nothing else. Aim it in Admin > Pointing">
-        <label class="pulse-toggle">
-          <input type="checkbox" id="disco-toggle" onchange="setDisco(this.checked)">
-          <span class="pulse-slider"></span>
-        </label>
-        <div class="pulse-label">disco ball</div>
       </div>
       <!-- Front White (2026-10-17, reworked 2026-10-18): the Stage Front row's single bulbs and
            pars hold plain full white in the Dark/Standard/Crazy rows and Normie; Beat Light
