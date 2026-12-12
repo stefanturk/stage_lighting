@@ -109,8 +109,8 @@ src, err = ua.open_source(cfg)
 check("source opens on the fake helper", src is not None, str(err))
 if src is not None:
     try:
-        check("computer output is one mixed feed (no snare pipe), no boost",
-              src.snare is None and src.input_gain == 1.0 and src.kick is not None)
+        check("computer output is one mixed feed sent to kick AND snare, no boost",
+              src.snare is not None and src.input_gain == 1.0 and src.kick is not None)
         fd = src.kick.fileno()
         t0, total, peak = time.monotonic(), 0, 0
         os.set_blocking(fd, False)

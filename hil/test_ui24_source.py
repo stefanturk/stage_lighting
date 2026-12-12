@@ -178,10 +178,9 @@ def main():
     split = u.Ui24Source({"beat_channels": [25, 26], "beat_mode": "split"})
     mixed = u.Ui24Source({"beat_channels": [9, 10], "beat_mode": "mixed"})
     check("split mode offers a dedicated snare consumer", split.snare is not None)
-    # A stereo DJ feed cannot be split into kick and snare. Returning no snare device makes the
-    # detector take its EXISTING single-dongle fallback and derive the snare from the kick
-    # buffer -- the mixed case needs no new detection code because of this.
-    check("mixed mode offers none, so the detector uses its own fallback", mixed.snare is None)
+    # A stereo DJ feed cannot be split into kick and snare, so (2026-12-11) the same mono signal
+    # goes to BOTH consumers and the detector treats them equally.
+    check("mixed mode also has a snare consumer, fed the same signal", mixed.snare is not None)
 
     print("mic lights are generic slots, not a fixed vocal block")
     # Any instrument, any channel, its own threshold -- "make it generic" means slot 0 need not

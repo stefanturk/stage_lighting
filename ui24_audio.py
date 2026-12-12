@@ -932,7 +932,10 @@ class Ui24Source:
         TAP.multitrack = parse_multitrack(cfg)
         self.last_block_at = time.monotonic()   # when the reader last got a block: reads that simply stop (a dead card) never raise
         self.kick = _Consumer("kick")
-        self.snare = _Consumer("snare") if self.beat_mode == "split" else None
+        # Always a snare consumer (2026-12-11). A single input (Mac mic, computer output, a DJ mix)
+        # cannot be split into kick and snare channels, so the same mono feed goes to BOTH and the
+        # detector treats them equally; the snare meter then moves with the kick one.
+        self.snare = _Consumer("snare")
         self._gates = [_MicGate() for _ in range(MIC_SLOTS)]
         # Optional callable -> float multiplying every slot's threshold (0.5 on the Dim scene).
         # The capture child points it at shared memory; None means 1.0.
@@ -1329,12 +1332,14 @@ class Ui24Source:
             feeds = (("kick", self.kick, data[:, self.beat_channels[0] - 1]),
                      ("snare", self.snare, data[:, self.beat_channels[1] - 1]))
         else:
-            # DJ / full-song case: the beat cannot be split out of a stereo mix, so sum to mono
-            # and hand it to the kick feed alone. The snare consumer does not exist, which makes
-            # the detector take its EXISTING single-dongle fallback and derive the snare from
-            # the kick buffer -- no new detection code for this case at all.
+            # Single input / DJ / full-song case: the beat cannot be split out of a stereo mix, so
+            # sum to mono and hand the SAME signal to the kick AND the snare feed (2026-12-11:
+            # "send that audio to both Kick and Snare equally"). Before, the snare consumer did
+            # not exist here and the detector derived the snare from the kick buffer, so the snare
+            # meter sat still.
             cols = [data[:, c - 1] for c in self.beat_channels] or [data[:, 0]]
-            feeds = (("kick", self.kick, sum(cols) / float(len(cols))),)
+            mono = sum(cols) / float(len(cols))
+            feeds = (("kick", self.kick, mono), ("snare", self.snare, mono))
 
         for key, consumer, mono in feeds:
             if consumer is None:
