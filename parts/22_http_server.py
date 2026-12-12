@@ -575,6 +575,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Post-filter, short-held: what the threshold slider draws against. The
                     # unfiltered channel_levels below is still right for a channel with no slot.
                     "mic_live_raw": [int(v) for v in engine.audio_tempo.mic_live_raw],
+                    "mic_filters_active": bool(engine.audio_tempo.mic_filters_active),
                     "mic_lights": {str(k): v for k, v in engine._mic_lights.items()},
                     "mic_lights_cfg": engine._mic_lights_cfg,
                     "mic_light_enabled": engine.mic_light_enabled,

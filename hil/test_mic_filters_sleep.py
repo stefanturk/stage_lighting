@@ -82,6 +82,8 @@ src = stage_source()
 check("the capture child hands the source a mic_needed built from the shared flags",
       "src.mic_needed = lambda: bool(shared.mic_master) or time.time() < shared.mic_meter_until" in src)
 check("POST /mic_meter pings the detector", 'self.path == "/mic_meter"' in src and "note_mic_meter()" in src)
+check("/state publishes whether the filters are awake", '"mic_filters_active": bool(engine.audio_tempo.mic_filters_active)' in src and
+      "def mic_filters_active(self)" in src)
 check("the switch tells the detector (startup and POST)", src.count("set_mic_master(engine.mic_light_enabled)") == 2)
 ui = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ui", "index.html")).read()
 check("the audio panel pings while open and stops on close", "_micMeterTimer = setInterval(_micMeterPing, 4000)" in ui and

@@ -348,6 +348,11 @@ class AudioTempoDetector:
         """The mic-light switch, for the capture child: off lets it skip the band filters unless a meter is open."""
         self.shared.mic_master = bool(on)
 
+    @property
+    def mic_filters_active(self):
+        """True while the capture child runs the mic band filters (switch on, or a panel pinged lately): the same test the child makes."""
+        return bool(self.shared.mic_master) or time.time() < self.shared.mic_meter_until
+
     def note_mic_meter(self, seconds=8.0):
         """A panel with mic meters is open (the UI pings every few seconds): keep the band filters running for a while."""
         self.shared.mic_meter_until = time.time() + float(seconds)
