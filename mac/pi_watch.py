@@ -10,8 +10,10 @@ launcher can use the same file.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import socket
 import threading
 import time
 from urllib.parse import urlsplit
@@ -77,6 +79,60 @@ def remember_seen(data: str, base: str) -> None:
         os.replace(tmp, os.path.join(data, SEEN_FILE))
     except OSError:
         pass
+
+
+RESOLVE_S = 8.0       # a .local name can take 5 s to look up on a Mac; that is slow, not a miss
+DEADLINE_S = 12.0     # the whole search: lookup budget + one probe
+
+
+def resolve_name(host: str, port: int):
+    """The IPv4 address of a name (None if it doesn't resolve). Can block for seconds: call from a worker thread."""
+    try:
+        return socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except OSError:
+        return None
+
+
+class Prober:
+    """A probe for find_pi that looks names up on its own long budget (the search runs each probe in its own thread,
+    so a slow lookup delays only that one), then asks the resulting IP with the short timeout. Remembers which IP a
+    name turned out to be, so the page can be opened (and saved) by IP."""
+
+    def __init__(self, ask, resolve=None):
+        self.ask, self.resolve, self.ips = ask, resolve or (lambda h, p: resolve_name(h, p)), {}
+
+    def __call__(self, url: str) -> bool:
+        u = urlsplit(url)
+        host = u.hostname or ""
+        try:
+            ipaddress.ip_address(host)
+            literal = True
+        except ValueError:
+            literal = host == "localhost"
+        if literal:
+            return bool(self.ask(url))
+        ip = self.resolve(host, u.port or 80)
+        if not ip:
+            return False
+        target = "%s://%s%s" % (u.scheme, ip, ":%d" % u.port if u.port else "")
+        if not self.ask(target):
+            return False
+        self.ips[url] = target
+        return True
+
+
+def find(find_pi, cands, prober: Prober, data: str = ""):
+    """find_pi over every candidate at once with room for slow lookups. A Pi found by name comes back as its IP
+    page, and that IP:port is saved too, so the next start (or another network's lookup trouble) needs no lookup."""
+    found = find_pi(cands, prober, deadline=DEADLINE_S)
+    if not found:
+        return None
+    ip = prober.ips.get(found)
+    if ip:
+        if data:
+            remember_seen(data, ip)
+        return ip
+    return found
 
 
 def candidates(data: str, extra, base: str = "") -> list:

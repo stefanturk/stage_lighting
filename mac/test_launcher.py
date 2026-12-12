@@ -120,7 +120,7 @@ class T(unittest.TestCase):
             Start=lambda *a: types.SimpleNamespace(attach=lambda w: w),
             load_memory=lambda dd: dict(mem), save_memory=lambda dd, **c: saved.update(c),
             looks_like=lambda *a, **k: True, lights_state=None,
-            find_pi=lambda cands, probe: ("http://pi.lan" if pi_up else None))
+            find_pi=lambda cands, probe, deadline=3.0: ("http://pi.lan" if pi_up else None))
         local = lambda: (started.append(1), (True, "http://127.0.0.1:9100/"))[1]
         local.stop = lambda: None
         self.started = started = []
@@ -153,7 +153,7 @@ class T(unittest.TestCase):
         wv = types.ModuleType("webview"); wv.create_window = lambda *a, **k: types.SimpleNamespace(expose=lambda *f: None)
         wv.start = lambda *a, **k: None
         shared = types.SimpleNamespace(option_held=lambda: False, load_memory=lambda dd: {}, save_memory=lambda dd, **c: None,
-                                       looks_like=lambda *a, **k: True, lights_state=None, find_pi=lambda c, p: "http://pi.lan")
+                                       looks_like=lambda *a, **k: True, lights_state=None, find_pi=lambda c, p, deadline=3.0: "http://pi.lan")
         old = (launcher._shared, launcher.Local.__call__)
         launcher._shared = lambda: shared
         launcher.Local.__call__ = lambda self: calls.append("started") or (True, "http://127.0.0.1:9100/")
@@ -195,13 +195,13 @@ class T(unittest.TestCase):
 
     def test_the_guard_refuses_a_second_sender_while_a_pi_answers(self):
         P = types.SimpleNamespace(looks_like=lambda *a, **k: True, lights_state=None,
-                                  find_pi=lambda cands, probe: "http://192.168.8.161:9000")
+                                  find_pi=lambda cands, probe, deadline=3.0: "http://192.168.8.161:9000")
         started = []
         local = launcher.Local([], popen=lambda cmd: started.append(cmd), wait=lambda c: True, port_busy=lambda p: False)
         local.guard = launcher.PiGuard(P, tempfile.mkdtemp())
         ok, msg = local()
         self.assertFalse(ok); self.assertEqual([], started); self.assertIn("flicker", msg)
-        P.find_pi = lambda cands, probe: None                         # nothing answers: it may start
+        P.find_pi = lambda cands, probe, deadline=3.0: None                         # nothing answers: it may start
         class Child:
             def poll(self): return None
         local = launcher.Local([], popen=lambda cmd: started.append(cmd) or Child(), wait=lambda c: True, port_busy=lambda p: False)
@@ -211,7 +211,7 @@ class T(unittest.TestCase):
     def test_the_guard_is_skipped_right_after_a_search_that_found_nothing(self):
         asked = []
         P = types.SimpleNamespace(looks_like=lambda *a, **k: True, lights_state=None,
-                                  find_pi=lambda cands, probe: asked.append(1))
+                                  find_pi=lambda cands, probe, deadline=3.0: asked.append(1))
         g = launcher.PiGuard(P, tempfile.mkdtemp())
         g.nothing_found_just_now(); self.assertEqual("", g()); self.assertEqual([], asked)
         g.none_at = -1e9; self.assertEqual("", g()); self.assertEqual([1], asked)

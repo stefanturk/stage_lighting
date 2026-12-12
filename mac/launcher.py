@@ -238,8 +238,8 @@ def find_saved_pi(P, data: str, opener=urllib.request.urlopen) -> str:
     ones, so a Pi that answers is used even the first time (two senders on one rig fight and flicker the lights).
     No page is shown while looking (a few seconds at most, all addresses asked at once)."""
     mem = P.load_memory(data)
-    probe = lambda url: P.looks_like(url, P.lights_state, opener=opener)
-    found = P.find_pi(([mem["pi"]] if mem.get("pi") else []) + PI_ADDRESSES, probe)
+    prober = pi_watch.Prober(lambda url: P.looks_like(url, P.lights_state, timeout=3.0, opener=opener))
+    found = pi_watch.find(P.find_pi, ([mem["pi"]] if mem.get("pi") else []) + PI_ADDRESSES, prober, data)
     return found.rstrip("/") + "/" if found else ""
 
 
@@ -257,8 +257,8 @@ class PiGuard:
     def __call__(self) -> str:
         if time.monotonic() - self.none_at < self.RECENT_S:
             return ""
-        probe = lambda url: self.P.looks_like(url, self.P.lights_state, opener=self.opener)
-        found = self.P.find_pi(pi_watch.candidates(self.data, PI_ADDRESSES), probe)
+        prober = pi_watch.Prober(lambda url: self.P.looks_like(url, self.P.lights_state, timeout=3.0, opener=self.opener))
+        found = pi_watch.find(self.P.find_pi, pi_watch.candidates(self.data, PI_ADDRESSES), prober, self.data)
         if found:
             return ("The lights are already being run by a Pi at %s. Running them from this Mac as well would make the "
                     "lights flicker. Open the Pi instead." % found.replace("http://", ""))
@@ -267,9 +267,10 @@ class PiGuard:
 
 def make_watch(P, window, base: str, data: str, opener=urllib.request.urlopen, start_lost=False):
     """The reconnect loop for a window that shows (or waits for) a Pi's page (see pi_watch.py)."""
-    probe = lambda url: P.looks_like(url, P.lights_state, timeout=3.0, opener=opener)
+    ask = lambda url: P.looks_like(url, P.lights_state, timeout=3.0, opener=opener)
     return pi_watch.PiWatch(
-        base, data, PI_ADDRESSES, probe, lambda cands: P.find_pi(cands, probe),
+        base, data, PI_ADDRESSES, ask,
+        lambda cands: pi_watch.find(P.find_pi, cands, pi_watch.Prober(ask), data),
         show_lost=lambda: window.load_html(pi_watch.LOST_HTML),
         show_page=lambda url: window.load_url(url),
         current_url=lambda: window.get_current_url(), start_lost=start_lost)

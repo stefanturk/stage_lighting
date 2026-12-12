@@ -26,6 +26,9 @@ class T(unittest.TestCase):
     def setUp(self):
         self.data = tempfile.mkdtemp()
         self.P = launcher._shared()
+        self._rn = pi_watch.resolve_name
+        pi_watch.resolve_name = lambda h, p: None        # no real mDNS lookups in tests
+        self.addCleanup(lambda: setattr(pi_watch, "resolve_name", self._rn))
 
     def watch(self, pi, win, base="http://192.168.8.161:9000"):
         sleeps = []
@@ -68,10 +71,12 @@ class T(unittest.TestCase):
     def test_changed_network_is_found_by_name(self):
         with open(os.path.join(self.data, pi_watch.NAMES_FILE), "w") as f:
             f.write("# my names\nrouter-name.lan\n")
-        pi = FakePi({"http://router-name.lan"})
+        pi_watch.resolve_name = lambda h, p: "192.168.68.9" if h == "router-name.lan" else None
+        pi = FakePi({"http://192.168.68.9"})
         w = self.watch(pi, FakeWindow())
         self.assertTrue(w.reconnect())
-        self.assertEqual(w.base, "http://router-name.lan")
+        self.assertEqual(w.base, "http://192.168.68.9")           # opened by the IP the name turned out to be
+        self.assertEqual(pi_watch.load_seen(self.data)[0], "http://192.168.68.9")
 
     def test_never_gives_up_never_runs_here_and_backs_off(self):
         pi, win = FakePi(set()), FakeWindow()
@@ -117,6 +122,25 @@ class T(unittest.TestCase):
             pi_watch.remember_seen(self.data, "http://h%d" % i)
         self.assertEqual(len(pi_watch.load_seen(self.data)), pi_watch.SEEN_MAX)
         self.assertEqual(pi_watch.load_seen(self.data)[0], "http://h11")
+
+
+    def test_a_name_that_takes_five_seconds_to_resolve_is_still_found_and_its_ip_saved(self):
+        import time
+        def slow(host, port):
+            time.sleep(5.0) if host == "pi-name.local" else None
+            return "192.168.68.53" if host == "pi-name.local" else None
+        pi_watch.resolve_name = slow
+        pi = FakePi({"http://192.168.68.53:9000"})
+        open(os.path.join(self.data, "pi_names.txt"), "w").write("pi-name.local:9000\n")
+        t0 = time.monotonic()
+        found = pi_watch.find(self.P.find_pi, pi_watch.candidates(self.data, launcher.PI_ADDRESSES),
+                              pi_watch.Prober(lambda u: self.P.looks_like(u, self.P.lights_state, timeout=3.0, opener=pi.opener)),
+                              self.data)
+        took = time.monotonic() - t0
+        self.assertEqual(found, "http://192.168.68.53:9000")
+        self.assertGreater(took, 4.5)                    # it really waited out the slow lookup
+        self.assertLess(took, 9.0)                       # and a dead address beside it didn't add its own wait
+        self.assertEqual(pi_watch.load_seen(self.data)[0], "http://192.168.68.53:9000")
 
 
 if __name__ == "__main__":
