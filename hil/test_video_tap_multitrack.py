@@ -76,6 +76,10 @@ def main():
     check("a nonsense setting is off, not a crash", u.parse_multitrack({"video_tap_multitrack": "lots"}) == [] and
           u.parse_multitrack({"video_tap_multitrack": 7}) == [])
 
+    check("a list of all 32 is cut to the lowest 8 (CPU cap)", u.parse_multitrack({"video_tap_multitrack": list(range(32, 0, -1))}) == list(range(1, 9)) and
+          u.MULTITRACK_MAX_CHANNELS == 8)
+    check("exactly 8 is untouched, in order", u.parse_multitrack({"video_tap_multitrack": [9, 10, 7, 8, 21, 22, 1, 2]}) == [9, 10, 7, 8, 21, 22, 1, 2])
+
     print("send_multitrack: inputs 11-32 of a 32-channel block")
     block = (np.arange(384 * 32, dtype="float32").reshape(384, 32) % 997 - 498) / 1000.0
     tap = u.VideoTap(port=9999, channels=[1, 2]); tap.mt_max = u.UDP_MAX_PAYLOAD   # the Pi/router (Linux) limit
