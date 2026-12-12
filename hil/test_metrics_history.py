@@ -46,7 +46,9 @@ def _fake_session(root, start_ms, n, bpm, sample_s=1.0, taps=()):
     d.mkdir(parents=True)
     (d / "meta.json").write_text(json.dumps({"t0_wall": start_ms / 1000.0, "sample_s": sample_s,
                                              "series": list(sl.HIST_SERIES)}))
-    rec = array.array('f', [0.0, 0.0, 20.0, 40.0, -1.0, bpm]) * n
+    # one value per series, by name, so a series added later (dmx_hz, 2026-12) cannot shift the rest
+    vals = {"proc_cpu_pct": 20.0, "flush_hz": 40.0, "bridge_rtt_ms": -1.0, "bpm": bpm}
+    rec = array.array('f', [vals.get(name, 0.0) for name in sl.HIST_SERIES]) * n
     (d / "samples.f32").write_bytes(rec.tobytes())
     (d / "events.jsonl").write_text(json.dumps([5.0, "BOOT", 1, "started", 0, 1, 0]) + "\n")
     (d / "taps.jsonl").write_text("".join(json.dumps(t) + "\n" for t in taps))
@@ -205,8 +207,9 @@ def part_server_and_chart():
             pg.evaluate("openHealth()")
             pg.wait_for_timeout(1500)
             names = pg.locator(".health-tile .t-name").all_inner_texts()
-            check("BPM sits between STRIPS and BRIDGE (no bridge in --sim: last)",
-                  "BPM" in names and names.index("BPM") == names.index("STRIPS") + 1, names)
+            # Tile order is the panel's own business and has moved since the BPM tile was added (now CPU, SOUND, BPM,
+            # LIGHTS, STRIPS, [BRIDGE]); what this test needs is that the tile exists to be tapped.
+            check("the BPM tile is on the panel", "BPM" in names, names)
             pg.locator('[data-tile="bpm"]').click()
             pg.wait_for_timeout(400)
             spark = pg.locator("#health-spark")

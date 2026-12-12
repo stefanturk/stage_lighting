@@ -70,6 +70,12 @@ def _width_pct(pg, el_id):
     return pg.evaluate("parseFloat(document.getElementById(%r).style.width) || 0" % el_id)
 
 
+def _pct(pg, raw):
+    """What the page itself says a raw level is worth on its bar. The meters are on a dB scale since 2026-12-05 (the
+    video app's), so 10000 is no longer "50%"; these checks are about live vs held, whatever the scale is."""
+    return pg.evaluate("dbPct(%r)" % raw)
+
+
 def _settle(pg, pred, timeout_ms=4000):
     t0 = time.time()
     while (time.time() - t0) * 1000 < timeout_ms:
@@ -91,6 +97,8 @@ def part_meters():
         pg.route("**/state*", _state)
         pg.goto("http://127.0.0.1:%d/" % PORT)
         pg.wait_for_timeout(800)
+        pg.evaluate("openAdmin()")           # the meters live on the Admin screen since 2026-10-01 (hidden elsewhere)
+        pg.wait_for_timeout(200)
 
         print("every meter has a live bar")
         for pre in ("kick", "snare", "mic0", "mic7"):
@@ -99,16 +107,16 @@ def part_meters():
 
         print("kick, fed through the real /state poll")
         KICK[0] = 10000                      # half scale
-        ok = _settle(pg, lambda: abs(_width_pct(pg, "kick-level-live") - 50) < 0.5)
+        ok = _settle(pg, lambda: abs(_width_pct(pg, "kick-level-live") - _pct(pg, 10000)) < 0.5)
         check("a loud hit: the live bar goes to it", ok, "%.1f%%" % _width_pct(pg, "kick-level-live"))
         check("...and the held bar is level with it (the live value IS the peak)",
-              abs(_width_pct(pg, "kick-level-fill") - 50) < 0.5,
+              abs(_width_pct(pg, "kick-level-fill") - _pct(pg, 10000)) < 0.5,
               "%.1f%%" % _width_pct(pg, "kick-level-fill"))
         KICK[0] = 4000                       # quieter, inside the 3s hold
-        ok = _settle(pg, lambda: abs(_width_pct(pg, "kick-level-live") - 20) < 0.5)
+        ok = _settle(pg, lambda: abs(_width_pct(pg, "kick-level-live") - _pct(pg, 4000)) < 0.5)
         check("quieter: the live bar drops at once", ok, "%.1f%%" % _width_pct(pg, "kick-level-live"))
         check("...while the held peak stays up, poking out past it",
-              abs(_width_pct(pg, "kick-level-fill") - 50) < 0.5,
+              abs(_width_pct(pg, "kick-level-fill") - _pct(pg, 10000)) < 0.5,
               "%.1f%%" % _width_pct(pg, "kick-level-fill"))
         live_box = pg.locator("#kick-level-live").bounding_box()
         fill_box = pg.locator("#kick-level-fill").bounding_box()
@@ -134,9 +142,9 @@ def part_meters():
             return [pc('mic0-level-live'), pc('mic0-level-fill'),
                     document.getElementById('mic0-level-row').hidden]; })()""")
         check("the row for a configured slot is shown", w[2] is False, str(w))
-        check("the live bar shows the fast number (mic_live_raw)", abs(w[0] - 10) < 0.5,
+        check("the live bar shows the fast number (mic_live_raw)", abs(w[0] - _pct(pg, 2000)) < 0.5,
               "%.1f%%" % w[0])
-        check("the held bar shows the slow one (mic_level_raw)", abs(w[1] - 60) < 0.5,
+        check("the held bar shows the slow one (mic_level_raw)", abs(w[1] - _pct(pg, 12000)) < 0.5,
               "%.1f%%" % w[1])
         pg.evaluate("_levelPeak['mic1'] = undefined; _updateLevelMeterBar('mic1', 1000, 500, 3000)")
         check("the held bar is never shorter than the live one",
