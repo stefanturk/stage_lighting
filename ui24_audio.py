@@ -475,6 +475,7 @@ def channel_runs(channels):
     return runs
 
 
+READ_ERRORS_BEFORE_RELEASE = 10     # failed reads in a row (about a second) before the reader lets go of its PCM
 MULTITRACK_MAX_CHANNELS = 8      # the most channels the lights ever pack as 24-bit for the recorder (2026-12-11, the Pi ran out of CPU:
                                  # packing all 32 cost ~65% of the tap's time, 8 cost a quarter of that). The video app records the rest itself.
 
@@ -894,6 +895,8 @@ def _mac_input_volume(set_to=None, run=None):
 
 class Ui24Source:
     """One input stream, fanned out to beat consumers and mic-light gates."""
+    shared_active = False   # True while capturing through ui24.shared_device (dsnoop); shared_error says why it fell back
+    shared_error = None
     computer = False        # True for the Computer output card (see __init__); a class default so a bare instance still works
 
     def __init__(self, cfg):
@@ -1013,7 +1016,8 @@ class Ui24Source:
             # for 5"), every 5s, until someone power-cycles. Seen live 2026-09-25. One forced
             # rescan here fixes it; a mixer that really is away just fails again, as before.
             idx, info, self._stream = self._open_stream(sd, fresh=True)
-        self._stream.start()
+        if not getattr(self._stream, "active", False):     # the shared-capture path starts its own (see _open_shared)
+            self._stream.start()
         if self.builtin_mic and sys.platform == "darwin":
             was = _mac_input_volume()
             if was is not None and was > BUILTIN_MIC_INPUT_VOLUME:
@@ -1031,7 +1035,50 @@ class Ui24Source:
                 raise RuntimeError("Computer output needs macOS 14.2 or newer and the steezy-tap helper in the app")
             idx, info = -1, {"name": COMPUTER_CARD, "max_input_channels": 2}
         else:
+            shared = str(self.cfg.get("shared_device") or "").strip()
+            if shared:
+                # 2026-12-11: capture through the shared ALSA PCM (dsnoop) so the video app can read the same
+                # mixer at the same time. Anything wrong with it -- not listed, will not open, will not start --
+                # falls back to the plain device below, exactly as it ran before; the reason is kept for /diag.
+                try:
+                    return self._open_shared(sd, shared)
+                except Exception as e:
+                    self.shared_error = repr(e)
+                    self.shared_active = False
             idx, info = _find_device(sd, self.device, fresh=fresh)
+        self._prepare_filters(info)
+        if self.computer:
+            return idx, info, _TapStream(np, path)
+        return idx, info, self._make_stream(sd, idx, info)
+
+    def _make_stream(self, sd, idx, info):
+        return sd.InputStream(device=idx, channels=info["max_input_channels"],
+                              samplerate=CAPTURE_RATE, blocksize=BLOCK_FRAMES,
+                              dtype="float32", latency=CAPTURE_LATENCY_S)
+
+    def _open_shared(self, sd, name):
+        """Open the shared capture PCM `name` (settings ui24.shared_device, e.g. "desk_shared"). Raises on any problem so
+        _open_stream can fall back to the plain device. The stream is STARTED here: a PCM that opens but will not start is
+        exactly the case that must fall back, and open() skips its own start for a stream that is already active."""
+        found = _scan_devices(sd, name.lower())
+        if found is None:
+            raise RuntimeError("%s is not listed" % name)
+        idx, info = found
+        self._prepare_filters(info)
+        stream = self._make_stream(sd, idx, info)
+        try:
+            stream.start()
+        except Exception:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            raise
+        self.shared_active, self.shared_error = True, None
+        return idx, info, stream
+
+    def _prepare_filters(self, info):
+        np = self._np
         # Only kick/snare must fit (2026-12-02, sound-card picker): a mic light past a smaller card's channels hears silence
         # (_process feeds its gate 0), so picking a 2-channel interface never fails on the desk's mic slots.
         need = max(self.beat_channels)
@@ -1052,12 +1099,6 @@ class Ui24Source:
         # Filter state per decimated feed, so block boundaries do not produce a click that the
         # onset detector would happily report as a drum hit.
         self._tail = {}
-        if self.computer:
-            return idx, info, _TapStream(np, path)
-        stream = sd.InputStream(device=idx, channels=info["max_input_channels"],
-                                samplerate=CAPTURE_RATE, blocksize=BLOCK_FRAMES,
-                                dtype="float32", latency=CAPTURE_LATENCY_S)
-        return idx, info, stream
 
     @property
     def feeds_closed(self):
@@ -1094,6 +1135,11 @@ class Ui24Source:
         for c in (self.kick, self.snare):
             if c is not None:
                 c.close()
+        self._release_stream()
+
+    def _release_stream(self):
+        """Hand the PCM back (stop + close), at most 2 s spent on it. Used by close() and by the reader after a run of read
+        errors, so a mixer that went away (or a shared dsnoop PCM that died) is let go of at once and a replug can open it afresh."""
         stream, self._stream = self._stream, None
         if stream is not None:
             # On a dead card stop()/close() can block inside PortAudio too: give it a thread and 2 s, then abandon it (a leaked
@@ -1195,16 +1241,27 @@ class Ui24Source:
     def _run(self):
         np = self._np
         last_read = None            # when the previous read returned: from then to the next read is our own work on that block
+        errs = 0                    # consecutive failed reads
         while not self._stop.is_set():
             t0 = time.monotonic()
             try:
-                data, _overflow = self._stream.read(BLOCK_FRAMES)
+                stream = self._stream
+                if stream is None:
+                    raise RuntimeError("stream released after read errors")
+                data, _overflow = stream.read(BLOCK_FRAMES)
             except Exception as e:
                 self.error = repr(e)
                 self._note_read(time.monotonic() - t0, 0.0, False, repr(e))
                 last_read = None
+                errs += 1
+                if errs == READ_ERRORS_BEFORE_RELEASE:
+                    # A run of failed reads is a card that is gone: give the PCM back NOW rather than when the caller's
+                    # dead-source grace period ends, so a replug finds nothing still holding it (dsnoop keeps a client slot per
+                    # open handle). .error stays set, so the caller rebuilds the whole source as before.
+                    self._release_stream()
                 time.sleep(0.1)
                 continue
+            errs = 0
             t1 = time.monotonic()
             self.last_block_at = t1
             self._note_read(t1 - t0, (t0 - last_read) if last_read is not None else 0.0, bool(_overflow))
