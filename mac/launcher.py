@@ -36,6 +36,8 @@ import time
 import urllib.error
 import urllib.request
 
+import pi_watch
+
 APP_NAME = "Stage Lighting"
 PORT = 9100
 HOST = "127.0.0.1"
@@ -235,6 +237,16 @@ def find_saved_pi(P, data: str, opener=urllib.request.urlopen) -> str:
     return found.rstrip("/") + "/" if found else ""
 
 
+def make_watch(P, window, base: str, data: str, opener=urllib.request.urlopen):
+    """The reconnect loop for a window that shows a Pi's page (see pi_watch.py)."""
+    probe = lambda url: P.looks_like(url, P.lights_state, timeout=3.0, opener=opener)
+    return pi_watch.PiWatch(
+        base, data, PI_ADDRESSES, probe, lambda cands: P.find_pi(cands, probe, deadline=4.0),
+        show_lost=lambda: window.load_html(pi_watch.LOST_HTML),
+        show_page=lambda url: window.load_url(url),
+        current_url=lambda: window.get_current_url())
+
+
 def main(argv: list) -> int:
     if argv and argv[0] == "--serve":
         serve(argv[1:])
@@ -254,14 +266,21 @@ def main(argv: list) -> int:
             start.attach(webview.create_window(APP_NAME, html=P.page(APP_NAME), js_api=start, **size))
         else:
             where = "" if "--sim" in argv else find_saved_pi(P, data)
+            on_pi = bool(where)
             if where:
                 P.save_memory(data, last="pi")
+                pi_watch.remember_seen(data, where)
             else:
                 ok, where = local()
                 if not ok:
                     show_problem(where)
                     return 1
-            webview.create_window(APP_NAME, where, **size)
+            window = webview.create_window(APP_NAME, where, **size)
+            if on_pi:
+                # A Pi is running the lights: keep this window tied to it. The watcher can only show a page; it is
+                # never given `local`, so it cannot start a second sender however long the Pi stays away.
+                webview.start(make_watch(P, window, where, data).run)
+                return 0
         webview.start()
     finally:
         local.stop()

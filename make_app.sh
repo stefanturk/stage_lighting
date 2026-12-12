@@ -47,6 +47,7 @@ cp "$REPO/stage_lighting.py" "$REPO/strip_worker.py" "$REPO/ui24_audio.py" "$REP
 cp -R "$REPO/parts" "$RES/parts"
 cp -R "$REPO/ui" "$RES/ui"
 cp "$REPO/mac/launcher.py" "$RES/launcher.py"
+cp "$REPO/mac/pi_watch.py" "$RES/pi_watch.py"
 # The shared "your Pi or this Mac" start page, the same one Video Streamer opens with.
 SHARED="${STEEZY_BUILD:-$REPO/../steezy_studio/build}/pi_or_mac.py"
 [ -f "$SHARED" ] || { echo "Missing $SHARED (Steezy Studio's start page); the app can't open without it." >&2; exit 1; }

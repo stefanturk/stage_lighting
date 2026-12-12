@@ -111,7 +111,7 @@ class T(unittest.TestCase):
             def expose(s, *fns): pass
         wv = types.ModuleType("webview")
         wv.create_window = lambda *a, **k: (made.append((a, k)), Win())[1]
-        wv.start = lambda **k: None
+        wv.start = lambda *a, **k: None
         shared = types.SimpleNamespace(
             option_held=lambda: option, page=lambda n: "<html>start</html>",
             Start=lambda *a: types.SimpleNamespace(attach=lambda w: w),
@@ -147,7 +147,7 @@ class T(unittest.TestCase):
         d = tempfile.mkdtemp(); os.environ["STAGE_LIGHTING_DATA"] = d
         self.addCleanup(os.environ.pop, "STAGE_LIGHTING_DATA", None)
         wv = types.ModuleType("webview"); wv.create_window = lambda *a, **k: types.SimpleNamespace(expose=lambda *f: None)
-        wv.start = lambda **k: None
+        wv.start = lambda *a, **k: None
         shared = types.SimpleNamespace(option_held=lambda: False, load_memory=lambda dd: {}, save_memory=lambda dd, **c: None,
                                        looks_like=lambda *a, **k: True, lights_state=None, find_pi=lambda c, p: "http://pi.lan")
         old = (launcher._shared, launcher.Local.__call__)
