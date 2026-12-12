@@ -43,6 +43,10 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _hermetic  # noqa: E402
+_PROG = _hermetic.hermetic_copy()      # never this machine's own settings.json
+
 sys.path.insert(0, ROOT)
 
 PORT = 9098
@@ -121,9 +125,9 @@ def _settle_floor(samples, frac=1.25):
 
 def _start_server():
     proc = subprocess.Popen(
-        [sys.executable, "-u", os.path.join(ROOT, "stage_lighting.py"),
+        [sys.executable, "-u", _PROG,
          "--sim", SIM_SPEC, "--port", str(PORT), "--strip-workers", "0"],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        cwd=os.path.dirname(_PROG), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     for _ in range(200):
         if proc.poll() is not None:
             raise SystemExit("server exited early:\n" + proc.stdout.read().decode("utf8", "replace"))

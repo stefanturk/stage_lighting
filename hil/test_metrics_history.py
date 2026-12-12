@@ -24,6 +24,10 @@ import urllib.request
 from pathlib import Path
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _hermetic  # noqa: E402
+_PROG = _hermetic.hermetic_copy()      # never this machine's own settings.json
+
 sys.path.insert(0, ROOT)
 import stage_lighting as sl                                        # noqa: E402
 
@@ -162,9 +166,9 @@ def part_server_and_chart():
     _fake_session(tmp, now_ms - 3_600_000, 600, 126.0)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", STAGE_TELEMETRY_DIR=str(tmp))
     proc = subprocess.Popen(
-        [sys.executable, "-u", os.path.join(ROOT, "stage_lighting.py"),
+        [sys.executable, "-u", _PROG,
          "--sim", "2x15,2x1", "--port", str(PORT), "--strip-workers", "0"],
-        cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cwd=os.path.dirname(_PROG), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(200):
             if proc.poll() is not None:

@@ -23,6 +23,10 @@ import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _hermetic  # noqa: E402
+_PROG = _hermetic.hermetic_copy()      # never this machine's own settings.json
+
 PORT = 9131
 FAILED = []
 
@@ -40,9 +44,9 @@ def _get(path, timeout=3):
 
 def _start_server():
     proc = subprocess.Popen(
-        [sys.executable, "-u", os.path.join(ROOT, "stage_lighting.py"),
+        [sys.executable, "-u", _PROG,
          "--sim", "4x15,8x1", "--port", str(PORT), "--strip-workers", "0"],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        cwd=os.path.dirname(_PROG), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     for _ in range(200):
         if proc.poll() is not None:
             raise SystemExit("server exited early:\n" + proc.stdout.read().decode("utf8", "replace"))

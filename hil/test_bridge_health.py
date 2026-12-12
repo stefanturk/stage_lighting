@@ -263,12 +263,16 @@ def _get(path, timeout=3):
         return json.loads(r.read())
 
 
+import _hermetic  # noqa: E402
+PROG = _hermetic.hermetic_copy()      # never this machine's own settings.json
+
+
 def _start_server():
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     proc = subprocess.Popen(
-        [sys.executable, "-u", os.path.join(ROOT, "stage_lighting.py"),
+        [sys.executable, "-u", PROG,
          "--sim", "4x15,8x1", "--port", str(PORT), "--strip-workers", "0"],
-        cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cwd=os.path.dirname(PROG), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(200):
         if proc.poll() is not None:
             raise SystemExit("server exited early")

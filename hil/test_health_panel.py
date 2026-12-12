@@ -34,6 +34,10 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _hermetic  # noqa: E402
+_PROG = _hermetic.hermetic_copy()      # never this machine's own settings.json
+
 sys.path.insert(0, ROOT)
 import stage_lighting as sl                                        # noqa: E402
 
@@ -446,9 +450,9 @@ def _get(path, timeout=3):
 
 def _start_server():
     proc = subprocess.Popen(
-        [sys.executable, "-u", os.path.join(ROOT, "stage_lighting.py"),
+        [sys.executable, "-u", _PROG,
          "--sim", "4x15,8x1", "--port", str(PORT), "--strip-workers", "0"],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        cwd=os.path.dirname(_PROG), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     for _ in range(200):
         if proc.poll() is not None:
             raise SystemExit("server exited early:\n" + proc.stdout.read().decode("utf8", "replace"))
@@ -552,8 +556,8 @@ def part_layout():
             pg.wait_for_timeout(1200)
             tiles = pg.locator(".health-tile")
             boxes = [tiles.nth(i).bounding_box() for i in range(tiles.count())]
-            check("%s: six tiles" % tag, len(boxes) == 6, len(boxes))
-            check("%s: all six on screen without scrolling" % tag,
+            check("%s: five tiles (BPM added)" % tag, len(boxes) == 5, len(boxes))
+            check("%s: all five on screen without scrolling" % tag,
                   boxes and all(bx and bx["y"] + bx["height"] <= hgt and bx["x"] + bx["width"] <= w
                                 for bx in boxes), boxes)
             over = pg.evaluate("""() => {
