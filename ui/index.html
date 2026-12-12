@@ -134,23 +134,18 @@
       display: block; position: absolute; top: 0; left: 0;
       font-size: 12px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; color: #aaa;
     }
-    /* Admin undo (2026-12-06): steps back the last change made on the Admin screen itself (brightness,
-       warmth, scene length, all-scenes speed and colour drift); never a scene or colour pick. */
-    #admin-undo { display: none; position: absolute; top: -6px; left: 80px; z-index: 7;
-                  padding: 5px 12px; font-size: 10px; font-weight: 700; letter-spacing: 1.5px;
-                  text-transform: uppercase; background: #111; color: #aaa;
-                  border: 1px solid #2a2a2a; border-radius: 8px; cursor: pointer; }
-    body.admin-mode #admin-undo { display: block; }
-    #admin-undo:disabled, #win-undo:disabled { opacity: 0.35; cursor: default; }
-    /* The same Undo, on top of the Admin windows (Devices, Audio, Rows, Pointing, Map), which
-       cover the Admin title. Shown only while Admin is open AND one of them is up. */
-    #win-undo { display: none; position: fixed; top: 10px; right: 12px; z-index: 260;
-                padding: 8px 14px; font-size: 11px; font-weight: 700; letter-spacing: 1.5px;
-                text-transform: uppercase; background: #111; color: #ccc;
-                border: 1px solid #444; border-radius: 8px; cursor: pointer; }
-    body.admin-mode:has(#device-filter-modal:not(.hidden), #audio-modal:not(.hidden),
-                        #row-panel-modal:not(.hidden), #pointing-modal:not(.hidden),
-                        #pt-sheet:not(.hidden), #mapping-overlay:not(.hidden)) #win-undo { display: block; }
+    /* Undo + Done (2026-12-12): the same two buttons, side by side, Done on the right, in the pinned bar of every
+       Admin screen and window (they used to be one Undo pinned to the top and a Done at the bottom). Undo is the one
+       Admin stack (adminUndo): steps back the last change made on the Admin screen or in any of its windows; never a
+       scene or colour pick. Greyed when there is nothing to undo. */
+    .bar-undo, .bar-done { flex: 0 0 auto !important; min-width: 110px; min-height: 44px; padding: 8px 18px !important;
+                           border-radius: 8px; font-size: 11px; font-weight: 800; letter-spacing: 2px; text-transform: uppercase;
+                           cursor: pointer; -webkit-tap-highlight-color: transparent; }
+    .bar-pair { display: flex; gap: 8px; margin-left: auto; flex: 0 0 auto; }
+    .admin-footer .bar-pair { margin-left: auto; }
+    .bar-undo { background: #111; color: #ccc; border: 1px solid #444; }
+    .bar-undo:disabled { opacity: 0.35; cursor: default; }
+    .bar-done { background: #1a3a1a; color: #6c6; border: 1px solid #2a4a2a !important; }
     /* Admin's dashboard QR: one tappable card, the QR and one line (2026-12-05); pinned bottom-left,
        just above the buttons bar (2026-12-06). */
     .dash-qr { display: inline-flex; flex-direction: column; align-items: center; gap: 6px;
@@ -171,16 +166,9 @@
     /* Slightly smaller than the main page's buttons so Cancel fits on the same row, even on an
        upright iPad (about 834px): seven labels + Cancel have to fit in the width less the padding. */
     .admin-footer .view-row .map-btn { flex: 0 0 auto; padding-left: 14px; padding-right: 14px; letter-spacing: 1.5px; }
-    .admin-footer .admin-cancel { padding: 10px 14px; letter-spacing: 2px; }
     @media (max-width: 700px) {
       .admin-footer { padding-left: 8px; padding-right: 8px; gap: 6px; }
       .admin-footer .view-row .map-btn { padding-left: 8px; padding-right: 8px; letter-spacing: 1px; font-size: 9px; }
-      .admin-footer .admin-cancel { padding: 10px 10px; letter-spacing: 1px; font-size: 10px; }
-    }
-    .admin-cancel {
-      background: #111; border: 1px solid #633; border-radius: 8px; color: #c66;
-      padding: 10px; font-size: 11px; font-weight: 800; letter-spacing: 3px; text-transform: uppercase;
-      cursor: pointer; -webkit-tap-highlight-color: transparent;
     }
 
     .stage-map {
@@ -2715,7 +2703,7 @@
     <div class="mapping-footer">
       <!-- The search keeps going until Done, or until nothing new has turned up for 20s (the
            server's MAP_SCAN_QUIET_S). Slow venue wifi can take that long to answer at all. -->
-      <button id="mapping-scan-done-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingScanDone()">Done</button>
+      <button id="mapping-scan-done-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingScanDone()">Stop search</button>
       <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
       <!-- Remap hands this session's scan straight to the pick screen, so there is no second
            wait. Hidden once the identify chase has started: the server refuses to cut into a Map
@@ -2738,8 +2726,6 @@
     <!-- Shown only in Admin, where the scene grid is hidden but keeps its width so the stage
          does not slide sideways. -->
     <div class="admin-title">Admin</div>
-    <button id="win-undo" onclick="adminUndo()" disabled title="Undo the last change">Undo</button>
-    <button id="admin-undo" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
     <!-- Admin only: the audio meters, laid over the hidden scene grid left of the stage. They
          lived under the scene grid until 2026-10-01; they are a setup diagnostic, not a show
          control. Kick and Snare are on top and never move: a configured mic slot adds a row
@@ -3033,7 +3019,10 @@
               title="Save the Pointing, laser and audio setup as a named room, and load it later">Saving</button>
     </div>
 
-    <button class="admin-cancel" onclick="closeAdmin()">Cancel</button>
+    <div class="bar-pair">
+      <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
+      <button class="bar-done" onclick="closeAdmin()">Done</button>
+    </div>
     </div>
     </div>
 
@@ -3213,7 +3202,10 @@
       <div class="panel-footer device-filter-actions page-actions">
         <!-- One button (2026-10-25: "Cancel and Save seems to do the same thing"): every box
              here applies the moment it changes, so there is nothing left to save or undo. -->
-        <button class="device-filter-cancel" onclick="closeDeviceFilter()" style="flex: 1;">Done</button>
+        <div class="bar-pair">
+          <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
+          <button class="bar-done" onclick="closeDeviceFilter()">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -3229,7 +3221,10 @@
       <div id="row-panel-list"></div>
       </div>
       <div class="panel-footer device-filter-actions">
-        <button class="device-filter-cancel" onclick="closeRowPanel()" style="flex: 1;">Close</button>
+        <div class="bar-pair">
+          <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
+          <button class="bar-done" onclick="closeRowPanel()">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -3252,8 +3247,11 @@
       <div class="scenes favorites-grid" id="favorites-grid"></div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
-        <button class="device-filter-cancel" onclick="closeFavorites()" style="flex: 1;">Cancel</button>
-        <button class="device-filter-cancel" onclick="exitAdmin(closeFavorites)" style="flex: 1;">Exit</button>
+        <button class="device-filter-cancel" onclick="exitAdmin(closeFavorites)">Exit</button>
+        <div class="bar-pair">
+          <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
+          <button class="bar-done" onclick="closeFavorites()">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -3395,8 +3393,11 @@
       <div class="panel-footer device-filter-actions page-actions">
         <button id="audio-tab-ch" class="audio-tab" onclick="setAudioTab('ch')">Inputs</button>
         <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light Config</button>
-        <button class="device-filter-cancel" onclick="closeAudioPanel()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeAudioPanel)">Exit</button>
+        <div class="bar-pair">
+          <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
+          <button class="bar-done" onclick="closeAudioPanel()">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -3461,10 +3462,12 @@
       </div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
-        <button class="audio-tab" onclick="pointUndo()">Undo</button>
         <button class="audio-tab" onclick="openRoomSheet('reset')">Reset all</button>
-        <button class="device-filter-cancel" onclick="closePointing()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closePointing)">Exit</button>
+        <div class="bar-pair">
+          <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
+          <button class="bar-done" onclick="closePointing()">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -3503,9 +3506,11 @@
       </div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
-        <button class="audio-tab" id="pr-undo" onclick="roomUndo()">Undo</button>
-        <button class="device-filter-cancel" onclick="closeRoomSheet()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeRoomSheet)">Exit</button>
+        <div class="bar-pair">
+          <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
+          <button class="bar-done" onclick="closeRoomSheet()">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -3566,8 +3571,11 @@
                 title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart (hold)</span></button>
         <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
                 title="Force every strip back into streaming mode. Use when a strip is stuck on one colour.">Re-sync Strips</button>
-        <button class="device-filter-cancel" onclick="closeHealth()">Cancel</button>
         <button class="device-filter-cancel" onclick="exitAdmin(closeHealth)">Exit</button>
+        <div class="bar-pair">
+          <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
+          <button class="bar-done" onclick="closeHealth()">Done</button>
+        </div>
       </div>
     </div>
   </div>
@@ -6801,10 +6809,7 @@ var qrcode = function() {
     _paintUndo();
   }
   function _paintUndo() {
-    for (const id of ['admin-undo', 'win-undo']) {
-      const b = document.getElementById(id);
-      if (b) b.disabled = _undoStack.length === 0;
-    }
+    document.querySelectorAll('.bar-undo[data-undo="admin"]').forEach(b => { b.disabled = _undoStack.length === 0; });
   }
   function adminUndo() {
     const fn = _undoStack.pop();
@@ -10821,7 +10826,6 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     document.getElementById('pr-rooms-box').classList.toggle('hidden', _prMode !== 'rooms');
     document.getElementById('pr-reset-note').textContent = 'Clears ' + _prChosen().map(k => PR_WHAT[k]).join('; ')
       + '. Start fresh for a new show.';
-    document.getElementById('pr-undo').disabled = !_prUndoReady;
     const rooms = (headPoint && headPoint.rooms) || {};
     const pick = document.getElementById('pr-pick'), keep = pick.value;
     pick.innerHTML = '';

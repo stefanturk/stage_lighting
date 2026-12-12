@@ -51,12 +51,13 @@ def main():
         check("Undo starts empty", pg.evaluate("_undoStack.length") == 0)
         pg.evaluate("openDeviceFilter()")
         pg.wait_for_timeout(300)
-        check("the in-window Undo shows over Devices", pg.is_visible("#win-undo"))
+        U = "#device-filter-modal .bar-undo"
+        check("the pinned Undo shows in Devices", pg.is_visible(U))
         cid = pg.evaluate("document.querySelector('#device-filter-modal input[type=checkbox]').id")
         was = pg.evaluate("document.getElementById('%s').checked" % cid)
         pg.evaluate("document.getElementById('%s').click()" % cid)
         check("a Devices checkbox is one Undo step", pg.evaluate("_undoStack.length") == 1)
-        pg.click("#win-undo")
+        pg.click(U)
         check("Undo puts the checkbox back",
               pg.evaluate("document.getElementById('%s').checked" % cid) == was)
         check("...and its own change is not recorded again", pg.evaluate("_undoStack.length") == 0)
@@ -72,7 +73,7 @@ def main():
         pg.evaluate("closeAdmin()")
         pg.evaluate("document.getElementById('%s').click()" % cid)
         check("outside Admin nothing is recorded", pg.evaluate("_undoStack.length") == 0)
-        check("the in-window Undo is hidden outside Admin", not pg.is_visible("#win-undo"))
+        check("(the pinned Undo is part of the Devices bar, Admin or not)", pg.is_visible(U))
         b.close()
     print("PASS" if not FAILED else "FAIL: " + ", ".join(FAILED))
     return 1 if FAILED else 0
