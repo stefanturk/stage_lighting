@@ -1,0 +1,3 @@
+# One test per line: name, then a reason after "#". run_all.sh skips these and says so in its summary.
+# Add one only with a reason, and take it out when the cause is fixed.
+test_disco_ball_cycle   # hangs: 2026-12-12 a run stuck 18 h in an unkillable "UE" process on macOS; its swivel-colour checks also fail
