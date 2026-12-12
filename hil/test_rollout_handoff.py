@@ -121,6 +121,7 @@ def engine(clock, frames, scene, deadline_s=30.0):
     eng._bulb_delay_buf = {}
     eng._mapping_active = False
     eng.bri_min_bulb = 0.0
+    eng.spot_lights = {}                  # _dispatch_real reads it (spotlights, 2026-10-17)
 
     rec = Recorder(eng)
     slot_of_dev = {d: s for s, (d, seg) in enumerate(eng._slots) if seg == 0}
@@ -301,8 +302,9 @@ def main():
     check("Checkers closed it when the board was full",
           eng._outgoing_deadline <= harness.Clock().monotonic() or eng._outgoing_deadline == 0.0,
           "deadline %.1f" % eng._outgoing_deadline)
-    for fn in (sl.SceneEngine._checkers_entry, sl.SceneEngine._split_loop,
-               sl.SceneEngine._location_entry):
+    # Split is not in this list since 2026-10-07: its entry is the shared reveal gate, and set_scene sets the outgoing
+    # deadline to that gate's own `until`, so the handoff window closes with the gate (parts/16 _set_scene_locked).
+    for fn in (sl.SceneEngine._checkers_entry, sl.SceneEngine._location_entry):
         check("%s calls _end_outgoing_window" % fn.__name__,
               "_end_outgoing_window()" in inspect.getsource(fn))
     check("closing it never joins",

@@ -61,7 +61,7 @@ class _Eng(object):
         self._manual_park_at = 0.0
         self.landed = []            # (name, instant) as set_scene actually received it
 
-    def set_scene(self, name, instant=False, reason="?"):
+    def set_scene(self, name, instant=False, reason="?", color=None):
         self.landed.append((name, instant))
 
 

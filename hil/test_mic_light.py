@@ -71,6 +71,8 @@ class _Eng(object):
     _highlight_blend = sl.SceneEngine._highlight_blend
     _highlight_color = sl.SceneEngine._highlight_color
     _warm_white = sl.SceneEngine._warm_white
+    _warm_hold = sl.SceneEngine._warm_hold
+    mic_desk = sl.SceneEngine.mic_desk
     set_mic_lights = sl.SceneEngine.set_mic_lights
 
     def __init__(self, env=None, lights=None, scene="disco"):
@@ -93,7 +95,8 @@ class _Eng(object):
         self._mic_stop = threading.Event()
         self._mic_wake = threading.Event()
         self.audio_tempo = type("T", (), {"mic_env": list(env or [0.0] * 8),
-                                          "silent_for": 99.0})()
+                                          "silent_for": 99.0,
+                                          "source_name": "Mixer"})()
         self.pushed = []
 
     # collaborators set_highlight calls that are not what this file is about

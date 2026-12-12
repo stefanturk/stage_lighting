@@ -57,6 +57,10 @@ class _Eng(object):
     undo_mapping = sl.SceneEngine.undo_mapping
     assign_mapping_position = sl.SceneEngine.assign_mapping_position
     _finish_mapping = sl.SceneEngine._finish_mapping
+    _end_virtual_stage = sl.SceneEngine._end_virtual_stage   # _finish_mapping leaves Map's virtual stage (2026-10-14)
+    def _clear_mic_light_picks(self):      # collaborator of _finish_mapping (mic lights, 2026-10-17); not under test here
+        pass
+
     _clear_remap = sl.SceneEngine._clear_remap      # _finish_mapping calls it; see test_remap.py
     later_current_light = sl.SceneEngine.later_current_light
     _mapping_next = sl.SceneEngine._mapping_next

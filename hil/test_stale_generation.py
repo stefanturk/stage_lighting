@@ -25,6 +25,7 @@ import stage_lighting as sl                                        # noqa: E402
 
 def _engine():
     eng = sl.SceneEngine.__new__(sl.SceneEngine)
+    eng.spot_lights = {}                  # _dispatch_real reads it (spotlights, 2026-10-17)
     eng._tls = sl.threading.local()
     eng._gen = 7
     eng._outgoing_gen = -1
