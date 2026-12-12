@@ -80,6 +80,31 @@ def main():
           u.MULTITRACK_MAX_CHANNELS == 8)
     check("exactly 8 is untouched, in order", u.parse_multitrack({"video_tap_multitrack": [9, 10, 7, 8, 21, 22, 1, 2]}) == [9, 10, 7, 8, 21, 22, 1, 2])
 
+    print("the allocation-free pack is byte-identical to pack_s24 (2026-12-11)")
+    rng = np.random.default_rng(7)
+    edge = np.array([[0.0, -0.0, 1.0, -1.0, 1.5, -1.5, 0.5, -0.5],
+                     [1e-9, -1e-9, 0.99999994, -0.99999994, 2.0 ** -24, 3.0 * 2.0 ** -24, 1.0 / 8388607.0, 0.5 / 8388607.0]], dtype="float32")
+    cases = [("silence", np.zeros((384, 32), "float32")), ("full scale and past it", np.tile(edge, (192, 4))[:384, :32]),
+             ("random", (rng.standard_normal((384, 32)) * 0.4).astype("float32")),
+             ("loud random, clipping", (rng.standard_normal((384, 32)) * 3.0).astype("float32")),
+             ("negative ramp", np.tile(np.linspace(-1.2, 0.0, 384, dtype="float32")[:, None], (1, 32)))]
+    for name, blk in cases:
+        sc = u._S24Scratch(np, *blk.shape)
+        sc.pack(np, blk)
+        check("identical: " + name, bytes(sc.out) == u.pack_s24(np, blk))
+        sc.pack(np, blk)
+        check("identical again on a reused buffer: " + name, bytes(sc.out) == u.pack_s24(np, blk))
+    wide = (rng.standard_normal((384, 32)) * 0.4).astype("float32")
+    sc = u._S24Scratch(np, 384, 5)
+    sc.pack(np, wide[:, 11:16])
+    check("identical for a non-contiguous column slice", bytes(sc.out) == u.pack_s24(np, wide[:, 11:16]))
+    tap = u.VideoTap(); tap.mt_max = u.UDP_MAX_PAYLOAD; tap.multitrack = list(range(1, 33)); fake = FakeSock(); tap._mt_sock = fake
+    tap.send_multitrack(np, wide); tap.send_multitrack(np, wide * 0.5)
+    first, second = fake.sent[:len(fake.sent) // 2], fake.sent[len(fake.sent) // 2:]
+    check("the packets a test socket keeps are not overwritten by the next block",
+          all(parse(d)[7] == u.pack_s24(np, wide[:, parse(d)[6] - 1:parse(d)[6] - 1 + parse(d)[3]]) for d, _ in first) and
+          all(parse(d)[7] == u.pack_s24(np, (wide * 0.5)[:, parse(d)[6] - 1:parse(d)[6] - 1 + parse(d)[3]]) for d, _ in second))
+
     print("send_multitrack: inputs 11-32 of a 32-channel block")
     block = (np.arange(384 * 32, dtype="float32").reshape(384, 32) % 997 - 498) / 1000.0
     tap = u.VideoTap(port=9999, channels=[1, 2]); tap.mt_max = u.UDP_MAX_PAYLOAD   # the Pi/router (Linux) limit

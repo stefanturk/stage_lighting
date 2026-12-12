@@ -416,6 +416,7 @@ VIDEO_TAP_PORT = 9410
 VIDEO_TAP_MULTITRACK_PORT = 9411     # its own port: video_streamer's stereo relay owns 9410 and must not see 25 KB packets
 VST2_HEADER = struct.Struct("<4sIIBBBB")     # magic, seq, rate, channels, bits, source, first_channel = 16 bytes
 UDP_MAX_PAYLOAD = 65507
+SOURCE_MIXER = 1                     # VST1/VST2 'source' byte: 1 = the mixer, 2 = the aux dongles (VideoTap.AUX)
 MAC_UDP_MAX = 9216                   # macOS refuses bigger datagrams (sysctl net.inet.udp.maxdgram): there a block goes as more packets
 
 
@@ -427,6 +428,31 @@ def pack_s24(np, block):
     x = np.rint(np.clip(block, -1.0, 1.0) * 8388607.0).astype("<i4")
     frames, nch = x.shape
     return np.ascontiguousarray(x).view(np.uint8).reshape(frames, nch, 4)[:, :, :3].tobytes()
+
+
+class _S24Scratch(object):
+    """Preallocated work buffers for one (frames, channels) block shape, so packing allocates nothing per block (2026-12-11: the 32-channel pack was
+    ~18 points of the Pi's audio thread). Output is byte-identical to pack_s24: clip to +/-1, times 8388607 in float32, round half to even,
+    to int32, keep the low three little-endian bytes. The three byte planes are copied with flat strided slices, which numpy does far faster than
+    tobytes() of a (frames, channels, 3) view."""
+
+    def __init__(self, np, frames, nch):
+        self.f32 = np.empty((frames, nch), dtype=np.float32)
+        self.i32 = np.empty((frames, nch), dtype="<i4")
+        self.packet = bytearray(VST2_HEADER.size + 3 * frames * nch)
+        self.out = np.frombuffer(self.packet, dtype=np.uint8, offset=VST2_HEADER.size)
+        self.raw = self.i32.reshape(-1).view(np.uint8)
+
+    def pack(self, np, block):
+        """Fills self.out (the payload part of self.packet) from block; the caller writes the header."""
+        np.clip(block, -1.0, 1.0, out=self.f32)
+        self.f32 *= np.float32(8388607.0)
+        np.rint(self.f32, out=self.f32)
+        self.i32[...] = self.f32
+        out, raw = self.out, self.raw
+        out[0::3] = raw[0::4]
+        out[1::3] = raw[1::4]
+        out[2::3] = raw[2::4]
 
 
 def channel_runs(channels):
@@ -504,6 +530,7 @@ class VideoTap(object):
         self._mt_sock = None
         self._mt_list = None
         self._mt_runs = []
+        self._scratch = {}                  # (frames, channels) -> _S24Scratch, built on first use
         self._aux_rem = bytearray()         # USB Aux's recording: the part of a burst that is not yet a whole packet
         self._aux_rem_rate = None
 
@@ -560,8 +587,12 @@ class VideoTap(object):
                 start = first
                 for k in range(parts):
                     n = base + (1 if k < extra else 0)
-                    pcm = pack_s24(np, data[:, start - 1:start - 1 + n])
-                    self._mt_send(VST2_HEADER.pack(b"VST2", self.mt_seq & 0xFFFFFFFF, CAPTURE_RATE, n, 24, self.DESK, start) + pcm)
+                    sc = self._scratch.get((frames, n))
+                    if sc is None:
+                        sc = self._scratch[(frames, n)] = _S24Scratch(np, frames, n)
+                    sc.pack(np, data[:, start - 1:start - 1 + n])
+                    VST2_HEADER.pack_into(sc.packet, 0, b"VST2", self.mt_seq & 0xFFFFFFFF, CAPTURE_RATE, n, 24, SOURCE_MIXER, start)
+                    self._mt_send(bytes(sc.packet))      # a copy of ~7 KB: the buffer is reused by the next piece/block, and a test socket keeps what it is given
                     start += n
         except Exception:
             self.mt_dropped += 1
