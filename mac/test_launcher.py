@@ -100,15 +100,18 @@ class T(unittest.TestCase):
         open(os.path.join(d, "lan_access"), "w").close()
         self.assertTrue(launcher.lan_access(d))
 
-    def _run_main(self, option=False, saved_pi="", pi_up=False, argv=()):
+    def _run_main(self, option=False, saved_pi="", pi_up=False, argv=(), mem_extra=None):
         """main() with a fake webview, a fake pi_or_mac and a fake server: returns (windows made, saved memory, rc)."""
         d = tempfile.mkdtemp()
-        mem = {"pi": saved_pi} if saved_pi else {}
+        mem = ({"pi": saved_pi} if saved_pi else {})
+        mem.update(mem_extra or {})
         os.environ["STAGE_LIGHTING_DATA"] = d
         self.addCleanup(os.environ.pop, "STAGE_LIGHTING_DATA", None)
         made, saved = [], {}
+        self.exposed = []
         class Win:
-            def expose(s, *fns): pass
+            def expose(s, *fns): self.exposed.extend(fns)
+            def load_url(s, url): self.loaded = url
         wv = types.ModuleType("webview")
         wv.create_window = lambda *a, **k: (made.append((a, k)), Win())[1]
         wv.start = lambda *a, **k: None
@@ -118,8 +121,9 @@ class T(unittest.TestCase):
             load_memory=lambda dd: dict(mem), save_memory=lambda dd, **c: saved.update(c),
             looks_like=lambda *a, **k: True, lights_state=None,
             find_pi=lambda cands, probe: ("http://pi.lan" if pi_up else None))
-        local = lambda: (True, "http://127.0.0.1:9100/")
+        local = lambda: (started.append(1), (True, "http://127.0.0.1:9100/"))[1]
         local.stop = lambda: None
+        self.started = started = []
         old = (launcher._shared, launcher.Local)
         launcher._shared, launcher.Local = (lambda: shared), (lambda argv=None: local)
         sys.modules["webview"] = wv
@@ -164,11 +168,53 @@ class T(unittest.TestCase):
     def test_the_default_pi_addresses_include_stagepi(self):
         self.assertIn("192.168.8.161:9000", launcher.PI_ADDRESSES)
 
-    def test_a_saved_pi_that_answers_opens_without_any_page_and_one_that_does_not_falls_back_to_the_mac(self):
+    def test_a_saved_pi_that_answers_opens_without_any_page(self):
         made, saved, rc = self._run_main(saved_pi="http://pi.lan", pi_up=True)
         self.assertEqual("http://pi.lan/", made[0][0][1]); self.assertNotIn("html", made[0][1]); self.assertEqual({"last": "pi"}, saved)
-        made, saved, rc = self._run_main(saved_pi="http://pi.lan", pi_up=False)
-        self.assertEqual("http://127.0.0.1:9100/", made[0][0][1]); self.assertEqual({}, saved)
+        self.assertEqual([], self.started)
+
+    def test_a_known_pi_that_does_not_answer_never_starts_the_local_lights(self):
+        for mem in ({"pi": "http://pi.lan"}, {"last": "pi"}):       # an address, or only "the last choice was the Pi"
+            made, saved, rc = self._run_main(pi_up=False, mem_extra=mem)
+            self.assertEqual(0, rc)
+            self.assertEqual([], self.started)                       # nothing started on this Mac
+            self.assertIn("Looking for your Pi", made[0][1]["html"])  # the waiting page, not the Mac's server
+            self.assertNotIn("127.0.0.1", repr(made))
+
+    def test_run_on_this_mac_button_starts_it_on_purpose(self):
+        made, saved, rc = self._run_main(pi_up=False, mem_extra={"last": "pi"})
+        run_here = next(f for f in self.exposed if f.__name__ == "run_here")
+        self.assertEqual([], self.started)
+        self.assertEqual({"ok": True}, run_here())
+        self.assertEqual([1], self.started)
+        self.assertEqual("http://127.0.0.1:9100/", self.loaded)
+
+    def test_first_ever_launch_with_no_pi_history_opens_on_the_mac_without_a_page(self):
+        made, saved, rc = self._run_main(pi_up=False)
+        self.assertEqual("http://127.0.0.1:9100/", made[0][0][1]); self.assertNotIn("html", made[0][1]); self.assertEqual([1], self.started)
+
+    def test_the_guard_refuses_a_second_sender_while_a_pi_answers(self):
+        P = types.SimpleNamespace(looks_like=lambda *a, **k: True, lights_state=None,
+                                  find_pi=lambda cands, probe: "http://192.168.8.161:9000")
+        started = []
+        local = launcher.Local([], popen=lambda cmd: started.append(cmd), wait=lambda c: True, port_busy=lambda p: False)
+        local.guard = launcher.PiGuard(P, tempfile.mkdtemp())
+        ok, msg = local()
+        self.assertFalse(ok); self.assertEqual([], started); self.assertIn("flicker", msg)
+        P.find_pi = lambda cands, probe: None                         # nothing answers: it may start
+        class Child:
+            def poll(self): return None
+        local = launcher.Local([], popen=lambda cmd: started.append(cmd) or Child(), wait=lambda c: True, port_busy=lambda p: False)
+        local.guard = launcher.PiGuard(P, tempfile.mkdtemp())
+        self.assertTrue(local()[0]); self.assertEqual(1, len(started))
+
+    def test_the_guard_is_skipped_right_after_a_search_that_found_nothing(self):
+        asked = []
+        P = types.SimpleNamespace(looks_like=lambda *a, **k: True, lights_state=None,
+                                  find_pi=lambda cands, probe: asked.append(1))
+        g = launcher.PiGuard(P, tempfile.mkdtemp())
+        g.nothing_found_just_now(); self.assertEqual("", g()); self.assertEqual([], asked)
+        g.none_at = -1e9; self.assertEqual("", g()); self.assertEqual([1], asked)
 
     def test_option_held_still_shows_the_pi_or_mac_page(self):
         made, saved, rc = self._run_main(option=True, saved_pi="http://pi.lan", pi_up=True)

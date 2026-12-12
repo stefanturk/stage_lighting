@@ -28,10 +28,24 @@ USUAL = ["raspberrypi.local:9000", "192.168.8.161:9000"]
 LOST_HTML = """<!doctype html><meta charset="utf-8"><title>Stage Lighting</title>
 <body style="margin:0;background:#050505;color:#ccc;font-family:-apple-system,Helvetica,Arial,sans-serif;
 display:flex;height:100vh;align-items:center;justify-content:center;text-align:center">
-<div><div style="font-size:22px;font-weight:700;letter-spacing:1px;color:#f0b84a">Lost contact with the Pi</div>
-<div style="margin-top:10px;font-size:15px;color:#999">Reconnecting&hellip; this page opens again by itself.</div>
-<div style="margin-top:18px;font-size:12px;color:#555;max-width:420px">The lights keep running on the Pi.
-Nothing is started on this Mac while the Pi is the one in charge.</div></div></body>"""
+<div><div style="font-size:22px;font-weight:700;letter-spacing:1px;color:#f0b84a">Looking for your Pi&hellip;</div>
+<div style="margin-top:10px;font-size:15px;color:#999">Lost contact, or not found yet. This page opens the Pi by itself the moment it answers.</div>
+<div style="margin-top:18px;font-size:12px;color:#555;max-width:440px;margin-left:auto;margin-right:auto">The lights keep running on the Pi.
+Nothing is started on this Mac while the Pi is the one in charge.</div>
+<div style="margin-top:26px"><button id="b" hidden style="font:inherit;font-size:13px;padding:9px 18px;border-radius:7px;
+border:1px solid #444;background:#111;color:#aaa;cursor:pointer">Run on this Mac instead</button>
+<div id="m" style="margin-top:10px;font-size:12px;color:#c66;min-height:16px"></div></div></div>
+<script>
+ var armed = false, b = document.getElementById("b"), m = document.getElementById("m");
+ function ready() { if (window.pywebview && window.pywebview.api && window.pywebview.api.run_here) b.hidden = false; }
+ window.addEventListener("pywebviewready", ready); ready();
+ b.onclick = async function () {
+   if (!armed) { armed = true; b.textContent = "Sure? Two lights programs at once make the lights flicker. Tap again to run here."; return; }
+   b.disabled = true; b.textContent = "Starting on this Mac\u2026"; m.textContent = "";
+   var r; try { r = await window.pywebview.api.run_here(); } catch (e) { r = {ok: false, message: String(e)}; }
+   if (!r || !r.ok) { armed = false; b.disabled = false; b.textContent = "Run on this Mac instead"; m.textContent = (r && r.message) || ""; }
+ };
+</script></body>"""
 
 
 def load_seen(data: str) -> list:
@@ -65,6 +79,22 @@ def remember_seen(data: str, base: str) -> None:
         pass
 
 
+def candidates(data: str, extra, base: str = "") -> list:
+    """Every address worth asking: the one that last worked, every address ever seen, the names in pi_names.txt,
+    then the app's usual ones. Rebuilt on each call: names are looked up afresh, and a network can change."""
+    out = []
+    for c in [base] + load_seen(data) + load_names(data) + list(extra) + USUAL:
+        if c and c.rstrip("/") not in out:
+            out.append(c.rstrip("/"))
+    return out
+
+
+def pi_in_use(mem: dict, data: str) -> bool:
+    """A Pi has been used from this app before: its address is saved, or the last choice was the Pi (pi.json can hold
+    only {"last": "pi"}), or an address has ever answered. Then the app must never fall back to its own lights unasked."""
+    return bool(mem.get("pi")) or mem.get("last") == "pi" or bool(load_seen(data))
+
+
 def route_of(url: str) -> str:
     """The #route part of a page address, so the same view can be reopened ("" if none)."""
     try:
@@ -79,22 +109,16 @@ class PiWatch:
     find(candidates) returns the first base that does (or None). Nothing here can start the lights."""
 
     def __init__(self, base, data, extra, probe, find, show_lost, show_page, current_url,
-                 sleep=time.sleep, stop=None):
+                 sleep=time.sleep, stop=None, start_lost=False):
         self.base, self.data, self.extra = base.rstrip("/"), data, list(extra)
         self.probe, self.find = probe, find
         self.show_lost, self.show_page, self.current_url = show_lost, show_page, current_url
         self.sleep, self.stop = sleep, stop or threading.Event()
-        self.lost = False
+        self.lost = bool(start_lost)        # opened on the waiting page: nothing to lose, go straight to looking
         self.route = ""
 
     def candidates(self) -> list:
-        """Rebuilt on every attempt: the address that last worked, every address ever seen, then the names in pi_names.txt, then the usual
-        names. Names are looked up afresh each time, because a DHCP address or a wifi network can change."""
-        out = []
-        for c in [self.base] + load_seen(self.data) + load_names(self.data) + self.extra + USUAL:
-            if c and c.rstrip("/") not in out:
-                out.append(c.rstrip("/"))
-        return out
+        return candidates(self.data, self.extra, self.base)
 
     def _grab_route(self) -> None:
         try:
@@ -125,12 +149,13 @@ class PiWatch:
         return True
 
     def run(self) -> None:
-        misses = 0
+        misses = MISSES if self.lost else 0
         while not self.stop.is_set():
-            self.sleep(POLL_S)
-            misses = self.step(misses)
             if misses < MISSES:
-                continue
+                self.sleep(POLL_S)
+                misses = self.step(misses)
+                if misses < MISSES:
+                    continue
             delay = BACKOFF_FIRST_S
             while not self.stop.is_set():          # forever, gently: no give-up, and no fallback to running here
                 if self.reconnect():

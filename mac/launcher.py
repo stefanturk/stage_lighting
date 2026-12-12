@@ -159,6 +159,8 @@ def _shared():
 class Local:
     """The server on this Mac, started at most once however often "Run on this Mac" is pressed."""
 
+    guard = None        # set by main(): returns a reason (text) when lights are already being driven from elsewhere, else ""
+
     def __init__(self, argv: list, popen=subprocess.Popen, wait=None, port_busy=port_busy):
         self.argv, self.popen, self.wait, self.child = argv, popen, wait or wait_until_up, None
         self.port_busy = port_busy
@@ -167,6 +169,10 @@ class Local:
         if self.child is None or self.child.poll() is not None:
             # Never trust a port someone else holds: our server would fail to start while the
             # "is it up?" check got its answer from the other one.
+            if self.guard is not None:
+                reason = self.guard()
+                if reason:
+                    return False, reason
             if self.port_busy(PORT):
                 return False, ("Something else on this Mac is already using port %d (%s open twice?). "
                                "Close it and press Run on this Mac again." % (PORT, APP_NAME))
@@ -237,14 +243,49 @@ def find_saved_pi(P, data: str, opener=urllib.request.urlopen) -> str:
     return found.rstrip("/") + "/" if found else ""
 
 
-def make_watch(P, window, base: str, data: str, opener=urllib.request.urlopen):
-    """The reconnect loop for a window that shows a Pi's page (see pi_watch.py)."""
+class PiGuard:
+    """No second sender: before this Mac starts its own lights, ask whether a Pi is already running them (any known
+    address answers like the lights). Skipped for a few seconds after a search that just found nothing."""
+    RECENT_S = 10.0
+
+    def __init__(self, P, data: str, opener=urllib.request.urlopen):
+        self.P, self.data, self.opener, self.none_at = P, data, opener, -1e9
+
+    def nothing_found_just_now(self) -> None:
+        self.none_at = time.monotonic()
+
+    def __call__(self) -> str:
+        if time.monotonic() - self.none_at < self.RECENT_S:
+            return ""
+        probe = lambda url: self.P.looks_like(url, self.P.lights_state, opener=self.opener)
+        found = self.P.find_pi(pi_watch.candidates(self.data, PI_ADDRESSES), probe)
+        if found:
+            return ("The lights are already being run by a Pi at %s. Running them from this Mac as well would make the "
+                    "lights flicker. Open the Pi instead." % found.replace("http://", ""))
+        return ""
+
+
+def make_watch(P, window, base: str, data: str, opener=urllib.request.urlopen, start_lost=False):
+    """The reconnect loop for a window that shows (or waits for) a Pi's page (see pi_watch.py)."""
     probe = lambda url: P.looks_like(url, P.lights_state, timeout=3.0, opener=opener)
     return pi_watch.PiWatch(
-        base, data, PI_ADDRESSES, probe, lambda cands: P.find_pi(cands, probe, deadline=4.0),
+        base, data, PI_ADDRESSES, probe, lambda cands: P.find_pi(cands, probe),
         show_lost=lambda: window.load_html(pi_watch.LOST_HTML),
         show_page=lambda url: window.load_url(url),
-        current_url=lambda: window.get_current_url())
+        current_url=lambda: window.get_current_url(), start_lost=start_lost)
+
+
+def make_run_here(local, window, watch, P, data: str):
+    """The one button on the waiting page. `local` refuses (its guard) if a Pi is answering after all."""
+    def run_here():
+        ok, where = local()
+        if not ok:
+            return {"ok": False, "message": where}
+        watch.stop.set()                               # stop looking for the Pi: this window is the Mac's now
+        P.save_memory(data, last="mac")
+        window.load_url(where)
+        return {"ok": True}
+    return run_here
 
 
 def main(argv: list) -> int:
@@ -265,7 +306,24 @@ def main(argv: list) -> int:
             # name (pi_or_mac.Start.attach): a js_api object would let any page in this window walk to its internals.
             start.attach(webview.create_window(APP_NAME, html=P.page(APP_NAME), js_api=start, **size))
         else:
-            where = "" if "--sim" in argv else find_saved_pi(P, data)
+            sim = "--sim" in argv
+            where = "" if sim else find_saved_pi(P, data)
+            known = not sim and not where and pi_watch.pi_in_use(P.load_memory(data), data)
+            if not sim:
+                local.guard = PiGuard(P, data)
+                if not where:
+                    local.guard.nothing_found_just_now()
+            if known:
+                # A Pi has been used from this app, and none answers (another network, off, a firewall): never start
+                # this Mac's own lights unasked. Wait on a page that keeps looking; one button runs here on purpose.
+                window = webview.create_window(APP_NAME, html=pi_watch.LOST_HTML, **size)
+                watch = make_watch(P, window, "", data, start_lost=True)
+                run_here = make_run_here(local, window, watch, P, data)
+                run_here.__name__ = run_here.__qualname__ = "run_here"
+                if hasattr(window, "expose"):
+                    window.expose(run_here)
+                webview.start(watch.run)
+                return 0
             on_pi = bool(where)
             if where:
                 P.save_memory(data, last="pi")

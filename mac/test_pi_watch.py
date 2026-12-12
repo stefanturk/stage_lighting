@@ -45,7 +45,7 @@ class T(unittest.TestCase):
         self.assertEqual(win.events, [])                 # a couple of misses is not a loss
         m = w.step(m)
         self.assertEqual([e[0] for e in win.events], ["lost"])
-        self.assertIn("Lost contact with the Pi", win.events[0][1])
+        self.assertIn("Looking for your Pi", win.events[0][1])
         self.assertFalse(w.reconnect())                  # still away: asks again, shows nothing new
         self.assertEqual(len(win.events), 1)
         pi.up.add("http://192.168.8.161:9000")
