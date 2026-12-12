@@ -2093,6 +2093,7 @@
       .map-footer-btn { padding: 10px 9px; font-size: 13px; }
     }
     .map-footer-btn:active { background: #2a2a2a; }
+    .map-footer-btn.hidden { display: none; }
     .map-footer-cancel { border-color: #633; color: #c66; }
     .map-footer-cancel:active { background: #2a1a1a; }
     .map-footer-rescan { border-color: #2a5a2a; color: #6a6; }
@@ -2493,6 +2494,9 @@
       box-shadow: 0 0 14px 3px rgba(255,154,60,0.25);
     }
     .mapping-dot.pulled:active { background: #7a3a00; }
+    /* Remap, Move mode: an empty square you can drop the picked light on. */
+    .mapping-dot.open-spot { border: 2px dashed #3a8a5a; cursor: pointer; }
+    .mapping-dot.open-spot:active { background: #14301e; }
     .mapping-dot.current-target {
       border-color: #aaa;
       background: #252525;
@@ -2607,7 +2611,10 @@
     <div class="mapping-stage-area" id="remap-stage-area"></div>
     <div class="mapping-progress" id="remap-progress"></div>
     <div class="mapping-footer">
-      <button id="remap-place-btn" class="map-footer-btn" onclick="remapPlace()">Place</button>
+      <button id="remap-mode-btn" class="map-footer-btn" onclick="remapSetMode()"
+              title="Move: tap a light, then an open square. Find: pull lights that are in the wrong place and place them by blinking.">Find lights</button>
+      <button id="remap-undo-btn" class="map-footer-btn hidden" onclick="remapUndoMove()">Undo move</button>
+      <button id="remap-place-btn" class="map-footer-btn hidden" onclick="remapPlace()">Place</button>
       <button class="map-footer-btn" onclick="openSignalModal()">SNR</button>
       <button class="map-footer-btn map-footer-cancel" onclick="remapCancel()">Cancel</button>
     </div>
@@ -8872,6 +8879,36 @@ var qrcode = function() {
   function remapCancel() { fetch('/remap/cancel', { method: 'POST' }).catch(() => {}); }
   function remapPlace() { fetch('/remap/place', { method: 'POST' }).catch(() => {}); }
 
+  // Remap has two ways in (2026-12-11). MOVE (the default): tap a light, then tap an open square and it
+  // moves there at once, no blinking. FIND: the older flow, for new lights or "which one is it?".
+  let _remapMode = 'move', _remapMoveSel = null, _remapMovesN = 0;
+  function remapSetMode() {
+    _remapMode = _remapMode === 'move' ? 'find' : 'move';
+    _remapMoveSel = null;
+    _lastRemapRenderKey = null;
+    fetch('/remap/start', { method: 'POST' }).catch(() => {});   // no-op when already open; makes the page redraw now
+  }
+  function remapUndoMove() {
+    fetch('/remap/undo_move', { method: 'POST' }).catch(() => {});
+    _remapMoveSel = null;
+    _lastRemapRenderKey = null;
+  }
+  function remapMoveTap(i, hasLight) {
+    if (hasLight) {
+      _remapMoveSel = (_remapMoveSel === i) ? null : i;
+      _lastRemapRenderKey = null;
+      return;
+    }
+    if (_remapMoveSel === null) return;
+    const from = _remapMoveSel;
+    _remapMoveSel = null;
+    _lastRemapRenderKey = null;
+    fetch('/remap/move', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from, to: i }),
+    }).catch(() => {});
+  }
+
   function remapToggle(stageIdx) {
     fetch('/remap/toggle', {
       method: 'POST',
@@ -8894,8 +8931,14 @@ var qrcode = function() {
     const map = remap.map || [];
     const queued = sel.length + (remap.new_count || 0);
 
-    document.getElementById('remap-instruction').textContent =
-      remap.scanning ? 'Searching…' : 'Tap the lights that are in the wrong place';
+    const moveMode = _remapMode === 'move';
+    _remapMovesN = remap.moves || 0;
+    document.getElementById('remap-instruction').textContent = moveMode
+      ? (_remapMoveSel === null ? 'Tap the light you want to move' : `Now tap an open square for light ${_remapMoveSel + 1}`)
+      : (remap.scanning ? 'Searching…' : 'Tap the lights that are in the wrong place');
+    document.getElementById('remap-mode-btn').textContent = moveMode ? 'Find lights' : 'Move a light';
+    document.getElementById('remap-undo-btn').classList.toggle('hidden', !(moveMode && _remapMovesN > 0));
+    document.getElementById('remap-place-btn').classList.toggle('hidden', moveMode);
     document.getElementById('remap-progress').textContent = remap.new_count > 0
       ? `+${remap.new_count} new light${remap.new_count === 1 ? '' : 's'} found — `
         + `${remap.new_count === 1 ? 'it gets' : 'they get'} placed too`
@@ -8911,11 +8954,15 @@ var qrcode = function() {
       btn.disabled = queued === 0;
     }
 
-    const key = `${sel.join(',')}/${map.map((x) => (x ? 1 : 0)).join('')}`;
+    const key = `${_remapMode}/${_remapMoveSel}/${_remapMovesN}/${sel.join(',')}/${map.map((x) => (x ? 1 : 0)).join('')}`;
     if (key === _lastRemapRenderKey) return;
     _lastRemapRenderKey = key;
     const selSet = new Set(sel);
     buildDotGrid(document.getElementById('remap-stage-area'), map.length, (i) => {
+      if (moveMode) {
+        if (!map[i]) return _remapMoveSel === null ? {} : { cls: 'open-spot', tap: () => remapMoveTap(i, false) };
+        return { cls: i === _remapMoveSel ? 'pulled' : 'available', text: i + 1, tap: () => remapMoveTap(i, true) };
+      }
       if (!map[i]) return {};                              // empty square — nothing to pull
       if (selSet.has(i)) return { cls: 'pulled', text: i + 1, tap: () => remapToggle(i) };
       return { cls: 'available', text: i + 1, tap: () => remapToggle(i) };

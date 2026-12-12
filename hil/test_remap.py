@@ -88,6 +88,8 @@ class _Eng(object):
     _mapping_next = sl.SceneEngine._mapping_next
     _mapping_seed_queue = sl.SceneEngine._mapping_seed_queue
     later_current_light = sl.SceneEngine.later_current_light
+    move_light = sl.SceneEngine.move_light
+    undo_move_light = sl.SceneEngine.undo_move_light
 
     def __init__(self, light_map, scan=None, strips=(), strip_dir=None, strip_ips=("s1", "s4")):
         self._per_segment_skus = set()
@@ -123,6 +125,10 @@ class _Eng(object):
         self._remap_active = False
         self._remap_phase = None
         self._remap_selected = set()
+        self._remap_moves = []
+        self._scene_lock = sl.threading.RLock()
+        self._gen = 0
+        self.cleared_picks = 0
         self._remap_retained = None
         self._remap_scan_ips = []
         self._remap_prev_scene = None
@@ -174,6 +180,19 @@ class _Eng(object):
 
     def _build_slots(self):
         pass
+
+    def _kill(self):
+        pass
+
+    def _end_virtual_stage(self):
+        pass
+
+    def _clear_mic_light_picks(self):
+        self.cleared_picks += 1
+
+    def _set_scene_locked(self, name, **k):
+        self.scenes.append(name)
+        self.frames_sent += 1
 
     def _update_staged_color(self, r, g, b, **k):
         self.staged_color = (r, g, b)
@@ -493,6 +512,29 @@ check("the live rig's settings.json is byte-identical", _after == _SETTINGS_BEFO
       "%s" % _REAL_SETTINGS)
 
 print("\n=== summary ===")
+
+print("\n=== Quick move: tap a light, tap an open square ===")
+e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
+e.start_remap()
+check("moving onto a taken square is refused (never a swap)", not e.move_light(0, 1) and e.light_map == MAP6)
+check("moving an empty square is refused", not e.move_light(2, 5))
+check("a bulb moves to an open square", e.move_light(0, 2) and e.light_map == [None, "s1", "b0", "b3", "s4", None],
+      str(e.light_map))
+check("saved straight away", _WRITES["map"] == e.light_map)
+check("mic-light picks cleared like any remap", e.cleared_picks == 1)
+check("the scene was entered again once", e.scenes[-1] == e.current)
+e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
+e.start_remap()
+check("a strip moves", e.move_light(1, 5) and e.light_map[5] == "s1" and e.light_map[1] is None)
+check("...and keeps its direction on the new square", e._strip_dir.get(5) == -1 and 1 not in e._strip_dir,
+      str(e._strip_dir))
+check("...and the strip table follows", e._strip_indices == {4, 5}, str(e._strip_indices))
+check("Cancel's restore point follows the moves", e._mapping_old_map == e.light_map)
+check("Undo puts it back", e.undo_move_light() and e.light_map == MAP6 and e._strip_dir.get(1) == -1)
+check("...and there is nothing left to undo", not e.undo_move_light())
+e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
+check("outside Remap it does nothing", not e.move_light(0, 2) and e.light_map == MAP6)
+
 if FAILED:
     print("  FAIL — %d check(s): %s" % (len(FAILED), ", ".join(FAILED)))
     sys.exit(1)

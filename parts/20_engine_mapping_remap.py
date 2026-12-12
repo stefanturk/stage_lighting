@@ -20,6 +20,7 @@ class _EngineMappingRemapMixin:
         self._remap_active = True
         self._remap_phase = "pick"
         self._remap_selected = set()
+        self._remap_moves = []
         self._remap_scan_ips = list(self._mapping_ips)
         if not self._remap_scan_ips and not self._mapping_scanning:
             self.rescan_mapping()   # entered without a scan in hand; still touches no lights
@@ -110,6 +111,57 @@ class _EngineMappingRemapMixin:
                 self._light_mapping_bulb(self._mapping_current)
         threading.Thread(target=_start_assign, daemon=True).start()
 
+    def move_light(self, src, dst, record=True):
+        """Remap's quick path (2026-12-11): move the light on stage square `src` to the EMPTY square `dst`,
+        right now, with no identify chase. Pick phase only. A taken square is refused (nothing is ever
+        swapped by accident). Everything a normal Map re-derives is re-derived here the same way
+        (driver, strip table, slots, strip directions, saved ids), the mic-light picks are cleared as
+        after any remap, and the current scene is entered again once. Returns True when it moved."""
+        if not self._remap_active or self._remap_phase != "pick":
+            return False
+        n = len(self.light_map)
+        if not (0 <= src < n and 0 <= dst < n) or src == dst:
+            return False
+        if not self.light_map[src] or self.light_map[dst]:
+            return False
+        with self._scene_lock:
+            self._kill()
+            self._gen += 1
+            try:
+                new_map = list(self.light_map)
+                new_map[dst], new_map[src] = new_map[src], None
+                self.light_map = new_map
+                self.real = GoveeDriver(new_map)
+                self.virtual.resize(n)
+                self.offline_indices = {(dst if i == src else i) for i in self.offline_indices}
+                self._strip_dir = {(dst if k == src else k): v for k, v in self._strip_dir.items()}
+                self._resolve_seg_counts()
+                self._build_slots()
+                prev_ids = load_settings().get("device_id_map", {}) or {}
+                ids = {(str(dst) if k == str(src) else k): v for k, v in prev_ids.items()}
+                save_settings(new_map)
+                self._clear_mic_light_picks()
+                save_settings_keys(strip_dir={str(k): v for k, v in self._strip_dir.items()},
+                                   device_id_map=ids)
+                self._mapping_old_map = list(new_map)
+                self._remap_selected = set()
+                if record:
+                    self._remap_moves.append((src, dst))
+            finally:
+                if self.current:
+                    self._set_scene_locked(self.current, instant=True, reason="remap-move")
+        return True
+
+    def undo_move_light(self):
+        """Put the last quick move back (the light goes back to the square it came from)."""
+        if not self._remap_moves:
+            return False
+        src, dst = self._remap_moves[-1]
+        if self.move_light(dst, src, record=False):
+            self._remap_moves.pop()
+            return True
+        return False
+
     def cancel_remap(self):
         """Leave Remap from the PICK phase. Nothing was touched, so there is nothing to restore."""
         if not self._remap_active or self._remap_phase != "pick":
@@ -171,6 +223,7 @@ class _EngineMappingRemapMixin:
         self._remap_retained = None
         self._remap_prev_scene = None
         self._remap_prev_color = None
+        self._remap_moves = []
 
     def _new_mapping_scan(self):
         """Start a fresh scan generation. Returns its gen for the scan thread to check."""

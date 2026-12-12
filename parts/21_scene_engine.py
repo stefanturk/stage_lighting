@@ -1479,6 +1479,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         self._remap_active = False
         self._remap_phase = None        # "pick" | "place"
         self._remap_selected = set()    # stage indices pulled off the map, during "pick"
+        self._remap_moves = []          # quick moves made this Remap, (from, to), for Undo
         self._remap_retained = None     # light_map w/ pulled slots None — read by _finish_mapping
         self._remap_scan_ips = []       # the full scan, kept while _mapping_ips holds the queue
         self._remap_prev_scene = None   # what the show was doing, so Cancel can put it back
