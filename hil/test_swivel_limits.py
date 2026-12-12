@@ -148,6 +148,39 @@ check("clear_removes_limit", hm._limits_of(A) == (-60.0, HM.MAX_PAN_DEG), hm._li
 hm.clear_spot("limit_r", A)
 check("...both cleared: no limit", hm._limits_of(A) is None)
 
+print("Front / back limits (the lean, 2026-12-11)")
+hm = HM.__new__(HM)
+hm.spots = {"limit_f": {"70": [0, 50]}, "limit_b": {"70": [0, -20]}}
+check("tilt_limits_of both", hm._tilt_limits_of(70) == (-20.0, 50.0), hm._tilt_limits_of(70))
+hm.spots = {"limit_f": {"70": [0, 50]}}
+check("tilt_limits_of front only", hm._tilt_limits_of(70) == (-HM.MAX_LEAN_DEG, 50.0), hm._tilt_limits_of(70))
+hm.spots = {"limit_b": {"70": [0, -20]}}
+check("tilt_limits_of back only", hm._tilt_limits_of(70) == (-20.0, HM.MAX_LEAN_DEG), hm._tilt_limits_of(70))
+hm.spots = {}
+check("tilt_limits_of none", hm._tilt_limits_of(70) is None)
+check("front/back are Pointing targets", {"limit_f", "limit_b"} <= set(HM.SPOTS))
+TL = {"limit_f": {str(A): [0.0, 40.0]}, "limit_b": {str(A): [0.0, -15.0]}}
+for scene in ("mirror", "rainbow", "radar"):
+    base, _ = run(scene)
+    other, _ = run(scene, {"limit_f": {str(B): [0.0, 40.0]}, "limit_b": {str(B): [0.0, -15.0]}})
+    check("unlimited_head_unchanged tilt (%s)" % scene, base[A] == other[A])
+    lim, _ = run(scene, TL)
+    ts = [p[1] for p in lim[A][400:] if p]
+    check("lean stays inside front/back (%s)" % scene, all(-15.0 - 1e-6 <= t <= 40.0 + 1e-6 for t in ts),
+          (round(min(ts), 1), round(max(ts), 1)))
+    free = [p[1] for p in base[A][400:] if p]
+    check("...and the unlimited lean was wider (%s)" % scene, max(free) > 40.5 or min(free) < -15.5,
+          (round(min(free), 1), round(max(free), 1)))
+both, _ = run("mirror", dict(LIM, **TL))
+check("left/right and front/back together",
+      all(-60.0 - 1e-6 <= p[0] <= 100.0 + 1e-6 and -15.0 - 1e-6 <= p[1] <= 40.0 + 1e-6 for p in both[A][400:] if p))
+hm = HM(ENG)
+hm.spots = {k: dict(v) for k, v in TL.items()}
+hm.clear_spot("limit_f", A)
+check("clear_removes_front", hm._tilt_limits_of(A) == (-15.0, HM.MAX_LEAN_DEG))
+hm.clear_spot("limit_b", A)
+check("...both cleared: no limit", hm._tilt_limits_of(A) is None)
+
 print("The page (ui/index.html)")
 import re                                                          # noqa: E402
 with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

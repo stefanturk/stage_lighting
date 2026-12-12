@@ -10301,11 +10301,14 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
                     ['mic1', 'Mic 1'], ['mic2', 'Mic 2'],
                     ['mic3', 'Mic 3'], ['mic4', 'Mic 4'],
                     // last, so on the iPad the two wrap onto a line of their own
-                    ['limit_l', 'Left limit'], ['limit_r', 'Right limit']];
+                    ['limit_l', 'Left limit'], ['limit_r', 'Right limit'],
+                    ['limit_f', 'Front limit'], ['limit_b', 'Back limit']];
   // Left limit / Right limit (2026-11-24): how far a swivel may turn each way in the scenes
   // (a wall beside it). Only the turn counts; the lean just shows where the beam lands. A
   // swivel with no saved limit there has none -- its scenes turn freely that way.
-  const PT_LIMIT_SPOTS = ['limit_l', 'limit_r'];
+  // Front limit / Back limit (2026-12-11): the same for the lean. Only the lean counts there; a scene's tilt is squeezed
+  // between them. Front = how far it may lean forward, Back = how far back.
+  const PT_LIMIT_SPOTS = ['limit_l', 'limit_r', 'limit_f', 'limit_b'];
   const _ptSaved = (spot, head) => ((headPoint && headPoint.saved && headPoint.saved[spot]) || [])
     .includes(String(head));
   // What Undo goes back to: the angle before, or null = "never set" for a limit (no limit).
@@ -10469,7 +10472,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       const b = document.createElement('button');
       row.appendChild(b);
       b.textContent = 'No limit';
-      b.title = 'This swivel turns freely this way in the scenes (no wall beside it)';
+      b.title = 'This swivel moves freely this way in the scenes (nothing in the way)';
       b.disabled = !_ptSaved(spot, h);
       b.onclick = () => {
         _ptUndoPush({ spot, head: h, prev: _ptAngle(spot, h) });
@@ -10477,9 +10480,11 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
         _renderPointing();
       };
       box.appendChild(row);
+      const _lim = { limit_l: ['turning further left', 'turns'], limit_r: ['turning further right', 'turns'],
+                     limit_f: ['leaning further forward', 'leans'], limit_b: ['leaning further back', 'leans'] }[spot];
       note(_ptSaved(spot, h)
-        ? `Scenes keep Swivel ${_swivelNum(h)} from turning further ${spot === 'limit_l' ? 'left' : 'right'} than this.`
-        : `No limit: Swivel ${_swivelNum(h)} turns freely this way. Move it to set one.`);
+        ? `Scenes keep Swivel ${_swivelNum(h)} from ${_lim[0]} than this.`
+        : `No limit: Swivel ${_swivelNum(h)} ${_lim[1]} freely this way. Move it to set one.`);
     } else if (_ptSpot === 'disco' && _ptHead != null) {
       const h = _ptHead;
       const c = document.createElement('input');
@@ -10651,9 +10656,10 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   // Replaces the drag pads, which acted like a joystick on a Mac. A tap moves the smallest step;
   // holding (after 300 ms) repeats at a medium pace, 25 a second. The keyboard arrows do the same.
   const PT_TAP = 1, PT_HOLD_PER_TICK = 1.25, PT_HOLD_MS = 50, PT_HOLD_AFTER_MS = 300;
-  // Which arrows the picked target uses: a limit only turns left and right, a laser only goes up
+  // Which arrows the picked target uses: a left/right limit only turns, a front/back limit only leans, a laser only goes up
   // and down, any other swivel spot has all four.
-  const _ptDirs = () => _ptMode === 'lasers' ? 'ud' : PT_LIMIT_SPOTS.includes(_ptSpot) ? 'lr' : 'lrud';
+  const _ptDirs = () => _ptMode === 'lasers' ? 'ud'
+    : (_ptSpot === 'limit_f' || _ptSpot === 'limit_b') ? 'ud' : PT_LIMIT_SPOTS.includes(_ptSpot) ? 'lr' : 'lrud';
   let _prUndoReady = false;       // Undo should take back the last Reset / Load, not a nudge
   function _ptPress() {           // the start of one press (tap, hold or key): one Undo entry
     _prUndoReady = false;
