@@ -172,7 +172,7 @@ def main():
     # matters and it is a single branch, so it is pinned at the source rather than by building
     # a second full harness for it. The mutation run covers that this assertion can fail.
     src = _src.stage_source()
-    marker = "if self._mapping_active or self._remap_active:\n                pass\n            elif (("
+    marker = "if self._mapping_active or self._remap_active:\n                pass\n            elif (self.silence_fallback_enabled"   # the chain opens with this since 2026-11-19 (wait-for-quiet)
     check("the dim enter/exit chain is skipped wholesale while mapping", marker in src,
           "guard must precede the silence_fallback_enabled chain as an if/elif, so the "
           "exit and restore branches are skipped too — not just the enter")

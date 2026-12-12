@@ -311,6 +311,9 @@ class _DimEng(blc._LoopEng):
         self.scene_requests.append((name, reason))
         self.current = name
 
+    def _auto_window_beats(self):           # Auto Scene's window length; a collaborator of _exit_pulse_fallback (Whole song, 2026-12-11)
+        return 64
+
     def _auto_pick_color(self):
         pass
 

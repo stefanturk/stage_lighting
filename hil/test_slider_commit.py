@@ -57,9 +57,18 @@ def main():
         ident = (re.search(r'id="([^"]+)"', tag) or [None, "?"])[1]
         check("#%s does not rely on onchange" % ident, "onchange" not in tag,
               " ".join(tag.split())[:90])
-    check("...and no change listener is attached to one in script either",
-          "addEventListener('change'" not in code
-          and 'addEventListener("change"' not in code)
+    # Admin Undo (2026-12-06) listens for `change` on sliders, but only to RECORD the old value when a drag ends; the
+    # value is still committed from `input`. So the rule is: a change listener may exist only for undo bookkeeping (the
+    # shared watchForUndo / watchWindowForUndo helpers and the all-scenes drift knob's undo), the Devices window's
+    # My-lights tick, and the screen-orientation lock -- never a commit path.
+    allowed = ("watchForUndo", "watchWindowForUndo", "driftAllSlider", "screen.orientation", "applyMyLights")
+    stray = []
+    for m in re.finditer(r"addEventListener\((['\"])change\1", code):
+        ctx = code[max(0, m.start() - 700):m.end() + 400]
+        if not any(a in ctx for a in allowed):
+            stray.append(code[max(0, m.start() - 60):m.end() + 40].replace("\n", " "))
+    check("...and no change listener is attached to a slider in script either (undo bookkeeping aside)",
+          not stray, str(stray[:2]))
 
     print("the two threshold sliders commit from input, debounced")
     for ident, handler in (("mic-thresh-slider", "onMicThreshInput"),
