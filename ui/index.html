@@ -2172,11 +2172,11 @@
     /* The tuning meter. Deliberately tall and full width: the whole interaction is "make a
        noise, watch the bar, drag the line to just under where it peaks", and that is unreadable
        on the 4px bars in the grid above. */
-    .mic-tune { position: relative; height: 22px; border-radius: 2px; background: #1a1a1a;
+    .mic-tune { position: relative; height: 14px; border-radius: 2px; background: #1a1a1a;
                 border: 1px solid #2a2a2a; overflow: hidden; margin-bottom: 4px; }
     .mic-tune i { display: block; height: 100%; width: 0%; background: #2bb3a0; transition: width 80ms linear; }
     .mic-tune i.over { background: #44e07a; }
-    .mic-tune u { position: absolute; top: -2px; bottom: -2px; width: 1px; background: #e0444a; text-decoration: none; }
+    .mic-tune u { position: absolute; top: -1px; bottom: -1px; width: 1px; background: #e0444a; text-decoration: none; }
     .mic-tune-nums { display: flex; justify-content: space-between; font-size: 10px; color: #777;
                      font-variant-numeric: tabular-nums; margin-bottom: 10px; }
     .mic-tune-nums b { color: #e0a944; font-weight: 600; }
@@ -2239,7 +2239,7 @@
        dB scale shows the louder of Kick and Snare (green bar = level now, grey = held peak, which
        falls after 3 s), the dB ruler sits under it, and the red handle IS the threshold: it
        sits where the bar would reach at that level, so the bar going past it means "not silent". */
-    .sil-meter { position: relative; height: 26px; }
+    .sil-meter { position: relative; height: 14px; }  /* Admin's meter height */
     .sil-track { position: absolute; inset: 0; background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 2px; overflow: hidden; }  /* same look as .level-meter (2026-12-08) */
     .sil-track i, .sil-track u { position: absolute; left: 0; top: 0; bottom: 0; width: 0%;
                                  text-decoration: none; }
@@ -2250,15 +2250,16 @@
     /* Segments: thin dark gaps every 2% of the scale laid over the bars. */
     .sil-seg { display: none; position: absolute; inset: 0; pointer-events: none;
                background: repeating-linear-gradient(90deg, transparent 0, transparent calc(2% - 2px), #1a1a1a calc(2% - 2px), #1a1a1a 2%); }
-    .sil-ruler { margin-top: 2px; flex: none; }
-    .silence-row input[type=range] { position: absolute; inset: 0; width: 100%; height: 26px; margin: 0;
+    .sil-ruler { flex: none; }
+    .silence-row input[type=range] { position: absolute; inset: 0; width: 100%; height: 14px; margin: 0;
                                      -webkit-appearance: none; appearance: none; background: transparent; outline: none; }
-    .silence-row input[type=range]::-webkit-slider-runnable-track { background: transparent; height: 26px; }
-    .silence-row input[type=range]::-moz-range-track { background: transparent; height: 26px; }
-    .silence-row input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 3px; height: 34px; margin-top: -4px;
-                                     border-radius: 1px; background: #e0444a; border: none; cursor: pointer; }
-    .silence-row input[type=range]::-moz-range-thumb { width: 3px; height: 34px; border-radius: 1px;
-                                     background: #e0444a; border: none; cursor: pointer; }
+    .silence-row input[type=range]::-webkit-slider-runnable-track { background: transparent; height: 14px; }
+    .silence-row input[type=range]::-moz-range-track { background: transparent; height: 14px; }
+    .silence-row input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 16px; margin-top: -1px;
+                                     border-radius: 0; border: none; cursor: pointer;
+                                     background: linear-gradient(90deg, transparent 10px, #e0444a 10px, #e0444a 11px, transparent 11px); }
+    .silence-row input[type=range]::-moz-range-thumb { width: 22px; height: 16px; border-radius: 0; border: none; cursor: pointer;
+                                     background: linear-gradient(90deg, transparent 10px, #e0444a 10px, #e0444a 11px, transparent 11px); }
     .silence-hint { font-size: 10px; color: #666; margin: 6px 0 0; line-height: 1.45; }
     /* Disabled position dot in mapping assign step (cross out with ✕) */
     .mapping-dot.disabled-pos {
@@ -3308,6 +3309,7 @@
           <span class="silence-now" id="silence-now">now 0</span>
           <b id="silence-thresh">5000</b>
         </div>
+        <div class="level-meter-ruler sil-ruler" id="sil-ruler" title="dB below clipping. 0 would be the loudest the input can carry."></div>
         <div class="sil-meter">
           <div class="sil-track">
             <i id="sil-peak"></i><u id="sil-live"></u>
@@ -3316,7 +3318,6 @@
           <input type="range" id="silence-slider" min="0" max="1000" step="1" value="0"
                  oninput="onSoundFloorInput()">
         </div>
-        <div class="level-meter-ruler sil-ruler" id="sil-ruler" title="dB below clipping. 0 would be the loudest the input can carry."></div>
         <p class="silence-hint">Play at show volume, then drag the line to just under the kick and
           snare bars. Below it the rig calls the room silent and Auto Dim parks the stage.</p>
       </div>
@@ -3334,8 +3335,8 @@
         <p class="mic-detail-hint">Make the noise you want this light to react to and watch the bar. Drag the line to just under where the bar peaks.</p>
         <div class="mic-detail-cols">
           <div class="mic-detail-tune">
+            <div class="level-meter-ruler" id="mic-tune-ruler" style="flex:none;margin-bottom:0" title="dB below clipping. 0 would be the loudest the input can carry."></div>
             <div class="mic-tune"><i id="mic-tune-fill"></i><u id="mic-tune-tick"></u></div>
-            <div class="level-meter-ruler" id="mic-tune-ruler" style="flex:none;margin-bottom:4px" title="dB below clipping. 0 would be the loudest the input can carry."></div>
             <div class="mic-tune-nums"><span id="mic-tune-now">now 0</span><b id="mic-tune-thresh">threshold 50</b></div>
             <input type="range" class="mic-thresh-slider" id="mic-thresh-slider" min="0" max="1000" step="1" value="0"
                    oninput="onMicThreshInput()">
