@@ -1556,9 +1556,11 @@
     /* Mic Light side by side: channels left (5 across, 6 down), the picked channel right, with
        its slider ABOVE its light picker rather than beside it -- the picker needs the width, a
        slider does not. Stacked again below 900px (an upright iPad), which has height to spare. */
-    .mic-split { display: grid; grid-template-columns: minmax(300px, 380px) 1fr; gap: 24px;
+    .mic-split { display: grid; grid-template-columns: minmax(300px, 540px) 1fr; gap: 24px;
                  align-items: start; }
-    .mic-split .inputs-grid { grid-template-columns: repeat(5, 1fr); }
+    /* As many columns as fit (>= 72px each): 5 on a narrow column, 7 when the left column has its full 540px, so
+       the 32 channels take 5 rows instead of 7 and the panel stops scrolling on a Mac window (2026-12-12). */
+    .mic-split .inputs-grid { grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); }
     /* Panels shouldn't scroll on a landscape iPad (2026-12-06): the kick/snare line is a small
        note, not a heading, and the gaps around the grid are tighter. */
     /* Tighter (2026-12-07): the panel was 16-21px taller than a 1100x700 or iPad-landscape screen and scrolled for nothing. */
@@ -1580,6 +1582,9 @@
     .mic-split .mic-dot.strip { flex-basis: 58px; aspect-ratio: 58 / 44; }
     @media (max-width: 900px) {
       .mic-split { grid-template-columns: 1fr; }
+      /* Stacked, the grid has the whole width, so spend it: as many columns as fit (>= 76px each) instead of a
+         fixed 5, which made 6 tall rows and a scroll on a Mac window (2026-12-12). */
+      .mic-split .inputs-grid { grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); }
       .mic-split .mic-detail { border-left: none; padding-left: 0;
                                border-top: 1px solid #242424; margin-top: 12px; padding-top: 12px; }
     }
