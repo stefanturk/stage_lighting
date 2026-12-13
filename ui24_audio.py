@@ -329,6 +329,10 @@ LEVEL_HOLD_S = 0.4   # how long an input meter holds its peak before bleeding ba
 
 DEFAULT_INPUT_GAIN_DB = 40.0   # 15 -> 30 (2026-11-02) -> 40 (2026-11-03): both inputs raised together
                                # (user's call). At 30 a quiet song read mean ~1150 here.
+                               # NOTE (2026-12-12): the MIXER side never actually ran above +20 dB. Ui24Source clamps
+                               # input_gain_db to +-20 (since 2026-09-21), so 30 and 40 both land on +20 (x10). The
+                               # user wants the mixer left exactly as it has been running, so the clamp stays and +20
+                               # IS the mixer's real gain. The aux dongle is not clamped (it has its own ALSA gain).
 # Applied to the desk's samples once, before anything looks at them. The mixer feed has always
 # run at unity while the aux dongle runs through an ALSA capture control, so the two sources
 # arrive at the SAME fixed gate (AUDIO_LEVEL_GATE) and the SAME mic thresholds at levels that
