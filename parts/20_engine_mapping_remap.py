@@ -1189,7 +1189,7 @@ class _EngineMappingRemapMixin:
                 ip = "10.99.0.%d" % (len(new_map) + 1)
                 # H618F = 15 segments, H14A1 = 1, both already in SKU_SEGMENTS. Anything else
                 # gets a synthetic SKU registered in the learned-segments cache instead.
-                if seg == 15:
+                if seg == 15 and SKU_SEGMENTS.get("H618F") == 15:   # H618F is 45 on this rig now: only reuse it if it still says 15
                     sku = "H618F"
                 elif seg == 1:
                     sku = "H14A1"
@@ -1294,8 +1294,8 @@ class _EngineMappingRemapMixin:
                 raise ValueError("air test needs a mapped rig")
             skus = []
             for n_seg in sizes:
-                if n_seg == 15:
-                    skus.append("H618F")   # the rig's real 15-segment strip, in SKU_SEGMENTS
+                if n_seg == 15 and SKU_SEGMENTS.get("H618F") == 15:   # H618F is 45 on this rig now: only reuse it if it still says 15
+                    skus.append("H618F")
                 else:
                     skus.append("SIM%d" % n_seg)
                     SKU_SEGMENTS[skus[-1]] = n_seg
@@ -1575,7 +1575,7 @@ class _EngineMappingRemapMixin:
                 dmx = dmx_configure({"backend": "null", "count": 0, "heads": {"count": heads}})
             head_starts = list(dmx.head_starts)[:heads] if heads else []
             heads = len(head_starts)
-            if segments == 15:
+            if segments == 15 and SKU_SEGMENTS.get("H618F") == 15:
                 strip_sku = "H618F"
             else:
                 strip_sku = "SIM%d" % segments
