@@ -30,6 +30,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _hermetic  # noqa: E402
 _PROG = _hermetic.hermetic_copy()      # never this machine's own settings.json
+import shutil  # noqa: E402
+shutil.copy2(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "secrets.local.json"),
+             os.path.dirname(_PROG))   # the controls are auth-gated; the throwaway copy needs the same token the test sends
 
 sys.path.insert(0, ROOT)
 PORT = 9113
