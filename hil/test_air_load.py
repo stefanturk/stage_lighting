@@ -30,15 +30,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _hermetic  # noqa: E402
 _PROG = _hermetic.hermetic_copy()      # never this machine's own settings.json
-import shutil  # noqa: E402
-shutil.copy2(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "secrets.local.json"),
-             os.path.dirname(_PROG))   # the controls are auth-gated; the throwaway copy needs the same token the test sends
+# The controls are auth-gated and the throwaway copy has no secrets file: give it a token-only one (never the real file, which
+# also holds the router password). The temp dir is removed at exit; the token is a throwaway made here, not the real one.
+_TOKEN_ONLY = "air-load-test-token"
+with open(os.path.join(os.path.dirname(_PROG), "secrets.local.json"), "w") as _f:
+    json.dump({"deploy_auth_token": _TOKEN_ONLY}, _f)
 
 sys.path.insert(0, ROOT)
 PORT = 9113
 SPEC = "1x45,2x42,1x12,8x1"      # the live rig's shape
 FAILED = []
-TOKEN = json.load(open(os.path.join(ROOT, "secrets.local.json")))["deploy_auth_token"]
+TOKEN = _TOKEN_ONLY
 
 
 def check(label, ok, detail=""):
@@ -172,7 +174,7 @@ def part_server(workers):
         fakes = [d for d in s1["rig_map"]["devices"] if d["idx"] >= n_real]
         check("20 fake strips are on the map after the real ones",
               len(fakes) == 20 and all(d["kind"] == "strip" and d["segments"] == 15
-                                       for d in fakes), "%d fakes" % len(fakes))
+                                       for d in fakes), "%d fakes %s" % (len(fakes), fakes[:1]))
         real_cells = {(d[1], d[2]) for d in before}
         check("...none of them on a real device's cell",
               not any((d["col"], d["row"]) in real_cells for d in fakes),
@@ -212,7 +214,7 @@ def part_server(workers):
         s2 = _req("/state")
         fakes = [d for d in s2["rig_map"]["devices"] if d["idx"] >= n_real]
         check("re-sizing keeps the test running with the new count",
-              st.get("running") and len(fakes) == 3, "%d fakes" % len(fakes))
+              st.get("running") and len(fakes) == 3, "%d fakes %s" % (len(fakes), fakes[:1]))
         check("...and the real devices still have their cells",
               _real_devices(s2, n_real) == before)
         check("...with one 'now N fake strips' line, not an end and a start",
@@ -271,7 +273,7 @@ def part_mixed(c, n_real, before, grid0):
                    key=lambda d: d["idx"])
     check("...each fake has its own segment count on the rig map",
           [d["segments"] for d in fakes] == MIXED_SIZES,
-          [d["segments"] for d in fakes][:8])
+          [d["segments"] for d in fakes])
     check("...the real devices keep their exact cells and shapes",
           _real_devices(s, n_real) == before)
     check("...and the stage grid is the same size", s["rig_map"]["grid"] == grid0)
@@ -333,8 +335,9 @@ def part_ui(n_real):
                   nseg[:6])
             bs = pg.locator("#light-%d" % small).bounding_box()
             bb = pg.locator("#light-%d" % big).bounding_box()
-            check("%s: a 52 is drawn longer than a 4" % tag, bb["width"] > 2.5 * bs["width"],
-                  "%.0f vs %.0f px" % (bb["width"], bs["width"]))
+            # The map can be laid sideways (a strip stands up), so compare the LONG side, not the width.
+            lb, ls = max(bb["width"], bb["height"]), max(bs["width"], bs["height"])
+            check("%s: a 52 is drawn longer than a 4" % tag, lb > 2.5 * ls, "%.0f vs %.0f px" % (lb, ls))
             pg.wait_for_timeout(500)
             lit = pg.evaluate("""() => [...document.querySelectorAll('.air-seg')]
                                    .filter(e => e.style.background).length""")
