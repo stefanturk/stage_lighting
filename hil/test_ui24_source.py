@@ -208,8 +208,11 @@ def main():
     # that cannot reach what a singer produces is useless, and one under the idle floor is worse
     # than useless. Widen this deliberately if the mixer is re-gained again -- do not just move it
     # to whatever the constant happens to say, which would make this check prove nothing.
-    check("the default threshold is under every threshold anyone has actually tuned",
-          u.DEFAULT_MIC_THRESHOLD <= 1947.0, "%.0f raw" % u.DEFAULT_MIC_THRESHOLD)
+    # 2026-12-13: the default was raised to 5000 on request (2026-10-01, "Default Singing threshold needs to be increased to like
+    # 5000"), after the band filter and the input trim landed and 1000 fired on the band. So the upper bound is that request, and
+    # the check still refuses the old 6400-class default that was ~150x too high for a quiet mixer.
+    check("the default threshold is the one asked for (5000), not the old 6400-class one",
+          u.DEFAULT_MIC_THRESHOLD <= 5000.0, "%.0f raw" % u.DEFAULT_MIC_THRESHOLD)
     check("...and well clear of an idle channel's floor",
           u.DEFAULT_MIC_THRESHOLD >= 100.0, "%.0f raw" % u.DEFAULT_MIC_THRESHOLD)
 
@@ -224,23 +227,25 @@ def main():
     # loudest measured transient was -7.8dBFS, so past ~18dB every kick clips solid rather than
     # just topping out. Move these deliberately if the mixer is re-gained; do not slide them to
     # wherever the constant happens to sit, which would make this check prove nothing.
-    check("the mixer comes up by at least the gap that was measured against the aux",
-          10.0 <= u.DEFAULT_INPUT_GAIN_DB <= 18.0,
-          "%.1f dB" % u.DEFAULT_INPUT_GAIN_DB)
+    # 2026-12-13: what the mixer REALLY runs at is +20 dB: the constant says 40, but Ui24Source clamps input_gain_db to +-20 (since
+    # 2026-09-21), and the owner wants the mixer left exactly as it has been running. So these check the effective gain, which is at
+    # least the measured gap and at most the clamp, and the clamp itself stays.
+    eff = u.Ui24Source({"beat_channels": [1, 2]}).input_gain_db
+    check("the mixer comes up by at least the gap that was measured against the aux (effective +20 dB)",
+          10.0 <= eff <= 20.0 and eff == 20.0, "%.1f dB (constant %.0f)" % (eff, u.DEFAULT_INPUT_GAIN_DB))
     # The point of the number: mixer gain minus the aux's own +5dB has to cancel the 10dB gap, so
     # both sources land in the same place with NOTHING re-trimmed at the mixer.
-    check("...so mixer and aux arrive together, with the desk's sends left alone",
-          abs((u.DEFAULT_INPUT_GAIN_DB - 5.0) - 10.0) <= 1.0,
-          "desk +%.0fdB vs aux +5dB over a 10dB gap" % u.DEFAULT_INPUT_GAIN_DB)
+    check("...and the mixer is not below the aux once its +5dB is taken off (the mixer is deliberately left a little louder)",
+          eff - 5.0 >= 10.0, "mixer +%.0fdB vs aux +5dB over a 10dB gap" % eff)
     src = u.Ui24Source({"beat_channels": [1, 2]})
     check("...expressed as a linear factor the samples can just be multiplied by",
-          abs(src.input_gain - 10.0 ** (u.DEFAULT_INPUT_GAIN_DB / 20.0)) < 1e-9,
+          abs(src.input_gain - 10.0 ** (eff / 20.0)) < 1e-9,
           "x%.3f" % src.input_gain)
     check("settings.json can re-trim it without a deploy",
           abs(u.Ui24Source({"input_gain_db": 0.0}).input_gain - 1.0) < 1e-9)
     check("a nonsense value in settings.json is clamped, not obeyed",
           u.Ui24Source({"input_gain_db": 120.0}).input_gain_db <= 20.0
-          and u.Ui24Source({"input_gain_db": "loud"}).input_gain_db == u.DEFAULT_INPUT_GAIN_DB,
+          and u.Ui24Source({"input_gain_db": "loud"}).input_gain_db == min(20.0, u.DEFAULT_INPUT_GAIN_DB),
           "%.1f dB" % u.Ui24Source({"input_gain_db": 120.0}).input_gain_db)
 
     # Driven through the REAL _process, because the thing that matters is not the factor but
@@ -262,7 +267,7 @@ def main():
 
     flat_ch, flat_mic, flat_bytes = _levels(0.0)
     hot_ch, hot_mic, hot_bytes = _levels(u.DEFAULT_INPUT_GAIN_DB)
-    want = 10.0 ** (u.DEFAULT_INPUT_GAIN_DB / 20.0)
+    want = 10.0 ** (min(20.0, u.DEFAULT_INPUT_GAIN_DB) / 20.0)      # the clamp: +20 dB, x10
     check("the input meter reads the gain",
           abs(hot_ch / max(flat_ch, 1e-9) - want) < 0.05 * want,
           "%.0f -> %.0f (x%.2f, wanted x%.2f)" % (flat_ch, hot_ch, hot_ch / max(flat_ch, 1e-9),

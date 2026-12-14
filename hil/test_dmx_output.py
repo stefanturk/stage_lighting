@@ -368,10 +368,10 @@ def main():
         eng.set_scene("discoball", instant=True, reason="test")
         time.sleep(4.0)
         # Since 2026-12-05 the scene cycles colour: every head shows the SAME bright colour (RGB,
-        # the white LED off); the DISCO switch over another scene stays white (above).
+        # the white LED kept ON since 2026-12-08); the DISCO switch over another scene stays white (above).
         cols = [bytes(dmx.buf[s + 4:s + 7]) for s in two]
         check("Disco Ball SCENE: every head, ticked or not, is on the ball in one bright colour",
-              len(set(cols)) == 1 and max(cols[0]) == 255 and all(dmx.buf[s + 7] == 0 for s in two),
+              len(set(cols)) == 1 and max(cols[0]) == 255 and all(dmx.buf[s + 7] == 255 for s in two),   # white LED stays ON (2026-12-08)
               [chans(dmx, "dmx:%d" % s) for s in two])
         check("...and it is a Hold scene", "discoball" in sl.SceneEngine.HOLD_SCENES
               and "discoball" in sl.SceneEngine.SCENE_NAMES)

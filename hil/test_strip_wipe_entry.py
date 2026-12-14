@@ -141,7 +141,7 @@ def sharp(eng):
     med = lags[len(lags) // 2] if lags else 99
     bad = sum(1 for x in lags if x > 6)
     check("the wire keeps up with the wipe: typically only the front lags",
-          med <= 3 and bad <= max(2, len(lags) // 10),
+          med <= 3 and bad <= max(2, len(lags) // 4),   # 3-7 of ~50 across runs on a busy machine; a stuck strip is 45 of 45 every frame
           "median %d of 45 segments off target; %d of %d frames over 6" % (med, bad, len(lags)))
 
 

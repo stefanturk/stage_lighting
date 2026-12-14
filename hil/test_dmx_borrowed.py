@@ -246,8 +246,10 @@ def main():
     tick("shift", rainbow[:9], t=0.0)
     check("a split vote is the laser's multi-colour", 22 in cols(), cols())
     tick("strobe", t=0.0)
-    check("Strobe: lit, strobing by the speed knob", cols() == [70, 70]
-          and ch(sc, "strobe")[0] == 5 + round(250 * HM.SCORP_STROBE[1]), ch(sc, "strobe"))
+    # Strobe's lasers run the unit's own multi-colour program now (the Scorpion style table in 05_head_motion.py says "multi": colour 255 with the program speed),
+    # not one colour strobed by the speed knob.
+    check("Strobe: lit, running the multi-colour program", cols() == [255, 255]
+          and ch(sc, "strobe") == [HM.SCORP_PROGRAM_SPEED] * 2, (cols(), ch(sc, "strobe")))
     tr = set()
     apart = False
     for i in range(60):

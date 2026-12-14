@@ -119,8 +119,8 @@ def _order_ok(eng, switched, key, label):
 def gate_scenes():
     for scene, label, rows in (("ocean", "Ocean centre-out", None),
                                ("ocean", "Ocean centre-out, multi-row", 4),
-                               ("mirror", "Mirror sides-in", None),
-                               ("subdivide", "Subdivide sides-in", None)):
+                               ("mirror", "Mirror centre-out", None),
+                               ("subdivide", "Subdivide centre-out", None)):
         print(label)
         eng = _engine(rows=rows)
         _t, sw, _w = _run(eng, scene, 6.0, complements=False)
@@ -136,7 +136,7 @@ def gate_scenes():
         if scene == "ocean":
             key = lambda s: math.hypot(eng._cell_slot(s)[0] - cx, eng._cell_slot(s)[1] - cy)
         else:
-            key = lambda s: -abs(eng._cell_slot(s)[0] - cx)
+            key = lambda s: abs(eng._cell_slot(s)[0] - cx)   # Mirror/Subdivide bloom centre-out since 2026-10-07 (was sides-in)
         _order_ok(eng, sw, key, scene)
 
 
