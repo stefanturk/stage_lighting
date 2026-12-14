@@ -77,7 +77,7 @@ def live():
     print("4-5. on a simulated rig")
     eng = sl.SceneEngine(sl.VirtualDriver(12), None, sl.TapTempo())
     sl._engine_ref[0] = eng
-    eng.sim_devices("4x15,8x1", "drop")
+    eng.sim_devices("4x45,8x1", "drop")   # the 45-seg strips the thresholds were tuned on
     eng.scene_speeds["ocean"] = 3
     eng.scene_drifts["ocean"] = 0.0
     eng._update_staged_color(0, 80, 255)

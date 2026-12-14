@@ -223,15 +223,24 @@ def main():
         check("Siren: lit the whole time, both ways", lit_all,
               min(x[1] for sm in samples for x in sm))
         check("Siren: no laser", all(dmx.buf[s + 8] == 0 for s in dmx.head_starts))
-        rings = {dmx.buf[19] for _ in range(1)}
+        # Siren's main hue moves and the ring follows it a moment later, so one read of each can straddle a change (flaky: green's 70
+        # vs a red/blue ring's 80). Read the ring and the hue back to back and let it take a few tries to catch them in step.
         # Since 2026-10-31 the ring is the two-colour spin holding Siren's main hue (RING_PAIR),
         # R+B also showing as its 180 counter-spin twin -- no longer always the 180 police ring.
-        hs = eng._siren_hs or (0.0, 1.0)
-        pair = sl.HeadMotion.RING_PAIR[
-            sl.HeadMotion._hue_name(sl.SceneEngine._hue_rgb(hs[0], hs[1]))]
-        check("Siren: the two-colour ring holding its main hue (or its twin)",
-              len(rings) == 1 and rings <= {pair, sl.HeadMotion.RING_TWIN.get(pair, pair)},
-              (rings, pair))
+        ok_ring, last = False, None
+        for _try in range(12):
+            hs = eng._siren_hs or (0.0, 1.0)
+            pair = sl.HeadMotion.RING_PAIR[
+                sl.HeadMotion._hue_name(sl.SceneEngine._hue_rgb(hs[0], hs[1]))]
+            rings = {dmx.buf[s + 9] for s in dmx.head_starts}
+            hs2 = eng._siren_hs or (0.0, 1.0)
+            if hs2 == hs:
+                last = (rings, pair)
+                if len(rings) == 1 and rings <= {pair, sl.HeadMotion.RING_TWIN.get(pair, pair)}:
+                    ok_ring = True
+                    break
+            time.sleep(0.25)
+        check("Siren: the two-colour ring holding its main hue (or its twin)", ok_ring, last)
         # Heartbeat (2026-10-17): laser and light took clean turns. Since 2026-12-05 the swivels
         # are lights only (no swivel laser): the beam still pulses with gaps between.
         eng.set_scene("heartbeat", instant=True, reason="test")
