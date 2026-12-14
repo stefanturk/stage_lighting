@@ -276,6 +276,15 @@ def make_watch(P, window, base: str, data: str, opener=urllib.request.urlopen, s
         current_url=lambda: window.get_current_url(), start_lost=start_lost)
 
 
+def in_background(watch):
+    """What webview.start() runs once the window is up. pywebview gives that function a normal (non-daemon) thread, and the
+    watcher loops until stopped: closing the window then left the app hanging in 'Not Responding' instead of quitting.
+    So the watcher gets a daemon thread of its own, and the function returns at once."""
+    def go():
+        threading.Thread(target=watch.run, daemon=True, name="pi-watch").start()
+    return go
+
+
 def make_run_here(local, window, watch, P, data: str):
     """The one button on the waiting page. `local` refuses (its guard) if a Pi is answering after all."""
     def run_here():
@@ -323,7 +332,8 @@ def main(argv: list) -> int:
                 run_here.__name__ = run_here.__qualname__ = "run_here"
                 if hasattr(window, "expose"):
                     window.expose(run_here)
-                webview.start(watch.run)
+                webview.start(in_background(watch))
+                watch.stop.set()
                 return 0
             on_pi = bool(where)
             if where:
@@ -338,7 +348,9 @@ def main(argv: list) -> int:
             if on_pi:
                 # A Pi is running the lights: keep this window tied to it. The watcher can only show a page; it is
                 # never given `local`, so it cannot start a second sender however long the Pi stays away.
-                webview.start(make_watch(P, window, where, data).run)
+                watch = make_watch(P, window, where, data)
+                webview.start(in_background(watch))
+                watch.stop.set()
                 return 0
         webview.start()
     finally:

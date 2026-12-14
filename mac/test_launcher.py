@@ -134,6 +134,18 @@ class T(unittest.TestCase):
             sys.modules.pop("webview", None)
         return made, saved, rc
 
+    def test_the_watcher_never_keeps_the_app_alive_after_its_window_closes(self):
+        # webview.start(fn) runs fn in a non-daemon thread; a forever-loop there made closing the window hang the app.
+        import threading
+        stop = threading.Event(); ran = threading.Event()
+        watch = types.SimpleNamespace(run=lambda: (ran.set(), stop.wait()))
+        before = set(threading.enumerate())
+        launcher.in_background(watch)()                      # returns at once
+        self.assertTrue(ran.wait(2))
+        new = [t for t in threading.enumerate() if t not in before]
+        self.assertTrue(new and all(t.daemon for t in new))
+        stop.set()
+
     def test_no_saved_pi_goes_straight_to_this_macs_lights(self):
         made, saved, rc = self._run_main()
         self.assertEqual(0, rc); self.assertEqual("http://127.0.0.1:9100/", made[0][0][1]); self.assertNotIn("html", made[0][1])
