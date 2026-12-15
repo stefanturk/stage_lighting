@@ -239,6 +239,7 @@ class AudioTempoDetector:
         # Simulator-only fake mixer; None on a real rig and on a sim that never asked for one.
         # See sim_desk_enable.
         self._sim_desk = None
+        self.sim_rig = False          # --sim: the simulated mixer is the only input (see _ui24_settings)
         self._sim_desk_thread = None
         self._sim_desk_stop = threading.Event()
 
@@ -605,9 +606,17 @@ class AudioTempoDetector:
         so a relaunched child can never come back with different config from the one it replaced.
         """
         try:
-            return load_settings().get("ui24", {}) or {}
+            cfg = load_settings().get("ui24", {}) or {}
         except Exception:
-            return {}
+            cfg = {}
+        # --sim has its own simulated mixer (sim_desk_enable). The real mixer feed must not open as well: on a Mac it opens
+        # whatever input the machine has (the built-in mic, ONE channel) and writes it into the same shared
+        # channel_levels / channel_count, so /state alternated between the simulated mixer's 30 channels and that 1. The Mic
+        # Light rows hide a slot whose channel is past channelLevels.length, so hil/test_level_meter_live.py failed
+        # about every other run (4 of 8 on commit 4e33f2a, before the Follow work). main() sets sim_rig before start().
+        if self.sim_rig:
+            cfg = dict(cfg, enabled=False)
+        return cfg
 
     def _aux_gain_db(self):
         """Aux dongle software trim for the capture child, read in the parent for the same

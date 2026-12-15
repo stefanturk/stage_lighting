@@ -257,6 +257,7 @@ def main():
     # AudioTempoDetector). It polls for its USB dongle in the background, so this is safe even if
     # the dongle isn't plugged in yet. The mode itself is persisted (never the BPM, which always
     # relocks live) so the rig comes back up the way it was left.
+    engine.audio_tempo.sim_rig = bool(args.sim)     # --sim: no real mixer feed beside the simulated one
     engine.audio_tempo.start()
     # The picked sound card plugged in late, or pulled out: switch over by itself (parts/21d_sound_cards.py, every 15 s).
     audio_card_watch_start(engine)
