@@ -106,7 +106,7 @@ _TM_AUDIO_EVENT_KINDS = {
 # browser happens to send during it — see set_highlight / _tapchase).
 _TM_QUIET_ROUTES = frozenset(("/highlight", "/tapchase/start", "/tapchase/stop",
                               "/remap/toggle", "/sim/mic",
-                              "/api/follow/position"))
+                              "/api/follow/position", "/follow/calibrate/cancel"))
 
 _TM_LOCK = threading.Lock()
 _TM_T0_MONO = time.monotonic()

@@ -881,6 +881,9 @@ class HeadMotion:
                 "preview": self.point_preview, "edit": self.point_edit, "disco": self.disco,
                 "disco_off": sorted(self.disco_off),
                 "upside_down": sorted(self.upside_down),
+                "follow": {"heads": {str(k): v for k, v in sorted(self.follow.targets.items())},
+                           "calibrated": {k: sorted(v) for k, v in self.follow.curves.items()},
+                           "angle": self.follow.angle},
                 "head_nums": self._head_nums(dmx),
                 "scorp": self.scorp_state(dmx)}
 
@@ -922,7 +925,11 @@ class HeadMotion:
         if self._pointing():
             lvl = 1.0 if self.point_edit in (None, start) else self.POINT_DIM
             return self.spot(self.point_preview, start, side), lvl, "point"
-        if self.follow.targets:             # (nothing follows: not one line below runs, scenes unchanged)
+        if self.follow.targets or self.follow.cal:     # (nothing follows or calibrates: scenes unchanged)
+            cal = self.follow.cal
+            if cal is not None and cal["head"] == start and time.monotonic() < cal["until"]:
+                # Calibrate follow: the run holds this swivel at one pan, lit or dark (never saved)
+                return (cal["pan"], cal["tilt"]), cal["lit"], "follow"
             fp = self.follow.target(start, side, getattr(self, "_tick_now", None) or time.monotonic())
             if fp is not None:
                 return fp, 1.0, "follow"
@@ -2632,6 +2639,7 @@ class FollowSpot:
         self._seen = {}             # instrument -> (x, monotonic arrival)
         self._st = {}               # head start -> {"pan", "t", "phase"}
         self.posts = 0              # positions accepted (telemetry for the UI/tests)
+        self.cal = None             # Calibrate follow's hold on one swivel: {head, pan, tilt, lit, until} (see 21e)
 
     # ---- settings -----------------------------------------------------------------------------------------------
     def load(self, settings):
@@ -2681,6 +2689,12 @@ class FollowSpot:
     def set_angle(self, angle):
         self.angle = str(angle or "")
         save_settings_keys(follow_angle=self.angle)
+
+    def set_video_url(self, url):
+        url = str(url or "").strip().rstrip("/")
+        if url.startswith(("http://", "https://")):
+            self.video_url = url
+            save_settings_keys(follow_video_url=url)
 
     def set_max_deg_s(self, v):
         self.max_deg_s = self._clamp_speed(v)

@@ -366,6 +366,21 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 _cache["key"] = _key
                 _cache["body"] = body
                 self._json_bytes(body)
+            elif self.path == "/follow/instruments":
+                self._json(follow_instruments(engine.heads.follow))
+            elif self.path == "/follow/cal":
+                self._json(follow_cal_of(engine).status())
+            elif self.path.startswith("/follow/cal/photo.jpg"):
+                _jpg = follow_cal_of(engine).photo
+                if not _jpg:
+                    self.send_response(404); self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", len(_jpg))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(_jpg)
             elif self.path == "/follow":
                 # Follow spot: which swivel follows whom, the saved curves' angles, live positions.
                 self._json(engine.heads.follow.state())
@@ -1003,6 +1018,27 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         engine.stop_pulse()
                     save_settings_keys(pulse_enabled=on)
                 self._json({"pulse_enabled": engine.pulse_enabled})
+            elif self.path in ("/follow/calibrate", "/follow/calibrate/cancel", "/follow/calibrate/undo"):
+                # Calibrate follow (Pointing page): {"head": start, "angle": id} starts a run; cancel stops it; undo puts the
+                # line this swivel had before back.
+                length = int(self.headers.get("Content-Length", 0))
+                try:
+                    body = json.loads(self.rfile.read(min(length, 4096))) if length else {}
+                except (ValueError, UnicodeDecodeError):
+                    body = {}
+                body = body if isinstance(body, dict) else {}
+                _cal = follow_cal_of(engine)
+                if self.path.endswith("/cancel"):
+                    _cal.cancel()
+                    self._json({"ok": True})
+                elif self.path.endswith("/undo"):
+                    self._json({"ok": _cal.undo()})
+                else:
+                    try:
+                        _ok, _msg = _cal.start(int(body.get("head")), body.get("angle"))
+                    except (TypeError, ValueError):
+                        _ok, _msg = False, "Pick a swivel first."
+                    self._json({"ok": _ok, "message": _msg})
             elif self.path == "/api/follow/position":
                 # Follow spot (2026-12-14): the video app on THIS Pi posts a tagged person's place several times a
                 # second: {"instrument", "x" 0..1, "conf" 0..1, "t" epoch}. From the Pi itself it needs no token (one
@@ -1041,6 +1077,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         engine.heads.follow.set_head(int(v["head"]), v.get("instrument"))
                 if "follow_angle" in body:                      # the tracking angle the curves belong to
                     engine.heads.follow.set_angle(body["follow_angle"])
+                if "follow_video_url" in body:                  # where the video app is (default http://127.0.0.1:9200)
+                    engine.heads.follow.set_video_url(body["follow_video_url"])
                 if "follow_speed" in body:                      # deg/s limit
                     engine.heads.follow.set_max_deg_s(float(body["follow_speed"]))
                 if "follow_curve_clear" in body:                # {"head", "angle"}: forget a calibration
