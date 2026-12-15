@@ -294,6 +294,7 @@ def main():
         engine.heads.upside_down = {int(x) for x in (settings.get("head_upside_down") or [])}
     except (TypeError, ValueError):
         print("[heads] Ignoring malformed head_upside_down")
+    engine.heads.follow.load(settings)        # Follow spot (never raises; malformed = nobody follows)
     try:
         engine.heads.disco_off = {int(x) for x in (settings.get("head_disco_off") or [])}
     except (TypeError, ValueError):

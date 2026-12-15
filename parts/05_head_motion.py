@@ -571,6 +571,7 @@ class HeadMotion:
         self._mic_on = {}           # mic slot -> monotonic time it went live
         self._mic_slot = {}         # head start -> the mic slot whose spot it shows
         self._spots_save_at = None  # monotonic time to write head_spots (debounced)
+        self.follow = FollowSpot(self)   # Follow spot: swivels that follow a tagged person (see FollowSpot)
         self._thread = threading.Thread(target=self._loop, name="head-motion", daemon=True)
         self._thread.start()
 
@@ -921,6 +922,10 @@ class HeadMotion:
         if self._pointing():
             lvl = 1.0 if self.point_edit in (None, start) else self.POINT_DIM
             return self.spot(self.point_preview, start, side), lvl, "point"
+        if self.follow.targets:             # (nothing follows: not one line below runs, scenes unchanged)
+            fp = self.follow.target(start, side, getattr(self, "_tick_now", None) or time.monotonic())
+            if fp is not None:
+                return fp, 1.0, "follow"
         if self._disco_wanted(name) and self._disco_in(start, name):
             # dark until every head is there (see _disco_reveal)
             return self.spot("disco", start, side), 1.0 if self._disco_show else 0.0, "disco"
@@ -1000,7 +1005,7 @@ class HeadMotion:
         # Disco Ball on its way: no white takeover yet -- the scene's own light stays on while the
         # head travels, and the white comes on at the reveal ("keep the lights on while they
         # swivel to the disco ball", 2026-11-15).
-        white = ((int(round(255 * ov[1])), ov[2] == "mic")
+        white = ((int(round(255 * ov[1])), ov[2] in ("mic", "follow"))
                  if ov is not None and not (ov[2] == "disco" and ov[1] <= 0.0) else None)
         if white is not None and ov[2] == "disco":
             # the Disco Ball scene's cycling colour, the one its lights show (None: the DISCO
@@ -2294,6 +2299,7 @@ class HeadMotion:
     def _tick(self, dmx, now, dt):
         eng = self.engine
         name = getattr(eng, "current", None) or "off"     # None until the engine is built
+        self._tick_now = now
         if name != self.scene:
             self._scene_changed(name, now)
         spec = self.spec
@@ -2589,6 +2595,218 @@ class HeadMotion:
         dmx.head_tint = tints
         self.laser_starts = {s for s, lv in levels.items() if lv > 0.3 and not dmx.is_wheel(s)}
         self.laser_on = bool(self.laser_starts)
+
+
+class FollowSpot:
+    """Follow spot (2026-12-14, design: _private_notes/DESIGN_follow_spot.md): a swivel that follows ONE tagged person.
+
+    The video app on the same Pi posts {"instrument", "x", "conf", "t"} several times a second (POST /api/follow/position);
+    a swivel set to "Follow: <instrument>" turns toward that x along a saved x -> pan curve. All DMX stays in
+    HeadMotion: this class only answers "where should head `start` point right now", and HeadMotion._override uses it
+    exactly like a mic spot (the head's own override: white LED alone, ring and lasers hard off, a glide in and out).
+    With no head set to follow, target() returns None before touching anything, so every scene is byte-for-byte as before.
+
+    Behaviour: tracked (a fresh, confident position) -> pan eased toward the curve's pan, speed-limited (MAX_DEG_S);
+    lost for more than LOST_S -> hold the last pan; lost for HOME_AFTER_S -> drift slowly home (the Stage spot's pan,
+    HOME_DEG_S), and once home let go, so the scene takes the head back."""
+    LOST_S = 1.5                # a position older than this is "lost"
+    HOME_AFTER_S = 4.0          # lost this long: drift home
+    HOME_DEG_S = 8.0            # ... slowly (a GUESS, tune by eye)
+    MIN_CONF = 0.3              # a position less sure than this counts as nothing
+    SMOOTH_S = 0.4              # low-pass time constant on the pan (a GUESS)
+    MAX_DEG_S = 60.0            # default speed limit; setting follow_max_deg_s
+    MAX_DEG_S_RANGE = (5.0, 180.0)
+    DEFAULT_SPAN_DEG = 40.0     # an uncalibrated head: x 0..1 maps to Stage pan -40..+40 (a GUESS; calibrate)
+    HOME_ARRIVED_DEG = 0.5
+    WALL_SKEW_S = 0.0           # (a position older than LOST_S by its own stamp is dropped as it arrives)
+    CURVE_MAX_POINTS = 16
+
+    def __init__(self, heads):
+        self.heads = heads
+        self._lock = threading.Lock()
+        self.targets = {}           # head start -> instrument (lower case)
+        self.curves = {}            # str(head start) -> {angle: [[x, pan], ...]}  (x ascending)
+        self.angle = ""             # the tracking angle the curves belong to
+        self.max_deg_s = self.MAX_DEG_S
+        self.video_url = "http://127.0.0.1:9200"
+        self._seen = {}             # instrument -> (x, monotonic arrival)
+        self._st = {}               # head start -> {"pan", "t", "phase"}
+        self.posts = 0              # positions accepted (telemetry for the UI/tests)
+
+    # ---- settings -----------------------------------------------------------------------------------------------
+    def load(self, settings):
+        """Restore from settings.json; anything malformed is ignored (the head just doesn't follow)."""
+        try:
+            self.targets = {int(k): str(v).strip().lower() for k, v in (settings.get("follow_heads") or {}).items()
+                            if str(v).strip()}
+        except (TypeError, ValueError, AttributeError):
+            self.targets = {}
+        try:
+            self.curves = {str(k): {str(a): self._clean_curve(c) for a, c in v.items()}
+                           for k, v in (settings.get("follow_curves") or {}).items()}
+        except (TypeError, ValueError, AttributeError):
+            self.curves = {}
+        self.angle = str(settings.get("follow_angle") or "")
+        try:
+            self.max_deg_s = self._clamp_speed(float(settings.get("follow_max_deg_s", self.MAX_DEG_S)))
+        except (TypeError, ValueError):
+            self.max_deg_s = self.MAX_DEG_S
+        self.video_url = str(settings.get("follow_video_url") or self.video_url)
+
+    def _clamp_speed(self, v):
+        lo, hi = self.MAX_DEG_S_RANGE
+        return max(lo, min(hi, float(v)))
+
+    @classmethod
+    def _clean_curve(cls, pts):
+        """[[x, pan], ...] sorted by x, x in 0..1, pan finite, pans made monotone (a calibration's noise must not
+        make the light swing back and forth), at most CURVE_MAX_POINTS."""
+        out = sorted((max(0.0, min(1.0, float(x))), float(p)) for x, p in pts
+                     if math.isfinite(float(x)) and math.isfinite(float(p)))[:cls.CURVE_MAX_POINTS]
+        return [[x, p] for x, p in out]
+
+    def set_head(self, start, instrument):
+        """Follow: Off (None / "") or an instrument, for one swivel. Saved."""
+        start = int(start)
+        inst = str(instrument or "").strip().lower()
+        with self._lock:
+            if inst:
+                self.targets[start] = inst
+            else:
+                self.targets.pop(start, None)
+            self._st.pop(start, None)
+            snap = {str(k): v for k, v in self.targets.items()}
+        save_settings_keys(follow_heads=snap)
+
+    def set_angle(self, angle):
+        self.angle = str(angle or "")
+        save_settings_keys(follow_angle=self.angle)
+
+    def set_max_deg_s(self, v):
+        self.max_deg_s = self._clamp_speed(v)
+        save_settings_keys(follow_max_deg_s=self.max_deg_s)
+
+    def set_curve(self, start, angle, pts):
+        """Save a head's x -> pan curve for one tracking angle (calibration's result), or clear it (pts None)."""
+        with self._lock:
+            per = self.curves.setdefault(str(int(start)), {})
+            if pts:
+                per[str(angle)] = self._clean_curve(pts)
+            else:
+                per.pop(str(angle), None)
+            if not per:
+                self.curves.pop(str(int(start)), None)
+            snap = {k: {a: [list(p) for p in c] for a, c in v.items()} for k, v in self.curves.items()}
+        save_settings_keys(follow_curves=snap)
+
+    def curve_of(self, start, angle=None):
+        return (self.curves.get(str(int(start))) or {}).get(self.angle if angle is None else str(angle))
+
+    # ---- positions in --------------------------------------------------------------------------------------------
+    def instruments(self):
+        return sorted(set(self.targets.values()))
+
+    def post(self, instrument, x, conf, t=None, now=None, wall=None):
+        """One position from the video app. True when it was taken in; False when it was ignored (unknown / not followed
+        instrument, too unsure, stale, or not numbers). Never raises: the route answers 200 either way."""
+        try:
+            inst = str(instrument or "").strip().lower()
+            x, conf = float(x), float(conf)
+        except (TypeError, ValueError):
+            return False
+        if not inst or not (math.isfinite(x) and math.isfinite(conf)):
+            return False
+        if inst not in self.targets.values():
+            return False                        # a person no swivel follows: ignored quietly
+        if conf < self.MIN_CONF:
+            return False
+        if t is not None:
+            try:
+                age = (time.time() if wall is None else wall) - float(t)
+            except (TypeError, ValueError):
+                age = 0.0
+            if age > self.LOST_S:
+                return False                    # relayed late: that is "lost", not "here"
+        x = max(0.0, min(1.0, x))
+        with self._lock:
+            self._seen[inst] = (x, time.monotonic() if now is None else now)
+            self.posts += 1
+        return True
+
+    # ---- where a head should point -----------------------------------------------------------------------------
+    def _pan_for(self, start, x, home_pan):
+        c = self.curve_of(start)
+        if c and len(c) >= 2:
+            if x <= c[0][0]:
+                pan = c[0][1]
+            elif x >= c[-1][0]:
+                pan = c[-1][1]
+            else:
+                pan = c[-1][1]
+                for (x0, p0), (x1, p1) in zip(c, c[1:]):
+                    if x0 <= x <= x1:
+                        pan = p0 + (p1 - p0) * ((x - x0) / (x1 - x0) if x1 > x0 else 0.0)
+                        break
+        else:
+            pan = home_pan + (x - 0.5) * 2.0 * self.DEFAULT_SPAN_DEG
+        lim = self.heads._limits_of(int(start))
+        if lim is not None:
+            pan = max(lim[0], min(lim[1], pan))
+        return max(-self.heads.MAX_PAN_DEG, min(self.heads.MAX_PAN_DEG, pan))
+
+    def active(self, start):
+        return int(start) in self._st
+
+    def phase(self, start):
+        st = self._st.get(int(start))
+        return st["phase"] if st else None
+
+    def target(self, start, side, now):
+        """(pan, tilt) head `start` should aim at right now, or None when it is not following (Off, nobody seen yet, or
+        it has drifted home and let go). `now` is monotonic seconds."""
+        start = int(start)
+        inst = self.targets.get(start)
+        if inst is None:
+            if self._st:
+                self._st.pop(start, None)
+            return None
+        home = self.heads.spot("stage", start, side)
+        seen = self._seen.get(inst)
+        age = (now - seen[1]) if seen else None
+        st = self._st.get(start)
+        if st is None:
+            if seen is None or age > self.LOST_S:
+                return None                     # nobody to follow: leave the head to its scene
+            cur = self.heads.pos.get(start)
+            st = self._st[start] = {"pan": float(cur[0]) if cur else float(home[0]), "t": now, "phase": "track"}
+        dt = max(0.0, min(0.2, now - st["t"]))
+        st["t"] = now
+        if age <= self.LOST_S:
+            st["phase"] = "track"
+            want, speed = self._pan_for(start, seen[0], home[0]), self.max_deg_s
+            alpha = 1.0 - math.exp(-dt / self.SMOOTH_S) if dt > 0.0 else 0.0
+            goal = st["pan"] + (want - st["pan"]) * alpha
+        elif age <= self.HOME_AFTER_S:
+            st["phase"] = "hold"
+            goal, speed = st["pan"], 0.0
+        else:
+            st["phase"] = "home"
+            goal, speed = float(home[0]), self.HOME_DEG_S
+            if abs(goal - st["pan"]) <= self.HOME_ARRIVED_DEG:
+                self._st.pop(start, None)       # home: let go, the scene takes the head back
+                return None
+        step = speed * dt
+        st["pan"] += max(-step, min(step, goal - st["pan"]))
+        return (st["pan"], float(home[1]))
+
+    def state(self):
+        now = time.monotonic()
+        return {"heads": {str(k): v for k, v in sorted(self.targets.items())},
+                "angle": self.angle, "max_deg_s": self.max_deg_s, "video_url": self.video_url,
+                "posts": self.posts,
+                "following": sorted(int(k) for k in self._st),
+                "seen": {i: {"x": round(x, 3), "age_s": round(now - t, 2)} for i, (x, t) in self._seen.items()},
+                "calibrated": {k: sorted(v) for k, v in self.curves.items()}}
 
 
 _PULSE_KEEP = object()

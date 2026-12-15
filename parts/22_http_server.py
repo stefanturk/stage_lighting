@@ -366,6 +366,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 _cache["key"] = _key
                 _cache["body"] = body
                 self._json_bytes(body)
+            elif self.path == "/follow":
+                # Follow spot: which swivel follows whom, the saved curves' angles, live positions.
+                self._json(engine.heads.follow.state())
             elif self.path == "/dash_addr":
                 # Where another device can open this dashboard (None = hide the Admin QR).
                 self._json({"url": _dash_address(self.server.server_address[1])})
@@ -1000,6 +1003,28 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         engine.stop_pulse()
                     save_settings_keys(pulse_enabled=on)
                 self._json({"pulse_enabled": engine.pulse_enabled})
+            elif self.path == "/api/follow/position":
+                # Follow spot (2026-12-14): the video app on THIS Pi posts a tagged person's place several times a
+                # second: {"instrument", "x" 0..1, "conf" 0..1, "t" epoch}. From the Pi itself it needs no token (one
+                # engine, one DMX sender; nothing else to look up); any other source needs the normal token. A request
+                # that came through a proxy (forwarded-for headers) is NOT local, whatever address it shows. An
+                # instrument nobody follows, or a person with no tag, is ignored quietly: always 200.
+                _ip = self.client_address[0] if self.client_address else ""
+                _fwd = any(self.headers.get(h) for h in ("X-Forwarded-For", "X-Real-IP", "Forwarded"))
+                _local = _ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and not _fwd
+                if not (_local or _check_deploy_auth(self)):
+                    self._json_code(401, {"error": "token needed"})
+                    return
+                length = int(self.headers.get("Content-Length", 0))
+                try:
+                    body = json.loads(self.rfile.read(min(length, 4096))) if length else {}
+                except (ValueError, UnicodeDecodeError):
+                    body = {}
+                if not isinstance(body, dict):
+                    body = {}
+                took = engine.heads.follow.post(body.get("instrument"), body.get("x"), body.get("conf", 1.0),
+                                                body.get("t"))
+                self._json({"ok": True, "followed": bool(took)})
             elif self.path == "/heads":
                 # Moving heads: the green laser button (laser: held or not).
                 length = int(self.headers.get("Content-Length", 0))
@@ -1010,6 +1035,18 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if key in body:
                         v = body[key]
                         setattr(engine.heads, key, None if v is None else max(0, min(255, int(v))))
+                if "follow_set" in body:                        # Follow: {"head": start, "instrument": name|null}
+                    v = body["follow_set"] or {}
+                    if v.get("head") is not None:
+                        engine.heads.follow.set_head(int(v["head"]), v.get("instrument"))
+                if "follow_angle" in body:                      # the tracking angle the curves belong to
+                    engine.heads.follow.set_angle(body["follow_angle"])
+                if "follow_speed" in body:                      # deg/s limit
+                    engine.heads.follow.set_max_deg_s(float(body["follow_speed"]))
+                if "follow_curve_clear" in body:                # {"head", "angle"}: forget a calibration
+                    v = body["follow_curve_clear"] or {}
+                    if v.get("head") is not None:
+                        engine.heads.follow.set_curve(int(v["head"]), v.get("angle") or engine.heads.follow.angle, None)
                 if "ring_cycle" in body:                        # ring cycle audition
                     v = body["ring_cycle"]
                     engine.heads.ring_cycle = [max(0, min(255, int(x))) for x in v] if v else None

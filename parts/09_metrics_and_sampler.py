@@ -105,7 +105,8 @@ _TM_AUDIO_EVENT_KINDS = {
 # as INTERVALS (a hold that lasts 20s must read as one bar, not as the 14 keepalive POSTs the
 # browser happens to send during it — see set_highlight / _tapchase).
 _TM_QUIET_ROUTES = frozenset(("/highlight", "/tapchase/start", "/tapchase/stop",
-                              "/remap/toggle", "/sim/mic"))
+                              "/remap/toggle", "/sim/mic",
+                              "/api/follow/position"))
 
 _TM_LOCK = threading.Lock()
 _TM_T0_MONO = time.monotonic()
