@@ -3527,6 +3527,34 @@
       </div>
     </div>
   </div>
+  <!-- Pointing > Follow > Calibrate follow (2026-12-14): one swivel, a dark room, the tracking camera's own picture. The
+       swivel is turned step by step and the bright spot found in each new picture; the line it makes (pan against where
+       the spot lands) is what Follow uses. Undo puts the old line back; Done closes. -->
+  <div id="follow-cal-modal" class="device-filter-modal page-modal hidden">
+    <div class="panel device-filter-inner wide-panel page-inner">
+      <div class="panel-body">
+      <h3>Calibrate follow</h3>
+      <p class="device-filter-hint" id="fc-hint">Make the room dark, with haze or a wall for the beam to land on. This turns the stage lights off while it works (about a minute) and puts them back after.</p>
+      <div class="pt-label">Camera that watches the people</div>
+      <div class="pt-row"><select id="fc-angle"></select></div>
+      <div class="pt-row">
+        <button id="fc-go" onclick="followCalGo()">Start</button>
+        <button id="fc-stop" style="display:none" onclick="followCalStop()">Stop</button>
+      </div>
+      <div class="pt-readout" id="fc-msg"></div>
+      <div id="fc-pic" class="hidden" style="position:relative;max-width:640px;margin-top:8px">
+        <img id="fc-img" alt="The dark room" style="width:100%;display:block">
+        <canvas id="fc-cv" style="position:absolute;left:0;top:0;width:100%;height:100%"></canvas>
+      </div>
+      </div>
+      <div class="panel-footer device-filter-actions page-actions">
+        <div class="bar-pair">
+          <button class="bar-undo" id="fc-undo" onclick="followCalUndo()" disabled title="Put back the line this swivel had before">Undo</button>
+          <button class="bar-done" onclick="closeFollowCal()">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
   <div id="pr-confirm" class="pt-sheet hidden">
     <div class="pt-card">
       <div class="pt-card-body">
@@ -10480,8 +10508,10 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     const off = new Set(((headPoint && headPoint.disco_off) || []).map(String));
     const sl = (headPoint && headPoint.spot_lights) || { cands: [], by_spot: {} };
     const mine = new Set(sl.by_spot[_ptSpot] || []);
+    const _fo = (headPoint && headPoint.follow) || {};
     const key = [_ptSpot, _ptHead, [...off].join(), sl.cands.map(c => c.addr).join(),
-                 [...mine].join(), _ptSaved(_ptSpot, _ptHead)].join('|');
+                 [...mine].join(), _ptSaved(_ptSpot, _ptHead),
+                 JSON.stringify([_fo.heads, _fo.calibrated, _fo.angle]), _fcInfo ? JSON.stringify(_fcInfo) : ''].join('|');
     if (box.dataset.k === key || box.contains(document.activeElement)) return;
     box.dataset.k = key;
     box.innerHTML = '';
@@ -10552,6 +10582,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       l.appendChild(hung);
       l.appendChild(document.createTextNode(' Hung upside down'));
       box.appendChild(l);
+      _addFollowRow(box, Number(hh));
     }
     if (_ptSpot === 'disco') {
       const none = document.createElement('button');
@@ -10794,6 +10825,148 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     const n = list.map(k => PR_PARTS.find(p => p[0] === k)[1]);
     return !n.length ? 'nothing' : n.length === 1 ? n[0] : n.slice(0, -1).join(', ') + ' and ' + n[n.length - 1];
   };
+  // ---- Follow spot (2026-12-14): a swivel that follows one tagged person ------------------------------------------------
+  let _fcInfo = null, _fcAt = 0, _fcHead = null, _fcTimer = null, _fcShot = '';
+  const _fcLoad = () => {                               // what the video app can offer (who is tagged on which camera)
+    if (Date.now() - _fcAt < 4000) return;
+    _fcAt = Date.now();
+    fetch('/follow/instruments').then(r => r.json()).then(j => {
+      const same = JSON.stringify(j) === JSON.stringify(_fcInfo);
+      _fcInfo = j;
+      if (!same && _ptOpen) _renderPointing();
+    }).catch(() => {});
+  };
+  const _fcAngleFor = (inst) => {                       // the camera this instrument is tagged on (the saved one if it has it)
+    const f = (headPoint && headPoint.follow) || {};
+    const have = ((_fcInfo && _fcInfo.angles) || []).filter(a => a.instruments.some(n => n.toLowerCase() === inst));
+    if (have.some(a => a.id === f.angle)) return f.angle;
+    return have.length ? have[0].id : null;
+  };
+  function _addFollowRow(box, head) {
+    _fcLoad();
+    const f = (headPoint && headPoint.follow) || { heads: {}, calibrated: {}, angle: '' };
+    const cur = f.heads[String(head)] || '';
+    const names = new Map();
+    ((_fcInfo && _fcInfo.angles) || []).forEach(a => a.instruments.forEach(n => { if (!names.has(n.toLowerCase())) names.set(n.toLowerCase(), n); }));
+    ((_fcInfo && _fcInfo.chosen) || []).forEach(n => { if (!names.has(n)) names.set(n, n); });
+    if (cur && !names.has(cur)) names.set(cur, cur);
+    const row = document.createElement('div');
+    row.style.cssText = 'margin-top:8px';
+    row.title = 'This swivel turns its white light to follow the person tagged with this instrument in the video app. Off: it plays the scenes as always. The laser stays off while it follows.';
+    const lab = document.createElement('label');
+    lab.appendChild(document.createTextNode('Follow: '));
+    const sel = document.createElement('select');
+    sel.add(new Option('Off', ''));
+    [...names].sort((a, b) => a[1].localeCompare(b[1])).forEach(([k, n]) => sel.add(new Option(n, k)));
+    sel.value = cur;
+    sel.onchange = () => {
+      const body = { follow_set: { head, instrument: sel.value || null } };
+      const ang = sel.value ? _fcAngleFor(sel.value) : null;
+      if (ang) body.follow_angle = ang;
+      _postHeads(body);
+    };
+    lab.appendChild(sel);
+    row.appendChild(lab);
+    if (cur) {
+      const b = document.createElement('button');
+      b.className = 'audio-tab';
+      b.style.marginLeft = '8px';
+      b.textContent = 'Calibrate follow';
+      b.onclick = () => openFollowCal(head);
+      row.appendChild(b);
+      const cal = (f.calibrated || {})[String(head)] || [];
+      const d = document.createElement('div');
+      d.className = 'pt-readout';
+      d.textContent = cal.length ? 'Calibrated for ' + cal.join(', ') + '.'
+        : 'Not calibrated yet: it follows roughly. Calibrate in a dark room for a good line.';
+      row.appendChild(d);
+    }
+    if (_fcInfo && !_fcInfo.reachable && !cur) {
+      const d = document.createElement('div');
+      d.className = 'pt-readout';
+      d.textContent = 'The video app does not answer, so there is nobody to pick yet.';
+      row.appendChild(d);
+    }
+    box.appendChild(row);
+  }
+  function openFollowCal(head) {
+    _fcHead = head;
+    _fcShot = '';
+    const f = (headPoint && headPoint.follow) || {};
+    const sel = document.getElementById('fc-angle');
+    sel.innerHTML = '';
+    ((_fcInfo && _fcInfo.angles) || []).forEach(a => sel.add(new Option(a.name, a.id)));
+    if (f.angle && ![...sel.options].some(o => o.value === f.angle)) sel.add(new Option(f.angle, f.angle));
+    if (f.angle) sel.value = f.angle;
+    document.getElementById('fc-msg').textContent = '';
+    document.getElementById('fc-pic').classList.add('hidden');
+    document.getElementById('follow-cal-modal').classList.remove('hidden');
+    clearInterval(_fcTimer);
+    _fcTimer = setInterval(_followCalPoll, 1000);
+    _followCalPoll();
+  }
+  function followCalGo() {
+    const angle = document.getElementById('fc-angle').value;
+    _fcShot = '';
+    fetch('/follow/calibrate', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                 body: JSON.stringify({ head: _fcHead, angle }) })
+      .then(r => r.json()).then(j => { if (!j.ok) document.getElementById('fc-msg').textContent = j.message; _followCalPoll(); })
+      .catch(() => { document.getElementById('fc-msg').textContent = 'Could not reach the lights.'; });
+  }
+  function followCalStop() { fetch('/follow/calibrate/cancel', { method: 'POST' }).catch(() => {}); }
+  function followCalUndo() {
+    fetch('/follow/calibrate/undo', { method: 'POST' }).then(() => { _postHeads({}); _followCalPoll(); }).catch(() => {});
+  }
+  function closeFollowCal() {
+    clearInterval(_fcTimer);
+    _fcTimer = null;
+    followCalStop();
+    document.getElementById('follow-cal-modal').classList.add('hidden');
+    _postHeads({});                                    // refresh "Calibrated for ..."
+  }
+  function _followCalPoll() {
+    fetch('/follow/cal').then(r => r.json()).then(st => {
+      const running = st.status === 'running';
+      document.getElementById('fc-go').style.display = running ? 'none' : '';      // (inline: the .pt-row button rule beats .hidden)
+      document.getElementById('fc-stop').style.display = running ? '' : 'none';
+      document.getElementById('fc-undo').disabled = !st.can_undo || running;
+      document.getElementById('fc-msg').textContent = st.message || '';
+      if (st.has_photo && st.head === _fcHead) {
+        const img = document.getElementById('fc-img');
+        if (!_fcShot) { _fcShot = '1'; img.src = '/follow/cal/photo.jpg?' + Date.now(); }
+        document.getElementById('fc-pic').classList.remove('hidden');
+        _followCalDraw(st);
+      }
+    }).catch(() => {});
+  }
+  function _followCalDraw(st) {                         // the spots found, and the line they make, over the picture
+    const img = document.getElementById('fc-img'), cv = document.getElementById('fc-cv');
+    const w = img.clientWidth || 640, h = img.clientHeight || 360;
+    cv.width = w; cv.height = h;
+    const g = cv.getContext('2d');
+    g.clearRect(0, 0, w, h);
+    const found = (st.points || []).filter(p => p.x !== null);
+    g.lineWidth = 2;
+    g.strokeStyle = '#ffd34d';
+    g.fillStyle = '#ffd34d';
+    g.font = '12px sans-serif';
+    found.forEach(p => {
+      g.beginPath(); g.moveTo(p.x * w, 0); g.lineTo(p.x * w, h); g.globalAlpha = 0.35; g.stroke(); g.globalAlpha = 1;
+      g.fillText(Math.round(p.pan) + '\u00b0', p.x * w + 3, 14);
+    });
+    let k = 0;
+    (st.points || []).filter(p => p.x === null).forEach(p => {   // a step with no beam seen: nothing drawn, said in words
+      g.fillStyle = '#ff6b6b'; g.fillText(Math.round(p.pan) + '\u00b0: beam not seen', 6, 14 + 14 * k++);
+      g.fillStyle = '#ffd34d';
+    });
+    const line = st.status === 'done' ? st.curve : [];
+    if (line && line.length > 1) {
+      g.strokeStyle = '#4dffa6'; g.lineWidth = 3; g.beginPath();
+      line.forEach(([x, pan], i) => { const y = h * (0.9 - 0.8 * (pan - line[0][1]) / ((line[line.length - 1][1] - line[0][1]) || 1)); i ? g.lineTo(x * w, y) : g.moveTo(x * w, y); });
+      g.stroke();
+    }
+  }
+
   function openRoomSheet(mode) {
     _prMode = mode;
     // Reset starts with Lights and Lasers ticked, Audio not: wiping the mic mapping by accident is
