@@ -614,7 +614,7 @@ class AudioTempoDetector:
         # channel_levels / channel_count, so /state alternated between the simulated mixer's 30 channels and that 1. The Mic
         # Light rows hide a slot whose channel is past channelLevels.length, so hil/test_level_meter_live.py failed
         # about every other run (4 of 8 on commit 4e33f2a, before the Follow work). main() sets sim_rig before start().
-        if self.sim_rig:
+        if getattr(self, "sim_rig", False):
             cfg = dict(cfg, enabled=False)
         return cfg
 
