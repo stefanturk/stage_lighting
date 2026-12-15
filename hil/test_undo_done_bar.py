@@ -30,7 +30,7 @@ def main():
     bars = [m.group(3) for m in re.finditer(r'^( *)<div class="(panel-footer[^"]*)">(.*?)^\1</div>', body, re.S | re.M)]
     a = body.index('<div class="admin-footer">')
     bars.insert(0, body[a:body.index("\n    </div>\n    </div>", a)])      # Admin's own bar wraps its view row
-    check("found the 8 bars (7 windows + Admin)", len(bars) == 8, str(len(bars)))
+    check("found the 9 bars (8 windows + Admin; Calibrate follow is the 8th window)", len(bars) == 9, str(len(bars)))
     for i, bar in enumerate(bars):
         btns = re.findall(r'<button\b([^>]*)>(.*?)</button>', bar, re.S)
         labels = [re.sub(r"<[^>]+>", "", t).strip() for _, t in btns]
