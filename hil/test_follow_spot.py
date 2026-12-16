@@ -224,6 +224,27 @@ for scene in ("mirror", "ocean", "jellyfish"):         # (Sparkle, Radar, Rainbo
 
 check("at least three scenes could be proven this way", len(VERIFIED) >= 3, VERIFIED)
 
+print("A dark stage: a following swivel goes dark with it, like a mic light")
+seen = {}
+
+
+def dark_then_wake(hm_, t, i):
+    if i == 0:
+        hm_.follow.set_head(A, "sax")
+        hm_.follow.set_angle("cam1")
+        hm_.follow.set_curve(A, "cam1", CURVE)
+    hm_.follow.post("sax", 0.9, 0.9, now=t)
+    if i == 200:
+        seen["off"] = (DMX.head_override.get(A), hm_.follow.active(A))
+        ENG.set_scene("ocean", instant=True, reason="test")      # the stage wakes
+    if i == 400:
+        seen["on"] = (DMX.head_override.get(A), hm_.follow.active(A))
+
+
+frames("off", 12.0, dark_then_wake)
+check("stage Off: the swivel is not taken over (no spot, nothing following)", seen["off"] == (None, False), seen.get("off"))
+check("stage wakes: the swivel follows again", seen["on"][0] is not None and seen["on"][1], seen.get("on"))
+
 print("Settings round trip")
 f1 = FS(hm)
 f1.load({"follow_heads": {"70": "Sax", "x": "bad"}, "follow_curves": {"70": {"cam1": [[0.5, 3], [0.1, -3]]}},

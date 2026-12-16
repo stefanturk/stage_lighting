@@ -930,9 +930,14 @@ class HeadMotion:
             if cal is not None and cal["head"] == start and time.monotonic() < cal["until"]:
                 # Calibrate follow: the run holds this swivel at one pan, lit or dark (never saved)
                 return (cal["pan"], cal["tilt"]), cal["lit"], "follow"
-            fp = self.follow.target(start, side, getattr(self, "_tick_now", None) or time.monotonic())
-            if fp is not None:
-                return fp, 1.0, "follow"
+            if name == "off":
+                # The stage is dark: a following swivel goes dark with it, like a mic light (2026-12-15).
+                # Forget where it was so it re-seeds from where the head really is when the stage wakes.
+                self.follow._st.pop(int(start), None)
+            else:
+                fp = self.follow.target(start, side, getattr(self, "_tick_now", None) or time.monotonic())
+                if fp is not None:
+                    return fp, 1.0, "follow"
         if self._disco_wanted(name) and self._disco_in(start, name):
             # dark until every head is there (see _disco_reveal)
             return self.spot("disco", start, side), 1.0 if self._disco_show else 0.0, "disco"
