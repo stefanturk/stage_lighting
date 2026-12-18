@@ -128,7 +128,9 @@ class DmxOutput:
     Backends: "auto" (the default: "serial" when a USB cable is plugged in, else "ola"), "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs),
     "serial" (a dumb FTDI USB-DMX cable such as the DSD TECH SH-RS09B, driven directly with
     pyserial: no OLA, works on the Mac and the Pi) and "null" (keeps frames in memory: the
-    simulator and tests). A failing backend logs once and keeps retrying quietly; the rest of the
+    simulator and tests), plus the wireless DMX plug (dmx_wifi repo): "artnet" (UDP port 6454 to each IP in
+    settings "plugs", 40 Hz, universe "artnet_universe") and "plug" (Enttec DMX USB Pro frames down the plug's own USB
+    serial port; the plug makes the break itself). Neither is ever picked by "auto". A failing backend logs once and keeps retrying quietly; the rest of the
     rig never waits on it.
 
     `smooth_s` eases every colour channel toward what the engine wrote (a time constant, 0 =
@@ -157,7 +159,14 @@ class DmxOutput:
                 "start": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
                 "smooth_s": 0.1, "gamma": 2.2, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
-                "enabled": True}
+                "enabled": True,
+                # The wireless DMX plug (dmx_wifi repo, 2026-12-18). Backend "artnet": one UDP packet per
+                # frame to each IP in "plugs" (or the LAN broadcast when "broadcast" is on). Backend "plug":
+                # Enttec DMX USB Pro frames down the plug's own USB serial port ("plug_port" "auto" = the
+                # first /dev/cu.usbmodem* or /dev/ttyACM*; the eval board's UART bridge is /dev/cu.usbserial*
+                # and so has to be named, since "auto" would mistake it for the plain DMX cable).
+                "plugs": [], "broadcast": False, "artnet_universe": 0,
+                "plug_port": "auto", "plug_baud": 115200}
     # Moving heads (settings "dmx" -> "heads"), a second fixture profile on the same universe.
     # 13-channel layout confirmed by eye on the first head, 2026-10-13 (address A010):
     #   1 pan (0..255 = ~450 deg)   2 tilt (128 = straight up; lower leans toward the plug side)
@@ -300,6 +309,14 @@ class DmxOutput:
         # connected (see _send), so a cable plugged in late is picked up.
         self._backend_cfg = str(c["backend"])
         self.port = str(c["port"])
+        self.plugs = [str(x).strip() for x in (c["plugs"] or []) if str(x).strip()]
+        self.broadcast = bool(c["broadcast"])
+        self.artnet_universe = max(0, min(32767, int(c["artnet_universe"])))
+        self.plug_port = str(c["plug_port"])
+        self.plug_baud = max(9600, int(c["plug_baud"]))
+        self._udp = None            # Art-Net socket, opened on the first frame
+        self._art_seq = 0
+        self._plug_ready_t = 0.0    # the plug resets when its port opens: no frames until then
         self.backend = self._resolve_backend()
         self.universe = int(c["universe"])
         self.count = max(0, int(c["count"]))
@@ -761,7 +778,7 @@ class DmxOutput:
         now = time.monotonic()
         if not self.enabled:
             state = "off"
-        elif self.backend not in ("ola", "serial"):
+        elif self.backend not in ("ola", "serial", "artnet", "plug"):
             state = "sim"
         elif self._down_since is not None:
             state = "down"
@@ -1021,7 +1038,7 @@ class DmxOutput:
             if hist[0][0] <= now - self.delay_s:
                 delayed = hist[0][1]
             due = (moving or delayed != played or now - self._sent_t >= self.KEEPALIVE_S
-                   or self.backend == "serial" or (dirty and self.delay_s <= 0))
+                   or self.backend in ("serial", "artnet", "plug") or (dirty and self.delay_s <= 0))
             played = delayed
             target = delayed if due else None
             frame = None
@@ -1066,6 +1083,78 @@ class DmxOutput:
         if self.port != "auto" or glob.glob("/dev/cu.usbserial-*") or glob.glob("/dev/ttyUSB*"):
             return "serial"
         return "ola"
+
+    ARTNET_PORT = 6454
+    PLUG_BOOT_S = 2.5               # opening the plug's port resets the board; it needs ~2 s to boot
+
+    @staticmethod
+    def artnet_packet(seq, universe, frame):
+        """One ArtDmx packet: "Art-Net\\0", opcode 0x5000 (low byte first), protocol 14, sequence, physical 0,
+        universe (low byte first), length (high byte first, even, 2..512), the channels."""
+        data = bytes(frame[:512])
+        if len(data) < 2:
+            data += bytes(2 - len(data))
+        if len(data) % 2:
+            data += b"\0"
+        return (b"Art-Net\0" + b"\x00\x50" + b"\x00\x0e" + bytes([seq & 0xFF, 0])
+                + bytes([universe & 0xFF, (universe >> 8) & 0x7F]) + len(data).to_bytes(2, "big") + data)
+
+    @staticmethod
+    def plug_frame(frame):
+        """An Enttec DMX USB Pro "send DMX" message (label 6): 0x7E 0x06 lenLSB lenMSB, start code 0, channels, 0xE7."""
+        data = b"\x00" + bytes(frame[:512])
+        return b"\x7e\x06" + len(data).to_bytes(2, "little") + data + b"\xe7"
+
+    def _send_artnet(self, frame):
+        if self._udp is None:
+            if self._stop.is_set():
+                raise IOError("stopped")
+            self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            self._udp.setblocking(False)
+        targets = list(self.plugs)
+        if self.broadcast:
+            targets.append("255.255.255.255")
+        if not targets:
+            raise IOError("no plug IPs set (settings dmx -> plugs) and broadcast is off")
+        self._art_seq = (self._art_seq % 255) + 1          # 1..255; 0 would mean "sequence off"
+        pkt = self.artnet_packet(self._art_seq, self.artnet_universe, frame)
+        bad = None
+        for ip in targets:                                  # one dead plug must not starve the others
+            try:
+                self._udp.sendto(pkt, (ip, self.ARTNET_PORT))
+            except BlockingIOError:
+                pass                                        # a full socket buffer: drop this frame, like Wi-Fi would
+            except OSError as exc:
+                bad = exc
+        if bad is not None and len(targets) == 1:
+            raise bad
+
+    def _plug_port_name(self):
+        if self.plug_port != "auto":
+            return self.plug_port
+        found = sorted(glob.glob("/dev/cu.usbmodem*")) or sorted(glob.glob("/dev/ttyACM*"))
+        if not found:
+            raise IOError("no DMX plug found (/dev/cu.usbmodem* or /dev/ttyACM*)")
+        return found[0]
+
+    def _send_plug(self, frame):
+        if self._serial is None:
+            if self._stop.is_set():
+                raise IOError("stopped")
+            import serial
+            s = serial.Serial()
+            s.port, s.baudrate, s.timeout, s.write_timeout = self._plug_port_name(), self.plug_baud, 1, 1
+            s.dtr = False                  # keep the board from being held in reset / bootloader
+            s.rts = False
+            s.exclusive = True
+            s.open()
+            self._serial = s
+            self._plug_ready_t = time.monotonic() + self.PLUG_BOOT_S
+        if time.monotonic() < self._plug_ready_t:
+            return                          # still booting after the port opened: hold the port, send nothing yet
+        self._serial.write(self.plug_frame(frame))
+        # the plug makes its own break and timing; nothing to drain or wait out here
 
     def _serial_port(self):
         if self.port != "auto":
@@ -1114,12 +1203,16 @@ class DmxOutput:
         self.last_frame = frame
         if self._backend_cfg == "auto" and self._serial is None and self._client is None:
             self.backend = self._resolve_backend()
-        if self.backend not in ("ola", "serial"):
+        if self.backend not in ("ola", "serial", "artnet", "plug"):
             self.sent += 1
             return
         try:
             if self.backend == "serial":
                 self._send_serial(frame)
+            elif self.backend == "artnet":
+                self._send_artnet(frame)
+            elif self.backend == "plug":
+                self._send_plug(frame)
             else:
                 if self._client is None:
                     from ola.StreamingClient import StreamingClient
@@ -1136,6 +1229,12 @@ class DmxOutput:
         except Exception as exc:
             self._client = None
             self.rate = 0.0
+            if self._udp is not None and self.backend == "artnet":
+                try:
+                    self._udp.close()
+                except Exception:
+                    pass
+                self._udp = None
             if self._serial is not None:
                 try:
                     self._serial.close()
@@ -1207,6 +1306,11 @@ class DmxOutput:
 
     def stop(self):
         self._stop.set()
+        if self._udp is not None:
+            try:
+                self._udp.close()
+            except Exception:
+                pass
         if self._serial is not None:
             try:
                 self._serial.close()

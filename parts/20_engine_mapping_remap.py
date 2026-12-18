@@ -1570,7 +1570,7 @@ class _EngineMappingRemapMixin:
         segments = max(2, min(120, int(segments)))
         if strips or heads:
             dmx = _DMX[0]
-            if heads and (dmx is None or dmx.backend not in ("ola", "serial")
+            if heads and (dmx is None or dmx.backend not in ("ola", "serial", "artnet", "plug")
                           or not dmx.heads_on or not dmx.head_starts):
                 dmx = dmx_configure({"backend": "null", "count": 0, "heads": {"count": heads}})
             head_starts = list(dmx.head_starts)[:heads] if heads else []
