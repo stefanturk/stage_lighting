@@ -188,7 +188,7 @@ class DmxOutput:
                 # first /dev/cu.usbmodem* or /dev/ttyACM*; the eval board's UART bridge is /dev/cu.usbserial*
                 # and so has to be named, since "auto" would mistake it for the plain DMX cable).
                 "plugs": [], "broadcast": False, "artnet_universe": 0,
-                "plug_port": "auto", "plug_baud": 115200,
+                "plug_port": "auto", "plug_baud": 115200, "plug_usb_id": "303a:1001",
                 # Finding plugs by itself: ArtPoll every plug_poll_s, keep the ArtPollReply nodes whose short
                 # name starts with plug_name (the plug answers "DMX-plug-<4 digits>"). A plug unheard for
                 # plug_lost_s drops off the list. A non-empty "plugs" list is an override: only those IPs.
@@ -342,6 +342,7 @@ class DmxOutput:
         self.artnet_universe = max(0, min(32767, int(c["artnet_universe"])))
         self.plug_port = str(c["plug_port"])
         self.plug_baud = max(9600, int(c["plug_baud"]))
+        self.plug_usb_id = str(c["plug_usb_id"]).strip().lower()    # "" = no check
         self._udp = None            # Art-Net socket, opened on the first frame
         self.plug_name = str(c["plug_name"])
         self.plug_poll_s = max(0.5, float(c["plug_poll_s"]))
@@ -1269,10 +1270,36 @@ class DmxOutput:
         if bad is not None and len(targets) == 1:
             raise bad
 
+    @staticmethod
+    def _usb_id_of(tty):
+        """"vvvv:pppp" of the USB device behind a Linux tty node, or None when it can't be read."""
+        try:
+            d = os.path.realpath("/sys/class/tty/%s/device" % os.path.basename(tty))
+            for _ in range(6):                      # the interface dir -> its parent device holds idVendor
+                if os.path.exists(os.path.join(d, "idVendor")):
+                    rd = lambda n: open(os.path.join(d, n)).read().strip().lower()
+                    return "%s:%s" % (rd("idVendor"), rd("idProduct"))
+                d = os.path.dirname(d)
+        except Exception:
+            pass
+        return None
+
+    def _plug_candidates(self):
+        """The plug's USB serial ports. macOS: every /dev/cu.usbmodem* (its names carry no vendor id). Linux:
+        /dev/ttyACM* only when the USB device is the plug's chip (plug_usb_id, 303a:1001), so another ACM device
+        (an Arduino, a modem) is never sent DMX frames. An id that can't be read counts as "not the plug"."""
+        mac = sorted(glob.glob("/dev/cu.usbmodem*"))
+        if mac:
+            return mac
+        acm = sorted(glob.glob("/dev/ttyACM*"))
+        if not self.plug_usb_id:
+            return acm
+        return [t for t in acm if self._usb_id_of(t) == self.plug_usb_id]
+
     def _plug_port_name(self):
         if self.plug_port != "auto":
             return self.plug_port
-        found = sorted(glob.glob("/dev/cu.usbmodem*")) or sorted(glob.glob("/dev/ttyACM*"))
+        found = self._plug_candidates()
         if not found:
             raise IOError("no DMX plug found (/dev/cu.usbmodem* or /dev/ttyACM*)")
         return found[0]
@@ -1467,7 +1494,7 @@ class DmxOutput:
         if self.plug_port != "auto":
             usb = [self.plug_port]
         else:
-            usb = sorted(glob.glob("/dev/cu.usbmodem*")) or sorted(glob.glob("/dev/ttyACM*"))
+            usb = self._plug_candidates()
         self.backend = "serial" if cable else "ola"         # what "auto" always called the cable-or-OLA fallback
         if self._plug_thread_wanted():
             self._start_discovery()

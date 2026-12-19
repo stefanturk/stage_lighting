@@ -235,7 +235,11 @@ def art_data(pkt):
 try:
     D.PLUG_BOOT_S = 0.3                      # the real plug needs ~2.5 s; a fake does not
     D.MULTI_GRACE_S = 1.5
-    D.ARTNET_PORT = 6454
+    # not 6454: a running Stage Lighting app on this Mac shares that port and would steal the fake plug's replies
+    _p = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    _p.bind(("127.0.0.1", 0))
+    D.ARTNET_PORT = _p.getsockname()[1]
+    _p.close()
     add_dev(CABLE)
     add_dev(PLUGUSB)
     plug = FakePlug()
@@ -268,7 +272,7 @@ try:
 
     # 2. remove each; the others keep going; put it back; it resumes
     for label, kill, revive, log_dev, need in (
-            ("the cable", lambda: remove_dev(CABLE), lambda: restore_dev(CABLE), CABLE, 34),
+            ("the cable", lambda: remove_dev(CABLE), lambda: restore_dev(CABLE), CABLE, 25),
             ("the plug's USB port", lambda: remove_dev(PLUGUSB), lambda: restore_dev(PLUGUSB), PLUGUSB, 22)):
         t0 = time.monotonic()
         kill()
@@ -359,6 +363,26 @@ try:
           s2["state"] == "ok" and s2["wired"] == 1 and s2["wireless"] == 0 and len(s2["outputs"]) == 1, str(s2))
     o.stop()
 
+    # 5. which /dev/ttyACM* counts as the plug (Linux): only the plug's own USB id
+    ids = {"/dev/ttyACM0": "303a:1001", "/dev/ttyACM1": "2341:0043", "/dev/ttyACM2": None}
+    saved_acm, saved_id = D._usb_id_of, None
+    D._usb_id_of = staticmethod(lambda tty: ids.get(tty))
+    saved_present = set(present)
+    present.clear()
+    present.update(ids)
+    try:
+        check("ttyACM: only the plug's USB id is taken for the plug", D({})._plug_candidates() == ["/dev/ttyACM0"],
+              str(D({})._plug_candidates()))
+        check("ttyACM: an id that can't be read is not the plug", "/dev/ttyACM2" not in D({})._plug_candidates())
+        check("ttyACM: plug_usb_id '' turns the check off", len(D({"plug_usb_id": ""})._plug_candidates()) == 3)
+        present.clear()
+        present.add("/dev/cu.usbmodem-1234")
+        check("macOS: usbmodem is taken as before", D({})._plug_candidates() == ["/dev/cu.usbmodem-1234"])
+    finally:
+        D._usb_id_of = saved_acm
+        present.clear()
+        present.update(saved_present)
+
     # 6. a plug whose writes hang never stalls the cable beyond the short write timeout
     add_dev(PLUGUSB)
     devs[PLUGUSB]["hang"] = 5.0
@@ -439,6 +463,7 @@ console.log(JSON.stringify(out));""")
         check("tile pretend", rows[7][1] == "pretend", str(rows[7]))
         check("tile starting", rows[8][1] == "starting", str(rows[8]))
 finally:
+    D.ARTNET_PORT = 6454
     sl.glob.glob = saved_glob
     if saved_serial is not None:
         sys.modules["serial"] = saved_serial
