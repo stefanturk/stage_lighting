@@ -12422,23 +12422,25 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
         series: ['bridge_rtt_ms', 'round trip to the house wifi, ms', 'ms'],
       });
     }
-    // DMX — the wired USB cable to the pars. Only shown once DMX lights are set up in Devices.
+    // DMX — every output at once: the USB cable, the wireless plug's USB port, plugs on Wi-Fi. Only shown once DMX
+    // lights are set up in Devices. Red only when NO output works; one missing while another works stays calm.
     const d = h.dmx;
     if (d) {
       const pars = (h.dmx_mapped || 0) + ' of ' + d.count + ' placed';
+      const nOk = (d.outputs || []).filter(o => o.ok).length;
       const t = { key: 'dmx', name: 'DMX', dot: 'ok', main: 'connected',
-                  sub: Math.round(d.hz) + ' /s · ' + pars,
+                  sub: [nOk + ' DMX', d.wired ? d.wired + ' wired' : '', d.wireless ? d.wireless + ' wireless' : '',
+                        Math.round(d.hz) + '/s', pars].filter(Boolean).join(' · '),
                   series: ['dmx_hz', 'frames per second to the DMX lights', '/s'] };
       if (d.state === 'off') { t.dot = ''; t.main = 'off'; t.sub = 'switched off in Devices'; }
       else if (d.state === 'sim') { t.main = 'pretend'; t.sub = 'no cable · ' + pars; }
       else if (d.state === 'down') {
         t.dot = 'bad';
-        t.main = /no USB-DMX cable|No such file|could not open|Errno 2|Errno 6/i.test(d.err || '')
-                 ? 'unplugged' : 'not working';
+        t.main = 'no DMX output';
         t.sub = 'DMX lights dark ' + _fmtDur(d.down_s) + ' · retrying';
       }
       else if (d.state === 'starting') { t.dot = 'warn'; t.main = 'starting'; t.sub = pars; }
-      else if (d.hz < 20) { t.dot = 'warn'; t.sub = 'slow, may flicker · ' + Math.round(d.hz) + ' /s'; }
+      else if (d.hz < 20) { t.dot = 'warn'; t.sub = 'slow, may flicker · ' + Math.round(d.hz) + '/s'; }
       tiles.push(t);
     }
     // Display order. BRIDGE isn't in the list, so it goes last.

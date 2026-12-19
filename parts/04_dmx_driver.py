@@ -107,6 +107,25 @@ def dmx_label(start):
     return "A%03d" % int(start)
 
 
+class _DmxSink(object):
+    """One output of DmxOutput's "all" backend: its own handle, error, last-ok time and retry back-off, so one failing
+    output never stalls another. `send(frame)` raises on failure; `close()` drops the handle; `kind` is "serial",
+    "plug", "artnet" or "ola"; `is_present` is refreshed about once a second by DmxOutput._probe."""
+    BACKOFF_MIN = 0.25
+    BACKOFF_MAX = 2.0
+
+    def __init__(self, kind, send, close):
+        self.kind, self.send, self.close = kind, send, close
+        self.is_present = False
+        self.name = kind
+        self.ok_t = 0.0             # monotonic time of the last good send
+        self.err = None             # why the last send failed; None once one goes through
+        self.down_since = None      # monotonic time sends started failing
+        self.retry_at = 0.0         # no send before this (back-off)
+        self.backoff = self.BACKOFF_MIN
+        self.warned = False
+
+
 class DmxOutput:
     """One DMX universe, pushed to OLA (or held in memory).
 
@@ -125,13 +144,16 @@ class DmxOutput:
     22 ... -- numbers you can set on a fixture's menu without working anything out. The unused
     channels in between cost nothing (8 pars still reach only channel 86 of 512).
 
-    Backends: "auto" (the default: "serial" when a USB cable is plugged in, else "ola"), "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs),
+    Backends: "all" (the default, "auto" is the same: EVERY output that is present gets the identical frame at once --
+    the USB-DMX cable, the wireless plug's USB port, every plug heard on Wi-Fi, and OLA when there is no cable and OLA
+    is installed; each is an independent sink with its own error and back-off, see _send_multi; `backend` then names the
+    cable-or-OLA fallback as it always did), "ola" (ola.StreamingClient, imported lazily so a Mac without OLA still runs),
     "serial" (a dumb FTDI USB-DMX cable such as the DSD TECH SH-RS09B, driven directly with
     pyserial: no OLA, works on the Mac and the Pi) and "null" (keeps frames in memory: the
     simulator and tests), plus the wireless DMX plug (dmx_wifi repo): "artnet" (UDP port 6454 to each IP in
     settings "plugs", 40 Hz, universe "artnet_universe") and "plug" (Enttec DMX USB Pro frames down the plug's own USB
-    serial port; the plug makes the break itself). Neither is ever picked by "auto". A failing backend logs once and keeps retrying quietly; the rest of the
-    rig never waits on it.
+    serial port; the plug makes the break itself). Naming one of the old backends explicitly behaves exactly as it
+    always did. A failing output logs once and keeps retrying quietly; the rest of the rig never waits on it.
 
     `smooth_s` eases every colour channel toward what the engine wrote (a time constant, 0 =
     snap). A Govee bulb blurs anything faster than its own fade, so the engine's fast steps --
@@ -155,7 +177,7 @@ class DmxOutput:
     SEND_HZ = 40.0
     PAR_MAX = 19                    # Fixed pars that fit (A010-A190), layout 4
     KEEPALIVE_S = 1.0
-    DEFAULTS = {"backend": "auto", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
+    DEFAULTS = {"backend": "all", "universe": 1, "count": 0, "footprint": 7, "spacing": 10,
                 "start": 10,
                 "rgb": [2, 3, 4], "fixed": {"1": 255, "5": 0, "6": 0, "7": 0}, "port": "auto",
                 "smooth_s": 0.1, "gamma": 2.2, "delay_s": 0.0, "gap_ms": 8, "break": "baud",
@@ -309,10 +331,11 @@ class DmxOutput:
     def __init__(self, cfg=None):
         c = dict(self.DEFAULTS)
         c.update(cfg or {})
-        # "auto" (the default since 2026-12-06): the USB cable when one is plugged in, else OLA. A Mac has no OLA, and
-        # with "ola" as the default a fresh Mac never drove the cable sitting right there. Re-decided while nothing is
-        # connected (see _send), so a cable plugged in late is picked up.
+        # "all" / "auto" (the default since 2026-12-19): every output that is present gets every frame (see _send_multi).
+        # Before that "auto" (2026-12-06) picked ONE: the USB cable when one is plugged in, else OLA. Any other value
+        # names one backend and behaves exactly as it always did.
         self._backend_cfg = str(c["backend"])
+        self.multi = self._backend_cfg in ("auto", "all")
         self.port = str(c["port"])
         self.plugs = [str(x).strip() for x in (c["plugs"] or []) if str(x).strip()]
         self.broadcast = bool(c["broadcast"])
@@ -329,6 +352,12 @@ class DmxOutput:
         self._poll_thread = None
         self._art_seq = 0
         self._plug_ready_t = 0.0    # the plug resets when its port opens: no frames until then
+        self._plug_ser = None       # the plug's USB serial port (the cable's is self._serial)
+        self._sinks = []            # "all" backend: the outputs, see _send_multi
+        self._present_t = -1e9      # last time the outputs' devices were looked for
+        self._multi_t0 = None       # first frame of the "all" backend: starts the start-up grace
+        self._ok_names = None       # the working outputs at the last look, to log joins and leaves
+        self._ola_last, self._ola_t, self._ola_ok = None, 0.0, None
         self.backend = self._resolve_backend()
         self.universe = int(c["universe"])
         self.count = max(0, int(c["count"]))
@@ -792,15 +821,24 @@ class DmxOutput:
             state = "off"
         elif self.backend not in ("ola", "serial", "artnet", "plug"):
             state = "sim"
+        elif self.multi:
+            # "ok" while any output works; "down" only when none does (after the start-up grace, see _send_multi)
+            state = ("ok" if any(o["ok"] for o in self.outputs()) else
+                     "down" if self._down_since is not None else "starting")
         elif self._down_since is not None:
             state = "down"
         elif self._ok_t and now - self._ok_t < 3.0:
             state = "ok"
         else:
             state = "starting"
-        return {"state": state, "backend": self.backend,
-                "plugs": ([p["ip"] for p in self.plugs_found()] if self.backend == "artnet" and not self.plugs
-                          else list(self.plugs)),
+        outs = self.outputs() if state != "sim" else []
+        working = [o for o in outs if o["ok"]]
+        return {"state": state, "backend": "all" if self.multi else self.backend,
+                "plugs": ([p["ip"] for p in self.plugs_found()]
+                          if (self.backend == "artnet" or self.multi) and not self.plugs else list(self.plugs)),
+                "outputs": outs,
+                "wired": sum(1 for o in working if o["kind"] in ("wired", "plug-usb")),
+                "wireless": sum(1 for o in working if o["kind"] == "wireless"),
                 "count": (self.count + len(self.head_starts) + (1 if self.amki_start else 0)
                           + len(self.hex_starts) + len(self.scorp_starts)),
                 "hz": round(self.rate, 1), "err": self._err,
@@ -1034,6 +1072,7 @@ class DmxOutput:
                 except Exception:
                     pass
                 self._serial = None
+            self._close_plug()
 
     def _loop_body(self, dt, last, moving, hist, delayed, played):
         while not self._stop.is_set():
@@ -1052,7 +1091,8 @@ class DmxOutput:
             if hist[0][0] <= now - self.delay_s:
                 delayed = hist[0][1]
             due = (moving or delayed != played or now - self._sent_t >= self.KEEPALIVE_S
-                   or self.backend in ("serial", "artnet", "plug") or (dirty and self.delay_s <= 0))
+                   or self.multi or self.backend in ("serial", "artnet", "plug")
+                   or (dirty and self.delay_s <= 0))
             played = delayed
             target = delayed if due else None
             frame = None
@@ -1092,7 +1132,7 @@ class DmxOutput:
         return bytes(f)
 
     def _resolve_backend(self):
-        if self._backend_cfg != "auto":
+        if not self.multi:
             return self._backend_cfg
         if self.port != "auto" or glob.glob("/dev/cu.usbserial-*") or glob.glob("/dev/ttyUSB*"):
             return "serial"
@@ -1210,8 +1250,7 @@ class DmxOutput:
             targets = [(ip, self.ARTNET_PORT) for ip in self.plugs]
         else:
             if self._poll_thread is None and self.plug_poll_to:
-                self._poll_thread = threading.Thread(target=self._discover_loop, daemon=True, name="artnet-poll")
-                self._poll_thread.start()
+                self._start_discovery()
             targets = [(p["ip"], p["port"]) for p in self.plugs_found()]
         if self.broadcast:
             targets.append(("255.255.255.255", self.ARTNET_PORT))
@@ -1239,21 +1278,23 @@ class DmxOutput:
         return found[0]
 
     def _send_plug(self, frame):
-        if self._serial is None:
+        if self._plug_ser is None:
             if self._stop.is_set():
                 raise IOError("stopped")
             import serial
             s = serial.Serial()
-            s.port, s.baudrate, s.timeout, s.write_timeout = self._plug_port_name(), self.plug_baud, 1, 1
+            # "all": a plug that stops answering must not hold the cable's frames up for a second
+            s.port, s.baudrate, s.timeout = self._plug_port_name(), self.plug_baud, 1
+            s.write_timeout = 0.1 if self.multi else 1
             s.dtr = False                  # keep the board from being held in reset / bootloader
             s.rts = False
             s.exclusive = True
             s.open()
-            self._serial = s
+            self._plug_ser = s
             self._plug_ready_t = time.monotonic() + self.PLUG_BOOT_S
         if time.monotonic() < self._plug_ready_t:
             return                          # still booting after the port opened: hold the port, send nothing yet
-        self._serial.write(self.plug_frame(frame))
+        self._plug_ser.write(self.plug_frame(frame))
         # the plug makes its own break and timing; nothing to drain or wait out here
 
     def _serial_port(self):
@@ -1301,8 +1342,9 @@ class DmxOutput:
 
     def _send(self, frame):
         self.last_frame = frame
-        if self._backend_cfg == "auto" and self._serial is None and self._client is None:
-            self.backend = self._resolve_backend()
+        if self.multi:
+            self._send_multi(frame)
+            return
         if self.backend not in ("ola", "serial", "artnet", "plug"):
             self.sent += 1
             return
@@ -1341,6 +1383,7 @@ class DmxOutput:
                 except Exception:
                     pass
                 self._serial = None
+            self._close_plug()
             self._err = "%s: %s" % (type(exc).__name__, exc)
             if self._down_since is None:
                 self._down_since = time.monotonic()
@@ -1352,6 +1395,207 @@ class DmxOutput:
             if self.backend == "serial":
                 self._usb_heal()
 
+    def _close_plug(self):
+        if self._plug_ser is not None:
+            try:
+                self._plug_ser.close()
+            except Exception:
+                pass
+            self._plug_ser = None
+
+    def _close_serial(self):
+        if self._serial is not None:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+
+    def _close_udp(self):
+        if self._udp is not None:
+            try:
+                self._udp.close()
+            except Exception:
+                pass
+            self._udp = None
+
+    def _close_ola(self):
+        self._client = None
+
+    def _send_ola(self, frame):
+        """OLA keeps the cable refreshed itself, so as a sink of "all" it only gets changed frames plus a keepalive."""
+        t = time.monotonic()
+        if frame == self._ola_last and t - self._ola_t < self.KEEPALIVE_S:
+            return
+        if self._client is None:
+            from ola.StreamingClient import StreamingClient
+            self._client = StreamingClient()
+        self._client.SendDmx(self.universe, array.array("B", frame))
+        self._ola_last, self._ola_t = frame, t
+
+    # ---- the "all" backend ------------------------------------------------------------------------------------
+    # Every frame goes to every output whose device is there. The devices are looked for about once a second (a glob
+    # per frame would be 40 a second); an absent one is skipped silently, and sending starts the moment it appears. An
+    # output that errors is closed and retried on its own back-off (_DmxSink), so one dead output never stalls
+    # another or the 40 Hz loop. The order is cable, plug on USB, Wi-Fi, OLA: the cable's send is the one that
+    # takes ~23 ms, so with only a cable the timing is exactly the "serial" backend's.
+    PROBE_S = 1.0
+    MULTI_GRACE_S = 6.0             # at start-up an ArtPollReply may not have come yet: "starting", not "no output"
+
+    def _make_sinks(self):
+        return [_DmxSink("serial", self._send_serial, self._close_serial),
+                _DmxSink("plug", self._send_plug, self._close_plug),
+                _DmxSink("artnet", self._send_artnet, self._close_udp),
+                _DmxSink("ola", self._send_ola, self._close_ola)]
+
+    def _ola_importable(self):
+        if self._ola_ok is None:
+            try:
+                import importlib.util
+                self._ola_ok = importlib.util.find_spec("ola") is not None
+            except Exception:
+                self._ola_ok = False
+        return self._ola_ok
+
+    def _probe(self, now):
+        """Which outputs have a device right now. Cheap: a few globs, once a second."""
+        self._present_t = now
+        if self.port != "auto":
+            cable = [self.port]
+        else:
+            cable = sorted(glob.glob("/dev/cu.usbserial-*")) or sorted(glob.glob("/dev/ttyUSB*"))
+        if self.plug_port != "auto":
+            usb = [self.plug_port]
+        else:
+            usb = sorted(glob.glob("/dev/cu.usbmodem*")) or sorted(glob.glob("/dev/ttyACM*"))
+        self.backend = "serial" if cable else "ola"         # what "auto" always called the cable-or-OLA fallback
+        if self._plug_thread_wanted():
+            self._start_discovery()
+        found = bool(self.plugs) or self.broadcast or bool(self.plugs_found())
+        for sk in self._sinks:
+            if sk.kind == "serial":
+                here, sk.name = bool(cable), os.path.basename(cable[0]) if cable else "USB-DMX cable"
+            elif sk.kind == "plug":
+                here, sk.name = bool(usb), os.path.basename(usb[0]) if usb else "DMX plug"
+            elif sk.kind == "artnet":
+                here, sk.name = found, "Wi-Fi plugs"
+            else:                                           # OLA: the Pi's fallback while no cable is plugged in
+                here, sk.name = (not cable) and self._ola_importable(), "OLA"
+            if here and not sk.is_present:
+                sk.retry_at, sk.backoff, sk.err, sk.down_since = 0.0, sk.BACKOFF_MIN, None, None
+            elif not here and sk.is_present:
+                sk.close()                                  # unplugged: let go of the handle, quietly
+                sk.err, sk.down_since, sk.ok_t = None, None, 0.0
+            sk.is_present = here
+        names = {(o["kind"], o["name"]) for o in self.outputs() if o["ok"]}
+        if self._ok_names is not None and names != self._ok_names:
+            for k, n in sorted(names - self._ok_names):
+                print("[DMX] output joined: %s %s" % (k, n))
+                _diag_record("DMX", "output joined: %s %s" % (k, n))
+            for k, n in sorted(self._ok_names - names):
+                print("[DMX] output left: %s %s" % (k, n))
+                _diag_record("DMX", "output left: %s %s" % (k, n))
+        self._ok_names = names
+
+    def _plug_thread_wanted(self):
+        return self._poll_thread is None and bool(self.plug_poll_to) and not self.plugs
+
+    def _start_discovery(self):
+        self._poll_thread = threading.Thread(target=self._discover_loop, daemon=True, name="artnet-poll")
+        self._poll_thread.start()
+
+    @staticmethod
+    def _sink_ok(sk, now):
+        return sk.is_present and sk.down_since is None and sk.ok_t > 0 and now - sk.ok_t < 3.0
+
+    def outputs(self):
+        """What the DMX tile lists: [{"kind": "wired"|"plug-usb"|"wireless", "name", "ok", "err"}], one per output
+        that has a device (an absent one is not listed), one per Wi-Fi plug."""
+        now = time.monotonic()
+        out = []
+        if self.multi:
+            for sk in self._sinks:
+                if not sk.is_present:
+                    continue
+                ok = self._sink_ok(sk, now)
+                if sk.kind == "artnet":
+                    names = list(self.plugs) or [(p["name"] or p["ip"]) for p in self.plugs_found()]
+                    out += [{"kind": "wireless", "name": n, "ok": ok, "err": sk.err} for n in names]
+                else:
+                    out.append({"kind": "plug-usb" if sk.kind == "plug" else "wired", "name": sk.name,
+                                "ok": ok, "err": sk.err})
+            return out
+        if self.backend not in ("ola", "serial", "artnet", "plug"):
+            return out
+        ok = self._down_since is None and bool(self._ok_t) and now - self._ok_t < 3.0
+        if self.backend == "artnet":
+            names = list(self.plugs) or [(p["name"] or p["ip"]) for p in self.plugs_found()]
+            return [{"kind": "wireless", "name": n, "ok": ok, "err": self._err} for n in names]
+        name = {"serial": self.port if self.port != "auto" else "USB-DMX cable", "ola": "OLA",
+                "plug": self.plug_port if self.plug_port != "auto" else "DMX plug"}[self.backend]
+        return [{"kind": "plug-usb" if self.backend == "plug" else "wired", "name": name,
+                 "ok": ok, "err": self._err}]
+
+    def _send_multi(self, frame):
+        if not self._sinks:
+            self._sinks = self._make_sinks()
+        now = time.monotonic()
+        if self._multi_t0 is None:
+            self._multi_t0 = now
+        if now - self._present_t >= self.PROBE_S:
+            self._probe(now)
+        sent = False
+        for sk in self._sinks:
+            if not sk.is_present or now < sk.retry_at:
+                continue
+            try:
+                sk.send(frame)
+            except Exception as exc:
+                self._sink_failed(sk, exc)
+            else:
+                sent = True
+                sk.ok_t = time.monotonic()
+                sk.err, sk.down_since, sk.backoff, sk.warned = None, None, sk.BACKOFF_MIN, False
+        now = time.monotonic()
+        if sent:
+            self.sent += 1
+        if any(self._sink_ok(sk, now) for sk in self._sinks):
+            self._warned = False
+            self._ok_t = now
+            self._err = None
+            if self._down_since is not None:
+                _tm_event("DMX-BACK", "DMX output working again after %.0fs" % (now - self._down_since), sev=1)
+                self._down_since = None
+            return
+        # nothing works: say why, and once the start-up grace is over, raise the one alarm
+        errs = [sk.err for sk in self._sinks if sk.is_present and sk.err]
+        self._err = errs[0] if errs else ("no DMX output found (no cable, no plug on USB, no plug on Wi-Fi)")
+        if self._down_since is None and now - self._multi_t0 >= self.MULTI_GRACE_S:
+            self._down_since = now
+            _tm_event("DMX-LOST", "no DMX output working (%s)" % (self._err,), sev=3)
+            if not self._warned:
+                self._warned = True
+                print("[DMX] no output working (%s) -- retrying quietly" % (self._err,))
+                _diag_record("DMX", "no output working: %s" % (self._err,))
+
+    def _sink_failed(self, sk, exc):
+        now = time.monotonic()
+        try:
+            sk.close()
+        except Exception:
+            pass
+        sk.err = "%s: %s" % (type(exc).__name__, exc)
+        if sk.down_since is None:
+            sk.down_since = now
+        sk.retry_at = now + sk.backoff
+        sk.backoff = min(sk.BACKOFF_MAX, sk.backoff * 2)
+        if not sk.warned:
+            sk.warned = True
+            print("[DMX] %s output failed (%s) -- retrying quietly" % (sk.kind, sk.err))
+            _diag_record("DMX", "%s output failed: %s" % (sk.kind, sk.err))
+        if sk.kind == "serial":
+            self._usb_heal(sk.down_since)
+
     # A jammed USB controller (2026-10-18): one of the C-Media audio dongles on the hub stopped
     # answering, and within 30 s every device on the Pi's one USB chip (VL805) timed out (-110),
     # the DMX cable too -- swivels and lasers frozen for 20 minutes. Replugging does nothing
@@ -1362,9 +1606,11 @@ class DmxOutput:
     USB_HEAL_AFTER_S = 15.0
     USB_HEAL_EVERY_S = 600.0
 
-    def _usb_heal(self):
+    def _usb_heal(self, since=None):
+        """`since`: when the cable started failing (the "all" backend passes its cable sink's own time)."""
         now = time.monotonic()
-        if (self._down_since is None or now - self._down_since < self.USB_HEAL_AFTER_S
+        since = self._down_since if since is None else since
+        if (since is None or now - since < self.USB_HEAL_AFTER_S
                 or (self._usb_reset_t is not None
                     and now - self._usb_reset_t < self.USB_HEAL_EVERY_S)
                 or not sys.platform.startswith("linux")):
@@ -1387,7 +1633,7 @@ class DmxOutput:
             return
         self._usb_reset_t = now
         msg = "DMX cable stuck %.0fs while plugged in -- resetting the USB controller %s" % (
-            now - self._down_since, addr)
+            now - since, addr)
         print("[DMX] " + msg)
         _diag_record("USB-RESET", msg)
         _tm_event("USB-RESET", msg, sev=3)
@@ -1416,6 +1662,7 @@ class DmxOutput:
                 self._serial.close()
             except Exception:
                 pass
+        self._close_plug()
 
 
 _DMX = [None]
