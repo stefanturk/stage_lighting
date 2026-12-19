@@ -519,7 +519,9 @@ def main():
     print(f"\nStage Lighting  [{mode}]")
     print(f"  LAN:   {lan_url}")
     print(f"  mDNS:  {mdns_url}  ← use this on iPad\n")
-    if webbrowser:
+    # A test/prototype run (--sim, or STAGE_NO_BROWSER=1) never opens a browser tab: every start used to pop a new
+    # Chrome window, dozens in a testing session. Drive it with headless tests or open the printed URL by hand.
+    if webbrowser and not args.sim and not os.environ.get("STAGE_NO_BROWSER"):
         threading.Timer(0.5, lambda: webbrowser.open(lan_url)).start()
 
     # Sub-default GIL switch interval: with several compute threads (scene loop, strip
