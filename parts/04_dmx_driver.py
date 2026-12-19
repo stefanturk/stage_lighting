@@ -166,7 +166,12 @@ class DmxOutput:
                 # first /dev/cu.usbmodem* or /dev/ttyACM*; the eval board's UART bridge is /dev/cu.usbserial*
                 # and so has to be named, since "auto" would mistake it for the plain DMX cable).
                 "plugs": [], "broadcast": False, "artnet_universe": 0,
-                "plug_port": "auto", "plug_baud": 115200}
+                "plug_port": "auto", "plug_baud": 115200,
+                # Finding plugs by itself: ArtPoll every plug_poll_s, keep the ArtPollReply nodes whose short
+                # name starts with plug_name (the plug answers "DMX-plug-<4 digits>"). A plug unheard for
+                # plug_lost_s drops off the list. A non-empty "plugs" list is an override: only those IPs.
+                "plug_name": "DMX-plug", "plug_poll_s": 5.0, "plug_lost_s": 30.0,
+                "plug_poll_to": ["255.255.255.255"]}
     # Moving heads (settings "dmx" -> "heads"), a second fixture profile on the same universe.
     # 13-channel layout confirmed by eye on the first head, 2026-10-13 (address A010):
     #   1 pan (0..255 = ~450 deg)   2 tilt (128 = straight up; lower leans toward the plug side)
@@ -315,6 +320,13 @@ class DmxOutput:
         self.plug_port = str(c["plug_port"])
         self.plug_baud = max(9600, int(c["plug_baud"]))
         self._udp = None            # Art-Net socket, opened on the first frame
+        self.plug_name = str(c["plug_name"])
+        self.plug_poll_s = max(0.5, float(c["plug_poll_s"]))
+        self.plug_lost_s = max(self.plug_poll_s * 2, float(c["plug_lost_s"]))
+        self.plug_poll_to = [str(x) for x in (c["plug_poll_to"] or [])]
+        self._found = {}            # ip -> {"name", "long", "port", "t"} from ArtPollReply
+        self._found_lock = threading.Lock()
+        self._poll_thread = None
         self._art_seq = 0
         self._plug_ready_t = 0.0    # the plug resets when its port opens: no frames until then
         self.backend = self._resolve_backend()
@@ -787,6 +799,8 @@ class DmxOutput:
         else:
             state = "starting"
         return {"state": state, "backend": self.backend,
+                "plugs": ([p["ip"] for p in self.plugs_found()] if self.backend == "artnet" and not self.plugs
+                          else list(self.plugs)),
                 "count": (self.count + len(self.head_starts) + (1 if self.amki_start else 0)
                           + len(self.hex_starts) + len(self.scorp_starts)),
                 "hz": round(self.rate, 1), "err": self._err,
@@ -1105,6 +1119,86 @@ class DmxOutput:
         data = b"\x00" + bytes(frame[:512])
         return b"\x7e\x06" + len(data).to_bytes(2, "little") + data + b"\xe7"
 
+    ARTNET_POLL = b"Art-Net\0" + b"\x00\x20" + b"\x00\x0e" + b"\x00\x00"      # ArtPoll: opcode 0x2000, TalkToMe 0
+
+    @staticmethod
+    def parse_poll_reply(data, addr):
+        """ArtPollReply (opcode 0x2100) -> {"ip","port","name","long"} or None. IP at 10..13, port at 14..15 (low
+        byte first), short name 18 bytes at 26, long name 64 bytes at 44. An all-zero IP falls back to the sender."""
+        if len(data) < 108 or data[:8] != b"Art-Net\0" or data[8:10] != b"\x00\x21":
+            return None
+        ip = ".".join(str(b) for b in data[10:14])
+        if ip == "0.0.0.0":
+            ip = addr[0]
+        port = data[14] | (data[15] << 8) or 6454
+        def text(a, b):
+            return data[a:b].split(b"\0", 1)[0].decode("ascii", "replace").strip()
+        return {"ip": ip, "port": port, "name": text(26, 44), "long": text(44, 108)}
+
+    def _poll_targets(self):
+        out = []
+        for t in self.plug_poll_to:
+            host, _, prt = t.partition(":")
+            out.append((host, int(prt) if prt.isdigit() else self.ARTNET_PORT))
+        return out
+
+    def _discover_loop(self):
+        """Background: ArtPoll every plug_poll_s, collect ArtPollReply. Never blocks the sender, never raises."""
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except (AttributeError, OSError):
+                pass
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                sock.bind(("", self.ARTNET_PORT))       # nodes may answer to the broadcast port
+            except OSError:
+                sock.bind(("", 0))                      # busy: unicast replies still reach this port
+            sock.settimeout(0.2)
+            next_poll = 0.0
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now >= next_poll:
+                    next_poll = now + self.plug_poll_s
+                    for tgt in self._poll_targets():
+                        try:
+                            sock.sendto(self.ARTNET_POLL, tgt)
+                        except OSError:
+                            pass
+                try:
+                    data, addr = sock.recvfrom(1024)
+                except socket.timeout:
+                    data = None
+                except OSError:
+                    time.sleep(0.2)
+                    continue
+                if data:
+                    r = self.parse_poll_reply(data, addr)
+                    if r and r["name"].lower().startswith(self.plug_name.lower()):
+                        with self._found_lock:
+                            r["t"] = time.monotonic()
+                            self._found[r["ip"]] = r
+        except Exception as exc:
+            _diag_record("DMX", "plug discovery stopped: %s" % (exc,))
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    def plugs_found(self):
+        """Plugs heard from lately: [{"ip","port","name","long","age_s"}], newest list, oldest dropped."""
+        now = time.monotonic()
+        with self._found_lock:
+            for ip in [k for k, v in self._found.items() if now - v["t"] > self.plug_lost_s]:
+                del self._found[ip]
+            return [dict(ip=v["ip"], port=v["port"], name=v["name"], long=v["long"], age_s=round(now - v["t"], 1))
+                    for v in sorted(self._found.values(), key=lambda v: v["ip"])]
+
     def _send_artnet(self, frame):
         if self._udp is None:
             if self._stop.is_set():
@@ -1112,17 +1206,23 @@ class DmxOutput:
             self._udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self._udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             self._udp.setblocking(False)
-        targets = list(self.plugs)
+        if self.plugs:                                      # the manual list overrides discovery
+            targets = [(ip, self.ARTNET_PORT) for ip in self.plugs]
+        else:
+            if self._poll_thread is None and self.plug_poll_to:
+                self._poll_thread = threading.Thread(target=self._discover_loop, daemon=True, name="artnet-poll")
+                self._poll_thread.start()
+            targets = [(p["ip"], p["port"]) for p in self.plugs_found()]
         if self.broadcast:
-            targets.append("255.255.255.255")
+            targets.append(("255.255.255.255", self.ARTNET_PORT))
         if not targets:
-            raise IOError("no plug IPs set (settings dmx -> plugs) and broadcast is off")
+            raise IOError("no plugs found yet (listening for ArtPollReply) and none set in settings dmx -> plugs")
         self._art_seq = (self._art_seq % 255) + 1          # 1..255; 0 would mean "sequence off"
         pkt = self.artnet_packet(self._art_seq, self.artnet_universe, frame)
         bad = None
-        for ip in targets:                                  # one dead plug must not starve the others
+        for tgt in targets:                                 # one dead plug must not starve the others
             try:
-                self._udp.sendto(pkt, (ip, self.ARTNET_PORT))
+                self._udp.sendto(pkt, tgt)
             except BlockingIOError:
                 pass                                        # a full socket buffer: drop this frame, like Wi-Fi would
             except OSError as exc:

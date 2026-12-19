@@ -100,8 +100,101 @@ out = D({"backend": "artnet", "count": 1, "plugs": []})
 out.set_rgb(out.par_start(0), 10, 10, 10)
 time.sleep(0.6)
 stt = out.status()
-check("Art-Net with no IPs is reported down", stt and stt["state"] == "down" and "plug IPs" in (stt["err"] or ""), str(stt))
+check("Art-Net with no IPs is reported down", stt and stt["state"] == "down" and "no plugs found" in (stt["err"] or ""), str(stt))
 out.stop()
+
+# 4b. discovery: a fake plug answers ArtPoll; the sender then finds it by itself and sends it the same frame
+def reply(ip, port, name, long="Stage test plug"):
+    r = bytearray(239)
+    r[0:8] = b"Art-Net\0"
+    r[8:10] = b"\x00\x21"
+    r[10:14] = bytes(int(x) for x in ip.split("."))
+    r[14], r[15] = port & 0xFF, port >> 8
+    r[26:26 + len(name)] = name.encode()
+    r[44:44 + len(long)] = long.encode()
+    return bytes(r)
+
+
+import threading
+resp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+resp.bind(("127.0.0.1", 0))
+resp.settimeout(0.05)
+rport = resp.getsockname()[1]
+polls, frames_rx, stop_resp = [], [], threading.Event()
+
+
+def responder():
+    while not stop_resp.is_set():
+        try:
+            d, a = resp.recvfrom(2048)
+        except socket.timeout:
+            continue
+        if d[8:10] == b"\x00\x20":
+            polls.append(d)
+            resp.sendto(reply("127.0.0.1", rport, "DMX-plug-2170"), a)             # the real plug's name style
+        elif d[8:10] == b"\x00\x50":
+            frames_rx.append(d)
+
+
+# a stranger that answers too: not a plug, so it must never get our frames
+other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+other.bind(("127.0.0.1", 0))
+other.settimeout(0.05)
+oport = other.getsockname()[1]
+other_rx = []
+
+
+def stranger():
+    while not stop_resp.is_set():
+        try:
+            d, a = other.recvfrom(2048)
+        except socket.timeout:
+            continue
+        if d[8:10] == b"\x00\x20":
+            other.sendto(reply("127.0.0.1", oport, "Console-node"), a)
+        else:
+            other_rx.append(d)
+
+
+th = [threading.Thread(target=responder, daemon=True), threading.Thread(target=stranger, daemon=True)]
+for x in th:
+    x.start()
+probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+probe.bind(("127.0.0.1", 0))
+D.ARTNET_PORT = probe.getsockname()[1]
+probe.close()
+out = D({"backend": "artnet", "count": 1, "plugs": [], "plug_poll_s": 0.5,
+         "plug_poll_to": ["127.0.0.1:%d" % rport, "127.0.0.1:%d" % oport]})
+out.set_rgb(out.par_start(0), 200, 100, 50)
+time.sleep(1.6)
+fp = out.plugs_found()
+check("discovery: the plug is listed by its own name", [p["name"] for p in fp] == ["DMX-plug-2170"], str(fp))
+check("discovery: the other Art-Net node is not listed", all(p["name"] != "Console-node" for p in fp))
+check("discovery: an ArtPoll is exact (opcode 0x2000, v14)", polls and polls[0] == b"Art-Net\x00\x00\x20\x00\x0e\x00\x00",
+      str(polls[:1]))
+check("discovery: polled again every plug_poll_s", len(polls) >= 2, "%d polls" % len(polls))
+check("discovery: the listed plug gets the frames", len(frames_rx) > 20 and len(frames_rx[-1]) == 530, "%d" % len(frames_rx))
+check("discovery: the other node gets no frames", not [d for d in other_rx if d[8:10] == b"\x00\x50"])
+check("discovery: status lists the plug and is ok", out.status()["plugs"] == ["127.0.0.1"] and out.status()["state"] == "ok",
+      str(out.status()))
+out.stop()
+# manual override: only the listed IP gets frames, nothing is polled
+n0 = len(polls)
+out = D({"backend": "artnet", "count": 1, "plugs": ["127.0.0.1"], "plug_poll_s": 0.5,
+         "plug_poll_to": ["127.0.0.1:%d" % rport]})
+out.set_rgb(out.par_start(0), 1, 2, 3)
+time.sleep(1.0)
+check("override: a manual list stops discovery", len(polls) == n0, "%d new polls" % (len(polls) - n0))
+out.stop()
+stop_resp.set()
+# a plug that goes quiet drops off the list
+dd = D({"backend": "null", "plug_lost_s": 1.0, "plug_poll_s": 0.5})
+dd._found["10.0.0.5"] = {"ip": "10.0.0.5", "port": 6454, "name": "DMX-plug-1", "long": "", "t": time.monotonic() - 5}
+check("discovery: a plug unheard for plug_lost_s drops off", dd.plugs_found() == [])
+check("ArtPollReply with a zero IP falls back to the sender",
+      D.parse_poll_reply(reply("0.0.0.0", 6454, "DMX-plug-9"), ("192.168.8.77", 6454))["ip"] == "192.168.8.77")
+check("a short or wrong packet is ignored", D.parse_poll_reply(b"Art-Net\0\x00\x50" + bytes(20), ("1.1.1.1", 1)) is None)
+D.ARTNET_PORT = 6454
 
 # 5. USB plug through a pseudo-terminal
 master, slave = pty.openpty()
