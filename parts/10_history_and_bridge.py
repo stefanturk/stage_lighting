@@ -960,7 +960,8 @@ BRIDGE_WEAK_GAP_S = 600.0       # and then not again for this long — it's a nu
 _BRIDGE_SEP = "@@@"
 _BRIDGE_ROUTER_CMD = ("iwinfo {sta} info; echo " + _BRIDGE_SEP +
                       "; ip -4 route show default; echo " + _BRIDGE_SEP +
-                      "; uci -q show wireless")
+                      "; uci -q show wireless; echo " + _BRIDGE_SEP +
+                      "; iwinfo {ap} assoclist")
 _ROUTE_GW_RE = re.compile(r'default via (\d+\.\d+\.\d+\.\d+)')
 _PING_RTT_RE = re.compile(r'time[=<]([\d.]+)\s*ms')
 
@@ -970,7 +971,7 @@ def parse_router_bridge(text):
     uplink is _parse_uplink_info's dict, or None when the client radio isn't associated (no
     "Mode: Client" — iwinfo prints nothing useful for a down sta interface). Never raises."""
     parts = (text or "").split(_BRIDGE_SEP)
-    parts += [""] * (3 - len(parts))
+    parts += [""] * (4 - len(parts))
     try:
         uplink = _parse_uplink_info(parts[0])
     except Exception:
@@ -978,8 +979,16 @@ def parse_router_bridge(text):
     if uplink is not None and not uplink.get("ssid"):
         uplink = None               # a client interface with no ESSID is not associated
     m = _ROUTE_GW_RE.search(parts[1])
+    # 2026-12-19: the 4th section is the rig router's own station table, so the Pi (which is not
+    # the AP) can still log each strip's signal. {mac: snr}; empty when the section is missing.
+    stations = {}
+    for mac, signal_dbm, noise_dbm, snr in _ASSOC_RE.findall(parts[3]):
+        try:
+            stations[mac.lower()] = int(snr) if snr else int(signal_dbm) - int(noise_dbm)
+        except ValueError:
+            pass
     return {"uplink": uplink, "gateway": m.group(1) if m else None,
-            "names": _parse_wifi_names(parts[2])}
+            "names": _parse_wifi_names(parts[2]), "stations": stations}
 
 
 def _router_ssh_key():
@@ -1014,7 +1023,7 @@ def _router_run(remote_cmd):
 def read_router_bridge():
     """Ask the router about its bridge. Returns parse_router_bridge's dict, or None when the
     router can't be asked. See _router_run."""
-    out = _router_run(_BRIDGE_ROUTER_CMD.format(sta=_sta_iface()))
+    out = _router_run(_BRIDGE_ROUTER_CMD.format(sta=_sta_iface(), ap=_wifi_iface()))
     return None if out is None else parse_router_bridge(out)
 
 

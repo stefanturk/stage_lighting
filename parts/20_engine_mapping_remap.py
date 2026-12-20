@@ -847,6 +847,7 @@ class _EngineMappingRemapMixin:
                         load_settings().get('bridge_gateway')
                     rtts = bridge_ping(gw) if gw else None
                     self._bridge_poll(router, rtts, BRIDGE_PINGS)
+                    self._ingest_router_stations((router or {}).get("stations"))
                 except Exception as e:
                     print("[Bridge] poll failed: %r" % (e,))
 
@@ -908,6 +909,27 @@ class _EngineMappingRemapMixin:
                     _crash_log(f"diag sampler error (continuing): {e!r}")
 
         threading.Thread(target=_diag_sampler, daemon=True).start()
+
+    def _ingest_router_stations(self, stations):
+        """Fold the router's station table ({mac: snr}, read over SSH by the bridge poll) into
+        the same smoothed signal the AP-side monitor keeps. The Pi is not the AP, so without
+        this every strip's signal read '?' in the logs and the UI. Only our own bulbs' MACs are
+        kept, exactly as _signal_monitor does. Does NOT touch the fault logic (that reads
+        read_wifi_signal() directly), so this changes what is shown and logged, nothing else."""
+        if not stations:
+            return
+        ip2mac = self._cached_ip_to_mac or {}
+        bulb_macs = {ip2mac.get(ip) for ip in self.light_map if ip is not None}
+        bulb_macs.discard(None)
+        a = self.SIGNAL_EMA_ALPHA
+        for mac, snr in stations.items():
+            if mac not in bulb_macs:
+                continue
+            prev = self.signal_ema.get(mac)
+            self.signal_ema[mac] = snr if prev is None else a * snr + (1 - a) * prev
+        for mac in list(self.signal_ema):
+            if mac not in bulb_macs:
+                del self.signal_ema[mac]
 
     def signal_levels(self):
         """Per stage-position smoothed signal level for the UI. Returns a list
