@@ -12279,12 +12279,17 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
   }
   // Chart time (on-time) to a real clock time, through the power-on it falls in.
-  function _fmtClock(u) {
+  // 12-hour ("5:29 PM", or "5:29:47 PM" with secs) -- not 24-hour, which read as "17:29".
+  function _fmtClock(u, secs) {
     const segs = (_healthView && _healthView.segs) || [];
     let g = segs.length ? segs[0] : { off: 0, t0: _healthData.t0_wall };
     segs.forEach(x => { if (x.off <= u) g = x; });
     const d = new Date((g.t0 + u - g.off) * 1000);
-    return d.toTimeString().slice(0, 8);
+    let h = d.getHours();
+    const ap = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    const p2 = n => (n < 10 ? '0' : '') + n;
+    return h + ':' + p2(d.getMinutes()) + (secs ? ':' + p2(d.getSeconds()) : '') + ' ' + ap;
   }
   function _hEsc(t) {
     return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -12494,7 +12499,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       const tt = t0 + span * i / 4, px = L + (W - L) * i / 4;
       const anchor = i === 0 ? 'start' : i === 4 ? 'end' : 'middle';
       s += '<text x="' + px.toFixed(1) + '" y="' + y + '" ' + HEALTH_AXIS +
-           ' text-anchor="' + anchor + '">' + _fmtClock(tt).slice(0, clk) + '</text>';
+           ' text-anchor="' + anchor + '">' + _fmtClock(tt, clk === 8) + '</text>';
     }
     return s;
   }
@@ -12704,14 +12709,14 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     if (_healthSel === null) { box.hidden = true; box.innerHTML = ''; return; }
     box.hidden = false;
     const inWin = _healthEvents().filter(e => Math.abs(e[0] - _healthSel) <= HEALTH_SEL_S);
-    let html = '<div class="d-head">around <b>' + _fmtClock(_healthSel).slice(0, 5) +
+    let html = '<div class="d-head">around <b>' + _fmtClock(_healthSel) +
                '</b> · 1 minute either side · <a data-close href="javascript:void 0" ' +
                'style="color:#888">close</a></div>';
     if (!inWin.length) html += '<div class="health-row">nothing happened here</div>';
     inWin.forEach(e => {
       html += '<div class="health-row"><span class="r-dot" style="background:' +
               HEALTH_COLOR[HEALTH_KINDS[e[1]][0]] + '"></span><span class="r-t">' +
-              _fmtClock(e[0]) + '</span><span>' + _hEsc(_healthTitle(e)) +
+              _fmtClock(e[0], true) + '</span><span>' + _hEsc(_healthTitle(e)) +
               (e[5] > 1 ? ' (×' + e[5] + ')' : '') + '</span></div>';
     });
     box.innerHTML = html;
@@ -12729,7 +12734,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       (p.name ? _hEsc(p.name) + ' (Light ' + p.light + ')' : 'Light ' + p.light) + '</span>' +
       '<span class="p-ip">' + _hEsc(p.ip) + '</span><span>' +
       p.drops + ' drop' + (p.drops === 1 ? '' : 's') + ' · ' + _fmtDur(p.down_s) + ' down' +
-      ' · last ' + _fmtClock(_healthView.cur + p.last_t).slice(0, 5) + ' · ' + _hEsc(p.cause) +
+      ' · last ' + _fmtClock(_healthView.cur + p.last_t) + ' · ' + _hEsc(p.cause) +
       (p.down_now ? ' · <span class="p-now">DOWN NOW</span>' : '') + '</span></div>').join('');
   }
 
