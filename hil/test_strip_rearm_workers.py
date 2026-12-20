@@ -142,8 +142,10 @@ def main():
         time.sleep(0.2)
         check("a bridged strip that still pings is NOT re-armed after lost replies",
               BRIDGE not in eng.rearmed, "%r" % (sorted(set(eng.rearmed)),))
-        check("...but a local strip keeps the old rule (its misses are real on our own AP)",
-              LOCAL in eng.rearmed, "%r" % (sorted(set(eng.rearmed)),))
+        # 2026-12-19: this used to say the opposite for a local strip. The Pi's own network lost
+        # replies the same way (two strips re-armed every 2-4 min all day, both pinging fine).
+        check("...and neither is a local strip that still pings",
+              LOCAL not in eng.rearmed, "%r" % (sorted(set(eng.rearmed)),))
     finally:
         eng._strip_watch_stop.set()
         sl._icmp_alive = real_ping

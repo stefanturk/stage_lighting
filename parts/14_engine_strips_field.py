@@ -1692,9 +1692,10 @@ class _EngineStripsFieldMixin:
                         # rate, 1,305 re-arms in 75 minutes, each a visible blink on an H61D3).
                         # A strip that really power-cycled is off the wifi for ~10s and fails
                         # the ping, so it still gets its re-arm when it comes back.
-                        if (misses[ip] == threshold
-                                and any(ip.startswith(p) for p in bridge_prefixes)
-                                and _icmp_alive(ip, timeout_s=2.0)):
+                        # 2026-12-19: this used to be bridged strips only. The Pi's own
+                        # network lost probe replies just the same (two strips re-armed every
+                        # 2-4 min all day, both pinging fine from the Pi), so it covers every strip.
+                        if misses[ip] == threshold and _icmp_alive(ip, timeout_s=2.0):
                             misses[ip] = 0
             except Exception as e:
                 # Was a bare `pass`. This loop is the only thing that re-arms a strip, so an
