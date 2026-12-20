@@ -13,3 +13,5 @@ You control it from a web page (phone, iPad or computer on the same network).
 Needs Python 3.12 or older (the server uses `audioop`). Packages for the Mac app: `requirements.txt`.
 
 Made for one person's rig and shared as is: expect rough edges, and read the code before pointing it at your own lights.
+
+Licensed under the MIT License (see `LICENSE`).
