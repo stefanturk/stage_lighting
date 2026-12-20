@@ -148,6 +148,24 @@ def main():
         w._enabled = False
         pump.join(timeout=1.0)
 
+    print("a feed that dies in the MIDDLE of a chunk is given up on too (2026-12-19)")
+    # The real unplug: the mixer vanished with only part of the next chunk in the pipe.
+    # select() said "ready", read() then waited for bytes that were never coming, so both capture
+    # threads sat in it for good and the rig never fell back to the USB aux dongles.
+    feed = ui24_audio._Consumer("kick")
+    feed._push(b"\x11\x00" * (sl.AUDIO_CAPTURE_CHUNK // 2))        # half a chunk, then silence for ever
+    got, t0 = [], time.time()
+    th = threading.Thread(target=lambda: got.append(feed.read(sl.AUDIO_CAPTURE_CHUNK * 2)), daemon=True)
+    th.start()
+    th.join(ui24_audio._Consumer.READ_GIVE_UP_S + 2.0)
+    check("a half-delivered chunk makes read() give up instead of blocking for ever",
+          bool(got) and got[0] == b"", "still blocked" if not got else "got %d bytes" % len(got[0]))
+    check("...within the give-up time",
+          bool(got) and time.time() - t0 < ui24_audio._Consumer.READ_GIVE_UP_S + 1.0)
+    full = ui24_audio._Consumer("kick")
+    full._push(b"\x22\x00" * sl.AUDIO_CAPTURE_CHUNK)
+    check("a full chunk still reads normally", len(full.read(sl.AUDIO_CAPTURE_CHUNK * 2)) == sl.AUDIO_CAPTURE_CHUNK * 2)
+
     print("with nothing to listen to, the published picture goes quiet and stays honest")
     # This is the half that un-silenced the rig. The loop ending is not enough -- something has
     # to keep saying "the room is quiet", or Auto Dim reads the last loud value for ever.

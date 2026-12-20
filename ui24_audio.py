@@ -24,6 +24,7 @@ job with its own retune.
 
 import os
 import re
+import select
 import json
 import platform
 import tempfile
@@ -184,6 +185,8 @@ class _Consumer:
     something other than what was asked for.
     """
 
+    READ_GIVE_UP_S = 2.0       # see read()
+
     def __init__(self, name):
         self.name = name
         self._r, self._w = os.pipe()
@@ -215,6 +218,16 @@ class _Consumer:
         """Blocking read of exactly nbytes, or short at EOF -- as a /dev/dsp read behaves."""
         out = bytearray()
         while len(out) < nbytes:
+            # The rest of a chunk normally arrives within one 8 ms block. When the mixer feed
+            # dies mid-chunk (2026-12-19: the mixer unplugged, then both capture threads sat
+            # in this read for good, so the rig never fell back to the USB aux dongles) it never
+            # will, and a bare blocking read waits for ever. Give up and report it as a closed
+            # device (empty read): the capture loop's own recovery then rebuilds the source.
+            try:
+                if not select.select([self._r], [], [], self.READ_GIVE_UP_S)[0]:
+                    return b""
+            except (OSError, ValueError):
+                break
             try:
                 chunk = os.read(self._r, nbytes - len(out))
             except OSError:
