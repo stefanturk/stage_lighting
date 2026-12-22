@@ -640,6 +640,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "auto": engine.auto_on,
                     "auto_length": engine.auto_length,
                     "mood_input": engine.mood_input,
+                    "mood_hears": engine.mood_hears,
                     **engine._auto_state_readout(),
                     "drift": engine.drift_amount,
                     "phase_origin": engine.phase_origin,

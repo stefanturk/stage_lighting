@@ -64,6 +64,8 @@ class _Eng(object):
     _mood_pending = None
     _mood_resync = True
     _mood_seen = None
+    _mood_sense = None
+    mood_hears = "drums"
     SCENE_GROUPS = sl.SceneEngine.SCENE_GROUPS
     AUTO_CONF_DARK_MAX = sl.SceneEngine.AUTO_CONF_DARK_MAX
     AUTO_CONF_NORMAL_MAX = sl.SceneEngine.AUTO_CONF_NORMAL_MAX

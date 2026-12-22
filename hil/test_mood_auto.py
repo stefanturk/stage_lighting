@@ -36,9 +36,10 @@ class Clock:
         return self.t
 
 
-def rig(length="mood", inp="drums"):
+def rig(length="mood", inp="auto"):
     e = object.__new__(SE)
     e.auto_length, e.mood_input = length, inp
+    e.mood_hears, e._mood_sense = "drums", None
     e._mood, e._mood_applied, e._mood_pending = None, None, None
     e._mood_last_bar, e._mood_t, e._mood_resync = -1, 0.0, True
     e._mood_seen, e._mood_since = None, 0
@@ -80,6 +81,15 @@ def main():
     check("a group is picked once per change, never repeated back to back",
           all(a != b for a, b in zip(groups, groups[1:])), str(groups))
 
+    # Auto input: a dense feed (steady level) is read as a full mix, and Mood still behaves.
+    check("auto starts out treating the feed as kick/snare", rig().mood_hears == "drums")
+    e6 = rig()
+    play(e6, clk, [(60, 16000, 14000)])
+    check("auto reads a dense feed as a full mix", e6.mood_hears == "mix", e6.mood_hears)
+    e7 = rig(inp="drums")
+    play(e7, clk, [(60, 16000, 14000)])
+    check("a manual choice is not overridden", e7.mood_hears == "drums", e7.mood_hears)
+
     # Steady song: warm-up adopts the band silently, then nothing changes.
     e2 = rig()
     play(e2, clk, [(90, 16000, 14000)])
@@ -106,7 +116,8 @@ def main():
     check("Mood has no timed window", e5._auto_window_beats() == SE.AUTO_SONG_WINDOW_BEATS)
     check("set_mood_input takes drums and mix, refuses others",
           e5.set_mood_input("mix") and e5.mood_input == "mix" and e5.set_mood_input("drums")
-          and not e5.set_mood_input("bass") and e5.mood_input == "drums")
+          and e5.set_mood_input("auto") and e5.mood_input == "auto"
+          and not e5.set_mood_input("bass") and e5.mood_input == "auto")
     check("silence leaves the band alone",
           (lambda e: (play(e, clk, [(40, 16000, 14000), (15, 0, 0)]), not e.picks)[1])(rig()))
 

@@ -62,6 +62,8 @@ class _Eng(object):
     _mood_pending = None
     _mood_resync = True
     _mood_seen = None
+    _mood_sense = None
+    mood_hears = "drums"
 
     def __init__(self, tempo_source="manual", scene="disco"):
         self.auto_on = True

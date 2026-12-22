@@ -102,5 +102,32 @@ a = [s.band for s in run(song(SHOW))]
 b = [s.band for s in run(song(SHOW))]
 check("deterministic", a == b)
 
+
+# Input sense: kick/snare-only feeds are spiky, full mixes are dense.
+def sense(frames, floor=FLOOR):
+    m = mv.MoodInputSense(floor)
+    out = None
+    for l, _ in frames:
+        out = m.feed(l, DT)
+    return out
+
+
+def spiky(secs, hit_db=85, gap_db=40):
+    rnd = random.Random(5)
+    f = []
+    for i in range(int(secs / DT)):
+        on = (i % 10) < 2                                  # a hit every half second, 100 ms long
+        f.append((db((hit_db if on else gap_db) + rnd.uniform(-2, 2)), 0.0))
+    return f
+
+
+check("sense: kick/snare-like feed is drums", sense(spiky(60)) == "drums")
+check("sense: dense full-mix-like feed is mix", sense(song([(60, 85, 78)])) == "mix")
+check("sense: says drums until it has heard enough", sense(song([(12, 85, 78)])) == "drums")
+check("sense: follows a change from drums to a mix", sense(spiky(40) + song([(90, 85, 78)])) == "mix")
+check("sense: a quiet stretch inside a mix does not flip it",
+      sense(song([(60, 85, 78), (15, 70, 60), (60, 85, 78)])) == "mix")
+check("sense: silence says nothing", sense(spiky(40) + song([(40, 10, 5)])) == "drums")
+
 print("\n%s" % ("all passed" if not fails else "FAILED: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)

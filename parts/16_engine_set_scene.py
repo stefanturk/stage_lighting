@@ -936,6 +936,7 @@ class _EngineSetSceneMixin:
             return False
         self.mood_input = value
         self._mood = None           # rebuilt with the new input hold on the next tick
+        self._mood_sense = None
         self._mood_resync = True
         return True
 
@@ -965,9 +966,16 @@ class _EngineSetSceneMixin:
         at = self.audio_tempo
         floor = float(getattr(at, "sound_floor", 0) or 0)
         if self._mood is None:
-            self._mood = Vibe(floor, input_hold_s=1.0 if self.mood_input == "drums" else 0.0)
+            self._mood = Vibe(floor)
+            self._mood_sense = MoodInputSense(floor)
             dt = 0.0
         v = self._mood
+        if self.mood_input == "auto":
+            self._mood_sense.floor = floor
+            self.mood_hears = self._mood_sense.feed(float(at.level_raw), max(0.0, min(dt, 0.5)))
+        else:
+            self.mood_hears = self.mood_input
+        v.input_hold_s = 1.0 if self.mood_hears == "drums" else 0.0
         v.floor = floor
         v.hold_s = 1.5 * max(0.05, self.tap.beat_seconds)      # "a beat or two"
         if not (0.0 < dt < 0.5):
