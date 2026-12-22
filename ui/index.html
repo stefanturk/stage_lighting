@@ -2987,6 +2987,17 @@
         <button data-len="2" onclick="setAutoLength('2')" style="min-height:36px;flex-basis:50px">32 bars</button>
         <button data-len="4" onclick="setAutoLength('4')" style="min-height:36px;flex-basis:50px">64 bars</button>
         <button data-len="song" onclick="setAutoLength('song')" style="min-height:36px;flex-basis:50px">Whole song</button>
+        <button data-len="mood" onclick="setAutoLength('mood')" style="min-height:36px;flex-basis:50px"
+                title="Changes scene when the music's vibe changes (loudness against the song's range, plus bass), on the next bar line, and holds until it changes again">Mood</button>
+      </div>
+    </div>
+    <!-- Mood only: what it listens to. -->
+    <div class="brightness-row" id="mood-input-row" style="display:none">
+      <span class="drift-label">mood<br>hears</span>
+      <div class="pt-row" id="mood-input-btns" style="flex:1;margin:0"
+           title="Kick/snare only holds the loudest recent hit for a second, so the gaps between hits do not read as quiet. Full mix reads the level as it comes.">
+        <button data-mi="drums" onclick="setMoodInput('drums')" style="min-height:36px;flex-basis:50px">Kick / snare</button>
+        <button data-mi="mix" onclick="setMoodInput('mix')" style="min-height:36px;flex-basis:50px">Full mix</button>
       </div>
     </div>
 
@@ -7224,6 +7235,10 @@ var qrcode = function() {
       const spd = sceneSpeedCache[currentScene] ?? 1;
       updateSpeedBtns(spd);
     }
+    if (data.mood_input !== undefined && data.mood_input !== moodInput && !cmdHeld('mood_input')) {
+      moodInput = data.mood_input;
+      _paintMoodInput();
+    }
     if (data.auto_length !== undefined && data.auto_length !== autoLength && !cmdHeld('auto_length')) {
       autoLength = data.auto_length;
       _paintAutoLength();
@@ -8083,6 +8098,23 @@ var qrcode = function() {
   function _paintAutoLength() {
     document.querySelectorAll('#auto-length-row button').forEach(b =>
       b.classList.toggle('on', b.dataset.len === autoLength));
+    const mr = document.getElementById('mood-input-row');
+    if (mr) mr.style.display = autoLength === 'mood' ? '' : 'none';
+  }
+  let moodInput = 'drums';
+  function _paintMoodInput() {
+    document.querySelectorAll('#mood-input-btns button').forEach(b =>
+      b.classList.toggle('on', b.dataset.mi === moodInput));
+  }
+  function setMoodInput(v) {
+    holdCmd('mood_input');
+    moodInput = v;
+    _paintMoodInput();
+    fetch('/mood_input', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value: v }),
+    }).catch(() => {});
   }
   function setAutoLength(v) {
     holdCmd('auto_length');
@@ -8376,7 +8408,9 @@ var qrcode = function() {
       return;
     }
     const label = autoGroup || '…';
-    el.textContent = autoLength === 'song'
+    el.textContent = autoLength === 'mood'
+      ? `${label} · mood`
+      : autoLength === 'song'
       ? `${label} · whole song · ${Math.round(autoWindowConf * 100)}%`
       : `${label} ${autoWindowBar}/${autoWindowBars} · ${Math.round(autoWindowConf * 100)}%`;
   }

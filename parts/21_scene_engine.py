@@ -796,7 +796,11 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # "Scene length": how many windows Auto Scene stays on one scene -- 1x = 16 bars, 2x = 32,
     # 4x = 64 (see _auto_window_beats). Restored 2026-11-28 without the old "On Change".
     AUTO_SONG_WINDOW_BEATS = 10 ** 9      # "Whole song": a window no real set reaches
-    AUTO_LENGTHS = {"1": 1, "2": 2, "4": 4, "song": 0}   # "song": 0 = no timed window, see _auto_window_beats
+    # "song" and "mood": 0 = no timed window, see _auto_window_beats. Mood changes scene when the
+    # music's vibe changes instead (_mood_tick).
+    AUTO_LENGTHS = {"1": 1, "2": 2, "4": 4, "song": 0, "mood": 0}
+    MOOD_MIN_AGE_BEATS = 4           # a vibe band must stand this long before the stage follows it
+    MOOD_INPUTS = ("drums", "mix")   # what Mood is listening to: kick/snare only, or a full mix
     # 2026-09: raised from 0.30/0.60 — tracking got good enough that confidence sat above 0.60
     # almost all the time, so DARK had effectively stopped firing. Shifted the whole scheme up:
     # DARK now needs genuinely uncertain tracking (<0.70) to fire, and CRAZY only becomes
@@ -1119,7 +1123,16 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # average takes (CRAZY outright vs random(STANDARD, CRAZY) on every decision after). See
         # _auto_choose_group.
         self._auto_first_decision = True
-        self.auto_length = "1"          # Scene length: "1" | "2" | "4" | "song" (_auto_window_beats)
+        self.auto_length = "1"          # Scene length: "1" | "2" | "4" | "song" | "mood" (_auto_window_beats)
+        self.mood_input = "drums"       # Mood listens to: "drums" (kick/snare only) | "mix" (full mix)
+        self._mood = None               # the Vibe measure, built when Mood is first on (_mood_tick)
+        self._mood_applied = None       # band the stage was last moved to; None = nothing yet
+        self._mood_pending = None       # band waiting for the next bar line
+        self._mood_last_bar = -1
+        self._mood_seen = None          # band the measure showed last tick, and the beat it began
+        self._mood_since = 0
+        self._mood_t = 0.0
+        self._mood_resync = True        # after a park/hold, adopt the current band without a pick
         # Last group a window boundary actually decided on ("DARK"/"STANDARD"/"CRAZY"), None before
         # the first decision. Published in /state (see _auto_state_readout) so the UI can show
         # what Auto Scene is doing, not just that it's on.

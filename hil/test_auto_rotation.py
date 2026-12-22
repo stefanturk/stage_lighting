@@ -57,6 +57,11 @@ class _Eng(object):
     _favorite_pool = sl.SceneEngine._favorite_pool
     _auto_pick_scene = sl.SceneEngine._auto_pick_scene
     _auto_state_readout = sl.SceneEngine._auto_state_readout
+    _mood_tick = sl.SceneEngine._mood_tick      # the loop calls it every tick; a no-op unless length is "mood"
+    _mood = None
+    _mood_pending = None
+    _mood_resync = True
+    _mood_seen = None
 
     def __init__(self, tempo_source="manual", scene="disco"):
         self.auto_on = True

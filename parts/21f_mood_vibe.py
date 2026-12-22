@@ -1,7 +1,7 @@
 """Mood: the "vibe" of the music, measured against THIS song's own recent range.
 
 Pure and stdlib-only on purpose: no audio device, no engine, no clock of its own. It is fed one
-(loudness, bass) pair per frame and says which band the vibe is in (DARK / STANDARD / CRAZY) and
+(loudness, bass) pair per frame and says which band the vibe is in (MOOD_DARK / MOOD_STANDARD / MOOD_CRAZY) and
 whether a drop or a hit just happened. The live wiring (Auto Scene's "Mood" length) comes later;
 until then this file is NOT in the hub's _HUB_PARTS list, and tools/tests load it by path.
 
@@ -18,7 +18,7 @@ Auto Dim's job, so the band and the range are left alone.
 """
 import math
 
-DARK, STANDARD, CRAZY = "DARK", "STANDARD", "CRAZY"
+MOOD_DARK, MOOD_STANDARD, MOOD_CRAZY = "DARK", "STANDARD", "CRAZY"
 _DB_MIN = -90.0
 
 
@@ -80,23 +80,29 @@ class Vibe:
     MIN_SPAN_DB = 10.0            # a flat song must not stretch a 1 dB wobble across the whole range
     LOUD_TAU_S = 2.0             # smoothing: how fast "how loud is it now" follows the music
     BASS_TAU_S = 1.5
-    WARMUP_S = 8.0               # not enough of the song heard yet -> STANDARD, no events
+    WARMUP_S = 8.0               # not enough of the song heard yet -> MOOD_STANDARD, no events
     HOLD_S = 1.0                 # a new band must hold this long before it is committed (the live
     #                              wiring passes ~1.5 beats' worth of seconds here)
     DROP_BASS_LEAD_DB = 3.0      # a drop needs the bass to have fallen this many dB MORE than loudness
     PEAK_DECAY_DB_S = 0.5        # the remembered recent high sags slowly, so an old high fades
     HIT_WINDOW_S = 30.0          # a hit only counts after a drop this recent
 
-    def __init__(self, floor, hold_s=None):
+    def __init__(self, floor, hold_s=None, input_hold_s=0.0):
         self.floor = float(floor)
         self.hold_s = self.HOLD_S if hold_s is None else float(hold_s)
+        # Input peak-hold. A kick/snare-only feed is silent between hits, so raw frame peaks
+        # swing between loud and "nothing" many times a second. Holding the loudest recent value
+        # for about a second turns that into a level the rest of the measure can use. 0 = off, for a
+        # full mix (tuned that way). The silence floor is judged on the held value.
+        self.input_hold_s = float(input_hold_s)
+        self._recent = []        # (t, loud, bass) inside the hold window
         self.loud_rng = _Range(self.RANGE_WINDOW_S, self.RANGE_STEP_S)
         self.bass_rng = _Range(self.RANGE_WINDOW_S, self.RANGE_STEP_S)
         self.t = 0.0
         self._loud_db = None     # smoothed, dB
         self._bass_db = None
-        self.band = STANDARD     # committed band
-        self._cand = STANDARD    # band the score currently points at
+        self.band = MOOD_STANDARD     # committed band
+        self._cand = MOOD_STANDARD    # band the score currently points at
         self._cand_t = 0.0       # how long it has pointed there
         self._prev_loud_pos = 0.5
         self._prev_bass_pos = 0.5
@@ -121,6 +127,13 @@ class Vibe:
         """One frame. loud/bass linear amplitude, dt seconds since the last frame."""
         self.t += dt
         events = []
+        if self.input_hold_s > 0:
+            self._recent.append((self.t, loud, bass))
+            cut = self.t - self.input_hold_s
+            while self._recent and self._recent[0][0] < cut:
+                self._recent.pop(0)
+            loud = max(r[1] for r in self._recent)
+            bass = max(r[2] for r in self._recent)
         silent = loud <= self.floor
         if silent:
             # Silence is Auto Dim's call. Keep the band and the range exactly as they were, and
@@ -137,8 +150,8 @@ class Vibe:
         score = self.W_LOUD * lp + (1.0 - self.W_LOUD) * bp
         warm = self._warm()
         if not warm:
-            self._cand, self._cand_t = STANDARD, 0.0
-            self.band = STANDARD
+            self._cand, self._cand_t = MOOD_STANDARD, 0.0
+            self.band = MOOD_STANDARD
             self._prev_loud_pos, self._prev_bass_pos = lp, bp
             self._peak_loud_db, self._peak_bass_db = self._loud_db, self._bass_db
             return VibeState(self.band, score, lp, bp, False, False, events)
@@ -167,32 +180,32 @@ class Vibe:
     def _want(self, score):
         """The band the score points at, with hysteresis around the CURRENT committed band."""
         cur = self.band
-        if cur == DARK:
+        if cur == MOOD_DARK:
             if score > self.DARK_OUT:
-                return CRAZY if score >= self.CRAZY_IN else STANDARD
-            return DARK
-        if cur == CRAZY:
+                return MOOD_CRAZY if score >= self.CRAZY_IN else MOOD_STANDARD
+            return MOOD_DARK
+        if cur == MOOD_CRAZY:
             if score < self.CRAZY_OUT:
-                return DARK if score <= self.DARK_IN else STANDARD
-            return CRAZY
+                return MOOD_DARK if score <= self.DARK_IN else MOOD_STANDARD
+            return MOOD_CRAZY
         if score <= self.DARK_IN:
-            return DARK
+            return MOOD_DARK
         if score >= self.CRAZY_IN:
-            return CRAZY
-        return STANDARD
+            return MOOD_CRAZY
+        return MOOD_STANDARD
 
     def _events(self, old, new, lp, bp):
         out = []
-        if new == DARK and old != DARK:
-            # Drop: the vibe fell to DARK while the room is still audibly playing (we are past the
+        if new == MOOD_DARK and old != MOOD_DARK:
+            # Drop: the vibe fell to MOOD_DARK while the room is still audibly playing (we are past the
             # silence gate), and the bass fell more than loudness did.
             fell_loud = self._peak_loud_db - self._loud_db
             fell_bass = self._peak_bass_db - self._bass_db
             if fell_bass - fell_loud >= self.DROP_BASS_LEAD_DB:
                 out.append("drop")
                 self._last_drop_t = self.t
-        elif new == CRAZY and old != CRAZY:
-            # Hit: back up to CRAZY with the bass back near the top, soon after a drop.
+        elif new == MOOD_CRAZY and old != MOOD_CRAZY:
+            # Hit: back up to MOOD_CRAZY with the bass back near the top, soon after a drop.
             if bp >= 0.6 and self.t - self._last_drop_t <= self.HIT_WINDOW_S:
                 out.append("hit")
         return out

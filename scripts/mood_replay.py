@@ -76,6 +76,8 @@ def main():
     ap.add_argument("--floor", type=float, default=5000.0,
                     help="Auto Dim quiet threshold, raw int16 peak units (live default 5000)")
     ap.add_argument("--hold", type=float, default=None, help="seconds a new band must hold")
+    ap.add_argument("--input", choices=("mix", "drums"), default="mix",
+                    help="mix = a full mix; drums = kick/snare only (holds the loudest recent value for 1 s)")
     ap.add_argument("--csv", default=None)
     ap.add_argument("--play", action="store_true",
                     help="play the audio through the speakers and print each row as it is heard")
@@ -86,9 +88,9 @@ def main():
     if len(x) < SR:
         sys.exit("nothing decoded")
     xs, bs = frames(x, lowpass(x))
-    v = mv.Vibe(a.floor, a.hold)
+    v = mv.Vibe(a.floor, a.hold, input_hold_s=1.0 if a.input == "drums" else 0.0)
     every = max(1, int(round(a.step / FRAME)))
-    share = {mv.DARK: 0.0, mv.STANDARD: 0.0, mv.CRAZY: 0.0}
+    share = {mv.MOOD_DARK: 0.0, mv.MOOD_STANDARD: 0.0, mv.MOOD_CRAZY: 0.0}
     rows, pend, silent_s = [], [], 0.0
     csv = open(a.csv, "w") if a.csv else None
     player = None

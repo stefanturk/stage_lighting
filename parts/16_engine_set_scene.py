@@ -929,6 +929,74 @@ class _EngineSetSceneMixin:
         self._auto_window_next_beat = bi + self._auto_window_beats()
         return True
 
+    def set_mood_input(self, value):
+        """What Mood listens to: "drums" (kick/snare only) or "mix" (a full mix). False if not one."""
+        value = str(value)
+        if value not in self.MOOD_INPUTS:
+            return False
+        self.mood_input = value
+        self._mood = None           # rebuilt with the new input hold on the next tick
+        self._mood_resync = True
+        return True
+
+    def _mood_tick(self, bi, parked, held):
+        """Scene length "Mood": change scene when the music's VIBE changes, not on a timer.
+
+        Feeds the live levels to the Vibe measure (parts/21f_mood_vibe.py) every tick. When it
+        commits a different band (DARK / STANDARD / CRAZY) the scene group follows, applied on
+        the next bar line, and the stage then holds until the vibe changes again. The scene
+        inside the group is picked the way Auto Scene always has (_auto_pick_scene). Nothing here
+        fires while Auto Dim has the lights parked or a hold scene is pinned: the measure sleeps
+        and, when that ends, adopts whatever band the music is in without a pick of its own (the
+        un-dim already picked one)."""
+        if self.auto_length != "mood":
+            self._mood = None
+            self._mood_pending = None
+            self._mood_resync = True
+            self._mood_seen = None
+            return
+        now = time.monotonic()
+        dt = now - self._mood_t
+        self._mood_t = now
+        if parked or held:
+            self._mood_pending = None
+            self._mood_resync = True
+            return
+        at = self.audio_tempo
+        floor = float(getattr(at, "sound_floor", 0) or 0)
+        if self._mood is None:
+            self._mood = Vibe(floor, input_hold_s=1.0 if self.mood_input == "drums" else 0.0)
+            dt = 0.0
+        v = self._mood
+        v.floor = floor
+        v.hold_s = 1.5 * max(0.05, self.tap.beat_seconds)      # "a beat or two"
+        if not (0.0 < dt < 0.5):
+            return                                            # first tick, or a long stall: skip it
+        st = v.feed(float(at.level_raw), float(getattr(at, "kick_env", 0.0)), dt)
+        self._mood_events = st.events
+        if not st.warm or st.silent:
+            return
+        if self._mood_resync:
+            self._mood_applied, self._mood_resync = st.band, False
+            self._auto_current_group = st.band
+            return
+        if st.band != self._mood_seen:
+            self._mood_seen, self._mood_since = st.band, bi
+        self._mood_pending = st.band if st.band != self._mood_applied else None
+        bar = bi // 4
+        # A band must have stood for MOOD_MIN_AGE_BEATS before the stage follows it, so a vibe
+        # passing THROUGH a middle band on its way (DARK -> STANDARD -> CRAZY on a hit) goes
+        # straight to the end band instead of flashing two scenes a couple of seconds apart.
+        if (self._mood_pending and bi % 4 == 0 and bar != self._mood_last_bar
+                and bi - self._mood_since >= self.MOOD_MIN_AGE_BEATS):
+            group = self._mood_pending
+            self._mood_last_bar = bar
+            self._mood_applied, self._mood_pending = group, None
+            self._auto_current_group = group
+            self._auto_pick_scene(group)
+            self._auto_pick_color()
+            self._auto_first_decision = False
+
     def _auto_window_beats(self):
         """Beats between Auto Scene picks: AUTO_WINDOW_BEATS x the Scene length (1/2/4).
         "Whole song" has no timed window at all: the boundary is pushed out of reach, so the only
@@ -973,7 +1041,7 @@ class _EngineSetSceneMixin:
         _auto_first_decision-gated CRAZY-outright rule in _auto_choose_group); the only thing a
         resume does differently is already done by the time this reads _auto_current_group, so
         there's nothing distinct left to show the operator."""
-        total_bars = 0 if self.auto_length == "song" else self._auto_window_beats() // 4
+        total_bars = 0 if self.auto_length in ("song", "mood") else self._auto_window_beats() // 4
         if self._auto_silent_active:
             return {
                 "auto_group": "SILENCE",
@@ -1125,6 +1193,7 @@ class _EngineSetSceneMixin:
                             or self._mapping_active or self._remap_active)
                     if parked or held:
                         self._auto_window_next_beat = bi + self._auto_window_beats()
+                    self._mood_tick(bi, parked, held)
                     # 16-bar confidence window (see the auto-scene state machine spec and
                     # _auto_choose_group): sample the instantaneous tempo confidence every tick,
                     # counting an unlocked PLL as 0, so a prolonged loss of lock drags the

@@ -59,6 +59,11 @@ class _Eng(object):
     AUTO_LENGTHS = sl.SceneEngine.AUTO_LENGTHS
     auto_length = "1"
     _auto_window_beats = sl.SceneEngine._auto_window_beats
+    _mood_tick = sl.SceneEngine._mood_tick      # called every tick; a no-op unless the length is "mood"
+    _mood = None
+    _mood_pending = None
+    _mood_resync = True
+    _mood_seen = None
     SCENE_GROUPS = sl.SceneEngine.SCENE_GROUPS
     AUTO_CONF_DARK_MAX = sl.SceneEngine.AUTO_CONF_DARK_MAX
     AUTO_CONF_NORMAL_MAX = sl.SceneEngine.AUTO_CONF_NORMAL_MAX
