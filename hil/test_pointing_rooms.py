@@ -163,7 +163,7 @@ hm.spots, hm.scorp_limits = {}, {}
 check("limits are unset by default for every swivel", hm._limits_of(A) is None)
 check("lasers default to the whole range", hm.scorp_limits_of(1) == (100.0, -100.0))
 pan, tilt = hm._spot_default("limit_l", 1)
-check("a new left/right limit starts level (tilt 90, facing the wall)", tilt == 90.0, tilt)
+check("a new limit starts 30 degrees above level (tilt 60)", tilt == 60.0, tilt)
 
 print("The page (ui/index.html)")
 import re                                                          # noqa: E402

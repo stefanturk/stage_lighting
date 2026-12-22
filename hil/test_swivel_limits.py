@@ -199,14 +199,18 @@ check("...and no onclick (a release would also toggle the favorite)", "onclick" 
 ahb = UI[UI.index("function attachHoldBehavior"):UI.index("async function tap()")]
 check("attachHoldBehavior takes options", re.search(r"function attachHoldBehavior\(btn, sceneName, opts", ahb) is not None)
 
-# 2026-12-22: an unset Left/Right limit starts level (90), facing the wall, not leaning 60 up.
+# 2026-12-22: aiming a Left/Right limit on the Pointing page holds the beam level, whatever lean is saved.
+import time as _t
 _hm = HM.__new__(HM)
 _hm._aim = 0.0
-_ld, _rd = _hm._spot_default("limit_l", 1), _hm._spot_default("limit_r", 1)
-check("unset left/right limit starts level (90), turn unchanged",
-      _ld == (90.0, 90.0) and _rd == (-90.0, 90.0), (_ld, _rd))
-check("front/back limit defaults unchanged",
-      _hm._spot_default("limit_f", 1)[1] == 60.0 and _hm._spot_default("limit_b", 1)[1] == -30.0)
+_hm.spots = {"limit_l": {"7": [100.0, 20.0]}, "audience": {"7": [10.0, 30.0]}}
+_hm.point_seen_t = _t.monotonic()
+_hm.point_edit = None
+_hm.follow = type("F", (), {"targets": {}, "cal": None})()
+for _name, _want in (("limit_l", (100.0, 90.0)), ("audience", (10.0, 30.0))):
+    _hm.point_preview = _name
+    _r = _hm._override(7, 1, "ocean")
+    check("pointing %s -> %s" % (_name, _want), _r is not None and tuple(_r[0]) == _want, _r)
 
 print("\n%s" % ("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED)))
 sys.exit(1 if FAILED else 0)

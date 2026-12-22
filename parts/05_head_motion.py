@@ -825,8 +825,8 @@ class HeadMotion:
             return self._aim, 60.0
         if name == "limit_b":           # ...and a little back of upright
             return self._aim, -30.0
-        if name in self.LIMIT_SPOTS:    # unset: a quarter turn off the audience, level (facing the wall, 2026-12-22)
-            return self._aim + (90.0 if name == "limit_l" else -90.0), self.MAX_LEAN_DEG
+        if name in self.LIMIT_SPOTS:    # unset: a quarter turn off the audience, 30 degrees up
+            return self._aim + (90.0 if name == "limit_l" else -90.0), 60.0
         spec = self.HEAD_MOVES.get(name if name in ("audience", "stage")
                                    else "audience")
         sign = side if spec.get("team") == "mirror" else 1
@@ -924,7 +924,10 @@ class HeadMotion:
         and lasers hard off."""
         if self._pointing():
             lvl = 1.0 if self.point_edit in (None, start) else self.POINT_DIM
-            return self.spot(self.point_preview, start, side), lvl, "point"
+            pan, tilt = self.spot(self.point_preview, start, side)
+            if self.point_preview in ("limit_l", "limit_r"):
+                tilt = self.MAX_LEAN_DEG    # a turn limit is about the turn only: hold the beam level (2026-12-22) so the wall end is easy to see
+            return (pan, tilt), lvl, "point"
         if self.follow.targets or self.follow.cal:     # (nothing follows or calibrates: scenes unchanged)
             cal = self.follow.cal
             if cal is not None and cal["head"] == start and time.monotonic() < cal["until"]:
