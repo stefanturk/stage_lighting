@@ -77,6 +77,8 @@ def main():
                     help="Auto Dim quiet threshold, raw int16 peak units (live default 5000)")
     ap.add_argument("--hold", type=float, default=None, help="seconds a new band must hold")
     ap.add_argument("--csv", default=None)
+    ap.add_argument("--play", action="store_true",
+                    help="play the audio through the speakers and print each row as it is heard")
     a = ap.parse_args()
 
     mv = load_vibe()
@@ -89,6 +91,18 @@ def main():
     share = {mv.DARK: 0.0, mv.STANDARD: 0.0, mv.CRAZY: 0.0}
     rows, pend, silent_s = [], [], 0.0
     csv = open(a.csv, "w") if a.csv else None
+    player = None
+    if a.play:
+        import tempfile
+        import time
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp.close()
+        cmd = ["ffmpeg", "-v", "error", "-y", "-ss", str(a.start)]
+        if a.secs:
+            cmd += ["-t", str(a.secs)]
+        subprocess.run(cmd + ["-i", a.audio, tmp.name], check=True)
+        player = subprocess.Popen(["afplay", tmp.name])
+        t_start = time.time()
     if csv:
         csv.write("t,loud_db,bass_db,loud_pos,bass_pos,score,band,event\n")
     print("%-8s %-8s %-8s  %-12s %-12s %-9s %s" %
@@ -106,6 +120,10 @@ def main():
                 st.score, st.band, "+".join(st.events)))
         if (i + 1) % every == 0:
             t = a.start + (i + 1) * FRAME
+            if player:
+                wait = t_start + (i + 1) * FRAME - time.time()
+                if wait > 0:
+                    time.sleep(wait)
             tag = " ".join(pend).upper()
             pend = []
             band = "silent" if st.silent else (st.band if st.warm else "warmup")
@@ -114,6 +132,9 @@ def main():
                 bar(st.loud_pos), bar(st.bass_pos), band, tag))
     if csv:
         csv.close()
+    if player:
+        player.wait()
+        os.unlink(tmp.name)
     tot = sum(share.values()) or 1.0
     print("\nTime in each band (after the %ds warm-up): " % mv.Vibe.WARMUP_S +
           "  ".join("%s %.0f%%" % (k, 100 * s / tot) for k, s in share.items()) +
