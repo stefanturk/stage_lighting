@@ -400,7 +400,15 @@
                  background: var(--beam);
                  box-shadow: 0 0 6px 1px var(--beam); }
     /* switched off (or painted black): a dark stub with a faint rim so it still shows the aim */
-    .head-beam.dark { box-shadow: 0 0 0 1px rgba(255,255,255,0.35); }
+    .head-beam.dark { box-shadow: 0 0 0 1px rgba(255,255,255,0.16); }
+    /* A swivel's glow is a round soft light behind the dot (not the dot's own box-shadow, which
+       follows the oval and showed as a box), and it is only there while the swivel is lit. */
+    .light.head-dot::before { content: ''; display: none; position: absolute; left: 50%; top: 50%;
+                              height: 250%; aspect-ratio: 1; transform: translate(-50%, -50%);
+                              border-radius: 50%; z-index: -1; pointer-events: none;
+                              background: radial-gradient(circle, rgba(var(--glow, 255,255,255), 0.5) 0%,
+                                          rgba(var(--glow, 255,255,255), 0.18) 38%, rgba(var(--glow, 255,255,255), 0) 70%); }
+    .light.head-dot.on::before { display: block; }
     /* The "horse racing" ring: 12 LEDs round the head running their own built-in chase. We can
        only switch it on, not pick its colours, so it is drawn as a still rainbow rim. */
     .head-ring { position: absolute; inset: -5px; border-radius: 50%; pointer-events: none;
@@ -7100,7 +7108,8 @@ var qrcode = function() {
       // Strip/multi-zone cells show their own 16-square color grid (.strip-grid) — an outer glow
       // tinted from just the first segment's color would be misleading now that the grid shows
       // every segment, so skip it there.
-      el.style.boxShadow = el.classList.contains('is-strip') ? 'none' : _glowFor(r, g, b);
+      el.style.boxShadow = el.classList.contains('is-strip') || el.classList.contains('head-dot') ? 'none' : _glowFor(r, g, b);
+      el.style.setProperty('--glow', `${r},${g},${b}`);
       el.style.borderColor = 'transparent';
     }
   }
@@ -7314,10 +7323,12 @@ var qrcode = function() {
       micHeld = data.mic_held ?? micHeld;
       micLightEnabled = data.mic_light_enabled ?? micLightEnabled;
       channelLevels = data.channel_levels ?? channelLevels;
+      const _srcWas = audioSource + '/' + audioInputs;
       audioSource = data.audio_source ?? audioSource;
       audioInputs = data.audio_inputs ?? audioInputs;
       audioCard = data.audio_card ?? audioCard;
       beatChannels = data.beat_channels ?? beatChannels;
+      if (_srcWas !== audioSource + '/' + audioInputs) _buildBeatSelects(channelLevels.length);   // the Kick/Snare line names the input in use
       // Only adopt the server's slot list while the panel is CLOSED. With it open the local
       // copy is the one being edited, and a 30Hz poll would fight every drag of the slider.
       if (!_inputsPanelOpen) micSlots = data.mic_lights_cfg ?? micSlots;
@@ -11560,8 +11571,13 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     const line = document.getElementById('beat-roles-line');
     if (!line) return;
     const two = _audioMap && (_audioMap.channels === 2 || _audioMap.channels === 1);
-    const sides = (ch) => two ? (ch === 1 ? 'left' : 'right') : deskLabel(ch);
-    const k = beatChannels[0], s = beatChannels[1];
+    // On the USB Aux dongles the mixer's saved channels and names (9 Mon7, 10 Mon8) are not what is
+    // playing: say the input's own two channels. A saved map that is already the Aux's keeps its swap.
+    const onAux = audioSource === 'Aux';
+    const auxMap = onAux && _audioMap && _audioMap.in_use === 'USB Aux' && _audioMap.roles
+      && _audioMap.roles.beat && _audioMap.roles.beat.length ? _audioMap.roles.beat : null;
+    const sides = (ch) => onAux ? `Channel ${ch}` : two ? (ch === 1 ? 'left' : 'right') : deskLabel(ch);
+    const [k, s] = onAux ? (auxMap || (audioInputs >= 2 ? [1, 2] : [1])) : beatChannels;
     line.textContent = k == null ? 'Kick/snare: none set' :
       s == null ? `Beat: ${sides(k)}` : `Kick: ${sides(k)} · Snare: ${sides(s)}`;
   }
