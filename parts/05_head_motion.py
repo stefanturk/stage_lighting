@@ -825,8 +825,8 @@ class HeadMotion:
             return self._aim, 60.0
         if name == "limit_b":           # ...and a little back of upright
             return self._aim, -30.0
-        if name in self.LIMIT_SPOTS:    # unset: a quarter turn off the audience, 30 degrees up
-            return self._aim + (90.0 if name == "limit_l" else -90.0), 60.0
+        if name in self.LIMIT_SPOTS:    # unset: a quarter turn off the audience, level (facing the wall, 2026-12-22)
+            return self._aim + (90.0 if name == "limit_l" else -90.0), self.MAX_LEAN_DEG
         spec = self.HEAD_MOVES.get(name if name in ("audience", "stage")
                                    else "audience")
         sign = side if spec.get("team") == "mirror" else 1

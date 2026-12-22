@@ -199,5 +199,14 @@ check("...and no onclick (a release would also toggle the favorite)", "onclick" 
 ahb = UI[UI.index("function attachHoldBehavior"):UI.index("async function tap()")]
 check("attachHoldBehavior takes options", re.search(r"function attachHoldBehavior\(btn, sceneName, opts", ahb) is not None)
 
+# 2026-12-22: an unset Left/Right limit starts level (90), facing the wall, not leaning 60 up.
+_hm = HM.__new__(HM)
+_hm._aim = 0.0
+_ld, _rd = _hm._spot_default("limit_l", 1), _hm._spot_default("limit_r", 1)
+check("unset left/right limit starts level (90), turn unchanged",
+      _ld == (90.0, 90.0) and _rd == (-90.0, 90.0), (_ld, _rd))
+check("front/back limit defaults unchanged",
+      _hm._spot_default("limit_f", 1)[1] == 60.0 and _hm._spot_default("limit_b", 1)[1] == -30.0)
+
 print("\n%s" % ("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED)))
 sys.exit(1 if FAILED else 0)
