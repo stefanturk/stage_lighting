@@ -800,7 +800,6 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # music's vibe changes instead (_mood_tick).
     AUTO_LENGTHS = {"1": 1, "2": 2, "4": 4, "song": 0, "mood": 0}
     MOOD_MIN_AGE_BEATS = 4           # a vibe band must stand this long before the stage follows it
-    MOOD_INPUTS = ("auto", "drums", "mix")   # what Mood hears: worked out (auto), kick/snare only, or a full mix
     # 2026-09: raised from 0.30/0.60 — tracking got good enough that confidence sat above 0.60
     # almost all the time, so DARK had effectively stopped firing. Shifted the whole scheme up:
     # DARK now needs genuinely uncertain tracking (<0.70) to fire, and CRAZY only becomes
@@ -1124,8 +1123,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # _auto_choose_group.
         self._auto_first_decision = True
         self.auto_length = "1"          # Scene length: "1" | "2" | "4" | "song" | "mood" (_auto_window_beats)
-        self.mood_input = "auto"        # Mood hears: "auto" (worked out from the signal) | "drums" | "mix"
-        self.mood_hears = "drums"       # what it is treating the feed as right now (published)
+        self.mood_hears = "drums"       # what Mood is treating the feed as ("drums" | "mix"), worked out from the sound
         self._mood_sense = None
         self._mood = None               # the Vibe measure, built when Mood is first on (_mood_tick)
         self._mood_applied = None       # band the stage was last moved to; None = nothing yet

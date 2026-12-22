@@ -639,7 +639,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "beat_sync": engine.beat_sync,
                     "auto": engine.auto_on,
                     "auto_length": engine.auto_length,
-                    "mood_input": engine.mood_input,
                     "mood_hears": engine.mood_hears,
                     **engine._auto_state_readout(),
                     "drift": engine.drift_amount,
@@ -1248,13 +1247,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     self.send_response(400); self.end_headers(); return
                 save_settings_keys(auto_length=engine.auto_length)
                 self._json({"auto_length": engine.auto_length})
-            elif self.path == "/mood_input":
-                length = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(length)) if length else {}
-                if not engine.set_mood_input(body.get("value")):
-                    self.send_response(400); self.end_headers(); return
-                save_settings_keys(mood_input=engine.mood_input)
-                self._json({"mood_input": engine.mood_input})
             elif self.path == "/silence_fallback":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length)) if length else {}

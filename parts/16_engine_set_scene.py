@@ -929,17 +929,6 @@ class _EngineSetSceneMixin:
         self._auto_window_next_beat = bi + self._auto_window_beats()
         return True
 
-    def set_mood_input(self, value):
-        """What Mood listens to: "drums" (kick/snare only) or "mix" (a full mix). False if not one."""
-        value = str(value)
-        if value not in self.MOOD_INPUTS:
-            return False
-        self.mood_input = value
-        self._mood = None           # rebuilt with the new input hold on the next tick
-        self._mood_sense = None
-        self._mood_resync = True
-        return True
-
     def _mood_tick(self, bi, parked, held):
         """Scene length "Mood": change scene when the music's VIBE changes, not on a timer.
 
@@ -970,11 +959,9 @@ class _EngineSetSceneMixin:
             self._mood_sense = MoodInputSense(floor)
             dt = 0.0
         v = self._mood
-        if self.mood_input == "auto":
-            self._mood_sense.floor = floor
-            self.mood_hears = self._mood_sense.feed(float(at.level_raw), max(0.0, min(dt, 0.5)))
-        else:
-            self.mood_hears = self.mood_input
+        # Kick/snare-only or a full mix? Worked out from the sound itself, no setting.
+        self._mood_sense.floor = floor
+        self.mood_hears = self._mood_sense.feed(float(at.level_raw), max(0.0, min(dt, 0.5)))
         v.input_hold_s = 1.0 if self.mood_hears == "drums" else 0.0
         v.floor = floor
         v.hold_s = 1.5 * max(0.05, self.tap.beat_seconds)      # "a beat or two"
