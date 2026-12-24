@@ -12,7 +12,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SECS = float(sys.argv[1]) if len(sys.argv) > 1 else 45
 PORT = 9122
 SPEC = "1x45,2x42,1x12,8x1"
-SCENES = ["subdivide", "mirror", "sparkle", "disco", "fireworks", "pulse", "checkers", "subdivide"]
+SCENES = ["subdivide", "mirror", "sparkle", "disco", "fireworks", "dim", "checkers", "subdivide"]
 
 
 def req(path, post=False):

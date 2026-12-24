@@ -44,7 +44,7 @@ def main():
           "its dark cells still rest at the floor — that did not change")
     check("...and is allowed recipes anyway", "sparkle" in eng.DESC_DARK_REST_SCENES)
     check("pulse and chase are not",
-          not ({"pulse", "chase"} & eng.DESC_DARK_REST_SCENES),
+          not ({"dim", "chase"} & eng.DESC_DARK_REST_SCENES),
           "they still take the old per-frame path")
     check("the allow-list cannot name a scene that has no rest to describe",
           eng.DESC_DARK_REST_SCENES <= eng.DARK_REST_SCENES,
@@ -66,7 +66,7 @@ def main():
         # in a test that starts fast enough it is the difference between a pass and a fail.
         eng._reveal_last_claim = time.monotonic() - 10.0
         check("_desc_active lets sparkle through", eng._desc_active(), eng._desc_veto)
-        eng.current = "pulse"
+        eng.current = "dim"
         eng._desc_active()
         check("...and still vetoes pulse by scene", eng._desc_veto == "scene",
               eng._desc_veto)

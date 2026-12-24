@@ -92,7 +92,7 @@ def main():
         # instead of being refused), so neither is an example of this rule any more. See
         # hil/test_sparkle_recipes.py and hil/test_fireworks_recipes.py.
         ("a DARK_REST scene substitutes a min-thumb floor for off cells",
-         lambda: setattr(eng, "current", "pulse")),
+         lambda: setattr(eng, "current", "dim")),
         ("a bulb/device hold is spotlighting something",
          lambda: eng._highlight.add(0)),
         ("a hold is fading out",

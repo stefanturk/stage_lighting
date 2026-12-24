@@ -202,7 +202,7 @@ e = _Eng(["a", "b", "c"], 4)
 e.assign_mapping_position(0)          # a -> 0
 e.skip_current_light()                # b skipped
 e.assign_mapping_position(3)          # c -> 3, last light, finishes
-check("mapping finished on the last light", e.current == "pulse", "scene=%s" % e.current)
+check("mapping finished on the last light", e.current == "dim", "scene=%s" % e.current)
 check("the skipped light is nowhere on the map", "b" not in (e.light_map or []),
       "map=%s" % (e.light_map,))
 check("the placed lights are exactly where they were tapped",

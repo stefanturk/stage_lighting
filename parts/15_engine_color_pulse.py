@@ -192,7 +192,7 @@ class _EngineColorPulseMixin:
 
     def _enter_pulse_fallback(self):
         """Genuine silence (nothing above the level gate, on a mic that has heard something at some
-        point): park the stage on the ambient 'pulse' scene instead of continuing to show a
+        point): park the stage on the ambient 'dim' scene instead of continuing to show a
         stale/frozen tempo. Independent of Beat Light. No-op if already in fallback.
 
         Three scenes are special:
@@ -279,7 +279,7 @@ class _EngineColorPulseMixin:
         # _pulse_fallback_active stuck True forever with the stage never actually reaching
         # Pulse (armed/green shown, scene never changes). Landing atomically the instant the
         # room goes quiet matters more here than a beat-synced crossfade into the fallback.
-        self.request_scene("pulse", reason="dim-enter", instant=True, visual_instant=False)
+        self.request_scene("dim", reason="dim-enter", instant=True, visual_instant=False)
 
     def _disarm_dim(self):
         """Forget Auto Dim's armed state WITHOUT touching the stage. Switching Auto Dim off used
@@ -303,7 +303,7 @@ class _EngineColorPulseMixin:
         None when the fallback was armed directly on Pulse or Off themselves (see
         _enter_pulse_fallback) rather than by parking over some other scene — in that case the
         "user picked something else" check is current != the scene it was armed on (Pulse or Off),
-        not just != 'pulse': an operator who was parked-over from some other scene (restore is
+        not just != 'dim': an operator who was parked-over from some other scene (restore is
         set) and then manually presses Off mid-silence must NOT be lifted back out by this
         method — Off is a manual hold — even though self.current now happens to read 'off'.
 
@@ -314,7 +314,7 @@ class _EngineColorPulseMixin:
             return
         restore = self._pulse_fallback_scene
         entered_at = self._pulse_fallback_entered_at
-        if self.current == "pulse":
+        if self.current == "dim":
             pass
         elif self.current in self.WAKE_SCENES and restore is None:     # Off, Hollywood
             pass

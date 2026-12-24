@@ -415,7 +415,7 @@ def main():
               and max(max(x) for x in lv) - min(min(x) for x in lv) > 0.3 * 255
               and swaps >= 1, "range %d..%d, %d swaps in 8 s"
               % (min(min(x) for x in lv), max(max(x) for x in lv), swaps))
-        eng.set_scene("pulse", instant=True, reason="test")
+        eng.set_scene("dim", instant=True, reason="test")
         hm.disco = True
         time.sleep(1.5)
         check("Dim: heads dark, no ring, Disco Ball ignored",

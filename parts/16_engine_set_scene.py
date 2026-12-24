@@ -1,5 +1,7 @@
 class _EngineSetSceneMixin:
     def set_scene(self, name, instant=False, reason="?", color=None):
+        if name == "pulse":    # renamed Dim 2026-12-24; an older page or saved state may still say it
+            name = "dim"
         t_req = time.monotonic()
         with self._scene_lock:
             t_lock = time.monotonic()
@@ -89,7 +91,7 @@ class _EngineSetSceneMixin:
         # is exactly what leaving Off does; Pulse's slow breath just pauses for the rollout.
         handoff = ((bool(self.SCENE_ENTRY.get(name)) or name in self.OWN_REVEAL_SCENES)
                    and not instant and self._n_slots() > 1
-                   and self.current != "pulse"
+                   and self.current != "dim"
                    and self._thread is not None and self._thread.is_alive()
                    and not self.audio_tempo.warmup_active)
         if handoff:
@@ -157,7 +159,7 @@ class _EngineSetSceneMixin:
         # scene changes, so a manual Dim and Auto Dim's park behave the same.
         try:
             self.audio_tempo.set_mic_threshold_scale(
-                self.MIC_DIM_THRESH_SCALE if name == "pulse" else 1.0)
+                self.MIC_DIM_THRESH_SCALE if name == "dim" else 1.0)
         except AttributeError:
             pass        # bare test engines without a detector
         # Off used to force pulse_enabled off (and persist that) here, on the theory that Beat
@@ -753,8 +755,8 @@ class _EngineSetSceneMixin:
                             self._set_slot(slot, *rgb)
                     self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
             self._start(_ocean_thread)
-        elif name == "pulse":
-            self._start(lambda: self._pulse_loop(r, g, b))
+        elif name == "dim":
+            self._start(lambda: self._dim_loop(r, g, b))
         elif name == "chase":
             self._start(lambda: self._chase_loop(r, g, b))
         elif name == "fireworks":
@@ -801,6 +803,8 @@ class _EngineSetSceneMixin:
             self._start(self._discoball_loop)
 
     def request_scene(self, name, instant=False, visual_instant=None, reason="?", color=None):
+        if name == "pulse":    # see set_scene
+            name = "dim"
         # ANY manual pick (not just Pulse/Off) buys a grace window against Auto Dim — holding
         # off both its own undim (see the Pulse/Off case in _exit_pulse_fallback) AND, via the
         # same timestamp, its ENTRY into Pulse in the first place (see _beat_pulse_loop's
@@ -808,7 +812,7 @@ class _EngineSetSceneMixin:
         # yanked straight back to Pulse the moment quiet_since finished its ordinary debounce —
         # the operator just acted, and that is exactly as strong a signal as picking Pulse/Off
         # itself. Only a genuine manual pick counts (reason == "user"), not the dim machinery's
-        # own internal request_scene("pulse", ...).
+        # own internal request_scene("dim", ...).
         if reason == "user":
             self._manual_park_at = time.time()
         # `instant` controls ONLY whether this bypasses the beat-quantized switch-timer queue
@@ -1147,10 +1151,10 @@ class _EngineSetSceneMixin:
             try:
                 if self.auto_on:
                     bi = self._beat_index(max(0.05, self.tap.beat_seconds))
-                    # Auto Dim has parked the stage on 'pulse' because the room went quiet.
+                    # Auto Dim has parked the stage on 'dim' because the room went quiet.
                     # Auto Scene must not fight it: rotating here switches away from Pulse, which
                     # both undoes the dim visually AND corrupts the restore (_exit_pulse_fallback
-                    # bails on `self.current != "pulse"` but has already cleared the flag, so the
+                    # bails on `self.current != "dim"` but has already cleared the flag, so the
                     # pre-silence scene is never restored). Keep the beat targets rolling forward
                     # while parked so the rotation resumes with a FULL interval instead of firing
                     # a burst of catch-up changes the moment the music comes back. Per b8f5318
@@ -1184,7 +1188,7 @@ class _EngineSetSceneMixin:
                     # Dim (pulse) is held too: only Auto Dim may lift it, and with Auto Dim off
                     # Auto Scene's rotation was waking a hand-picked Dim on the next window
                     # (2026-10-16). With Auto Dim on, Dim is always `parked` anyway.
-                    held = (self.current in self.MANUAL_HOLD_SCENES or self.current == "pulse"
+                    held = (self.current in self.MANUAL_HOLD_SCENES or self.current == "dim"
                             or self._mapping_active or self._remap_active)
                     if parked or held:
                         self._auto_window_next_beat = bi + self._auto_window_beats()

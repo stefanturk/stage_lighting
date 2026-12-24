@@ -74,7 +74,7 @@ def main():
     check("fireworks is a DARK_REST scene", "fireworks" in eng.DARK_REST_SCENES,
           "its strips go dark between comets — that did not change")
     check("...and is allowed recipes", "fireworks" in eng.DESC_DARK_REST_SCENES)
-    check("pulse is still refused", "pulse" not in eng.DESC_DARK_REST_SCENES,
+    check("pulse is still refused", "dim" not in eng.DESC_DARK_REST_SCENES,
           "it has no hero pixel to describe — see PULSE_HERO_SCENES")
 
     print("the tail survives the bus intact")

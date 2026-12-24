@@ -174,7 +174,6 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     SPEED_STARS       = [12.0, 8.0, 4.0, 2.0]   # (2x slower 2026-12-06) beats a star takes to twinkle in and out
     SIREN_ON_FRACTION = 0.5                     # share of a Siren burst each light stays lit
     SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # (2x slower 2026-12-06) beats per location switch (slow→ultra); halved 2026-09-16, "twice as fast"
-    SPEED_PULSE   = [64.0, 32.0, 16.0, 8.0]   # 2x'd across the board — was too fast for a breathing scene
     # beats per pulse cycle (== spread): Slow = 2 bars, Med = 1 bar (kept — the "right ratio"
     # reference), Fast = half a bar, Ultra = every beat. Slow raised from 6->8 beats so comets
     # launch more often instead of leaving long dark gaps between them.
@@ -270,7 +269,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # is only STRIP_REF_MIN (1%) and would otherwise fall under the cutoff. At DARK_REST_MIN
     # fraction of a typical brightness ceiling this puts the wire channel around 7-8/255: safely
     # above the mx<=2 cutoff, still imperceptible at rest.
-    DARK_REST_SCENES = frozenset({"pulse", "sparkle", "fireworks", "chase"})
+    DARK_REST_SCENES = frozenset({"dim", "sparkle", "fireworks", "chase"})
     # Of DARK_REST_SCENES, the ones that actually have a "hero" pixel distinct from their dark
     # background (a comet head, a spark, a chase dot) that the beat flash should keep hitting
     # while the background stays dark. Pulse/"Dim" has no such distinction — it is one breathing
@@ -400,7 +399,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # behind the word. It then has to stay on across the gaps between words, and let go slowly
     # enough that the release does not read as a cut.
     MIC_ATTACK_S = 0.0       # instant, on purpose — "no ramp"
-    MIC_DIM_THRESH_SCALE = 0.5   # mic thresholds are halved on the Dim scene (id "pulse")
+    MIC_DIM_THRESH_SCALE = 0.5   # mic thresholds are halved on the Dim scene (id "dim")
     MIC_HOLD_S = 2.0         # stays fully lit this long after the input drops back under its gate
                              # (was 0.5; user asked for ~4x longer, 2026-10-11)
     MIC_FADE_S = 0.5         # then eases out over this
@@ -481,7 +480,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # place, and music wakes the stage into a scene from it. Hollywood joined Dim and Off
     # 2026-10-31 ("If Im in hollywood and the band starts playing, take it to a scene as if it
     # was on dim or Off. Basically it should be treated like off in this case").
-    WAKE_SCENES = ("pulse", "off", "hollywood")
+    WAKE_SCENES = ("dim", "off", "hollywood")
     # Favorites decide what the board SHOWS (and, for SCENE_GROUPS rows, what Auto Scene may
     # pick). A row shows at most this many, so favoriting a 5th is refused.
     FAVORITE_ROW_MAX = 4
@@ -501,7 +500,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # cross-checks this set against both the dispatch source and the UI's SCENES list, so drift is
     # caught offline rather than on stage.
     SCENE_NAMES = frozenset({
-        "off", "all", "strobe", "pulse",
+        "off", "all", "strobe", "dim",
         "stage", "everywhereallatonce", "audience",
         "lightsabers", "siren", "stars", "hollywood", "discoball",
         "rainbow", "ocean", "split", "checkers",
@@ -525,7 +524,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # its own continuous flash/breathing animation that visually conflicts with Beat Light's own
     # flash) mute it. Strobe/Pulse are here for that visual-conflict reason only and are NOT a
     # manual hold: the auto-cycler may still rotate away from either.
-    PULSE_MUTE_SCENES = {"off", "strobe", "pulse", "lightsabers", "siren", "stars",
+    PULSE_MUTE_SCENES = {"off", "strobe", "dim", "lightsabers", "siren", "stars",
                          "hollywood", "discoball"}
     SLEW_SCENES = {"all", "off", "stage", "audience", "checkers",
                    "everywhereallatonce"}
@@ -733,7 +732,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # scene — it used to fade over one whole breath (16-40s), which read as "the first tap does
     # nothing". Chase and Sparkle keep the 0.35s melt on purpose ("good as is").
     COLOR_FADE_S = 2.0
-    FADE_COLOR_SCENES = frozenset({"pulse", "rainbow", "aurora", "heartbeat"})
+    FADE_COLOR_SCENES = frozenset({"dim", "rainbow", "aurora", "heartbeat"})
     # WASH scenes (2026-09-23, same request): a colour press sweeps across the stage in the
     # scene's own rollout order while the scene keeps moving underneath, instead of the whole
     # stage melting at once. These three take the order from their entry gate (bloom/converge);
@@ -748,7 +747,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # (Pulse writes its bulbs with _set_light and fades its strips on its own thread).
     OWN_COLOR_WASH = frozenset({"ocean", "mirror", "subdivide", "checkers", "split", "stage",
                                 "audience", "all", "everywhereallatonce",
-                                "fireworks", "pulse", "off"})
+                                "fireworks", "dim", "off"})
     REMAP_FADE_BLEND_S = 0.6    # per-light blend for FADE_COLOR_SCENES (they used to melt over 2s)
     BLEND_S = 0.2           # crossfade duration per slot, like a DJ's cross-fader
     # Chase/Sparkle-only entry blend (2026-09): both scenes skip the generic ~2s
@@ -1570,7 +1569,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         self._pulse_fallback_scene = None   # scene to restore once sound comes back — see
                                              # _enter_pulse_fallback/_exit_pulse_fallback
         # Whether the rig is CURRENTLY parked in the Auto Dim fallback. Tracked as an explicit flag
-        # rather than inferred from `self.current == "pulse"`, because with beat_sync on
+        # rather than inferred from `self.current == "dim"`, because with beat_sync on
         # request_scene defers via a threading.Timer to the next measure — so an exit could observe
         # a scene the enter hadn't applied yet and strand the rig in Pulse permanently.
         self._pulse_fallback_active = False

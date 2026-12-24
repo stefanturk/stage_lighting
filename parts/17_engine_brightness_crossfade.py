@@ -252,7 +252,7 @@ class _EngineBrightnessCrossfadeMixin:
         save_settings_keys(spot_lights={k: sorted(v) for k, v in self.spot_lights.items() if v})
         self.refresh_spot_lights()
         if self.current == "discoball":
-            self.request_scene("pulse", instant=True, reason="no-disco-ball")
+            self.request_scene("dim", instant=True, reason="no-disco-ball")
 
     def _spot_light_addrs(self):
         out = set()
@@ -2132,30 +2132,55 @@ class _EngineBrightnessCrossfadeMixin:
 
             self._tls.stop.wait(self._frame_wait_dt())
 
-    def _pulse_loop(self, r, g, b):
-        # Authored so that through a FULL-range brightness window (bri_min=0, bri_max=1) the lights
-        # swing 10%→40% — deliberately dimmer than every other scene. At the default window
-        # _bri_apply's bulb path is an identity map (BRI_REF_MIN=0.05, thumbs at 0/1), so the
-        # authored v IS the displayed percentage.
-        MIN_V = 0.15   # floor of the steady pulse oscillation at full range — bumped from 0.10
-                       # 2026-09-02 (user report: bulbs read as "seemingly zero" at the old floor)
-        MAX_V = 0.40   # ceiling of the steady pulse oscillation at full range
+    # Dim (id "dim") holds ONE constant, dark level instead of breathing (2026-12-24: "keep it
+    # constant and dim"). The level is the old breathing floor; it was bumped from 0.10 on
+    # 2026-09-02 because bulbs read as "seemingly zero" below it. Our eyes are far less sensitive
+    # to red and deep blue than to green, so at the same drive they look darker: DIM_GAIN lifts
+    # such hues (only ever up, never below the level) so the stage reads evenly dim whatever colour
+    # is picked. Tune DIM_LUM_REF (higher = more boost) and DIM_GAIN_MAX (cap) by eye.
+    DIM_V        = 0.15
+    DIM_LUM_REF  = 0.60   # relative luminance of a hue that needs no boost (pure green is 0.72)
+    DIM_GAIN_EXP = 0.60   # partial correction: 1.0 would equalise exactly, 0 none
+    DIM_GAIN_MAX = 2.5    # red ~1.9x, deep blue capped here; green, yellow, white 1.0x
+
+    @classmethod
+    def _dim_gain(cls, r, g, b):
+        """Brightness multiplier that makes the constant Dim level look equally dim across hues.
+        Uses the hue only (the colour value-maxed), so a darker swatch is not boosted twice."""
+        m = max(r, g, b)
+        if m <= 0:
+            return 1.0
+        lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / m   # Rec.709 relative luminance, 0..1
+        if lum <= 0:
+            return cls.DIM_GAIN_MAX
+        return max(1.0, min(cls.DIM_GAIN_MAX, (cls.DIM_LUM_REF / lum) ** cls.DIM_GAIN_EXP))
+
+    @classmethod
+    def _dim_rgb(cls, r, g, b):
+        """The one steady colour Dim shows for a live colour."""
+        k = cls.DIM_V * cls._dim_gain(r, g, b)
+        return (max(1, min(255, int(r * k))), max(1, min(255, int(g * k))),
+                max(1, min(255, int(b * k))))
+
+    def _dim_loop(self, r, g, b):
+        # Constant dim: DIM_V (15% — deliberately dimmer than every other scene) with a hue boost
+        # for red / deep blue, see _dim_gain. At the default window _bri_apply's bulb path is an
+        # identity map (BRI_REF_MIN=0.05, thumbs at 0/1), so the authored v IS the displayed
+        # percentage.
         n = self._n()
-        phase = 0.0
-        prev_t = time.time()
         # Mid-scene color change: every light fades together from whatever is ACTUALLY on screen
         # (self._prev_live — mid-drift, mid-fade) to the new colour via _live_color_eased; Pulse
         # breathes in sync and has no spatial story to tell, so there is no per-light stagger.
         # Anchoring on self._prev_staged (the old AUTHORED primary) instead visibly snapped back
         # to it for an instant — two earlier attempts did that.
-        # Cinematic entry: melt the prior stage into Pulse's phase-0 (full-bright) frame over ~2 beats,
+        # Cinematic entry: melt the prior stage into Dim's steady frame over ~2 beats,
         # like Ocean/Rainbow, instead of snapping the new color on. Honors hold/preview (_instant snaps).
         # _crossfade_in is bulb-only and BLOCKS for the full ~2 beats — a strip would otherwise sit
         # completely frozen on its prior color for that whole window, then jump instantly the moment
         # the block returns. Run a short-lived companion thread that fades the strips' own prior color
         # toward the same target over the same window, concurrently with the blocking bulb fade.
         rv0, gv0, bv0 = self.live_color
-        target = [(max(1, int(rv0 * MAX_V)), max(1, int(gv0 * MAX_V)), max(1, int(bv0 * MAX_V)))] * n
+        target = [self._dim_rgb(rv0, gv0, bv0)] * n
         # Flat wall-clock fade-in duration (not tempo-scaled beats like the rest of the scene's
         # steady-state timing). History: 2 beats -> 4s (dominant-color-hold tried & reverted) ->
         # settled back to 2s once the real strip-flattening bug was fixed (2026-08-26).
@@ -2197,25 +2222,15 @@ class _EngineBrightnessCrossfadeMixin:
         self._crossfade_in(target, beats=entry_beats)
         if self._tls.stop.is_set():
             return
-        prev_t = time.time()   # restart the clock after the fade so phase advances from 0 cleanly
         while not self._tls.stop.is_set() and self._is_current():
-            now = time.time()
-            speed = self.scene_speeds.get('pulse', 1)
-            beat_s = self.tap.beat_seconds * self.SPEED_PULSE[speed]
-            phase = (phase + (now - prev_t) / beat_s) % 1.0
-            prev_t = now
             # A colour press melts in through _live_color_eased over COLOR_FADE_S — the same
             # wall-clock fade as the other FADE scenes. It used to run its own fade lasting
-            # max(0.25, beat_s), but beat_s here is a whole BREATH (SPEED_PULSE is beats per
-            # cycle), so a press in Auto Dim crept in over 16-40s.
+            # max(0.25, beat_s), but a press in Auto Dim once crept in over 16-40s when Dim still breathed.
             rv, gv, bv = self._live_color_eased()
-            # +cos so phase 0 starts at MAX and pulses down, not up from the floor — exactly where
-            # _crossfade_in just landed the stage, so the entry is continuous by construction. (The
-            # old post-fade "ease from incoming stage brightness" ramp predated the crossfade and
-            # yanked brightness back down to a pre-fade snapshot — the startup glitch.)
-            v = MIN_V + (MAX_V - MIN_V) * (0.5 + 0.5 * math.cos(2 * math.pi * phase))
+            # Steady level: the entry fade above lands on exactly this colour, so it is continuous.
+            dr, dg, db = self._dim_rgb(rv, gv, bv)
             for i in range(n):
-                self._set_light(i, max(1, int(rv * v)), max(1, int(gv * v)), max(1, int(bv * v)))
+                self._set_light(i, dr, dg, db)
             self._tls.stop.wait(self._frame_wait_dt())   # source frame rate (target_fps slider); driver has its own hardcoded rate cap
 
     @staticmethod

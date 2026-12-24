@@ -195,7 +195,7 @@ class HeadMotion:
         "all": _HOME,
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
         # how off does", 2026-10-14).
-        "pulse": _HOME,
+        "dim": _HOME,
         "strobe": dict(block="drift", team="mirror", beats=2, pan=(0, 150), lean=(60, 20)),
         "off": _HOME,
     }
@@ -212,7 +212,7 @@ class HeadMotion:
     #   dark       nothing at all (Dim: "disco ball lights should be off, and spinning circle
     #              should be off", 2026-10-14)
     HEAD_ROLE = {"ocean": "laser_only", "sparkle": "laser_ring", "stars": "laser",
-                 "aurora": "ring_only", "pulse": "dark", "normie": "dark",
+                 "aurora": "ring_only", "dim": "dark", "normie": "dark",
                  "rainbow": "ring", "disco": "ring", "siren": "ring",
                  "audience": "ring", "stage": "ring", "strobe": "ring"}
     # Location scenes: the heads join the zone at full brightness -- every LED flat out
@@ -984,7 +984,7 @@ class HeadMotion:
         Afterwards they travel back dark and light all at once (_disco_reveal)."""
         if name == "discoball":
             return True             # the scene itself: always, for every head, whatever the switch
-        if not self.disco or name in ("off", "pulse", "hollywood") \
+        if not self.disco or name in ("off", "dim", "hollywood") \
                 or name in SceneEngine.HOLD_SCENES:
             return False
         if self._rollout is not None and self._rollout[0] == name:
@@ -1238,7 +1238,7 @@ class HeadMotion:
         "disco": "crazytri", "shift": "triangles",
         "everywhereallatonce": "tri", "siren": "ugly", "strobe": "star",
         "lightsabers": "cactus", "stage": "plus", "audience": "holes",
-        "all": "star", "discoball": "bowtie", "hollywood": "bowtie", "pulse": "bowtie", "off": "crazytri",
+        "all": "star", "discoball": "bowtie", "hollywood": "bowtie", "dim": "bowtie", "off": "crazytri",
     }
     SCORP_SHAPES_BREATHE_S = 10.0   # Linear off: every shape breathes, slower than the 6 s linear one
     # scene: (on normally, shape, movement, colour, symmetry)
@@ -1293,7 +1293,7 @@ class HeadMotion:
         "discoball": (False, "longlines",   "glide",        "match", "together"),
         "all":       (False, "longlines",   "flat",         "match", "together"),
         "hollywood": (False, "longlines",   "flat",         "match", "together"),
-        "pulse":     (False, "longlines",   "flat",         "match", "together"),
+        "dim":     (False, "longlines",   "flat",         "match", "together"),
         "off":       (False, "longlines",   "flat",         "match", "together"),
     }
     # Timings at Slow/Med, found by eye 2026-11-05: a 13 s glide is the slowest that hides the

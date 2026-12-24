@@ -144,7 +144,8 @@ def main():
                           "everywhere": "everywhereallatonce",
                           "white": "all",              # the "All" button; `all` is now the only id
                           "blackout": "off",           # alias removed
-                          "moire": "ghosts"}           # renamed 2026-10-18
+                          "moire": "ghosts",           # renamed 2026-10-18
+                          "pulse": "dim"}              # the Dim scene stopped pulsing 2026-12-24
 
         def _mig_scene(k):
             return _SCENE_RENAMES.get(k, k)

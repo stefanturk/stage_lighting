@@ -212,7 +212,7 @@ class _EngineMappingRemapMixin:
         self._end_virtual_stage()
         if self._remap_prev_color:
             self._update_staged_color(*self._remap_prev_color)
-        self.set_scene(self._remap_prev_scene or "pulse", reason="remap-back")
+        self.set_scene(self._remap_prev_scene or "dim", reason="remap-back")
 
     def _clear_remap(self):
         """Remap is over (committed by _finish_mapping, or abandoned)."""
@@ -1151,7 +1151,7 @@ class _EngineMappingRemapMixin:
 
         # Go straight to Pulse on a fresh map (no disco intro), starting on red.
         self._update_staged_color(255, 0, 0)
-        self.set_scene("pulse", reason="map-done")
+        self.set_scene("dim", reason="map-done")
 
     def sim_devices(self, spec, wire="loopback"):
         """Build a rig out of simulated devices: real drivers, real packets, no hardware.
@@ -1635,4 +1635,4 @@ class _EngineMappingRemapMixin:
 
         # Go straight to Pulse on a fresh map (no disco intro), starting on red.
         self._update_staged_color(255, 0, 0)
-        self.set_scene("pulse", reason="map-done")
+        self.set_scene("dim", reason="map-done")

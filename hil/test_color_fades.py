@@ -3,7 +3,7 @@
 
 2026-09-23 bug: in Auto Dim (the Pulse scene) the first colour tap crept in over ~30s and a
 second tap of the same colour snapped it. Pulse faded over max(0.25, beat_s), but its beat_s is a
-whole BREATH (SPEED_PULSE is beats per cycle: 16-40s). The second tap "worked" because
+whole BREATH (SPEED_DIM is beats per cycle: 16-40s). The second tap "worked" because
 _prev_live was the previous TARGET, so the new fade ran from the new colour to itself.
 
 Checked here:
@@ -61,10 +61,10 @@ def _all_near(hsvs, hue, tol=0.04):
 
 def pulse(eng):
     print("1-3. Pulse (Auto Dim) colour press")
-    eng.scene_speeds["pulse"] = 1              # Medium: one breath = 32 beats
-    eng.scene_drifts["pulse"] = 0.0            # drift would move the hue under the checks
+    eng.scene_speeds["dim"] = 1              # Medium: one breath = 32 beats
+    eng.scene_drifts["dim"] = 0.0            # drift would move the hue under the checks
     eng._update_staged_color(255, 0, 0)
-    eng.set_scene("pulse", instant=True, reason="test")
+    eng.set_scene("dim", instant=True, reason="test")
     time.sleep(1.5)
     check("starts red", _all_near(_bulb_hues(eng), 0.0), repr(_bulb_hues(eng)[:2]))
     eng._update_staged_color(0, 0, 255)        # blue, hue 0.667
@@ -101,7 +101,7 @@ def chase(eng):
     time.sleep(0.5)
     check("Chase's colour fade is still 0.35s",
           eng._color_fade_s() == sl.SceneEngine.COLOR_REAPPLY_FADE_S, repr(eng._color_fade_s()))
-    eng.set_scene("pulse", instant=True, reason="test")
+    eng.set_scene("dim", instant=True, reason="test")
     time.sleep(0.3)
     check("Pulse's is the ~2s FADE", eng._color_fade_s() == sl.SceneEngine.COLOR_FADE_S,
           repr(eng._color_fade_s()))

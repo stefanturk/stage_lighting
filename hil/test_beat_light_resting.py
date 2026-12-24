@@ -115,7 +115,7 @@ def main():
         lit = e._bri_apply(255, 255, 255, True, strip=True)
         check("%s's hero pixel is NOT" % scene, lit[4] is False, str(lit))
 
-    e = _eng("pulse")
+    e = _eng("dim")
     out = e._bri_apply(0, 0, 0, False, strip=True)
     check("pulse/Dim is never marked, so it still flashes in sync", out[4] is False,
           "one breathing color, no hero pixel to single out")

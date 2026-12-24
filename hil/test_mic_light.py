@@ -304,7 +304,7 @@ def _run(clk):
           e.tick() == [sl.MIC_IDLE_POLL_S])
     # Dim/Pulse is where Auto Dim parks a quiet room. A singer stepping up there is exactly when
     # this should fire, so it must NOT be lumped in with Off.
-    e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]}, scene="pulse")
+    e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]}, scene="dim")
     e.tick()
     check("but Dim/Pulse keeps working — that is where Auto Dim parks", e._mic_held == {0})
 
@@ -393,7 +393,7 @@ def _run(clk):
     e = _state(cfg=good, scene="off")
     check("the Off scene is not armed either — it cannot fire there",
           e.mic_state()[0] is False)
-    e = _state(cfg=good, scene="pulse")
+    e = _state(cfg=good, scene="dim")
     check("...but Dim/Pulse is", e.mic_state()[0] is True)
 
     print("green covers the whole time a light is on stage, tail included")
