@@ -363,7 +363,7 @@ def main():
         hm.disco = False
         hm.laser_held_t = None
 
-        print("11b. Disco Ball roles: the switch skips an unticked head; the scene takes every head")
+        print("11b. Disco Ball roles: the switch skips an unticked head; in the scene it goes dark")
         two = dmx.head_starts[:2]
         hm.disco_off = {two[1]}                       # Pointing: head 2 not ticked
         eng.set_scene("disco", instant=True, reason="test")
@@ -378,10 +378,14 @@ def main():
         time.sleep(4.0)
         # Since 2026-12-05 the scene cycles colour: every head shows the SAME bright colour (RGB,
         # the white LED kept ON since 2026-12-08); the DISCO switch over another scene stays white (above).
-        cols = [bytes(dmx.buf[s + 4:s + 7]) for s in two]
-        check("Disco Ball SCENE: every head, ticked or not, is on the ball in one bright colour",
-              len(set(cols)) == 1 and max(cols[0]) == 255 and all(dmx.buf[s + 7] == 255 for s in two),   # white LED stays ON (2026-12-08)
-              [chans(dmx, "dmx:%d" % s) for s in two])
+        # Since 2026-12-27 the tick covers the scene too: an unticked head is dark in it.
+        on, off = two
+        check("Disco Ball SCENE: the ticked head is on the ball in a bright colour",
+              dmx.buf[on + 2] == 255 and max(dmx.buf[on + 4:on + 7]) == 255 and dmx.buf[on + 7] == 255,   # white LED stays ON (2026-12-08)
+              chans(dmx, "dmx:%d" % on))
+        check("...the unticked head is dark: dimmer, laser and ring all off",
+              dmx.buf[off + 2] == 0 and dmx.buf[off + 8] == 0 and dmx.buf[off + 9] == 0,
+              list(dmx.buf[off - 1:off + 12]))
         check("...and it is a Hold scene", "discoball" in sl.SceneEngine.HOLD_SCENES
               and "discoball" in sl.SceneEngine.SCENE_NAMES)
         hm.disco_off = set()
