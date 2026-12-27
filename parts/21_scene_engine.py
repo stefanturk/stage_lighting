@@ -994,6 +994,9 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         self.bri_max_hex = 1.0
         self.bri_min_hex_target = 0.0
         self.bri_max_hex_target = 1.0
+        # The Color-Wheel swivels (2026-12-26): a brighter lamp than the RGB+Laser ones, so its own window
+        self.bri_min_wheel = self.bri_min_wheel_target = 0.0
+        self.bri_max_wheel = self.bri_max_wheel_target = 1.0
         self._bri_gen = 0
         self._bri_stop = threading.Event()
         self._bri_thread = None

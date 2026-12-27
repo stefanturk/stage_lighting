@@ -240,6 +240,13 @@ def main():
                 bmax_x = min(1.0, bmin_x + 0.20)
             engine.bri_min_hex = engine.bri_min_hex_target = bmin_x
             engine.bri_max_hex = engine.bri_max_hex_target = bmax_x
+        # Until its own slider is touched, a Color-Wheel swivel keeps the swivel slider it used to share.
+        bmin_w = max(0.0, min(1.0, float(settings.get("bri_min_wheel", engine.bri_min_head))))
+        bmax_w = max(0.0, min(1.0, float(settings.get("bri_max_wheel", engine.bri_max_head))))
+        if bmax_w - bmin_w < 0.20:
+            bmax_w = min(1.0, bmin_w + 0.20)
+        engine.bri_min_wheel = engine.bri_min_wheel_target = bmin_w
+        engine.bri_max_wheel = engine.bri_max_wheel_target = bmax_w
         _warmth = load_white_warmth(settings)
         if _warmth is not None:
             engine.white_warmth = engine.white_warmth_target = _warmth

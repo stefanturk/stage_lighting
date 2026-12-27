@@ -145,6 +145,9 @@ class _EngineBrightnessCrossfadeMixin:
         elif kind == "hex":
             self.bri_min_hex_target = bmin
             self.bri_max_hex_target = bmax
+        elif kind == "wheel":
+            self.bri_min_wheel_target = bmin
+            self.bri_max_wheel_target = bmax
         else:
             self.bri_min_strip_target = bmin
             self.bri_max_strip_target = bmax
@@ -395,7 +398,8 @@ class _EngineBrightnessCrossfadeMixin:
         # owns _drift_thread).
         start = (self.bri_min_strip, self.bri_max_strip, self.bri_min_bulb, self.bri_max_bulb,
                  self.white_warmth, self.bri_min_dmx, self.bri_max_dmx,
-                 self.bri_min_head, self.bri_max_head, self.bri_min_hex, self.bri_max_hex)
+                 self.bri_min_head, self.bri_max_head, self.bri_min_hex, self.bri_max_hex,
+                 self.bri_min_wheel, self.bri_max_wheel)
         t0 = time.monotonic()
         while not self._bri_stop.is_set() and self._bri_gen == gen:
             frac = (time.monotonic() - t0) / self.BRI_EASE_S
@@ -412,6 +416,8 @@ class _EngineBrightnessCrossfadeMixin:
             self.bri_max_head  = start[8] + (self.bri_max_head_target  - start[8]) * frac
             self.bri_min_hex   = start[9] + (self.bri_min_hex_target   - start[9]) * frac
             self.bri_max_hex   = start[10] + (self.bri_max_hex_target  - start[10]) * frac
+            self.bri_min_wheel = start[11] + (self.bri_min_wheel_target - start[11]) * frac
+            self.bri_max_wheel = start[12] + (self.bri_max_wheel_target - start[12]) * frac
             if self._live_color_is_white:
                 self.staged_color = self.live_color = self._warm_white()
             self._apply_drift_to_scene(from_color_change=False)
@@ -422,6 +428,7 @@ class _EngineBrightnessCrossfadeMixin:
             self.bri_min_dmx, self.bri_max_dmx = self.bri_min_dmx_target, self.bri_max_dmx_target
             self.bri_min_head, self.bri_max_head = self.bri_min_head_target, self.bri_max_head_target
             self.bri_min_hex, self.bri_max_hex = self.bri_min_hex_target, self.bri_max_hex_target
+            self.bri_min_wheel, self.bri_max_wheel = self.bri_min_wheel_target, self.bri_max_wheel_target
             self.white_warmth = self.white_warmth_target
             if self._live_color_is_white:
                 self.staged_color = self.live_color = self._warm_white()
@@ -770,6 +777,7 @@ class _EngineBrightnessCrossfadeMixin:
                     dr, dg, db, don, _ = self._bri_apply(r, g, b, on, strip="dmx")
                 if head_idx:
                     hr, hg, hb, hon, _ = self._bri_apply(r, g, b, on, strip="head")
+                    vr, vg, vb, von, _ = self._bri_apply(r, g, b, on, strip="wheel")
                 if hex_idx:
                     xr, xg, xb, xon, _ = self._bri_apply(r, g, b, on, strip="hex")
                 for i, ip in enumerate(self.light_map):
@@ -782,7 +790,8 @@ class _EngineBrightnessCrossfadeMixin:
                     elif i in self._strip_indices and i not in self._bulb_string_indices:
                         cr, cg, cb, con = sr, sg, sb, son
                     elif i in head_idx:
-                        cr, cg, cb, con = hr, hg, hb, hon
+                        cr, cg, cb, con = ((vr, vg, vb, von) if dmx_output().is_wheel(dmx_start(ip))
+                                           else (hr, hg, hb, hon))
                     elif i in hex_idx:
                         cr, cg, cb, con = xr, xg, xb, xon
                     elif i in dmx_idx:

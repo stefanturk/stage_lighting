@@ -3116,6 +3116,15 @@
         <input type="range" id="bri-head-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
+    <div class="brightness-row hidden" id="bri-wheel-row">
+      <span class="drift-label">Swivel Color-Wheel<br>Brightness</span>
+      <div class="range-rail" id="bri-wheel-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-wheel-fill"></div>
+        <input type="range" id="bri-wheel-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
+        <input type="range" id="bri-wheel-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
     <div class="brightness-row">
       <span class="drift-label">White<br>Warmth</span>
       <div class="range-rail warmth-rail" id="warmth-rail">
@@ -7595,7 +7604,13 @@ var qrcode = function() {
       const known = (data.wireless_n || 0) + (data.strip_n || 0) > 0 || data.dmx_count > 0 || data.heads > 0;
       document.getElementById('bri-bulb-row').classList.toggle('hidden', known && !(data.wireless_n > 0));
       document.getElementById('bri-strip-row').classList.toggle('hidden', known && !(data.strip_n > 0));
-      document.getElementById('bri-head-row').classList.toggle('hidden', !(data.heads > 0));
+      document.getElementById('bri-head-row').classList.toggle('hidden', !(data.heads - (data.wheel_n || 0) > 0));
+      document.getElementById('bri-wheel-row').classList.toggle('hidden', !(data.wheel_n > 0));
+    }
+    if (data.bri_min_wheel !== undefined && !briWheel.state.isDragging && Date.now() - briWheel.state.commandedAt > 500) {
+      briWheel.min.value = Math.round(data.bri_min_wheel * 100);
+      briWheel.max.value = Math.round(data.bri_max_wheel * 100);
+      briWheel.updateFill();
     }
     if (data.bri_min_head !== undefined && data.bri_max_head !== undefined
         && !briHead.state.isDragging && Date.now() - briHead.state.commandedAt > 500) {
@@ -8344,6 +8359,7 @@ var qrcode = function() {
   const briBulb  = makeBrightnessControl('bulb',  'bri-bulb-min',  'bri-bulb-max',  'bri-bulb-fill');
   const briDmx   = makeBrightnessControl('dmx',   'bri-dmx-min',   'bri-dmx-max',   'bri-dmx-fill');
   const briHead  = makeBrightnessControl('head',  'bri-head-min',  'bri-head-max',  'bri-head-fill');
+  const briWheel = makeBrightnessControl('wheel', 'bri-wheel-min', 'bri-wheel-max', 'bri-wheel-fill');
   const briHex   = makeBrightnessControl('hex',   'bri-hex-min',   'bri-hex-max',   'bri-hex-fill');
 
   // ── Beat pulse ───────────────────────────────────────────────────────

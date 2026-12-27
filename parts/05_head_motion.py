@@ -61,7 +61,8 @@ class HeadMotion:
     _HOME = dict(block="pose", team="together", pan=0, lean=0)
     # The Color-Wheel swivels' pattern in each scene: ONE a scene, and most have one ("every scene should
     # only use ONE pattern, mostly not all", 2026-12-26). Not listed = plain beam: the scenes that need a
-    # clean beam or real light (All, Dim, Strobe, Lightsabers, Siren, Disco Ball, Stage, Audience...).
+    # clean beam or real light (All, Lightsabers, Disco Ball, Stage).
+    PATTERN_KEEP = ("off", "strobe")    # keep the last scene's: Off is dark, and a held Strobe must hit at once
     PATTERNS = {
         "ocean": "swirl", "chase": "tiger", "ghosts": "spiderweb", "aurora": "swirl", "sparkle": "dots",
         "stars": "dots", "jellyfish": "spiderweb",
@@ -69,6 +70,8 @@ class HeadMotion:
         "core": "circle", "fireworks": "spiderweb",
         "split": "tiger", "checkers": "maze", "shift": "trifecta", "disco": "dots", "heartbeat": "circle",
         "radar": "swirl", "ripple": "circle",
+        "everywhereallatonce": "spiderweb", "siren": "trifecta", "audience": "dots", "hollywood": "swirl",
+        "dim": "circle",
     }
     HEAD_MOVES = {
         # Dark
@@ -2336,7 +2339,7 @@ class HeadMotion:
         # The tap chase (holding the playing scene): the same move, faster (HOLD_SPEED_MULT)
         hold = bool(getattr(eng, "_tapchase_active", False)) and name not in self.NO_X
         dmx.wheel_whip = hold and name == "rainbow"     # Color-Wheel swivels, see WHEEL_WHIP_S
-        if name != "off":                               # dark anyway: leave the pattern where it is
+        if name not in self.PATTERN_KEEP:
             dmx.wheel_pattern = self.PATTERNS.get(name, "plain")
         self._hold_w = self._approach(self._hold_w, hold, dt, self.HOLD_IN_S, self.HOLD_OUT_S)
         hold_mult = 1.0 + (self.HOLD_SPEED_MULT - 1.0) * self._ease(self._hold_w)

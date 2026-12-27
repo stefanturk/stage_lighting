@@ -504,7 +504,7 @@ def save_presets(scene_speeds, scene_drifts, delay=10.0):
 
 def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb,
                     bri_min_dmx=0.0, bri_max_dmx=1.0, bri_min_head=0.0, bri_max_head=1.0,
-                    bri_min_hex=0.0, bri_max_hex=1.0):
+                    bri_min_hex=0.0, bri_max_hex=1.0, bri_min_wheel=0.0, bri_max_wheel=1.0):
     """Persist both brightness windows (strip + bulb, split 2026-09) as top-level settings
     keys. Infrequent (a knob you set occasionally), so write straight through on a daemon
     thread — durable, same fsync path as the presets."""
@@ -513,6 +513,7 @@ def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb,
     bmin_d, bmax_d = float(bri_min_dmx), float(bri_max_dmx)
     bmin_h, bmax_h = float(bri_min_head), float(bri_max_head)
     bmin_x, bmax_x = float(bri_min_hex), float(bri_max_hex)
+    bmin_w, bmax_w = float(bri_min_wheel), float(bri_max_wheel)
 
     def _write():
         try:
@@ -531,6 +532,8 @@ def save_brightness(bri_min_strip, bri_max_strip, bri_min_bulb, bri_max_bulb,
                 data['bri_max_head'] = bmax_h
                 data['bri_min_hex'] = bmin_x
                 data['bri_max_hex'] = bmax_x
+                data['bri_min_wheel'] = bmin_w
+                data['bri_max_wheel'] = bmax_w
                 # Legacy shared keys removed on write now that the two are independent — leaving
                 # them would let a future downgrade/rollback read stale, pre-split values.
                 data.pop('bri_min', None)

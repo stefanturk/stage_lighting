@@ -569,6 +569,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_max_head": engine.bri_max_head_target,
                     "bri_min_hex": engine.bri_min_hex_target,
                     "bri_max_hex": engine.bri_max_hex_target,
+                    "bri_min_wheel": engine.bri_min_wheel_target,
+                    "bri_max_wheel": engine.bri_max_wheel_target,
+                    "wheel_n": (len(dmx_output().wheel_starts)
+                                if dmx_output().enabled and dmx_output().wheel_on else 0),
                     # placed Govee lights by which brightness row drives them (Admin hides an empty row)
                     "strip_n": _wireless_counts(engine)[1],
                     "wireless_n": _wireless_counts(engine)[0],
@@ -1548,7 +1552,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # kind picks which slider this call is for — split strip/bulb 2026-09 (was one
                 # shared window); defaults to strip for any older client that omits it.
                 bmin = float(body["min"]); bmax = float(body["max"])
-                kind = (body.get("kind") if body.get("kind") in ("bulb", "dmx", "head", "hex")
+                kind = (body.get("kind") if body.get("kind") in ("bulb", "dmx", "head", "hex", "wheel")
                         else "strip")
                 if bmin > 1.0 or bmax > 1.0:
                     bmin /= 100.0; bmax /= 100.0
@@ -1557,7 +1561,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                  engine.bri_min_bulb_target, engine.bri_max_bulb_target,
                                  engine.bri_min_dmx_target, engine.bri_max_dmx_target,
                                  engine.bri_min_head_target, engine.bri_max_head_target,
-                                 engine.bri_min_hex_target, engine.bri_max_hex_target)
+                                 engine.bri_min_hex_target, engine.bri_max_hex_target,
+                                 engine.bri_min_wheel_target, engine.bri_max_wheel_target)
                 self._json({"bri_min_strip": engine.bri_min_strip_target,
                             "bri_max_strip": engine.bri_max_strip_target,
                             "bri_min_bulb": engine.bri_min_bulb_target,
@@ -1567,7 +1572,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "bri_min_head": engine.bri_min_head_target,
                             "bri_max_head": engine.bri_max_head_target,
                             "bri_min_hex": engine.bri_min_hex_target,
-                            "bri_max_hex": engine.bri_max_hex_target})
+                            "bri_max_hex": engine.bri_max_hex_target,
+                            "bri_min_wheel": engine.bri_min_wheel_target,
+                            "bri_max_wheel": engine.bri_max_wheel_target})
             elif self.path == "/fog":
                 # {"hold": id, "level": n}  one beat of a press (repeat every ~150 ms)
                 # {"release": id}           finger up

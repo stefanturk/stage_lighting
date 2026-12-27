@@ -1888,6 +1888,8 @@ class _EngineSetSceneMixin:
             key = (self.bri_min_head, self.bri_max_head)
         elif strip == "hex":
             key = (self.bri_min_hex, self.bri_max_hex)
+        elif strip == "wheel":
+            key = (self.bri_min_wheel, self.bri_max_wheel)
         elif strip:
             key = (self.bri_min_strip, self.bri_max_strip)
         else:
@@ -1918,7 +1920,7 @@ class _EngineSetSceneMixin:
 
     def _bri_kind(self, i):
         """_bri_apply's `strip` argument for device i: True (strip curve), "dmx" (a wired par,
-        its own window on the bulb curve), "head" (a swivel, its own window), "amki" (the DMX
+        its own window on the bulb curve), "head" / "wheel" (an RGB+Laser / Color-Wheel swivel, own windows), "amki" (the DMX
         Background, the bulb curve at full window) or False (bulb, and a bulb-string device)."""
         if i in self._strip_indices and i not in self._bulb_string_indices:
             return True
@@ -1930,5 +1932,7 @@ class _EngineSetSceneMixin:
                 return "amki"
             if dmx_output().is_hex(st):
                 return "hex"
+            if dmx_output().is_wheel(st):
+                return "wheel"
             return "head" if dmx_output().is_head(st) else "dmx"
         return False

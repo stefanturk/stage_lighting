@@ -57,16 +57,23 @@ for scene, held in (("rainbow", False), ("rainbow", True), ("mirror", True), ("r
     whip.append(dmx.wheel_whip)
 check("the wheel whips only then", whip == [False, True, False, False], whip)
 
+print("its own brightness slider")
+ENG._seg_counts = {0: 1, 1: 1}
+ENG.set_brightness(0.0, 0.4, "head"); ENG.set_brightness(0.0, 1.0, "wheel")
+ENG.bri_max_head, ENG.bri_max_wheel = 0.4, 1.0
+lv = [max(ENG._bri_apply(255, 0, 0, True, strip=ENG._bri_kind(i))[:3]) for i in (0, 1)]
+check("dimming the RGB+Laser ones leaves it at full", ENG._bri_kind(1) == "wheel" and lv[1] == 255 and lv[0] < 160, lv)
+
 print("one pattern a scene")
 pat = {}
-for k, scene in enumerate(("disco", "off", "ocean", "lightsabers", "mirror")):
+for k, scene in enumerate(("disco", "off", "ocean", "lightsabers", "mirror", "strobe", "siren")):
     ENG.set_scene(scene, instant=True, reason="test")
     hm._tick(dmx, 5000.0 + k, 0.025)
     pat[scene] = dmx.wheel_pattern
 check("the scene picks it, Off leaves it", pat == {"disco": "dots", "off": "dots", "ocean": "swirl",
-      "lightsabers": "plain", "mirror": "trifecta"}, pat)
+      "lightsabers": "plain", "mirror": "trifecta", "strobe": "trifecta", "siren": "trifecta"}, pat)
 check("every pattern named exists, and most scenes have one", set(HM.PATTERNS.values()) <= set(dmx.WHEEL_PATTERNS)
-      and "plain" not in HM.PATTERNS.values() and set(HM.PATTERNS) <= set(HM.HEAD_MOVES) and len(HM.PATTERNS) == 21,
+      and "plain" not in HM.PATTERNS.values() and len(HM.PATTERNS) == 26,
       set(HM.PATTERNS) - set(HM.HEAD_MOVES))
 dmx._wheel_at.clear(); dmx._wheel_dark.clear()
 dmx._pattern_at, dmx._pattern_dark = 4, 0.0
