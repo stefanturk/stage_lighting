@@ -133,6 +133,8 @@
                   padding: 8px 12px; background: #101010; border: 1px solid #232323; border-radius: 10px; }
     .admin-card.hidden { display: none; }
     #admin-audio { flex-grow: 0; }
+    /* Tighter than the left side: in a Mac window these two cards came out 2px too tall and grew a scroll bar. */
+    .admin-block .admin-card { gap: 4px; padding: 6px 12px; }
     #fog-section, #admin-lights { max-height: 320px; }
     #admin-scenes { max-height: 200px; }
     .admin-card .brightness-row { flex: 1 1 26px; min-height: 26px; max-height: 52px; height: auto; gap: 12px; }
@@ -163,7 +165,7 @@
     .bar-done { background: #1a3a1a; color: #6c6; border: 1px solid #2a4a2a !important; }
     /* Admin's dashboard QR: one tappable card, the QR and one line (2026-12-05), at the bottom of
        the left column. */
-    .dash-qr { display: inline-flex; flex-direction: row; align-items: center; gap: 12px; flex: 0 0 auto;
+    .dash-qr { display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 12px; flex: 0 0 auto;
                margin-top: auto; color: #bbb; text-decoration: none;
                font-size: 11px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; }
     .dash-qr .dash-qr-img { display: block; width: 84px; height: 84px; background: #fff; border-radius: 8px; padding: 0; }
