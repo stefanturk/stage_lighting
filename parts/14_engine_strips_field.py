@@ -2706,10 +2706,15 @@ class _EngineStripsFieldMixin:
         rest_on = bool(rr or rg or rb)
         def _gap(i):
             return bool(self.light_map) and i < len(self.light_map) and self.light_map[i] is None
+        # Front White's lights are painted by _set_light at the end, never by the zone.
+        front_white = self._front_white_targets() if self._front_white_live() else ()
+        fwr, fwg, fwb = self._warm_white() if front_white else (0, 0, 0)
         new_frame = []
         for i in range(n):
             if _gap(i):
                 new_frame.append({"r": 0, "g": 0, "b": 0, "on": False})
+            elif i in front_white:
+                new_frame.append({"r": fwr, "g": fwg, "b": fwb, "on": True})
             elif i in on_set:
                 new_frame.append({"r": r, "g": g, "b": b, "on": on})
             else:
@@ -2746,6 +2751,9 @@ class _EngineStripsFieldMixin:
             for i in range(n):
                 if i in self._per_seg_dev_cells:
                     continue   # per-segment anchor: its segments were painted above
+                if i in front_white:
+                    self._set_light(i, fwr, fwg, fwb, force=force)
+                    continue
                 held = i in held_or_fading
                 if held:
                     base = (r, g, b, on) if i in on_set else (rr, rg, rb, rest_on)   # see above

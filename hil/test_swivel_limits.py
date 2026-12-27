@@ -97,11 +97,14 @@ def run(scene, spots=None, secs=30.0, setup=None, probe_at=None):
     return out, hm
 
 
-LIM = {"limit_l": {str(A): [100.0, 45.0]}, "limit_r": {str(A): [-60.0, 45.0]}}
+# An Audience spot at the usual angle: without one the limits also decide which way is forward (aim_of), and
+# these checks are about the limits alone.
+FWD = {"audience": {str(s): [float(DMX.head.get("aim_offset_deg", 0.0) or 0.0), 60.0] for s in (A, B)}}
+LIM = dict(FWD, limit_l={str(A): [100.0, 45.0]}, limit_r={str(A): [-60.0, 45.0]})
 for scene in ("mirror", "rainbow", "shift"):
     base, _ = run(scene)
-    other, _ = run(scene, {"limit_l": {str(B): [100.0, 45.0]}, "limit_r": {str(B): [-60.0, 45.0]}})
-    wide, _ = run(scene, {"limit_l": {str(A): [220.0, 45.0]}, "limit_r": {str(A): [-220.0, 45.0]}})
+    other, _ = run(scene, dict(FWD, limit_l={str(B): [100.0, 45.0]}, limit_r={str(B): [-60.0, 45.0]}))
+    wide, _ = run(scene, dict(FWD, limit_l={str(A): [220.0, 45.0]}, limit_r={str(A): [-220.0, 45.0]}))
     check("unlimited_head_unchanged (%s)" % scene, base[A] == other[A] and base[A] == wide[A])
 
 sq, _ = run("mirror", LIM)
@@ -167,11 +170,12 @@ check("front/back are Pointing targets", {"limit_f", "limit_b"} <= set(HM.SPOTS)
 import math                                                        # noqa: E402
 
 
-def worst(poses, front, back):
+def worst(poses, front, back, aim=None):
     """How far below the allowed line any beam goes: worked out from the beam's direction in the room,
     not with the code's own formula. Level = 90 from straight up."""
     bad = -999.0
-    aim = float(DMX.head.get("aim_offset_deg", 0.0) or 0.0)
+    if aim is None:
+        aim = float(DMX.head.get("aim_offset_deg", 0.0) or 0.0)
     for p in poses:
         if not p:
             continue
@@ -214,9 +218,9 @@ low, held_low, jumps = {}, {}, {}
 for scene in SCENES:
     for f, bk in ((35.0, 60.0), (70.0, 20.0)):
         T2 = {"limit_f": {str(s): [0.0, f] for s in (A, B)}, "limit_b": {str(s): [0.0, -bk] for s in (A, B)}}
-        r, hm = run(scene, dict(T2, **(LIM if bk == 20.0 else {})), secs=14)
+        r, hm = run(scene, dict(T2, **({k: LIM[k] for k in ("limit_l", "limit_r")} if bk == 20.0 else {})), secs=14)
         for s in (A, B):
-            low[scene] = max(low.get(scene, -999), worst(r[s], f, bk))
+            low[scene] = max(low.get(scene, -999), worst(r[s], f, bk, hm.aim_of(s)))
         r, _ = run(scene, T2, secs=5, setup=lambda h: setattr(h, "held", (scene, 5000.0)))
         held_low[scene] = max(worst(r[s], f, bk) for s in (A, B))
 check("no scene ever goes under it", max(low.values()) <= 1e-6, {k: round(v, 1) for k, v in low.items() if v > 1e-6})

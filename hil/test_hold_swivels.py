@@ -117,8 +117,55 @@ r = Rig()
 r.play("all", 8)
 check("All: 45 from straight up, still", all(abs(r.leans[s][-1] - 45) < 0.5 and travel(r.pans[s][-40:]) < 0.1
                                              for s in r.all), {s: r.leans[s][-1] for s in r.all})
-gap = abs(r.pans[a][-1] - r.pans[b][-1])
-check("All: the two sides barely cross", 5 < gap < 25, gap)
+HALF = [HM.HEAD_MOVES[s]["swing_s"] for s in ("lightsabers", "siren")]
+check("Lightsabers and Siren: half the speed of the other two, at every setting",
+      all(h == tuple(2 * x for x in HM.HEAD_MOVES["everywhereallatonce"]["swing_s"]) for h in HALF), HALF)
+
+print("each swivel's own forward")
+r = Rig()
+q = [str(s) for s in sorted(r.all)]
+r.hm.spots = {"audience": {q[0]: [-11.4, 88.5]}, "limit_l": {q[0]: [92, 60], q[1]: [104, 60], q[2]: [40, 60]},
+              "limit_r": {q[0]: [-80, 60], q[1]: [-142, 60]}}
+want = {q[0]: -11.4, q[1]: -19.0, q[2]: -45.0, q[3]: -45.0}
+r.play("all", 8)
+check("All faces the Audience spot, else the middle of Left and Right, else the usual angle",
+      all(abs(r.pans[int(s)][-1] - w) < 0.2 for s, w in want.items()), {s: r.pans[int(s)][-1] for s in want})
+r.play("off", 3)
+r.hm.glide_t0, r.hm._rollout = r.t, None
+x0 = r.t
+r.hm._rollout = ("mirror", x0, dict(r.hm.pos))
+r.hm.scene = "mirror"
+sides = r.hm._sides(r.out)
+pose = {s: r.hm._rollout_pose(int(s), sides[int(s)], x0 + HM.ROLLOUT_STAGES[0] + 0.1)[0] for s in want}
+check("the wake-up X is made around it too",
+      all(abs(pose[s][0] - (want[s] + HM.ROLLOUT_X[0] * sides[int(s)])) < 0.2 for s in want), pose)
+r.hm._rollout, r.hm.scene = None, "off"
+r.hm.spots = {"audience": {q[0]: [-11.4, 88.5]}}       # (limits would trim one side)
+r.play("mirror", 20)
+mid = {s: (max(r.pans[int(s)]) + min(r.pans[int(s)])) / 2 for s in want}
+check("...and so are the scenes", all(abs(mid[s] - want[s]) < 6 for s in (q[0], q[3])), mid)
+
+print("Hollywood's speed knob sets how low")
+low, cyc = [], []
+for sp in range(4):
+    ENG.scene_speeds["hollywood"] = sp
+    r = Rig()
+    r.play("hollywood", 90)
+    low.append(max(max(r.leans[s][200:]) for s in r.all))
+    cyc.append(round(r.hm._cycle_s, 1))
+check("lower at each speed, never past 45 or so", all(x < y for x, y in zip(low, low[1:])) and low[0] <= 33 and 38 <= low[3] <= 48,
+      [round(x) for x in low])
+hist = [HM._pace(r.hm, "hollywood")]
+for sp in range(4):
+    ENG.scene_speeds["hollywood"] = sp
+    hist.append(HM._pace(r.hm, "hollywood"))
+check("...at one speed", len(set(hist)) == 1, hist)
+ENG.scene_speeds["hollywood"] = 0
+r.play("hollywood", 20)
+ENG.scene_speeds["hollywood"] = 3
+r.play("hollywood", 3)
+step = max(abs(y - x) for s in r.all for x, y in zip(r.leans[s], r.leans[s][1:]))
+check("...and turning it mid-scene doesn't jump", step < 1.5, round(step, 2))
 
 print("\n%s" % ("FAILED: %d" % len(FAILED) if FAILED else "all ok"))
 sys.stdout.flush()

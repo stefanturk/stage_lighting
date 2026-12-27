@@ -95,7 +95,9 @@ def _light_shapes(engine):
             out[str(i)] = "star"
         elif d.is_hex(st):
             out[str(i)] = "hexagon"
-        elif not d.is_head(st) and not d.is_fog(st):
+        elif d.is_fog(st):
+            out[str(i)] = "cloud"
+        elif not d.is_head(st):
             out[str(i)] = "rounded"
     return out
 
@@ -332,7 +334,7 @@ class DmxOutput:
     # light in two halves, fed as a 2-segment strip (SceneEngine._wired_strip_tick), lit with the scene
     # whether or not it is fogging. Fog is NOT in `buf`: it is a level with a deadline (fog()) laid over each frame
     # as it goes out, so no stale buffer, settings change or crashed caller can keep it on.
-    FOG_DEFAULTS = {"on": False, "start": 440}
+    FOG_DEFAULTS = {"on": False, "start": 440, "leds": True}     # leds: Devices' LEDs box
     FOG_FOOTPRINT = 13
     FOG_RGB = ((2, 3, 4), (7, 8, 9))    # left half, right half
     FOG_MIN = 48                    # the weakest level that makes fog (32 makes none)
@@ -506,6 +508,7 @@ class DmxOutput:
         fg.update(c.get("fog") or {})
         self.fog_start = (max(1, min(512 - self.FOG_FOOTPRINT + 1, int(fg["start"])))
                           if fg["on"] else None)
+        self.fog_leds_on = bool(fg["leds"])
         self._fog_level, self._fog_until, self._fog_from, self._fog_sent = 0, 0.0, 0.0, 0
         self._fog_rgb = [(0, 0, 0)] * len(self.FOG_RGB)     # what the scene wants on each half
         self._fog_kick_from = -1e9                          # when the last fog ends / ended
@@ -519,6 +522,7 @@ class DmxOutput:
         # wire frame then has every colour dark -- pars, the swivels' dimmers, the DMX Laser's
         # LEDs -- while lasers, motors and positions carry on. DMX has no Beat Light path.
         self.strobe_dark = False
+        self.fog_lit = 1.0          # HeadMotion eases it to 0 in the lasers' scenes: the fog lights dark
         # Set by HeadMotion every tick for the scene playing (see set_rgb): the white LED alone,
         # hold the last lit colour through the scene's dark moments, a per-head tint override.
         self.white_only = False
@@ -544,7 +548,7 @@ class DmxOutput:
         self._head_dim = {}         # head start -> 0..1 the dimmer HeadMotion asked for
         self.wheel_whip = False     # see WHEEL_WHIP_S
         self.wheel_pattern = "plain"                    # WHEEL_PATTERNS, set by HeadMotion
-        self.wheel_split = None                         # a WHEEL_SPLITS value every wheel shows, or None
+        self.wheel_slots = {}                           # wheel swivel -> the ch3 value HeadMotion holds it on
         self.wheel_floor = 0.0                          # 0..1: scene paint never dims a wheel below this
         self._wheel_hue = {}                            # start -> its last colour bright enough to trust
         self._pattern_at, self._pattern_dark = self.WHEEL_PATTERNS["plain"], 0.0    # last sent; dark until
@@ -710,7 +714,8 @@ class DmxOutput:
         if now < until:
             cols = [ident] * len(self.FOG_RGB)
         else:
-            cols = [(0, 0, 0)] * len(self.FOG_RGB) if self.strobe_dark else self._fog_kicked(now)
+            cols = [(0, 0, 0)] * len(self.FOG_RGB) if self.strobe_dark or not self.fog_leds_on else self._fog_kicked(now)
+            cols = [tuple(v * self.fog_lit for v in c) for c in cols]
         return {self.fog_start - 1 + off - 1: self._gamma_lut[int(v)]
                 for offs, col in zip(self.FOG_RGB, cols) for off, v in zip(offs, col)}
 
@@ -833,7 +838,7 @@ class DmxOutput:
         "rgb_head_starts", "wheel_on", "wheel_count", "wheel", "wheel_starts", "_wheel_set", "_head_set",
         "head_fixed", "amki_count", "amki_start", "amki_lasers_on", "amki_leds_on", "amki_uv_on", "hex_on",
         "hex_count", "hex_starts", "_hex_set", "hex_uv_on", "scorp_on", "scorp_count", "scorp_starts",
-        "scorp_lasers_on", "scorp_glide_on", "scorp_linear_on", "fog_start", "_ease",
+        "scorp_lasers_on", "scorp_glide_on", "scorp_linear_on", "fog_start", "fog_leds_on", "_ease",
         "_off")
     WIRE_ATTRS = ("_backend_cfg", "multi", "port", "plugs", "broadcast", "artnet_universe", "plug_port",
                   "plug_baud", "plug_usb_id", "plug_name", "plug_poll_s", "plug_lost_s", "plug_poll_to",
@@ -1343,8 +1348,9 @@ class DmxOutput:
             lvl = max(lvl, self.wheel_floor)
         with self._lock:
             off = int(self.wheel["colour"])
-            if self.wheel_split and ov is None:
-                self.buf[start - 1 + off - 1] = self.wheel_split
+            slot = self.wheel_slots.get(start)
+            if slot and ov is None and not self.white_only and self.head_full not in ("white", "full"):
+                self.buf[start - 1 + off - 1] = slot
             elif max(r, g, b):              # (dark: keep the slot, no wheel swing)
                 self.buf[start - 1 + off - 1] = self.wheel_colour_dmx(
                     r, g, b, self.buf[start - 1 + off - 1])

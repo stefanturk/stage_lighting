@@ -222,6 +222,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_on_map": [dmx_start(a) for a in engine.light_map
                                            if isinstance(a, str) and is_dmx(a)],
                             "dmx_fog_on": dmx_output().fog_start is not None,
+                            "dmx_fog_leds": dmx_output().fog_leds_on,
                             # set up once, even if switched off now: Devices keeps its row
                             "dmx_fog_known": bool((s.get("dmx") or {}).get("fog")),
                             "dmx_fog_start": int(((s.get("dmx") or {}).get("fog") or {}).get(
@@ -525,7 +526,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Fourth/fifth: the beam's colour off the wire (black = off) and whether
                     # the "horse racing" ring is running (the map draws a spinning rainbow rim).
                     "head_pose": {str(engine.light_map.index("dmx:%d" % st)):
-                                  [round(pt[0] - engine.heads._aim), round(pt[1]),
+                                  [round(pt[0] - engine.heads.aim_of(st)), round(pt[1]),
                                    round(engine.heads.beam.get(st, 1.0), 2),
                                    *dmx_output().head_look(st)]
                                   for st, pt in list(engine.heads.pos.items())
@@ -1361,7 +1362,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
                 if ("dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body
-                        or "dmx_amki_on" in body or "dmx_fog_on" in body
+                        or "dmx_amki_on" in body or "dmx_fog_on" in body or "dmx_fog_leds" in body
                         or "dmx_amki_lasers" in body or "dmx_amki_leds" in body
                         or "dmx_amki_uv" in body or "dmx_amki_count" in body
                         or "dmx_hex_on" in body or "dmx_hex_count" in body
@@ -1382,6 +1383,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                               lasers_on=bool(body["dmx_lasers_on"]))
                         if "dmx_fog_on" in body:
                             d["fog"] = dict(d.get("fog") or {}, on=bool(body["dmx_fog_on"]))
+                        if "dmx_fog_leds" in body:
+                            d["fog"] = dict(d.get("fog") or {}, leds=bool(body["dmx_fog_leds"]))
                         if "dmx_amki_on" in body:
                             d["amki"] = dict(d.get("amki") or {}, on=bool(body["dmx_amki_on"]))
                         if "dmx_amki_count" in body:    # Devices' qty, all at one address; 0 = none

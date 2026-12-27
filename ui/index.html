@@ -288,6 +288,11 @@
     .light.shape-hexagon { border-radius: 0;
       clip-path: polygon(25% 3%, 75% 3%, 100% 50%, 75% 97%, 25% 97%, 0% 50%); }
     .light.shape-rounded { border-radius: 28%; }
+    /* The fog machine. A mask, not a clip-path: it stretches with the dot, which is wide on a 3-4 row map. */
+    .light.shape-cloud { border-radius: 0; border: 0; background: #2c2c2c;
+      --cloud: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 64' preserveAspectRatio='none'%3E%3Cpath d='M22 63A20 20 0 0 1 18 24A25 25 0 0 1 63 13A19 19 0 0 1 85 28A18 18 0 0 1 80 63Z'/%3E%3C/svg%3E");
+      -webkit-mask: var(--cloud) center / 100% 100% no-repeat; mask: var(--cloud) center / 100% 100% no-repeat; }
+    .light.shape-cloud .strip-arrow { display: none; }
     /* Held for the full-brightness spotlight — bright ring so you can see what you grabbed.
        !important so the ring survives applyLights(), which writes inline box-shadow/border
        on every poll and would otherwise clobber it (ring would flash once then vanish). */
@@ -3024,9 +3029,9 @@
         <div class="pulse-label">mic light</div>
       </div>
       <!-- Front White (2026-10-17, reworked 2026-10-18): the Stage Front row's single bulbs and
-           pars hold plain full white in the Dark/Standard/Crazy rows and Normie; Beat Light
-           still flashes them. Not strips, swivels or the laser; not the Hold row. -->
-      <div class="pulse-block" id="front-white-block" title="Stage Front bulbs and pars stay plain white (Dark, Standard, Crazy rows and Normie). Strips, swivels and the laser keep the scene.">
+           pars hold plain full white in every scene but the Normal row (All, Hollywood, Dim, Off).
+           Not strips, swivels or the laser. -->
+      <div class="pulse-block" id="front-white-block" title="Stage Front bulbs and pars stay plain white in every scene but the Normal row. Strips, swivels and the laser keep the scene.">
         <label class="pulse-toggle">
           <input type="checkbox" id="front-white-toggle" onchange="setFrontWhite(this.checked)">
           <span class="pulse-slider"></span>
@@ -3378,6 +3383,10 @@
         <label class="device-check" title="Switch the fog machine on/off. Off: no fog at all, and its button, sliders and Auto Fog switch go away.">
           <input id="dmx-fog-on" type="checkbox" onchange="applyDmxFogOn(this)">
           <span class="device-sku">Fog machine</span>
+        </label>
+        <label class="device-check" title="Allow the fog machine's coloured LEDs. Off: only its fog.">
+          <input id="dmx-fog-leds" type="checkbox" checked onchange="applyDmxPart('dmx_fog_leds', this)">
+          <span class="device-sku">LEDs</span>
         </label>
         <input id="dmx-fog-count" type="hidden" value="0">
         <span style="flex:1"></span>
@@ -7200,7 +7209,7 @@ var qrcode = function() {
 
   // Non-round lights, by map position -> shape name (see .light.shape-*). The grid can rebuild,
   // so this re-applies every poll; it only touches the DOM when a class is missing or stale.
-  const LIGHT_SHAPES = ['pentagon', 'star', 'hexagon', 'rounded'];
+  const LIGHT_SHAPES = ['pentagon', 'star', 'hexagon', 'rounded', 'cloud'];
   function _paintShapes(shapes) {
     LIGHT_SHAPES.forEach(sh => document.querySelectorAll(`.light.shape-${sh}`).forEach(el => {
       if (shapes[el.id.slice(6)] !== sh) el.classList.remove(`shape-${sh}`);
@@ -9687,6 +9696,7 @@ var qrcode = function() {
       hexAddrs = setResp.dmx_hex_addresses || [];
       showHexAddrs();
       document.getElementById('dmx-fog-on').checked = !!setResp.dmx_fog_on;
+      document.getElementById('dmx-fog-leds').checked = setResp.dmx_fog_leds !== false;
       document.getElementById('dmx-fog-count').value = setResp.dmx_fog_known ? 1 : 0;
       fogStart = setResp.dmx_fog_start || 440;
       showFogAddr(!!setResp.dmx_fog_on);
@@ -10127,9 +10137,9 @@ var qrcode = function() {
   }
 
   // The Laser Background's own Lasers / LEDs / Blacklight boxes (2026-10-18).
-  async function applyDmxAmkiPart(part, box) {
-    const body = {};
-    body['dmx_amki_' + part] = box.checked;
+  const applyDmxAmkiPart = (part, box) => applyDmxPart('dmx_amki_' + part, box);
+  async function applyDmxPart(key, box) {
+    const body = { [key]: box.checked };
     try {
       await fetch('/settings', {
         method: 'POST',

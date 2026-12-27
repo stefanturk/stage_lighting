@@ -1889,10 +1889,9 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # is lit a steady colour while the other rows go wild ("To stabilize the color of the front
     # of the band members"). Beat Light leaves it alone since 2026-10-31 (sent as a rest pixel,
     # see _set_light); a mic light or a finger still lifts it.
-    # Not strips, swivels or the DMX Laser: only single lights. Only the Dark/Standard/Crazy
-    # rows plus Normie -- the Hold row is meant to go crazy, and All/Pulse/Off treat the front
-    # row like any other.
-    # (Disco Ball too, 2026-11-19: held, the Front White row stays white and the rest is dark;
-    # with Front White off, even that row is dark.)
+    # Not strips, swivels or the DMX Laser: only single lights. Every
+    # scene but the fixed row (All, Hollywood, Dim, Off), which treats the front row like any
+    # other. The Hold row was left out until 2026-12-27 ("Front White needs to stay just front
+    # white even on Hold scenes").
     FRONT_WHITE_SCENES = frozenset(SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"]
-                                   + SCENE_GROUPS["CRAZY"] + ["normie", "discoball"])
+                                   + SCENE_GROUPS["CRAZY"] + HOLD_SCENES)

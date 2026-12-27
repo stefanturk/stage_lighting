@@ -51,7 +51,7 @@ sl.DmxOutput._send = fake_send
 sl._DMX[0] = None
 d = sl.dmx_configure(CFG)
 W, RGB, PAR = d.wheel_starts, d.rgb_head_starts, [d.par_start(k) for k in range(2)]
-d.wheel_split = d.WHEEL_SPLITS[0][0]
+d.wheel_slots = {w: d.WHEEL_SPLITS[0][0] for w in W}
 d.wheel_pattern = "circle"
 
 
@@ -110,6 +110,7 @@ toggle("Background LEDs", with_(amki={"leds": False}), ALL)
 toggle("6-Color", with_(hex={"on": False}), ALL)
 toggle("Scorpion", with_(scorp={"on": False}), ALL)
 toggle("Fog machine", with_(fog={"on": False}), ALL)
+toggle("Fog machine LEDs", with_(fog={"on": True, "leds": False}), ALL)
 toggle("Swivel Color-Wheel", with_(wheel={"on": False}), no("new swivels"), [("new swivels", [s + 5 for s in W])])
 paint(); time.sleep(3)
 toggle("one Fixed fewer", with_(count=1), {"new swivels": (W, 9), "RGB swivels": (RGB, 13), "first Fixed": (PAR[:1], 4)})
@@ -132,7 +133,7 @@ for name, c in (("spacing", with_(spacing=12)), ("gamma", with_(gamma=1.3)), ("r
                 ("off", with_(enabled=False)), ("start", with_(start=20)), ("fixed", with_(fixed={5: 9})), ("head", with_(heads={"spacing": 25, "start": 300})),
                 ("pars", with_(pars_on=False)), ("heads", with_(heads={"on": False, "lasers_on": False, "count": 1})), ("wheel", with_(wheel={"on": False, "count": 1})),
                 ("amki", with_(amki={"on": False, "count": 0, "leds": False, "lasers": False, "uv": False})), ("hex", with_(hex={"on": False, "uv": False, "count": 0})),
-                ("scorp", with_(scorp={"on": False, "count": 0, "lasers": False, "glide": False, "linear": False})), ("fog", with_(fog={"on": False})),
+                ("scorp", with_(scorp={"on": False, "count": 0, "lasers": False, "glide": False, "linear": False})), ("fog", with_(fog={"on": False, "leds": False})),
                 ("smooth", with_(smooth_s=0.3)), ("gap", with_(gap_ms=20)), ("break", dict(CFG, **{"break": "ioctl"}))):
     new = D(c).__dict__
     plain = (bool, int, float, str, bytes, list, tuple, dict, set, frozenset, type(None))

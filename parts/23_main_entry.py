@@ -531,7 +531,9 @@ def main():
     print(f"  mDNS:  {mdns_url}  ← use this on iPad\n")
     # A test/prototype run (--sim, or STAGE_NO_BROWSER=1) never opens a browser tab: every start used to pop a new
     # Chrome window, dozens in a testing session. Drive it with headless tests or open the printed URL by hand.
-    if webbrowser and not args.sim and not os.environ.get("STAGE_NO_BROWSER"):
+    # Nor does one started by another program: only a person at a terminal ("still opening stage lighting in safari a
+    # lot", 2026-12-27).
+    if webbrowser and not args.sim and not os.environ.get("STAGE_NO_BROWSER") and sys.stdout and sys.stdout.isatty():
         threading.Timer(0.5, lambda: webbrowser.open(lan_url)).start()
 
     # Sub-default GIL switch interval: with several compute threads (scene loop, strip
