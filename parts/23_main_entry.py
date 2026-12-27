@@ -342,7 +342,7 @@ def main():
             engine.sim_devices(args.sim, args.sim_wire)
             # A simulated rig has no mixer, so give it a fake one. Without this every mic-light
             # meter, threshold and gate is dead in --sim and none of the feature is testable
-            # away from the Boom Boom Room.
+            # away from the rig room.
             engine.audio_tempo.sim_desk_enable()
         except (ValueError, TypeError) as e:
             print(f"[Sim] bad --sim spec {args.sim!r}: {e}")

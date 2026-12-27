@@ -29,6 +29,7 @@ import strip_worker as sw                                          # noqa: E402
 class _Eng:
     """The narrowest object _strip_write_seg / _bus_* actually touch."""
     _strip_write_seg = sl.SceneEngine._strip_write_seg
+    _dim_off_ips = frozenset()
     _bus_write_seg = sl.SceneEngine._bus_write_seg
     _bus_outgoing = sl.SceneEngine._bus_outgoing
     _bus_attach = sl.SceneEngine._bus_attach

@@ -143,6 +143,11 @@ def main():
     check("slots agree with the parent's map", cfg["ips"] == eng._strip_bus.slot_of)
     check("per-device delay crosses", cfg["delay"].get(IPS[0]) == 0.12)
     check("disabled segments cross", cfg["disabled"].get(IPS[1]) == [3, 7])
+    eng._seg_partial = {IPS[1]: frozenset((7, 8)), IPS[2]: frozenset((0, 1))}
+    sl.SceneEngine._strip_worker_cfg_push(eng, force=True)
+    part = _worker_view(eng)[0]["disabled"]
+    check("Partial's dark pieces cross too", (part.get(IPS[1]), part.get(IPS[2])) == ([3, 7, 8], [0, 1]), part)
+    eng._seg_partial = {}
     # bridge/suppress are sets in the engine and lists on the wire — this is where a JSON
     # round trip could quietly turn a membership test into a no-op.
     check("bridge set survives the JSON round trip", cfg["bridge"] == {IPS[2]},

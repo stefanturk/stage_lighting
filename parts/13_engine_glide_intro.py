@@ -720,6 +720,8 @@ class _EngineGlideIntroMixin:
         # still a strip, so `promoted` will never see it.
         prev_counts = dict(getattr(self, "_seg_counts", None) or {})
         self._seg_counts = counts
+        self._ip_sku = known_skus
+        self._resolve_strip_looks(s)
         self._strip_indices = strips
         self._bulb_string_indices = bulb_string_idx
         strip_ips = {self.light_map[i] for i in strips}
@@ -819,6 +821,75 @@ class _EngineGlideIntroMixin:
                 if sku in bulb_string_skus:
                     bulb_string_idx.add(idx)
         return counts, strips, bulb_string_idx, known_skus, known_id_skus
+
+    _dim_off_ips, _seg_partial, _outgoing_name = frozenset(), {}, None      # until resolved
+
+    def _resolve_strip_looks(self, s=None):
+        """Devices' two per-type strip settings (2026-12-27), by address:
+        sku_dim_off   types that go fully dark in Dim, so the band's return is a surprise. Dim is also
+                      where Auto Dim goes. -> _dim_off_ips, used by _strip_dark_now
+        sku_partial   {type: {"on", "from", "to"}}: those pieces (1-based, both ends included) stay dark
+                      in every scene, for filming. -> _seg_partial, used by _segs_dark"""
+        s = load_settings() if s is None else s
+        skus = getattr(self, "_ip_sku", None) or {}
+        off = s.get("sku_dim_off")
+        off = set(off) if isinstance(off, list) else set()
+        part = s.get("sku_partial")
+        part = part if isinstance(part, dict) else {}
+        self._dim_off_ips = frozenset(ip for ip, sku in skus.items() if sku in off)
+        out = {}
+        for ip, sku in skus.items():
+            p = part.get(sku)
+            if isinstance(p, dict) and p.get("on") and p.get("from") and p.get("to"):
+                out[ip] = frozenset(range(int(p["from"]) - 1, int(p["to"])))
+        self._seg_partial = out
+        self._strip_cfg_dirty = True            # the strip workers hold a copy
+
+    def set_strip_looks(self, dim=None, partial=None):
+        """Devices: {type: on in Dim}, {type: {"on", "from", "to"}}. Saved, and live at once."""
+        def num(v):
+            try:
+                return max(1, min(SEG_MAX, int(v)))
+            except (TypeError, ValueError):
+                return None
+
+        def merge(data):
+            if isinstance(dim, dict):
+                off = set(data.get("sku_dim_off") or [])
+                for k, on in dim.items():
+                    (off.discard if on else off.add)(str(k))
+                data["sku_dim_off"] = sorted(off)
+            if isinstance(partial, dict):
+                all_ = dict(data.get("sku_partial") or {})
+                for k, p in partial.items():
+                    if isinstance(p, dict):
+                        a, b = num(p.get("from")), num(p.get("to"))
+                        if a and b and a > b:
+                            a, b = b, a
+                        all_[str(k)] = {"on": bool(p.get("on")), "from": a, "to": b}
+                data["sku_partial"] = all_
+        mutate_settings(merge)
+        was = getattr(self, "_dim_off_ips", frozenset())
+        self._resolve_strip_looks()
+        if self.current == "dim" and self.real is not None:
+            for ip in was ^ self._dim_off_ips:          # Dim is a still picture: nothing else repaints it
+                r, g, b, on, _ = self._bri_apply(*self._dim_rgb(*self.live_color), True, strip=True)
+                self._strip_fill(ip, r, g, b, on)
+
+    def _strip_dark_now(self, ip):
+        """Is this strip one that is fully dark in Dim, and is the scene writing to it Dim? (Dim's own last
+        writes, while the next scene takes over, count as Dim's.) Never while lights are being placed."""
+        if ip not in self._dim_off_ips or self._mapping_active or self._remap_active:
+            return False
+        name = self.current
+        if getattr(self._tls, "gen", -1) == self._outgoing_gen and time.monotonic() < self._outgoing_deadline:
+            name = self._outgoing_name
+        return name == "dim"
+
+    def _segs_dark(self, ip):
+        """0-based pieces of this strip held black on the wire: cells no light sits on, and Partial's."""
+        a, b = self._seg_disabled.get(ip), self._seg_partial.get(ip)
+        return (set(a or ()) | b) if b else a
 
     def _resolve_seg_counts_live(self):
         """_resolve_seg_counts for callers that are NOT the scene's own thread (the health

@@ -100,6 +100,7 @@ class _EngineSetSceneMixin:
             # lines below overwrite live_color/drift_amount for the incoming scene — see
             # the live_color/drift_amount properties.
             self._outgoing_live_color = self.live_color
+            self._outgoing_name = self.current
             self._outgoing_drift_amount = self.drift_amount
             self._outgoing_thread = self._thread
             self._outgoing_gen = self._gen

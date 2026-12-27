@@ -236,6 +236,8 @@ class _EngineStripsFieldMixin:
         the scene's own hero pixel, so the per-beat flash must skip it — see _bri_apply."""
         if ip is None:
             return
+        if self._dim_off_ips and self._strip_dark_now(ip):
+            on, resting = False, True           # (resting: Beat Light leaves it alone)
         n = self._strip_n.get(ip, 1)
         # Strip twin of _dispatch_real's crossfade arbitration: an outgoing scene's whole-strip
         # fill must leave the segments the incoming scene has already claimed alone. Measured
@@ -292,6 +294,8 @@ class _EngineStripsFieldMixin:
         n = self._strip_n.get(ip, 1)
         if seg < 1 or seg > n:
             return
+        if self._dim_off_ips and self._strip_dark_now(ip):
+            on, resting = False, True
         col = (int(r), int(g), int(b)) if on else (0, 0, 0)
         _PHASE["seg_offered"] += 1
         with self._strip_lock:
@@ -562,7 +566,8 @@ class _EngineStripsFieldMixin:
             "ips": dict(bus.slot_of),
             "delay": dict(self._strip_delay),
             "bridge": sorted(self._bridge_strip_ips),
-            "disabled": {ip: list(v) for ip, v in self._seg_disabled.items()},
+            "disabled": {ip: sorted(self._segs_dark(ip))
+                         for ip in set(self._seg_disabled) | set(self._seg_partial)},
             "suppress": sorted(suppress),
             # Simulation is a module global set by --sim or POST /sim, so a worker started
             # before (or independently of) that call would go on really transmitting to the
@@ -1461,7 +1466,7 @@ class _EngineStripsFieldMixin:
                 for ip, buf in snap.items():
                     colors = [c if c is not None else (0, 0, 0) for c in buf]
                     colors = self._slew_toward(ip, colors, dt)   # soft fade on abrupt scenes (0 = snap)
-                    off_idx = self._seg_disabled.get(ip)
+                    off_idx = self._segs_dark(ip)
                     if off_idx:
                         # "Don't use this light" on one segment of this strip — its cell in the
                         # array above is a backfilled alias of a real neighbor (kept only so this

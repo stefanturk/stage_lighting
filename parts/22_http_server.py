@@ -159,6 +159,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # Devices menu can show + edit them). Unknown models get a built-in guess.
                             "sku_segments": s.get("sku_segments", {}),
                             "seed_segments": SKU_SEGMENTS,
+                            "sku_dim_off": s.get("sku_dim_off") or [],
+                            "sku_partial": s.get("sku_partial") or {},
                             # The clamp the Devices panel's segment box must honour. Published
                             # rather than hardcoded in the UI so the two can't drift: a box that
                             # let you type 200 while the server quietly saved 120 would look
@@ -1478,6 +1480,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     mutate_settings(_merge_skus)
                     # Re-resolve so a changed count takes effect on the live rig immediately.
                     engine._resolve_seg_counts_live()
+                if "sku_dim" in body or "sku_partial" in body:
+                    engine.set_strip_looks(body.get("sku_dim"), body.get("sku_partial"))
                 if any(k in body for k in
                        ("sku_whitelist", "sku_names", "bridge_prefixes")):
                     def _merge_devices(data):

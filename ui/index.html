@@ -1701,6 +1701,9 @@
       cursor: pointer;
     }
     .device-item:last-child { border-bottom: none; }
+    .device-dim { display: flex; align-items: center; gap: 6px; min-height: 32px; flex-shrink: 0; font-size: 12px; color: #ccc; cursor: pointer; }
+    .device-partial input[type=checkbox] { accent-color: #4a9; }
+    .device-partial { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 0 8px 24px; border-bottom: 1px solid #222; font-size: 12px; color: #aaa; }
     .device-item input[type=checkbox] { flex-shrink: 0; accent-color: #4a9; }
     .device-check {
       display: flex;
@@ -9597,7 +9600,7 @@ var qrcode = function() {
 
   // ── Device filter ─────────────────────────────────────────────────────
   // Built-in fallback names; the user's saved names (settings.json) override these.
-  const SKU_NAMES = { H14A1: 'Single Flood', H618F: 'Light Strip', H7057: 'Quad Flood' };
+  const SKU_NAMES = { H14A1: 'Single Flood', H618F: 'Overhead Strip', H7057: 'Quad Flood' };
 
   function escAttr(s) {
     return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -9763,6 +9766,7 @@ var qrcode = function() {
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
       const seedSeg = setResp.seed_segments || {};
+      const dimOff = setResp.sku_dim_off || [], partial = setResp.sku_partial || {};
       // Server-published so the box's ceiling can't drift from the clamp the server applies.
       const SEG_MAX_UI = setResp.seg_max || 120;
       // Real SSIDs when the router could read them, else the plain words. "Local" is the rig's
@@ -9818,11 +9822,19 @@ var qrcode = function() {
           <input type="text" class="device-name-input" data-sku="${sku}"
                  value="${escAttr(name)}" placeholder="name this type…" onchange="applyDeviceFilter()">
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
+          ${seg > 1 ? `<label class="device-dim" title="On in the Dim scene and when Auto Dim dims the stage. Untick it and these go fully dark then, and come back with the band">
+            <input type="checkbox" data-dim="${sku}" ${dimOff.includes(sku) ? '' : 'checked'}
+                   onchange="postSettings({ sku_dim: { [this.dataset.dim]: this.checked } })">Dim</label>` : ''}
           <span class="device-seg" title="How many segments this type of light is driven as. Applies the moment you change it — watch the strip and keep the number that lights it end to end. 1 = a plain flood (one colour for the whole device).">
             <input type="number" class="device-seg-input" data-sku="${sku}" min="1" max="${SEG_MAX_UI}"
                    value="${seg}" onchange="applySegCount(this)">segs</span>
           <span class="device-net ${netCls}" title="${escAttr(netTitle)}">${escAttr(netText)}</span>
-        </div>`;
+        </div>` + (!PARTIAL_SKUS.includes(sku) ? '' : `<div class="device-partial" data-sku="${sku}">
+          <label class="device-dim" title="For filming: these pieces stay dark in every scene">
+            <input type="checkbox" data-p="on" ${(partial[sku] || {}).on ? 'checked' : ''} onchange="applyPartial('${sku}')">Partial</label>
+          dark from piece <input type="number" class="device-seg-input" data-p="from" min="1" max="${seg}" value="${(partial[sku] || {}).from || ''}" onchange="applyPartial('${sku}')">
+          to <input type="number" class="device-seg-input" data-p="to" min="1" max="${seg}" value="${(partial[sku] || {}).to || ''}" onchange="applyPartial('${sku}')">
+          of ${seg}</div>`);
       }).join('');
     } catch (e) {
       list.innerHTML = '<div class="device-filter-empty">Failed to load devices.</div>';
@@ -10216,6 +10228,15 @@ var qrcode = function() {
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }
 
+  const postSettings = body => fetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                    body: JSON.stringify(body) }).catch(() => {});
+  // Overhead Strip only (2026-12-27): some of its pieces stay dark in every scene, for filming.
+  const PARTIAL_SKUS = ['H618F'];
+  function applyPartial(sku) {
+    const get = k => document.querySelector(`.device-partial[data-sku="${sku}"] [data-p="${k}"]`);
+    postSettings({ sku_partial: { [sku]: { on: get('on').checked, from: parseInt(get('from').value, 10) || null,
+                                           to: parseInt(get('to').value, 10) || null } } });
+  }
   async function applySegCount(input) {
     const max = parseInt(input.max, 10) || 120;
     let n = parseInt(input.value, 10);
