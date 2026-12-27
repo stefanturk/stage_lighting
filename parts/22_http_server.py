@@ -1079,7 +1079,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     body = {}
                 try:
                     out = dmx_output().try_channels(dict((body or {}).get("set") or {}),
-                                                    (body or {}).get("secs", 1.0))
+                                                    (body or {}).get("secs", 1.0),
+                                                    keep=bool((body or {}).get("keep")),
+                                                    clear=bool((body or {}).get("clear")))
                     self._json({"ok": True, **out})
                 except (ValueError, TypeError, AttributeError):
                     self._json_code(400, {"error": "bad request"})

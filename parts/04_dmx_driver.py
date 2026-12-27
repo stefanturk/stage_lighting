@@ -1679,12 +1679,15 @@ class DmxOutput:
 
     # Channel audition (2026-12-26): find what an unknown light's channels do (a fog machine, a new
     # swivel) by sending ONE channel through THIS output, so there is never a second DMX sender.
-    TRY_MAX_S = 3.0                 # a held value always lets go by itself (fog must never run on)
+    TRY_MAX_S = 3.0                 # the FOG channel always lets go by itself within this
+    TRY_FOG = (440,)                # channels that can never be kept on (fog must never run on)
 
-    def try_channels(self, vals, secs=1.0):
-        """Hold {absolute channel 1-512: 0-255} for `secs` (at most TRY_MAX_S), then put each back to
-        what it was (0). Refuses a channel a configured light owns, so it can't fight the show.
-        Returns {"held": [...], "refused": [...], "secs": n}."""
+    def try_channels(self, vals, secs=1.0, keep=False, clear=False):
+        """Hold {absolute channel 1-512: 0-255}. By default every channel lets go after `secs` (at most
+        TRY_MAX_S). keep=True holds the non-fog ones until set again or clear=True (a light's colour
+        channels stay on while the next one is tried); a TRY_FOG channel is always released. Refuses a
+        channel a configured light owns, so it can't fight the show.
+        Returns {"held": [...], "refused": [...], "secs": n, "kept": [...all channels now held]}."""
         secs = max(0.1, min(self.TRY_MAX_S, float(secs)))
         owned = set(self.extras_owned())
         for k in range(self.live_pars()):
@@ -1698,21 +1701,33 @@ class DmxOutput:
                 refused.append(ch)
             else:
                 held[ch] = max(0, min(255, int(v)))
+        kept = getattr(self, "_try_kept", None)
+        if kept is None:
+            kept = self._try_kept = set()
         with self._lock:
-            before = {ch: self.buf[ch - 1] for ch in held}
+            if clear:
+                for ch in kept:
+                    self.buf[ch - 1] = 0
+                kept.clear()
             for ch, v in held.items():
                 self.buf[ch - 1] = v
+                if keep and ch not in self.TRY_FOG and v:
+                    kept.add(ch)
+                else:
+                    kept.discard(ch)
             self._dirty = True
+        timed = [ch for ch in held if not (keep and ch not in self.TRY_FOG and held[ch])]
 
         def _release():
             with self._lock:
-                for ch in held:
-                    self.buf[ch - 1] = 0
+                for ch in timed:
+                    if ch not in kept:
+                        self.buf[ch - 1] = 0
                 self._dirty = True
         t = threading.Timer(secs, _release)
         t.daemon = True
         t.start()
-        return {"held": sorted(held), "refused": refused, "secs": secs}
+        return {"held": sorted(held), "refused": refused, "secs": secs, "kept": sorted(kept)}
 
     def stop(self):
         self._stop.set()

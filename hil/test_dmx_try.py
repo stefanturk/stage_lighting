@@ -36,6 +36,12 @@ try:
     d.buf[441] = 0
     r = d.try_channels({"0": 1, "513": 1}, 0.2)
     check("out-of-range channels are refused", sorted(r["refused"]) == [0, 513] and not r["held"], str(r))
+    r = d.try_channels({"441": 255, "440": 255}, 0.2, keep=True)
+    time.sleep(0.5)
+    check("keep holds channel 441", d.buf[440] == 255 and r["kept"] == [441], str(r))
+    check("but never the fog channel (440)", d.buf[439] == 0, str(d.buf[439]))
+    r = d.try_channels({}, clear=True)
+    check("clear lets everything go", d.buf[440] == 0 and r["kept"] == [], str(r))
 finally:
     d.stop()
 print("\n%s" % ("ALL OK" if not FAILED else "FAILED: %s" % FAILED))
