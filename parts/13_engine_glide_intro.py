@@ -1143,8 +1143,7 @@ class _EngineGlideIntroMixin:
                 if ip not in strip_n:
                     self._bus_detach(ip)
             for ip, cnt in strip_n.items():
-                if not is_dmx(ip):          # wired: _wired_strip_tick, never a wifi worker
-                    self._bus_attach(ip, cnt)
+                self._bus_attach(ip, cnt)
         # Restart insurance: a physically multi-segment device NOT driven per-segment right now
         # (e.g. a manual sku_segments override) must not be stranded in razer mode by an earlier
         # run — the server's razer state dies with the process, the strip's doesn't. razer_exit is

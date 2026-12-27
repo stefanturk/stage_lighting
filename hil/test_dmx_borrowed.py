@@ -371,6 +371,7 @@ def main():
         scorp_starts, hex_starts, head_starts = [400], [260], [10]
         def is_scorp(self, x): return x in self.scorp_starts
         def is_hex(self, x): return x in self.hex_starts
+        def is_fog(self, x): return False
         def is_head(self, x): return x in self.head_starts
     class _E:
         light_map = ["1.2.3.4", "dmx:85", "dmx:400", "dmx:260", "dmx:10", "dmx:100"]

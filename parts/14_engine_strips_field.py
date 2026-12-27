@@ -412,7 +412,7 @@ class _EngineStripsFieldMixin:
     # nothing next to the per-segment slew + packet build this moves off the main core.
     def _bus_attach(self, ip, n):
         bus = self._strip_bus
-        if bus is None:
+        if bus is None or is_dmx(ip):       # wired: _wired_strip_tick sends it, never a wifi worker
             return
         if bus.attach(ip, n) is None:
             # Both channels on purpose. A ceiling that is hit silently is the worst kind: the

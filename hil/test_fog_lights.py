@@ -136,9 +136,13 @@ import types                                                      # noqa: E402
 eng.set_scene("off", instant=True, reason="test")
 time.sleep(0.6)
 eng._strip_worker_cfg_push = lambda: None
-eng._strip_bus = types.SimpleNamespace(slot_of={})  # as on the Pi: worker processes send the strips
+ATT = []
+eng._strip_bus = types.SimpleNamespace(slot_of={}, attach=lambda ip, n: ATT.append(ip))  # as on the Pi
 paint((9, 0, 0), (0, 0, 9))
 check("still sent when workers own the Wi-Fi strips", leds(frame(0.5)) == ((9, 0, 0), (0, 0, 9)), leds(SENT[-1]))
+eng._build_slots()
+eng._strip_fill("dmx:440", 1, 1, 1)
+check("...and never handed to them", not ATT, ATT)
 eng._strip_bus = None
 paint((0, 0, 0), (0, 0, 0))
 eng.set_scene("off", instant=True, reason="test")
