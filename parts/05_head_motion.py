@@ -821,12 +821,13 @@ class HeadMotion:
     def _spot_default(self, name, side):
         if name == "disco":
             return self._aim, 0.0
-        if name == "limit_f":           # unset: the pad starts a good way forward of upright
-            return self._aim, 60.0
-        if name == "limit_b":           # ...and a little back of upright
-            return self._aim, -30.0
-        if name in self.LIMIT_SPOTS:    # unset: a quarter turn off the audience, 30 degrees up
-            return self._aim + (90.0 if name == "limit_l" else -90.0), 60.0
+        # A limit that isn't set shows what "No limit" really means: the end a scene may go to
+        # ("No limit doesn't seem to be the very leftmost", 2026-12-26; was a quarter turn).
+        end = {"limit_f": (self._aim, self.MAX_LEAN_DEG), "limit_b": (self._aim, -self.MAX_LEAN_DEG),
+               "limit_l": (self.MAX_PAN_DEG, self.MAX_LEAN_DEG),
+               "limit_r": (-self.MAX_PAN_DEG, self.MAX_LEAN_DEG)}.get(name)
+        if end:
+            return end
         spec = self.HEAD_MOVES.get(name if name in ("audience", "stage")
                                    else "audience")
         sign = side if spec.get("team") == "mirror" else 1

@@ -162,8 +162,9 @@ print("Defaults")
 hm.spots, hm.scorp_limits = {}, {}
 check("limits are unset by default for every swivel", hm._limits_of(A) is None)
 check("lasers default to the whole range", hm.scorp_limits_of(1) == (100.0, -100.0))
-pan, tilt = hm._spot_default("limit_l", 1)
-check("a new limit starts 30 degrees above level (tilt 60)", tilt == 60.0, tilt)
+ends = [hm._spot_default(n, 1) for n in ("limit_l", "limit_r", "limit_f", "limit_b")]
+check("No limit points at the real ends of travel", [e[0] for e in ends[:2]] == [hm.MAX_PAN_DEG, -hm.MAX_PAN_DEG]
+      and [e[1] for e in ends[2:]] == [hm.MAX_LEAN_DEG, -hm.MAX_LEAN_DEG], ends)
 
 print("The page (ui/index.html)")
 import re                                                          # noqa: E402
