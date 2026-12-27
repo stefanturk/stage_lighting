@@ -1090,6 +1090,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 except (ValueError, UnicodeDecodeError):
                     body = {}
                 try:
+                    if isinstance((body or {}).get("heads"), dict):     # swivels in the show: {} lets go
+                        self._json({"ok": True, **dmx_output().override_heads(body["heads"])})
+                        return
                     out = dmx_output().try_channels(dict((body or {}).get("set") or {}),
                                                     (body or {}).get("secs", 1.0),
                                                     keep=bool((body or {}).get("keep")),

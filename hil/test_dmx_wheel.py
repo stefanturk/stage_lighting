@@ -77,9 +77,15 @@ check("the map dot shows the colour", d.head_look(s)[0] == "#0000ff", d.head_loo
 f = lambda slot: bytes(d.buf[:s - 1 + 2]) + bytes([slot]) + bytes(d.buf[s + 2:])
 lit = lambda slot, t: d._wheel_masked(f(slot), t)[s - 1 + 5]
 d._wheel_at.clear(); d._wheel_dark.clear()
-seen = [lit(35, 0), lit(35, .1), lit(75, 1.0), lit(75, 1.2), lit(75, 1.35), lit(65, 2.0), lit(65, 2.2)]
+seen = [lit(35, 0), lit(35, .1), lit(75, 1.0), lit(75, 1.55), lit(75, 1.65), lit(65, 2.1), lit(65, 2.35), lit(65, 2.45)]
 check("dark while the wheel turns, longer for a longer turn", [x > 0 for x in seen] ==
-      [True, True, False, False, True, False, True], seen)
+      [True, True, False, False, True, False, False, True], seen)
+d._wheel_at.clear(); d._wheel_dark.clear()
+fast = [d._wheel_masked(f((15, 75)[int(t / .25) % 2]), t) for t in (k * .025 for k in range(400))]
+on = sum(1 for x in fast if x[s - 1 + 5]) / 400.0
+check("a scene faster than the wheel still shows light", on > 0.25, on)
+check("...and only turns in the dark", all(a[s + 1] == b[s + 1] or not b[s - 1 + 5] for a, b in zip(fast, fast[1:])))
+d._wheel_at.clear(); d._wheel_dark.clear()
 
 d.wheel_whip = True
 w = [d._wheel_masked(f(35), 10 + t) for t in (0, .5, .75, 1.35, 1.45)]
@@ -88,6 +94,13 @@ check("...and stays lit", all(x[s - 1 + 5] for x in w))
 d.wheel_whip = False
 check("letting go: dark, then back on the scene's colour",
       [lit(35, 11.5) > 0, lit(35, 12.5) > 0] == [False, True] and d._wheel_masked(f(35), 13)[s + 1] == 35)
+
+r = d.override_heads({340: 7, 348: 255, 347: 9, 10: 5})
+o = d._overridden(bytes(d.buf), sl.time.monotonic())
+check("override: pan held, RESET / own shows / other lights refused", (o[339], o[347], o[346]) == (7, 0, 0)
+      and r["refused"] == [10, 347, 348], r)
+late = d._overridden(bytes(d.buf), sl.time.monotonic() + 301)
+check("override lets go by itself, and on {}", late == bytes(d.buf) and not d._over and not d.override_heads({})["held"])
 
 print("slots")
 old = D.WHEEL_SLOTS

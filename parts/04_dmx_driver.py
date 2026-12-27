@@ -244,9 +244,12 @@ class DmxOutput:
                    (45, (0, 255, 0)), (55, (255, 110, 0)), (65, (160, 0, 255)), (75, (0, 210, 255))]
     WHEEL_WHITE_SAT = 0.35          # paler than this is white
     WHEEL_STICK_DEG = 6.0           # a drifting colour must be this much nearer to turn the wheel
-    # The wheel turns past every colour on the way, so the beam is dark while it does. The time is
-    # a GUESS: this much, plus this much a slot.
-    WHEEL_TURN_S = (0.10, 0.05)
+    # The wheel turns past every colour on the way, so the beam is dark while it does: this
+    # much, plus this much a slot. By eye it turns about 0.1 s a slot (0.7 s end to end); the first
+    # number is the safe margin ("not quite long enough for all color changes", 2026-12-26).
+    WHEEL_TURN_S = (0.20, 0.10)
+    WHEEL_HOLD_S = 0.4              # a lit colour stays at least this long: a scene changing colour
+                                    # faster than the wheel turns skips colours, it doesn't go dark
     # The whip (`wheel_whip`, holding Rainbow while it plays): the wheel is sent end to end and turned
     # round as it arrives, lit all the way, so it never rests on a colour. 0.7 s each way, by eye.
     WHEEL_WHIP_S = 0.7
@@ -521,6 +524,7 @@ class DmxOutput:
         self.wheel_whip = False     # see WHEEL_WHIP_S
         self._wheel_at, self._wheel_dark = {}, {}       # wheel swivel -> slot last sent; dark until
         self._whip_t0 = None
+        self._over, self._over_until = {}, 0.0      # see override_heads
         self._head_cut = set()      # heads whose beam is cut to black (see BEAM_CUT)
         self._serial = None
         self._wire_free = 0.0       # monotonic time the last serial frame is off the wire
@@ -776,8 +780,13 @@ class DmxOutput:
             self._wheel_dark.clear()
             return bytes(out)
         for st in self.wheel_starts:
-            slot = frame[st - 1 + int(self.wheel["colour"]) - 1]
+            c = st - 1 + int(self.wheel["colour"]) - 1
+            slot, lit_at = frame[c], self._wheel_dark.get(st)
             was = self._wheel_at.get(st, slot)
+            if slot != was and lit_at is not None and now < lit_at + self.WHEEL_HOLD_S \
+                    and frame[st - 1 + int(self.wheel["dimmer"]) - 1]:
+                out = out or bytearray(frame)
+                out[c] = slot = was         # still turning, or only just lit: finish this one first
             self._wheel_at[st] = slot
             if slot != was:
                 a, per = self.WHEEL_TURN_S
@@ -785,7 +794,7 @@ class DmxOutput:
             if now < self._wheel_dark.get(st, 0.0):
                 out = out or bytearray(frame)
                 out[st - 1 + int(self.wheel["dimmer"]) - 1] = 0
-            else:
+            elif now >= self._wheel_dark.get(st, 0.0) + self.WHEEL_HOLD_S:
                 self._wheel_dark.pop(st, None)
         return bytes(out) if out else frame
 
@@ -1201,7 +1210,7 @@ class DmxOutput:
                    or (dirty and self.delay_s <= 0))
             fog = self.fog_now(now)
             due = due or fog != self._fog_sent or bool(self._wheel_dark) \
-                or self.wheel_whip or self._whip_t0 is not None
+                or self.wheel_whip or self._whip_t0 is not None or bool(self._over)
             played = delayed
             target = delayed if due else None
             frame = None
@@ -1211,6 +1220,8 @@ class DmxOutput:
             if frame is not None:
                 if self.wheel_starts:
                     frame = self._wheel_masked(frame, now)
+                if self._over:
+                    frame = self._overridden(frame, now)
                 if self.fog_start:          # the last word on fog, see FOG_DEFAULTS
                     frame = bytearray(frame)
                     frame[self.fog_start - 1] = fog
@@ -1796,6 +1807,31 @@ class DmxOutput:
     # swivel) by sending ONE channel through THIS output, so there is never a second DMX sender.
     TRY_MAX_S = 3.0                 # the FOG channel always lets go by itself within this
     TRY_FOG = (440,)                # channels that can never be kept on (fog must never run on)
+
+    OVER_S = 300.0
+
+    def override_heads(self, vals):
+        """Hold {absolute channel: 0-255} of swivels that ARE in the show, over whatever the scene sends
+        them (finding which way they face). Adds to what is held; {} lets go, and so does OVER_S without a
+        call. A Color-Wheel's channels 8 (own shows) and 9 (RESET) are refused."""
+        ok = {}
+        for st in self.head_starts:
+            banned = (8, 9) if st in self._wheel_set else ()
+            ok.update((st + k, k + 1) for k in range(self.head_fp(st)) if k + 1 not in banned)
+        held = {int(c): max(0, min(255, int(v))) for c, v in vals.items() if int(c) in ok}
+        self._over = {**self._over, **held} if vals else {}
+        self._over_until = time.monotonic() + self.OVER_S
+        self._ensure_thread()
+        return {"held": self._over, "refused": sorted(int(c) for c in vals if int(c) not in ok)}
+
+    def _overridden(self, frame, now):
+        if now > self._over_until:
+            self._over = {}
+            return frame
+        out = bytearray(frame)
+        for c, v in list(self._over.items()):
+            out[c - 1] = v
+        return bytes(out)
 
     def try_channels(self, vals, secs=1.0, keep=False, clear=False):
         """Hold {absolute channel 1-512: 0-255}. By default every channel lets go after `secs` (at most
