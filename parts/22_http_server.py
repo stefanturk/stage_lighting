@@ -796,6 +796,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "selected": sorted(engine._remap_selected),
                         # Devices the scan found that are not on the map. Auto-queued at Place.
                         "new_count": len(engine._remap_new_ips()) if engine._remap_active else 0,
+                        # ...the wired ones of those: placed by tapping a square (/remap/add).
+                        "new_wired": [a for a in engine._remap_new_ips() if is_dmx(a)]
+                                     if engine._remap_active else [],
                         "moves": len(engine._remap_moves),
                         # The stage as it stands, for the pick grid: True where a light sits.
                         "map": [ip is not None for ip in engine.light_map],
@@ -1837,6 +1840,10 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 body = json.loads(self.rfile.read(length))
                 ok = engine.move_light(int(body["from"]), int(body["to"]))
                 self._json({"ok": bool(ok)})
+            elif self.path == "/remap/add":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                self._json({"ok": bool(engine.add_light(str(body["addr"]), int(body["to"])))})
             elif self.path == "/remap/undo_move":
                 self._json({"ok": bool(engine.undo_move_light())})
             elif self.path == "/remap/place":

@@ -2575,6 +2575,11 @@
     }
     .mapping-dot.pulled:active { background: #7a3a00; }
     /* Remap, Move mode: an empty square you can drop the picked light on. */
+    #remap-new { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin: 6px 0 12px; }
+    #remap-new:empty { display: none; }
+    .remap-new-light { padding: 12px 18px; border-radius: 10px; border: 2px dashed #3a8a5a; background: #111;
+                       color: #ddd; font: inherit; font-size: 15px; cursor: pointer; touch-action: manipulation; }
+    .remap-new-light.on { border-style: solid; background: #14301e; color: #fff; }
     .mapping-dot.open-spot { border: 2px dashed #3a8a5a; cursor: pointer; }
     .mapping-dot.open-spot:active { background: #14301e; }
     .mapping-dot.current-target {
@@ -2697,6 +2702,7 @@
     <div class="mapping-instruction" id="remap-instruction">Tap the lights that are in the wrong place</div>
     <div class="mapping-stage-area" id="remap-stage-area"></div>
     <div class="mapping-progress" id="remap-progress"></div>
+    <div id="remap-new"></div>
     <div class="mapping-footer">
       <button id="remap-mode-btn" class="map-footer-btn" onclick="remapSetMode()"
               title="Move: tap a light, then an open square. Find: pull lights that are in the wrong place and place them by blinking.">Find lights</button>
@@ -9287,6 +9293,29 @@ var qrcode = function() {
     }).catch(() => {});
   }
 
+  // New WIRED lights: a chip each under the stage. One is always picked, so tapping an open square adds it
+  // at once (2026-12-26). New wireless lights still go through Place: blinking is how you tell which is which.
+  let _remapAddSel = null, _remapNewWired = [];
+  function remapAddPick() {
+    if (_remapMode !== 'move' || _remapMoveSel !== null || !_remapNewWired.length) return null;
+    return _remapNewWired.includes(_remapAddSel) ? _remapAddSel : _remapNewWired[0];
+  }
+  function wiredName(addr) {
+    const a = parseInt(addr.split(':')[1], 10);
+    const kind = a >= 420 ? 'Background' : a >= 380 ? 'Scorpion' : a >= 260 ? 'Swivel' : a >= 200 ? '6-Color' : 'Fixed';
+    return `${kind} ${a}`;
+  }
+  function remapAddTap(i) {
+    const addr = remapAddPick();
+    if (!addr) return;
+    _remapNewWired = _remapNewWired.filter((a) => a !== addr);     // a second tap can't send it twice
+    _lastRemapRenderKey = null;
+    fetch('/remap/add', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ addr, to: i }),
+    }).catch(() => {});
+  }
+
   function remapToggle(stageIdx) {
     fetch('/remap/toggle', {
       method: 'POST',
@@ -9311,16 +9340,20 @@ var qrcode = function() {
 
     const moveMode = _remapMode === 'move';
     _remapMovesN = remap.moves || 0;
+    _remapNewWired = remap.new_wired || [];
+    const adding = remapAddPick();
+    const newWireless = (remap.new_count || 0) - _remapNewWired.length;
     document.getElementById('remap-instruction').textContent = moveMode
-      ? (_remapMoveSel === null ? 'Tap the light you want to move' : `Now tap an open square for light ${_remapMoveSel + 1}`)
+      ? (adding ? `Tap an open square for ${wiredName(adding)}` : _remapMoveSel === null ? 'Tap the light you want to move' : `Now tap an open square for light ${_remapMoveSel + 1}`)
       : (remap.scanning ? 'Searching…' : 'Tap the lights that are in the wrong place');
     document.getElementById('remap-mode-btn').textContent = moveMode ? 'Find lights' : 'Move a light';
     document.getElementById('remap-undo-btn').classList.toggle('hidden', !(moveMode && _remapMovesN > 0));
     // New lights can be placed from either mode, so nobody has to find the Find lights button first.
-    document.getElementById('remap-place-btn').classList.toggle('hidden', moveMode && !remap.new_count);
+    document.getElementById('remap-place-btn').classList.toggle('hidden', moveMode && !newWireless);
     document.getElementById('remap-progress').textContent = remap.new_count > 0
       ? `+${remap.new_count} new light${remap.new_count === 1 ? '' : 's'} found — `
-        + `${remap.new_count === 1 ? 'it gets' : 'they get'} placed too`
+        + (moveMode && !newWireless ? 'tap an open square to add, or a light to move it'
+          : `${remap.new_count === 1 ? 'it gets' : 'they get'} placed too`)
       : '';
 
     const btn = document.getElementById('remap-place-btn');
@@ -9333,12 +9366,20 @@ var qrcode = function() {
       btn.disabled = queued === 0;
     }
 
-    const key = `${_remapMode}/${_remapMoveSel}/${_remapMovesN}/${sel.join(',')}/${map.map((x) => (x ? 1 : 0)).join('')}`;
+    const key = `${_remapMode}/${adding}/${_remapNewWired.join(',')}/${_remapMoveSel}/${_remapMovesN}/${sel.join(',')}/${map.map((x) => (x ? 1 : 0)).join('')}`;
     if (key === _lastRemapRenderKey) return;
     _lastRemapRenderKey = key;
     const selSet = new Set(sel);
+    document.getElementById('remap-new').replaceChildren(...(moveMode ? _remapNewWired : []).map((a) => {
+      const chip = document.createElement('button');
+      chip.className = 'remap-new-light' + (a === adding ? ' on' : '');
+      chip.textContent = wiredName(a);
+      chip.onclick = () => { _remapAddSel = a; _remapMoveSel = null; _lastRemapRenderKey = null; };
+      return chip;
+    }));
     buildDotGrid(document.getElementById('remap-stage-area'), map.length, (i) => {
       if (moveMode) {
+        if (!map[i] && adding) return { cls: 'open-spot', tap: () => remapAddTap(i) };
         if (!map[i]) return _remapMoveSel === null ? {} : { cls: 'open-spot', tap: () => remapMoveTap(i, false) };
         return { cls: i === _remapMoveSel ? 'pulled' : 'available', text: i + 1, tap: () => remapMoveTap(i, true) };
       }

@@ -90,6 +90,8 @@ class _Eng(object):
     later_current_light = sl.SceneEngine.later_current_light
     move_light = sl.SceneEngine.move_light
     undo_move_light = sl.SceneEngine.undo_move_light
+    add_light = sl.SceneEngine.add_light
+    _move_or_add = sl.SceneEngine._move_or_add
 
     def __init__(self, light_map, scan=None, strips=(), strip_dir=None, strip_ips=("s1", "s4")):
         self._per_segment_skus = set()
@@ -554,6 +556,20 @@ check("going back to picking still offers them", e._remap_new_ips() == ["new1", 
 sl._DMX[0] = sl.DmxOutput({"backend": "null", "enabled": True, "wheel": {"count": 1}})
 check("a wired light removed in Devices is no longer offered", e._remap_new_ips() == ["new1", "dmx:340"],
       str(e._remap_new_ips()))
+print("\n=== Tap an open square: a new wired light goes straight on ===")
+sl._DMX[0] = sl.DmxOutput({"backend": "null", "enabled": True, "wheel": {"count": 2}})
+e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
+check("not outside Remap", not e.add_light("dmx:340", 2))
+e.start_remap()
+check("not onto a taken square, nor a light that isn't wired and new",
+      not e.add_light("dmx:340", 0) and not e.add_light("dmx:999", 2) and not e.add_light("b0", 2))
+check("added and saved", e.add_light("dmx:340", 2) and e.light_map[2] == "dmx:340" and _WRITES["map"] == e.light_map,
+      str(e.light_map))
+check("the other one is still offered, this one is not twice",
+      e._remap_new_ips() == ["dmx:350"] and not e.add_light("dmx:340", 5))
+check("strips keep their directions, the scene plays on", e._strip_dir.get(1) == -1 and e.scenes[-1] == e.current)
+check("Undo takes it off again", e.undo_move_light() and e.light_map == MAP6 and
+      e._remap_new_ips() == ["dmx:340", "dmx:350"], str(e.light_map))
 sl._DMX[0] = _old_dmx
 
 if FAILED:

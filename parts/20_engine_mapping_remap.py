@@ -125,12 +125,34 @@ class _EngineMappingRemapMixin:
             return False
         if not self.light_map[src] or self.light_map[dst]:
             return False
+        self._move_or_add(src, dst, None, record)
+        return True
+
+    def add_light(self, addr, dst):
+        """Remap: put a NEW wired light straight onto the EMPTY square `dst`. No identify blink: its
+        address already says which light it is. True when it was added."""
+        if not self._remap_active or self._remap_phase != "pick":
+            return False
+        if not is_dmx(addr) or addr not in self._remap_new_ips():
+            return False
+        if not 0 <= dst < len(self.light_map) or self.light_map[dst]:
+            return False
+        self._move_or_add(None, dst, addr, True)
+        return True
+
+    def _move_or_add(self, src, dst, addr, record):
+        """The map change behind move_light, add_light and their undo: square `src` moves to `dst`, or
+        with src None `dst` becomes `addr` (None = taken off again)."""
+        n = len(self.light_map)
         with self._scene_lock:
             self._kill()
             self._gen += 1
             try:
                 new_map = list(self.light_map)
-                new_map[dst], new_map[src] = new_map[src], None
+                if src is None:
+                    new_map[dst] = addr
+                else:
+                    new_map[dst], new_map[src] = new_map[src], None
                 self.light_map = new_map
                 self.real = GoveeDriver(new_map)
                 self.virtual.resize(n)
@@ -151,13 +173,16 @@ class _EngineMappingRemapMixin:
             finally:
                 if self.current:
                     self._set_scene_locked(self.current, instant=True, reason="remap-move")
-        return True
 
     def undo_move_light(self):
         """Put the last quick move back (the light goes back to the square it came from)."""
         if not self._remap_moves:
             return False
         src, dst = self._remap_moves[-1]
+        if src is None:                 # it was added, not moved: take it off again
+            self._move_or_add(None, dst, None, False)
+            self._remap_moves.pop()
+            return True
         if self.move_light(dst, src, record=False):
             self._remap_moves.pop()
             return True
