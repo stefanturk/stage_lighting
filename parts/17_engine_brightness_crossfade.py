@@ -787,7 +787,7 @@ class _EngineBrightnessCrossfadeMixin:
                     if held:
                         cr, cg, cb, con = self._highlight_blend(i, r, g, b, on,   # bypass cap
                                                                  warm=self._warm_hold(i))
-                    elif i in self._strip_indices and i not in self._bulb_string_indices:
+                    elif i in self._strip_indices and i not in self._bulb_string_indices and i not in dmx_idx:
                         cr, cg, cb, con = sr, sg, sb, son
                     elif i in head_idx:
                         cr, cg, cb, con = ((vr, vg, vb, von) if dmx_output().is_wheel(dmx_start(ip))

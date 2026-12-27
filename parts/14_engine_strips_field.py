@@ -1979,7 +1979,7 @@ class _EngineStripsFieldMixin:
                 # A bulb-string device (discrete fixtures, e.g. eave/pathway lights) uses the
                 # bulb brightness floor/curve instead of the strip one — see _bulb_string_indices.
                 rr, rg, rb, ron, rrest = self._bri_apply(
-                    r, g, b, on, strip=dev not in self._bulb_string_indices)
+                    r, g, b, on, strip="dmx" if is_dmx(ip) else dev not in self._bulb_string_indices)
             self._strip_write_seg(ip, seg, rr, rg, rb, ron, resting=rrest)
 
     def _slot_last_color(self, slot):

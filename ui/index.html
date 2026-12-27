@@ -1209,7 +1209,7 @@
     .fog-set .pt-row { flex: 1; margin: 0; gap: 6px; }
     .fog-set .pt-row { gap: 4px; }
     .fog-set .pt-row button { flex: 1 1 0; min-width: 0; font-size: 10px; line-height: 1.15; }
-    #fog-set-trig, #fog-next-row { height: auto; }
+    #fog-set-trig, #fog-set-bright, #fog-next-row { height: auto; }
     #fog-next { font-variant-numeric: tabular-nums; }
     #fog-next:disabled { opacity: 1; color: #fff; }
     #fog-next-row { cursor: pointer; touch-action: manipulation; }
@@ -2887,7 +2887,7 @@
             <input type="range" class="drift-slider" data-fog="puff_level" min="0" max="1000" step="1">
             <span class="fog-val" data-fog-val="puff_level"></span>
           </div>
-          <div class="brightness-row" title="How long an automatic puff lasts. Under 25% strength it is at least half a second, or nothing comes out">
+          <div class="brightness-row" title="How long an automatic puff lasts. At Weakest it is at least half a second, or nothing comes out">
             <span class="drift-label">auto fog<br>length</span>
             <input type="range" class="drift-slider" data-fog="puff_s" min="0" max="1000" step="1">
             <span class="fog-val" data-fog-val="puff_s"></span>
@@ -2907,6 +2907,10 @@
               <button type="button" data-fog-sw="on_wake" title="The music comes back and Auto Dim wakes the lights">Wake up</button>
               <button type="button" data-fog-sw="on_scene" title="A scene tagged Fog in Favorites starts">Fog scene</button>
             </div>
+          </div>
+          <div class="brightness-row" id="fog-set-bright">
+            <span class="drift-label">fog<br>lights</span>
+            <div class="pt-row"><button type="button" data-fog-sw="max_bright" title="After any fog the machine's own lights go to full for 1 minute, then ease back to the scene over 2 minutes. Not in Dim or Off">Fog Max Brightness</button></div>
           </div>
         </div>
       </div>
@@ -8213,21 +8217,28 @@ var qrcode = function() {
   // repeats "still holding" while a finger is down: if the beats stop for any reason, so does the fog.
   const FOG_MIN = 48, FOG_ARM_MS = 1000, FOG_BEAT_MS = 150;
   const FOG_NUM = {     // [low, high, log slider?, text]
-    puff_level: [FOG_MIN, 255, false, v => Math.round(v / 2.55) + '%'],
+    puff_level: [FOG_MIN, 255, false, v => fogStepName(v)],       // steps, see fogSteps
     puff_s:     [0.1, 10, true, v => fogPuffS(v).toFixed(1) + ' s'],
-    wait_min:   [1, 30, true, v => v.toFixed(v < 10 ? 1 : 0) + ' min'],
+    wait_min:   [1, 60, true, v => v.toFixed(v < 10 ? 1 : 0) + ' min'],
   };
   let fogCfg = null;
+  // Strength is steps, not a % (2026-12-27): [[level, name], ...] from the server, spread evenly.
+  const fogSteps = () => (fogCfg && fogCfg.levels) || [[FOG_MIN, 'Weakest'], [255, 'Max']];
+  const fogStepAt = t => { const s = fogSteps(); return s[Math.round(Math.max(0, Math.min(1, t)) * (s.length - 1))][0]; };
+  const fogStepPos = v => { const s = fogSteps(); return Math.max(0, s.findIndex(e => e[0] === v)) / (s.length - 1); };
+  const fogStepName = v => (fogSteps().find(e => e[0] === v) || ['', ''])[1];
   // A weak puff under half a second makes no fog: the server lengthens it (FogMachine.puff_len), and this shows it.
   const fogPuffS = v => fogCfg && fogCfg.puff_level < 64 ? Math.max(v, 0.5) : v;
   const fogSlider = k => document.querySelector(`[data-fog="${k}"]`);
   function fogFromPos(k, pos) {
     const [lo, hi, log] = FOG_NUM[k], t = pos / 1000;
+    if (k === 'puff_level') return fogStepAt(t);
     const v = log ? lo * Math.pow(hi / lo, t) : lo + (hi - lo) * t;
     return log ? Math.round(v * 10) / 10 : Math.round(v);
   }
   function fogToPos(k, v) {
     const [lo, hi, log] = FOG_NUM[k];
+    if (k === 'puff_level') return Math.round(1000 * fogStepPos(v));
     return Math.round(1000 * (log ? Math.log(v / lo) / Math.log(hi / lo) : (v - lo) / (hi - lo)));
   }
   const fogPost = body => fetch('/fog', {
@@ -8318,11 +8329,11 @@ var qrcode = function() {
   function fogPaintTank() {
     const p = fogPress, st = fogTank.style, read = document.getElementById('fog-read');
     const now = performance.now(), firing = !!(p && p.armed);
-    const k = firing ? (p.level - FOG_MIN) / (255 - FOG_MIN) : 0;
+    const k = firing ? fogStepPos(p.level) : 0;
     st.setProperty('--heat', Math.round(120 * (1 - k)));
     st.setProperty('--arm', !p ? 0 : firing ? 1 : Math.min(1, (now - p.from) / FOG_ARM_MS));
     st.setProperty('--k', k.toFixed(3));
-    document.getElementById('fog-pct').textContent = firing ? Math.round(p.level / 2.55) + '%' : '';
+    document.getElementById('fog-pct').textContent = firing ? fogStepName(p.level) : '';
     fogTank.classList.toggle('firing', firing);
     fogTank.classList.toggle('gopher', firing && k >= 0.98);
     fogTank.classList.toggle('puffed', firing && k <= 0.02);
@@ -8370,8 +8381,7 @@ var qrcode = function() {
     const p = fogPress;
     if (!p || e.pointerId !== p.pointer) return;
     p.y = e.clientY;
-    if (p.armed) p.level = Math.max(FOG_MIN, Math.min(255,
-      FOG_MIN + (p.y0 - e.clientY) / p.span * (255 - FOG_MIN)));
+    if (p.armed) p.level = fogStepAt((p.y0 - e.clientY) / p.span);
   });
   ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev => fogTank.addEventListener(ev, e => {
     if (fogPress && e.pointerId === fogPress.pointer) fogLetGo();

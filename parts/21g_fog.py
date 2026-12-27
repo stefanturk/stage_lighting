@@ -6,7 +6,8 @@
 # iPads share one wait, and a page that vanishes mid-press stops the fog within HOLD_BEAT_S.
 #
 # Found by eye on the real machine (2000 W, dual nozzle): level 32 and below makes nothing, 48 for
-# 0.5 s is "the very weakest", 64 is soft, 144 pretty strong.
+# 0.5 s is "the very weakest", 64 is soft, 144 pretty strong. So strength is steps, not % ("it seems to
+# work like that", 2026-12-27); more may be added once tried on the machine.
 
 
 class FogMachine:
@@ -17,11 +18,13 @@ class FogMachine:
     # Scenes whose beams show in smoke: the laser scenes, then the big swivel movers.
     BEAM_SCENES = frozenset(("ocean", "sparkle", "stars",
                              "lightsabers", "chase", "siren", "radar", "rainbow", "shift"))
+    LEVELS = ((DmxOutput.FOG_MIN, "Weakest"), (64, "Soft"), (144, "Strong"), (255, "Max"))
     # name: (default, lowest, highest)
-    NUMBERS = {"wait_min": (10.0, 1.0, 30.0),           # auto-fog at most once every this long
+    NUMBERS = {"wait_min": (10.0, 1.0, 60.0),           # auto-fog at most once every this long
                "puff_s": (0.5, 0.1, 10.0),            # see puff_len
                "puff_level": (48, DmxOutput.FOG_MIN, 255)}
-    SWITCHES = {"auto": False, "on_wake": True, "on_scene": True}
+    # max_bright: "Fog Max Brightness", see DmxOutput.fog_kick
+    SWITCHES = {"auto": False, "on_wake": True, "on_scene": True, "max_bright": True}
     # By eye: 0.1 s makes fog at 64 but not at 48, which needs 0.5 s.
     SHORT_OK_LEVEL, WEAK_MIN_S = 64, 0.5
 
@@ -42,6 +45,11 @@ class FogMachine:
         self._seen_scene = getattr(engine, "current", None)
         self._thread = None
 
+    @classmethod
+    def step(cls, level):
+        """The strength step nearest to `level`: anything asked for, or saved before there were steps."""
+        return min((v for v, _ in cls.LEVELS), key=lambda v: abs(v - level))
+
     # ── settings ────────────────────────────────────────────────────────────────
     def _clean(self, d):
         """The known keys of `d`, clamped to their ranges; anything malformed is dropped."""
@@ -58,7 +66,7 @@ class FogMachine:
                     continue
                 default, lo, hi = self.NUMBERS[k]
                 v = max(lo, min(hi, v))
-                out[k] = int(round(v)) if isinstance(default, int) else round(v, 2)
+                out[k] = self.step(v) if k == "puff_level" else round(v, 2)
         return out
 
     def load(self, settings):
@@ -100,7 +108,7 @@ class FogMachine:
             secs = min(self.HOLD_BEAT_S, left)
             h[2] = now + secs
             self._auto_until = 0.0
-            out.fog(level, secs)
+            out.fog(self.step(level), secs)
             self._last, self._last_why, self._skipped = h[2], "button", False
             return {"fog": True, "left_s": round(left, 2)}
 
@@ -200,7 +208,7 @@ class FogMachine:
         with self._lock:
             return dict(self.cfg, firing=out.fog_now(now) > 0, ready_in_s=int(self.ready_in(now)),
                         last_ago_s=None if self._last is None else max(0, int(now - self._last)),
-                        last_why=self._last_why, scenes=sorted(self.BEAM_SCENES))
+                        last_why=self._last_why, levels=self.LEVELS, scenes=sorted(self.BEAM_SCENES))
 
 
 def fog_shutdown():

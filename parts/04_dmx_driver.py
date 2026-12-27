@@ -333,6 +333,9 @@ class DmxOutput:
     FOG_MIN = 48                    # the weakest level that makes fog (32 makes none)
     FOG_ASK_MAX_S = 10.0            # the longest one fog() call can run
     FOG_RUN_MAX_S = 31.0            # and the longest unbroken run, however often it is renewed
+    # Fog Max Brightness (2026-12-27): fog throws the machine's lights to full, in the scene's colour,
+    # for this long after it ends, then they ease back to the scene's own brightness over this long.
+    FOG_KICK_HOLD_S, FOG_KICK_FADE_S = 60.0, 120.0
     SCORP_FOOTPRINT = 10
     SCORP_CH = {"mode": 1, "pattern": 2, "colour": 3, "strobe": 4, "zoom": 5, "pan": 6,
                 "tilt": 7, "xroll": 8, "yroll": 9, "zroll": 10}
@@ -500,6 +503,7 @@ class DmxOutput:
                           if fg["on"] else None)
         self._fog_level, self._fog_until, self._fog_from, self._fog_sent = 0, 0.0, 0.0, 0
         self._fog_rgb = [(0, 0, 0)] * len(self.FOG_RGB)     # what the scene wants on each half
+        self._fog_kick_from = -1e9                          # when the last fog ends / ended
         self._fog_leds, self._unplaced = {}, ()             # as last sent
         self._fog_ident = ((0, 0, 0), 0.0)                  # Map's identify colour, and until when
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
@@ -632,6 +636,7 @@ class DmxOutput:
             self._fog_level = max(self.FOG_MIN, min(255, int(level)))
             self._fog_until = min(now + max(0.0, min(self.FOG_ASK_MAX_S, float(secs))),
                                   self._fog_from + self.FOG_RUN_MAX_S)
+            self._fog_kick_from = self._fog_until
         self._ensure_thread()
         return True
 
@@ -641,6 +646,7 @@ class DmxOutput:
             now = time.monotonic()
             was = now < self._fog_until or self._fog_sent > 0
             self._fog_until = 0.0
+            self._fog_kick_from = min(self._fog_kick_from, now)
         return was
 
     def fog_now(self, now):
@@ -658,13 +664,44 @@ class DmxOutput:
             self._fog_rgb = cols
             self._ensure_thread()
 
+    def fog_kick(self, now):
+        """How far the lights are thrown toward full at `now`, 0..1 (Fog Max Brightness). Never in Off
+        or Dim, which is also where Auto Dim goes."""
+        t = now - self._fog_kick_from - self.FOG_KICK_HOLD_S
+        if t >= self.FOG_KICK_FADE_S:
+            return 0.0
+        eng = _engine_ref[0]
+        fog = getattr(eng, "fog", None)
+        if fog is None or eng.current in ("off", "dim") or not fog.cfg["max_bright"]:
+            return 0.0
+        return 1.0 if t <= 0 else 0.5 + 0.5 * math.cos(math.pi * t / self.FOG_KICK_FADE_S)
+
+    def _fog_kicked(self, now):
+        """The scene's colour on each half, with the kick: its own hue made full. A half the scene
+        leaves dark (or nearly) takes the stage colour instead, eased so it doesn't jump."""
+        k = self.fog_kick(now)
+        if k <= 0.0:
+            return self._fog_rgb
+        def full(c):
+            m = max(c)
+            return [v * 255.0 / m for v in c] if m > 0 else [255.0] * 3
+        stage, out = full(_engine_ref[0].live_color), []
+        for c in self._fog_rgb:
+            if max(c) == 0 and _engine_ref[0].current == "strobe":
+                out.append(c)               # Strobe's dark beat stays dark
+                continue
+            own, w = full(c), min(1.0, max(c) / 40.0)
+            tgt = full([s + (o - s) * w for s, o in zip(stage, own)])
+            out.append(tuple(int(v + (t - v) * k) for v, t in zip(c, tgt)))
+        return out
+
     def _fog_lights(self, now):
         """{0-based channel: value} for the machine's LEDs at `now`."""
         ident, until = self._fog_ident
         if now < until:
             cols = [ident] * len(self.FOG_RGB)
         else:
-            cols = [(0, 0, 0)] * len(self.FOG_RGB) if self.strobe_dark else self._fog_rgb
+            cols = [(0, 0, 0)] * len(self.FOG_RGB) if self.strobe_dark else self._fog_kicked(now)
         return {self.fog_start - 1 + off - 1: self._gamma_lut[int(v)]
                 for offs, col in zip(self.FOG_RGB, cols) for off, v in zip(offs, col)}
 
@@ -2160,7 +2197,7 @@ def _dmx_configure_locked(cfg):
             new.buf[:] = old.buf        # keep the picture: the engine only re-sends on change
             new.wheel_pattern, new._pattern_at = old.wheel_pattern, old._pattern_at
             if new.fog_start == old.fog_start:
-                new._fog_rgb = old._fog_rgb
+                new._fog_rgb, new._fog_kick_from = old._fog_rgb, min(old._fog_kick_from, time.monotonic())
         # A fixture that was just taken out of the count would otherwise hold its last colour
         # forever (nothing writes to it any more): blank every channel no fixture owns now. A
         # removed head keeps its position, so it doesn't swing to pan 0 / tilt 0 as it goes dark.

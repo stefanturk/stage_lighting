@@ -108,11 +108,47 @@ paint((255, 0, 0), (0, 0, 255))
 time.sleep(0.2)
 f = frame()
 check("lit with no fog, each half its own colour", leds(f) == ((255, 0, 0), (0, 0, 255)) and f[439] == 0, leds(f))
+eng.current = "ocean"
+eng.fog.cfg["max_bright"] = False
 out.fog(60, 0.2)
 f = frame(0.15)
 check("the same while it fogs", leds(f) == ((255, 0, 0), (0, 0, 255)) and f[439] == 60, leds(f))
 f = frame(0.4)
 check("...and after", leds(f) == ((255, 0, 0), (0, 0, 255)) and f[439] == 0, leds(f))
+
+print("Fog Max Brightness")
+eng.fog.cfg["max_bright"] = True
+eng.live_color = (0, 200, 0)
+paint((40, 0, 0), (0, 0, 0))
+out._fog_kick_from = -1e9
+check("no fog: the scene's own brightness", leds(frame()) == ((40, 0, 0), (0, 0, 0)), leds(SENT[-1]))
+out.fog(60, 0.1)
+f = frame(0.3)
+check("fog: full in each half's colour, a dark half takes the stage colour",
+      leds(f) == ((255, 0, 0), (0, 255, 0)) and f[439] == 0, leds(f))
+t = time.monotonic()
+ks = []
+for ago in (59, 61, 120, 179, 181):
+    out._fog_kick_from = t - ago
+    ks.append(round(out.fog_kick(t), 2))
+check("full for a minute, back to normal over two", ks == [1.0, 1.0, 0.5, 0.0, 0.0], ks)
+out._fog_kick_from = t - 120
+check("halfway back", 130 < leds(frame())[0][0] < 165, leds(SENT[-1]))
+out._fog_kick_from = t
+for sc in ("dim", "off"):
+    eng.current = sc
+    check("none in " + sc, leds(frame()) == ((40, 0, 0), (0, 0, 0)), leds(SENT[-1]))
+eng.current = "strobe"
+check("Strobe's dark beat stays dark", leds(frame()) == ((255, 0, 0), (0, 0, 0)), leds(SENT[-1]))
+eng.current = "ocean"
+out._fog_kick_from = -1e9
+eng.bri_max_dmx, eng.bri_max_strip = 0.3, 1.0
+w = eng._bri_apply(255, 0, 0, True, strip=eng._bri_kind(1))[0]
+check("they follow the Fixed DMX slider, not the strips'", eng._bri_kind(1) == "dmx" and w < 120, w)
+eng._set_slot(eng._dev_slot_list(1)[0], 255, 0, 0, True)
+check("...per half too", 0 < leds(frame(0.6))[0][0] < 120, leds(SENT[-1]))
+eng.bri_max_dmx = 1.0
+paint((255, 0, 0), (0, 0, 255))
 out.strobe_dark = True
 check("dark in a strobe's dark half", leds(frame()) == ((0, 0, 0), (0, 0, 0)))
 out.strobe_dark = False

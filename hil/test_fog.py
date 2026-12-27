@@ -79,7 +79,7 @@ print("the button")
 m, t = machine()
 m.HOLD_MAX_S = 3.0
 r = m.hold("a", 100, t)
-check("a press fogs", r["fog"] and out.fog_now(time.monotonic()) == 100, str(r))
+check("a press fogs, at the nearest strength step", r["fog"] and out.fog_now(time.monotonic()) == 64, str(r))
 check("without another beat it ends within half a second", out._fog_until - time.monotonic() <= 0.5)
 check("a second screen can't join in", m.hold("b", 255, t + 0.2)["why"] == "busy")
 m.hold("a", 255, t + 0.3)
@@ -119,7 +119,7 @@ m, t = machine()
 m._last = t
 check("no fog just because time passed", all(m.tick(t + k * MIN) is None for k in range(1, 200)))
 long = []
-for level, secs in ((48, 0.1), (63, 0.1), (64, 0.1), (48, 2.0)):
+for level, secs in ((48, 0.1), (52, 0.1), (64, 0.1), (48, 2.0)):
     m.set({"puff_level": level, "puff_s": secs})
     long.append(m.puff_len())
 check("a 0.1 s puff is lengthened only when too weak to show", long == [0.5, 0.5, 0.1, 2.0], long)
@@ -183,6 +183,9 @@ print("settings and the device switch")
 c = m.set({"wait_min": 0, "puff_s": 99, "hold_level": 90, "puff_level": float("nan"), "bogus": 1})
 check("numbers are kept in range, junk is dropped",
       (c["wait_min"], c["puff_s"], c["puff_level"]) == (1, 10, 48) and not {"bogus", "hold_level"} & set(c), str(c))
+check("strength snaps to a step, an old saved one too",
+      [m.set({"puff_level": v})["puff_level"] for v in (1, 60, 101, 150, 250)] == [48, 64, 64, 144, 255])
+check("the wait goes up to an hour", m.set({"wait_min": 999})["wait_min"] == 60)
 check("auto-fog starts off", sl.FogMachine(engine()).cfg["auto"] is False)
 check("the page is told about it", m.state()["auto"] is True)
 out = sl.dmx_configure(dict(CFG, fog={"on": False}))

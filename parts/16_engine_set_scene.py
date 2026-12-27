@@ -1860,7 +1860,7 @@ class _EngineSetSceneMixin:
                 self._strip_write_seg(ip, seg, br, bg, bb, bon)
             else:
                 wr, wg, wb, won, wrest = self._bri_apply(nr, ng, nb, non,
-                    strip=dev not in self._bulb_string_indices)
+                    strip="dmx" if is_dmx(ip) else dev not in self._bulb_string_indices)
                 self._strip_write_seg(ip, seg, wr, wg, wb, won, resting=wrest)
 
     def _bri_new_v_table(self, strip):
@@ -1922,9 +1922,10 @@ class _EngineSetSceneMixin:
         """_bri_apply's `strip` argument for device i: True (strip curve), "dmx" (a wired par,
         its own window on the bulb curve), "head" / "wheel" (an RGB+Laser / Color-Wheel swivel, own windows), "amki" (the DMX
         Background, the bulb curve at full window) or False (bulb, and a bulb-string device)."""
-        if i in self._strip_indices and i not in self._bulb_string_indices:
+        wired = i < len(self.light_map) and is_dmx(self.light_map[i])
+        if i in self._strip_indices and i not in self._bulb_string_indices and not wired:
             return True
-        if i < len(self.light_map) and is_dmx(self.light_map[i]):
+        if wired:       # the fog machine's two lights are a strip to the scenes, but a Fixed DMX light here
             # The DMX Background ignores the DMX Fixed window: "That thing just need to be always
             # full brightness, especially the UV!" (2026-10-18). Its UV is raw (set_amki).
             st = dmx_start(self.light_map[i])
