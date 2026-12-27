@@ -1677,6 +1677,43 @@ class DmxOutput:
                 print("[DMX] USB controller reset FAILED: %s" % (exc,))
         threading.Thread(target=_run, daemon=True, name="usb-heal").start()
 
+    # Channel audition (2026-12-26): find what an unknown light's channels do (a fog machine, a new
+    # swivel) by sending ONE channel through THIS output, so there is never a second DMX sender.
+    TRY_MAX_S = 3.0                 # a held value always lets go by itself (fog must never run on)
+
+    def try_channels(self, vals, secs=1.0):
+        """Hold {absolute channel 1-512: 0-255} for `secs` (at most TRY_MAX_S), then put each back to
+        what it was (0). Refuses a channel a configured light owns, so it can't fight the show.
+        Returns {"held": [...], "refused": [...], "secs": n}."""
+        secs = max(0.1, min(self.TRY_MAX_S, float(secs)))
+        owned = set(self.extras_owned())
+        for k in range(self.live_pars()):
+            owned |= set(range(self.par_start(k) - 1, self.par_start(k) - 1 + self.footprint))
+        for st in self.head_starts:
+            owned |= set(range(st - 1, st - 1 + self.head_fp(st)))
+        held, refused = {}, []
+        for ch, v in (vals or {}).items():
+            ch = int(ch)
+            if not 1 <= ch <= 512 or (ch - 1) in owned:
+                refused.append(ch)
+            else:
+                held[ch] = max(0, min(255, int(v)))
+        with self._lock:
+            before = {ch: self.buf[ch - 1] for ch in held}
+            for ch, v in held.items():
+                self.buf[ch - 1] = v
+            self._dirty = True
+
+        def _release():
+            with self._lock:
+                for ch in held:
+                    self.buf[ch - 1] = 0
+                self._dirty = True
+        t = threading.Timer(secs, _release)
+        t.daemon = True
+        t.start()
+        return {"held": sorted(held), "refused": refused, "secs": secs}
+
     def stop(self):
         self._stop.set()
         if self._udp is not None:

@@ -1062,6 +1062,23 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 took = engine.heads.follow.post(body.get("instrument"), body.get("x"), body.get("conf", 1.0),
                                                 body.get("t"))
                 self._json({"ok": True, "followed": bool(took)})
+            elif self.path == "/dmx_try":
+                # Channel audition: {"set": {"441": 255}, "secs": 1}. Holds those absolute channels for
+                # at most 3 s through the rig's own output, then zeroes them. Token needed.
+                if not (_local or _check_deploy_auth(self)):
+                    self._json_code(401, {"error": "token needed"})
+                    return
+                length = int(self.headers.get("Content-Length", 0))
+                try:
+                    body = json.loads(self.rfile.read(min(length, 4096))) if length else {}
+                except (ValueError, UnicodeDecodeError):
+                    body = {}
+                try:
+                    out = dmx_output().try_channels(dict((body or {}).get("set") or {}),
+                                                    (body or {}).get("secs", 1.0))
+                    self._json({"ok": True, **out})
+                except (ValueError, TypeError, AttributeError):
+                    self._json_code(400, {"error": "bad request"})
             elif self.path == "/heads":
                 # Moving heads: the green laser button (laser: held or not).
                 length = int(self.headers.get("Content-Length", 0))
