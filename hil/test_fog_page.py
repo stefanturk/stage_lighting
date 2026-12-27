@@ -164,18 +164,35 @@ def main():
                 pg.evaluate("""([k, p]) => { const e = document.querySelector(`[data-fog="${k}"]`);
                     e.dispatchEvent(new Event('pointerdown')); e.value = p;
                     e.dispatchEvent(new Event('input')); e.dispatchEvent(new Event('change')); }""", [key, pos])
+            slide("puff_s", 0)
+            pg.wait_for_timeout(300)
+            weak = pg.inner_text('[data-fog-val="puff_s"]')
+            slide("puff_level", 500)
+            pg.wait_for_timeout(300)
+            check("shortest length: 0.5 s while weak, 0.1 s once stronger",
+                  (weak, pg.inner_text('[data-fog-val="puff_s"]')) == ("0.5 s", "0.1 s"), weak)
+            check("no Timer trigger", pg.locator("[data-fog-sw]").count() == 2)
             slide("puff_s", 1000)
             slide("puff_level", 1000)
             slide("wait_min", 0)
-            pg.click('[data-fog-sw="on_timer"]')
+            pg.click('[data-fog-sw="on_scene"]')
             pg.wait_for_timeout(900)
             f = fog()
             check("auto fog's length, strength and wait are set",
-                  (f["puff_s"], f["puff_level"], f["wait_min"], f["on_timer"]) == (10, 255, 1, False), str(f))
+                  (f["puff_s"], f["puff_level"], f["wait_min"], f["on_scene"]) == (10, 255, 1, False), str(f))
             check("and saved", json.load(open(settings))["fog"]["puff_level"] == 255)
             pg.evaluate("adminUndo()")
             pg.wait_for_timeout(400)
-            check("Undo takes back the last change", fog()["on_timer"] is True)
+            check("Undo takes back the last change", fog()["on_scene"] is True)
+            tags = """() => [...document.querySelectorAll('#favorites-grid .fog-tag')].map(e => e.parentElement.id.slice(4)).sort()"""
+            pg.evaluate("openFavorites()")
+            pg.wait_for_timeout(300)
+            check("Favorites tags the scenes that can puff", pg.evaluate(tags) == fog()["scenes"], str(pg.evaluate(tags)))
+            check("...and only there", pg.locator(".fog-tag").count() == len(fog()["scenes"]))
+            shot("favorites")
+            pg.evaluate("closeFavorites(); syncFog(null)")
+            check("no fog machine: no tags", pg.locator(".fog-tag").count() == 0)
+            pg.wait_for_timeout(400)
             check("no script errors", not errors, str(errors))
             for name, w, h in (("ipad-portrait", 834, 1194), ("mac", 1440, 750), ("phone-landscape", 844, 390)):
                 pg.set_viewport_size({"width": w, "height": h})

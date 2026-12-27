@@ -98,7 +98,7 @@ check("the button restarts the auto wait", abs(m.ready_in(t + 5.2) - 600) < 1)
 
 print("auto-fog")
 eng = engine()
-m, t = machine(eng, on_timer=False)
+m, t = machine(eng)
 check("nothing happens on its own", m.tick(t) is None)
 eng._dim_exit_mono = t
 check("waking from Auto Dim puffs", m.tick(t) == "wake")
@@ -117,13 +117,18 @@ check("all triggers share one wait", m.tick(t + 14 * MIN) is None)
 
 m, t = machine()
 m._last = t
-check("the timer waits twice as long", m.tick(t + 19.9 * MIN) is None and m.tick(t + 20.1 * MIN) == "timer")
+check("no fog just because time passed", all(m.tick(t + k * MIN) is None for k in range(1, 200)))
+long = []
+for level, secs in ((48, 0.1), (63, 0.1), (64, 0.1), (48, 2.0)):
+    m.set({"puff_level": level, "puff_s": secs})
+    long.append(m.puff_len())
+check("a 0.1 s puff is lengthened only when too weak to show", long == [0.5, 0.5, 0.1, 2.0], long)
 m, t = machine(auto=False)
 m._last = t - 3000
 check("off: never", m.tick(t) is None)
 m.set({"auto": True}, t)
 check("switching it on doesn't puff on the spot", m.tick(t + 1) is None)
-m, t = machine(on_wake=False, on_scene=False, on_timer=False)
+m, t = machine(on_wake=False, on_scene=False)
 m.engine._dim_exit_mono, m.engine.current = t, "chase"
 check("each trigger has its own switch", m.tick(t) is None)
 
@@ -131,8 +136,16 @@ for label, kw in (("a quiet room", {"_auto_silent_active": True}),
                   ("no sound card", {"audio_tempo": types.SimpleNamespace(no_signal=True)}),
                   ("the lights Off", {"current": "off"}),
                   ("mapping", {"_mapping_active": True})):
-    m, t = machine(engine(**kw))
-    check("blocked by " + label, m.tick(t) is None)
+    fires = []
+    for k in ({}, kw):                  # the same moment without it does puff
+        m, t = machine(engine(**dict({"current": "ocean"}, **k)))
+        if "current" in kw:
+            m.engine._dim_exit_mono = t
+        else:
+            m._seen_scene = "aurora"
+        fires.append(m.tick(t))
+        out.fog_stop()
+    check("blocked by " + label, fires[0] and fires[1] is None, fires)
 m, t = machine(engine(_auto_silent_active=True))
 m.engine._dim_exit_mono = t
 check("a wake-up counts as music", m.tick(t) == "wake")
@@ -142,7 +155,8 @@ m._started = t
 m.engine._dim_exit_mono = t + 60
 check("blocked for one wait after start-up", m.tick(t + 60) is None)
 m, t = machine()
-m.tick(t)
+m.engine._dim_exit_mono = t
+check("(a puff is running)", m.tick(t) == "wake" and out.fog_now(time.monotonic()))
 m.set({"auto": False}, t + 0.1)
 check("switching auto off stops a puff that is running", not out.fog_now(time.monotonic()))
 m, t = machine()

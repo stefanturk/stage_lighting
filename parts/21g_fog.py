@@ -19,9 +19,11 @@ class FogMachine:
                              "lightsabers", "chase", "siren", "radar", "rainbow", "shift"))
     # name: (default, lowest, highest)
     NUMBERS = {"wait_min": (10.0, 1.0, 30.0),           # auto-fog at most once every this long
-               "puff_s": (0.5, 0.5, 10.0),
+               "puff_s": (0.5, 0.1, 10.0),            # see puff_len
                "puff_level": (48, DmxOutput.FOG_MIN, 255)}
-    SWITCHES = {"auto": False, "on_wake": True, "on_scene": True, "on_timer": True}
+    SWITCHES = {"auto": False, "on_wake": True, "on_scene": True}
+    # By eye: 0.1 s makes fog at 64 but not at 48, which needs 0.5 s.
+    SHORT_OK_LEVEL, WEAK_MIN_S = 64, 0.5
 
     def __init__(self, engine):
         self.engine = engine
@@ -30,7 +32,6 @@ class FogMachine:
         self.cfg.update(self.SWITCHES)
         now = time.monotonic()
         self._started = now         # auto-fog waits one full wait after start-up
-        self._auto_since = now      # when auto-fog was last switched on
         self._last = None           # when fog last ended (button or auto)
         self._last_why = None
         self._auto_until = 0.0      # end of the auto puff now running
@@ -66,8 +67,6 @@ class FogMachine:
         now = time.monotonic() if now is None else now
         with self._lock:
             new = self._clean(d)
-            if new.get("auto") and not self.cfg["auto"]:
-                self._auto_since = now
             self.cfg.update(new)
             if not self.cfg["auto"] and now < self._auto_until:     # off means off, mid-puff too
                 self._auto_until = 0.0
@@ -122,6 +121,11 @@ class FogMachine:
     def _wait_s(self):
         return self.cfg["wait_min"] * 60.0
 
+    def puff_len(self):
+        """How long an auto puff really runs: a weak one shorter than WEAK_MIN_S would make no fog."""
+        s = self.cfg["puff_s"]
+        return s if self.cfg["puff_level"] >= self.SHORT_OK_LEVEL else max(s, self.WEAK_MIN_S)
+
     def ready_in(self, now):
         """Seconds until auto-fog may fire again (0 = now)."""
         since = self._started if self._last is None else max(self._last, self._started)
@@ -154,14 +158,9 @@ class FogMachine:
             elif (changed and self.cfg["on_scene"] and scene in self.BEAM_SCENES
                     and (self._music() or now - exit_t < self.WAKE_GRACE_S)):
                 why = "scene"
-            elif (self.cfg["on_timer"] and self._music()
-                    # twice the wait: at exactly the wait it would always beat the other two
-                    and now >= max(self._last or self._started, self._auto_since)
-                    + 2.0 * self._wait_s()):
-                why = "timer"
             if why is None:
                 return None
-            secs = self.cfg["puff_s"]
+            secs = self.puff_len()
             out.fog(self.cfg["puff_level"], secs)
             self._auto_until = self._last = now + secs
             self._last_why = why
@@ -192,7 +191,7 @@ class FogMachine:
         with self._lock:
             return dict(self.cfg, firing=out.fog_now(now) > 0, ready_in_s=int(self.ready_in(now)),
                         last_ago_s=None if self._last is None else max(0, int(now - self._last)),
-                        last_why=self._last_why)
+                        last_why=self._last_why, scenes=sorted(self.BEAM_SCENES))
 
 
 def fog_shutdown():

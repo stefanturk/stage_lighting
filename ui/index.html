@@ -1196,6 +1196,9 @@
     /* ── Fog machine (2026-12-26): the tank you hold, and its settings beside it ── */
     #fog-section.hidden { display: none; }
     .admin-sect { flex: 0 0 auto; font-size: 11px; font-weight: 800; letter-spacing: 2px; text-transform: uppercase; }
+    .fog-tag { position: absolute; top: 3px; right: 3px; padding: 1px 5px; border-radius: 6px; background: rgba(0,0,0,0.72);
+               color: #fff; font-size: 9px; font-weight: 700; letter-spacing: 0.5px; line-height: 1.4; text-shadow: none; pointer-events: none; }
+    #favorites-grid .sb { position: relative; }
     .fog-body { flex: 1; display: flex; gap: 12px; align-items: stretch; }
     .fog-set { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; justify-content: space-evenly; }
     .fog-set .drift-label { width: 52px; }
@@ -2879,7 +2882,7 @@
             <input type="range" class="drift-slider" data-fog="puff_level" min="0" max="1000" step="1">
             <span class="fog-val" data-fog-val="puff_level"></span>
           </div>
-          <div class="brightness-row" title="How long an automatic puff lasts">
+          <div class="brightness-row" title="How long an automatic puff lasts. Under 25% strength it is at least half a second, or nothing comes out">
             <span class="drift-label">auto fog<br>length</span>
             <input type="range" class="drift-slider" data-fog="puff_s" min="0" max="1000" step="1">
             <span class="fog-val" data-fog-val="puff_s"></span>
@@ -2894,7 +2897,6 @@
             <div class="pt-row">
               <button type="button" data-fog-sw="on_wake" title="The music comes back and Auto Dim wakes the lights">Wake up</button>
               <button type="button" data-fog-sw="on_scene" title="A laser scene or a big swivel scene starts">Beam scene</button>
-              <button type="button" data-fog-sw="on_timer" title="Music playing and no fog for twice the wait">Timer</button>
             </div>
           </div>
         </div>
@@ -8188,10 +8190,12 @@ var qrcode = function() {
   const FOG_MIN = 48, FOG_ARM_MS = 1000, FOG_BEAT_MS = 150;
   const FOG_NUM = {     // [low, high, log slider?, text]
     puff_level: [FOG_MIN, 255, false, v => Math.round(v / 2.55) + '%'],
-    puff_s:     [0.5, 10, true, v => v.toFixed(1) + ' s'],
+    puff_s:     [0.1, 10, true, v => fogPuffS(v).toFixed(1) + ' s'],
     wait_min:   [1, 30, true, v => v.toFixed(v < 10 ? 1 : 0) + ' min'],
   };
   let fogCfg = null;
+  // A weak puff under half a second makes no fog: the server lengthens it (FogMachine.puff_len), and this shows it.
+  const fogPuffS = v => fogCfg && fogCfg.puff_level < 64 ? Math.max(v, 0.5) : v;
   const fogSlider = k => document.querySelector(`[data-fog="${k}"]`);
   function fogFromPos(k, pos) {
     const [lo, hi, log] = FOG_NUM[k], t = pos / 1000;
@@ -8215,17 +8219,29 @@ var qrcode = function() {
     document.getElementById('fog-auto-block').classList.toggle('hidden', !f);
     const sc = document.getElementById('admin-scenes'), home = document.getElementById(f ? 'admin-block' : 'admin-side');
     if (sc.parentElement !== home) home.insertBefore(sc, f ? home.querySelector('.admin-footer') : document.getElementById('fog-section'));
+    paintFogTags(f ? f.scenes : []);
     if (!f) { fogCfg = null; fogLetGo(); return; }
     if (cmdHeld('fog')) return;
     fogCfg = f;
     paintFog();
+  }
+  // Favorites: a "Fog" tag on the scenes whose start can puff (auto fog's Beam scene), while a machine is on.
+  function paintFogTags(scenes) {
+    const grid = document.getElementById('favorites-grid'), key = (scenes || []).join();
+    if (grid.dataset.fog === key) return;
+    grid.dataset.fog = key;
+    grid.querySelectorAll('.fog-tag').forEach(e => e.remove());
+    (scenes || []).forEach(s => {
+      const b = grid.querySelector(`[id="btn-${s}"]`);
+      if (b) b.insertAdjacentHTML('beforeend', '<span class="fog-tag">Fog</span>');
+    });
   }
   function paintFog() {
     if (!fogCfg) return;
     document.getElementById('fog-auto-toggle').checked = !!fogCfg.auto;
     document.querySelectorAll('[data-fog-sw]').forEach(b => b.classList.toggle('on', !!fogCfg[b.dataset.fogSw]));
     for (const k in FOG_NUM) {
-      fogSlider(k).value = fogToPos(k, fogCfg[k]);
+      fogSlider(k).value = fogToPos(k, k === 'puff_s' ? fogPuffS(fogCfg[k]) : fogCfg[k]);
       document.querySelector(`[data-fog-val="${k}"]`).textContent = FOG_NUM[k][3](fogCfg[k]);
     }
   }
