@@ -177,8 +177,8 @@ check("lights have four arrow buttons, lasers two",
       and len(re.findall(r'data-dir="[ud]"', UI[UI.index('id="pl-pad"'):UI.index('id="pl-readout"')])) == 2)
 bar = UI[UI.index('<div class="panel-footer device-filter-actions page-actions">', UI.index('id="pointing-modal"')):]
 bar = bar[:bar.index('</div>\n    </div>')]
-order = [bar.index(w) for w in ("openRoomSheet('reset')", "exitAdmin", "adminUndo", "closePointing()")]
-check("Pointing's buttons run Reset all, Exit, then the Undo + Done pair", order == sorted(order), order)
+order = [bar.index(w) for w in ("openRoomSheet('reset')", "adminUndo", "closePointing()")]
+check("Pointing's buttons run Reset all, then the Undo + Done pair", order == sorted(order), order)
 menu = UI[UI.index('id="pointing-btn"'):UI.index('class="bar-pair"', UI.index('id="pointing-btn"'))]
 check("Saving sits in the main menu between Pointing and Undo/Done",
       'id="saving-btn"' in menu and "openRoomSheet('rooms')" in menu and "Saving</button>" in menu)

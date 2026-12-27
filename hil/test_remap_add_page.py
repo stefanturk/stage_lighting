@@ -53,7 +53,7 @@ def main():
             tap = lambda n: pg.locator("#remap-stage-area .mapping-dot").nth(n).dispatch_event("pointerdown")
             check("says which light goes where", say() == "Tap an open square for Swivel 340", say())
             check("three open squares, no Place button",
-                  pg.locator(".open-spot").count() == 3 and not pg.is_visible("#remap-place-btn"))
+                  pg.locator(".open-spot").count() == 3 and pg.is_disabled("#remap-undo-btn") and not pg.is_visible("#remap-place-btn"))
             if SHOTS:
                 pg.screenshot(path=os.path.join(SHOTS, "remap-add.png"))
             pg.click("text=Swivel 350")
@@ -70,7 +70,7 @@ def main():
             tap(2)
             pg.wait_for_function("document.getElementById('remap-instruction').textContent.startsWith('Tap the light')")
             check("the last one too, then back to moving", POSTS[-1] == ("add", {"addr": "dmx:340", "to": 2})
-                  and not pg.locator(".remap-new-light").count() and pg.is_visible("#remap-undo-btn"), POSTS)
+                  and not pg.locator(".remap-new-light").count() and pg.is_enabled("#remap-undo-btn"), POSTS)
             check("no page errors", not errors, errors)
         finally:
             F.stop(proc)

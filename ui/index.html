@@ -1814,7 +1814,6 @@
       cursor: pointer;
     }
     .device-filter-save { background: #1a3a1a; color: #6c6; border-color: #2a4a2a !important; }
-    .device-filter-cancel { background: #111; color: #666; }
 
     /* ── Rows panel: enable/disable a whole physical row without a remap ── */
     .row-item {
@@ -2706,10 +2705,12 @@
     <div class="mapping-footer">
       <button id="remap-mode-btn" class="map-footer-btn" onclick="remapSetMode()"
               title="Move: tap a light, then an open square. Find: pull lights that are in the wrong place and place them by blinking.">Find lights</button>
-      <button id="remap-undo-btn" class="map-footer-btn hidden" onclick="remapUndoMove()">Undo move</button>
       <button id="remap-place-btn" class="map-footer-btn hidden" onclick="remapPlace()">Place</button>
       <button class="map-footer-btn" onclick="openSignalModal()">SNR</button>
-      <button class="map-footer-btn map-footer-cancel" onclick="remapCancel()">Cancel</button>
+      <div class="bar-pair">
+        <button class="bar-undo" id="remap-undo-btn" onclick="remapUndoMove()" disabled title="Undo the last light you moved or added">Undo</button>
+        <button class="bar-done" onclick="remapCancel()">Done</button>
+      </div>
     </div>
   </div>
 
@@ -2808,7 +2809,6 @@
       <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
       <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
       <button class="map-footer-btn map-footer-cancel" onclick="mappingCancel()">Cancel</button>
-      <button class="map-footer-btn map-footer-cancel" onclick="exitAdmin(mappingCancel)">Exit</button>
     </div>
   </div>
 
@@ -3420,7 +3420,6 @@
       <div class="scenes favorites-grid" id="favorites-grid"></div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
-        <button class="device-filter-cancel" onclick="exitAdmin(closeFavorites)">Exit</button>
         <div class="bar-pair">
           <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
           <button class="bar-done" onclick="closeFavorites()">Done</button>
@@ -3566,7 +3565,6 @@
       <div class="panel-footer device-filter-actions page-actions">
         <button id="audio-tab-ch" class="audio-tab" onclick="setAudioTab('ch')">Inputs</button>
         <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light Config</button>
-        <button class="device-filter-cancel" onclick="exitAdmin(closeAudioPanel)">Exit</button>
         <div class="bar-pair">
           <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
           <button class="bar-done" onclick="closeAudioPanel()">Done</button>
@@ -3636,7 +3634,6 @@
       </div>
       <div class="panel-footer device-filter-actions page-actions">
         <button class="audio-tab" onclick="openRoomSheet('reset')">Reset all</button>
-        <button class="device-filter-cancel" onclick="exitAdmin(closePointing)">Exit</button>
         <div class="bar-pair">
           <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
           <button class="bar-done" onclick="closePointing()">Done</button>
@@ -3679,7 +3676,6 @@
       </div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
-        <button class="device-filter-cancel" onclick="exitAdmin(closeRoomSheet)">Exit</button>
         <div class="bar-pair">
           <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
           <button class="bar-done" onclick="closeRoomSheet()">Done</button>
@@ -3772,7 +3768,6 @@
                 title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart (hold)</span></button>
         <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
                 title="Force every strip back into streaming mode. Use when a strip is stuck on one colour.">Re-sync Strips</button>
-        <button class="device-filter-cancel" onclick="exitAdmin(closeHealth)">Exit</button>
         <div class="bar-pair">
           <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
           <button class="bar-done" onclick="closeHealth()">Done</button>
@@ -6977,7 +6972,7 @@ var qrcode = function() {
 
   // Admin is a mode of the main page, not an overlay: the live stage stays where it is and the
   // setup controls take the show controls' place under it. The four windows it opens sit over
-  // it, so closing one of them lands back here; exitAdmin() is their way all the way out.
+  // it, so closing one of them lands back here.
   // The /state poll keeps its normal rate here -- the meters and the stage are both live.
   // The dashboard QR on the Admin page: the LAN address the server reports (/dash_addr), as a QR you can scan or
   // tap. Hidden when the server only listens on this computer. Built each time Admin opens.
@@ -7060,8 +7055,6 @@ var qrcode = function() {
   }
   ['device-filter-modal', 'audio-modal', 'row-panel-modal'].forEach(id => watchWindowForUndo(document.getElementById(id)));
   function closeAdmin() { document.body.classList.remove('admin-mode'); }
-  // Exit: close the window you are in AND Admin under it, straight back to the main screen.
-  function exitAdmin(closeWindow) { closeWindow(); closeAdmin(); }
 
   // Windows don't drag (2026-10-18, "a static page that cant be dragged, which is preffered
   // wherever possible"): a finger moving inside an open window only scrolls something that
@@ -9347,7 +9340,7 @@ var qrcode = function() {
       ? (adding ? `Tap an open square for ${wiredName(adding)}` : _remapMoveSel === null ? 'Tap the light you want to move' : `Now tap an open square for light ${_remapMoveSel + 1}`)
       : (remap.scanning ? 'Searching…' : 'Tap the lights that are in the wrong place');
     document.getElementById('remap-mode-btn').textContent = moveMode ? 'Find lights' : 'Move a light';
-    document.getElementById('remap-undo-btn').classList.toggle('hidden', !(moveMode && _remapMovesN > 0));
+    document.getElementById('remap-undo-btn').disabled = !(moveMode && _remapMovesN > 0);
     // New lights can be placed from either mode, so nobody has to find the Find lights button first.
     document.getElementById('remap-place-btn').classList.toggle('hidden', moveMode && !newWireless);
     document.getElementById('remap-progress').textContent = remap.new_count > 0

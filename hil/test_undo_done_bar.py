@@ -47,6 +47,9 @@ def main():
         if m.group(0) in inbar:
             continue
         before = body[:m.start()]
+        pair = body[before.rfind('<div class="bar-pair">'):].split("</div>")[0]
+        if m.group(0) in pair and re.findall(r">\s*(\w+)\s*</button>", pair) == ["Undo", "Done"]:
+            continue                                            # the stage screen's own pair
         if before.rfind('class="mapping-footer"') > before.rfind('</div>\n  </div>') and m.group(1) == "Undo":
             continue                                            # the Map wizard's own Undo
         loose.append(m.group(0)[:80])
