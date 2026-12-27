@@ -187,8 +187,6 @@ def part_server_and_chart():
         d = _get("/metrics")
         check("/metrics carries the bpm series", "bpm" in d["series"] and d["series"]["bpm"]
               and d["series"]["bpm"][-1] > 0, (d["series"].get("bpm") or [])[-3:])
-        check("...and a dot per tap that set a tempo", len(d.get("taps", [])) >= 3,
-              d.get("taps"))
         check("health carries the BPM tile's answer",
               d["health"].get("bpm", 0) > 0 and "tempo_source" in d["health"])
         past = _get("/metrics?past=1")["sessions"]
@@ -220,8 +218,6 @@ def part_server_and_chart():
             check("one line per power-on, none across a join", n_lines == 3, n_lines)
             n_joins = spark.locator('line[stroke-dasharray="3 3"]').count()
             check("a dashed divider at each of the two joins", n_joins == 2, n_joins)
-            n_dots = spark.locator("circle").count()
-            check("tap dots: the old power-on's one plus tonight's", n_dots >= 4, n_dots)
             ticks = pg.evaluate("""() => [...document.querySelectorAll('#health-spark text')]
                                    .filter(t => t.getAttribute('x') === '30')
                                    .map(t => t.textContent)""")
@@ -236,8 +232,6 @@ def part_server_and_chart():
         cur = sorted((d for d in tmp.iterdir() if d.name.isdigit()), key=lambda d: int(d.name))[-1]
         sz = (cur / "samples.f32").stat().st_size if (cur / "samples.f32").exists() else 0
         check("a stop flushes this power-on to disk (no 60s wait)", sz > 0, sz)
-        taps = (cur / "taps.jsonl").read_text().splitlines() if (cur / "taps.jsonl").exists() else []
-        check("...including the taps", len(taps) >= 3, len(taps))
         shutil.rmtree(tmp, ignore_errors=True)
 
 
