@@ -1064,7 +1064,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({"ok": True, "followed": bool(took)})
             elif self.path == "/dmx_try":
                 # Channel audition: {"set": {"441": 255}, "secs": 1}. Holds those absolute channels for
-                # at most 3 s through the rig's own output, then zeroes them. Token needed.
+                # at most 3 s through the rig's own output, then zeroes them. From the Pi itself it needs no
+                # token; anything else (or anything via a proxy) needs the normal one.
+                _ip = self.client_address[0] if self.client_address else ""
+                _fwd = any(self.headers.get(h) for h in ("X-Forwarded-For", "X-Real-IP", "Forwarded"))
+                _local = _ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and not _fwd
                 if not (_local or _check_deploy_auth(self)):
                     self._json_code(401, {"error": "token needed"})
                     return
