@@ -137,6 +137,13 @@ m.skip_wait()
 m.hold("skip", 48, t + 100)
 m.release("skip", t + 101)
 check("the hold button brings it back too", m.ready_in(t + 101) > 590)
+m, t = machine()
+m._last = t - 3000
+was_ready = m.ready_in(t) == 0
+m.restart_wait(t)
+m.engine._dim_exit_mono = t + 5
+check("restarting the wait while ready: no fog, a whole wait again",
+      was_ready and m.ready_in(t) == m._wait_s() and m.tick(t + 5) is None)
 out.fog_stop()
 m, t = machine(auto=False)
 m._last = t - 3000

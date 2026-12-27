@@ -54,6 +54,13 @@ class HeadMotion:
     PACE = {"calm": [0.5, 0.8, 1.2, 2.4],
             "crazy": [0.6, 1.0, 1.5, 2.2],
             "hold": [0.6, 1.0, 2.0, 4.0]}
+    # Hold scenes play for a couple of seconds, so their swivels are quick at every speed and lit from the first
+    # tick ("if its only held for 2 seconds its a flurry of 2 seconds, even if at slow speed", 2026-12-27). A row
+    # with `swing_s` takes this many seconds a cycle at Slow..Ultra: no tempo, no PACE, no lit-speed cap (the old
+    # cap and dark snap held Lightsabers and Everywhere to ~9 s a cycle at every speed). Ultra is a GUESS at
+    # the motors' limit.
+    HOLD_SWING_S = (4.0, 3.3, 2.7, 2.2)
+    HOLD_GLIDE_S = 0.8          # ...and this long to join the move from wherever the heads were
     # Orbits and drifts speed up and slow down by +/-surge over SURGE_BEATS, so a loop never
     # feels metronomic. Spins, strokes and hops keep a steady clock (their heads are phased).
     SURGE = 0.3
@@ -139,7 +146,7 @@ class HeadMotion:
         # Something gentle"): a slow mirrored pendulum, lit both ways. It used to lean toward the
         # wipe front by Map position (block "follow"), which read as erratic.
         "split": dict(block="spin", kind="pendulum", team="mirror", beats=16, pan=45,
-                      lean=82, nod=0, steady=True),
+                      lean=82, nod=0, steady=True, pace="crazy"),      # its old row's pace
         # Checkers: hold, dark, hop, lit -- every bar now (was every 2 bars: "Checkers needs to
         # move the swivels more", 2026-12-05), wider pan and lean, the heads opposite each other.
         # The cycle can't go below LIT_MIN_S + the dark move (about 3.3 s), so at slow tempos it
@@ -161,7 +168,9 @@ class HeadMotion:
         # Hold: the fast ones at the top speed
         # Stage: every head on the one spot mid-stage, a little behind the speakers, white.
         "stage": dict(block="orbit", team="mirror", beats=16, az=115, pan=6, lean=55, nod=4),
-        "everywhereallatonce": dict(block="stroke", team="mirror", beats=4),
+        # Everywhere: a stroke over each zone, then lit across to the next one (`lit`; dark until 2026-12-27).
+        "everywhereallatonce": dict(block="stroke", team="mirror", beats=4, lit=True, width=60.0,
+                                    swing_s=HOLD_SWING_S),
         # Lightsabers: big circles, rising lap by lap. Left and right took turns (a duel) until
         # 2026-10-16, then the same lap, mirrored, like Chase. 2026-10-18: "Increase speed of
         # lightsaber rotation on swivels x2, reverse the direction, and alternate each in 180
@@ -172,15 +181,17 @@ class HeadMotion:
         # motion at first (both, then later the animation can do one at a time)"): `opening` =
         # the first lap, both heads swing together (and the Scorpion boosts); the half-lap
         # offset between them then eases in over the next lap. beats 8 -> 6.
-        "lightsabers": dict(block="spin", kind="reset", team="mirror", sync=True, half=True,
-                            reverse=True, beats=6, lit_max=260.0, opening=1,
-                            pan=MAX_PAN_DEG, lean=(60, 88), mode="rise"),
+        # 2026-12-27: swings all the way round and back, always lit, the two sides opposite ways. The full
+        # turns went dark ~2.5 s a lap to snap back, so it opened dark and ignored the speed knob.
+        # `opening` still boosts the Scorpion for the first cycle.
+        "lightsabers": dict(block="spin", kind="pendulum", team="mirror", beats=6, swing_s=HOLD_SWING_S,
+                            opening=1, pan=MAX_PAN_DEG, lean=78, nod=0, steady=True),
         # Audience: bright beams sweeping back and forth over that zone.
         "audience": dict(block="orbit", team="mirror", beats=16, az=0, pan=60, lean=65, nod=6),
         # Siren: low, swinging all the way round and back, lit both ways and never dark, flashing
         # between the colour and its opposite (2026-10-16: "keep flashing even when going to
         # the other way"; was a lit lap and a dark snap back in red / blue). SIREN_FLIPS.
-        "siren": dict(block="spin", kind="pendulum", team="mirror", beats=12, pan=MAX_PAN_DEG,
+        "siren": dict(block="spin", kind="pendulum", team="mirror", beats=12, swing_s=HOLD_SWING_S, pan=MAX_PAN_DEG,
                       lean=MAX_TILT_DEG, nod=0, steady=True),
         # Stars: straight up, each head on its own big slow swing left and right ("point the
         # swivels completely straight up and spin all the wave in circles left and right slowly,
@@ -220,7 +231,7 @@ class HeadMotion:
         # dark collapse, again; the sides turn opposite ways. 2026-11-06: it faces the audience
         # (az 0), not the band on the back wall (az 180).
         "core": dict(block="spiral", team="mirror", beats=16, az=0, lean=55, r=(4.0, 30.0),
-                     turns=4, back=0.5),
+                     turns=4, back=0.5, pace="calm"),       # its old row's pace
         # Ghosts (2026-10-18; "Moire" until later that day): a slow Lissajous knot, low.
         "ghosts": dict(block="liss", team="mirror", beats=32, az=0, pan=40, lean=76, nod=12,
                       pace="calm"),
@@ -234,11 +245,15 @@ class HeadMotion:
                           pan=MAX_PAN_DEG, lean=(60, 88), mode="vary", pace="calm"),
         "ripple": dict(block="ripple", team="together", az=0, pan=110, lean=65, lean_sweep=25),
         # The fixed row (Normal; "Dynamic" until 2026-10-17)
-        "all": _HOME,
+        # All: 45 up over the crowd, held still, turned a touch inward so the two sides barely cross (2026-12-27;
+        # was straight up). Pan + is inward.
+        "all": dict(block="pose", team="mirror", pan=8, lean=45),
         # Dim: dark (role "dark") and straight up, like Off ("Dim should put lights staight up
         # how off does", 2026-10-14).
         "dim": _HOME,
-        "strobe": dict(block="drift", team="mirror", beats=2, pan=(0, 150), lean=(68, 20)),
+        # (a cycle is one random spot to the next, half of a there-and-back)
+        "strobe": dict(block="drift", team="mirror", beats=2, swing_s=tuple(s / 2.0 for s in HOLD_SWING_S),
+                       pan=(0, 150), lean=(68, 20)),
         "off": _HOME,
     }
     # What each scene shows on its heads (user, 2026-10-13: "minimal and intentional", never
@@ -780,6 +795,8 @@ class HeadMotion:
         if self.held is not None and self.held[0] != name:
             self.held = None            # let go: the scene changed back
         self._entry = self.spec.get("block") == "spin" and self.spec.get("kind") == "reset"
+        if "swing_s" in self.spec and self.spec.get("kind") == "pendulum":
+            self.phase = math.floor(self.phase) + 0.25      # mid-swing, facing the audience, at full speed
         self._rollout = None
         if woke and name not in self.NO_X:
             self._rollout = (name, now, dict(self.pos))
@@ -2088,8 +2105,16 @@ class HeadMotion:
 
         def arc(i, f):
             cp, ct = centre(i)
-            return (cp + side * self.STROKE_PAN * (2.0 * f - 1.0),
+            return (cp + side * self.spec.get("width", self.STROKE_PAN) * (2.0 * f - 1.0),
                     ct - self.STROKE_LIFT * math.sin(math.pi * f))
+        if self.spec.get("lit"):        # half the cycle over the zone, half crossing to the next, lit throughout
+            if u < 0.5:
+                pan, tilt = arc(m, 2.0 * u)
+            else:
+                f = self._ease(2.0 * u - 1.0)
+                (p0, t0), (p1, t1) = arc(m, 1.0), arc(m + 1, 0.0)
+                pan, tilt = p0 + (p1 - p0) * f, t0 + (t1 - t0) * f
+            return pan, tilt, 1.0
         A = self._lit_share("stroke")
         if u < A:
             pan, tilt = arc(m, u / A)
@@ -2437,6 +2462,8 @@ class HeadMotion:
             surge = 1.0 + surge * math.sin(2.0 * math.pi * self.beats / self.SURGE_BEATS)
             rate = self._pace(name) * surge * hold_mult / (spec["beats"] * beat_s)
             rate = min(rate, hold_mult / max(0.1, self._min_cycle_s(spec)))   # lit speed limit
+            if "swing_s" in spec:
+                rate = surge * hold_mult / spec["swing_s"][max(0, min(3, eng.scene_speeds.get(name, 1)))]
             self._cycle_s = 1.0 / rate
             self.phase += dt * rate
             if self._entry:
@@ -2455,7 +2482,7 @@ class HeadMotion:
             g = 1.0 - (1.0 - x) ** 3
         else:
             glide_s = self.ENTRY_GLIDE_S if (block == "spin" and spec.get("kind") == "reset") \
-                else self.GLIDE_S
+                else self.HOLD_GLIDE_S if "swing_s" in spec else self.GLIDE_S
             g = self._ease((now - self.glide_t0) / glide_s)
         # only the swivel rows that are switched on move (the loop runs while ANY row is on)
         team = {s: t for s, t in self._team(dmx).items() if dmx.head_is_on(s)}
@@ -2525,7 +2552,7 @@ class HeadMotion:
         else:
             repaint = False
         dark_moves = (block in ("spin", "stroke", "hop", "spiral", "sweep")
-                      and spec.get("kind") != "pendulum")
+                      and spec.get("kind") != "pendulum" and not spec.get("lit"))
         # The real audience is aim_offset_deg from the scene's pan 0 (-45: the user saw +pan turn
         # counter-clockwise, 2026-10-14, confirmed with pose_try). Every pose is turned by it, in the
         # head's own frame, so glides and the rollout start where the head really is. Home

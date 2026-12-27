@@ -174,8 +174,16 @@ def main():
             check("the countdown is only rewritten when it changes", pg.evaluate("window._n") <= 3, pg.evaluate("window._n"))
             pg.mouse.click(box["x"] + 6, box["y"] + 4)      # a corner of the row, on the label's side
             pg.wait_for_timeout(900)
-            check("a tap skips it", fog()["ready_in_s"] == 0 and nxt().startswith("ready") and pg.is_disabled("#fog-next")
+            check("a tap skips it", fog()["ready_in_s"] == 0 and nxt().startswith("ready")
                   and not fog()["firing"], nxt())
+            pg.mouse.click(box["x"] + 6, box["y"] + 4)
+            pg.wait_for_timeout(900)
+            check("...and a tap while ready starts the wait over", fog()["ready_in_s"] > 400 and "skip" in nxt()
+                  and not fog()["firing"], nxt())
+            two = pg.evaluate("""() => { stripColors = {99: [[255,0,0],[0,0,255]]};
+                stripGridEls = {99: Array.from({length: 16}, () => document.createElement('div'))};
+                applyStripGrids(); return stripGridEls[99].map(c => c.style.background.includes('255, 0, 0') ? 'L' : 'R').join(''); }""")
+            check("a two-part light (the fog machine) is drawn left and right", two == "LLRR" * 4, two)
             slide("puff_s", 0)
             pg.wait_for_timeout(300)
             weak = pg.inner_text('[data-fog-val="puff_s"]')

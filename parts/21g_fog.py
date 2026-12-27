@@ -147,6 +147,12 @@ class FogMachine:
             self._skipped = True
         return {"ready_in_s": 0}
 
+    def restart_wait(self, now=None):
+        """The countdown was tapped while ready: wait all over again, as if fog had just run (none does)."""
+        with self._lock:
+            self._skipped, self._started = False, time.monotonic() if now is None else now
+        return {"ready_in_s": int(self._wait_s())}
+
     def _music(self):
         eng = self.engine
         at = getattr(eng, "audio_tempo", None)

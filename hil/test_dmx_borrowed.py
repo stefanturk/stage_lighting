@@ -384,9 +384,11 @@ def main():
     check("Map outlines: Background pentagon, Scorpion star, Hex hexagon, Fixed rounded, rest round",
           shp == {"1": "pentagon", "2": "star", "3": "hexagon", "5": "rounded"}, shp)
 
-    # 9. Lightsabers: both swivels swing together first, then a half lap apart
+    # 9. An `opening` with `half` (Lightsabers until 2026-12-27): both swivels swing together first, then a half lap apart
     lh = object.__new__(HM)
-    lh.spec, lh.scene, lh.glide_t0, lh._cycle_s, lh._aim = HM.HEAD_MOVES["lightsabers"], "lightsabers", 100.0, 4.0, 0.0
+    lh.spec, lh.scene, lh.glide_t0, lh._cycle_s, lh._aim = dict(
+        block="spin", kind="reset", team="mirror", sync=True, half=True, reverse=True, beats=6, opening=1,
+        pan=HM.MAX_PAN_DEG, lean=(60, 88), mode="rise"), "lightsabers", 100.0, 4.0, 0.0
 
     def lpose(k, now, ph):
         lh.phase = ph

@@ -1587,6 +1587,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # {"hold": id, "level": n}  one beat of a press (repeat every ~150 ms)
                 # {"release": id}           finger up
                 # {"skip_wait": true}       auto fog may fire at its next trigger, once
+                # {"restart_wait": true}    auto fog waits its full time again, from now
                 # {"set": {...}}            settings, saved
                 length = int(self.headers.get("Content-Length", 0))
                 try:
@@ -1598,6 +1599,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         out = {"fog": False}
                     elif body.get("skip_wait"):
                         out = engine.fog.skip_wait()
+                    elif body.get("restart_wait"):
+                        out = engine.fog.restart_wait()
                     else:
                         out = engine.fog.set(body.get("set"))
                         save_settings_keys(fog=out)

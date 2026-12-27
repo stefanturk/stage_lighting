@@ -1217,7 +1217,6 @@
     .fog-set .pt-row button { flex: 1 1 0; min-width: 0; font-size: 10px; line-height: 1.15; }
     #fog-set-trig, #fog-next-row { height: auto; }
     #fog-next { font-variant-numeric: tabular-nums; }
-    #fog-next:disabled { opacity: 1; color: #fff; }
     #fog-next-row { cursor: pointer; touch-action: manipulation; }
     #fog-next-row * { pointer-events: none; }
     #fog-next { min-height: 42px; }
@@ -2901,7 +2900,7 @@
           </div>
           <div class="brightness-row" id="fog-next-row">
             <span class="drift-label">auto fog<br>next</span>
-            <div class="pt-row"><button type="button" id="fog-next" title="How long until auto fog may puff again. Tap to skip this wait, once"></button></div>
+            <div class="pt-row"><button type="button" id="fog-next" title="How long until auto fog may puff again. Tap to skip this wait, once. Tap again to start it over"></button></div>
           </div>
           <div class="brightness-row" id="fog-set-trig">
             <span class="drift-label">auto fog<br>when</span>
@@ -6167,11 +6166,11 @@ var qrcode = function() {
     { id: 'layers',    cls: 's-layers',   label: 'Layers',     icon: '☰' },
     { id: 'rainbow',   cls: 's-rainbow',  label: 'Rainbow',    icon: '◑' },
     { id: 'normie',    cls: 's-normie',   label: 'Normie',     icon: '▤' },
-    { id: 'core',      cls: 's-core',     label: 'Core',       icon: '◎' },
+    { id: 'split',     cls: 's-checkers', label: 'Split',      icon: '⇄' },
     { id: 'fireworks', cls: 's-explode',  label: 'Fireworks',  icon: '💥' },
     // Normie came here from the fixed row 2026-10-31.
     { section: 'Crazy' },
-    { id: 'split',     cls: 's-checkers', label: 'Split',      icon: '⇄' },
+    { id: 'core',      cls: 's-core',     label: 'Core',       icon: '◎' },
     { id: 'checkers',  cls: 's-split',    label: 'Checkers',   icon: '◑' },
     { id: 'shift',     cls: 's-shift',    label: 'Shift',      icon: '≡' },
     { id: 'disco',     cls: 's-disco',    label: 'Disco',      icon: '🪩' },
@@ -6447,12 +6446,14 @@ var qrcode = function() {
         }
         continue;
       }
-      const bucketed = _bucketStripColors(segs, cells.length);
+      // Two halves (the fog machine): left and right, not top and bottom.
+      const bucketed = segs.length === 2 ? STRIP_GRID_ORDER.map((_, k) => segs[k % 4 < 2 ? 0 : 1])
+                                         : _bucketStripColors(segs, cells.length);
       const sig = bucketed.map(c => c.join(',')).join('|');
       if (_lastStripGridSig[idx] === sig) continue;
       _lastStripGridSig[idx] = sig;
       cells.forEach((cell, j) => {
-        const c = bucketed[STRIP_GRID_ORDER[j]];
+        const c = bucketed[segs.length === 2 ? j : STRIP_GRID_ORDER[j]];
         cell.style.background = `rgb(${c[0]},${c[1]},${c[2]})`;
       });
     }
@@ -8284,21 +8285,21 @@ var qrcode = function() {
       document.querySelector(`[data-fog-val="${k}"]`).textContent = FOG_NUM[k][3](fogCfg[k]);
     }
     const next = document.getElementById('fog-next'), s = fogCfg.ready_in_s;
-    next.disabled = !(s > 0);
     next.classList.toggle('on', !(s > 0));
     const say = s > 0 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} · tap to skip`
       : !fogCfg.auto ? 'Ready · Auto Fog is off'
-      : !(fogCfg.on_wake || fogCfg.on_scene) ? 'Ready · pick a When below' : 'Ready · waiting for a trigger';
+      : !(fogCfg.on_wake || fogCfg.on_scene) ? 'Ready · pick a When below' : 'Ready · tap to restart the wait';
     if (next.textContent !== say) next.textContent = say;       // iOS can drop a tap whose target is rewritten under it
   }
   // The whole row takes the tap, on finger-down: a 'click' can get lost while the countdown repaints.
   document.getElementById('fog-next-row').addEventListener('pointerdown', () => {
-    if (!fogCfg || !(fogCfg.ready_in_s > 0)) return;
-    fogCfg.ready_in_s = 0;
+    if (!fogCfg) return;
+    const skip = fogCfg.ready_in_s > 0;         // counting down: skip it. Ready: wait again, as if fog had just run
+    fogCfg.ready_in_s = skip ? 0 : Math.round(fogCfg.wait_min * 60);
     holdCmd('fog');
     paintFog();
     fetch('/fog', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ skip_wait: true }) }).catch(() => {});
+                    body: JSON.stringify(skip ? { skip_wait: true } : { restart_wait: true }) }).catch(() => {});
   });
   for (const k in FOG_NUM) {
     const el = fogSlider(k);

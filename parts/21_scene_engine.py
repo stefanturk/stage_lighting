@@ -165,15 +165,15 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # above GoveeDriver.MIN_SEND_S (50ms); _strobe_loop's 30ms floor is unchanged.
     SPEED_STROBE     = [2.0, 1.0, 0.5, 0.25]
     # Hold-row scenes (2026-10-12). Slow/Med/Fast/Ultra.
-    SPEED_LIGHTSABERS = [4.0, 2.0, 1.0, 0.5]   # (2x slower 2026-12-06) beats each side holds before the swap
+    SPEED_LIGHTSABERS = [2.0, 1.0, 0.5, 0.25]   # (2x slower 2026-12-06, undone 2026-12-27: Hold is meant to be fast) beats each side holds before the swap
     SPEED_JELLYFISH   = [48.0, 24.0, 12.0, 6.0]   # beats for one bell to run the length of a strip (Jellyfish, new 2026-12-06)
     SPEED_RIPPLE      = [80.0, 40.0, 20.0, 10.0]  # beats for a ripple's crest to cross the stage (Ripple; was 5..0.6 until 2026-12-08, now 16x slower)
     SPEED_RIPPLE_STAGE = [5.0, 2.5, 1.25, 0.75]   # beats for the Ripple wave to cross the whole stage, 4x quicker 2026-12-08 (strips keep SPEED_RIPPLE's pace)
     SPEED_WAVE        = [8.0, 4.0, 2.0, 1.0]    # (2x slower 2026-12-06) beats for one pass across the stage (4x faster 2026-10-12)
-    SPEED_SIREN       = [16.0, 8.0, 4.0, 2.0]   # (2x slower 2026-12-06) beats for a full left + right cycle (a burst each)
+    SPEED_SIREN       = [8.0, 4.0, 2.0, 1.0]    # (2x slower 2026-12-06, undone 2026-12-27) beats for a full left + right cycle (a burst each)
     SPEED_STARS       = [12.0, 8.0, 4.0, 2.0]   # (2x slower 2026-12-06) beats a star takes to twinkle in and out
     SIREN_ON_FRACTION = 0.5                     # share of a Siren burst each light stays lit
-    SPEED_EVERYWHERE = [4, 2, 1, 0.5]   # (2x slower 2026-12-06) beats per location switch (slow→ultra); halved 2026-09-16, "twice as fast"
+    SPEED_EVERYWHERE = [2, 1, 0.5, 0.25]   # (2x slower 2026-12-06, undone 2026-12-27) beats per location switch (slow→ultra); halved 2026-09-16, "twice as fast"
     # beats per pulse cycle (== spread): Slow = 2 bars, Med = 1 bar (kept — the "right ratio"
     # reference), Fast = half a bar, Ultra = every beat. Slow raised from 6->8 beats so comets
     # launch more often instead of leaving long dark gaps between them.
@@ -460,8 +460,9 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         # Layers and Shift (2026-10-17): the row scenes, a 5th option each (_row_bands).
         # Normie joined from the fixed row 2026-10-31 ("Normie is actually probably a Standard
         # scene").
-        "STANDARD": ["mirror", "subdivide", "layers", "rainbow", "normie", "core", "fireworks"],
-        "CRAZY": ["split", "checkers", "shift", "disco", "heartbeat", "radar", "ripple"],
+        "STANDARD": ["mirror", "subdivide", "layers", "rainbow", "normie", "split", "fireworks"],
+        # Core and Split traded rows 2026-12-27 ("it has like a built in beat light").
+        "CRAZY": ["core", "checkers", "shift", "disco", "heartbeat", "radar", "ripple"],
     }
     AUTO_SCENES = SCENE_GROUPS["DARK"] + SCENE_GROUPS["STANDARD"] + SCENE_GROUPS["CRAZY"]
     # The Hold row (2026-10-12, replaced Location; sits below Crazy): made-to-hold scenes, in
