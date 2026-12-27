@@ -1209,7 +1209,9 @@
     .fog-set .pt-row { flex: 1; margin: 0; gap: 6px; }
     .fog-set .pt-row { gap: 4px; }
     .fog-set .pt-row button { flex: 1 1 0; min-width: 0; font-size: 10px; line-height: 1.15; }
-    #fog-set-trig { height: auto; }
+    #fog-set-trig, #fog-next-row { height: auto; }
+    #fog-next { font-variant-numeric: tabular-nums; }
+    #fog-next:disabled { opacity: 1; color: #fff; }
     #fog-tank {
       --heat: 120;                      /* hue: 120 green (weak) .. 0 red (full) */
       --k: 0;                           /* 0..1 strength: where the knob rides and how full the tank is */
@@ -2891,6 +2893,10 @@
             <span class="drift-label">auto fog<br>max every</span>
             <input type="range" class="drift-slider" data-fog="wait_min" min="0" max="1000" step="1">
             <span class="fog-val" data-fog-val="wait_min"></span>
+          </div>
+          <div class="brightness-row" id="fog-next-row">
+            <span class="drift-label">auto fog<br>next</span>
+            <div class="pt-row"><button type="button" id="fog-next" title="How long until auto fog may puff again. Tap to skip this wait, once"></button></div>
           </div>
           <div class="brightness-row" id="fog-set-trig">
             <span class="drift-label">auto fog<br>when</span>
@@ -8259,7 +8265,21 @@ var qrcode = function() {
       fogSlider(k).value = fogToPos(k, k === 'puff_s' ? fogPuffS(fogCfg[k]) : fogCfg[k]);
       document.querySelector(`[data-fog-val="${k}"]`).textContent = FOG_NUM[k][3](fogCfg[k]);
     }
+    const next = document.getElementById('fog-next'), s = fogCfg.ready_in_s;
+    next.disabled = !(s > 0);
+    next.classList.toggle('on', !(s > 0));
+    next.textContent = s > 0 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} · tap to skip`
+      : !fogCfg.auto ? 'Ready · Auto Fog is off'
+      : !(fogCfg.on_wake || fogCfg.on_scene) ? 'Ready · pick a When below' : 'Ready · waiting for a trigger';
   }
+  document.getElementById('fog-next').addEventListener('click', () => {
+    if (!fogCfg || !(fogCfg.ready_in_s > 0)) return;
+    fogCfg.ready_in_s = 0;
+    holdCmd('fog');
+    paintFog();
+    fetch('/fog', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ skip_wait: true }) }).catch(() => {});
+  });
   for (const k in FOG_NUM) {
     const el = fogSlider(k);
     // shown while dragging, sent on release ('input' alone is sent too: a tap on iOS may skip 'change')

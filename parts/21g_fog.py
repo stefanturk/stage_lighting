@@ -34,6 +34,7 @@ class FogMachine:
         self._started = now         # auto-fog waits one full wait after start-up
         self._last = None           # when fog last ended (button or auto)
         self._last_why = None
+        self._skipped = False       # the wait was waved off by hand; the next fog, any fog, brings it back
         self._auto_until = 0.0      # end of the auto puff now running
         self._hold = None           # [press id, started, alive until]
         self._ended = deque(maxlen=64)      # presses that are over: a late beat can't restart one
@@ -100,7 +101,7 @@ class FogMachine:
             h[2] = now + secs
             self._auto_until = 0.0
             out.fog(level, secs)
-            self._last, self._last_why = h[2], "button"
+            self._last, self._last_why, self._skipped = h[2], "button", False
             return {"fog": True, "left_s": round(left, 2)}
 
     def release(self, press, now=None):
@@ -128,8 +129,16 @@ class FogMachine:
 
     def ready_in(self, now):
         """Seconds until auto-fog may fire again (0 = now)."""
+        if self._skipped:
+            return 0.0
         since = self._started if self._last is None else max(self._last, self._started)
         return max(0.0, since + self._wait_s() - now)
+
+    def skip_wait(self):
+        """Admin's countdown was tapped: auto-fog may fire at its next trigger, this once."""
+        with self._lock:
+            self._skipped = True
+        return {"ready_in_s": 0}
 
     def _music(self):
         eng = self.engine
@@ -163,7 +172,7 @@ class FogMachine:
             secs = self.puff_len()
             out.fog(self.cfg["puff_level"], secs)
             self._auto_until = self._last = now + secs
-            self._last_why = why
+            self._last_why, self._skipped = why, False
         _diag_record("FOG", "auto puff (%s): %.1f s at %d" % (why, secs, self.cfg["puff_level"]))
         return why
 

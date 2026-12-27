@@ -164,6 +164,14 @@ def main():
                 pg.evaluate("""([k, p]) => { const e = document.querySelector(`[data-fog="${k}"]`);
                     e.dispatchEvent(new Event('pointerdown')); e.value = p;
                     e.dispatchEvent(new Event('input')); e.dispatchEvent(new Event('change')); }""", [key, pos])
+            nxt = lambda: pg.inner_text("#fog-next").lower()
+            pg.wait_for_function("document.getElementById('fog-next').textContent.includes('skip')")
+            check("the wait counts down", fog()["ready_in_s"] > 400 and nxt()[0].isdigit() and ":" in nxt(), nxt())
+            shot("wait")
+            pg.click("#fog-next")
+            pg.wait_for_timeout(900)
+            check("a tap skips it", fog()["ready_in_s"] == 0 and nxt().startswith("ready") and pg.is_disabled("#fog-next")
+                  and not fog()["firing"], nxt())
             slide("puff_s", 0)
             pg.wait_for_timeout(300)
             weak = pg.inner_text('[data-fog-val="puff_s"]')

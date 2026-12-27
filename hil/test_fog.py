@@ -123,6 +123,21 @@ for level, secs in ((48, 0.1), (63, 0.1), (64, 0.1), (48, 2.0)):
     m.set({"puff_level": level, "puff_s": secs})
     long.append(m.puff_len())
 check("a 0.1 s puff is lengthened only when too weak to show", long == [0.5, 0.5, 0.1, 2.0], long)
+m, t = machine()
+m._last = t
+m.engine._dim_exit_mono = t + 5
+check("still waiting", m.tick(t + 5) is None and m.ready_in(t + 5) > 500)
+m.skip_wait()
+check("skipping the wait makes no fog by itself", m.ready_in(t + 6) == 0 and m.tick(t + 6) is None)
+m.engine._dim_exit_mono = t + 7
+check("...but the next trigger puffs", m.tick(t + 7) == "wake")
+m.engine._dim_exit_mono = t + 60
+check("...once: the wait is back", m.tick(t + 60) is None and m.ready_in(t + 60) > 500)
+m.skip_wait()
+m.hold("skip", 48, t + 100)
+m.release("skip", t + 101)
+check("the hold button brings it back too", m.ready_in(t + 101) > 590)
+out.fog_stop()
 m, t = machine(auto=False)
 m._last = t - 3000
 check("off: never", m.tick(t) is None)
