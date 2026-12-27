@@ -244,10 +244,12 @@ class DmxOutput:
     # these are the middles. 80-139 are half-and-half colours: WHEEL_SPLITS.
     WHEEL_SLOTS = [(5, (255, 255, 255)), (15, (255, 0, 0)), (25, (255, 220, 0)), (35, (0, 0, 255)),
                    (45, (0, 255, 0)), (55, (255, 110, 0)), (65, (160, 0, 255)), (75, (0, 210, 255))]
-    # (ch3 value, its two colours), by eye. More should exist between and below these (about 6, one for
-    # each pair of neighbours on the wheel): add a line for each once seen at the rig. ch3 stays <= 139.
-    WHEEL_SPLITS = [(96, (255, 220, 0), (160, 0, 255)), (113, (0, 0, 255), (0, 255, 0)),
-                    (131, (255, 0, 0), (255, 220, 0))]
+    # (ch3 value, its two colours): the pairs of neighbours on the wheel, 10 steps a pair like the whole
+    # colours, these are the middles. By eye at the rig 2026-12-27; there are six, none with white,
+    # and every blue in them is the light one.
+    WHEEL_SPLITS = [(85, (160, 0, 255), (0, 210, 255)), (95, (160, 0, 255), (255, 110, 0)),
+                    (105, (255, 110, 0), (0, 255, 0)), (115, (0, 255, 0), (0, 210, 255)),
+                    (125, (0, 210, 255), (255, 220, 0)), (135, (255, 220, 0), (255, 0, 0))]
     # The pattern wheel (ch4), by eye the same evening: 8 steps a slot. 64-127 is the same with a shake
     # ("bad"), 128-255 flips through them all; neither is used. One pattern a scene: HeadMotion.PATTERNS.
     WHEEL_PATTERNS = {"plain": 4, "circle": 12, "spiderweb": 20, "trifecta": 28, "maze": 36, "dots": 44,

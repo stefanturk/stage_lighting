@@ -82,8 +82,8 @@ SCENES = sorted(set(HM.HEAD_MOVES) - {"off"})
 print("half-and-half beams")
 near = {n: OUT.wheel_split_for(*c) for n, c in (("red", RED), ("yellow", (255, 220, 0)), ("blue", BLUE),
         ("green", (0, 255, 0)), ("cyan", (0, 210, 255)), ("purple", PURPLE), ("white", (255, 255, 255)))}
-check("the closest real pair to the stage colour", near == {"red": 131, "yellow": 131, "blue": 113,
-      "green": 113, "cyan": 113, "purple": 96, "white": 113}, near)
+check("the closest real pair to the stage colour", near == {"red": 135, "yellow": 135, "blue": 85,
+      "green": 115, "cyan": 115, "purple": 85, "white": 115}, near)
 check("never in the wheel's own colour show", all(80 <= v <= 139 for v in SPLITS))
 r = Rig()
 seen, solid = {}, {}
@@ -94,12 +94,12 @@ for sc in SCENES:
     cols = {row[w][1] for row in a[140:] + b for w in r.wh}
     (seen if cols & set(SPLITS) else solid)[sc] = cols
 check("exactly the split scenes show one", set(seen) == HM.SPLIT_SCENES, sorted(set(seen) ^ HM.SPLIT_SCENES))
-check("one pair on both, kept to the scene's end", all(v == {131} for v in seen.values()), seen)
+check("one pair on both, kept to the scene's end", all(v == {135} for v in seen.values()), seen)
 check("about a third of the scenes", 0.28 <= len(seen) / float(len(SCENES)) <= 0.40, "%d of %d" % (len(seen), len(SCENES)))
 check("Everywhere, Disco and Checkers stay solid", not {"everywhereallatonce", "disco", "checkers"} & set(seen))
 r.play("ghosts", 0.1, RED)
 check("a colour that lands just after the scene's name still counts",
-      {row[w][1] for row in r.play("ghosts", 6, BLUE)[140:] for w in r.wh} == {113})
+      {row[w][1] for row in r.play("ghosts", 6, BLUE)[140:] for w in r.wh} == {85})
 two = r.play("disco", 6, paint=lambda s, t: RED if s == r.wh[0] else BLUE)[80:]
 check("Disco: the two can be different colours", {row[r.wh[0]][1] for row in two} == {15} and {row[r.wh[1]][1] for row in two} == {35})
 
