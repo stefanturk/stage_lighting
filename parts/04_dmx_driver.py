@@ -228,7 +228,8 @@ class DmxOutput:
     # No RGB: brightness is the dimmer, colour is the nearest wheel slot. It moves exactly like
     # the RGB+Laser swivels (it is one of the "heads": same pan/tilt/mirroring code), but has no
     # laser or ring. Set its menu to bLAnd=bLAc (dark with no DMX) and SH 0.
-    # pan_deg 540 / tilt_deg 270 are GUESSES (typical for this class): check by eye and fix here.
+    # pan 540 / tilt 270 degrees are the manual's. Its 11-channel mode (photo 2026-12-26) puts a fine
+    # channel after pan and after tilt, the rest in the same order: use it if slow sweeps look steppy.
     WHEEL_MAX = 4
     WHEEL_DEFAULTS = {"count": 0, "start": 340, "spacing": 10, "on": True}
     WHEEL_PROFILE = {"footprint": 9, "pan": 1, "tilt": 2, "colour": 3, "dimmer": 6, "speed": 7,
@@ -236,10 +237,16 @@ class DmxOutput:
                      "motor_speed": 0, "home_pan": 128, "home_tilt": 128,
                      "pan_deg": 540, "tilt_deg": 270, "pan_sign": 1, "tilt_sign": 1,
                      "aim_offset_deg": -45.0}
-    # Wheel slots: (ch3 value, (r, g, b) it shows). Only the open/white slot is known; the rest
-    # are found by eye at the rig (the owner + Claude, with the rig itself driving -- never a second
-    # DMX sender) and added here. The nearest slot to the scene's colour is the one sent.
-    WHEEL_SLOTS = [(0, (255, 255, 255))]
+    # Wheel slots: (ch3 value, (r, g, b) it shows), by eye at the rig 2026-12-26: 10 steps a slot,
+    # these are the middles. 80-139 are half-and-half colours (96 yellow/purple, 113 blue/green,
+    # 131 red/yellow), not used.
+    WHEEL_SLOTS = [(5, (255, 255, 255)), (15, (255, 0, 0)), (25, (255, 220, 0)), (35, (0, 0, 255)),
+                   (45, (0, 255, 0)), (55, (255, 110, 0)), (65, (160, 0, 255)), (75, (0, 210, 255))]
+    WHEEL_WHITE_SAT = 0.35          # paler than this is white
+    WHEEL_STICK_DEG = 6.0           # a drifting colour must be this much nearer to turn the wheel
+    # The wheel turns past every colour on the way, so the beam is dark while it does. The time is
+    # a GUESS: this much, plus this much a slot.
+    WHEEL_TURN_S = (0.10, 0.05)
     # The AMKI "15 Eyes" laser/LED party light (YSH-502), one of it, settings "dmx" -> "amki".
     # 11 channels, confirmed by eye 2026-10-17 (manual + poking, rig paused):
     #   1 mode (0 = DMX; higher = its own sound/auto shows)   2/3 red laser left/right
@@ -508,6 +515,7 @@ class DmxOutput:
         self._head_last = {}        # head start -> last non-black colour the scene painted
         self._head_lvl = {}         # head start -> 0..1 its RGBW level as last written
         self._head_dim = {}         # head start -> 0..1 the dimmer HeadMotion asked for
+        self._wheel_at, self._wheel_dark = {}, {}       # wheel swivel -> slot last sent; dark until
         self._head_cut = set()      # heads whose beam is cut to black (see BEAM_CUT)
         self._serial = None
         self._wire_free = 0.0       # monotonic time the last serial frame is off the wire
@@ -728,11 +736,40 @@ class DmxOutput:
     PAR_DMX_MIN = 3
 
     @classmethod
-    def wheel_colour_dmx(cls, r, g, b):
-        """ch3 for a Color-Wheel swivel showing (r, g, b): the nearest slot in WHEEL_SLOTS (never
-        the 140-255 auto-change range, which no slot may use)."""
-        best = min(cls.WHEEL_SLOTS, key=lambda sl: sum((a - c) ** 2 for a, c in zip(sl[1], (r, g, b))))
-        return max(0, min(139, int(best[0])))
+    def wheel_colour_dmx(cls, r, g, b, now=None):
+        """ch3 for a Color-Wheel swivel showing (r, g, b): the slot in WHEEL_SLOTS nearest in hue, so
+        a dim red is still red; pale colours are white. `now` = the slot it is on, kept unless
+        another is clearly nearer. Never the 140-255 auto-change range, which no slot may use."""
+        def hue_sat(c):
+            h, s, _ = colorsys.rgb_to_hsv(*(max(0, x) / 255.0 for x in c))
+            return h * 360.0, s
+        hue, sat = hue_sat((r, g, b))
+        pale = sat < cls.WHEEL_WHITE_SAT
+
+        def off(sl):
+            h, s = hue_sat(sl[1])
+            if (s < cls.WHEEL_WHITE_SAT) != pale:
+                return 1000.0
+            return 0.0 if pale else abs((h - hue + 180.0) % 360.0 - 180.0) - (
+                cls.WHEEL_STICK_DEG if sl[0] == now else 0.0)
+        return max(0, min(139, int(min(cls.WHEEL_SLOTS, key=off)[0])))
+
+    def _wheel_masked(self, frame, now):
+        """`frame` with each Color-Wheel swivel dark while its wheel turns to a new slot."""
+        out = None
+        for st in self.wheel_starts:
+            slot = frame[st - 1 + int(self.wheel["colour"]) - 1]
+            was = self._wheel_at.get(st, slot)
+            self._wheel_at[st] = slot
+            if slot != was:
+                a, per = self.WHEEL_TURN_S
+                self._wheel_dark[st] = max(self._wheel_dark.get(st, 0.0), now + a + per * abs(slot - was) / 10.0)
+            if now < self._wheel_dark.get(st, 0.0):
+                out = out or bytearray(frame)
+                out[st - 1 + int(self.wheel["dimmer"]) - 1] = 0
+            else:
+                self._wheel_dark.pop(st, None)
+        return bytes(out) if out else frame
 
     def _write_head_dimmer(self, start):
         """Under self._lock: the dimmer channel from the asked-for dimmer, cut near black."""
@@ -839,11 +876,13 @@ class DmxOutput:
         if start not in self._head_set:
             return "#000000", False
         h, base = self.profile(start), start - 1
-        if start in self._wheel_set:            # no RGB: the beam is the dimmer's grey
+        if start in self._wheel_set:            # no RGB: the slot's colour at the dimmer's level
             with self._lock:
                 v = self._gamma_lut.index(self.buf[base + int(h["dimmer"]) - 1]) \
                     if self.buf[base + int(h["dimmer"]) - 1] in self._gamma_lut else 0
-            return "#%02x%02x%02x" % (v, v, v), False
+                slot = self.buf[base + int(h["colour"]) - 1]
+            c = next((rgb for n, rgb in self.WHEEL_SLOTS if n == slot), (255, 255, 255))
+            return "#%02x%02x%02x" % tuple(x * v // 255 for x in c), False
         with self._lock:
             r, g, b, w = (self.buf[base + int(c) - 1] for c in h["rgbw"])
             dim = self.buf[base + int(h["dimmer"]) - 1] / 255.0
@@ -1051,7 +1090,8 @@ class DmxOutput:
             lvl = max(r, g, b) / 255.0
         with self._lock:
             off = int(self.wheel["colour"])
-            self.buf[start - 1 + off - 1] = self.wheel_colour_dmx(r, g, b) if max(r, g, b) else \
+            self.buf[start - 1 + off - 1] = self.wheel_colour_dmx(
+                r, g, b, self.buf[start - 1 + off - 1]) if max(r, g, b) else \
                 self.buf[start - 1 + off - 1]       # dark: keep the slot, no wheel swing
             self._head_lvl[start] = lvl
             self._write_head_dimmer(start)
@@ -1142,7 +1182,7 @@ class DmxOutput:
                    or self.multi or self.backend in ("serial", "artnet", "plug")
                    or (dirty and self.delay_s <= 0))
             fog = self.fog_now(now)
-            due = due or fog != self._fog_sent
+            due = due or fog != self._fog_sent or bool(self._wheel_dark)
             played = delayed
             target = delayed if due else None
             frame = None
@@ -1150,6 +1190,8 @@ class DmxOutput:
                 frame, moving = self._eased(target, min(0.2, now - last))
             last = now
             if frame is not None:
+                if self.wheel_starts:
+                    frame = self._wheel_masked(frame, now)
                 if self.fog_start:          # the last word on fog, see FOG_DEFAULTS
                     frame = bytearray(frame)
                     frame[self.fog_start - 1] = fog

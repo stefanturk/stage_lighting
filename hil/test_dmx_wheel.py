@@ -49,7 +49,7 @@ d.set_head(s, pan=10, tilt=200)
 check("set_head writes ch1/ch2", ch(d, s, 1) == 10 and ch(d, s, 2) == 200)
 d.set_head(s, ring=True, laser=1.0)
 check("no ring/laser on a wheel head (nothing else changed)",
-      all(ch(d, s, n) == 0 for n in (4, 5, 8, 9)) and ch(d, s, 3) == 0)
+      all(ch(d, s, n) == 0 for n in (4, 5, 8, 9)) and ch(d, s, 3) == 5)
 d.set_rgb(s, 255, 255, 255)
 full = ch(d, s, 6)
 d.set_rgb(s, 100, 0, 0)
@@ -61,6 +61,25 @@ check("colour channel stays in 0..139 (never the auto-change range)", ch(d, s, 3
 check("RESET still 0 after painting", ch(d, s, 9) == 0 and ch(d, s, 8) == 0)
 check("a wheel swivel's paint left the RGB swivels alone", ch(d, 260, 4) == 255
       and all(ch(d, 260, n) == 0 for n in (6, 7, 8, 9)))
+
+print("the real wheel")
+pick = D.wheel_colour_dmx
+check("the palette lands on its slots", [pick(*c) for c in (
+    (255, 0, 0), (255, 70, 0), (255, 130, 0), (255, 210, 0), (0, 255, 0), (0, 230, 255), (0, 60, 255),
+    (170, 0, 255), (255, 0, 220), (255, 255, 255))] == [15, 55, 55, 25, 45, 75, 35, 65, 65, 5],
+    [pick(*c) for c in ((255, 70, 0), (255, 130, 0), (255, 210, 0), (0, 60, 255), (255, 0, 220))])
+check("a dim red is still red, a pale blue is white", pick(40, 0, 0) == 15 and pick(200, 200, 255) == 5)
+edge = (128, 255, 0)
+check("a colour between two slots stays on the one it is on",
+      pick(170, 255, 0, 25) == 25 and pick(150, 255, 0, 45) == 45, (pick(*edge, 25), pick(*edge, 45)))
+d.set_rgb(s, 0, 0, 255)
+check("the map dot shows the colour", d.head_look(s)[0] == "#0000ff", d.head_look(s))
+f = lambda slot: bytes(d.buf[:s - 1 + 2]) + bytes([slot]) + bytes(d.buf[s + 2:])
+lit = lambda slot, t: d._wheel_masked(f(slot), t)[s - 1 + 5]
+d._wheel_at.clear(); d._wheel_dark.clear()
+seen = [lit(35, 0), lit(35, .1), lit(75, 1.0), lit(75, 1.2), lit(75, 1.35), lit(65, 2.0), lit(65, 2.2)]
+check("dark while the wheel turns, longer for a longer turn", [x > 0 for x in seen] ==
+      [True, True, False, False, True, False, True], seen)
 
 print("slots")
 old = D.WHEEL_SLOTS
