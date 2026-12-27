@@ -535,6 +535,27 @@ check("...and there is nothing left to undo", not e.undo_move_light())
 e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
 check("outside Remap it does nothing", not e.move_light(0, 2) and e.light_map == MAP6)
 
+print("\n=== New lights: the search is still running when Remap opens; wired lights need no search ===")
+_old_dmx = sl._DMX[0]
+sl._DMX[0] = sl.DmxOutput({"backend": "null", "enabled": True, "wheel": {"count": 2}})
+e = _eng(light_map=["b0", "s1", None, None, None, None], scan=[])
+e._mapping_scanning = True
+e.start_remap()
+check("both wired swivels are offered at once", e._remap_new_ips() == ["dmx:340", "dmx:350"], str(e._remap_new_ips()))
+e._mapping_ips = ["b0", "s1", "new1", "dmx:340", "dmx:350"]      # the search ends after Remap opened
+e._mapping_scanning = False
+check("a light found after opening is offered too", e._remap_new_ips() == ["new1", "dmx:340", "dmx:350"],
+      str(e._remap_new_ips()))
+e.place_remap()
+check("Place queues exactly those", e._mapping_ips == ["new1", "dmx:340", "dmx:350"], str(e._mapping_ips))
+e._remap_back_to_pick(keep_selection=True)
+check("going back to picking still offers them", e._remap_new_ips() == ["new1", "dmx:340", "dmx:350"],
+      str(e._remap_new_ips()))
+sl._DMX[0] = sl.DmxOutput({"backend": "null", "enabled": True, "wheel": {"count": 1}})
+check("a wired light removed in Devices is no longer offered", e._remap_new_ips() == ["new1", "dmx:340"],
+      str(e._remap_new_ips()))
+sl._DMX[0] = _old_dmx
+
 if FAILED:
     print("  FAIL — %d check(s): %s" % (len(FAILED), ", ".join(FAILED)))
     sys.exit(1)

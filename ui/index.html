@@ -9316,7 +9316,8 @@ var qrcode = function() {
       : (remap.scanning ? 'Searching…' : 'Tap the lights that are in the wrong place');
     document.getElementById('remap-mode-btn').textContent = moveMode ? 'Find lights' : 'Move a light';
     document.getElementById('remap-undo-btn').classList.toggle('hidden', !(moveMode && _remapMovesN > 0));
-    document.getElementById('remap-place-btn').classList.toggle('hidden', moveMode);
+    // New lights can be placed from either mode, so nobody has to find the Find lights button first.
+    document.getElementById('remap-place-btn').classList.toggle('hidden', moveMode && !remap.new_count);
     document.getElementById('remap-progress').textContent = remap.new_count > 0
       ? `+${remap.new_count} new light${remap.new_count === 1 ? '' : 's'} found — `
         + `${remap.new_count === 1 ? 'it gets' : 'they get'} placed too`

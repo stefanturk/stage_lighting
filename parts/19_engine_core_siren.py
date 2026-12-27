@@ -1780,6 +1780,15 @@ class _EngineCoreSirenMixin:
     def _remap_new_ips(self):
         """Discovered devices that are not on the current map — a bulb that was just added, or one
         that came back on a different DHCP address. They are auto-queued for placement whether or
-        not anything was pulled, which is the whole "I added a light, where does it go" case."""
+        not anything was pulled, which is the whole "I added a light, where does it go" case.
+
+        While picking, the search is usually still running, so its result is read live rather than
+        from the copy taken when Remap opened (2026-12-26: that copy was empty, and every new light
+        was lost). Wired lights need no search: whatever is on in Devices now is offered at once."""
         on_map = {ip for ip in self.light_map if ip}
-        return [ip for ip in self._remap_scan_ips if ip not in on_map]
+        found = list(self._remap_scan_ips)
+        if self._remap_phase == "pick":
+            found += self._mapping_ips
+        wired = dmx_output().addresses()
+        found = [ip for ip in found if not is_dmx(ip) or ip in wired] + wired
+        return [ip for ip in dict.fromkeys(found) if ip not in on_map]

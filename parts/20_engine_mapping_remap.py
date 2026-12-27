@@ -64,6 +64,7 @@ class _EngineMappingRemapMixin:
         # the placement grid — so the operator would reach the place phase and be told "No lights
         # found" over an empty stage, with the chase running underneath.
         self._mapping_error = None
+        self._remap_scan_ips = list(dict.fromkeys(self._remap_scan_ips + self._mapping_ips))
         self._mapping_ips = queue
         self._mapping_old_map = list(self.light_map)
         # The slots you did NOT pull. _mapping_assigned_positions is already the thing that makes
