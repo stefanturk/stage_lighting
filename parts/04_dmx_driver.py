@@ -241,10 +241,13 @@ class DmxOutput:
                      "pan_deg": 540, "tilt_deg": 270, "pan_sign": 1, "tilt_sign": 1,
                      "aim_offset_deg": -45.0}
     # Wheel slots: (ch3 value, (r, g, b) it shows), by eye at the rig 2026-12-26: 10 steps a slot,
-    # these are the middles. 80-139 are half-and-half colours (96 yellow/purple, 113 blue/green,
-    # 131 red/yellow), not used.
+    # these are the middles. 80-139 are half-and-half colours: WHEEL_SPLITS.
     WHEEL_SLOTS = [(5, (255, 255, 255)), (15, (255, 0, 0)), (25, (255, 220, 0)), (35, (0, 0, 255)),
                    (45, (0, 255, 0)), (55, (255, 110, 0)), (65, (160, 0, 255)), (75, (0, 210, 255))]
+    # (ch3 value, its two colours), by eye. More should exist between and below these (about 6, one for
+    # each pair of neighbours on the wheel): add a line for each once seen at the rig. ch3 stays <= 139.
+    WHEEL_SPLITS = [(96, (255, 220, 0), (160, 0, 255)), (113, (0, 0, 255), (0, 255, 0)),
+                    (131, (255, 0, 0), (255, 220, 0))]
     # The pattern wheel (ch4), by eye the same evening: 8 steps a slot. 64-127 is the same with a shake
     # ("bad"), 128-255 flips through them all; neither is used. One pattern a scene: HeadMotion.PATTERNS.
     WHEEL_PATTERNS = {"plain": 4, "circle": 12, "spiderweb": 20, "trifecta": 28, "maze": 36, "dots": 44,
@@ -539,6 +542,9 @@ class DmxOutput:
         self._head_dim = {}         # head start -> 0..1 the dimmer HeadMotion asked for
         self.wheel_whip = False     # see WHEEL_WHIP_S
         self.wheel_pattern = "plain"                    # WHEEL_PATTERNS, set by HeadMotion
+        self.wheel_split = None                         # a WHEEL_SPLITS value every wheel shows, or None
+        self.wheel_floor = 0.0                          # 0..1: scene paint never dims a wheel below this
+        self._wheel_hue = {}                            # start -> its last colour bright enough to trust
         self._pattern_at, self._pattern_dark = self.WHEEL_PATTERNS["plain"], 0.0    # last sent; dark until
         self._wheel_at, self._wheel_dark = {}, {}       # wheel swivel -> slot last sent; dark until
         self._whip_t0 = None
@@ -872,6 +878,20 @@ class DmxOutput:
                 cls.WHEEL_STICK_DEG if sl[0] == now else 0.0)
         return max(0, min(139, int(min(cls.WHEEL_SLOTS, key=off)[0])))
 
+    @classmethod
+    def wheel_split_for(cls, r, g, b):
+        """The WHEEL_SPLITS value closest to a stage colour: the one with a half nearest in hue, then the
+        one whose other half is nearer. White has no hue: blue/green."""
+        h, s, _ = colorsys.rgb_to_hsv(*(max(0, x) / 255.0 for x in (r, g, b)))
+        if s < cls.WHEEL_WHITE_SAT:
+            h = 0.5
+
+        def off(sp):
+            ds = sorted(abs((colorsys.rgb_to_hsv(*(x / 255.0 for x in c))[0] - h + 0.5) % 1.0 - 0.5)
+                        for c in sp[1:])
+            return round(ds[0], 2), ds[1]
+        return min(cls.WHEEL_SPLITS, key=off)[0]
+
     def _wheel_masked(self, frame, now):
         """`frame` with each Color-Wheel swivel dark while its wheel turns to a new slot; or, during
         the whip, with every wheel sent from end to end and lit. The scene's pattern goes in here too,
@@ -1164,7 +1184,7 @@ class DmxOutput:
             elif self.head_full == "full":
                 r, g, b, w = 255, 255, 255, 255
             elif self.head_full == "colour":
-                r, g, b = self._head_last.get(start, self.head_fallback) if max(r, g, b) == 0 \
+                r, g, b = (tint or self._head_last.get(start, self.head_fallback)) if max(r, g, b) == 0 \
                     else (r, g, b)
                 k = 255.0 / max(1, r, g, b)
                 r, g, b = (int(round(c * k)) for c in (r, g, b))
@@ -1233,15 +1253,24 @@ class DmxOutput:
             lvl, (r, g, b) = 1.0, (255, 255, 255)
         elif self.head_full == "colour":
             if max(r, g, b) == 0:
-                r, g, b = self._head_last.get(start, self.head_fallback)
+                r, g, b = tint or self._head_last.get(start, self.head_fallback)
             lvl = 1.0
         else:
             lvl = max(r, g, b) / 255.0
+            if self.white_only and lvl:
+                r = g = b = 255
+            elif max(r, g, b) >= 24:
+                self._wheel_hue[start] = (r, g, b)
+            elif self.wheel_floor:          # nearly black: its hue is noise, keep the last real one
+                r, g, b = self._wheel_hue.get(start, self.head_fallback)
+            lvl = max(lvl, self.wheel_floor)
         with self._lock:
             off = int(self.wheel["colour"])
-            self.buf[start - 1 + off - 1] = self.wheel_colour_dmx(
-                r, g, b, self.buf[start - 1 + off - 1]) if max(r, g, b) else \
-                self.buf[start - 1 + off - 1]       # dark: keep the slot, no wheel swing
+            if self.wheel_split and ov is None:
+                self.buf[start - 1 + off - 1] = self.wheel_split
+            elif max(r, g, b):              # (dark: keep the slot, no wheel swing)
+                self.buf[start - 1 + off - 1] = self.wheel_colour_dmx(
+                    r, g, b, self.buf[start - 1 + off - 1])
             self._head_lvl[start] = lvl
             self._write_head_dimmer(start)
             self._dirty = True

@@ -71,9 +71,9 @@ for k, scene in enumerate(("disco", "off", "ocean", "lightsabers", "mirror", "st
     hm._tick(dmx, 5000.0 + k, 0.025)
     pat[scene] = dmx.wheel_pattern
 check("the scene picks it, Off leaves it", pat == {"disco": "dots", "off": "dots", "ocean": "swirl",
-      "lightsabers": "plain", "mirror": "trifecta", "strobe": "trifecta", "siren": "trifecta"}, pat)
+      "lightsabers": "circle", "mirror": "trifecta", "strobe": "trifecta", "siren": "circle"}, pat)
 check("every pattern named exists, and most scenes have one", set(HM.PATTERNS.values()) <= set(dmx.WHEEL_PATTERNS)
-      and "plain" not in HM.PATTERNS.values() and len(HM.PATTERNS) == 26,
+      and "plain" not in HM.PATTERNS.values() and len(HM.PATTERNS) == 27,
       set(HM.PATTERNS) - set(HM.HEAD_MOVES))
 dmx._wheel_at.clear(); dmx._wheel_dark.clear()
 dmx._pattern_at, dmx._pattern_dark = 4, 0.0
@@ -132,7 +132,7 @@ for _ in range(int(2.0 / 0.025)):
     hm3._tick(dmx3, t, 0.025)
 check("wheel row off: parked and dark", bytes(dmx3.buf[WH - 1:WH + 8]) == w0 and dmx3.buf[WH - 1 + 5] == 0)
 
-print("a laser moment does not blank a wheel swivel")
+print("a laser scene")
 dmx4 = sl.dmx_configure({"backend": "null", "enabled": True, "heads": {"count": 1},
                          "wheel": {"count": 1}})
 WH = dmx4.wheel_starts[0]
@@ -143,8 +143,8 @@ lit = 0
 for _ in range(int(10.0 / 0.025)):
     t += 0.025
     hm4._tick(dmx4, t, 0.025)
-    lit += 1 if dmx4.buf[WH - 1 + 5] > 0 else 0
-check("Sparkle: the wheel swivel keeps its beam (lit in most ticks)", lit > 100, lit)
+    lit += 1 if _ > 40 and dmx4.buf[WH - 1 + 5] > 0 else 0      # (it fades out first)
+check("Sparkle, a laser scene: the wheel swivel sits it out", lit == 0, lit)
 check("wheel never counts as a laser", WH not in hm4.laser_starts)
 print("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED))
 sys.exit(1 if FAILED else 0)
