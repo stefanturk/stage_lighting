@@ -1389,6 +1389,28 @@ class _EngineStripsFieldMixin:
             out["late"] /= float(n)
         return out
 
+    def _wired_strip_tick(self, dt):
+        """The fog machine's two halves: painted by the scenes like any 2-segment strip, sent down the
+        DMX cable instead of over wifi. Same fade and Beat Light flash as a strip gets."""
+        out = dmx_output()
+        if out.fog_start is None:
+            return
+        ip = "dmx:%d" % out.fog_start
+        with self._strip_lock:
+            buf = list(self._strip_buf.get(ip) or ())
+            rest = list(self._strip_rest_buf.get(ip) or ())
+            if ip in self._disabled_row_ips:
+                return
+        if not buf:
+            return
+        cols = self._slew_toward(ip, [c or (0, 0, 0) for c in buf], dt)
+        st = self.strips
+        if st.pulse_blend != 1.0:
+            cols = [c if (i < len(rest) and rest[i]) else
+                    sw._pulse_flash(c[0], c[1], c[2], st.pulse_cap, st.pulse_blend, st.pulse_tint)
+                    for i, c in enumerate(cols)]
+        out.set_fog_lights(cols)
+
     def _strip_flush_loop(self):
         """Steady ~40 Hz streaming flush (razer streaming is hardware-proven at 40 FPS on the
         H618F): send each strip's latest buffered colors as ONE whole-strip razer frame. StripDriver.frame skips unchanged frames (with a KEEPALIVE_S idempotent refresh
@@ -1421,17 +1443,21 @@ class _EngineStripsFieldMixin:
                     # pacing counters are left alone too — with workers on, flush_hz/late come
                     # from _strip_worker_metrics instead, which is what's actually pacing.
                     self._strip_worker_cfg_push()
-                    self._strip_flush_stop.wait(0.05)
+                    now = time.monotonic()
+                    self._wired_strip_tick(now - prev_t)
+                    prev_t = now
+                    self._strip_flush_stop.wait(0.05 if dmx_output().fog_start is None else 0.025)
                     continue
                 _PACE["flush_ticks"] += 1
                 _loop_cpu("flush")
                 with self._strip_lock:
                     suppress = self._strip_mapping_suppress | self._disabled_row_ips | self._disabled_sku_ips
                     snap = {ip: list(self._strip_buf[ip]) for ip in self._strip_buf
-                            if ip not in suppress}
+                            if ip not in suppress and not is_dmx(ip)}
                 now = time.monotonic()
                 dt = now - prev_t
                 prev_t = now
+                self._wired_strip_tick(dt)
                 for ip, buf in snap.items():
                     colors = [c if c is not None else (0, 0, 0) for c in buf]
                     colors = self._slew_toward(ip, colors, dt)   # soft fade on abrupt scenes (0 = snap)
@@ -2493,6 +2519,8 @@ class _EngineStripsFieldMixin:
         used to reverse the COORDINATE list while _build_slots kept appending slots in physical
         segment order, so it was invisible to every scene that walks slot order. Reversing the
         segment NUMBERS keeps slot build order equal to spatial order for everyone."""
+        if is_dmx(self.light_map[idx]):     # the fog machine: its left half is always on the left
+            return list(range(1, n + 1))
         return list(range(1, n + 1)) if self._strip_run_dir(idx) > 0 else list(range(n, 0, -1))
 
     def _rows_for(self, slots):

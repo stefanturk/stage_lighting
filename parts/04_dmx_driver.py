@@ -95,7 +95,7 @@ def _light_shapes(engine):
             out[str(i)] = "star"
         elif d.is_hex(st):
             out[str(i)] = "hexagon"
-        elif not d.is_head(st):
+        elif not d.is_head(st) and not d.is_fog(st):
             out[str(i)] = "rounded"
     return out
 
@@ -319,11 +319,14 @@ class DmxOutput:
     SCORP_MAX = 4
     # The fog machine (2026-12-26), settings "dmx" -> "fog": 2000 W, two nozzles, 16 RGB LEDs, 13
     # channels, mapped by eye. 1 fog; 2-4 left R G B; 7-9 right R G B; 5 / 10 strobe and 12 its own
-    # auto show (never used, held 0); 6, 11, 13 did nothing visible (held 0). The LEDs are not
-    # driven yet. Fog is NOT in `buf`: it is a level with a deadline (fog()) laid over each frame
+    # auto show (never used, held 0); 6, 11, 13 did nothing visible (held 0). The LEDs are one Map
+    # light in two halves, fed as a 2-segment strip (SceneEngine._wired_strip_tick). Fog is NOT in `buf`: it is a level with a deadline (fog()) laid over each frame
     # as it goes out, so no stale buffer, settings change or crashed caller can keep it on.
     FOG_DEFAULTS = {"on": False, "start": 440}
     FOG_FOOTPRINT = 13
+    FOG_RGB = ((2, 3, 4), (7, 8, 9))    # left half, right half
+    FOG_LIT_S = 60.0                # its LEDs show the scene this long after the last fog...
+    FOG_LIT_FADE_S = 5.0            # ...the last of it fading out
     FOG_MIN = 48                    # the weakest level that makes fog (32 makes none)
     FOG_ASK_MAX_S = 10.0            # the longest one fog() call can run
     FOG_RUN_MAX_S = 31.0            # and the longest unbroken run, however often it is renewed
@@ -493,6 +496,10 @@ class DmxOutput:
         self.fog_start = (max(1, min(512 - self.FOG_FOOTPRINT + 1, int(fg["start"])))
                           if fg["on"] else None)
         self._fog_level, self._fog_until, self._fog_from, self._fog_sent = 0, 0.0, 0.0, 0
+        self._fog_rgb = [(0, 0, 0)] * len(self.FOG_RGB)     # what the scene wants on each half
+        self._fog_lit_until = 0.0
+        self._fog_leds, self._unplaced = {}, ()             # as last sent
+        self._fog_ident = ((0, 0, 0), 0.0)                  # Map's identify colour, and until when
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
@@ -589,7 +596,7 @@ class DmxOutput:
         """The light_map addresses of the configured fixtures, in Map order: the Fixed pars
         (dmx:10, 20, ...), the swivels (dmx:260, 280, ...), the Color-Wheel swivels (dmx:340, ...), the
         Background (dmx:420) when it's on, the 6-Color pars (dmx:200, ...), then the Scorpions
-        (dmx:380, ...). Layout 4, 2026-11-28."""
+        (dmx:380, ...), then the fog machine's lights (dmx:440). Layout 4, 2026-11-28."""
         if not self.enabled:
             return []
         return (["dmx:%d" % self.par_start(k) for k in range(self.live_pars())]
@@ -597,7 +604,8 @@ class DmxOutput:
                 + (["dmx:%d" % s for s in self.wheel_starts] if self.wheel_on else [])
                 + (["dmx:%d" % self.amki_start] if self.amki_start else [])
                 + ["dmx:%d" % s for s in self.hex_starts]
-                + ["dmx:%d" % s for s in self.scorp_starts])
+                + ["dmx:%d" % s for s in self.scorp_starts]
+                + (["dmx:%d" % self.fog_start] if self.fog_start else []))
 
     def extras_owned(self):
         """0-based universe slots the AMKI and the Hex Pars own (empty when they're off)."""
@@ -620,13 +628,17 @@ class DmxOutput:
             self._fog_level = max(self.FOG_MIN, min(255, int(level)))
             self._fog_until = min(now + max(0.0, min(self.FOG_ASK_MAX_S, float(secs))),
                                   self._fog_from + self.FOG_RUN_MAX_S)
+            self._fog_lit_until = self._fog_until + self.FOG_LIT_S
         self._ensure_thread()
         return True
 
     def fog_stop(self):
         """Fog off now. True when it was on, or its last frame may still say so."""
         with self._lock:
-            was = time.monotonic() < self._fog_until or self._fog_sent > 0
+            now = time.monotonic()
+            was = now < self._fog_until or self._fog_sent > 0
+            if now < self._fog_until:
+                self._fog_lit_until = now + self.FOG_LIT_S
             self._fog_until = 0.0
         return was
 
@@ -634,6 +646,66 @@ class DmxOutput:
         """The fog level that belongs on the wire at `now` (0 = off)."""
         with self._lock:
             return self._fog_level if self.fog_start and self.enabled and now < self._fog_until else 0
+
+    def is_fog(self, start):
+        return self.fog_start is not None and start == self.fog_start
+
+    def set_fog_lights(self, cols):
+        """The scene's colour for each half, [left, right]. Shown only around fog (_fog_lights)."""
+        cols = [tuple(max(0, min(255, int(v))) for v in c) for c in cols][:len(self.FOG_RGB)]
+        if cols != self._fog_rgb:
+            self._fog_rgb = cols
+            self._ensure_thread()
+
+    def _fog_lights(self, now):
+        """{0-based channel: value} for the machine's LEDs at `now`."""
+        ident, until = self._fog_ident
+        if now < until:
+            cols, lvl = [ident] * len(self.FOG_RGB), 1.0
+        else:
+            cols = self._fog_rgb
+            lvl = max(0.0, min(1.0, (self._fog_lit_until - now) / self.FOG_LIT_FADE_S))
+            if self.strobe_dark:
+                lvl = 0.0
+        return {self.fog_start - 1 + off - 1: self._gamma_lut[int(v * lvl)]
+                for offs, col in zip(self.FOG_RGB, cols) for off, v in zip(offs, col)}
+
+    def _unplaced_starts(self):
+        """Start channels of the configured lights that are not on the Map: they stay dark and still
+        ("every DMX light needs to be placed before it can be used", 2026-12-26). Empty while Map is
+        identifying lights, and when there is no engine to ask."""
+        eng = _engine_ref[0]
+        if eng is None or getattr(eng, "_mapping_active", False):
+            return ()
+        placed = set(eng.light_map)
+        return [dmx_start(a) for a in self.addresses() if a not in placed]
+
+    def _unplaced_masked(self, frame, starts):
+        """`frame` with each light in `starts` dark, and parked if it moves. Fog itself is not a light:
+        it works without a place on the Map."""
+        f = bytearray(frame)
+        for st in starts:
+            if st in self._head_set:
+                h = self.profile(st)
+                for off in range(self.head_fp(st)):
+                    f[st - 1 + off] = 0
+                for key, val in (("pan", self._head_home_pan(h)), ("tilt", h["home_tilt"]),
+                                 ("speed", h["motor_speed"])):
+                    if int(h.get(key, 0) or 0):
+                        f[st - 1 + int(h[key]) - 1] = max(0, min(255, int(val)))
+            else:
+                n = (self.AMKI_FOOTPRINT if st == self.amki_start else self.HEX_FOOTPRINT if self.is_hex(st)
+                     else self.SCORP_FOOTPRINT if self.is_scorp(st)
+                     else self.FOG_FOOTPRINT if self.is_fog(st) else self.footprint)
+                for off in range(min(n, 513 - st)):
+                    f[st - 1 + off] = 0
+                if self.is_scorp(st):
+                    f[st - 1 + self.SCORP_CH["tilt"] - 1] = self.SCORP_AIM_MID
+        return bytes(f)
+
+    @staticmethod
+    def _head_home_pan(h):
+        return h["home_pan"] + h["pan_sign"] * float(h.get("aim_offset_deg", 0.0) or 0.0) / h["pan_deg"] * 255
 
     def is_hex(self, start):
         return start in self._hex_set
@@ -730,8 +802,7 @@ class DmxOutput:
                 # RGB heads' dimmer is held full (their colour carries the level).
                 for key, val in (("dimmer", 0 if wheel else 255), ("speed", h["motor_speed"]),
                                  ("colour", self.wheel_colour_dmx(255, 255, 255)),
-                                 ("pan", h["home_pan"] + h["pan_sign"] * float(
-                                     h.get("aim_offset_deg", 0.0) or 0.0) / h["pan_deg"] * 255),
+                                 ("pan", self._head_home_pan(h)),
                                  ("tilt", h["home_tilt"]), ("ring", 0), ("laser", 0)):
                     off = int(h.get(key, 0))
                     if 1 <= off <= fp and not (key == "colour" and not wheel):
@@ -997,6 +1068,10 @@ class DmxOutput:
         if start in self._hex_set:
             self._set_hex(start, r, g, b)
             return
+        if self.is_fog(start):          # only Map's identify comes this way; scenes: set_fog_lights
+            self._fog_ident = ((r, g, b), time.monotonic() + 1.5)
+            self._ensure_thread()
+            return
         if start in self.scorp_starts:
             # A Scorpion has no LEDs to paint: its laser is HeadMotion's (_tick_scorp). Its Map
             # spot only places it (and takes a finger), so the pixel stops here -- the par
@@ -1212,7 +1287,10 @@ class DmxOutput:
                    or self.multi or self.backend in ("serial", "artnet", "plug")
                    or (dirty and self.delay_s <= 0))
             fog = self.fog_now(now)
+            leds = self._fog_lights(now) if self.fog_start else {}
+            unplaced = self._unplaced_starts()
             due = due or fog != self._fog_sent or bool(self._wheel_dark) \
+                or leds != self._fog_leds or unplaced != self._unplaced \
                 or self.wheel_whip or self._whip_t0 is not None or bool(self._over)
             played = delayed
             target = delayed if due else None
@@ -1223,6 +1301,14 @@ class DmxOutput:
             if frame is not None:
                 if self.wheel_starts:
                     frame = self._wheel_masked(frame, now)
+                if leds:
+                    frame = bytearray(frame)
+                    for i, v in leds.items():
+                        frame[i] = v
+                    frame = bytes(frame)
+                if unplaced:
+                    frame = self._unplaced_masked(frame, unplaced)
+                self._fog_leds, self._unplaced = leds, unplaced
                 if self._over:
                     frame = self._overridden(frame, now)
                 if self.fog_start:          # the last word on fog, see FOG_DEFAULTS
@@ -2063,6 +2149,8 @@ def _dmx_configure_locked(cfg):
         old.stop()
         with old._lock:
             new.buf[:] = old.buf        # keep the picture: the engine only re-sends on change
+            if new.fog_start == old.fog_start:
+                new._fog_rgb, new._fog_lit_until = old._fog_rgb, old._fog_lit_until
         # A fixture that was just taken out of the count would otherwise hold its last colour
         # forever (nothing writes to it any more): blank every channel no fixture owns now. A
         # removed head keeps its position, so it doesn't swing to pan 0 / tilt 0 as it goes dark.

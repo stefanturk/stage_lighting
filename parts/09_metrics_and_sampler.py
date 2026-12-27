@@ -695,6 +695,8 @@ def _light_nickname(ip):
             return "DMX Hex Par"
         if d.is_scorp(dmx_start(ip)):
             return "DMX Scorpion"
+        if d.is_fog(dmx_start(ip)):
+            return "DMX Fog lights"
         return "DMX Swivel" if d.is_head(dmx_start(ip)) else "DMX Fixed"
     else:
         sku = _last_scan_devices.get(ip) if ip else None

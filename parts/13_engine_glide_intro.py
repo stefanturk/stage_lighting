@@ -731,7 +731,7 @@ class _EngineGlideIntroMixin:
             # A bulb that turns out to be a strip may already have been sent a colorwc, which
             # knocks it out of streaming. Forget it in the bulb driver and redo the razer
             # activation so it streams again without a restart.
-            for ip in promoted:
+            for ip in {p for p in promoted if not is_dmx(p)}:
                 self.real.forget(ip)
                 self.strips.rearm(ip)
                 self._strip_worker_rearm(ip)
@@ -753,7 +753,7 @@ class _EngineGlideIntroMixin:
             # price exactly once, when the number in the box moves.
             for idx in strips:
                 ip = self.light_map[idx]
-                if ip is None or ip in promoted:
+                if ip is None or ip in promoted or is_dmx(ip):
                     continue
                 was = prev_counts.get(idx)
                 if was is None or was == counts[idx]:
@@ -793,7 +793,12 @@ class _EngineGlideIntroMixin:
             if ip is None:
                 continue
             if is_dmx(ip):
-                counts[idx] = 1     # a DMX fixture is one colour; never a strip, never cached
+                # A DMX fixture is one colour; never a strip, never cached. Except the fog machine:
+                # its two halves are a 2-segment strip to the scenes (_wired_strip_tick sends it).
+                counts[idx] = 1
+                if dmx_output().is_fog(dmx_start(ip)):
+                    counts[idx] = len(DmxOutput.FOG_RGB)
+                    strips.add(idx)
                 continue
             # This session's scan is the freshest truth; the id saved at mapping time survives a
             # scan the light slept through, which is exactly when this cache has to work.
@@ -995,7 +1000,7 @@ class _EngineGlideIntroMixin:
             # A DMX fixture is a moving head or a par, not a bulb (the mic picker and Map read
             # `kind` for their labels).
             kind = "strip" if n > 1 else "bulb"
-            if is_dmx(ip):
+            if is_dmx(ip) and n == 1:
                 st_ = dmx_start(ip)
                 kind = ("head" if dmx.is_head(st_) else "laser" if dmx.is_scorp(st_)
                         else "par")
@@ -1138,7 +1143,8 @@ class _EngineGlideIntroMixin:
                 if ip not in strip_n:
                     self._bus_detach(ip)
             for ip, cnt in strip_n.items():
-                self._bus_attach(ip, cnt)
+                if not is_dmx(ip):          # wired: _wired_strip_tick, never a wifi worker
+                    self._bus_attach(ip, cnt)
         # Restart insurance: a physically multi-segment device NOT driven per-segment right now
         # (e.g. a manual sku_segments override) must not be stranded in razer mode by an earlier
         # run — the server's razer state dies with the process, the strip's doesn't. razer_exit is

@@ -9069,7 +9069,7 @@ var qrcode = function() {
         // The wired lights on their own line (2026-10-18): Fixed, Swivel and Background
         // together ("put DMX background on the same kind of text line as the other two").
         // .mapping-progress is white-space: pre-line.
-        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0, mapping.found_wheel || 0) : '');
+        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0, mapping.found_wheel || 0, mapping.found_fog || 0) : '');
       document.getElementById('mapping-rescan-btn').classList.add('hidden');
       document.getElementById('mapping-scan-done-btn').classList.remove('hidden');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
@@ -9108,7 +9108,7 @@ var qrcode = function() {
       document.getElementById('mapping-progress').textContent =
         `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`
         + ((mapping.found_dmx || 0) > 0
-            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0, mapping.found_wheel || 0)})`
+            ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0, mapping.found_wheel || 0, mapping.found_fog || 0)})`
             : '')
         + (cellsNeeded > mapping.found_count ? ` (${cellsNeeded} cells incl. strip segments)` : '')
         + ((mapping.lan_off || 0) > 0
@@ -9306,7 +9306,7 @@ var qrcode = function() {
   }
   function wiredName(addr) {
     const a = parseInt(addr.split(':')[1], 10);
-    const kind = a >= 420 ? 'Background' : a >= 380 ? 'Scorpion' : a >= 260 ? 'Swivel' : a >= 200 ? '6-Color' : 'Fixed';
+    const kind = a >= 440 ? 'Fog lights' : a >= 420 ? 'Background' : a >= 380 ? 'Scorpion' : a >= 260 ? 'Swivel' : a >= 200 ? '6-Color' : 'Fixed';
     return `${kind} ${a}`;
   }
   function remapAddTap(i) {
@@ -9833,8 +9833,8 @@ var qrcode = function() {
   // Map's "found" line: the wired count, naming the moving heads apart from the pars.
   // amki: the Laser Background (the AMKI laser) is counted in `total` but named on its own,
   // never as a Fixed light (2026-10-18).
-  function dmxFoundText(total, heads, amki, hex, scorp, wheel) {
-    const pars = Math.max(0, total - heads - (amki || 0) - (hex || 0) - (scorp || 0) - (wheel || 0));
+  function dmxFoundText(total, heads, amki, hex, scorp, wheel, fog) {
+    const pars = Math.max(0, total - heads - (amki || 0) - (hex || 0) - (scorp || 0) - (wheel || 0) - (fog || 0));
     const parts = [];
     if (pars) parts.push(`${pars} Fixed 3-Color`);
     if (heads) parts.push(`${heads} Swivel RGB+Laser`);
@@ -9842,6 +9842,7 @@ var qrcode = function() {
     if (hex) parts.push(`${hex} Fixed 6-Color`);
     if (wheel) parts.push(`${wheel} Swivel Color-Wheel`);
     if (scorp) parts.push(`${scorp} Laser Scorpion`);
+    if (fog) parts.push('Fog lights');
     return parts.join(' + ');
   }
 

@@ -743,6 +743,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                                        else 0),
                         "found_hex": (len(dmx_output().hex_starts)
                                       if dmx_output().enabled else 0),
+                        "found_fog": 1 if dmx_output().enabled and dmx_output().fog_start else 0,
                         "found_scorp": (len(dmx_output().scorp_starts)
                                         if dmx_output().enabled else 0),
                         # Cells the found devices need (per-segment strips count each segment).
@@ -1422,6 +1423,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     mutate_settings(_merge_dmx_types)
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
+                        if "dmx_fog_on" in body:            # its lights are a strip only while it is on
+                            engine._resolve_seg_counts_live()
                 if "dmx_heads" in body:
                     # How many moving heads (Devices panel); they sit at 10, 30, 50, 70
                     def _merge_heads(data):
