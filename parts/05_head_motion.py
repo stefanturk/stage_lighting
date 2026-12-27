@@ -27,6 +27,9 @@ class HeadMotion:
       hop     Checkers: hold lit, fade dark, move dark, light up, hold. Heads opposite.
       hit     a kick on the beat: fast out, slow drift back (Fireworks).
       follow  Split: lean toward the wipe front.
+      station glide lit into a place with a flourish (`intro`, STATION_IN_S), stay still for `hold` beats (by
+              speed), go dark, and on to the next of its `spots`: `again` = move back in the dark and do the
+              flourish again, else move there in the dark. `stay`: the first place, all scene.
       pose    a fixed spot (Heartbeat: the head stays still, only its lasers play).
     Directions are degrees from home, since 2026-10-13: pan 0 = the audience, +90 = the
     audience's right (map right), +-180 = the band; tilt = lean away from straight up (90 =
@@ -101,17 +104,19 @@ class HeadMotion:
     # move has just ended a cycle (_colour_tick). The RGB swivels wear the same colour, so all of them match
     # ("all swivels are more often the same color", 2026-12-27), except in the scenes made of many colours, where
     # each keeps the colour painted at its own spot.
+    # Point and stay ("animate, stop, turn off, maybe reanimate on some scenes, and move in the dark on others, and
+    # turn on, repeat", 2026-12-27). Pan stays within about +-90 so the room's edges don't shrink the places.
+    STATION_IN_S = 3.0
     COLOUR_BEATS = 32.0
     MIXED_BEATS = 8.0
-    MIXED_SCENES = frozenset(("disco", "everywhereallatonce", "rainbow", "strobe"))
-    # Scenes for one kind of swivel only. Each needs the other kind there to carry the scene: with no
-    # RGB+Laser swivel (or its lasers off) the wheels stay on, and with no wheels the RGB ones do.
+    MIXED_SCENES = frozenset(("disco", "everywhereallatonce", "rainbow", "strobe", "normie"))     # (Normie: its pastels)
+    # The Color-Wheel swivels sit these out, as long as an RGB+Laser swivel with its lasers on is there to carry
+    # the scene. (Jellyfish was theirs alone for a day: both kinds since 2026-12-27.)
     WHEEL_OFF = frozenset(("ocean", "sparkle", "stars"))        # the lasers' scenes
-    WHEEL_ONLY = frozenset(("jellyfish",))
     # They have one bright beam and a dimmer, so a scene's dark moments blinked them off a lot ("stay on
     # for longer"): they rest at this share of their slider instead, except where the blink is the scene.
     WHEEL_FLOOR = 0.5
-    WHEEL_BLINK = frozenset(("off", "dim", "normie", "strobe", "heartbeat"))
+    WHEEL_BLINK = frozenset(("off", "dim", "strobe", "heartbeat"))
     # Leans below were raised 2026-12-27: "ALL swivels should probably go to their max or closer to their
     # max more often"; they were set before the Front and Back limits (_guard) kept beams off eyes.
     HEAD_MOVES = {
@@ -128,8 +133,9 @@ class HeadMotion:
         "sparkle": dict(block="drift", team="mirror", beats=8, pan=(100, 40), lean=(20, 8),
                         pace="calm"),
         # Chase: lit for the whole slow turn, ends included (2026-10-13).
-        "chase": dict(block="spin", kind="reset", team="mirror", sync=True, beats=12,
-                      pan=MAX_PAN_DEG, lean=(82, 82)),
+        # 2026-12-27: points and stays (block "station"), a big sweep into each new place.
+        "chase": dict(block="station", team="mirror", intro="sweep", again=True, hold=(32, 24, 16, 8),
+                      spots=((60, 72), (-60, 72), (0, 50), (85, 80))),
         # Fireworks: nearly straight up, tipped a little toward the middle of the audience, very
         # slow ("very slow movements instead of the boom movements", 2026-10-13).
         "fireworks": dict(block="drift", team="mirror", beats=12, pan=(0, 20), lean=(18, 8),
@@ -233,17 +239,21 @@ class HeadMotion:
                       side=20.0, side_swings=4.0),
         # Layers: low, just above the crowd's heads, fanning +/-50 either side, mirrored so the
         # beams cross mid-crowd; the lean holds still (steps=False).
-        "layers": dict(block="orbit", team="mirror", beats=16, az=0, pan=50, lean=82, nod=3,
-                       steps=False, pace="calm"),
+        # 2026-12-27: points and stays, a fan unfolding from upright into each new place.
+        "layers": dict(block="station", team="mirror", intro="fan", again=True, hold=(96, 64, 48, 32),
+                       spots=((35, 82), (-40, 82), (0, 78), (75, 72))),
         # Normie: dark and straight up, like Dim ("Normie can have the swivel lights just off",
         # 2026-10-18).
-        "normie": _HOME,
+        # 2026-12-27: lit, one place for the whole scene, reached by a swing that settles.
+        "normie": dict(block="station", team="mirror", intro="settle", stay=True, hold=(64, 64, 64, 64),
+                       spots=((40, 50),)),
         # Core (2026-10-18): a gentle mirrored sway over the band, like Shift but calmer.
         # 2026-10-18: a spiral -- 45 up, circles growing from 4 to 30 degrees over 4 turns, a
         # dark collapse, again; the sides turn opposite ways. 2026-11-06: it faces the audience
         # (az 0), not the band on the back wall (az 180).
-        "core": dict(block="spiral", team="mirror", beats=16, az=0, lean=55, r=(4.0, 30.0),
-                     turns=4, back=0.5, pace="calm"),       # its old row's pace
+        # 2026-12-27: points and stays. The spiral winds in to its first place; after that it moves in the dark.
+        "core": dict(block="station", team="mirror", intro="spiral", again=False, hold=(48, 32, 24, 16),
+                     spots=((0, 60), (45, 66), (-40, 60), (75, 50))),
         # Ghosts (2026-10-18; "Moire" until later that day): a slow Lissajous knot, low.
         "ghosts": dict(block="liss", team="mirror", beats=32, az=0, pan=40, lean=76, nod=12,
                       pace="calm"),
@@ -281,7 +291,7 @@ class HeadMotion:
     #   dark       nothing at all (Dim: "disco ball lights should be off, and spinning circle
     #              should be off", 2026-10-14)
     HEAD_ROLE = {"ocean": "laser_only", "sparkle": "laser_ring", "stars": "laser",
-                 "aurora": "ring_only", "dim": "dark", "normie": "dark",
+                 "aurora": "ring_only", "dim": "dark",
                  "rainbow": "ring", "disco": "ring", "siren": "ring",
                  "audience": "ring", "stage": "ring", "strobe": "ring"}
     # Location scenes: the heads join the zone at full brightness -- every LED flat out
@@ -569,6 +579,7 @@ class HeadMotion:
         # what colour the swivels are on, see _colour_tick
         self._colour = self._staged = self._colour_cyc = None
         self._colour_beat, self._colour_open = 0.0, -1e9
+        self._station0 = 0.0        # the phase a station scene began at
         self._low = None            # Hollywood's lean row now, easing to its speed's (`lows`)
         self._aim = 0.0             # aim_offset_deg this tick: the real audience vs scene pan 0 (see aim_of)
         self._aim_most = 0.0        # the furthest any head's aim is from pan 0
@@ -759,7 +770,7 @@ class HeadMotion:
             self._staged = staged
         picked = now < self._colour_open
         block = self.spec["block"]
-        if "beats" in self.spec:        # a swing is at its far end a quarter cycle in; the rest end on the whole one
+        if "beats" in self.spec or (block == "station" and not self.spec.get("stay")):      # a swing is at its far end a quarter cycle in; the rest end on the whole one
             cyc = math.floor(self.phase + (0.25 if block in ("orbit", "swing", "sway") else 0.0))
         else:
             cyc = math.floor(self.beats / 4.0)
@@ -802,19 +813,15 @@ class HeadMotion:
         return {s: cols[i % len(cols)] for i, s in enumerate(rgb)} if cols else {}
 
     def _sitting_out(self, dmx, name, team):
-        """The heads that stay dark in scene `name`: the kind it isn't for (WHEEL_OFF, WHEEL_ONLY), as long
-        as the other kind is on the Map to carry it; in Disco Ball, those not ticked for it."""
+        """The heads that stay dark in scene `name`: the Color-Wheel ones in WHEEL_OFF, as long as the lasers
+        are there to carry it; in Disco Ball, those not ticked for it."""
         if name == "discoball":
             return {s for s in team if s in self.disco_off}
-        if name not in self.WHEEL_OFF and name not in self.WHEEL_ONLY:
+        if name not in self.WHEEL_OFF or not dmx.lasers_on:
             return set()
         lm = getattr(self.engine, "light_map", None) or ()
         wheels = {s for s in team if dmx.is_wheel(s)}
-        rest = set(team) - wheels
-        out, stay = (wheels, rest) if name in self.WHEEL_OFF else (rest, wheels)
-        if not any("dmx:%d" % s in lm for s in stay) or (name in self.WHEEL_OFF and not dmx.lasers_on):
-            return set()
-        return out
+        return wheels if any("dmx:%d" % s in lm for s in set(team) - wheels) else set()
 
     def _checker_tint(self, k, colour):
         """Checkers: head `k` is white or the stage colour, its neighbours the other, trading on every hop.
@@ -857,6 +864,8 @@ class HeadMotion:
         self._entry = self.spec.get("block") == "spin" and self.spec.get("kind") == "reset"
         if "swing_s" in self.spec and self.spec.get("kind") == "pendulum":
             self.phase = math.floor(self.phase) + 0.25      # mid-swing, facing the audience, at full speed
+        if self.spec.get("block") == "station":
+            self.phase = self._station0 = float(math.floor(self.phase) + 1)
         self._rollout = None
         if woke and name not in self.NO_X:
             self._rollout = (name, now, dict(self.pos))
@@ -2164,6 +2173,47 @@ class HeadMotion:
         tilt = lean + (self._spin_lean(spec, key, lap + 1) - lean) * f
         return pan, tilt, 0.0, lap, u
 
+    def _station(self, spec, sign, d):
+        """(pan, tilt, beam) of point-and-stay. The inner pair turns a little less than the outer, so four
+        beams fan out instead of doubling up."""
+        spots, w = spec["spots"], 1.0 if d else 0.65
+        cyc = self.phase - self._station0
+        i = 0 if spec.get("stay") else max(0, int(math.floor(cyc)))
+        t = max(0.0, cyc - i) * self._cycle_s
+        first = i == 0 or spec.get("again")
+
+        def spot(j):
+            pan, lean = spots[j % len(spots)]
+            return pan * w, float(lean)
+
+        def enter(j, f):
+            """Place j's flourish, f = 0..1; it ends still, exactly on the place."""
+            pan, lean = spot(j)
+            e, left = self._ease(f), (1.0 - self._ease(f))
+            kind = spec["intro"]
+            if kind == "sweep":         # from the far side, up over the top and down into place
+                far = -85.0 if pan >= 0.0 else 85.0
+                return far + (pan - far) * e, lean - 35.0 * math.sin(math.pi * e)
+            if kind == "fan":           # from upright, unfolding down and out
+                return pan + (90.0 if pan <= 0.0 else -90.0) * left, lean - (lean - 8.0) * left
+            r = 28.0 * left
+            if kind == "spiral":        # circles winding in
+                r = 45.0 * left
+                a = 4.0 * math.pi * f
+                return pan + r * math.sin(a), lean + r * (math.cos(a) - 1.0) / 2.0
+            return pan - 2.2 * r * math.sin(3.0 * math.pi * f), lean - r     # settle: swings, smaller each time
+
+        if t < self.STATION_IN_S and first:
+            pan, tilt = enter(i, t / self.STATION_IN_S)
+            return pan * sign, tilt, 1.0
+        dark = t - (self._cycle_s - self._dark_s("spin"))
+        if dark < 0.0 or spec.get("stay"):
+            pan, tilt = spot(i)
+            return pan * sign, tilt, 1.0
+        a, b = spot(i), enter(i + 1, 0.0) if spec.get("again") else spot(i + 1)
+        f = self._ease((dark - self.DARK_FADE_S) / self.DARK_MOVE_S["spin"])
+        return (a[0] + (b[0] - a[0]) * f) * sign, a[1] + (b[1] - a[1]) * f, 0.0
+
     def _stroke(self, k, n, side, eng):
         """Everywhere: (pan, tilt, beam) of the arc through the zone being lit. The heads are
         1/n of a cycle apart so they don't all go dark at once."""
@@ -2358,6 +2408,8 @@ class HeadMotion:
                 if self._lap < nxt or first is None:
                     pan, tilt, beam = -self._spin_r(spec) * sign, self._spin_lean(spec, key, nxt), 0.0
             return pan, tilt, beam
+        if block == "station":
+            return self._station(spec, sign, d)
         if block == "stroke":
             return self._stroke(k, n, side, eng)
         if block == "hop":              # hold lit, fade dark, move dark, wait still, light up
@@ -2558,6 +2610,12 @@ class HeadMotion:
                 if self._rollout is not None:       # the X first, then the first lit lap
                     entry_s += sum(self.ROLLOUT_STAGES)
                 self.phase = math.floor(self.phase) + 1.0 - min(1.0, entry_s * rate)
+        if block == "station":
+            self._cycle_s = (self.STATION_IN_S + spec["hold"][max(0, min(3, eng.scene_speeds.get(name, 1)))] * beat_s / hold_mult
+                             + self._dark_s("spin"))
+            ro = self._rollout
+            if ro is None or now - ro[1] >= sum(self.ROLLOUT_STAGES[:3]):   # (the wake-up X goes first)
+                self.phase += dt / self._cycle_s
         if name in self.SPOT_SCENES and self._rollout is None:
             # Stage / Audience / Background (2026-10-18, "move to the desired direction very
             # quickly and in continuous motion to the motion it will be in after"): a short
@@ -2614,7 +2672,7 @@ class HeadMotion:
         # (the scene's dark moments ignored), Siren's alternating tints, a location scene's
         # full-brightness white or colour.
         dmx.white_only = name in self.WHITE_LED
-        dmx.head_hold = block == "spin"
+        dmx.head_hold = block in ("spin", "station")
         waking = self._rollout is not None and self._rollout[0] == name    # the X: full colour too
         # The X's colour when nothing has painted yet (right after a restart a head has no last
         # colour, and the X came out pure white): the engine's live colour instead.
@@ -2626,8 +2684,9 @@ class HeadMotion:
         dmx.head_full = "colour" if (held or waking) and self.HEAD_FULL.get(name) not in ("white", "full") \
             else self.HEAD_FULL.get(name)
         # The lasers' scenes: the fog machine's lights go dark too, even after a puff ("so that the lasers can be
-        # accentuated", 2026-12-27), while there is a laser swivel to carry the scene. Aurora too, for its rings.
-        fog_dark = (name == "aurora" or (name in self.WHEEL_OFF and dmx.lasers_on)) and any(
+        # accentuated", 2026-12-27), while there is a laser swivel to carry the scene. Aurora too, for its rings,
+        # and Jellyfish.
+        fog_dark = (name in ("aurora", "jellyfish") or (name in self.WHEEL_OFF and dmx.lasers_on)) and any(
             not dmx.is_wheel(s) and "dmx:%d" % s in lm for s in team)
         dmx.fog_lit = self._approach(dmx.fog_lit, not fog_dark, dt, 1.0, 1.0)
         wheels = [s for s in sorted(team) if dmx.is_wheel(s) and "dmx:%d" % s in lm and s not in out_of_it]
@@ -2642,7 +2701,7 @@ class HeadMotion:
             repaint = True
         else:
             repaint = False
-        dark_moves = (block in ("spin", "stroke", "hop", "spiral", "sweep")
+        dark_moves = (block in ("spin", "stroke", "hop", "spiral", "sweep", "station")
                       and spec.get("kind") != "pendulum" and not spec.get("lit"))
         # The real audience is aim_offset_deg from the scene's pan 0 (-45: the user saw +pan turn
         # counter-clockwise, 2026-10-14, confirmed with pose_try). Every pose is turned by it, in the

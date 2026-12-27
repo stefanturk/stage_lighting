@@ -118,12 +118,7 @@ for sc in sorted(HM.WHEEL_OFF):
 r.hm.held = ("stars", r.t)
 check("...off while its button is held too", lit(r.play("stars", 3)[60:], r.wh) == [0, 0])
 rows = r.play("jellyfish", 14)[80:]
-check("Jellyfish: only the new ones", lit(rows, r.rgb) == [0, 0] and min(lit(rows, r.wh)) > 0.5
-      and not any(row[s][2] or row[s][3] for row in rows for s in r.rgb), (lit(rows, r.rgb), lit(rows, r.wh)))
-r = Rig(dict(BOTH, wheel={"count": 0}))
-check("no new swivels: Jellyfish keeps the RGB ones", min(lit(r.play("jellyfish", 14)[80:], r.rgb)) > 0.5)
-r = Rig(placed=lambda q: q.rgb)
-check("...nor when they are not on the Map", min(lit(r.play("jellyfish", 14)[80:], r.rgb)) > 0.5)
+check("Jellyfish: both kinds", min(lit(rows, r.all)) > 0.5, lit(rows, r.all))
 r = Rig(dict(BOTH, heads={"count": 0}))
 check("no RGB swivels: Stars keeps the new ones", min(lit(r.play("stars", 6)[80:], r.wh)) > 0.5)
 r = Rig(dict(BOTH, lasers_on=False))
@@ -171,7 +166,7 @@ check("Heartbeat and Strobe still blink", all(max(lit(r.play(sc, 4, paint=lambda
 HIGH = {"ocean", "sparkle", "stars", "fireworks", "hollywood", "all", "dim", "normie"}   # up on purpose
 top = {}
 for sc in SCENES:
-    r.play(sc, 20)
+    r.play(sc, 40)       # some lean lower only on their later passes
     top[sc] = round(max(max(r.leans[s][200:]) for s in r.all))
 check("every other scene gets within 30 degrees of level", all(v >= 59 for k, v in top.items() if k not in HIGH),
       {k: v for k, v in top.items() if v < 59 and k not in HIGH})

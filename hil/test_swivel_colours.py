@@ -17,7 +17,7 @@ _tick = HM._tick
 HM._tick = lambda self, dmx, now, dt: (NOW.__setitem__(0, now), _tick(self, dmx, now, dt))[1]
 ENG._beat_index = lambda period: int(NOW[0] // period)
 ENG._beat_frac = lambda period: (NOW[0] % period) / period
-SKIP = HM.MIXED_SCENES | HM.WHEEL_OFF | HM.WHEEL_ONLY | HM.WHITE_LED | {
+SKIP = HM.MIXED_SCENES | HM.WHEEL_OFF | HM.WHITE_LED | {
     "off", "dim", "normie", "checkers", "discoball", "aurora", "siren"} | {k for k, v in HM.HEAD_FULL.items() if v == "full"}
 SAME = sorted(set(HM.HEAD_MOVES) - SKIP)
 hue = lambda x: tuple(int(255 * v) for v in colorsys.hsv_to_rgb(x % 1.0, 1, 1))
@@ -38,6 +38,7 @@ def drift(scene, secs, period=60.0):
     r, rows = Rig(), []
     r.play("all", 2)
     for i in range(int(secs / 0.1)):
+        ENG.scene_speeds[scene] = 3 if scene == "layers" else 1     # (it stays put half a minute at Normal)
         rows += r.play(scene, 0.1, hue(i * 0.1 / period))
     return r, rows
 
@@ -87,7 +88,7 @@ r = Rig(dict(BOTH, fog={"on": True}))
 r.out.set_fog_lights([RED, BLUE])
 r.out._fog_kick_from = 1e9              # as if it had just fogged
 glow = lambda: max(r.out._fog_lights(r.t).values())
-for sc in sorted(HM.WHEEL_OFF) + ["aurora"]:
+for sc in sorted(HM.WHEEL_OFF) + ["aurora", "jellyfish"]:
     r.play("mirror", 2)
     up = glow()
     r.play(sc, 2)
