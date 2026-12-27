@@ -76,11 +76,17 @@ class HeadMotion:
     }
     # The Color-Wheel swivels' own looks (2026-12-27).
     # Half-and-half beams (WHEEL_SPLITS): scenes that are two colours even with no drift, plus a few that
-    # suit it; about a third. Both show the same pair, the closest to the stage colour when the scene
-    # starts, and it never changes until the scene ends ("Once a color is split, thats already pretty
+    # suit it; about a third. Both show the same pair: the scene's first favourite below that suits the
+    # stage colour when the scene starts (wheel_split_for), and it never changes until the scene ends ("Once a color is split, thats already pretty
     # colorful so we dont want them changing all the time"). Very colourful scenes stay solid.
-    SPLIT_SCENES = frozenset(("split", "shift", "layers", "core", "heartbeat", "siren", "subdivide",
-                              "fireworks", "ghosts", "mirror"))
+    # The orders were searched for so all six pairs come up about equally often over the stage colours
+    # ("make all 6 somewhat equally likely"); hil/test_swivel_looks.py checks that.
+    SPLIT_SCENES = {
+        "split": (125, 135, 85, 95, 115, 105), "shift": (115, 85, 95, 135, 125, 105),
+        "layers": (125, 115, 95, 135, 85, 105), "core": (85, 135, 95, 105, 125, 115),
+        "heartbeat": (115, 95, 85, 105, 135, 125), "siren": (135, 95, 115, 85, 125, 105),
+        "subdivide": (105, 95, 85, 115, 135, 125), "fireworks": (85, 125, 105, 95, 115, 135),
+        "ghosts": (135, 115, 125, 95, 85, 105), "mirror": (105, 125, 85, 115, 135, 95)}
     SPLIT_PICK_S = 0.5          # the new scene's colour arrives a moment after its name
     # Scenes for one kind of swivel only. Each needs the other kind there to carry the scene: with no
     # RGB+Laser swivel (or its lasers off) the wheels stay on, and with no wheels the RGB ones do.
@@ -715,7 +721,7 @@ class HeadMotion:
         cur = getattr(self, "_split", None)
         if cur is None or now - self.glide_t0 < self.SPLIT_PICK_S:
             try:
-                cur = self._split = DmxOutput.wheel_split_for(*(int(c) for c in colour))
+                cur = self._split = DmxOutput.wheel_split_for(*(int(c) for c in colour), order=self.SPLIT_SCENES[name])
             except (TypeError, ValueError):
                 cur = self._split = cur or DmxOutput.WHEEL_SPLITS[0][0]
         return cur

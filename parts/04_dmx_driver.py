@@ -956,19 +956,18 @@ class DmxOutput:
                 cls.WHEEL_STICK_DEG if sl[0] == now else 0.0)
         return max(0, min(139, int(min(cls.WHEEL_SLOTS, key=off)[0])))
 
-    @classmethod
-    def wheel_split_for(cls, r, g, b):
-        """The WHEEL_SPLITS value closest to a stage colour: the one with a half nearest in hue, then the
-        one whose other half is nearer. White has no hue: blue/green."""
-        h, s, _ = colorsys.rgb_to_hsv(*(max(0, x) / 255.0 for x in (r, g, b)))
-        if s < cls.WHEEL_WHITE_SAT:
-            h = 0.5
+    WHEEL_SPLIT_NEAR = 30 / 360.0   # a half this much further round than the nearest one still suits a colour
 
-        def off(sp):
-            ds = sorted(abs((colorsys.rgb_to_hsv(*(x / 255.0 for x in c))[0] - h + 0.5) % 1.0 - 0.5)
-                        for c in sp[1:])
-            return round(ds[0], 2), ds[1]
-        return min(cls.WHEEL_SPLITS, key=off)[0]
+    @classmethod
+    def wheel_split_for(cls, r, g, b, order=()):
+        """The WHEEL_SPLITS value for a stage colour: the first in `order` (a scene's favourites, see
+        HeadMotion.SPLIT_SCENES) with a half close to it. White has no hue: any pair suits it."""
+        h, s, _ = colorsys.rgb_to_hsv(*(max(0, x) / 255.0 for x in (r, g, b)))
+        d = {v: 0.0 if s < cls.WHEEL_WHITE_SAT else
+             min(abs((colorsys.rgb_to_hsv(*(x / 255.0 for x in c))[0] - h + 0.5) % 1.0 - 0.5) for c in halves)
+             for v, *halves in cls.WHEEL_SPLITS}
+        near = min(d.values()) + cls.WHEEL_SPLIT_NEAR
+        return next(v for v in list(order) + sorted(d, key=d.get) if d.get(v, 1.0) <= near)
 
     def _wheel_masked(self, frame, now):
         """`frame` with each Color-Wheel swivel dark while its wheel turns to a new slot; or, during

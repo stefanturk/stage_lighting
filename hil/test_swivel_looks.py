@@ -80,10 +80,16 @@ lit = lambda rows, ss: [sum(r[s][0] > 0 for r in rows) / float(len(rows)) for s 
 SCENES = sorted(set(HM.HEAD_MOVES) - {"off"})
 
 print("half-and-half beams")
-near = {n: OUT.wheel_split_for(*c) for n, c in (("red", RED), ("yellow", (255, 220, 0)), ("blue", BLUE),
-        ("green", (0, 255, 0)), ("cyan", (0, 210, 255)), ("purple", PURPLE), ("white", (255, 255, 255)))}
-check("the closest real pair to the stage colour", near == {"red": 135, "yellow": 135, "blue": 85,
-      "green": 115, "cyan": 115, "purple": 85, "white": 115}, near)
+STAGE = {"red": RED, "orange": (255, 110, 0), "yellow": (255, 220, 0), "green": (0, 255, 0), "cyan": (0, 210, 255),
+         "blue": BLUE, "purple": PURPLE, "pink": (255, 0, 150), "white": (255, 255, 255)}
+pick = lambda sc, c: OUT.wheel_split_for(*c, order=HM.SPLIT_SCENES[sc])
+used = [pick(sc, c) for sc in HM.SPLIT_SCENES for c in STAGE.values()]
+share = {v: used.count(v) / float(len(used)) for v in SPLITS}
+check("all six pairs come up about equally often", len(share) == 6 and all(0.12 <= x <= 0.21 for x in share.values()), share)
+has = lambda v, *cs: any(c in SPLITS[v] for c in cs)
+check("a pair always suits the stage colour", all(has(pick(sc, STAGE["green"]), (0, 255, 0)) and has(pick(sc, STAGE["cyan"]), (0, 210, 255))
+      and has(pick(sc, PURPLE), PURPLE) and has(pick(sc, RED), RED, (255, 110, 0)) for sc in HM.SPLIT_SCENES))
+check("every scene lists each pair once", all(sorted(o) == sorted(SPLITS) for o in HM.SPLIT_SCENES.values()))
 check("never in the wheel's own colour show", all(80 <= v <= 139 for v in SPLITS))
 r = Rig()
 seen, solid = {}, {}
@@ -93,13 +99,13 @@ for sc in SCENES:
     r.play("off", 0.1)
     cols = {row[w][1] for row in a[140:] + b for w in r.wh}
     (seen if cols & set(SPLITS) else solid)[sc] = cols
-check("exactly the split scenes show one", set(seen) == HM.SPLIT_SCENES, sorted(set(seen) ^ HM.SPLIT_SCENES))
-check("one pair on both, kept to the scene's end", all(v == {135} for v in seen.values()), seen)
+check("exactly the split scenes show one", set(seen) == set(HM.SPLIT_SCENES), sorted(set(seen) ^ set(HM.SPLIT_SCENES)))
+check("one pair on both, kept to the scene's end", all(v == {pick(sc, RED)} for sc, v in seen.items()), seen)
 check("about a third of the scenes", 0.28 <= len(seen) / float(len(SCENES)) <= 0.40, "%d of %d" % (len(seen), len(SCENES)))
 check("Everywhere, Disco and Checkers stay solid", not {"everywhereallatonce", "disco", "checkers"} & set(seen))
 r.play("ghosts", 0.1, RED)
 check("a colour that lands just after the scene's name still counts",
-      {row[w][1] for row in r.play("ghosts", 6, BLUE)[140:] for w in r.wh} == {85})
+      {row[w][1] for row in r.play("ghosts", 6, BLUE)[140:] for w in r.wh} == {pick("ghosts", BLUE)} != {pick("ghosts", RED)})
 two = r.play("disco", 6, paint=lambda s, t: RED if s == r.wh[0] else BLUE)[80:]
 check("Disco: the two can be different colours", {row[r.wh[0]][1] for row in two} == {15} and {row[r.wh[1]][1] for row in two} == {35})
 
