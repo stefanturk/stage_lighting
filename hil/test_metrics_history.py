@@ -194,11 +194,12 @@ def part_server_and_chart():
 
         try:
             from playwright.sync_api import sync_playwright
+            from _hermetic import launch_browser
         except ImportError:
-            check("playwright is installed", False, "pip install playwright && playwright install webkit")
+            check("playwright is installed", False, "pip install playwright && playwright install chromium")
             return
         with sync_playwright() as p:
-            b = p.webkit.launch()
+            b = launch_browser(p)
             pg = b.new_page(viewport={"width": 1024, "height": 768})
             pg.goto("http://127.0.0.1:%d/" % PORT)
             pg.wait_for_timeout(600)

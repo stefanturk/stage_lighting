@@ -140,9 +140,9 @@ def test_one_dmx_output():
         ts = [threading.Thread(target=sl.dmx_configure, args=({"backend": "null"},)) for _ in range(4)]
         [t.start() for t in ts]
         [t.join() for t in ts]
-        alive = [d for d in made if not d._stop.is_set()]
-        check("4 reconfigures at once leave exactly one sender running", len(alive) == 1 and alive[0] is sl._DMX[0],
-              "%d running" % len(alive))
+        alive = [d for d in made if d._thread is not None]     # (each reads its settings from a scratch one)
+        check("4 reconfigures at once keep the one sender", sl._DMX[0] is got[0] and not got[0]._stop.is_set()
+              and not alive, "%d others running" % len(alive))
     finally:
         for d in made:
             d.stop()

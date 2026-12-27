@@ -542,11 +542,12 @@ def part_layout():
     print("the panel at iPad size")
     try:
         from playwright.sync_api import sync_playwright
+        from _hermetic import launch_browser
     except ImportError:
-        check("playwright is installed", False, "pip install playwright && playwright install webkit")
+        check("playwright is installed", False, "pip install playwright && playwright install chromium")
         return
     with sync_playwright() as p:
-        b = p.webkit.launch()
+        b = launch_browser(p)
         for w, hgt in ((1024, 768), (768, 1024)):
             tag = "%dx%d" % (w, hgt)
             pg = b.new_page(viewport={"width": w, "height": hgt})

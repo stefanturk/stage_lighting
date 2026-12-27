@@ -147,4 +147,5 @@ for _ in range(int(10.0 / 0.025)):
 check("Sparkle, a laser scene: the wheel swivel sits it out", lit == 0, lit)
 check("wheel never counts as a laser", WH not in hm4.laser_starts)
 print("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED))
-sys.exit(1 if FAILED else 0)
+sys.stdout.flush()
+os._exit(1 if FAILED else 0)      # sys.exit crashed now and then: a thread still starting as Python shut down

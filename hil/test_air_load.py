@@ -308,12 +308,13 @@ def part_ui(n_real):
     """The TEST STRIPS block in WebKit at both iPad orientations, while the mixed test runs."""
     try:
         from playwright.sync_api import sync_playwright
+        from _hermetic import launch_browser
     except ImportError:
-        check("playwright is installed", False, "pip install playwright && playwright install webkit")
+        check("playwright is installed", False, "pip install playwright && playwright install chromium")
         return
     small, big = n_real + MIXED_SIZES.index(4), n_real + MIXED_SIZES.index(52)
     with sync_playwright() as p:
-        b = p.webkit.launch()
+        b = launch_browser(p)
         for w, hgt in ((1024, 768), (768, 1024)):
             tag = "%dx%d" % (w, hgt)
             pg = b.new_page(viewport={"width": w, "height": hgt}, has_touch=True)

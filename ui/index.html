@@ -409,15 +409,19 @@
                    filter: drop-shadow(0 0 8px #3f3) drop-shadow(0 0 4px #3f3); }
     /* A moving head's aim, seen from above: the beam stretches from the dot's middle toward
        where it leans (pan = which way, tilt = how far). Straight up = a short stub. */
-    .head-beam { position: absolute; left: 50%; top: 50%; width: 22%; min-width: 8px; height: 0; z-index: 1;
+    .head-beam { position: absolute; left: 50%; top: 50%; width: 22%; min-width: 8px; max-width: 22px; height: 0; z-index: 1;
                  border: 1px solid rgba(0,0,0,0.7);
                  pointer-events: none; transition: transform 0.12s linear, height 0.12s linear;
                  transform-origin: 50% 0; border-radius: 50%;
                  --beam: #fff;
-                 background: var(--beam);
-                 box-shadow: 0 0 6px 1px var(--beam); }
+                 background: var(--beam); }
+    /* Its glow is a gradient that fades to nothing before its edge, never a box-shadow: on this turning
+       oval the shadow showed as a grey box in the real browser (2026-12-27). */
+    .head-beam::before { content: ''; position: absolute; inset: -9px; z-index: -1; opacity: 0.6;
+                         background: radial-gradient(closest-side, var(--beam) 55%, transparent); }
     /* switched off (or painted black): a dark stub with a faint rim so it still shows the aim */
-    .head-beam.dark { box-shadow: 0 0 0 1px rgba(255,255,255,0.16); }
+    .head-beam.dark { border-color: rgba(255,255,255,0.16); }
+    .head-beam.dark::before { display: none; }
     /* A swivel's glow is a round soft light behind the dot (not the dot's own box-shadow, which
        follows the oval and showed as a box), and it is only there while the swivel is lit. */
     .light.head-dot::before { content: ''; display: none; position: absolute; left: 50%; top: 50%;
@@ -1702,8 +1706,9 @@
     }
     .device-item:last-child { border-bottom: none; }
     .device-dim { display: flex; align-items: center; gap: 6px; min-height: 32px; flex-shrink: 0; font-size: 12px; color: #ccc; cursor: pointer; }
-    .device-partial input[type=checkbox] { accent-color: #4a9; }
-    .device-partial { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 0 8px 24px; border-bottom: 1px solid #222; font-size: 12px; color: #aaa; }
+    .device-partial { flex-shrink: 0; min-height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid #333; background: #161616;
+                      color: #999; font-size: 12px; font-weight: 600; cursor: pointer; touch-action: manipulation; }
+    .device-partial.on { background: #1d3a30; border-color: #4a9; color: #fff; }
     .device-item input[type=checkbox] { flex-shrink: 0; accent-color: #4a9; }
     .device-check {
       display: flex;
@@ -9766,7 +9771,7 @@ var qrcode = function() {
       const savedNames = setResp.sku_names || {};
       const learnedSeg = setResp.sku_segments || {};
       const seedSeg = setResp.seed_segments || {};
-      const dimOff = setResp.sku_dim_off || [], partial = setResp.sku_partial || {};
+      const dimOff = setResp.sku_dim_off || [], partial = setResp.sku_partial || [], partialSkus = setResp.partial_skus || [];
       // Server-published so the box's ceiling can't drift from the clamp the server applies.
       const SEG_MAX_UI = setResp.seg_max || 120;
       // Real SSIDs when the router could read them, else the plain words. "Local" is the rig's
@@ -9824,17 +9829,15 @@ var qrcode = function() {
           <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
           ${seg > 1 ? `<label class="device-dim" title="On in the Dim scene and when Auto Dim dims the stage. Untick it and these go fully dark then, and come back with the band">
             <input type="checkbox" data-dim="${sku}" ${dimOff.includes(sku) ? '' : 'checked'}
-                   onchange="postSettings({ sku_dim: { [this.dataset.dim]: this.checked } })">Dim</label>` : ''}
+                   onchange="postSettings({ sku_dim: { [this.dataset.dim]: this.checked } })">Lit when Dim</label>` : ''}
+          ${partialSkus.includes(sku) ? `<button type="button" class="device-partial${partial.includes(sku) ? ' on' : ''}" data-partial="${sku}"
+            aria-pressed="${partial.includes(sku)}" title="For filming: the top of this strip stays dark in every scene"
+            onclick="togglePartial(this)">Partial</button>` : ''}
           <span class="device-seg" title="How many segments this type of light is driven as. Applies the moment you change it — watch the strip and keep the number that lights it end to end. 1 = a plain flood (one colour for the whole device).">
             <input type="number" class="device-seg-input" data-sku="${sku}" min="1" max="${SEG_MAX_UI}"
                    value="${seg}" onchange="applySegCount(this)">segs</span>
           <span class="device-net ${netCls}" title="${escAttr(netTitle)}">${escAttr(netText)}</span>
-        </div>` + (!PARTIAL_SKUS.includes(sku) ? '' : `<div class="device-partial" data-sku="${sku}">
-          <label class="device-dim" title="For filming: these pieces stay dark in every scene">
-            <input type="checkbox" data-p="on" ${(partial[sku] || {}).on ? 'checked' : ''} onchange="applyPartial('${sku}')">Partial</label>
-          dark from piece <input type="number" class="device-seg-input" data-p="from" min="1" max="${seg}" value="${(partial[sku] || {}).from || ''}" onchange="applyPartial('${sku}')">
-          to <input type="number" class="device-seg-input" data-p="to" min="1" max="${seg}" value="${(partial[sku] || {}).to || ''}" onchange="applyPartial('${sku}')">
-          of ${seg}</div>`);
+        </div>`;
       }).join('');
     } catch (e) {
       list.innerHTML = '<div class="device-filter-empty">Failed to load devices.</div>';
@@ -10230,12 +10233,10 @@ var qrcode = function() {
 
   const postSettings = body => fetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                                     body: JSON.stringify(body) }).catch(() => {});
-  // Overhead Strip only (2026-12-27): some of its pieces stay dark in every scene, for filming.
-  const PARTIAL_SKUS = ['H618F'];
-  function applyPartial(sku) {
-    const get = k => document.querySelector(`.device-partial[data-sku="${sku}"] [data-p="${k}"]`);
-    postSettings({ sku_partial: { [sku]: { on: get('on').checked, from: parseInt(get('from').value, 10) || null,
-                                           to: parseInt(get('to').value, 10) || null } } });
+  function togglePartial(b) {
+    const on = b.classList.toggle('on');
+    b.setAttribute('aria-pressed', on);
+    postSettings({ sku_partial: { [b.dataset.partial]: on } });
   }
   async function applySegCount(input) {
     const max = parseInt(input.max, 10) || 120;

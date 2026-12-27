@@ -136,13 +136,14 @@ def run(pg):
 def main():
     try:
         from playwright.sync_api import sync_playwright
+        from _hermetic import launch_browser
     except ImportError:
-        check("playwright is installed", False, "pip install playwright && playwright install webkit")
+        check("playwright is installed", False, "pip install playwright && playwright install chromium")
         sys.exit(1)
     proc = _start_server()
     try:
         with sync_playwright() as p:
-            b = p.webkit.launch()
+            b = launch_browser(p)
             pg = b.new_page(viewport={"width": 1024, "height": 768})
             run(pg)
             b.close()

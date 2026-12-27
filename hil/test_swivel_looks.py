@@ -37,6 +37,7 @@ SPLITS = {v: c for v, *c in OUT.WHEEL_SPLITS}
 
 class Rig:
     def __init__(self, cfg=BOTH, placed=None):
+        sl._DMX[0] = None               # its own sender: each rig's clock starts over
         self.out = o = sl.dmx_configure(cfg)
         self.rgb, self.wh = list(o.rgb_head_starts), list(o.wheel_starts)
         self.all = self.rgb + self.wh

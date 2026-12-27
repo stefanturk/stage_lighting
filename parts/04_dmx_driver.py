@@ -576,6 +576,7 @@ class DmxOutput:
             ease -= set(range(self.fog_start - 1, self.fog_start - 1 + self.FOG_FOOTPRINT))
         self._ease =sorted(i for i in ease if 0 <= i < 512)
         self._lock = threading.Lock()
+        self._swap = threading.RLock()      # held while a frame is built, and by reconfigure()
         self._dirty = False
         self._sent_t = 0.0
         self._client = None
@@ -820,6 +821,81 @@ class DmxOutput:
 
     def head_is_on(self, start):
         return self.wheel_on if start in self._wheel_set else self.heads_on
+
+    # What the settings decide about the LIGHTS: reconfigure() takes these over and leaves everything else
+    # (the picture, what each swivel was showing, the wheels' places) alone. WIRE_ATTRS decide where frames
+    # go: those need a new sender. hil/test_dmx_devices_ticks.py fails if a setting is in neither list.
+    FIXTURE_ATTRS = (
+        "count", "footprint", "spacing", "start", "rgb", "fixed", "smooth_s", "gamma", "_gamma_lut", "delay_s",
+        "enabled", "pars_on", "head", "heads_on", "lasers_on", "head_footprint", "head_spacing", "head_starts",
+        "rgb_head_starts", "wheel_on", "wheel_count", "wheel", "wheel_starts", "_wheel_set", "_head_set",
+        "head_fixed", "amki_count", "amki_start", "amki_lasers_on", "amki_leds_on", "amki_uv_on", "hex_on",
+        "hex_count", "hex_starts", "_hex_set", "hex_uv_on", "scorp_on", "scorp_count", "scorp_starts",
+        "scorp_lasers_on", "scorp_glide_on", "scorp_linear_on", "fog_start", "_ease",
+        "_off")
+    WIRE_ATTRS = ("_backend_cfg", "multi", "port", "plugs", "broadcast", "artnet_universe", "plug_port",
+                  "plug_baud", "plug_usb_id", "plug_name", "plug_poll_s", "plug_lost_s", "plug_poll_to",
+                  "universe", "gap_s", "break_mode")
+
+    def same_wire(self, other):
+        return all(getattr(self, k) == getattr(other, k) for k in self.WIRE_ATTRS)
+
+    def reconfigure(self, new):
+        """Take over `new`'s lights while running. It used to be a new sender for every tick in Devices: the
+        cable was closed in the middle of a frame and reopened, and what each swivel was showing was
+        forgotten, so the Color-Wheel swivels flashed white (2026-12-27). Now lights whose settings did
+        not change see no difference on the wire."""
+        self.fog_stop()                 # any DMX change ends fog
+        with self._swap:
+            heads, head_set, prof = self.head_starts, self._head_set, {s: self.profile(s) for s in self.head_starts}
+            on = {s for s in heads if self.head_is_on(s)}
+            eased = self._ease
+            self.__dict__.update({k: new.__dict__[k] for k in self.FIXTURE_ATTRS})
+            for i in set(self._ease) - set(eased):      # starts easing from what is on the wire now
+                self._out[i] = float(self.last_frame[i])
+            self.settle(heads, head_set, prof.get, on)
+        self._ensure_thread()
+
+    def settle(self, was_starts, was_set, was_profile, was_on=None):
+        """After a settings change: blank what no light owns any more, park the swivels that are new or were
+        just switched off (`was_on`: those lit before; None = not known, park every one that is off)."""
+        # A fixture that was just taken out of the count would otherwise hold its last colour
+        # forever (nothing writes to it any more): blank every channel no fixture owns now. A
+        # removed head keeps its position, so it doesn't swing to pan 0 / tilt 0 as it goes dark.
+        owned = {self.par_start(k) - 1 + j
+                 for k in range(self.live_pars()) for j in range(self.footprint)}
+        owned |= {s - 1 + j for s in self.head_starts for j in range(self.head_fp(s))}
+        owned |= self.extras_owned()
+        for s in was_starts:
+            if s not in self._head_set:
+                owned |= {s - 1 + int(was_profile(s)[k]) - 1 for k in ("pan", "tilt")}
+        with self._lock:
+            for i in range(512):
+                if i not in owned:
+                    self.buf[i] = 0
+            self._dirty = True
+        # a head that was just added starts at home, not 0,0
+        self.prime_heads(only=[s for s in self.head_starts if s not in was_set])
+        off = [s for s in self.head_starts if not self.head_is_on(s) and (was_on is None or s in was_on)]
+        if off:                         # switched off: home, beam dark
+            self.prime_heads(only=off)
+            with self._lock:
+                for s in off:
+                    if s not in self._wheel_set:
+                        for ch in self.head["rgbw"]:
+                            self.buf[s - 1 + int(ch) - 1] = 0
+        with self._lock:                # lasers switched off: out at once, not on the next tick
+            if not self.lasers_on:
+                for s in self.rgb_head_starts:
+                    self.buf[s - 1 + int(self.head["laser"]) - 1] = 0
+            if self.amki_start:
+                chans = (("red_l", "red_r", "green", "blue") if not self.amki_lasers_on else ()) \
+                    + (("uv",) if not self.amki_uv_on else ())
+                for ch in [self.AMKI_CH[k] for k in chans] + list(self.AMKI_CH["rgb"] if not self.amki_leds_on else ()):
+                    self.buf[self.amki_start - 1 + ch - 1] = 0
+            if not self.scorp_lasers_on:
+                for st in self.scorp_starts:
+                    self.buf[st - 1 + self.SCORP_CH["colour"] - 1] = 0
 
     def prime_heads(self, only=None):
         """Write every head's constant channels and park it at home (straight up), so a head
@@ -1344,53 +1420,55 @@ class DmxOutput:
         while not self._stop.is_set():
             _loop_cpu("dmx")
             now = time.monotonic()
-            with self._lock:
-                snap = bytes(self.buf) if self.enabled else self._off
-                dirty, self._dirty = self._dirty, False
-            if self.strobe_dark and self.enabled:
-                snap = self._strobe_masked(snap)
-            # Delay line (see delay_s): the frame from delay_s ago, or what was already playing
-            # until the line has caught up.
-            hist.append((now, snap))
-            while len(hist) > 1 and hist[1][0] <= now - self.delay_s:
-                hist.popleft()
-            if hist[0][0] <= now - self.delay_s:
-                delayed = hist[0][1]
-            due = (moving or delayed != played or now - self._sent_t >= self.KEEPALIVE_S
-                   or self.multi or self.backend in ("serial", "artnet", "plug")
-                   or (dirty and self.delay_s <= 0))
-            fog = self.fog_now(now)
-            leds = self._fog_lights(now) if self.fog_start else {}
-            unplaced = self._unplaced_starts()
-            due = due or fog != self._fog_sent or bool(self._wheel_dark) \
-                or leds != self._fog_leds or unplaced != self._unplaced \
-                or self.wheel_whip or self._whip_t0 is not None or bool(self._over) \
-                or now < self._pattern_dark + 0.1 \
-                or self._pattern_at != self.WHEEL_PATTERNS[self.wheel_pattern]
-            played = delayed
-            target = delayed if due else None
-            frame = None
-            if target is not None:
-                frame, moving = self._eased(target, min(0.2, now - last))
-            last = now
+            with self._swap:                # a Devices change waits for the frame being built
+                with self._lock:
+                    snap = bytes(self.buf) if self.enabled else self._off
+                    dirty, self._dirty = self._dirty, False
+                if self.strobe_dark and self.enabled:
+                    snap = self._strobe_masked(snap)
+                # Delay line (see delay_s): the frame from delay_s ago, or what was already playing
+                # until the line has caught up.
+                hist.append((now, snap))
+                while len(hist) > 1 and hist[1][0] <= now - self.delay_s:
+                    hist.popleft()
+                if hist[0][0] <= now - self.delay_s:
+                    delayed = hist[0][1]
+                due = (moving or delayed != played or now - self._sent_t >= self.KEEPALIVE_S
+                       or self.multi or self.backend in ("serial", "artnet", "plug")
+                       or (dirty and self.delay_s <= 0))
+                fog = self.fog_now(now)
+                leds = self._fog_lights(now) if self.fog_start else {}
+                unplaced = self._unplaced_starts()
+                due = due or fog != self._fog_sent or bool(self._wheel_dark) \
+                    or leds != self._fog_leds or unplaced != self._unplaced \
+                    or self.wheel_whip or self._whip_t0 is not None or bool(self._over) \
+                    or now < self._pattern_dark + 0.1 \
+                    or self._pattern_at != self.WHEEL_PATTERNS[self.wheel_pattern]
+                played = delayed
+                target = delayed if due else None
+                frame = None
+                if target is not None:
+                    frame, moving = self._eased(target, min(0.2, now - last))
+                last = now
+                if frame is not None:
+                    if self.wheel_starts:
+                        frame = self._wheel_masked(frame, now)
+                    if leds:
+                        frame = bytearray(frame)
+                        for i, v in leds.items():
+                            frame[i] = v
+                        frame = bytes(frame)
+                    if unplaced:
+                        frame = self._unplaced_masked(frame, unplaced)
+                    self._fog_leds, self._unplaced = leds, unplaced
+                    if self._over:
+                        frame = self._overridden(frame, now)
+                    if self.fog_start:          # the last word on fog, see FOG_DEFAULTS
+                        frame = bytearray(frame)
+                        frame[self.fog_start - 1] = fog
+                        frame = bytes(frame)
+                        self._fog_sent = fog
             if frame is not None:
-                if self.wheel_starts:
-                    frame = self._wheel_masked(frame, now)
-                if leds:
-                    frame = bytearray(frame)
-                    for i, v in leds.items():
-                        frame[i] = v
-                    frame = bytes(frame)
-                if unplaced:
-                    frame = self._unplaced_masked(frame, unplaced)
-                self._fog_leds, self._unplaced = leds, unplaced
-                if self._over:
-                    frame = self._overridden(frame, now)
-                if self.fog_start:          # the last word on fog, see FOG_DEFAULTS
-                    frame = bytearray(frame)
-                    frame[self.fog_start - 1] = fog
-                    frame = bytes(frame)
-                    self._fog_sent = fog
                 self._send(frame)
                 self._sent_t = now
             t0, n0 = self._rate_mark
@@ -2212,14 +2290,17 @@ def dmx_output():
 
 
 def dmx_configure(cfg):
-    """Replace the DmxOutput (settings changed, or the simulator wants a null one)."""
+    """Apply new DMX settings. The sender that is running stays: only a different output (another backend,
+    port or plug; the simulator's null one) builds a new one."""
     with _DMX_LOCK:
         return _dmx_configure_locked(cfg)
 
 
 def _dmx_configure_locked(cfg):
-    old = _DMX[0]
-    new = DmxOutput(cfg)
+    old, new = _DMX[0], DmxOutput(cfg)
+    if old is not None and not old._stop.is_set() and old.same_wire(new):
+        old.reconfigure(new)
+        return old
     if old is not None:
         old.stop()
         with old._lock:
@@ -2227,44 +2308,7 @@ def _dmx_configure_locked(cfg):
             new.wheel_pattern, new._pattern_at = old.wheel_pattern, old._pattern_at
             if new.fog_start == old.fog_start:
                 new._fog_rgb, new._fog_kick_from = old._fog_rgb, min(old._fog_kick_from, time.monotonic())
-        # A fixture that was just taken out of the count would otherwise hold its last colour
-        # forever (nothing writes to it any more): blank every channel no fixture owns now. A
-        # removed head keeps its position, so it doesn't swing to pan 0 / tilt 0 as it goes dark.
-        owned = {new.par_start(k) - 1 + j
-                 for k in range(new.live_pars()) for j in range(new.footprint)}
-        owned |= {s - 1 + j for s in new.head_starts for j in range(new.head_fp(s))}
-        owned |= new.extras_owned()
-        for s in old.head_starts:
-            if s not in new._head_set:
-                owned |= {s - 1 + int(old.profile(s)[k]) - 1 for k in ("pan", "tilt")}
-        for i in range(512):
-            if i not in owned:
-                new.buf[i] = 0
-        # a head that was just added starts at home, not 0,0
-        new.prime_heads(only=[s for s in new.head_starts if s not in old._head_set])
-        if not new.heads_on:            # switched off: home, beam dark
-            new.prime_heads(only=new.rgb_head_starts)
-            with new._lock:
-                for s in new.rgb_head_starts:
-                    for off in new.head["rgbw"]:
-                        new.buf[s - 1 + int(off) - 1] = 0
-        if not new.wheel_on and new.wheel_starts:
-            new.prime_heads(only=new.wheel_starts)
-    if not new.lasers_on:               # lasers switched off: out at once, not on the next tick
-        with new._lock:
-            for s in new.rgb_head_starts:
-                new.buf[s - 1 + int(new.head["laser"]) - 1] = 0
-    if new.amki_start and not (new.amki_lasers_on and new.amki_leds_on and new.amki_uv_on):
-        with new._lock:
-            for key in (("red_l", "red_r", "green", "blue") if not new.amki_lasers_on else ()) \
-                    + (("uv",) if not new.amki_uv_on else ()):
-                new.buf[new.amki_start - 1 + new.AMKI_CH[key] - 1] = 0
-            for off in (new.AMKI_CH["rgb"] if not new.amki_leds_on else ()):
-                new.buf[new.amki_start - 1 + off - 1] = 0
-    if not new.scorp_lasers_on:
-        with new._lock:
-            for st in new.scorp_starts:
-                new.buf[st - 1 + new.SCORP_CH["colour"] - 1] = 0
+        new.settle(old.head_starts, old._head_set, old.profile)
     _DMX[0] = new
     if old is not None and old.fog_stop():      # it was fogging: make sure an off frame follows
         new._ensure_thread()

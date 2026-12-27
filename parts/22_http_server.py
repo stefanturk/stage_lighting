@@ -160,7 +160,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "sku_segments": s.get("sku_segments", {}),
                             "seed_segments": SKU_SEGMENTS,
                             "sku_dim_off": s.get("sku_dim_off") or [],
-                            "sku_partial": s.get("sku_partial") or {},
+                            "sku_partial": [k for k in (s.get("sku_partial") or []) if k in engine.PARTIAL_PIECES],
+                            "partial_skus": sorted(engine.PARTIAL_PIECES),
                             # The clamp the Devices panel's segment box must honour. Published
                             # rather than hardcoded in the UI so the two can't drift: a box that
                             # let you type 200 while the server quietly saved 120 would look

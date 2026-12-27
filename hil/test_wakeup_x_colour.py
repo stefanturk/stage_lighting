@@ -58,7 +58,7 @@ check("it is the live colour (blue the strongest, green the weakest, like the pu
       b > r > g or b > g, (r, g, b, w))
 
 print("the default is still white when the engine has no colour")
-dmx2 = sl.dmx_configure({"backend": "null", "enabled": True, "heads": {"count": 1}})
+dmx2 = sl.DmxOutput({"backend": "null", "enabled": True, "heads": {"count": 1}})
 check("a new output starts at white", dmx2.head_fallback == (255, 255, 255))
 print("ALL OK" if not FAILED else "FAILED: %s" % ", ".join(FAILED))
 sys.exit(1 if FAILED else 0)

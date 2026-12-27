@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Devices' two strip settings (2026-12-27): "Dim" unticked = that type goes fully dark in Dim and comes
-back with the next scene; "Partial" = some of its pieces stay dark in every scene. The real engine and
+back with the next scene; "Partial" = its top pieces stay dark in every scene. The real engine and
 flush loop on simulated strips, reading the frames as sent; then the Devices page in headless Chromium.
 
     python3 hil/test_strip_looks.py [folder for screenshots]
@@ -75,23 +75,22 @@ def engine():
     check("ticked again while in Dim: it glows like the other", lit(A) == 45 and max(last[A][0]) == max(last[B][0]), (last[A][0], last[B][0]))
 
     print("Partial")
-    eng.set_strip_looks(partial={"SIM45": {"on": True, "from": 20, "to": 11}})
+    eng.PARTIAL_PIECES = {"SIM45": (10, 45)}
+    eng.set_strip_looks(partial={"SIM45": True})
     seen = [set(), set()]
     for sc in ("all", "rainbow", "strobe", "dim"):
         go(sc, 2.2)
         for _ in range(20):
             for i, c in enumerate(last[A]):
-                seen[10 <= i <= 19].add(max(c) > 0)
+                seen[i >= 9].add(max(c) > 0)
             time.sleep(0.02)
-    check("pieces 11 to 20 stay dark in every scene, typed either way round", seen[1] == {False} and True in seen[0], seen)
+    check("pieces 10 to 45 stay dark in every scene, 1 to 9 play", seen[1] == {False} and True in seen[0], seen)
     check("the other type is whole", lit(B) == 42)
-    check("...saved", saved()["sku_partial"] == {"SIM45": {"on": True, "from": 11, "to": 20}}, saved()["sku_partial"])
-    eng.set_strip_looks(partial={"SIM45": {"on": False, "from": 11, "to": 20}})
+    check("...saved", saved()["sku_partial"] == ["SIM45"], saved()["sku_partial"])
+    eng.set_strip_looks(partial={"SIM45": False})
     go("all", 3)
-    check("switched off: whole again, the pieces remembered", lit(A) == 45 and saved()["sku_partial"]["SIM45"]["from"] == 11)
-    eng.set_strip_looks(partial={"SIM45": {"on": True, "from": None, "to": "x"}})
-    time.sleep(0.3)
-    check("on with no pieces typed: nothing goes dark", lit(A) == 45)
+    check("switched off: whole again", lit(A) == 45 and saved()["sku_partial"] == [], lit(A))
+    check("on the rig it is the overhead strip's pieces 10 to 45", sl.SceneEngine.PARTIAL_PIECES == {"H618F": (10, 45)})
     sl.SETTINGS_PATH.write_text('{"sku_partial": 3, "sku_dim_off": "x"}')
     eng._resolve_strip_looks()
     check("a damaged settings file is ignored", not eng._dim_off_ips and not eng._seg_partial)
@@ -133,16 +132,14 @@ def page():
             check("Partial only on the Overhead Strip", pg.locator(".device-partial").count() == 1
                   and pg.input_value('.device-name-input[data-sku="H618F"]') == "Overhead Strip")
             pg.uncheck('[data-dim="SIM42"]')
-            pg.fill('[data-p="from"]', "4")
-            pg.fill('[data-p="to"]', "9")
-            pg.check('[data-p="on"]')
+            pg.click('[data-partial="H618F"]')
             pg.wait_for_timeout(600)
             st = req("/settings")
-            check("saved", st["sku_dim_off"] == ["SIM42"] and st["sku_partial"] == {"H618F": {"on": True, "from": 4, "to": 9}},
-                  (st["sku_dim_off"], st["sku_partial"]))
+            check("saved", st["sku_dim_off"] == ["SIM42"] and st["sku_partial"] == ["H618F"], (st["sku_dim_off"], st["sku_partial"]))
             open_()
+            pg.wait_for_timeout(500)
             check("shown again when Devices is reopened", not pg.is_checked('[data-dim="SIM42"]')
-                  and pg.is_checked('[data-p="on"]') and pg.input_value('[data-p="to"]') == "9")
+                  and pg.get_attribute('[data-partial="H618F"]', "aria-pressed") == "true")
             for name, w, h in (("ipad", 1194, 834), ("ipad-portrait", 834, 1194), ("phone", 390, 844)):
                 pg.set_viewport_size({"width": w, "height": h})
                 pg.wait_for_timeout(300)

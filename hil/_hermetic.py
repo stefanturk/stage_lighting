@@ -23,3 +23,9 @@ def hermetic_copy() -> str:
         elif os.path.exists(src):
             shutil.copy2(src, os.path.join(d, name))
     return os.path.join(d, "stage_lighting.py")
+
+
+def launch_browser(p):
+    """A browser for a page test. Chromium, because on a Mac Playwright's "headless" WebKit still puts a
+    real Safari-like window on the screen (seen 2026-12-27). STAGE_WEBKIT=1 asks for WebKit anyway."""
+    return (p.webkit if os.environ.get("STAGE_WEBKIT") else p.chromium).launch()

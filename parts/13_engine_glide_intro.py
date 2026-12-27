@@ -824,50 +824,37 @@ class _EngineGlideIntroMixin:
 
     _dim_off_ips, _seg_partial, _outgoing_name = frozenset(), {}, None      # until resolved
 
+    # type -> the first and last piece "Partial" keeps dark (counted from 1): the overhead strip's top,
+    # found by eye 2026-12-27
+    PARTIAL_PIECES = {"H618F": (10, 45)}
+
     def _resolve_strip_looks(self, s=None):
         """Devices' two per-type strip settings (2026-12-27), by address:
         sku_dim_off   types that go fully dark in Dim, so the band's return is a surprise. Dim is also
                       where Auto Dim goes. -> _dim_off_ips, used by _strip_dark_now
-        sku_partial   {type: {"on", "from", "to"}}: those pieces (1-based, both ends included) stay dark
-                      in every scene, for filming. -> _seg_partial, used by _segs_dark"""
+        sku_partial   [types] whose PARTIAL_PIECES stay dark in every scene, for filming.
+                      -> _seg_partial, used by _segs_dark"""
         s = load_settings() if s is None else s
         skus = getattr(self, "_ip_sku", None) or {}
         off = s.get("sku_dim_off")
         off = set(off) if isinstance(off, list) else set()
         part = s.get("sku_partial")
-        part = part if isinstance(part, dict) else {}
+        part = set(part) & set(self.PARTIAL_PIECES) if isinstance(part, list) else set()
         self._dim_off_ips = frozenset(ip for ip, sku in skus.items() if sku in off)
-        out = {}
-        for ip, sku in skus.items():
-            p = part.get(sku)
-            if isinstance(p, dict) and p.get("on") and p.get("from") and p.get("to"):
-                out[ip] = frozenset(range(int(p["from"]) - 1, int(p["to"])))
-        self._seg_partial = out
+        self._seg_partial = {ip: frozenset(range(self.PARTIAL_PIECES[sku][0] - 1, self.PARTIAL_PIECES[sku][1]))
+                             for ip, sku in skus.items() if sku in part}
         self._strip_cfg_dirty = True            # the strip workers hold a copy
 
     def set_strip_looks(self, dim=None, partial=None):
-        """Devices: {type: on in Dim}, {type: {"on", "from", "to"}}. Saved, and live at once."""
-        def num(v):
-            try:
-                return max(1, min(SEG_MAX, int(v)))
-            except (TypeError, ValueError):
-                return None
-
+        """Devices: {type: lit when Dim}, {type: partly dark}. Saved, and live at once."""
         def merge(data):
-            if isinstance(dim, dict):
-                off = set(data.get("sku_dim_off") or [])
-                for k, on in dim.items():
-                    (off.discard if on else off.add)(str(k))
-                data["sku_dim_off"] = sorted(off)
-            if isinstance(partial, dict):
-                all_ = dict(data.get("sku_partial") or {})
-                for k, p in partial.items():
-                    if isinstance(p, dict):
-                        a, b = num(p.get("from")), num(p.get("to"))
-                        if a and b and a > b:
-                            a, b = b, a
-                        all_[str(k)] = {"on": bool(p.get("on")), "from": a, "to": b}
-                data["sku_partial"] = all_
+            for key, asked, listed in (("sku_dim_off", dim, False), ("sku_partial", partial, True)):
+                if isinstance(asked, dict):
+                    was = data.get(key)
+                    now = set(was) if isinstance(was, list) else set()
+                    for k, on in asked.items():
+                        (now.add if bool(on) is listed else now.discard)(str(k))
+                    data[key] = sorted(now)
         mutate_settings(merge)
         was = getattr(self, "_dim_off_ips", frozenset())
         self._resolve_strip_looks()
