@@ -674,14 +674,14 @@ class DmxOutput:
             self._ensure_thread()
 
     def fog_kick(self, now):
-        """How far the lights are thrown toward full at `now`, 0..1 (Fog Max Brightness). Never in Off
+        """How far the lights are thrown toward full at `now`, 0..1, after any fog. Always on (owner
+        2026-12-27: no switch for it). Never in Off
         or Dim, which is also where Auto Dim goes."""
         t = now - self._fog_kick_from - self.FOG_KICK_HOLD_S
         if t >= self.FOG_KICK_FADE_S:
             return 0.0
         eng = _engine_ref[0]
-        fog = getattr(eng, "fog", None)
-        if fog is None or eng.current in ("off", "dim") or not fog.cfg["max_bright"]:
+        if eng is None or eng.current in ("off", "dim"):
             return 0.0
         return 1.0 if t <= 0 else 0.5 + 0.5 * math.cos(math.pi * t / self.FOG_KICK_FADE_S)
 

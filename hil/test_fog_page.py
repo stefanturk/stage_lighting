@@ -183,10 +183,9 @@ def main():
             pg.wait_for_timeout(300)
             check("shortest length: 0.5 s while weak, 0.1 s once stronger",
                   (weak, pg.inner_text('[data-fog-val="puff_s"]')) == ("0.5 s", "0.1 s"), weak)
-            check("no Timer trigger", pg.locator("[data-fog-sw]").count() == 3)
-            pg.click('[data-fog-sw="max_bright"]')
-            pg.wait_for_timeout(400)
-            check("Fog Max Brightness can be switched off", fog()["max_bright"] is False)
+            check("no Timer trigger", pg.locator("[data-fog-sw]").count() == 2)
+            check("no Fog Max Brightness switch, it is always on", "max_bright" not in fog()
+                  and pg.get_by_text("Fog Max Brightness").count() == 0)
             slide("puff_s", 1000)
             slide("puff_level", 1000)
             slide("wait_min", 1000)

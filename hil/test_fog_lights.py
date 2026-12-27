@@ -109,15 +109,15 @@ time.sleep(0.2)
 f = frame()
 check("lit with no fog, each half its own colour", leds(f) == ((255, 0, 0), (0, 0, 255)) and f[439] == 0, leds(f))
 eng.current = "ocean"
-eng.fog.cfg["max_bright"] = False
+out.fog_kick = lambda now: 0.0          # the plain colours first, without the kick
 out.fog(60, 0.2)
 f = frame(0.15)
 check("the same while it fogs", leds(f) == ((255, 0, 0), (0, 0, 255)) and f[439] == 60, leds(f))
 f = frame(0.4)
 check("...and after", leds(f) == ((255, 0, 0), (0, 0, 255)) and f[439] == 0, leds(f))
 
-print("Fog Max Brightness")
-eng.fog.cfg["max_bright"] = True
+print("the kick after fog")
+del out.fog_kick
 eng.live_color = (0, 200, 0)
 paint((40, 0, 0), (0, 0, 0))
 out._fog_kick_from = -1e9

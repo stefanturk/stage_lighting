@@ -23,8 +23,7 @@ class FogMachine:
     NUMBERS = {"wait_min": (10.0, 1.0, 60.0),           # auto-fog at most once every this long
                "puff_s": (0.5, 0.1, 10.0),            # see puff_len
                "puff_level": (48, DmxOutput.FOG_MIN, 255)}
-    # max_bright: "Fog Max Brightness", see DmxOutput.fog_kick
-    SWITCHES = {"auto": False, "on_wake": True, "on_scene": True, "max_bright": True}
+    SWITCHES = {"auto": False, "on_wake": True, "on_scene": True}
     # By eye: 0.1 s makes fog at 64 but not at 48, which needs 0.5 s.
     SHORT_OK_LEVEL, WEAK_MIN_S = 64, 0.5
 
