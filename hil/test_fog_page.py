@@ -134,23 +134,30 @@ def main():
             check("a short tap makes no fog", fog()["last_ago_s"] is None)
             pg.mouse.down()
             pg.wait_for_timeout(1500)
-            check("held a second: fogging, at the weakest",
-                  fog()["firing"] and pg.inner_text("#fog-read") == "19%", pg.inner_text("#fog-read"))
+            read, pct = (lambda: pg.inner_text("#fog-read")), (lambda: pg.inner_text("#fog-pct"))
+            low = pg.locator(".fog-core").bounding_box()["y"]
+            check("held a second: fogging, at the weakest", fog()["firing"] and pct() == "19%", pct())
+            check("the seconds count up", 0.3 <= float(read().rstrip("s")) <= 2.5, read())
+            shot("fog-low")
             pg.mouse.move(x, y - 85, steps=4)
             pg.wait_for_timeout(250)
-            half = pg.inner_text("#fog-read")
+            half = int(pct().rstrip("%"))
+            mid = pg.locator(".fog-core").bounding_box()["y"]
             pg.mouse.move(x, y - 400, steps=4)
             pg.wait_for_timeout(300)
-            check("sliding up cranks it to full", half == "59%" and pg.inner_text("#fog-read") == "100%", half)
+            check("sliding up cranks it to full", 45 <= half <= 80 and pct() == "100%", half)
+            check("the knob rides up with the finger", low > mid > pg.locator(".fog-core").bounding_box()["y"])
             shot("gopher")
             pg.mouse.up()
             pg.wait_for_timeout(300)
-            check("letting go stops it", not fog()["firing"] and pg.inner_text("#fog-read") == "HOLD")
+            check("letting go stops it", not fog()["firing"] and read() == "HOLD" and pct() == "")
             pg.mouse.move(x, y)
             pg.mouse.down()
-            pg.wait_for_timeout(4700)
-            check("still holding after 3 s: stopped, says FULL",
-                  not fog()["firing"] and pg.inner_text("#fog-read") == "FULL", pg.inner_text("#fog-read"))
+            pg.wait_for_timeout(1300)
+            pg.route("**/fog", lambda r: r.fulfill(json={"fog": False, "why": "max"}))      # its 30 s stop
+            pg.wait_for_timeout(900)
+            check("the server's safety stop: stopped, says FULL", not fog()["firing"] and read() == "FULL", read())
+            pg.unroute("**/fog")
             pg.mouse.up()
 
             def slide(key, pos):

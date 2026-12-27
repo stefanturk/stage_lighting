@@ -11,6 +11,7 @@
 
 class FogMachine:
     HOLD_BEAT_S = 0.5           # the page repeats "still holding" faster than this, or fog stops
+    HOLD_MAX_S = 30.0           # one press, however long it is held: a safety stop, not a setting
     TICK_S = 0.1
     WAKE_GRACE_S = 3.0          # a scene starting this soon after an un-dim counts as "music is on"
     # Scenes whose beams show in smoke: the laser scenes, then the big swivel movers.
@@ -19,9 +20,7 @@ class FogMachine:
     # name: (default, lowest, highest)
     NUMBERS = {"wait_min": (10.0, 1.0, 30.0),           # auto-fog at most once every this long
                "puff_s": (0.5, 0.5, 10.0),
-               "puff_level": (48, DmxOutput.FOG_MIN, 255),
-               "hold_max_s": (3.0, 1.0, 30.0),          # one press of the button
-               "hold_level": (48, DmxOutput.FOG_MIN, 255)}
+               "puff_level": (48, DmxOutput.FOG_MIN, 255)}
     SWITCHES = {"auto": False, "on_wake": True, "on_scene": True, "on_timer": True}
 
     def __init__(self, engine):
@@ -78,7 +77,7 @@ class FogMachine:
     # ── the button ──────────────────────────────────────────────────────────────
     def hold(self, press, level, now=None):
         """One "still holding" beat of press `press`. Fog runs until HOLD_BEAT_S after the last beat,
-        never past hold_max_s from the first."""
+        never past HOLD_MAX_S from the first."""
         now = time.monotonic() if now is None else now
         out = dmx_output()
         with self._lock:
@@ -94,7 +93,7 @@ class FogMachine:
                 h = None
             if h is None:
                 h = self._hold = [press, now, now]
-            left = h[1] + self.cfg["hold_max_s"] - now
+            left = h[1] + self.HOLD_MAX_S - now
             if left <= 0:
                 self._end_hold(now)
                 return {"fog": False, "why": "max"}

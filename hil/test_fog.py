@@ -76,7 +76,8 @@ check("channel test refuses the fog machine's channels",
       out.try_channels({"440": 255, "452": 9})["refused"] == [440, 452])
 
 print("the button")
-m, t = machine(hold_max_s=3)
+m, t = machine()
+m.HOLD_MAX_S = 3.0
 r = m.hold("a", 100, t)
 check("a press fogs", r["fog"] and out.fog_now(time.monotonic()) == 100, str(r))
 check("without another beat it ends within half a second", out._fog_until - time.monotonic() <= 0.5)
@@ -150,9 +151,9 @@ check("no auto puff during a press", m.tick(t + 0.1) is None)
 out.fog_stop()
 
 print("settings and the device switch")
-c = m.set({"wait_min": 0, "puff_s": 99, "hold_level": 9000, "puff_level": float("nan"), "bogus": 1})
+c = m.set({"wait_min": 0, "puff_s": 99, "hold_level": 90, "puff_level": float("nan"), "bogus": 1})
 check("numbers are kept in range, junk is dropped",
-      (c["wait_min"], c["puff_s"], c["hold_level"], c["puff_level"]) == (1, 10, 255, 48) and "bogus" not in c, str(c))
+      (c["wait_min"], c["puff_s"], c["puff_level"]) == (1, 10, 48) and not {"bogus", "hold_level"} & set(c), str(c))
 check("auto-fog starts off", sl.FogMachine(engine()).cfg["auto"] is False)
 check("the page is told about it", m.state()["auto"] is True)
 out = sl.dmx_configure(dict(CFG, fog={"on": False}))

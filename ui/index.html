@@ -1209,7 +1209,7 @@
     #fog-set-trig { height: auto; }
     #fog-tank {
       --heat: 120;                      /* hue: 120 green (weak) .. 0 red (full) */
-      --full: 0;                        /* 0..1 of the longest hold used up */
+      --k: 0;                           /* 0..1 strength: where the knob rides and how full the tank is */
       --arm: 0;                         /* 0..1 of the arming second */
       position: relative; flex: 0 0 116px; min-height: 196px; padding: 0; overflow: hidden;
       border: 5px solid; border-radius: 16px; cursor: pointer; color: #fff; font: inherit;
@@ -1218,20 +1218,24 @@
       -webkit-touch-callout: none;
     }
     #fog-tank .fog-fill {
-      position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--full) * 100%);
+      position: absolute; left: 0; right: 0; bottom: 0; height: 0;
       background: linear-gradient(to top, hsl(var(--heat) 85% 26%), hsl(var(--heat) 90% 48%));
       box-shadow: 0 0 22px hsl(var(--heat) 90% 50%);
     }
+    #fog-tank.firing .fog-fill { height: calc(68px + var(--k) * (100% - 68px)); }
     #fog-tank .fog-cap { position: absolute; left: 4px; right: 4px; font-size: 9px; font-weight: 700; letter-spacing: 1px;
                          line-height: 1.2; text-transform: uppercase; color: #cfcfcf; text-shadow: 0 1px 3px #000; }
     #fog-tank .fog-top { top: 8px; }
     #fog-tank .fog-bot { bottom: 8px; }
-    #fog-tank .fog-core { position: absolute; left: 50%; top: 50%; width: 84px; height: 84px; margin: -42px 0 0 -42px;
+    #fog-tank .fog-core { position: absolute; left: 50%; bottom: calc(26px + var(--k) * (100% - 144px)); width: 84px; height: 84px; margin-left: -42px;
       border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center;
       background: radial-gradient(circle, #101010 0 35px, transparent 36px),
                   conic-gradient(#ffd21f calc(var(--arm) * 360deg), #2b2b2b 0); }
     #fog-tank svg { width: 34px; height: 34px; fill: hsl(calc(48 - (120 - var(--heat)) * .4) 100% 55%); }
     #fog-tank .fog-read { font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    #fog-tank.firing svg { width: 20px; height: 20px; }
+    #fog-tank.firing .fog-read { font-size: 17px; line-height: 1.1; }
+    #fog-tank .fog-pct { font-size: 10px; font-weight: 700; min-height: 0; }
     #fog-tank.firing { box-shadow: 0 0 26px hsl(var(--heat) 90% 45%); }
     #fog-tank.gopher { animation: fog-shake 0.09s linear infinite; }
     #fog-tank.gopher .fog-top, #fog-tank.puffed .fog-bot { color: #fff; font-size: 11px; }
@@ -2855,7 +2859,7 @@
       </div>
     </section>
     <!-- Fog machine (2026-12-26). Hidden while none is on in Devices. Hold the tank a second to arm,
-         then it fogs until you let go: slide up for more, down for less. The server owns every limit. -->
+         then it fogs until you let go, always starting at the weakest: slide up for more. The server owns every limit. -->
     <section id="fog-section" class="admin-card hidden">
       <div class="admin-sect">Fog</div>
       <div class="fog-body">
@@ -2865,20 +2869,11 @@
           <span class="fog-core">
             <svg viewBox="-50 -50 100 100" aria-hidden="true"><circle r="9"/><path id="fog-blade" d="M-8 -13.9A16 16 0 0 1 8 -13.9L24 -41.6A48 48 0 0 0 -24 -41.6Z"/><use href="#fog-blade" transform="rotate(120)"/><use href="#fog-blade" transform="rotate(240)"/></svg>
             <span class="fog-read" id="fog-read">HOLD</span>
+            <span class="fog-pct" id="fog-pct"></span>
           </span>
           <span class="fog-cap fog-bot">Stay Puffed</span>
         </button>
         <div class="fog-set">
-          <div class="brightness-row" title="How strong the button starts. Slide up or down while holding to change it">
-            <span class="drift-label">button<br>start</span>
-            <input type="range" class="drift-slider" data-fog="hold_level" min="0" max="1000" step="1">
-            <span class="fog-val" data-fog-val="hold_level"></span>
-          </div>
-          <div class="brightness-row" title="The longest one press can fog, however long you keep holding">
-            <span class="drift-label">longest<br>hold</span>
-            <input type="range" class="drift-slider" data-fog="hold_max_s" min="0" max="1000" step="1">
-            <span class="fog-val" data-fog-val="hold_max_s"></span>
-          </div>
           <div class="brightness-row" title="How strong an automatic puff is">
             <span class="drift-label">auto fog<br>strength</span>
             <input type="range" class="drift-slider" data-fog="puff_level" min="0" max="1000" step="1">
@@ -8190,11 +8185,9 @@ var qrcode = function() {
   // ── Fog machine (2026-12-26) ──────────────────────────────────────────
   // The server decides everything that matters (limits, the wait, one press at a time). This only
   // repeats "still holding" while a finger is down: if the beats stop for any reason, so does the fog.
-  const FOG_MIN = 48, FOG_ARM_MS = 1000, FOG_BEAT_MS = 150, FOG_DRAG_PX = 170;
+  const FOG_MIN = 48, FOG_ARM_MS = 1000, FOG_BEAT_MS = 150;
   const FOG_NUM = {     // [low, high, log slider?, text]
-    hold_level: [FOG_MIN, 255, false, v => Math.round(v / 2.55) + '%'],
     puff_level: [FOG_MIN, 255, false, v => Math.round(v / 2.55) + '%'],
-    hold_max_s: [1, 30, true, v => v.toFixed(v < 10 ? 1 : 0) + ' s'],
     puff_s:     [0.5, 10, true, v => v.toFixed(1) + ' s'],
     wait_min:   [1, 30, true, v => v.toFixed(v < 10 ? 1 : 0) + ' min'],
   };
@@ -8272,11 +8265,12 @@ var qrcode = function() {
     const k = firing ? (p.level - FOG_MIN) / (255 - FOG_MIN) : 0;
     st.setProperty('--heat', Math.round(120 * (1 - k)));
     st.setProperty('--arm', !p ? 0 : firing ? 1 : Math.min(1, (now - p.from) / FOG_ARM_MS));
-    st.setProperty('--full', firing ? Math.min(1, (now - p.armed) / 1000 / fogCfg.hold_max_s) : 0);
+    st.setProperty('--k', k.toFixed(3));
+    document.getElementById('fog-pct').textContent = firing ? Math.round(p.level / 2.55) + '%' : '';
     fogTank.classList.toggle('firing', firing);
     fogTank.classList.toggle('gopher', firing && k >= 0.98);
     fogTank.classList.toggle('puffed', firing && k <= 0.02);
-    if (p || performance.now() > fogSayUntil) read.textContent = firing ? Math.round(p.level / 2.55) + '%' : p ? 'ARMING' : 'HOLD';
+    if (p || performance.now() > fogSayUntil) read.textContent = firing ? ((now - p.armed) / 1000).toFixed(1) + 's' : p ? 'ARMING' : 'HOLD';
     if (p || performance.now() < fogSayUntil) requestAnimationFrame(fogPaintTank);
   }
   function fogBeat() {
@@ -8306,10 +8300,11 @@ var qrcode = function() {
     e.preventDefault();
     try { fogTank.setPointerCapture(e.pointerId); } catch (_) {}
     const p = fogPress = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), pointer: e.pointerId,
-                           y0: e.clientY, y: e.clientY, level: fogCfg.hold_level, from: performance.now(), armed: 0, busy: 0 };
+                           y0: e.clientY, y: e.clientY, level: FOG_MIN, from: performance.now(), armed: 0, busy: 0 };
     p.armTimer = setTimeout(() => {
       p.armed = performance.now();
-      p.y0 = p.y;                           // strength counts from where the finger is now
+      p.y0 = p.y;                           // strength counts from where the finger is now, full at the tank's top
+      p.span = Math.max(90, p.y0 - fogTank.getBoundingClientRect().top - 24);
       fogBeat();
       p.timer = setInterval(fogBeat, FOG_BEAT_MS);
     }, FOG_ARM_MS);
@@ -8320,7 +8315,7 @@ var qrcode = function() {
     if (!p || e.pointerId !== p.pointer) return;
     p.y = e.clientY;
     if (p.armed) p.level = Math.max(FOG_MIN, Math.min(255,
-      fogCfg.hold_level + (p.y0 - e.clientY) / FOG_DRAG_PX * (255 - FOG_MIN)));
+      FOG_MIN + (p.y0 - e.clientY) / p.span * (255 - FOG_MIN)));
   });
   ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev => fogTank.addEventListener(ev, e => {
     if (fogPress && e.pointerId === fogPress.pointer) fogLetGo();
