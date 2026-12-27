@@ -106,25 +106,23 @@ def paint(a, b):
 
 paint((255, 0, 0), (0, 0, 255))
 time.sleep(0.2)
-out._fog_lit_until = 0
-check("dark while there has been no fog", leds(frame()) == ((0, 0, 0), (0, 0, 0)))
+f = frame()
+check("lit with no fog, each half its own colour", leds(f) == ((255, 0, 0), (0, 0, 255)) and f[439] == 0, leds(f))
 out.fog(60, 0.2)
 f = frame(0.15)
-check("fog: each half its own colour", leds(f) == ((255, 0, 0), (0, 0, 255)), leds(f))
-time.sleep(0.4)
-left = out._fog_lit_until - time.monotonic()
-check("lit for about a minute after", 58 < left < 60.5 and SENT[-1][439] == 0, left)
-out._fog_lit_until = time.monotonic() + 2.5
-f = frame(0.05)
-check("fades out at the end", 80 < f[440] < 140, f[440])
-out._fog_lit_until = time.monotonic() + 60
+check("the same while it fogs", leds(f) == ((255, 0, 0), (0, 0, 255)) and f[439] == 60, leds(f))
+f = frame(0.4)
+check("...and after", leds(f) == ((255, 0, 0), (0, 0, 255)) and f[439] == 0, leds(f))
+out.strobe_dark = True
+check("dark in a strobe's dark half", leds(frame()) == ((0, 0, 0), (0, 0, 0)))
+out.strobe_dark = False
 eng.strips.pulse_blend = 0.0
 paint((60, 0, 0), (0, 0, 60))
 f = frame()
 check("Beat Light flashes it", f[440] > 60, leds(f))
 eng.strips.pulse_blend = 1.0
-out2 = sl.dmx_configure(dict(CFG, count=2))
-check("a Devices change keeps it lit", out2._fog_lit_until == out._fog_lit_until and leds(frame())[0][0] == 60, leds(SENT[-1]))
+sl.dmx_configure(dict(CFG, count=2))
+check("a Devices change keeps it lit", leds(frame())[0][0] == 60, leds(SENT[-1]))
 seen = set()
 eng.set_scene("rainbow", instant=True, reason="test")
 for _ in range(40):
