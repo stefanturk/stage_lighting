@@ -2626,10 +2626,10 @@ class HeadMotion:
         dmx.head_full = "colour" if (held or waking) and self.HEAD_FULL.get(name) not in ("white", "full") \
             else self.HEAD_FULL.get(name)
         # The lasers' scenes: the fog machine's lights go dark too, even after a puff ("so that the lasers can be
-        # accentuated", 2026-12-27), while there is a laser swivel to carry the scene.
-        lasers_play = name in self.WHEEL_OFF and dmx.lasers_on and any(
+        # accentuated", 2026-12-27), while there is a laser swivel to carry the scene. Aurora too, for its rings.
+        fog_dark = (name == "aurora" or (name in self.WHEEL_OFF and dmx.lasers_on)) and any(
             not dmx.is_wheel(s) and "dmx:%d" % s in lm for s in team)
-        dmx.fog_lit = self._approach(dmx.fog_lit, not lasers_play, dt, 1.0, 1.0)
+        dmx.fog_lit = self._approach(dmx.fog_lit, not fog_dark, dt, 1.0, 1.0)
         wheels = [s for s in sorted(team) if dmx.is_wheel(s) and "dmx:%d" % s in lm and s not in out_of_it]
         colour = self._colour_tick(dmx, name, now, lc, wheels)
         dmx.wheel_floor = 0.0 if name in self.WHEEL_BLINK else \

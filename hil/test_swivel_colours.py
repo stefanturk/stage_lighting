@@ -87,7 +87,7 @@ r = Rig(dict(BOTH, fog={"on": True}))
 r.out.set_fog_lights([RED, BLUE])
 r.out._fog_kick_from = 1e9              # as if it had just fogged
 glow = lambda: max(r.out._fog_lights(r.t).values())
-for sc in sorted(HM.WHEEL_OFF):
+for sc in sorted(HM.WHEEL_OFF) + ["aurora"]:
     r.play("mirror", 2)
     up = glow()
     r.play(sc, 2)
@@ -95,6 +95,8 @@ for sc in sorted(HM.WHEEL_OFF):
 r.out.lasers_on = False
 r.play("stars", 2)
 check("lasers switched off: they stay on", glow() == 255, glow())
+r.play("aurora", 2)
+check("...but not in Aurora, which has its rings either way", glow() == 0, glow())
 
 print("many-coloured scenes")
 rows = Rig().play("disco", 6, paint=lambda s, t: BLUE if s % 20 else RED)
