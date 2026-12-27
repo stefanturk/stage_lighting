@@ -168,7 +168,11 @@ def main():
             pg.wait_for_function("document.getElementById('fog-next').textContent.includes('skip')")
             check("the wait counts down", fog()["ready_in_s"] > 400 and nxt()[0].isdigit() and ":" in nxt(), nxt())
             shot("wait")
-            pg.click("#fog-next")
+            box = pg.locator("#fog-next-row").bounding_box()
+            pg.evaluate("window._n = 0; new MutationObserver(m => window._n += m.length).observe(document.getElementById('fog-next'), {childList: true})")
+            pg.wait_for_timeout(2000)
+            check("the countdown is only rewritten when it changes", pg.evaluate("window._n") <= 3, pg.evaluate("window._n"))
+            pg.mouse.click(box["x"] + 6, box["y"] + 4)      # a corner of the row, on the label's side
             pg.wait_for_timeout(900)
             check("a tap skips it", fog()["ready_in_s"] == 0 and nxt().startswith("ready") and pg.is_disabled("#fog-next")
                   and not fog()["firing"], nxt())
