@@ -82,6 +82,7 @@ class _Eng(object):
     skip_current_light = sl.SceneEngine.skip_current_light
     undo_mapping = sl.SceneEngine.undo_mapping
     cancel_mapping = sl.SceneEngine.cancel_mapping
+    done_mapping = sl.SceneEngine.done_mapping
     finish_mapping_scan = sl.SceneEngine.finish_mapping_scan
     _abandon_mapping_scan = sl.SceneEngine._abandon_mapping_scan
     _finish_mapping = sl.SceneEngine._finish_mapping
@@ -344,6 +345,42 @@ check("a moved light's id followed it to its new slot", ids.get("5") == "ID-S1",
 check("an emptied slot carries no stale id", "3" not in ids, "ids=%s" % ids)
 sl._last_scan_ids.clear()
 _PREV_SETTINGS["device_id_map"] = {}
+
+print("\n=== Done mid-place: what was placed stays, the rest go back to their old spots ===")
+e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
+e.start_remap()
+e.toggle_remap_position(1)
+e.toggle_remap_position(3)
+e._place_now()
+first = e._mapping_ips[e._mapping_current]
+other = (set((MAP6[1], MAP6[3])) - {first}).pop()
+e.assign_mapping_position(5)
+e.done_mapping()
+check("the placed light has its new spot", e.light_map[5] == first, e.light_map)
+check("the one not reached is back where it was", e.light_map[MAP6.index(other)] == other, e.light_map)
+check("no light was lost", {x for x in e.light_map if x} == {x for x in MAP6 if x}, e.light_map)
+check("strips that stayed keep their direction", all(e._strip_dir.get(i) == d for i, d in DIRS.items()
+      if i < 6 and e.light_map[i] == MAP6[i] and i in e._strip_indices), (e._strip_dir, DIRS))
+check("the session is over", not e._mapping_active and not e._remap_active)
+e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
+e.start_remap()
+e.toggle_remap_position(1)
+e._place_now()
+e.done_mapping()
+check("Done with nothing placed changes nothing", e.light_map == MAP6, e.light_map)
+# a full Map left early: every light is in the session, one placed, one left out on purpose
+e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
+e._mapping_ips = [ip for ip in MAP6 if ip]
+e._mapping_old_map, e._remap_retained, e._mapping_grid_size, e._mapping_active = list(MAP6), None, 6, True
+a, out = 0, len(e._mapping_ips) - 1
+free = MAP6.index(None) if None in MAP6 else 5
+e._mapping_assignments, e._mapping_excluded_disc = [(a, free)], {out}
+placed, left_out = e._mapping_ips[a], e._mapping_ips[out]
+e.done_mapping()
+check("full Map: the placed light moved, once", e.light_map[free] == placed and e.light_map.count(placed) == 1, e.light_map)
+check("...the one left out stays out", left_out not in e.light_map, e.light_map)
+check("...every other light stays where it was", all(e.light_map[i] == ip for i, ip in enumerate(MAP6)
+      if ip and ip not in (placed, left_out) and i != free), (e.light_map, MAP6))
 
 print("\n=== Cancel mid-place: the map comes back and so does the show ===")
 e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)

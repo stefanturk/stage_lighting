@@ -1046,7 +1046,7 @@ class _EngineMappingRemapMixin:
                   % (len(new), "" if len(new) == 1 else "s", "it" if len(new) == 1 else "them"), sev=1, gap=0)
         return len(new)
 
-    def _finish_mapping(self):
+    def _finish_mapping(self, keep_rest=False):
         grid_size = self._mapping_grid_size if self._mapping_grid_size > 0 else len(self._mapping_ips)
         disabled = self._mapping_disabled_positions
         # A remap re-places only the lights that were PULLED. Starting from a blank grid here —
@@ -1059,6 +1059,16 @@ class _EngineMappingRemapMixin:
         for disc_idx, stage_idx in self._mapping_assignments:
             if 0 <= stage_idx < grid_size and stage_idx not in disabled:
                 new_map[stage_idx] = self._mapping_ips[disc_idx]
+        kept = {}                       # stage index -> light that stays where it was
+        if retained is not None:
+            kept = {i: ip for i, ip in enumerate(retained) if ip}
+        if keep_rest and "0.0.0.0" not in self._mapping_ips:        # (0.0.0.0: Simulate's pretend lights)
+            # Left early (done_mapping): a light not reached keeps its old spot, unless something was put
+            # there or it was left out on purpose.
+            gone = set(new_map) | {self._mapping_ips[d] for d in self._mapping_excluded_disc}
+            for i, ip in enumerate(self._mapping_old_map[:grid_size]):
+                if ip and ip not in gone and new_map[i] is None and i not in disabled:
+                    new_map[i] = kept[i] = ip
         # Per-segment devices: ip -> [cell per segment]. Segment 1's cell holds the IP in new_map
         # (via _mapping_assignments above); segments 2..N occupy extra cells that must be RESERVED so
         # the skipped-light fill below can't drop another device onto them.
@@ -1140,10 +1150,9 @@ class _EngineMappingRemapMixin:
         # alone, which during a remap means every strip the operator did NOT pull silently loses
         # its direction and comes back with its segments running the wrong way, with nothing in
         # the UI to explain it. Retained lights keep their stage index, so the old keys still fit.
-        if retained is not None:
-            for i, ip in enumerate(retained):
-                if ip and i in self._strip_indices and i in self._strip_dir:
-                    strip_dir[i] = self._strip_dir[i]
+        for i in kept:
+            if i in self._strip_indices and i in self._strip_dir:
+                strip_dir[i] = self._strip_dir[i]
         for disc_idx, stage_idx in self._mapping_assignments:
             if stage_idx in self._strip_indices:
                 strip_dir[stage_idx] = self._mapping_dirs.get(disc_idx, 1)

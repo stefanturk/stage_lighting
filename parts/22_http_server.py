@@ -1906,6 +1906,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/mapping/undo":
                 engine.undo_mapping()
                 self._json({"ok": True})
+            elif self.path == "/mapping/done":
+                engine.done_mapping()
+                self._json({"ok": True})
             elif self.path == "/mapping/cancel":
                 engine.cancel_mapping()
                 self._json({"ok": True})

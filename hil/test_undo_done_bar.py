@@ -3,8 +3,8 @@
 
 Static check on ui/index.html (no browser): every <button> labelled Undo or Done is a .bar-undo / .bar-done inside a
 .panel-footer or the Admin footer, never loose in a panel body or pinned somewhere else; each such bar holds exactly one
-of each, Undo directly before Done as the last two buttons. The Map wizard's own bar (.mapping-footer: Undo steps back
-a light just placed, Cancel leaves the wizard) is the one documented exception, and no second "Done" is allowed there.
+of each, Undo directly before Done as the last two buttons. The Map screens' bars (.mapping-footer) end in the same pair. No button says Cancel (2026-12-27), except the one that
+drops a name being typed in the shared channels block.
 Then, in headless Chromium: every window's Undo and Done are the same size, on one line, Undo left of Done, and Undo
 is greyed until something is undoable.
 
@@ -50,10 +50,9 @@ def main():
         pair = body[before.rfind('<div class="bar-pair">'):].split("</div>")[0]
         if m.group(0) in pair and re.findall(r">\s*(\w+)\s*</button>", pair) == ["Undo", "Done"]:
             continue                                            # the stage screen's own pair
-        if before.rfind('class="mapping-footer"') > before.rfind('</div>\n  </div>') and m.group(1) == "Undo":
-            continue                                            # the Map wizard's own Undo
         loose.append(m.group(0)[:80])
-    check("no Undo/Done outside a bar (except the Map wizard's Undo)", not loose, str(loose))
+    check("no Undo/Done outside a bar ", not loose, str(loose))
+    check("no Cancel or Exit button on the page", not re.findall(r'<button\b[^>]*>\s*(?:Cancel|Exit)\s*</button>', body, re.I))
     check("the old top-pinned Undo is gone", "win-undo" not in html and 'id="admin-undo"' not in html)
 
     try:

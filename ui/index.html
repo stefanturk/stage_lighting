@@ -2192,8 +2192,6 @@
     }
     .map-footer-btn:active { background: #2a2a2a; }
     .map-footer-btn.hidden { display: none; }
-    .map-footer-cancel { border-color: #633; color: #c66; }
-    .map-footer-cancel:active { background: #2a1a1a; }
     .map-footer-rescan { border-color: #2a5a2a; color: #6a6; }
     /* ── Mic Lights: stage picker, reused inside the Inputs panel ── */
     .mic-stage { display: flex; flex-direction: column; gap: 10px; align-items: center; margin-bottom: 16px; }
@@ -2807,7 +2805,7 @@
     <div class="mapping-progress" id="mapping-progress"></div>
     <!-- All controls in one bottom toolbar. Order is the owner's, set 2026-09-13: the two buttons
          that START something (Search Again, Remap) lead, the panels sit in the middle, and
-         the three that BACK OUT of something (Simulate, Undo, Cancel) trail — so the destructive
+         the three that end or step back (Simulate, Undo, Done) trail — so the destructive
          end of the row is always the same end, which matters when reaching for it in the dark.
          Search Again and Simulate keep their existing show/hide logic; they just occupy new
          positions when shown.
@@ -2827,8 +2825,10 @@
       <button id="signals-btn" class="map-footer-btn" onclick="openSignalModal()">SNR</button>
       <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
       <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
-      <button class="map-footer-btn" onclick="mappingUndo()">Undo</button>
-      <button class="map-footer-btn map-footer-cancel" onclick="mappingCancel()">Cancel</button>
+      <div class="bar-pair">
+        <button class="bar-undo" onclick="mappingUndo()">Undo</button>
+        <button class="bar-done" onclick="mappingDone()" title="Keeps the lights you placed. The rest stay where they were">Done</button>
+      </div>
     </div>
   </div>
 
@@ -9470,10 +9470,10 @@ var qrcode = function() {
     fetch('/mapping/undo', { method: 'POST' }).catch(() => {});
   }
 
-  function mappingCancel() {
+  function mappingDone() {
     simulateMode = false;
     closeGridConfig();
-    fetch('/mapping/cancel', { method: 'POST' }).catch(() => {});
+    fetch('/mapping/done', { method: 'POST' }).catch(() => {});
   }
 
   function mappingRetry() {

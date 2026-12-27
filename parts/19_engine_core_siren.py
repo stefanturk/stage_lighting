@@ -1732,6 +1732,14 @@ class _EngineCoreSirenMixin:
         self._mapping_current_seg = 1
         self._light_mapping_bulb(disc_idx)
 
+    def done_mapping(self):
+        """The Map screen's Done (2026-12-27, it was a Cancel that threw everything away): lights placed so
+        far keep their new spots, the ones not reached yet go back to their old ones. Nothing placed: just leave."""
+        if self._mapping_active and self._mapping_assignments:
+            self._finish_mapping(keep_rest=True)
+        else:
+            self.cancel_mapping()
+
     def cancel_mapping(self):
         """Cancel out of the mapping overlay. If nothing ever actually left the pre-mapping state
         (see _mapping_touched_lights — scanning, grid-config, Rows/Devices toggles never drive the
