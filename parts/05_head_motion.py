@@ -774,7 +774,12 @@ class HeadMotion:
     # left limit is the top of the range.
     LIMIT_SPOTS = ("limit_l", "limit_r", "limit_f", "limit_b")
     # limit_f / limit_b (2026-12-11): the same idea for the lean. Only the TILT of the saved spot is used:
-    # the most a scene may lean the beam forward (limit_f, a positive lean) and back (limit_b, a negative one).
+    # how low the beam may go toward the audience (limit_f) and toward the band (limit_b). They protect
+    # people's eyes, so they go by where the beam really points, whichever way the head is turned, blended
+    # smoothly round the circle, and no scene may break them (see _guard). Until 2026-12-27 limit_f capped a
+    # positive lean and limit_b a negative one, so a head turned round used the wrong one.
+    # limit_l / limit_r are the room's edges: these scenes, whole turns by design, ignore them.
+    FULL_TURN_SCENES = frozenset(("siren", "lightsabers", "radar", "jellyfish", "disco"))
     LIMIT_MIN_W = 10.0          # a squeeze target narrower than this: use the whole limited range
     SPOTS = ("audience", "stage", "mic1", "mic2", "mic3", "mic4", "disco") + LIMIT_SPOTS
     SPOT_SCENES = ("audience", "stage")     # sway round their saved spot
@@ -804,8 +809,8 @@ class HeadMotion:
         return (lo, hi) if lo <= hi else (hi, lo)       # set the wrong way round: swapped
 
     def _tilt_limits_of(self, start):
-        """(lo, hi) lean degrees a scene's move may use on head `start`, or None when neither the Front nor the Back
-        limit is set. One side unset: that side is the full lean."""
+        """(-back, front): the lowest lean on head `start` toward the band and toward the audience, or None when
+        neither the Front nor the Back limit is set. One side unset: that side is the full lean."""
         f = (self.spots.get("limit_f") or {}).get(str(start))
         b = (self.spots.get("limit_b") or {}).get(str(start))
         if not f and not b:
@@ -813,6 +818,25 @@ class HeadMotion:
         hi = max(0.0, float(f[1])) if f else self.MAX_LEAN_DEG
         lo = min(0.0, float(b[1])) if b else -self.MAX_LEAN_DEG
         return (lo, hi)
+
+    def _guard(self, start, pan, tilt, span=None):
+        """The lean `tilt` kept off people's eyes for a beam at (pan, tilt), real frame. The lowest it may
+        go is the Front limit facing the audience, the Back limit facing the band, and a smooth blend of
+        the two in between. `span` = the (least, most) lean the scene uses: a move that would go too low
+        is then fitted under the limit, keeping some of its nod, instead of lying flat against it."""
+        lim = self._tilt_limits_of(start)
+        if lim is None:
+            return tilt
+        face = math.cos(math.radians(pan - self._aim))
+        if tilt < 0.0:
+            face = -face                    # leaning past upright: the beam is on the other side
+        low = -lim[0] + (lim[1] + lim[0]) * (1.0 + face) / 2.0
+        a = abs(tilt)
+        if span is not None and span[1] > low:
+            lo, hi = span
+            to = min(lo, low - min(hi - lo, 0.25 * low))
+            a = to + (a - lo) * (low - to) / max(1e-6, hi - lo) if hi - lo > 1e-6 else low
+        return math.copysign(max(0.0, min(a, low)), tilt)
 
     @classmethod
     def _squeeze(cls, a, b, lo, hi):
@@ -2055,9 +2079,10 @@ class HeadMotion:
         return cache[key]
 
     def _tilt_range(self, start, k, n, side, d, now, beat_s, eng):
-        """(lo, hi): the lean the current scene's move sweeps on this head, measured the same way as _pan_range."""
-        poses = self._probe_poses(start, k, n, side, d, now, beat_s, eng)
-        return min(t for _, t in poses), max(t for _, t in poses)
+        """(least, most): how far from upright the current scene's move leans this head, measured the same way
+        as _pan_range."""
+        ts = [abs(t) for _, t in self._probe_poses(start, k, n, side, d, now, beat_s, eng)]
+        return min(ts), max(ts)
 
     def _probe_poses(self, start, k, n, side, d, now, beat_s, eng):
         """[(pan, tilt)] along RANGE_CYCLES cycles of the scene's move on this head, cached per scene, head and aim."""
@@ -2458,31 +2483,25 @@ class HeadMotion:
         levels = {}
         for start, (k, n, side, d) in team.items():
             pan, tilt, want = self._posed(start, k, n, side, d, now, beat_s, eng)
-            squeeze, fold = None, False
+            squeeze, fold, aimed = None, False, False
             if name in self.SPOT_SCENES and str(start) in (self.spots.get(name) or {}):
                 # a saved spot: the scene's own sway, centred there instead (aimed by hand, so
                 # the swivel's limits don't apply)
                 c = self._spot_default(name, side)
                 sp = self.spot(name, start, side)
                 pan, tilt = sp[0] + pan - c[0], sp[1] + tilt - c[1]
+                aimed = True
             else:
-                lim = self._limits_of(start)
-                tlim = self._tilt_limits_of(start)
-                if tlim is not None:
-                    # Front/back limits (2026-12-11): the lean squeezed inside them, the same way
-                    ta, tb = self._tilt_range(start, k, n, side, d, now, beat_s, eng)
-                    tsq = self._squeeze(ta, tb, tlim[0], tlim[1])
-                    tilt = tsq(tilt)
+                lim = None if name in self.FULL_TURN_SCENES else self._limits_of(start)
                 if lim is not None:
                     # Left/right limits: the whole move squeezed inside them, and a lean past
                     # upright folded back (it would face the other way, toward the wall)
                     a, b, fold = self._pan_range(start, k, n, side, d, now, beat_s, eng, lim)
                     squeeze = self._squeeze(a, b, lim[0], lim[1])
                     pan, tilt = squeeze(pan), (self._fold_tilt(tilt) if fold else tilt)
-                if tlim is not None:
-                    tilt = max(tlim[0], min(tlim[1], tilt))
-                    if squeeze is None:
-                        squeeze = lambda p: p        # the wake-up X below keeps its lean inside the limits too
+                if self._tilt_limits_of(start) is not None:
+                    tilt = self._guard(start, pan, tilt,
+                                       self._tilt_range(start, k, n, side, d, now, beat_s, eng))
             if name == "siren":
                 tints[start] = siren[(k + flip) % 2]
             if name in self.BEAM_TWINKLE:
@@ -2503,9 +2522,6 @@ class HeadMotion:
                 (rp, rt), w, ro_lit = ro
                 if squeeze is not None:     # the wake-up X keeps inside the limits too
                     rp, rt = squeeze(rp), (self._fold_tilt(rt) if fold else rt)
-                    tl = self._tilt_limits_of(start)
-                    if tl is not None:
-                        rt = max(tl[0], min(tl[1], rt))
                 pan, tilt = pan + (rp - pan) * w, tilt + (rt - tilt) * w
                 if ro_lit:
                     want = 1.0
@@ -2530,6 +2546,11 @@ class HeadMotion:
                 want = 1.0
             tilt = max(-self.MAX_LEAN_DEG, min(self.MAX_LEAN_DEG, tilt))
             pan = max(-self.MAX_PAN_DEG, min(self.MAX_PAN_DEG, pan))
+            # The eye guard has the last word on every scene, whatever blended in above (a glide from the
+            # last scene, the wake-up X). Only a beam on its way to, on, or back from a place aimed by hand
+            # is let past it.
+            if not (aimed or ovr or hw > 0.0 or self._ov_w.get(start, 0.0) > 0.0 or self.pose_try is not None):
+                tilt = self._guard(start, pan, tilt)
             self.pos[start] = (pan, tilt)
             if start in hand:
                 want = 1.0

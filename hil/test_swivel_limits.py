@@ -98,7 +98,7 @@ def run(scene, spots=None, secs=30.0, setup=None, probe_at=None):
 
 
 LIM = {"limit_l": {str(A): [100.0, 45.0]}, "limit_r": {str(A): [-60.0, 45.0]}}
-for scene in ("mirror", "rainbow", "radar"):
+for scene in ("mirror", "rainbow", "shift"):
     base, _ = run(scene)
     other, _ = run(scene, {"limit_l": {str(B): [100.0, 45.0]}, "limit_r": {str(B): [-60.0, 45.0]}})
     wide, _ = run(scene, {"limit_l": {str(A): [220.0, 45.0]}, "limit_r": {str(A): [-220.0, 45.0]}})
@@ -128,8 +128,13 @@ s_lim, _ = run("stage", stp)
 s_free, _ = run("stage", {"stage": {str(A): [170.0, 50.0]}})
 check("saved_spot_scene_exempt (Stage with a saved spot)", s_lim[A] == s_free[A])
 
-p0, _ = run("radar", LIM)
-p1, _ = run("radar", LIM, probe_at=600)
+for scene in sorted(HM.FULL_TURN_SCENES):
+    a, _ = run(scene, LIM, secs=12)
+    b, _ = run(scene, secs=12)
+    check("%s goes all the way round, whatever the room's edges" % scene, a[A] == b[A])
+
+p0, _ = run("mirror", LIM)
+p1, _ = run("mirror", LIM, probe_at=600)
 check("sampling_restores_state", p0[A] == p1[A] and p0[B] == p1[B])
 
 _, hm = run("mirror", LIM, secs=1.0)
@@ -159,21 +164,66 @@ check("tilt_limits_of back only", hm._tilt_limits_of(70) == (-20.0, HM.MAX_LEAN_
 hm.spots = {}
 check("tilt_limits_of none", hm._tilt_limits_of(70) is None)
 check("front/back are Pointing targets", {"limit_f", "limit_b"} <= set(HM.SPOTS))
+import math                                                        # noqa: E402
+
+
+def worst(poses, front, back):
+    """How far below the allowed line any beam goes: worked out from the beam's direction in the room,
+    not with the code's own formula. Level = 90 from straight up."""
+    bad = -999.0
+    aim = float(DMX.head.get("aim_offset_deg", 0.0) or 0.0)
+    for p in poses:
+        if not p:
+            continue
+        az, t = math.radians(p[0] - aim), math.radians(p[1])
+        x, y, up = math.sin(t) * math.cos(az), math.sin(t) * math.sin(az), math.cos(t)  # x: the audience
+        flat = math.hypot(x, y)
+        lean = math.degrees(math.atan2(flat, up))
+        toward = x / flat if flat > 1e-9 else 0.0
+        bad = max(bad, lean - ((front + back) / 2.0 + (front - back) / 2.0 * toward))
+    return bad
+
+
 TL = {"limit_f": {str(A): [0.0, 40.0]}, "limit_b": {str(A): [0.0, -15.0]}}
 for scene in ("mirror", "rainbow", "radar"):
     base, _ = run(scene)
     other, _ = run(scene, {"limit_f": {str(B): [0.0, 40.0]}, "limit_b": {str(B): [0.0, -15.0]}})
     check("unlimited_head_unchanged tilt (%s)" % scene, base[A] == other[A])
     lim, _ = run(scene, TL)
-    ts = [p[1] for p in lim[A][400:] if p]
-    check("lean stays inside front/back (%s)" % scene, all(-15.0 - 1e-6 <= t <= 40.0 + 1e-6 for t in ts),
-          (round(min(ts), 1), round(max(ts), 1)))
+    ts = [abs(p[1]) for p in lim[A] if p]
+    check("lean stays under the guard (%s)" % scene, worst(lim[A], 40.0, 15.0) <= 1e-6, worst(lim[A], 40.0, 15.0))
+    check("...still using some of it (%s)" % scene, max(ts) > 20.0, max(ts))
     free = [p[1] for p in base[A][400:] if p]
     check("...and the unlimited lean was wider (%s)" % scene, max(free) > 40.5 or min(free) < -15.5,
           (round(min(free), 1), round(max(free), 1)))
 both, _ = run("mirror", dict(LIM, **TL))
 check("left/right and front/back together",
-      all(-60.0 - 1e-6 <= p[0] <= 100.0 + 1e-6 and -15.0 - 1e-6 <= p[1] <= 40.0 + 1e-6 for p in both[A][400:] if p))
+      all(-60.0 - 1e-6 <= p[0] <= 100.0 + 1e-6 for p in both[A][400:] if p) and worst(both[A], 40.0, 15.0) <= 1e-6)
+
+print("The eye guard, every scene")
+aim = float(DMX.head.get("aim_offset_deg", 0.0) or 0.0)
+g = HM.__new__(HM)
+g._aim, g.spots = aim, {"limit_f": {"70": [0, 30]}, "limit_b": {"70": [0, -70]}}
+turn = [round(g._guard(70, aim + a, 90.0), 1) for a in (0, 90, 180, 270, 360)]
+check("front, side, back, side, front: a smooth blend, nothing extra at the sides", turn == [30, 50, 70, 50, 30], turn)
+check("leaning back while turned round is still the audience", round(g._guard(70, aim + 180, -90.0), 1) == -30.0)
+g.spots = {}
+check("no limits: all the way down", g._guard(70, aim, 90.0) == 90.0)
+SCENES = sorted(set(HM.HEAD_MOVES) - {"off"})
+low, held_low, jumps = {}, {}, {}
+for scene in SCENES:
+    for f, bk in ((35.0, 60.0), (70.0, 20.0)):
+        T2 = {"limit_f": {str(s): [0.0, f] for s in (A, B)}, "limit_b": {str(s): [0.0, -bk] for s in (A, B)}}
+        r, hm = run(scene, dict(T2, **(LIM if bk == 20.0 else {})), secs=14)
+        for s in (A, B):
+            low[scene] = max(low.get(scene, -999), worst(r[s], f, bk))
+        r, _ = run(scene, T2, secs=5, setup=lambda h: setattr(h, "held", (scene, 5000.0)))
+        held_low[scene] = max(worst(r[s], f, bk) for s in (A, B))
+check("no scene ever goes under it", max(low.values()) <= 1e-6, {k: round(v, 1) for k, v in low.items() if v > 1e-6})
+check("nor a held scene button", max(held_low.values()) <= 1e-6, {k: round(v, 1) for k, v in held_low.items() if v > 1e-6})
+spt = {"audience": {str(A): [aim, 85.0]}, "limit_f": {str(A): [0.0, 30.0]}}
+r, _ = run("audience", spt, secs=6)
+check("a place aimed by hand is still reached", max(p[1] for p in r[A] if p) > 75.0)
 hm = HM(ENG)
 hm.spots = {k: dict(v) for k, v in TL.items()}
 hm.clear_spot("limit_f", A)
@@ -189,8 +239,8 @@ with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 m = re.search(r"const PT_SPOTS = (\[.*?\]);", UI, re.S)
 spots = m.group(1) if m else ""
 check("Left limit and Right limit are Pointing targets, after the others",
-      "['limit_l', 'Left limit']" in spots and "['limit_r', 'Right limit']" in spots
-      and spots.index("'mic4'") < spots.index("'limit_l'") < spots.index("'limit_r'"), spots)
+      "['limit_r', 'Left limit']" in spots and "['limit_l', 'Right limit']" in spots
+      and spots.index("'mic4'") < spots.index("'limit_r'") < spots.index("'limit_l'"), spots)
 check("...no Stationary tab on them", "limit" not in re.search(r"const PT_STAT_SPOTS = \[.*?\];", UI).group(0))
 check("No limit button sends point_clear", "No limit" in UI and "point_clear" in UI)
 fav = UI[UI.index("function buildFavoritesView"):UI.index("function _updateFavoritesRings")]

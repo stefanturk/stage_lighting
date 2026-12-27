@@ -1214,7 +1214,7 @@
     #fog-next:disabled { opacity: 1; color: #fff; }
     #fog-next-row { cursor: pointer; touch-action: manipulation; }
     #fog-next-row * { pointer-events: none; }
-    #fog-next { min-height: 48px; }
+    #fog-next { min-height: 42px; }
     #fog-tank {
       --heat: 120;                      /* hue: 120 green (weak) .. 0 red (full) */
       --k: 0;                           /* 0..1 strength: where the knob rides and how full the tank is */
@@ -10800,13 +10800,15 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
                     ['mic1', 'Mic 1'], ['mic2', 'Mic 2'],
                     ['mic3', 'Mic 3'], ['mic4', 'Mic 4'],
                     // last, so on the iPad the two wrap onto a line of their own
-                    ['limit_l', 'Left limit'], ['limit_r', 'Right limit'],
+                    // limit_l is the RIGHT one: named from the stage at first, which was backwards from
+                    // where you stand to aim (2026-12-27). The keys stay, so saved limits keep their edge.
+                    ['limit_r', 'Left limit'], ['limit_l', 'Right limit'],
                     ['limit_f', 'Front limit'], ['limit_b', 'Back limit']];
   // Left limit / Right limit (2026-11-24): how far a swivel may turn each way in the scenes
   // (a wall beside it). Only the turn counts; the lean just shows where the beam lands. A
   // swivel with no saved limit there has none -- its scenes turn freely that way.
-  // Front limit / Back limit (2026-12-11): the same for the lean. Only the lean counts there; a scene's tilt is squeezed
-  // between them. Front = how far it may lean forward, Back = how far back.
+  // Front limit / Back limit (2026-12-11): how low the beam may go toward the audience / toward the band, to keep it off
+  // people's eyes. Only the lean counts there; it blends round the sides (HeadMotion._guard).
   const PT_LIMIT_SPOTS = ['limit_l', 'limit_r', 'limit_f', 'limit_b'];
   const _ptSaved = (spot, head) => ((headPoint && headPoint.saved && headPoint.saved[spot]) || [])
     .includes(String(head));
@@ -10981,7 +10983,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
         _renderPointing();
       };
       box.appendChild(row);
-      const _lim = { limit_l: ['turning further left', 'turns'], limit_r: ['turning further right', 'turns'],
+      const _lim = { limit_r: ['turning further left', 'turns'], limit_l: ['turning further right', 'turns'],
                      limit_f: ['leaning further forward', 'leans'], limit_b: ['leaning further back', 'leans'] }[spot];
       note(_ptSaved(spot, h)
         ? `Scenes keep Swivel ${_swivelNum(h)} from ${_lim[0]} than this.`
