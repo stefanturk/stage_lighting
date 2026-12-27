@@ -2323,6 +2323,7 @@ class HeadMotion:
         self.beats += dt / beat_s
         # The tap chase (holding the playing scene): the same move, faster (HOLD_SPEED_MULT)
         hold = bool(getattr(eng, "_tapchase_active", False)) and name not in self.NO_X
+        dmx.wheel_whip = hold and name == "rainbow"     # Color-Wheel swivels, see WHEEL_WHIP_S
         self._hold_w = self._approach(self._hold_w, hold, dt, self.HOLD_IN_S, self.HOLD_OUT_S)
         hold_mult = 1.0 + (self.HOLD_SPEED_MULT - 1.0) * self._ease(self._hold_w)
         if "beats" in spec:

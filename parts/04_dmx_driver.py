@@ -247,6 +247,9 @@ class DmxOutput:
     # The wheel turns past every colour on the way, so the beam is dark while it does. The time is
     # a GUESS: this much, plus this much a slot.
     WHEEL_TURN_S = (0.10, 0.05)
+    # The whip (`wheel_whip`, holding Rainbow while it plays): the wheel is sent end to end and turned
+    # round as it arrives, lit all the way, so it never rests on a colour. 0.7 s each way, by eye.
+    WHEEL_WHIP_S = 0.7
     # The AMKI "15 Eyes" laser/LED party light (YSH-502), one of it, settings "dmx" -> "amki".
     # 11 channels, confirmed by eye 2026-10-17 (manual + poking, rig paused):
     #   1 mode (0 = DMX; higher = its own sound/auto shows)   2/3 red laser left/right
@@ -515,7 +518,9 @@ class DmxOutput:
         self._head_last = {}        # head start -> last non-black colour the scene painted
         self._head_lvl = {}         # head start -> 0..1 its RGBW level as last written
         self._head_dim = {}         # head start -> 0..1 the dimmer HeadMotion asked for
+        self.wheel_whip = False     # see WHEEL_WHIP_S
         self._wheel_at, self._wheel_dark = {}, {}       # wheel swivel -> slot last sent; dark until
+        self._whip_t0 = None
         self._head_cut = set()      # heads whose beam is cut to black (see BEAM_CUT)
         self._serial = None
         self._wire_free = 0.0       # monotonic time the last serial frame is off the wire
@@ -755,8 +760,21 @@ class DmxOutput:
         return max(0, min(139, int(min(cls.WHEEL_SLOTS, key=off)[0])))
 
     def _wheel_masked(self, frame, now):
-        """`frame` with each Color-Wheel swivel dark while its wheel turns to a new slot."""
+        """`frame` with each Color-Wheel swivel dark while its wheel turns to a new slot; or, during
+        the whip, with every wheel sent from end to end and lit."""
         out = None
+        if not self.wheel_whip:
+            self._whip_t0 = None
+        else:
+            if self._whip_t0 is None:
+                self._whip_t0 = now
+            far = int((now - self._whip_t0) / self.WHEEL_WHIP_S) % 2 == 0
+            slot = self.WHEEL_SLOTS[-1 if far else 0][0]
+            out = bytearray(frame)
+            for st in self.wheel_starts:
+                out[st - 1 + int(self.wheel["colour"]) - 1] = self._wheel_at[st] = slot
+            self._wheel_dark.clear()
+            return bytes(out)
         for st in self.wheel_starts:
             slot = frame[st - 1 + int(self.wheel["colour"]) - 1]
             was = self._wheel_at.get(st, slot)
@@ -1182,7 +1200,8 @@ class DmxOutput:
                    or self.multi or self.backend in ("serial", "artnet", "plug")
                    or (dirty and self.delay_s <= 0))
             fog = self.fog_now(now)
-            due = due or fog != self._fog_sent or bool(self._wheel_dark)
+            due = due or fog != self._fog_sent or bool(self._wheel_dark) \
+                or self.wheel_whip or self._whip_t0 is not None
             played = delayed
             target = delayed if due else None
             frame = None

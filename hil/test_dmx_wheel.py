@@ -81,6 +81,14 @@ seen = [lit(35, 0), lit(35, .1), lit(75, 1.0), lit(75, 1.2), lit(75, 1.35), lit(
 check("dark while the wheel turns, longer for a longer turn", [x > 0 for x in seen] ==
       [True, True, False, False, True, False, True], seen)
 
+d.wheel_whip = True
+w = [d._wheel_masked(f(35), 10 + t) for t in (0, .5, .75, 1.35, 1.45)]
+check("the whip goes end to end every 0.7 s", [x[s + 1] for x in w] == [75, 75, 5, 5, 75], [x[s + 1] for x in w])
+check("...and stays lit", all(x[s - 1 + 5] for x in w))
+d.wheel_whip = False
+check("letting go: dark, then back on the scene's colour",
+      [lit(35, 11.5) > 0, lit(35, 12.5) > 0] == [False, True] and d._wheel_masked(f(35), 13)[s + 1] == 35)
+
 print("slots")
 old = D.WHEEL_SLOTS
 D.WHEEL_SLOTS = [(0, (255, 255, 255)), (20, (255, 0, 0)), (40, (0, 0, 255))]

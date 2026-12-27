@@ -36,6 +36,15 @@ ENG.light_map = ["dmx:%d" % RGBH, "dmx:%d" % WH]
 hm = HM(ENG)
 ENG.heads = hm
 
+print("holding Rainbow while it plays")
+whip = []
+for scene, held in (("rainbow", False), ("rainbow", True), ("mirror", True), ("rainbow", False)):
+    ENG.set_scene(scene, instant=True, reason="test")
+    ENG._tapchase_active = held
+    hm._tick(dmx, 4000.0 + len(whip), 0.025)
+    whip.append(dmx.wheel_whip)
+check("the wheel whips only then", whip == [False, True, False, False], whip)
+
 for scene in ("mirror", "rainbow", "shift", "stars", "radar", "all", "strobe", "off"):
     ENG.set_scene(scene, instant=True, reason="test")
     t, pans, dims, tilts = 5000.0, [], [], []
