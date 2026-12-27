@@ -9,10 +9,6 @@ class _EngineMappingRemapMixin:
             return          # a full Map is already mid-placement; refuse rather than half-unwind it
         if getattr(self, "_air", None) is not None:
             self.air_test_stop("Remap opened")
-        # Take over the map session's scan rather than starting a second one and making the
-        # operator wait twice. Holding Map scans and never touches a light — that is exactly what
-        # _mapping_touched_lights records — so the session can be dropped for free. cancel_mapping()
-        # is NOT the way to drop it: it clears _mapping_ips, throwing the scan away.
         self._stop_mapping_loop()
         self._mapping_active = False
         self._mapping_grid_configured = False
@@ -22,8 +18,6 @@ class _EngineMappingRemapMixin:
         self._remap_selected = set()
         self._remap_moves = []
         self._remap_scan_ips = list(self._mapping_ips)
-        if not self._remap_scan_ips and not self._mapping_scanning:
-            self.rescan_mapping()   # entered without a scan in hand; still touches no lights
 
     def toggle_remap_position(self, stage_idx):
         """Pull a light off the map, or put it back. Pick phase only, and it changes a dot on the
@@ -49,6 +43,7 @@ class _EngineMappingRemapMixin:
             # search, keep its lights, and let the next tap place them.
             self.finish_mapping_scan()
             return
+        self._identify_end()
         pulled = sorted(self._remap_selected)
         queue = [self.light_map[i] for i in pulled] + self._remap_new_ips()
         if not queue:
@@ -129,11 +124,11 @@ class _EngineMappingRemapMixin:
         return True
 
     def add_light(self, addr, dst):
-        """Remap: put a NEW wired light straight onto the EMPTY square `dst`. No identify blink: its
-        address already says which light it is. True when it was added."""
+        """Map: put a NEW light straight onto the EMPTY square `dst`. A wired one's address says which it is;
+        a wireless one blinks while it is picked (identify). True when it was added."""
         if not self._remap_active or self._remap_phase != "pick":
             return False
-        if not is_dmx(addr) or addr not in self._remap_new_ips():
+        if addr not in self._remap_new_ips():
             return False
         if not 0 <= dst < len(self.light_map) or self.light_map[dst]:
             return False
@@ -143,6 +138,7 @@ class _EngineMappingRemapMixin:
     def _move_or_add(self, src, dst, addr, record):
         """The map change behind move_light, add_light and their undo: square `src` moves to `dst`, or
         with src None `dst` becomes `addr` (None = taken off again)."""
+        self._identify_end()
         n = len(self.light_map)
         with self._scene_lock:
             self._kill()
@@ -158,10 +154,18 @@ class _EngineMappingRemapMixin:
                 self.virtual.resize(n)
                 self.offline_indices = {(dst if i == src else i) for i in self.offline_indices}
                 self._strip_dir = {(dst if k == src else k): v for k, v in self._strip_dir.items()}
+                if src is None:
+                    self._strip_dir.pop(dst, None)
                 self._resolve_seg_counts()
+                if src is None and dst in self._strip_indices:
+                    self._strip_dir[dst] = 1
                 self._build_slots()
                 prev_ids = load_settings().get("device_id_map", {}) or {}
                 ids = {(str(dst) if k == str(src) else k): v for k, v in prev_ids.items()}
+                if src is None:         # the light's serial, so it is found again on another address
+                    ids.pop(str(dst), None)
+                    if addr and _last_scan_ids.get(addr):
+                        ids[str(dst)] = _last_scan_ids[addr]
                 save_settings(new_map)
                 self._clear_mic_light_picks()
                 save_settings_keys(strip_dir={str(k): v for k, v in self._strip_dir.items()},
@@ -192,6 +196,7 @@ class _EngineMappingRemapMixin:
         """Leave Remap from the PICK phase. Nothing was touched, so there is nothing to restore."""
         if not self._remap_active or self._remap_phase != "pick":
             return
+        self._identify_end()
         self._remap_active = False
         self._remap_phase = None
         self._remap_selected = set()
@@ -267,64 +272,153 @@ class _EngineMappingRemapMixin:
         """The Done button: stop searching and keep every light found so far."""
         self._mapping_scan_stop.set()
 
-    def rescan_mapping(self):
-        """Re-run light discovery while staying in mapping mode."""
+    def find_lights(self):
+        """Devices > Find lights: search the Wi-Fi until Done or nothing new turns up. The show goes on, and
+        nothing on the map changes; what it finds is offered on Map (_remap_new_ips)."""
         if self._mapping_scanning:
             return
-        self._stop_mapping_loop()
         self._mapping_scanning = True
-        self._mapping_active = False
-        self._mapping_error = None
-        self._mapping_grid_configured = False
-        self._mapping_grid_size = 0
-        self._mapping_disabled_positions = set()
-        self._mapping_excluded_disc = set()
-        self._mapping_awaiting_depopulate = False
-        self._mapping_seg_depopulate = False
-        self._mapping_ips = []
-        self._mapping_current = 0
-        self._mapping_assignments = []
-        self._mapping_queue = []
-        self._mapping_history = []
-        self._mapping_assigned_positions = set()
-        self._mapping_seg_cells = {}
-        self._mapping_seg_holes = {}
-        self._mapping_seg_excluded_idx = {}
-        self._mapping_current_seg = 1
-        self._mapping_found_count = 0
-        self._mapping_found_bridge = 0
         self._mapping_lan_off_entries = []
-
+        self._found_ips = []
         gen = self._new_mapping_scan()
 
-        def _do_rescan():
-            _ensure_bridge_prefixes_detected()
-            def _on_found(found):
-                if gen == self._mapping_scan_gen:
-                    self._mapping_found_count = len(found)
-                    self._mapping_found_bridge = _count_bridged(found)
-            discovered = discover_govee_until(self._mapping_scan_stop,
-                                              hint_ips=[ip for ip in self._mapping_old_map if ip is not None],
-                                              on_found=_on_found)
-            if gen != self._mapping_scan_gen:
-                return      # cancelled mid-scan; this result belongs to nobody
-            self._mapping_scanning = False
-            self._mapping_lan_off_entries = govee_lan_off(discovered)
-            discovered = self._with_dmx(discovered)
-            if not discovered:
-                self._mapping_error = "no_lights"
-                return
-            self._mapping_found_count = len(discovered)
-            self._mapping_ips = discovered
-            self._mapping_current = 0
-            self._mapping_assignments = []
-            self._mapping_queue = []
-            self._mapping_history = []
-            self._mapping_assigned_positions = set()
-            # _mapping_active stays False until /mapping/grid is called
-            print(f"[Map] Rescan found {len(discovered)} light(s) — waiting for grid config")
+        def _run():
+            try:
+                _ensure_bridge_prefixes_detected()
 
-        threading.Thread(target=_do_rescan, daemon=True).start()
+                def _on_found(found):
+                    if gen == self._mapping_scan_gen:
+                        self._found_ips = list(found)
+                found = discover_govee_until(self._mapping_scan_stop,
+                                             hint_ips=[ip for ip in self.light_map if ip and not is_dmx(ip)],
+                                             on_found=_on_found)
+                if gen == self._mapping_scan_gen:       # else abandoned: the result is nobody's
+                    self._found_ips = list(found)
+                    self._mapping_lan_off_entries = govee_lan_off(found)
+                    print(f"[Find] {len(found)} wireless light(s) answered")
+            finally:
+                if gen == self._mapping_scan_gen:
+                    self._mapping_scanning = False
+        threading.Thread(target=_run, daemon=True).start()
+
+    # ── "Which light is this?" on the Map screen, with the show still running ────────────────
+    IDENT_MAX_S = 180.0         # a page that vanished can't leave a light blinking for longer
+    _ident = None               # {"idx" (None: not on the map), "ip", "stop", "thread"}
+    _ident_lock = threading.RLock()
+
+    def identify(self, idx=None, ip=None):
+        """Show which light is picked: the one on square `idx`, or new wireless light `ip`. A bulb blinks, a
+        strip on the map shows its green start and red end. Neither given: stop. True when one is showing."""
+        with self._ident_lock:
+            self._identify_end()
+            if not self._remap_active or self._remap_phase != "pick":
+                return False
+            if idx is not None:
+                ip = self.light_map[idx] if 0 <= idx < len(self.light_map) else None
+            elif ip is not None and (is_dmx(ip) or ip not in self._remap_new_ips()):
+                ip = None
+            if not ip:
+                return False
+            stop = threading.Event()
+            strip = idx is not None and idx in self._strip_indices and not is_dmx(ip)
+            t = threading.Thread(target=self._identify_strip if strip else self._identify_blink,
+                                 args=(idx, ip, stop), daemon=True)
+            self._ident = {"idx": idx, "ip": ip, "stop": stop, "thread": t}
+            t.start()
+            return True
+
+    def _identify_end(self):
+        with self._ident_lock:
+            d, self._ident = self._ident, None
+        if d:
+            d["stop"].set()
+            d["thread"].join(timeout=2)
+
+    def _identify_blink(self, idx, ip, stop):
+        end = time.monotonic() + self.IDENT_MAX_S
+        w = self._identify_white(200)
+        msg = lambda c: json.dumps({"msg": {"cmd": "colorwc", "data": {
+            "color": {"r": c[0], "g": c[1], "b": c[2]}, "colorTemInKelvin": 0}}}).encode()
+        bright, dim = msg(w), msg((1, 1, 1))
+
+        def show(on):
+            if idx is not None:                 # on the map: the same hold as a finger on the stage picture
+                self.set_ui_highlight([idx] if on else [])
+                return
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                _sendto_safe(s, bright if on else dim, ip, GoveeDriver.PORT, "mapping")
+            finally:
+                s.close()
+        on = True
+        try:
+            while not stop.is_set() and time.monotonic() < end:
+                show(on)
+                on = not on
+                stop.wait(0.6)
+        finally:
+            show(False)
+
+    def _identify_strip(self, idx, ip, stop):
+        end = time.monotonic() + self.IDENT_MAX_S
+        with self._strip_lock:
+            self._strip_mapping_suppress.add(ip)        # the scene keeps drawing it, nothing sends that
+        self._strip_cfg_dirty = True        # tell the strip workers now
+        pos, last_hit = 0, []
+        try:
+            while not stop.is_set() and time.monotonic() < end:
+                self.strips.frame(ip, self._strip_ends(self._seg_counts.get(idx, 2), self._strip_dir.get(idx, 1),
+                                                       pos, last_hit), force=True)
+                pos += 1
+                stop.wait(0.167)
+        finally:
+            with self._strip_lock:
+                self._strip_mapping_suppress.discard(ip)
+            self._strip_cfg_dirty = True
+            self.strips.rearm(ip)
+            self._strip_worker_rearm(ip)
+
+    def flip_strip(self, idx):
+        """Map: swap which end of the strip on square `idx` is its start. Saved, and live in the scene."""
+        if idx not in self._strip_indices:
+            return False
+        self._strip_dir[idx] = -self._strip_dir.get(idx, 1)
+        save_settings_keys(strip_dir={str(k): v for k, v in self._strip_dir.items()})
+        self._air_relayout(self._build_slots, reason="strip-flip")
+        return True
+
+    def set_light_segments(self, idx, n):
+        """Map: how many segments the light on square `idx` is driven as, for its whole type (as in Devices)."""
+        ip = self.light_map[idx] if 0 <= idx < len(self.light_map) else None
+        sku = _last_scan_devices.get(ip, "") if ip and not is_dmx(ip) else ""
+        if not sku:
+            return None
+        n = max(SEG_MIN, min(SEG_MAX, int(n)))
+        was = self._ident is not None and self._ident["idx"] == idx
+        self._identify_end()
+        merged = dict(load_settings().get("sku_segments", {}))
+        merged[sku] = n
+        save_settings_keys(sku_segments=merged)
+        self.strips.rearm(ip)           # a strip only takes a new length after it is woken again
+        self._resolve_seg_counts_live()
+        if was:
+            self.identify(idx)          # as a strip or a bulb, whichever it is now
+        return n
+
+    def map_new_lights(self):
+        """The lights waiting for a square, for the Map screen."""
+        return [{"addr": a, "wired": is_dmx(a), "sku": "" if is_dmx(a) else _last_scan_devices.get(a, "")}
+                for a in self._remap_new_ips()]
+
+    def map_picked(self):
+        """The light being shown now, with what the Map screen needs for its Flip and length controls."""
+        d = self._ident
+        if not d:
+            return None
+        i = d["idx"]
+        return {"index": i, "addr": d["ip"], "wireless": not is_dmx(d["ip"]),
+                "strip": i is not None and i in self._strip_indices and not is_dmx(d["ip"]),
+                "segments": (self._seg_counts.get(i) or 1) if i is not None else None}
 
     def _stall_check(self):
         """Auto-recover a frozen rig: if a running (non-off) scene has sent no frame
@@ -1427,7 +1521,7 @@ class _EngineMappingRemapMixin:
             self._air_deadman_start()
             return self.air_status()
 
-    def _air_relayout(self, mutate):
+    def _air_relayout(self, mutate, reason="air-test"):
         """Run `mutate` (which grows or shrinks the map) with no scene painting, then start the
         same scene again. A running scene only picks up the slot table when it starts, so
         without the restart the fakes would never be painted; and a scene still holding slot
@@ -1441,7 +1535,7 @@ class _EngineMappingRemapMixin:
                 mutate()
             finally:
                 if self.current:
-                    self._set_scene_locked(self.current, instant=True, reason="air-test")
+                    self._set_scene_locked(self.current, instant=True, reason=reason)
 
     def _air_unmap(self):
         """Take the fake strips back off the map. Caller holds _air_lock and runs this inside

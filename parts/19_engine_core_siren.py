@@ -1039,22 +1039,33 @@ class _EngineCoreSirenMixin:
 
     # ── Calibration Mapping ───────────────────────────────────────────────────
 
+    def open_map(self):
+        """The Map button: straight to the stage. A rig with nothing on its stage starts at the squares."""
+        if any(self.light_map):
+            self.start_remap()
+        else:
+            self.start_mapping()
+
+    def start_over(self):
+        """The stage screen's Start over: every light is placed again, from the squares. The old map stays
+        until lights are placed (cancel_mapping, done_mapping)."""
+        if self._mapping_active:
+            return
+        self._identify_end()
+        self._clear_remap()
+        self.start_mapping()
+
     def start_mapping(self):
-        if self._mapping_active or self._mapping_scanning:
-            return  # already in progress — ignore double-tap
+        """Set up a full placing session and wait for the squares (/mapping/grid). No search (2026-12-27:
+        finding lights is Devices' job): it places what is on the map now, what the last search found, and
+        the wired lights."""
+        if self._mapping_active:
+            return  # already in progress: ignore a double tap
         if getattr(self, "_air", None) is not None:
             self.air_test_stop("Map opened")   # a Map must never see, place or save a fake strip
-        # Re-read sku_per_segment/sku_segments fresh off disk before this session's
-        # discovery/grid-sizing uses them — cancel_mapping/rescan_mapping/_finish_mapping/
-        # simulate_mapping all already do this, but start_mapping (the "hold Map" long-press) never
-        # did, so a SKU already configured per-segment from an earlier session could still size the
-        # very first grid of a fresh mapping pass as whole-device if _per_segment_skus happened to
-        # be stale in memory (e.g. right after a server restart's initial resolve, or any other path
-        # that touched it without a subsequent reload).
+        # Fresh off disk, so a segment count changed in an earlier session sizes this one's grid.
         self._resolve_seg_counts()
         self._mapping_old_map = list(self.light_map)
-        self._mapping_error = None
-        self._mapping_scanning = True
         self._mapping_grid_configured = False
         self._mapping_grid_size = 0
         self._mapping_disabled_positions = set()
@@ -1062,8 +1073,6 @@ class _EngineCoreSirenMixin:
         self._mapping_awaiting_depopulate = False
         self._mapping_seg_depopulate = False
         self._mapping_touched_lights = False
-        # Reset immediately so stale values from last session don't show during scan
-        self._mapping_ips = []
         self._mapping_current = 0
         self._mapping_assignments = []
         self._mapping_queue = []
@@ -1075,45 +1084,14 @@ class _EngineCoreSirenMixin:
         self._mapping_seg_holes = {}
         self._mapping_seg_excluded_idx = {}
         self._mapping_current_seg = 1
-        self._mapping_found_count = 0
-        self._mapping_found_bridge = 0
-        self._mapping_lan_off_entries = []
-        print("[Map] Starting calibration — scanning...")
-
-        gen = self._new_mapping_scan()
-
-        def _do_start():
-            self._mapping_found_count = 0
-            self._mapping_found_bridge = 0
-            _ensure_bridge_prefixes_detected()
-            def _on_found(found):
-                if gen == self._mapping_scan_gen:
-                    self._mapping_found_count = len(found)
-                    self._mapping_found_bridge = _count_bridged(found)
-            discovered = discover_govee_until(self._mapping_scan_stop,
-                                              hint_ips=[ip for ip in self.light_map if ip is not None],
-                                              on_found=_on_found)
-            if gen != self._mapping_scan_gen:
-                return      # cancelled mid-scan; this result belongs to nobody
-            self._mapping_scanning = False
-            self._mapping_lan_off_entries = govee_lan_off(discovered)
-            discovered = self._with_dmx(discovered)
-            if not discovered:
-                print("[Map] No lights found for calibration.")
-                self._mapping_error = "no_lights"
-                return
-            self._mapping_error = None
-            self._mapping_found_count = len(discovered)
-            self._mapping_ips = discovered
-            self._mapping_current = 0
-            self._mapping_assignments = []
-            self._mapping_queue = []
-            self._mapping_history = []
-            self._mapping_assigned_positions = set()
-            # _mapping_active stays False until /mapping/grid is called
-            print(f"[Map] Found {len(discovered)} light(s) — waiting for grid config")
-
-        threading.Thread(target=_do_start, daemon=True).start()
+        # A mapped light that isn't answering can't be placed by blinking; Done leaves it where it was.
+        here = [ip for i, ip in enumerate(self.light_map) if ip and i not in self.offline_indices]
+        self._mapping_ips = self._with_dmx([ip for ip in dict.fromkeys(here + self._found_ips) if not is_dmx(ip)])
+        self._mapping_found_count = len(self._mapping_ips)
+        self._mapping_found_bridge = _count_bridged(self._mapping_ips)
+        # _mapping_active stays False until /mapping/grid is called
+        self._mapping_error = None if self._mapping_ips else "no_lights"
+        print(f"[Map] Placing {len(self._mapping_ips)} light(s) — waiting for grid config")
 
     def _stop_mapping_loop(self):
         self._mapping_stop.set()
@@ -1212,9 +1190,6 @@ class _EngineCoreSirenMixin:
                 if i != disc_idx and ip in armed_strips:
                     self._strips_razer_exit(ip)
 
-        TRAIL_S = 0.45   # hold each segment fully ON this long after the comet head passes (time-
-                         # based, so it stays bright at any chase speed — LEDs need ~0.5s to ramp)
-
         def _loop():
             pos = 0
             last_hit = []   # per-segment monotonic time the head last lit it (None = never)
@@ -1255,22 +1230,29 @@ class _EngineCoreSirenMixin:
                     # so a strip that is still listening is visibly on end to end, and a count
                     # that is too high reads as the whole strip going dark, not just the red dot.
                     # The on-screen arrow follows the saved flip (_strip_run_dir), not this preview.
-                    seg = max(2, self._mapping_seg)
-                    if len(last_hit) != seg:
-                        last_hit = [None] * seg
-                    order = list(range(seg)) if self._mapping_dir > 0 else list(range(seg - 1, -1, -1))
-                    now = time.monotonic()
-                    last_hit[order[pos % seg]] = now
-                    _cw = self._identify_white(255)
-                    cols = [(_cw if (t is not None and now - t < TRAIL_S) else MAP_SEG_MID)
-                            for t in last_hit]
-                    cols[order[0]], cols[order[-1]] = MAP_SEG_START, MAP_SEG_END   # ends always win
+                    cols = self._strip_ends(self._mapping_seg, self._mapping_dir, pos, last_hit)
                     self.strips.frame(active_ip, cols, force=True)
                     pos += 1
                 self._mapping_stop.wait(0.167 if is_strip else 0.6)
 
         self._mapping_thread = threading.Thread(target=_loop, daemon=True)
         self._mapping_thread.start()
+
+    STRIP_TRAIL_S = 0.45    # each segment stays fully on this long after the comet head passes (LEDs need ~0.5s to ramp)
+
+    def _strip_ends(self, seg, direction, pos, last_hit):
+        """One frame of a strip showing which way it runs: green start, red end, and at step `pos` the white
+        comet between them. `last_hit` is the caller's list, kept from frame to frame."""
+        seg = max(2, seg)
+        if len(last_hit) != seg:
+            last_hit[:] = [None] * seg
+        order = list(range(seg)) if direction > 0 else list(range(seg - 1, -1, -1))
+        now = time.monotonic()
+        last_hit[order[pos % seg]] = now
+        white = self._identify_white(255)
+        cols = [(white if (t is not None and now - t < self.STRIP_TRAIL_S) else MAP_SEG_MID) for t in last_hit]
+        cols[order[0]], cols[order[-1]] = MAP_SEG_START, MAP_SEG_END   # ends always win
+        return cols
 
     def _with_dmx(self, discovered):
         """The discovered Govee lights plus every configured DMX fixture (settings "dmx" count).
@@ -1366,10 +1348,11 @@ class _EngineCoreSirenMixin:
         (_mapping_excluded_disc) instead of leaving them assignable until the next full rescan
         — that's what let a disabled device keep showing up mid-session until the owner cancelled
         and re-held Map. Already-assigned devices are left alone."""
-        if not self._mapping_ips:
-            return
         whitelist = load_settings().get('sku_whitelist', [])
         if not whitelist:
+            return
+        self._found_ips = [ip for ip in self._found_ips if _last_scan_devices.get(ip, "") in whitelist]
+        if not self._mapping_ips:
             return
         assigned_disc = {d for d, _ in self._mapping_assignments}
         newly_excluded = False
@@ -1790,11 +1773,9 @@ class _EngineCoreSirenMixin:
         that came back on a different DHCP address. They are auto-queued for placement whether or
         not anything was pulled, which is the whole "I added a light, where does it go" case.
 
-        While picking, the search is usually still running, so its result is read live rather than
-        from the copy taken when Remap opened (2026-12-26: that copy was empty, and every new light
-        was lost). Wired lights need no search: whatever is on in Devices now is offered at once."""
+        The wireless ones come from Devices' last search, wired ones are whatever is on in Devices now."""
         on_map = {ip for ip in self.light_map if ip}
-        found = list(self._remap_scan_ips)
+        found = list(self._remap_scan_ips) + self._found_ips
         if self._remap_phase == "pick":
             found += self._mapping_ips
         wired = dmx_output().addresses()

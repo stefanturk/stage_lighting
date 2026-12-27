@@ -2013,7 +2013,7 @@
     .signal-modal {
       position: fixed; inset: 0;
       background: rgba(0,0,0,0.75);
-      z-index: 200;
+      z-index: 240;      /* over Health, where it opens from */
       display: flex; align-items: center; justify-content: center;
     }
     .signal-modal.hidden { display: none; }
@@ -2192,7 +2192,6 @@
     }
     .map-footer-btn:active { background: #2a2a2a; }
     .map-footer-btn.hidden { display: none; }
-    .map-footer-rescan { border-color: #2a5a2a; color: #6a6; }
     /* ── Mic Lights: stage picker, reused inside the Inputs panel ── */
     .mic-stage { display: flex; flex-direction: column; gap: 10px; align-items: center; margin-bottom: 16px; }
     .mic-row { display: flex; gap: 10px; align-items: center; }
@@ -2580,7 +2579,7 @@
       border-color: #888;
       color: #ccc;
     }
-    /* Remap pick screen: a light you have pulled off the map. Deliberately the warm end of the
+    /* Map: the light that is picked. Deliberately the warm end of the
        palette — on that screen it is the one thing that is about to move, and everything else is
        staying put. Empty squares use the bare .mapping-dot with no modifier at all. */
     .mapping-dot.pulled {
@@ -2591,9 +2590,12 @@
       box-shadow: 0 0 14px 3px rgba(255,154,60,0.25);
     }
     .mapping-dot.pulled:active { background: #7a3a00; }
-    /* Remap, Move mode: an empty square you can drop the picked light on. */
+    /* Map: an empty square you can drop the picked light on. */
     #remap-new { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin: 6px 0 12px; }
     #remap-new:empty { display: none; }
+    .find-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 4px 0 10px; }
+    #find-btn.on { border-color: #4a9; background: #14301e; color: #fff; }
+    .device-new { color: #7fe0a8; font-size: 12px; }
     .remap-new-light { padding: 12px 18px; border-radius: 10px; border: 2px dashed #3a8a5a; background: #111;
                        color: #ddd; font: inherit; font-size: 15px; cursor: pointer; touch-action: manipulation; }
     .remap-new-light.on { border-style: solid; background: #14301e; color: #fff; }
@@ -2710,21 +2712,29 @@
   <!-- Server offline banner -->
   <div id="offline-banner">Reconnect to the lights' WiFi — buttons won't work</div>
 
-  <!-- Remap, phase 1 of 2: the PICK screen. The show carries on running behind this — tapping a
-       light only colours a dot, nothing is sent to any bulb until Place.
-       Phase 2 ("place") has no screen of its own, on purpose: the server seeds an ordinary
-       mapping session, so #mapping-overlay below takes over and the comet, the bright bulb,
-       Retry/Flip/Skip/Undo and the Pulse-on-red ending are all the mapping code, unchanged. -->
+  <!-- Map: the stage as it is (2026-12-27). The show carries on behind it. New lights are buttons under
+       the stage: pick one, tap an open square. Tap a light, then an open square, to move it. The picked
+       light blinks; a strip shows its green start and red end, with Flip and length under the stage.
+       Start over is the full placing session, #mapping-overlay below. Finding lights is in Devices. -->
   <div id="remap-overlay" class="mapping-overlay hidden">
-    <div class="mapping-instruction" id="remap-instruction">Tap the lights that are in the wrong place</div>
+    <div class="mapping-instruction" id="remap-instruction">Tap the light you want to move</div>
     <div class="mapping-stage-area" id="remap-stage-area"></div>
+    <div id="remap-light-controls" class="map-light-controls hidden">
+      <button type="button" id="remap-flip-btn" onclick="remapFlip()" title="Swap which end is the start (green)">Flip ⇄</button>
+      <span class="seg-stepper">
+        <button type="button" onclick="remapSegBump(-1)" aria-label="One fewer segment">−</button>
+        <input id="remap-seg-count" type="number" inputmode="numeric" min="1" max="120" aria-label="Segments"
+               title="How many segments this type of light has. Bump it until red sits on the last LED"
+               onchange="remapSegSet(this.value)" onkeydown="if (event.key === 'Enter') this.blur()">
+        <button type="button" onclick="remapSegBump(1)" aria-label="One more segment">+</button>
+      </span>
+    </div>
     <div class="mapping-progress" id="remap-progress"></div>
     <div id="remap-new"></div>
     <div class="mapping-footer">
-      <button id="remap-mode-btn" class="map-footer-btn" onclick="remapSetMode()"
-              title="Move: tap a light, then an open square. Find: pull lights that are in the wrong place and place them by blinking.">Find lights</button>
-      <button id="remap-place-btn" class="map-footer-btn hidden" onclick="remapPlace()">Place</button>
-      <button class="map-footer-btn" onclick="openSignalModal()">SNR</button>
+      <button id="map-start-over-btn" class="map-footer-btn" onclick="mapStartOver()"
+              title="For a new room: set the squares and place every light again">Start over</button>
+      <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
       <div class="bar-pair">
         <button class="bar-undo" id="remap-undo-btn" onclick="remapUndoMove()" disabled title="Undo the last light you moved or added">Undo</button>
         <button class="bar-done" onclick="remapCancel()">Done</button>
@@ -2735,7 +2745,7 @@
   <!-- Mapping calibration overlay (full-screen) -->
   <div id="mapping-overlay" class="mapping-overlay hidden">
     <div class="mapping-instruction" id="mapping-instruction">Tap where this light is on the stage</div>
-    <!-- Grid config step: shown between scan and assign -->
+    <!-- Grid config step: shown before assign -->
     <div id="grid-config-panel" class="grid-config-panel hidden">
       <div class="grid-config-label">Stage positions</div>
       <div class="grid-config-stepper">
@@ -2803,26 +2813,8 @@
       <button type="button" onclick="mappingSkip()">Leave it out</button>
     </div>
     <div class="mapping-progress" id="mapping-progress"></div>
-    <!-- All controls in one bottom toolbar. Order is the owner's, set 2026-09-13: the two buttons
-         that START something (Search Again, Remap) lead, the panels sit in the middle, and
-         the three that end or step back (Simulate, Undo, Done) trail — so the destructive
-         end of the row is always the same end, which matters when reaching for it in the dark.
-         Search Again and Simulate keep their existing show/hide logic; they just occupy new
-         positions when shown.
-         BPM Detect and Mic Light left this row 2026-09-19 for their own Audio page -- neither
-         has anything to do with mapping lights, and this row had grown to ten buttons. -->
+    <!-- All controls in one bottom toolbar: the ones that end or step back (Undo, Done) trail. -->
     <div class="mapping-footer">
-      <!-- The search keeps going until Done, or until nothing new has turned up for 20s (the
-           server's MAP_SCAN_QUIET_S). Slow venue wifi can take that long to answer at all. -->
-      <button id="mapping-scan-done-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingScanDone()">Stop search</button>
-      <button id="mapping-rescan-btn" class="map-footer-btn map-footer-rescan hidden" onclick="mappingRescan()">Search Again</button>
-      <!-- Remap hands this session's scan straight to the pick screen, so there is no second
-           wait. Hidden once the identify chase has started: the server refuses to cut into a Map
-           that is already placing lights, and a button that does nothing is worse than no button. -->
-      <button id="mapping-remap-btn" class="map-footer-btn" onclick="openRemap()">Remap</button>
-      <!-- Moved here from the main screen's view-row 2026-09 — only needed while mapping/checking
-           reception, no reason to spend main-screen space on it permanently. -->
-      <button id="signals-btn" class="map-footer-btn" onclick="openSignalModal()">SNR</button>
       <button class="map-footer-btn" onclick="openRowPanel()">Rows</button>
       <button id="mapping-simulate-btn" class="map-footer-btn hidden" onclick="mappingSimulate()">Simulate</button>
       <div class="bar-pair">
@@ -3191,16 +3183,16 @@
            .view-row is flex with .map-btn{flex:1}, so the buttons just split the row. -->
       <button class="map-btn" id="devices-btn" onclick="openDeviceFilter()"
               title="Device types, strip segment counts and wired DMX lights">Devices</button>
-      <button id="map-btn" class="map-btn" onclick="startMapping()">Map</button>
+      <button id="map-btn" class="map-btn" onclick="openMap()">Map</button>
       <button class="map-btn" id="health-btn" onclick="openHealth()"
               title="Session performance: what broke, when, and what you were doing">Health</button>
       <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which scenes show on the board (up to 4 a row). Dark/Normal/Crazy favorites are also what Auto Scene picks from">Favorites</button>
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
-              title="Inputs and Mic Light Config (mic lights, the silence threshold): the audio interface the rig listens to">Audio</button>
+              title="Inputs and Mic Lights (mic lights, the silence threshold): the audio interface the rig listens to">Audio</button>
       <button class="map-btn" id="pointing-btn" onclick="openPointing()"
               title="Aim the Swivel RGB+Laser lights at real places: audience, stage, each singer, the disco ball">Pointing</button>
       <button class="map-btn" id="saving-btn" onclick="openRoomSheet('rooms')"
-              title="Save the Pointing, laser and audio setup as a named room, and load it later">Saving</button>
+              title="Save the Pointing, laser and audio setup as a named room, and load it later">Rooms</button>
     </div>
 
     <div class="bar-pair">
@@ -3217,8 +3209,8 @@
   <div id="device-filter-modal" class="device-filter-modal page-modal hidden">
     <div class="panel device-filter-inner devices-panel page-inner">
       <div class="panel-body">
-      <h3>Device Filter</h3>
-      <p class="device-filter-hint">Name each type (e.g. "Stage Lights", "Tree Lights") and uncheck any to exclude from future scans. Strip segment counts are auto-detected. Run a scan first to see devices.</p>
+      <h3>Devices</h3>
+      <p class="device-filter-hint">The lights you own. Untick a type to leave it out. Where each light goes is in Map.</p>
       <!-- Wired DMX lights: one row per type, styled like the Govee types below (2026-10-12).
            Order Fixed, Swivel, Background (user, 2026-10-18: "Not the same as the order of
            addresses but more sane").
@@ -3349,7 +3341,7 @@
       <div id="dmx-scorp-hint" class="device-dmx-hint hidden"></div>
       </div>
       <div class="my-light" data-light="amki">
-      <!-- The AMKI laser light (2026-10-17). On: Remap offers it as a new light; its LEDs paint
+      <!-- The AMKI laser light (2026-10-17). On: Map offers it as a new light; its LEDs paint
            like a Fixed light, its lasers follow the swivels'. Its own Lasers and LEDs boxes
            (2026-10-18), separate from the swivels'. A qty since 2026-10-18: every one is set to
            the same address and they light as one, so Map still places a single Background. -->
@@ -3393,6 +3385,11 @@
       <div id="dmx-fog-hint" class="device-dmx-hint hidden"></div>
       </div>
       <h4 class="devices-section">Wireless Govee lights</h4>
+      <div class="find-row">
+        <button type="button" id="find-btn" class="mylights-btn" onclick="findLights()"
+                title="Search the Wi-Fi for lights. The show keeps going">Find lights</button>
+        <span id="find-status" class="device-ips"></span>
+      </div>
       <div id="device-filter-list"></div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
@@ -3476,7 +3473,7 @@
            slider, below the bottom of the iPad. Goes back to stacked on a narrow screen. -->
       <div class="mic-split">
       <div class="mic-split-left">
-      <h3>Mic Light Config</h3>
+      <h3>Mic Lights</h3>
       <p class="device-filter-hint">Sing into a channel and watch which bar moves — that is the channel to tap. The red line is where the rig calls the room silent; it sits on the Kick and Snare bars.</p>
       <div id="inputs-grid" class="inputs-grid"></div>
       <!-- Light Controls (2026-12-05): Mic Light and BPM Detect were one panel's worth of
@@ -3587,7 +3584,7 @@
       </div>
       <div class="panel-footer device-filter-actions page-actions">
         <button id="audio-tab-ch" class="audio-tab" onclick="setAudioTab('ch')">Inputs</button>
-        <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Light Config</button>
+        <button id="audio-tab-mic" class="audio-tab on" onclick="setAudioTab('mic')">Mic Lights</button>
         <div class="bar-pair">
           <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
           <button class="bar-done" onclick="closeAudioPanel()">Done</button>
@@ -3656,7 +3653,6 @@
       </div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
-        <button class="audio-tab" onclick="openRoomSheet('reset')">Reset all</button>
         <div class="bar-pair">
           <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
           <button class="bar-done" onclick="closePointing()">Done</button>
@@ -3666,14 +3662,14 @@
   </div>
 
 
-  <!-- Pointing > Reset all / Rooms (2026-11-24): the same three ticks for both. Everything that
+  <!-- Reset all / Rooms (2026-11-24): the same three ticks for both. Everything that
        changes asks "are you sure" first, in plain words. -->
-  <!-- Saving (2026-11-24): a full page like Favorites and Audio. Picking things changes nothing;
+  <!-- Rooms (2026-11-24): a full page like Favorites and Audio. Picking things changes nothing;
        only Save, Load, Delete and Reset all open the small Yes / No window. -->
   <div id="pt-sheet" class="device-filter-modal page-modal hidden">
     <div class="panel device-filter-inner wide-panel page-inner">
       <div class="panel-body">
-      <h3 id="pr-title">Saving</h3>
+      <h3 id="pr-title">Rooms</h3>
       <p class="device-filter-hint" id="pr-hint">Save the lights, lasers and audio setup as a named room and bring it back later. Shared by every iPad and Mac.</p>
       <div class="pt-ask hidden" id="pr-msg"></div>
       <div class="pt-label">What to include</div>
@@ -3699,6 +3695,7 @@
       </div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
+        <button class="audio-tab" id="pr-reset-tab" onclick="openRoomSheet('reset')">Reset all</button>
         <div class="bar-pair">
           <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
           <button class="bar-done" onclick="closeRoomSheet()">Done</button>
@@ -3791,8 +3788,8 @@
                 title="Hold 5 seconds to restart the lighting server. The stage goes dark for about 15 seconds."><i class="hold-fill"></i><span class="hold-label">Restart (hold)</span></button>
         <button class="health-resync" id="health-resync-btn" onclick="resyncStrips()"
                 title="Force every strip back into streaming mode. Use when a strip is stuck on one colour.">Re-sync Strips</button>
+        <button class="health-resync" id="signals-btn" onclick="openSignalModal()" title="How well each light hears the Wi-Fi">Signal</button>
         <div class="bar-pair">
-          <button class="bar-undo" data-undo="admin" onclick="adminUndo()" disabled title="Undo the last change made on this Admin screen or in its windows">Undo</button>
           <button class="bar-done" onclick="closeHealth()">Done</button>
         </div>
       </div>
@@ -7712,6 +7709,7 @@ var qrcode = function() {
       // Before applyMappingState — it asks _remapPhase whether to stay out of the way.
       applyRemapState(data.remap);
       applyMappingState(data.mapping);
+      applyFindState(data.find);
     }
   }
 
@@ -9053,11 +9051,16 @@ var qrcode = function() {
   }
 
   // ── Map button ─────────────────────────────────
-  // One tap, no hold. The hold was an accident guard and shrank 3s -> 2s -> 1s before being
-  // dropped on request 2026-09-13: /mapping/start only scans for devices, it does not blank
-  // the stage (that happens later, at /mapping/grid), so a stray tap costs a rescan.
-  function startMapping() {
-    fetch('/mapping/start', { method: 'POST' }).catch(() => {});
+  // One tap, no hold: it opens the stage and touches no light.
+  function openMap() {
+    fetch('/map/open', { method: 'POST' }).catch(() => {});
+  }
+  function mapStartOver() {
+    _prConfirm('Place every light again? You set the squares first, then each light blinks and you tap where it is. The stage goes dark while you do it.',
+      'Yes, start over', () => {
+        _mapSel = null;
+        fetch('/map/start_over', { method: 'POST' }).catch(() => {});
+      });
   }
 
   // ── Mapping overlay ───────────────────────────────────────────────────
@@ -9072,14 +9075,7 @@ var qrcode = function() {
     const simBadge = document.getElementById('sim-badge');
     if (simBadge) simBadge.style.display = mapping.simulated ? 'inline' : 'none';
 
-    // The server refuses to start a remap once the identify chase is running (start_remap's
-    // _mapping_touched_lights guard), and that includes a remap's own place phase. Don't offer
-    // a button that would do nothing.
-    document.getElementById('mapping-remap-btn').classList.toggle('hidden', !!mapping.active);
-
-    // The remap pick screen owns the display while it is up. The map session parked behind it
-    // has a scan in hand and a grid that was never configured, which the test below would read as
-    // "show the grid-config step" — two full-screen overlays at once.
+    // The stage screen owns the display while it is up.
     if (_remapPhase === 'pick') {
       overlay.classList.add('hidden');
       mapBtn.classList.add('mapping-active');
@@ -9093,10 +9089,10 @@ var qrcode = function() {
       return;
     }
 
-    // Show overlay for: active, scanning, error, or waiting for grid config
-    const inGridConfig = !mapping.active && !mapping.scanning && !mapping.error &&
+    // Show overlay for: active, error, or waiting for grid config
+    const inGridConfig = !mapping.active && !mapping.error &&
                          mapping.found_count > 0 && !mapping.grid_configured;
-    if (!mapping || (!mapping.active && !mapping.scanning && !mapping.error && !inGridConfig)) {
+    if (!mapping || (!mapping.active && !mapping.error && !inGridConfig)) {
       overlay.classList.add('hidden');
       mapBtn.classList.remove('mapping-active');
       _lastMappingRenderKey = null;
@@ -9110,45 +9106,16 @@ var qrcode = function() {
     document.getElementById('strip-controls').classList.add('hidden');
     document.getElementById('mapping-light-controls').classList.add('hidden');
 
-    document.getElementById('mapping-scan-done-btn').classList.add('hidden');
-    if (mapping.scanning) {
-      const fc = mapping.found_count || 0;
-      const fd = mapping.found_dmx || 0;
-      document.getElementById('mapping-instruction').textContent = 'Scanning for lights…';
-      document.getElementById('mapping-stage-area').innerHTML = '';
-      document.getElementById('grid-config-panel').classList.add('hidden');
-      document.getElementById('mapping-progress').textContent =
-        (fc === 0 ? 'looking…' : `${fc} wireless light${fc === 1 ? '' : 's'} found so far`
-          + ` (${Math.max(0, fc - (mapping.found_bridge || 0))} local, ${mapping.found_bridge || 0} bridge)`)
-        + ' · still looking, tap Done when they are all in'
-        // The wired lights on their own line (2026-10-18): Fixed, Swivel and Background
-        // together ("put DMX background on the same kind of text line as the other two").
-        // .mapping-progress is white-space: pre-line.
-        + (fd > 0 ? '\n' + dmxFoundText(fd, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0, mapping.found_wheel || 0, mapping.found_fog || 0) : '');
-      document.getElementById('mapping-rescan-btn').classList.add('hidden');
-      document.getElementById('mapping-scan-done-btn').classList.remove('hidden');
-      document.getElementById('mapping-simulate-btn').classList.remove('hidden');
-      return;
-    }
-
     if (mapping.error === 'no_lights') {
-      document.getElementById('mapping-instruction').textContent = 'No lights found — connect bulbs to this WiFi first';
+      document.getElementById('mapping-instruction').textContent = 'No lights yet';
       document.getElementById('mapping-stage-area').innerHTML = '';
       document.getElementById('grid-config-panel').classList.add('hidden');
-      document.getElementById('mapping-progress').textContent =
-        // NOTE: mapping.lan_off is a DIFFERENT count from data.faults above — it comes from
-        // govee_lan_off(), which reads the router-only /tmp/dhcp.leases and is therefore always
-        // 0 since the app moved to the Pi. Left as-is deliberately; it is a scan-time readout,
-        // not the live health panel.
-        (mapping.lan_off || 0) > 0
-          ? `⚠️ ${mapping.lan_off} on Wi-Fi but LAN Control is off, see Govee app settings`
-          : '';
-      document.getElementById('mapping-rescan-btn').classList.remove('hidden');
+      document.getElementById('mapping-progress').textContent = 'Tap Done, then find them in Devices.';
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
       return;
     }
 
-    // Grid config step: scan done, not yet configured
+    // Grid config step
     if (inGridConfig) {
       document.getElementById('mapping-instruction').textContent = 'Set up your stage grid';
       document.getElementById('mapping-stage-area').innerHTML = '';
@@ -9161,15 +9128,11 @@ var qrcode = function() {
       _lastMappingRenderKey = null;
       const cellsNeeded = mapping.cells_needed || mapping.found_count;
       document.getElementById('mapping-progress').textContent =
-        `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} found`
+        `${mapping.found_count} light${mapping.found_count === 1 ? '' : 's'} to place`
         + ((mapping.found_dmx || 0) > 0
             ? ` (${Math.max(0, mapping.found_count - mapping.found_dmx)} wireless, ${dmxFoundText(mapping.found_dmx, mapping.found_heads || 0, mapping.found_amki || 0, mapping.found_hex || 0, mapping.found_scorp || 0, mapping.found_wheel || 0, mapping.found_fog || 0)})`
             : '')
-        + (cellsNeeded > mapping.found_count ? ` (${cellsNeeded} cells incl. strip segments)` : '')
-        + ((mapping.lan_off || 0) > 0
-            ? `  ·  ⚠️ ${mapping.lan_off} more are on Wi-Fi but LAN Control is off, see Govee app settings`
-            : '');
-      document.getElementById('mapping-rescan-btn').classList.remove('hidden');
+        + (cellsNeeded > mapping.found_count ? ` (${cellsNeeded} cells incl. strip segments)` : '');
       document.getElementById('mapping-simulate-btn').classList.remove('hidden');
       // Size/disable math runs on CELLS (a per-segment strip needs a cell per segment), not on
       // the device count — otherwise the panel force-disables the very cells the segments need.
@@ -9218,13 +9181,11 @@ var qrcode = function() {
     const n = mapping.grid_size > 0 ? mapping.grid_size : total;
     const disabledSet = new Set(mapping.disabled_positions || []);
 
-    const foundNote = mapping.found_count > 0 ? `  ·  ${mapping.found_count} found` : '';
     const segNote = mapping.per_segment ? `  ·  segment ${mapping.seg_index}/${mapping.segments}` : '';
     const laterNote = mapping.later_count > 0 ? `  ·  ${mapping.later_count} set aside` : '';
     document.getElementById('mapping-progress').textContent = mapping.left > 0
-      ? `Light ${mapping.placed + 1} of ${mapping.placed + mapping.left}${segNote}${laterNote}${foundNote}`
+      ? `Light ${mapping.placed + 1} of ${mapping.placed + mapping.left}${segNote}${laterNote}`
       : 'Done!';
-    document.getElementById('mapping-rescan-btn').classList.remove('hidden');
 
     // Only rebuild dot grid when state actually changes. Arrows are positional (independent of the
     // flip), so the flip is NOT part of the key — flipping never moves an arrow. awaiting_depopulate
@@ -9311,76 +9272,67 @@ var qrcode = function() {
     }
   }
 
-  // ── Remap ─────────────────────────────────────────────────────────────
-  // Phase 1 ("pick") is #remap-overlay, below. Phase 2 ("place") is an ordinary mapping session
-  // the server seeded, so there is no phase-2 code here at all — applyMappingState takes it from
-  // there and every button in the mapping footer already does the right thing.
-  let _remapPhase = null;
-  let _lastRemapRenderKey = null;
+  // ── Map: the stage screen ──────────────────────────────────────────────
+  // The server calls it remap, phase "pick". _mapSel is what is picked: { index } a light on the stage,
+  // { addr } a new one. The server shows it on the real light (/remap/identify).
+  let _remapPhase = null, _lastRemapRenderKey = null, _mapSel = null, _remap = {};
+  const _mapPost = (path, body) => fetch('/remap/' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+  }).then(r => r.json()).catch(() => ({}));
 
-  function openRemap() { fetch('/remap/start', { method: 'POST' }).catch(() => {}); }
-  function remapCancel() { fetch('/remap/cancel', { method: 'POST' }).catch(() => {}); }
-  function remapPlace() { fetch('/remap/place', { method: 'POST' }).catch(() => {}); }
+  function mapPick(sel) {
+    _mapSel = sel;
+    _lastRemapRenderKey = null;
+    _mapPost('identify', !sel || (sel.addr && sel.addr.startsWith('dmx:')) ? {} : sel);
+  }
+  function remapCancel() { _mapSel = null; _mapPost('cancel'); }
+  function remapUndoMove() { mapPick(null); _mapPost('undo_move'); }
+  function remapFlip() { if (_mapSel && _mapSel.index !== undefined) _mapPost('flip', { index: _mapSel.index }); }
+  function remapSegSet(value) {
+    const n = Math.max(1, Math.min(120, parseInt(value, 10) || 1));
+    if (!_mapSel || _mapSel.index === undefined) return;
+    document.getElementById('remap-seg-count').value = n;
+    _mapPost('segments', { index: _mapSel.index, value: n });
+  }
+  function remapSegBump(d) { remapSegSet((parseInt(document.getElementById('remap-seg-count').value, 10) || 1) + d); }
 
-  // Remap has two ways in (2026-12-11). MOVE (the default): tap a light, then tap an open square and it
-  // moves there at once, no blinking. FIND: the older flow, for new lights or "which one is it?".
-  let _remapMode = 'move', _remapMoveSel = null, _remapMovesN = 0;
-  function remapSetMode() {
-    _remapMode = _remapMode === 'move' ? 'find' : 'move';
-    _remapMoveSel = null;
-    _lastRemapRenderKey = null;
-    fetch('/remap/start', { method: 'POST' }).catch(() => {});   // no-op when already open; makes the page redraw now
-  }
-  function remapUndoMove() {
-    fetch('/remap/undo_move', { method: 'POST' }).catch(() => {});
-    _remapMoveSel = null;
-    _lastRemapRenderKey = null;
-  }
-  function remapMoveTap(i, hasLight) {
-    if (hasLight) {
-      _remapMoveSel = (_remapMoveSel === i) ? null : i;
-      _lastRemapRenderKey = null;
-      return;
-    }
-    if (_remapMoveSel === null) return;
-    const from = _remapMoveSel;
-    _remapMoveSel = null;
-    _lastRemapRenderKey = null;
-    fetch('/remap/move', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from, to: i }),
-    }).catch(() => {});
-  }
-
-  // New WIRED lights: a chip each under the stage. One is always picked, so tapping an open square adds it
-  // at once (2026-12-26). New wireless lights still go through Place: blinking is how you tell which is which.
-  let _remapAddSel = null, _remapNewWired = [];
-  function remapAddPick() {
-    if (_remapMode !== 'move' || _remapMoveSel !== null || !_remapNewWired.length) return null;
-    return _remapNewWired.includes(_remapAddSel) ? _remapAddSel : _remapNewWired[0];
-  }
   function wiredName(addr) {
     const a = parseInt(addr.split(':')[1], 10);
     const kind = a >= 440 ? 'Fog lights' : a >= 420 ? 'Background' : a >= 380 ? 'Scorpion' : a >= 260 ? 'Swivel' : a >= 200 ? '6-Color' : 'Fixed';
     return `${kind} ${a}`;
   }
-  function remapAddTap(i) {
-    const addr = remapAddPick();
-    if (!addr) return;
-    _remapNewWired = _remapNewWired.filter((a) => a !== addr);     // a second tap can't send it twice
-    _lastRemapRenderKey = null;
-    fetch('/remap/add', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ addr, to: i }),
-    }).catch(() => {});
+  // Two of a kind get a number each; the blinking says which is which.
+  function newLightNames(list) {
+    const name = (l) => l.wired ? wiredName(l.addr) : ((_skuNameCache && _skuNameCache[l.sku]) || SKU_NAMES[l.sku] || l.sku || 'Light');
+    const total = {}, seen = {};
+    list.forEach(l => { total[name(l)] = (total[name(l)] || 0) + 1; });
+    return list.map(l => {
+      const n = name(l);
+      seen[n] = (seen[n] || 0) + 1;
+      return total[n] > 1 ? `${n} ${seen[n]}` : n;
+    });
   }
-
-  function remapToggle(stageIdx) {
-    fetch('/remap/toggle', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ index: stageIdx }),
-    }).catch(() => {});
+  // The new light an open square would take: the picked one, else the first wired one (its address already
+  // says which it is; a wireless one has to be picked, so it blinks first).
+  function mapAdding() {
+    const list = _remap.new || [];
+    if (_mapSel && _mapSel.index !== undefined) return null;
+    return (_mapSel && list.find(l => l.addr === _mapSel.addr)) || list.find(l => l.wired) || null;
+  }
+  function mapSquareTap(i) {
+    const adding = mapAdding();
+    if (adding) {
+      _remap.new = _remap.new.filter(l => l !== adding);      // a second tap can't send it twice
+      _mapSel = null;
+      _lastRemapRenderKey = null;
+      // A new strip stays picked: its ends show, ready for Flip and length.
+      _mapPost('add', { addr: adding.addr, to: i }).then(j => { if (j.strip && !_mapSel) mapPick({ index: i }); });
+    } else if (_mapSel) {
+      const from = _mapSel.index, strip = _remap.picked && _remap.picked.strip;
+      _mapSel = null;
+      _lastRemapRenderKey = null;
+      _mapPost('move', { from, to: i }).then(j => { if (j.ok && strip && !_mapSel) mapPick({ index: i }); });
+    }
   }
 
   function applyRemapState(remap) {
@@ -9389,62 +9341,44 @@ var qrcode = function() {
     if (_remapPhase !== 'pick') {
       overlay.classList.add('hidden');
       _lastRemapRenderKey = null;
+      _mapSel = null;
       return;
     }
     overlay.classList.remove('hidden');
+    ensureSkuNames();
+    _remap = remap;
+    const map = remap.map || [], list = remap.new || [];
+    const on = _mapSel && _mapSel.index !== undefined ? _mapSel.index : null;
+    const adding = mapAdding();
+    const names = newLightNames(list);
+    const picked = on !== null && remap.picked && remap.picked.index === on ? remap.picked : null;
+    document.getElementById('remap-instruction').textContent =
+      adding ? (adding.wired ? `Tap an open square for ${names[list.indexOf(adding)]}` : 'Tap an open square for the light that is blinking')
+      : picked && picked.strip ? `Green is the start, red is the end. Tap an open square to move it`
+      : on !== null ? `Now tap an open square for light ${on + 1}`
+      : list.length ? 'Pick a new light below, or tap a light to move it' : 'Tap the light you want to move';
+    document.getElementById('remap-progress').textContent = list.length
+      ? `${list.length} light${list.length === 1 ? ' is' : 's are'} not on the map yet`
+      : 'Missing a light? Find it in Devices.';
+    document.getElementById('remap-undo-btn').disabled = !(remap.moves > 0);
+    document.getElementById('remap-light-controls').classList.toggle('hidden', !(picked && picked.wireless));
+    document.getElementById('remap-flip-btn').classList.toggle('hidden', !(picked && picked.strip));
+    const segIn = document.getElementById('remap-seg-count');
+    if (picked && document.activeElement !== segIn) segIn.value = picked.segments;
 
-    const sel = remap.selected || [];
-    const map = remap.map || [];
-    const queued = sel.length + (remap.new_count || 0);
-
-    const moveMode = _remapMode === 'move';
-    _remapMovesN = remap.moves || 0;
-    _remapNewWired = remap.new_wired || [];
-    const adding = remapAddPick();
-    const newWireless = (remap.new_count || 0) - _remapNewWired.length;
-    document.getElementById('remap-instruction').textContent = moveMode
-      ? (adding ? `Tap an open square for ${wiredName(adding)}` : _remapMoveSel === null ? 'Tap the light you want to move' : `Now tap an open square for light ${_remapMoveSel + 1}`)
-      : (remap.scanning ? 'Searching…' : 'Tap the lights that are in the wrong place');
-    document.getElementById('remap-mode-btn').textContent = moveMode ? 'Find lights' : 'Move a light';
-    document.getElementById('remap-undo-btn').disabled = !(moveMode && _remapMovesN > 0);
-    // New lights can be placed from either mode, so nobody has to find the Find lights button first.
-    document.getElementById('remap-place-btn').classList.toggle('hidden', moveMode && !newWireless);
-    document.getElementById('remap-progress').textContent = remap.new_count > 0
-      ? `+${remap.new_count} new light${remap.new_count === 1 ? '' : 's'} found — `
-        + (moveMode && !newWireless ? 'tap an open square to add, or a light to move it'
-          : `${remap.new_count === 1 ? 'it gets' : 'they get'} placed too`)
-      : '';
-
-    const btn = document.getElementById('remap-place-btn');
-    if (remap.scanning) {
-      // The server refuses Place until the search ends, which can now take 20s+ on slow wifi.
-      btn.textContent = 'Done searching';
-      btn.disabled = false;
-    } else {
-      btn.textContent = queued ? `Place ${queued} light${queued === 1 ? '' : 's'}` : 'Place';
-      btn.disabled = queued === 0;
-    }
-
-    const key = `${_remapMode}/${adding}/${_remapNewWired.join(',')}/${_remapMoveSel}/${_remapMovesN}/${sel.join(',')}/${map.map((x) => (x ? 1 : 0)).join('')}`;
+    const key = JSON.stringify([adding && adding.addr, on, list.map(l => l.addr), names, map]);
     if (key === _lastRemapRenderKey) return;
     _lastRemapRenderKey = key;
-    const selSet = new Set(sel);
-    document.getElementById('remap-new').replaceChildren(...(moveMode ? _remapNewWired : []).map((a) => {
+    document.getElementById('remap-new').replaceChildren(...list.map((l, n) => {
       const chip = document.createElement('button');
-      chip.className = 'remap-new-light' + (a === adding ? ' on' : '');
-      chip.textContent = wiredName(a);
-      chip.onclick = () => { _remapAddSel = a; _remapMoveSel = null; _lastRemapRenderKey = null; };
+      chip.className = 'remap-new-light' + (l === adding ? ' on' : '');
+      chip.textContent = names[n];
+      chip.onclick = () => mapPick({ addr: l.addr });
       return chip;
     }));
     buildDotGrid(document.getElementById('remap-stage-area'), map.length, (i) => {
-      if (moveMode) {
-        if (!map[i] && adding) return { cls: 'open-spot', tap: () => remapAddTap(i) };
-        if (!map[i]) return _remapMoveSel === null ? {} : { cls: 'open-spot', tap: () => remapMoveTap(i, false) };
-        return { cls: i === _remapMoveSel ? 'pulled' : 'available', text: i + 1, tap: () => remapMoveTap(i, true) };
-      }
-      if (!map[i]) return {};                              // empty square — nothing to pull
-      if (selSet.has(i)) return { cls: 'pulled', text: i + 1, tap: () => remapToggle(i) };
-      return { cls: 'available', text: i + 1, tap: () => remapToggle(i) };
+      if (!map[i]) return adding || on !== null ? { cls: 'open-spot', tap: () => mapSquareTap(i) } : {};
+      return { cls: i === on ? 'pulled' : 'available', text: i + 1, tap: () => mapPick(i === on ? null : { index: i }) };
     });
   }
 
@@ -9539,24 +9473,6 @@ var qrcode = function() {
     mappingSegBump((e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 5 : 1));
   });
 
-  function mappingScanDone() {
-    // Stops the search and keeps what it found; the server ends within one 1.5s round.
-    document.getElementById('mapping-scan-done-btn').classList.add('hidden');
-    fetch('/mapping/scan_done', { method: 'POST' }).catch(() => {});
-  }
-
-  function mappingRescan() {
-    // "Search Again" abandons a virtual-stage setup too: clear simulateMode so the poll's
-    // simulate early-return stops swallowing the fresh scan state (otherwise the overlay
-    // freezes on "Set up your virtual stage" with the grid panel hidden — no stage).
-    simulateMode = false;
-    _gridFoundCount = 0;
-    closeGridConfig();
-    _lastMappingRenderKey = null;
-    document.getElementById('mapping-rescan-btn').classList.add('hidden');
-    fetch('/mapping/rescan', { method: 'POST' }).catch(() => {});
-  }
-
   // Map's Simulate: how many positions are strips / moving heads (the rest are bulbs).
   const _simExtra = { strips: 0, heads: 0, segments: 15 };
   function _simExtraRender() {
@@ -9592,7 +9508,6 @@ var qrcode = function() {
     document.getElementById('mapping-instruction').textContent = 'Set up your virtual stage';
     document.getElementById('mapping-progress').textContent = '';
     document.getElementById('mapping-stage-area').innerHTML = '';
-    document.getElementById('mapping-rescan-btn').classList.add('hidden');
     document.getElementById('mapping-simulate-btn').classList.add('hidden');
     document.getElementById('grid-config-panel').classList.remove('hidden');
     renderGridPreview();
@@ -9693,10 +9608,33 @@ var qrcode = function() {
     inp.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
-  async function openDeviceFilter() {
+  // Find lights: the server searches until Stop, or until nothing new has turned up for a while. The list
+  // under it fills in as they answer.
+  let _find = {}, _findShown = '';
+  function findLights() {
+    fetch(_find.searching ? '/find/stop' : '/find/start', { method: 'POST' }).catch(() => {});
+  }
+  function applyFindState(find) {
+    _find = find || {};
+    const n = _find.count || 0, btn = document.getElementById('find-btn');
+    btn.textContent = _find.searching ? 'Stop searching' : 'Find lights';
+    btn.classList.toggle('on', !!_find.searching);
+    const split = _find.bridge ? ` (${n - _find.bridge} local, ${_find.bridge} bridge)` : '';
+    document.getElementById('find-status').textContent =
+      (_find.searching ? `Searching… ${n} found${split}` : n ? `${n} found${split}` : '')
+      + (_find.lan_off ? `  ·  ${_find.lan_off} more on Wi-Fi with LAN Control off, see the Govee app` : '');
+    const key = `${n}/${!!_find.searching}`, modal = document.getElementById('device-filter-modal');
+    if (key === _findShown || modal.classList.contains('hidden')) return;
+    if (modal.contains(document.activeElement) && document.activeElement.tagName === 'INPUT'
+        && document.activeElement.type !== 'checkbox') return;      // not while something is being typed
+    _findShown = key;
+    openDeviceFilter(true);
+  }
+
+  async function openDeviceFilter(refresh) {
     document.getElementById('device-filter-modal').classList.remove('hidden');
     const list = document.getElementById('device-filter-list');
-    list.innerHTML = '<div class="device-filter-empty">Loading…</div>';
+    if (refresh !== true) list.innerHTML = '<div class="device-filter-empty">Loading…</div>';
     try {
       const [devResp, setResp] = await Promise.all([
         fetch('/devices').then(r => r.json()),
@@ -9776,16 +9714,17 @@ var qrcode = function() {
       const netLabel = { local: wifi.local || 'Local', bridged: wifi.bridged || 'Bridged' };
       const entries = Object.entries(devResp);
       if (!entries.length) {
-        list.innerHTML = '<div class="device-filter-empty">No devices found yet — run a scan (hold Map) first.</div>';
+        list.innerHTML = '<div class="device-filter-empty">No wireless lights yet. Tap Find lights.</div>';
         return;
       }
       // Group by SKU
       const bySku = {};
-      const netsBySku = {};
+      const netsBySku = {}, newBySku = {};
       for (const [ip, info] of entries) {
         const sku = info.sku || 'Unknown';
         if (!bySku[sku]) bySku[sku] = [];
         bySku[sku].push(ip);
+        if (info.new) newBySku[sku] = (newBySku[sku] || 0) + 1;
         // A type can straddle both networks (the same model on the rig's AP and on the house
         // wifi), so collect the set rather than assuming one answer per SKU.
         (netsBySku[sku] = netsBySku[sku] || new Set()).add(info.net || 'local');
@@ -9822,7 +9761,7 @@ var qrcode = function() {
           </label>
           <input type="text" class="device-name-input" data-sku="${sku}"
                  value="${escAttr(name)}" placeholder="name this type…" onchange="applyDeviceFilter()">
-          <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}</span>
+          <span class="device-ips">${qty} light${qty === 1 ? '' : 's'}${newBySku[sku] ? ` <span class="device-new">${newBySku[sku] === qty ? '' : newBySku[sku] + ' '}not on the map yet</span>` : ''}</span>
           ${seg > 1 ? `<label class="device-dim" title="On in the Dim scene and when Auto Dim dims the stage. Untick it and these go fully dark then, and come back with the band">
             <input type="checkbox" data-dim="${sku}" ${dimOff.includes(sku) ? '' : 'checked'}
                    onchange="postSettings({ sku_dim: { [this.dataset.dim]: this.checked } })">Lit when Dim</label>` : ''}
@@ -10009,7 +9948,7 @@ var qrcode = function() {
     el.classList.toggle('hidden', !on);
     el.textContent = !on ? ''
       : (n > 1 ? `Set all ${n} to address ` : 'Address ') + dmxA(amkiStart)
-        + (n > 1 ? ' (they light together)' : '') + ', then Remap to place it';
+        + (n > 1 ? ' (they light together)' : '') + ', then Map to place it';
   }
 
   async function applyDmxAmkiOn(box) {
@@ -10756,7 +10695,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   // applyBeatChannels), and with one view up at a time they are now literally true rather than
   // nearly true -- the hidden view costs nothing per poll.
   function setAudioTab(tab) {
-    if (tab !== 'ch') tab = 'mic';        // ('bpm' was folded into Mic Light Config 2026-12-05)
+    if (tab !== 'ch') tab = 'mic';        // ('bpm' was folded into Mic Lights 2026-12-05)
     for (const t of ['mic', 'ch']) {
       document.getElementById('audio-sec-' + t).hidden = t !== tab;
       document.getElementById('audio-tab-' + t).classList.toggle('on', t === tab);
@@ -11424,7 +11363,10 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
     document.getElementById('pt-sheet').classList.remove('hidden');
     _renderRoomSheet();
   }
-  function closeRoomSheet() { _prConfirmClose(); document.getElementById('pt-sheet').classList.add('hidden'); }
+  function closeRoomSheet() {
+    if (_prMode === 'reset') return openRoomSheet('rooms');     // back to Rooms, where it was opened
+    _prConfirmClose(); document.getElementById('pt-sheet').classList.add('hidden');
+  }
   function _prMsg(t) {
     const m = document.getElementById('pr-msg');
     m.textContent = t;
@@ -11441,7 +11383,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
   }
   function _prConfirmClose() { document.getElementById('pr-confirm').classList.add('hidden'); }
   function _renderRoomSheet() {
-    document.getElementById('pr-title').textContent = _prMode === 'reset' ? 'Reset all' : 'Saving';
+    document.getElementById('pr-title').textContent = _prMode === 'reset' ? 'Reset all' : 'Rooms';
     document.getElementById('pr-hint').classList.toggle('hidden', _prMode === 'reset' || !document.getElementById('pr-msg').classList.contains('hidden'));
     document.getElementById('pr-parts-note').textContent = _prChosen().map(k => PR_WHAT[k][0].toUpperCase() + PR_WHAT[k].slice(1)).join('. ') + '.';
     const box = document.getElementById('pr-parts');
@@ -11454,6 +11396,7 @@ background:#1f1f1f;color:#e0e0e0;border:1px solid #3a3a3a;border-radius:8px;padd
       b.onclick = () => { _prParts[k] = !_prParts[k]; _renderRoomSheet(); };
       box.appendChild(b);
     });
+    document.getElementById('pr-reset-tab').classList.toggle('hidden', _prMode === 'reset');
     document.getElementById('pr-reset-box').classList.toggle('hidden', _prMode !== 'reset');
     document.getElementById('pr-rooms-box').classList.toggle('hidden', _prMode !== 'rooms');
     document.getElementById('pr-reset-note').textContent = 'Clears ' + _prChosen().map(k => PR_WHAT[k]).join('; ')

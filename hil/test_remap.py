@@ -94,6 +94,9 @@ class _Eng(object):
     add_light = sl.SceneEngine.add_light
     _move_or_add = sl.SceneEngine._move_or_add
 
+    def _identify_end(self):
+        pass
+
     def __init__(self, light_map, scan=None, strips=(), strip_dir=None, strip_ips=("s1", "s4")):
         self._per_segment_skus = set()
         self._strip_ips = set(strip_ips)
@@ -134,6 +137,7 @@ class _Eng(object):
         self.cleared_picks = 0
         self._remap_retained = None
         self._remap_scan_ips = []
+        self._found_ips = []
         self._remap_prev_scene = None
         self._remap_prev_color = None
         self._strip_indices = set(strips)
@@ -151,7 +155,6 @@ class _Eng(object):
         self.lit = []
         self.scenes = []
         self.frames_sent = 0        # anything that would reach a real light
-        self.rescanned = False
 
     # --- collaborators, all stubbed ------------------------------------------------
     def _stop_mapping_loop(self):
@@ -207,9 +210,6 @@ class _Eng(object):
 
     def start_health_monitor(self):
         pass
-
-    def rescan_mapping(self):
-        self.rescanned = True
 
     def _place_now(self):
         """place_remap() hands the chase to a daemon thread (set_scene off, 0.1s, light bulb 0).
@@ -574,14 +574,14 @@ check("...and there is nothing left to undo", not e.undo_move_light())
 e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
 check("outside Remap it does nothing", not e.move_light(0, 2) and e.light_map == MAP6)
 
-print("\n=== New lights: the search is still running when Remap opens; wired lights need no search ===")
+print("\n=== New lights: from Devices' search, which may still be running; wired lights need no search ===")
 _old_dmx = sl._DMX[0]
 sl._DMX[0] = sl.DmxOutput({"backend": "null", "enabled": True, "wheel": {"count": 2}})
 e = _eng(light_map=["b0", "s1", None, None, None, None], scan=[])
 e._mapping_scanning = True
 e.start_remap()
 check("both wired swivels are offered at once", e._remap_new_ips() == ["dmx:340", "dmx:350"], str(e._remap_new_ips()))
-e._mapping_ips = ["b0", "s1", "new1", "dmx:340", "dmx:350"]      # the search ends after Remap opened
+e._found_ips = ["b0", "s1", "new1"]
 e._mapping_scanning = False
 check("a light found after opening is offered too", e._remap_new_ips() == ["new1", "dmx:340", "dmx:350"],
       str(e._remap_new_ips()))
@@ -598,7 +598,7 @@ sl._DMX[0] = sl.DmxOutput({"backend": "null", "enabled": True, "wheel": {"count"
 e = _eng(light_map=MAP6, strips=STRIPS, strip_dir=DIRS)
 check("not outside Remap", not e.add_light("dmx:340", 2))
 e.start_remap()
-check("not onto a taken square, nor a light that isn't wired and new",
+check("not onto a taken square, nor a light that isn't new",
       not e.add_light("dmx:340", 0) and not e.add_light("dmx:999", 2) and not e.add_light("b0", 2))
 check("added and saved", e.add_light("dmx:340", 2) and e.light_map[2] == "dmx:340" and _WRITES["map"] == e.light_map,
       str(e.light_map))

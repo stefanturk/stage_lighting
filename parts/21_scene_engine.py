@@ -1463,7 +1463,8 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         self._mapping_scan_stop = threading.Event()
         self._mapping_scan_gen = 0
         self._mapping_lan_off_entries = []  # [{"ip","mac"}] on Wi-Fi w/ LAN Control off (last scan)
-        self._mapping_ips = []         # IPs discovered at mapping start
+        self._found_ips = []           # wireless lights the last Find lights heard
+        self._mapping_ips = []         # the lights a placing session goes through
         self._mapping_current = 0      # discovery index currently being assigned (== queue head)
         # The line of lights still to place, as discovery indices; the head is the one lit now.
         # "Later" rotates the head to the back, so placement order is no longer discovery order —

@@ -137,12 +137,14 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     self.end_headers()
                     self.wfile.write(body)
             elif self.path == "/devices":
+                # `new`: heard by Find lights and not on the map yet.
                 # `net` is which wifi the light is reachable over ('local' = the rig's own AP,
                 # 'bridged' = the network the router joined as a client). The Devices panel shows
                 # it instead of an IP address — an SSID is something the operator recognises, a
                 # 10.x/192.168.x is not. Prefixes are loaded once for the whole response.
                 _bp = _bridge_prefixes()
-                self._json({ip: {"sku": sku, "net": _device_net(ip, _bp)}
+                _new = set(engine._remap_new_ips())
+                self._json({ip: {"sku": sku, "net": _device_net(ip, _bp), "new": ip in _new}
                             for ip, sku in _last_scan_devices.items()})
             elif self.path == "/audio_map":
                 # The shared audio map (parts/21c_audio_map.py): what both apps read, and why it is not in use if it is not.
@@ -244,7 +246,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 # Diagnostic ONLY: report what's on the LAN. Never rebuilds the
                 # live driver and never pushes a color — doing so used to flash
                 # every responder bright white and could grab non-mapped/house
-                # bulbs. Calibration (start/rescan_mapping) is the only path that
+                # bulbs. Devices' Find lights (find_lights) is the only path that
                 # is allowed to change engine.real.
                 ips = discover_govee(timeout=3.0)
                 if ips:
@@ -804,15 +806,16 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         "selected": sorted(engine._remap_selected),
                         # Devices the scan found that are not on the map. Auto-queued at Place.
                         "new_count": len(engine._remap_new_ips()) if engine._remap_active else 0,
-                        # ...the wired ones of those: placed by tapping a square (/remap/add).
-                        "new_wired": [a for a in engine._remap_new_ips() if is_dmx(a)]
-                                     if engine._remap_active else [],
+                        "new": engine.map_new_lights() if engine._remap_active else [],
+                        "picked": engine.map_picked(),
                         "moves": len(engine._remap_moves),
                         # The stage as it stands, for the pick grid: True where a light sits.
                         "map": [ip is not None for ip in engine.light_map],
-                        # No scan in hand yet — the pick grid shows "Searching..." until it lands.
-                        "scanning": engine._mapping_scanning,
                     },
+                    # Devices > Find lights
+                    "find": {"searching": engine._mapping_scanning, "count": len(engine._found_ips),
+                             "bridge": _count_bridged(engine._found_ips),
+                             "lan_off": len(engine._mapping_lan_off_entries)},
                 }
                 _c_encode = _thread_cpu_s()
                 _state_body = json.dumps(_state_doc).encode()
@@ -1864,7 +1867,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/remap/add":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
-                self._json({"ok": bool(engine.add_light(str(body["addr"]), int(body["to"])))})
+                ok = bool(engine.add_light(str(body["addr"]), int(body["to"])))
+                self._json({"ok": ok, "strip": ok and int(body["to"]) in engine._strip_indices
+                            and not is_dmx(str(body["addr"]))})
             elif self.path == "/remap/undo_move":
                 self._json({"ok": bool(engine.undo_move_light())})
             elif self.path == "/remap/place":
@@ -1873,9 +1878,31 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
             elif self.path == "/remap/cancel":
                 engine.cancel_remap()
                 self._json({"ok": True})
-            elif self.path == "/mapping/start":
-                engine.start_mapping()
-                self._json({"mapping": "starting"})
+            elif self.path == "/remap/identify":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                idx = body.get("index")
+                self._json({"ok": bool(engine.identify(None if idx is None else int(idx), body.get("addr")))})
+            elif self.path == "/remap/flip":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                self._json({"ok": bool(engine.flip_strip(int(body["index"])))})
+            elif self.path == "/remap/segments":
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length))
+                self._json({"segments": engine.set_light_segments(int(body["index"]), int(body["value"]))})
+            elif self.path == "/map/open":
+                engine.open_map()
+                self._json({"ok": True})
+            elif self.path == "/map/start_over":
+                engine.start_over()
+                self._json({"ok": True})
+            elif self.path == "/find/start":
+                engine.find_lights()
+                self._json({"ok": True})
+            elif self.path == "/find/stop":
+                engine.finish_mapping_scan()
+                self._json({"ok": True})
             elif self.path == "/mapping/assign":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -1911,12 +1938,6 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                 self._json({"ok": True})
             elif self.path == "/mapping/cancel":
                 engine.cancel_mapping()
-                self._json({"ok": True})
-            elif self.path == "/mapping/rescan":
-                engine.rescan_mapping()
-                self._json({"ok": True})
-            elif self.path == "/mapping/scan_done":
-                engine.finish_mapping_scan()
                 self._json({"ok": True})
             elif self.path == "/mapping/grid":
                 length = int(self.headers.get("Content-Length", 0))

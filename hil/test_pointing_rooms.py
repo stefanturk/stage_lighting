@@ -178,13 +178,13 @@ check("lights have four arrow buttons, lasers two",
       and len(re.findall(r'data-dir="[ud]"', UI[UI.index('id="pl-pad"'):UI.index('id="pl-readout"')])) == 2)
 bar = UI[UI.index('<div class="panel-footer device-filter-actions page-actions">', UI.index('id="pointing-modal"')):]
 bar = bar[:bar.index('</div>\n    </div>')]
-order = [bar.index(w) for w in ("openRoomSheet('reset')", "adminUndo", "closePointing()")]
-check("Pointing's buttons run Reset all, then the Undo + Done pair", order == sorted(order), order)
+check("Reset all is in Rooms, not Pointing", "openRoomSheet('reset')" not in bar and UI.count("openRoomSheet('reset')\"") == 1
+      and UI.index("openRoomSheet('reset')\"") > UI.index('id="pt-sheet"'))
 menu = UI[UI.index('id="pointing-btn"'):UI.index('class="bar-pair"', UI.index('id="pointing-btn"'))]
-check("Saving sits in the main menu between Pointing and Undo/Done",
-      'id="saving-btn"' in menu and "openRoomSheet('rooms')" in menu and "Saving</button>" in menu)
+check("Rooms sits in the main menu between Pointing and Undo/Done",
+      'id="saving-btn"' in menu and "openRoomSheet('rooms')" in menu and "Rooms</button>" in menu)
 check("keyboard arrows are handled", "ArrowLeft" in UI and "_ptStep(dir, PT_TAP)" in UI)
-check("Saving is a full page, not a popup", 'id="pt-sheet" class="device-filter-modal page-modal' in UI)
+check("Rooms is a full page, not a popup", 'id="pt-sheet" class="device-filter-modal page-modal' in UI)
 check("Yes / No appears only for Save, Load, Delete and Reset (a small window)",
       all(w in UI for w in ("_prConfirm(`Load Room", "_prConfirm(`Delete Room", "_prConfirm(exists", "_prConfirm(`Clear"))
       and "_twoTap" not in UI)

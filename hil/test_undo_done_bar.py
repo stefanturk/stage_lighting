@@ -34,6 +34,9 @@ def main():
     for i, bar in enumerate(bars):
         btns = re.findall(r'<button\b([^>]*)>(.*?)</button>', bar, re.S)
         labels = [re.sub(r"<[^>]+>", "", t).strip() for _, t in btns]
+        if "closeHealth()" in bar:          # nothing in Health can be undone (2026-12-27)
+            check("Health ends with Done and has no Undo", labels[-1] == "Done" and "Undo" not in labels, str(labels))
+            continue
         check("bar %d ends with Undo, Done" % i, labels[-2:] == ["Undo", "Done"], str(labels))
         check("bar %d: Undo and Done classes" % i,
               "bar-undo" in btns[-2][0] and "bar-done" in btns[-1][0])
@@ -63,8 +66,7 @@ def main():
         return 1 if FAILED else 0
     panels = [("device-filter-modal", "openDeviceFilter()"), ("row-panel-modal", "openRowPanel()"),
               ("favorites-modal", "openFavorites()"), ("audio-modal", "openAudioPanel()"),
-              ("pointing-modal", "openPointing()"), ("pt-sheet", "openRoomSheet('rooms')"),
-              ("health-modal", "openHealth()")]
+              ("pointing-modal", "openPointing()"), ("pt-sheet", "openRoomSheet('rooms')")]
     with sync_playwright() as p:
         b = p.chromium.launch()
         for w, h in [(800, 560), (1194, 834)]:
