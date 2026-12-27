@@ -1195,7 +1195,8 @@ class _EngineMappingRemapMixin:
 
         n_dmx = sum(c for c, s_ in groups if s_ == 0)
         n_head = sum(c for c, s_ in groups if s_ == -1)
-        dmx = (dmx_configure({"backend": "null", "count": n_dmx, "heads": {"count": n_head}})
+        dmx = (dmx_configure({"backend": "null", "count": n_dmx, "heads": {"count": n_head},
+                              "fog": (load_settings().get("dmx") or {}).get("fog")})
                if n_dmx or n_head else None)
         dmx_addrs = iter(dmx.addresses()[:n_dmx] if dmx else ())
         head_addrs = iter(dmx.addresses()[n_dmx:] if dmx else ())

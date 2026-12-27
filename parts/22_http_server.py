@@ -216,6 +216,11 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             # still need placing
                             "dmx_on_map": [dmx_start(a) for a in engine.light_map
                                            if isinstance(a, str) and is_dmx(a)],
+                            "dmx_fog_on": dmx_output().fog_start is not None,
+                            # set up once, even if switched off now: Devices keeps its row
+                            "dmx_fog_known": bool((s.get("dmx") or {}).get("fog")),
+                            "dmx_fog_start": int(((s.get("dmx") or {}).get("fog") or {}).get(
+                                "start", DmxOutput.FOG_DEFAULTS["start"])),
                             "dmx_scorp_on": dmx_output().scorp_on,
                             "dmx_scorp_count": dmx_output().scorp_count,
                             "dmx_scorp_max": DmxOutput.SCORP_MAX,
@@ -490,6 +495,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     # Moving heads: the UI shows the laser button + Disco Ball only when > 0.
                     "heads": (len(dmx_output().head_starts)
                               if dmx_output().enabled and dmx_output().any_heads_on else 0),
+                    "fog": engine.fog.state(),      # None = no fog machine
                     "laser_on": engine.heads.laser_on,
                     "lasers_allowed": dmx_output().lasers_on,
                     "head_point": dict(engine.heads.point_state(),
@@ -563,6 +569,9 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     "bri_max_head": engine.bri_max_head_target,
                     "bri_min_hex": engine.bri_min_hex_target,
                     "bri_max_hex": engine.bri_max_hex_target,
+                    # placed Govee lights by which brightness row drives them (Admin hides an empty row)
+                    "strip_n": _wireless_counts(engine)[1],
+                    "wireless_n": _wireless_counts(engine)[0],
                     "hex_count": (len(dmx_output().hex_starts) if dmx_output().enabled else 0),
                     # the UI hides the DMX rail at 0 (switched off in Devices reads as 0), and
                     # the heads' rail while `heads` is 0
@@ -1335,7 +1344,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                     if not engine._sim_devices and "dmx_count" not in body:
                         dmx_configure(load_settings().get("dmx"))
                 if ("dmx_pars_on" in body or "dmx_heads_on" in body or "dmx_lasers_on" in body
-                        or "dmx_amki_on" in body
+                        or "dmx_amki_on" in body or "dmx_fog_on" in body
                         or "dmx_amki_lasers" in body or "dmx_amki_leds" in body
                         or "dmx_amki_uv" in body or "dmx_amki_count" in body
                         or "dmx_hex_on" in body or "dmx_hex_count" in body
@@ -1354,6 +1363,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         if "dmx_lasers_on" in body:
                             d["heads"] = dict(d.get("heads") or {},
                                               lasers_on=bool(body["dmx_lasers_on"]))
+                        if "dmx_fog_on" in body:
+                            d["fog"] = dict(d.get("fog") or {}, on=bool(body["dmx_fog_on"]))
                         if "dmx_amki_on" in body:
                             d["amki"] = dict(d.get("amki") or {}, on=bool(body["dmx_amki_on"]))
                         if "dmx_amki_count" in body:    # Devices' qty, all at one address; 0 = none
@@ -1548,6 +1559,25 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "bri_max_head": engine.bri_max_head_target,
                             "bri_min_hex": engine.bri_min_hex_target,
                             "bri_max_hex": engine.bri_max_hex_target})
+            elif self.path == "/fog":
+                # {"hold": id, "level": n}  one beat of a press (repeat every ~150 ms)
+                # {"release": id}           finger up
+                # {"set": {...}}            settings, saved
+                length = int(self.headers.get("Content-Length", 0))
+                try:
+                    body = json.loads(self.rfile.read(min(length, 4096))) if length else {}
+                    if "hold" in body:
+                        out = engine.fog.hold(str(body["hold"])[:40], int(body.get("level", 0)))
+                    elif "release" in body:
+                        engine.fog.release(str(body["release"])[:40])
+                        out = {"fog": False}
+                    else:
+                        out = engine.fog.set(body.get("set"))
+                        save_settings_keys(fog=out)
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    self._json_code(400, {"error": "bad request"})
+                    return
+                self._json(out)
             elif self.path == "/front_white":
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length))
@@ -2049,6 +2079,19 @@ def _kill_port(port):
         pass
 
 
+def _wireless_counts(engine):
+    """(bulbs, strips) placed on the Map. A bulb string counts as a bulb: it uses that brightness."""
+    strings, strips, bulbs = engine._bulb_string_indices, 0, 0
+    for i, addr in enumerate(list(engine.light_map)):
+        if not addr or is_dmx(addr):
+            continue
+        if engine._seg_counts.get(i, 1) > 1 and i not in strings:
+            strips += 1
+        else:
+            bulbs += 1
+    return bulbs, strips
+
+
 def _terminate_own_children(why):
     """Kill this process's OS children — the audio capture child and any strip workers.
 
@@ -2070,6 +2113,10 @@ def _terminate_own_children(why):
     SIGKILLed parent can still offer. This stays because it is faster and tidier (it also
     removes the mapping file), not because it is the only thing standing between us and an
     orphan."""
+    try:
+        fog_shutdown()
+    except Exception:
+        pass
     eng = _engine_ref[0]
     if eng is None:
         return

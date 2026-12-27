@@ -105,6 +105,7 @@ _HUB_PARTS = (
     "21d_sound_cards",
     "21e_follow_calibrate",
     "21f_mood_vibe",
+    "21g_fog",
     "22_http_server",
     "23_main_entry",
 )

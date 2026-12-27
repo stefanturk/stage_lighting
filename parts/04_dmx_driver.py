@@ -301,6 +301,16 @@ class DmxOutput:
     SCORP_DEFAULTS = {"count": 0, "start": 380, "spacing": 10, "on": True, "lasers": True,
                       "glide": True, "linear": True}
     SCORP_MAX = 4
+    # The fog machine (2026-12-26), settings "dmx" -> "fog": 2000 W, two nozzles, 16 RGB LEDs, 13
+    # channels, mapped by eye. 1 fog; 2-4 left R G B; 7-9 right R G B; 5 / 10 strobe and 12 its own
+    # auto show (never used, held 0); 6, 11, 13 did nothing visible (held 0). The LEDs are not
+    # driven yet. Fog is NOT in `buf`: it is a level with a deadline (fog()) laid over each frame
+    # as it goes out, so no stale buffer, settings change or crashed caller can keep it on.
+    FOG_DEFAULTS = {"on": False, "start": 440}
+    FOG_FOOTPRINT = 13
+    FOG_MIN = 48                    # the weakest level that makes fog (32 makes none)
+    FOG_ASK_MAX_S = 10.0            # the longest one fog() call can run
+    FOG_RUN_MAX_S = 31.0            # and the longest unbroken run, however often it is renewed
     SCORP_FOOTPRINT = 10
     SCORP_CH = {"mode": 1, "pattern": 2, "colour": 3, "strobe": 4, "zoom": 5, "pan": 6,
                 "tilt": 7, "xroll": 8, "yroll": 9, "zroll": 10}
@@ -462,6 +472,11 @@ class DmxOutput:
         self.scorp_lasers_on = bool(sc["lasers"])
         self.scorp_glide_on = bool(sc["glide"])
         self.scorp_linear_on = bool(sc["linear"])
+        fg = dict(self.FOG_DEFAULTS)
+        fg.update(c.get("fog") or {})
+        self.fog_start = (max(1, min(512 - self.FOG_FOOTPRINT + 1, int(fg["start"])))
+                          if fg["on"] else None)
+        self._fog_level, self._fog_until, self._fog_from, self._fog_sent = 0, 0.0, 0.0, 0
         # The AMKI's LEDs, switched by HeadMotion (_tick_amki): off in the dark scenes, where it
         # is UV and lasers only. _amki_rgb is the colour last asked for, to repaint on a switch.
         self.amki_led_on = True
@@ -516,6 +531,8 @@ class DmxOutput:
         # ("light blue to dark blue, I saw orange", 2026-11-15). Its channels snap.
         for s in self.scorp_starts:
             ease -= set(range(s - 1, s - 1 + self.SCORP_FOOTPRINT))
+        if self.fog_start:
+            ease -= set(range(self.fog_start - 1, self.fog_start - 1 + self.FOG_FOOTPRINT))
         self._ease =sorted(i for i in ease if 0 <= i < 512)
         self._lock = threading.Lock()
         self._dirty = False
@@ -568,7 +585,35 @@ class DmxOutput:
         out |= {s - 1 + j for s in self.scorp_starts for j in range(self.SCORP_FOOTPRINT)}
         if self.amki_start:
             out |= set(range(self.amki_start - 1, self.amki_start - 1 + self.AMKI_FOOTPRINT))
+        if self.fog_start:
+            out |= set(range(self.fog_start - 1, self.fog_start - 1 + self.FOG_FOOTPRINT))
         return out
+
+    def fog(self, level, secs):
+        """Fog at `level` for the next `secs`, then off by itself. Calling again renews it."""
+        if self.fog_start is None or not self.enabled:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            if now >= self._fog_until:
+                self._fog_from = now
+            self._fog_level = max(self.FOG_MIN, min(255, int(level)))
+            self._fog_until = min(now + max(0.0, min(self.FOG_ASK_MAX_S, float(secs))),
+                                  self._fog_from + self.FOG_RUN_MAX_S)
+        self._ensure_thread()
+        return True
+
+    def fog_stop(self):
+        """Fog off now. True when it was on, or its last frame may still say so."""
+        with self._lock:
+            was = time.monotonic() < self._fog_until or self._fog_sent > 0
+            self._fog_until = 0.0
+        return was
+
+    def fog_now(self, now):
+        """The fog level that belongs on the wire at `now` (0 = off)."""
+        with self._lock:
+            return self._fog_level if self.fog_start and self.enabled and now < self._fog_until else 0
 
     def is_hex(self, start):
         return start in self._hex_set
@@ -813,7 +858,8 @@ class DmxOutput:
 
         Starts the sender if nothing has yet: with no par on the map nobody calls set_rgb, and a
         tile can't say "cable unplugged" about a cable nobody has tried to open."""
-        if not self.count and not self.head_starts and not self.hex_starts and not self.scorp_starts:
+        if not self.count and not self.head_starts and not self.hex_starts and not self.scorp_starts \
+                and not self.fog_start:
             return None
         if self.enabled:
             self._ensure_thread()
@@ -841,7 +887,8 @@ class DmxOutput:
                 "wired": sum(1 for o in working if o["kind"] in ("wired", "plug-usb")),
                 "wireless": sum(1 for o in working if o["kind"] == "wireless"),
                 "count": (self.count + len(self.head_starts) + (1 if self.amki_start else 0)
-                          + len(self.hex_starts) + len(self.scorp_starts)),
+                          + len(self.hex_starts) + len(self.scorp_starts)
+                          + (1 if self.fog_start else 0)),
                 "hz": round(self.rate, 1), "err": self._err,
                 "down_s": round(now - self._down_since, 1) if self._down_since else 0.0}
 
@@ -1094,6 +1141,8 @@ class DmxOutput:
             due = (moving or delayed != played or now - self._sent_t >= self.KEEPALIVE_S
                    or self.multi or self.backend in ("serial", "artnet", "plug")
                    or (dirty and self.delay_s <= 0))
+            fog = self.fog_now(now)
+            due = due or fog != self._fog_sent
             played = delayed
             target = delayed if due else None
             frame = None
@@ -1101,6 +1150,11 @@ class DmxOutput:
                 frame, moving = self._eased(target, min(0.2, now - last))
             last = now
             if frame is not None:
+                if self.fog_start:          # the last word on fog, see FOG_DEFAULTS
+                    frame = bytearray(frame)
+                    frame[self.fog_start - 1] = fog
+                    frame = bytes(frame)
+                    self._fog_sent = fog
                 self._send(frame)
                 self._sent_t = now
             t0, n0 = self._rate_mark
@@ -1948,6 +2002,8 @@ def _dmx_configure_locked(cfg):
             for st in new.scorp_starts:
                 new.buf[st - 1 + new.SCORP_CH["colour"] - 1] = 0
     _DMX[0] = new
+    if old is not None and old.fog_stop():      # it was fogging: make sure an off frame follows
+        new._ensure_thread()
     return _DMX[0]
 
 

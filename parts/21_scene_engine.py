@@ -1103,6 +1103,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
         self._mic_thread.start()
         # Moving heads: position, ring and laser (HeadMotion). Sleeps while no head is set up.
         self.heads = HeadMotion(self)
+        self.fog = FogMachine(self)
 
         # Hold/preview: when a scene button is HELD (and on release back to the prior scene),
         # the UI sets the scene "instant" so it snaps straight to its steady pattern with no

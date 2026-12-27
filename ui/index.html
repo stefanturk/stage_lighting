@@ -123,8 +123,23 @@
     body.admin-mode .admin-block { display: flex; flex-direction: column; gap: 6px; }
     /* Over the scene grid's empty space, not a third column: a column right of the stage had
        to shrink to fit and on the iPad it shrank to nothing. */
-    body.admin-mode .admin-side { display: flex; flex-direction: column;
-                                  position: absolute; top: 28px; left: 0; right: 0; }
+    body.admin-mode .admin-side { display: flex; flex-direction: column; gap: 8px; overflow-y: auto;
+                                  position: absolute; top: 24px; left: 0; right: 0; bottom: var(--foot, 70px); }
+    /* The cards (2026-12-26): both columns run down to the button bar, and rows share the spare height. */
+    body.admin-mode .right-col { align-self: stretch; min-height: 0; padding-bottom: var(--foot, 70px); }
+    body.admin-mode .right-col > .stage-map { flex: 0 0 auto; }
+    body.admin-mode .admin-block { flex: 1; min-height: 0; overflow-y: auto; gap: 8px; }
+    .admin-card { flex: 1 1 auto; display: flex; flex-direction: column; gap: 6px;
+                  padding: 8px 12px; background: #101010; border: 1px solid #232323; border-radius: 10px; }
+    .admin-card.hidden { display: none; }
+    #admin-audio { flex-grow: 0; }
+    #fog-section, #admin-lights { max-height: 320px; }
+    #admin-scenes { max-height: 200px; }
+    .admin-card .brightness-row { flex: 1 1 26px; min-height: 26px; max-height: 52px; height: auto; gap: 12px; }
+    .admin-card .drift-label { width: 88px; font-size: 9px; line-height: 1.25; letter-spacing: 0.3px; white-space: nowrap; }
+    .admin-card .pt-row { gap: 6px; flex-wrap: nowrap; }
+    .admin-card .pt-row button { min-width: 0; flex-shrink: 1; min-height: 34px; padding: 4px; font-size: 12px; }
+    .admin-card .speed-all-row .spd-all { font-size: 11px; }
     body.admin-mode .right-col > :not(.stage-map):not(.air-map):not(.lights-status):not(.admin-block) {
       display: none;
     }
@@ -146,12 +161,13 @@
     .bar-undo { background: #111; color: #ccc; border: 1px solid #444; }
     .bar-undo:disabled { opacity: 0.35; cursor: default; }
     .bar-done { background: #1a3a1a; color: #6c6; border: 1px solid #2a4a2a !important; }
-    /* Admin's dashboard QR: one tappable card, the QR and one line (2026-12-05); pinned bottom-left,
-       just above the buttons bar (2026-12-06). */
-    .dash-qr { display: inline-flex; flex-direction: column; align-items: center; gap: 6px;
-               position: fixed; left: 14px; bottom: 76px; z-index: 6; color: #bbb; text-decoration: none;
+    /* Admin's dashboard QR: one tappable card, the QR and one line (2026-12-05), at the bottom of
+       the left column. */
+    .dash-qr { display: inline-flex; flex-direction: row; align-items: center; gap: 12px; flex: 0 0 auto;
+               margin-top: auto; color: #bbb; text-decoration: none;
                font-size: 11px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; }
-    .dash-qr .dash-qr-img { display: block; width: 120px; height: 120px; background: #fff; border-radius: 8px; padding: 0; }
+    .dash-qr .dash-qr-img { display: block; width: 84px; height: 84px; background: #fff; border-radius: 8px; padding: 0; }
+    #fog-section.hidden ~ .dash-qr .dash-qr-img { width: 120px; height: 120px; }
     .dash-qr svg { display: block; width: 100%; height: 100%; }
     .dash-qr:active .dash-qr-img { opacity: 0.8; }
     /* The buttons sit in a bar fixed to the bottom edge, the same bar Map uses (.mapping-footer),
@@ -159,13 +175,14 @@
     .admin-footer {
       position: fixed; bottom: 0; left: 0; right: 0; z-index: 5;
       display: flex; flex-wrap: wrap; gap: 8px; justify-content: center;
-      padding: 14px 20px; padding-bottom: max(14px, env(safe-area-inset-bottom));
+      padding: 8px 12px; padding-bottom: max(8px, env(safe-area-inset-bottom));
       background: rgba(14, 14, 14, 0.92); border-top: 1px solid #1a1a1a;
     }
     .admin-footer .view-row { width: auto; }
     /* Slightly smaller than the main page's buttons so Cancel fits on the same row, even on an
        upright iPad (about 834px): seven labels + Cancel have to fit in the width less the padding. */
-    .admin-footer .view-row .map-btn { flex: 0 0 auto; padding-left: 14px; padding-right: 14px; letter-spacing: 1.5px; }
+    .admin-footer .view-row { gap: 6px; }
+    .admin-footer .view-row .map-btn { flex: 0 0 auto; padding-left: 10px; padding-right: 10px; letter-spacing: 1.2px; }
     @media (max-width: 700px) {
       .admin-footer { padding-left: 8px; padding-right: 8px; gap: 6px; }
       .admin-footer .view-row .map-btn { padding-left: 8px; padding-right: 8px; letter-spacing: 1px; font-size: 9px; }
@@ -861,16 +878,18 @@
        across the room rather than at 6px. Kick and Snare are TOP-anchored: configuring another
        mic slot adds a row BELOW them, so they never move. Scoped to this column so the component
        is unchanged anywhere else it gets used. */
-    .admin-side > .level-meter-block {
-      flex: 0 0 auto;
+    #admin-audio > .level-meter-block {
+      flex: 1 1 auto;
       justify-content: flex-start;
-      gap: 4px;
+      gap: 5px;
     }
-    .admin-side > .level-meter-block .level-meter-row-label {
+    #admin-audio > .level-meter-block .level-meter-row { flex: 0 1 26px; min-height: 14px; }
+    #admin-audio > .level-meter-block .level-meter-row:first-child { flex: 0 0 13px; }
+    #admin-audio > .level-meter-block .level-meter-row-label {
       font-size: 9px;
       width: 38px;
     }
-    .admin-side > .level-meter-block .level-meter { height: 14px; }
+    #admin-audio > .level-meter-block .level-meter { height: 100%; min-height: 14px; }
     .level-meter-row {
       display: flex;
       align-items: center;
@@ -1173,6 +1192,52 @@
       background: radial-gradient(circle at center, #eee 0 11px, transparent 11px);
       box-shadow: 0 0 8px -11px #eee;   /* spread pulls the glow in to hug the dot */
     }
+
+    /* ── Fog machine (2026-12-26): the tank you hold, and its settings beside it ── */
+    #fog-section.hidden { display: none; }
+    .admin-sect { flex: 0 0 auto; font-size: 11px; font-weight: 800; letter-spacing: 2px; text-transform: uppercase; }
+    .fog-body { flex: 1; display: flex; gap: 12px; align-items: stretch; }
+    .fog-set { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; justify-content: space-evenly; }
+    .fog-set .drift-label { width: 52px; }
+    .fog-set .brightness-row { gap: 6px; }
+    .fog-set .drift-slider { min-width: 0; width: 0; }
+    .fog-val { width: 42px; flex-shrink: 0; text-align: right; font-size: 11px; color: #bbb;
+               font-variant-numeric: tabular-nums; }
+    .fog-set .pt-row { flex: 1; margin: 0; gap: 6px; }
+    .fog-set .pt-row { gap: 4px; }
+    .fog-set .pt-row button { flex: 1 1 0; min-width: 0; font-size: 10px; line-height: 1.15; }
+    #fog-set-trig { height: auto; }
+    #fog-tank {
+      --heat: 120;                      /* hue: 120 green (weak) .. 0 red (full) */
+      --full: 0;                        /* 0..1 of the longest hold used up */
+      --arm: 0;                         /* 0..1 of the arming second */
+      position: relative; flex: 0 0 116px; min-height: 196px; padding: 0; overflow: hidden;
+      border: 5px solid; border-radius: 16px; cursor: pointer; color: #fff; font: inherit;
+      border-image: repeating-linear-gradient(-45deg, #e8b800 0 9px, #151515 9px 18px) 5;
+      background: #0b0d0b; touch-action: none; user-select: none; -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+    #fog-tank .fog-fill {
+      position: absolute; left: 0; right: 0; bottom: 0; height: calc(var(--full) * 100%);
+      background: linear-gradient(to top, hsl(var(--heat) 85% 26%), hsl(var(--heat) 90% 48%));
+      box-shadow: 0 0 22px hsl(var(--heat) 90% 50%);
+    }
+    #fog-tank .fog-cap { position: absolute; left: 4px; right: 4px; font-size: 9px; font-weight: 700; letter-spacing: 1px;
+                         line-height: 1.2; text-transform: uppercase; color: #cfcfcf; text-shadow: 0 1px 3px #000; }
+    #fog-tank .fog-top { top: 8px; }
+    #fog-tank .fog-bot { bottom: 8px; }
+    #fog-tank .fog-core { position: absolute; left: 50%; top: 50%; width: 84px; height: 84px; margin: -42px 0 0 -42px;
+      border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      background: radial-gradient(circle, #101010 0 35px, transparent 36px),
+                  conic-gradient(#ffd21f calc(var(--arm) * 360deg), #2b2b2b 0); }
+    #fog-tank svg { width: 34px; height: 34px; fill: hsl(calc(48 - (120 - var(--heat)) * .4) 100% 55%); }
+    #fog-tank .fog-read { font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    #fog-tank.firing { box-shadow: 0 0 26px hsl(var(--heat) 90% 45%); }
+    #fog-tank.gopher { animation: fog-shake 0.09s linear infinite; }
+    #fog-tank.gopher .fog-top, #fog-tank.puffed .fog-bot { color: #fff; font-size: 11px; }
+    @keyframes fog-shake { 0% { transform: translate(-2px, 1px); } 50% { transform: translate(2px, -1px); }
+                           100% { transform: translate(-1px, -1px); } }
+    @media (prefers-reduced-motion: reduce) { #fog-tank.gopher { animation: none; } }
 
     /* ── Speed row ── */
     .speed-row {
@@ -2751,7 +2816,9 @@
          lived under the scene grid until 2026-10-01; they are a setup diagnostic, not a show
          control. Kick and Snare are on top and never move: a configured mic slot adds a row
          BELOW them. -->
-  <div class="admin-side">
+  <div class="admin-side" id="admin-side">
+    <section class="admin-card" id="admin-audio">
+    <div class="admin-sect">Audio Inputs</div>
     <div class="level-meter-block" id="level-meter-block" title="Kick / Snare raw level vs Auto Dim's silence threshold. Mic rows show each configured mic slot against ITS OWN threshold, and appear only when a multichannel interface like the mixer is in use.">
       <div class="level-meter-row">
         <span class="level-meter-row-label" style="text-transform:none">dB</span>
@@ -2780,6 +2847,65 @@
            exactly as it did. -->
       <div id="mic-meter-rows"></div>
       </div>
+    </section>
+    <!-- Fog machine (2026-12-26). Hidden while none is on in Devices. Hold the tank a second to arm,
+         then it fogs until you let go: slide up for more, down for less. The server owns every limit. -->
+    <section id="fog-section" class="admin-card hidden">
+      <div class="admin-sect">Fog</div>
+      <div class="fog-body">
+        <button id="fog-tank" type="button" aria-label="Hold to fog. Slide up for more, down for less">
+          <span class="fog-fill"></span>
+          <span class="fog-cap fog-top">Smoke the Gopher</span>
+          <span class="fog-core">
+            <svg viewBox="-50 -50 100 100" aria-hidden="true"><circle r="9"/><path id="fog-blade" d="M-8 -13.9A16 16 0 0 1 8 -13.9L24 -41.6A48 48 0 0 0 -24 -41.6Z"/><use href="#fog-blade" transform="rotate(120)"/><use href="#fog-blade" transform="rotate(240)"/></svg>
+            <span class="fog-read" id="fog-read">HOLD</span>
+          </span>
+          <span class="fog-cap fog-bot">Stay Puffed</span>
+        </button>
+        <div class="fog-set">
+          <div class="brightness-row" title="How strong the button starts. Slide up or down while holding to change it">
+            <span class="drift-label">button<br>start</span>
+            <input type="range" class="drift-slider" data-fog="hold_level" min="0" max="1000" step="1">
+            <span class="fog-val" data-fog-val="hold_level"></span>
+          </div>
+          <div class="brightness-row" title="The longest one press can fog, however long you keep holding">
+            <span class="drift-label">longest<br>hold</span>
+            <input type="range" class="drift-slider" data-fog="hold_max_s" min="0" max="1000" step="1">
+            <span class="fog-val" data-fog-val="hold_max_s"></span>
+          </div>
+          <div class="brightness-row" title="How strong an automatic puff is">
+            <span class="drift-label">auto fog<br>strength</span>
+            <input type="range" class="drift-slider" data-fog="puff_level" min="0" max="1000" step="1">
+            <span class="fog-val" data-fog-val="puff_level"></span>
+          </div>
+          <div class="brightness-row" title="How long an automatic puff lasts">
+            <span class="drift-label">auto fog<br>length</span>
+            <input type="range" class="drift-slider" data-fog="puff_s" min="0" max="1000" step="1">
+            <span class="fog-val" data-fog-val="puff_s"></span>
+          </div>
+          <div class="brightness-row" title="Auto fog waits at least this long after any fog, the button included">
+            <span class="drift-label">auto fog<br>max every</span>
+            <input type="range" class="drift-slider" data-fog="wait_min" min="0" max="1000" step="1">
+            <span class="fog-val" data-fog-val="wait_min"></span>
+          </div>
+          <div class="brightness-row" id="fog-set-trig">
+            <span class="drift-label">auto fog<br>when</span>
+            <div class="pt-row">
+              <button type="button" data-fog-sw="on_wake" title="The music comes back and Auto Dim wakes the lights">Wake up</button>
+              <button type="button" data-fog-sw="on_scene" title="A laser scene or a big swivel scene starts">Beam scene</button>
+              <button type="button" data-fog-sw="on_timer" title="Music playing and no fog for twice the wait">Timer</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <!-- Dashboard QR (2026-12-05): hand a few people this page. The QR is the link: tap it to open
+         the dashboard in a new tab, or scan it from another device. Drawn when Admin opens, from
+         the address this page is being viewed at, so it works off the router too. -->
+    <a id="dash-qr" class="dash-qr" href="/" target="_blank" rel="noopener" style="display:none">
+      <span class="dash-qr-img" id="dash-qr-img"></span>
+      <span>Play on this device</span>
+    </a>
   </div>
   </div>
 
@@ -2852,6 +2978,16 @@
           <span class="silence-fallback-slider"></span>
         </label>
         <div class="silence-fallback-label" id="silence-fallback-label" title="red: a manual Pulse/Off pick is holding off Auto Dim's own undim">auto dim</div>
+      </div>
+      <!-- Auto fog (2026-12-26): only there while a fog machine is on in Devices. Its settings and
+           the hold button are in Admin. -->
+      <div class="pulse-block head-only-block hidden" id="fog-auto-block"
+           title="Auto fog: a short puff now and then, never more often than set in Admin. Off stops it at once">
+        <label class="pulse-toggle">
+          <input type="checkbox" id="fog-auto-toggle" onchange="setFog({ auto: this.checked })">
+          <span class="pulse-slider"></span>
+        </label>
+        <div class="pulse-label">auto fog</div>
       </div>
       <!-- Disco Ball (2026-10-14): every moving head throws bright white onto the ball (its
            spot is set in Admin > Pointing), ring and lasers hard off. The bulbs keep playing. -->
@@ -2926,18 +3062,14 @@
          window's Cancel comes back here, its Exit goes all the way to the main screen. -->
     <div id="admin-block" class="admin-block">
 
-    <!-- Strip / bulb brightness min/max — split from one shared control 2026-09, in Admin since 2026-10-01 -->
-    <div class="brightness-row">
-      <span class="drift-label">strip<br>bright</span>
-      <div class="range-rail" id="bri-strip-rail">
-        <div class="range-track"></div>
-        <div class="range-fill" id="bri-strip-fill"></div>
-        <input type="range" id="bri-strip-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
-        <input type="range" id="bri-strip-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
-      </div>
-    </div>
-    <div class="brightness-row">
-      <span class="drift-label">bulb<br>bright</span>
+    <!-- Admin's cards (2026-12-26): titled, and stretched to fill the screen. Normal lights first, then
+         swivels; each row shows only while that kind of light is set up. Every rail is a min and a max.
+         White warmth: left = fully warm (~2700K), right = fully bright/cool; it drives the palette's
+         white swatch, the bulb hold-to-highlight colour and the mapping identify flash. -->
+    <section class="admin-card" id="admin-lights">
+      <div class="admin-sect">Lights</div>
+    <div class="brightness-row" id="bri-bulb-row">
+      <span class="drift-label">Wireless<br>Brightness</span>
       <div class="range-rail" id="bri-bulb-rail">
         <div class="range-track"></div>
         <div class="range-fill" id="bri-bulb-fill"></div>
@@ -2945,9 +3077,17 @@
         <input type="range" id="bri-bulb-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
-    <!-- Wired DMX pars: their own window (2026-10-10). Hidden while no DMX lights are set up. -->
+    <div class="brightness-row" id="bri-strip-row">
+      <span class="drift-label">Strip<br>Brightness</span>
+      <div class="range-rail" id="bri-strip-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-strip-fill"></div>
+        <input type="range" id="bri-strip-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
+        <input type="range" id="bri-strip-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
     <div class="brightness-row hidden" id="bri-dmx-row">
-      <span class="drift-label">Fixed<br>3-Color<br>bright</span>
+      <span class="drift-label">Fixed 3-Color<br>Brightness</span>
       <div class="range-rail" id="bri-dmx-rail">
         <div class="range-track"></div>
         <div class="range-fill" id="bri-dmx-fill"></div>
@@ -2955,19 +3095,8 @@
         <input type="range" id="bri-dmx-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
-    <!-- Moving heads' beams: their own window (2026-10-12). Hidden while no heads are set up. -->
-    <div class="brightness-row hidden" id="bri-head-row">
-      <span class="drift-label">Swivel<br>RGB+Laser<br>bright</span>
-      <div class="range-rail" id="bri-head-rail">
-        <div class="range-track"></div>
-        <div class="range-fill" id="bri-head-fill"></div>
-        <input type="range" id="bri-head-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
-        <input type="range" id="bri-head-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
-      </div>
-    </div>
-    <!-- The Hex Pars: their own window (2026-11-02). Hidden while none are set up. -->
     <div class="brightness-row hidden" id="bri-hex-row">
-      <span class="drift-label">Fixed<br>6-Color<br>bright</span>
+      <span class="drift-label">Fixed 6-Color<br>Brightness</span>
       <div class="range-rail" id="bri-hex-rail">
         <div class="range-track"></div>
         <div class="range-fill" id="bri-hex-fill"></div>
@@ -2975,20 +3104,30 @@
         <input type="range" id="bri-hex-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
-    <!-- One warmth knob: left = fully warm (~2700K), right = fully bright/cool. Drives the
-         palette's white swatch, the bulb hold-to-highlight color and the mapping identify
-         flash, all live — it replaces what used to be two separate fixed white swatches. -->
+    <div class="brightness-row hidden" id="bri-head-row">
+      <span class="drift-label">Swivel RGB+Laser<br>Brightness</span>
+      <div class="range-rail" id="bri-head-rail">
+        <div class="range-track"></div>
+        <div class="range-fill" id="bri-head-fill"></div>
+        <input type="range" id="bri-head-min" class="range-input bri-min-thumb" min="0" max="100" value="0" step="1">
+        <input type="range" id="bri-head-max" class="range-input bri-max-thumb" min="0" max="100" value="100" step="1">
+      </div>
+    </div>
     <div class="brightness-row">
-      <span class="drift-label">white<br>warmth</span>
+      <span class="drift-label">White<br>Warmth</span>
       <div class="range-rail warmth-rail" id="warmth-rail">
         <div class="range-track"></div>
         <input type="range" id="warmth-slider" class="range-input warmth-thumb" min="0" max="100" value="100" step="1">
       </div>
     </div>
+    </section>
 
+    <!-- Moves to the left column while there is no fog machine (syncFog), so neither side is empty. -->
+    <section class="admin-card" id="admin-scenes">
+      <div class="admin-sect">Scenes</div>
     <!-- Scene length: how long Auto Scene stays on one scene (16 / 32 / 64 bars / whole song). -->
     <div class="brightness-row">
-      <span class="drift-label">scene<br>length</span>
+      <span class="drift-label">Scene<br>Length</span>
       <div class="pt-row" id="auto-length-row" style="flex:1;margin:0"
            title="How long Auto Scene stays on a scene: 16, 32 or 64 bars, or the whole song (it only picks a new scene when the lights un-dim)">
         <button data-len="1" class="on" onclick="setAutoLength('1')" style="min-height:36px;flex-basis:50px">16 bars</button>
@@ -3003,23 +3142,16 @@
     <!-- All scenes' colour drift (2026-12-06): one knob for every scene's drift, like the speed row
          below it. Drag and every scene's own drift follows (and the main page's slider). -->
     <div class="brightness-row">
-      <span class="drift-label">all scenes<br>drift</span>
+      <span class="drift-label">All Scenes<br>Drift</span>
       <input type="range" id="drift-all-slider" class="drift-slider" min="0" max="100" value="50" step="1">
     </div>
     <!-- All scenes' speed (moved here from Favorites 2026-12-06): every scene to one speed at once.
          Lit when every scene already has it. buildSpeedAllBtns() fills it. -->
-    <div class="brightness-row" style="margin-top: 10px">
-      <span class="drift-label">all scenes<br>speed</span>
+    <div class="brightness-row">
+      <span class="drift-label">All Scenes<br>Speed</span>
       <div class="speed-all-row" id="speed-all-row"></div>
     </div>
-
-    <!-- Dashboard QR (2026-12-05): hand a few people this page. The QR is the link: tap it to open
-         the dashboard in a new tab, or scan it from another device. Drawn when Admin opens, from
-         the address this page is being viewed at, so it works off the router too. -->
-    <a id="dash-qr" class="dash-qr" href="/" target="_blank" rel="noopener" style="display:none">
-      <span class="dash-qr-img" id="dash-qr-img"></span>
-      <span>Play on this device</span>
-    </a>
+    </section>
 
     <!-- Admin's buttons, pinned to the bottom edge of the screen like Map's toolbar. -->
     <div class="admin-footer">
@@ -3218,6 +3350,18 @@
         <span class="device-net">Wired</span>
       </div>
       <div id="dmx-amki-hint" class="device-dmx-hint hidden"></div>
+      </div>
+      <div class="my-light" data-light="fog">
+      <div class="device-item">
+        <label class="device-check" title="Switch the fog machine on/off. Off: no fog at all, and its button, sliders and Auto Fog switch go away.">
+          <input id="dmx-fog-on" type="checkbox" onchange="applyDmxFogOn(this)">
+          <span class="device-sku">Fog machine</span>
+        </label>
+        <input id="dmx-fog-count" type="hidden" value="0">
+        <span style="flex:1"></span>
+        <span class="device-net">Wired</span>
+      </div>
+      <div id="dmx-fog-hint" class="device-dmx-hint hidden"></div>
       </div>
       <h4 class="devices-section">Wireless Govee lights</h4>
       <div id="device-filter-list"></div>
@@ -7344,6 +7488,7 @@ var qrcode = function() {
       const t = document.getElementById('front-white-toggle');
       if (t) t.checked = !!data.front_white_on;
     }
+    if (data.fog !== undefined) syncFog(data.fog);
     if (data.front_white_live !== undefined) {
       const live = !!data.front_white_live && (data.front_white_n || 0) > 0;
       const fb = document.getElementById('front-white-block');
@@ -7451,6 +7596,9 @@ var qrcode = function() {
       briDmx.updateFill();
     }
     if (data.heads !== undefined) {
+      const known = (data.wireless_n || 0) + (data.strip_n || 0) > 0 || data.dmx_count > 0 || data.heads > 0;
+      document.getElementById('bri-bulb-row').classList.toggle('hidden', known && !(data.wireless_n > 0));
+      document.getElementById('bri-strip-row').classList.toggle('hidden', known && !(data.strip_n > 0));
       document.getElementById('bri-head-row').classList.toggle('hidden', !(data.heads > 0));
     }
     if (data.bri_min_head !== undefined && data.bri_max_head !== undefined
@@ -8039,6 +8187,148 @@ var qrcode = function() {
       body: JSON.stringify({ on }),
     }).catch(() => {});
   }
+
+  // ── Fog machine (2026-12-26) ──────────────────────────────────────────
+  // The server decides everything that matters (limits, the wait, one press at a time). This only
+  // repeats "still holding" while a finger is down: if the beats stop for any reason, so does the fog.
+  const FOG_MIN = 48, FOG_ARM_MS = 1000, FOG_BEAT_MS = 150, FOG_DRAG_PX = 170;
+  const FOG_NUM = {     // [low, high, log slider?, text]
+    hold_level: [FOG_MIN, 255, false, v => Math.round(v / 2.55) + '%'],
+    puff_level: [FOG_MIN, 255, false, v => Math.round(v / 2.55) + '%'],
+    hold_max_s: [1, 30, true, v => v.toFixed(v < 10 ? 1 : 0) + ' s'],
+    puff_s:     [0.5, 10, true, v => v.toFixed(1) + ' s'],
+    wait_min:   [1, 30, true, v => v.toFixed(v < 10 ? 1 : 0) + ' min'],
+  };
+  let fogCfg = null;
+  const fogSlider = k => document.querySelector(`[data-fog="${k}"]`);
+  function fogFromPos(k, pos) {
+    const [lo, hi, log] = FOG_NUM[k], t = pos / 1000;
+    const v = log ? lo * Math.pow(hi / lo, t) : lo + (hi - lo) * t;
+    return log ? Math.round(v * 10) / 10 : Math.round(v);
+  }
+  function fogToPos(k, v) {
+    const [lo, hi, log] = FOG_NUM[k];
+    return Math.round(1000 * (log ? Math.log(v / lo) / Math.log(hi / lo) : (v - lo) / (hi - lo)));
+  }
+  const fogPost = body => fetch('/fog', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true, body: JSON.stringify(body) });
+  function setFog(change) {
+    holdCmd('fog');
+    if (fogCfg) Object.assign(fogCfg, change);
+    paintFog();
+    fogPost({ set: change }).catch(() => {});
+  }
+  function syncFog(f) {
+    document.getElementById('fog-section').classList.toggle('hidden', !f);
+    document.getElementById('fog-auto-block').classList.toggle('hidden', !f);
+    const sc = document.getElementById('admin-scenes'), home = document.getElementById(f ? 'admin-block' : 'admin-side');
+    if (sc.parentElement !== home) home.insertBefore(sc, f ? home.querySelector('.admin-footer') : document.getElementById('fog-section'));
+    if (!f) { fogCfg = null; fogLetGo(); return; }
+    if (cmdHeld('fog')) return;
+    fogCfg = f;
+    paintFog();
+  }
+  function paintFog() {
+    if (!fogCfg) return;
+    document.getElementById('fog-auto-toggle').checked = !!fogCfg.auto;
+    document.querySelectorAll('[data-fog-sw]').forEach(b => b.classList.toggle('on', !!fogCfg[b.dataset.fogSw]));
+    for (const k in FOG_NUM) {
+      fogSlider(k).value = fogToPos(k, fogCfg[k]);
+      document.querySelector(`[data-fog-val="${k}"]`).textContent = FOG_NUM[k][3](fogCfg[k]);
+    }
+  }
+  for (const k in FOG_NUM) {
+    const el = fogSlider(k);
+    // shown while dragging, sent on release ('input' alone is sent too: a tap on iOS may skip 'change')
+    let t = null;
+    el.addEventListener('input', () => {
+      if (!fogCfg) return;
+      holdCmd('fog');
+      const v = fogCfg[k] = fogFromPos(k, +el.value);
+      document.querySelector(`[data-fog-val="${k}"]`).textContent = FOG_NUM[k][3](v);
+      clearTimeout(t);
+      t = setTimeout(() => setFog({ [k]: v }), 150);
+    });
+    watchForUndo(el, () => fogCfg && fogCfg[k], was => setFog({ [k]: was }));
+  }
+  document.querySelectorAll('[data-fog-sw]').forEach(b => b.addEventListener('click', () => {
+    if (!fogCfg) return;
+    const k = b.dataset.fogSw, was = !!fogCfg[k];
+    adminPush(() => setFog({ [k]: was }));
+    setFog({ [k]: !was });
+  }));
+
+  // How tall Admin's button bar is (it wraps on a narrow screen): both columns stop above it.
+  new ResizeObserver(() => {
+    const h = document.querySelector('.admin-footer').offsetHeight;
+    if (h) document.body.style.setProperty('--foot', h + 'px');
+  }).observe(document.querySelector('.admin-footer'));
+
+  const fogTank = document.getElementById('fog-tank');
+  let fogSayUntil = 0;
+  let fogPress = null;          // {id, pointer, y0, level, from, armed, timer, busy}
+  function fogPaintTank() {
+    const p = fogPress, st = fogTank.style, read = document.getElementById('fog-read');
+    const now = performance.now(), firing = !!(p && p.armed);
+    const k = firing ? (p.level - FOG_MIN) / (255 - FOG_MIN) : 0;
+    st.setProperty('--heat', Math.round(120 * (1 - k)));
+    st.setProperty('--arm', !p ? 0 : firing ? 1 : Math.min(1, (now - p.from) / FOG_ARM_MS));
+    st.setProperty('--full', firing ? Math.min(1, (now - p.armed) / 1000 / fogCfg.hold_max_s) : 0);
+    fogTank.classList.toggle('firing', firing);
+    fogTank.classList.toggle('gopher', firing && k >= 0.98);
+    fogTank.classList.toggle('puffed', firing && k <= 0.02);
+    if (p || performance.now() > fogSayUntil) read.textContent = firing ? Math.round(p.level / 2.55) + '%' : p ? 'ARMING' : 'HOLD';
+    if (p || performance.now() < fogSayUntil) requestAnimationFrame(fogPaintTank);
+  }
+  function fogBeat() {
+    const p = fogPress;
+    if (!p || p.busy > 1) return;           // a slow network must not pile beats up
+    p.busy++;
+    fogPost({ hold: p.id, level: Math.round(p.level) }).then(r => r.json()).then(r => {
+      p.busy--;
+      if (!r.fog && fogPress === p) fogLetGo(r.why === 'max' ? 'FULL' : r.why === 'busy' ? 'IN USE' : 'STOPPED');
+    }).catch(() => { p.busy--; });
+  }
+  function fogLetGo(say) {
+    const p = fogPress;
+    if (!p) return;
+    fogPress = null;
+    clearTimeout(p.armTimer);
+    clearInterval(p.timer);
+    if (p.armed) fogPost({ release: p.id }).catch(() => {});
+    if (typeof say === 'string') {          // why it stopped, for a moment
+      document.getElementById('fog-read').textContent = say;
+      fogSayUntil = performance.now() + 1500;
+    }
+    fogPaintTank();
+  }
+  fogTank.addEventListener('pointerdown', e => {
+    if (fogPress || !fogCfg || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    e.preventDefault();
+    try { fogTank.setPointerCapture(e.pointerId); } catch (_) {}
+    const p = fogPress = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), pointer: e.pointerId,
+                           y0: e.clientY, y: e.clientY, level: fogCfg.hold_level, from: performance.now(), armed: 0, busy: 0 };
+    p.armTimer = setTimeout(() => {
+      p.armed = performance.now();
+      p.y0 = p.y;                           // strength counts from where the finger is now
+      fogBeat();
+      p.timer = setInterval(fogBeat, FOG_BEAT_MS);
+    }, FOG_ARM_MS);
+    fogPaintTank();
+  });
+  fogTank.addEventListener('pointermove', e => {
+    const p = fogPress;
+    if (!p || e.pointerId !== p.pointer) return;
+    p.y = e.clientY;
+    if (p.armed) p.level = Math.max(FOG_MIN, Math.min(255,
+      fogCfg.hold_level + (p.y0 - e.clientY) / FOG_DRAG_PX * (255 - FOG_MIN)));
+  });
+  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(ev => fogTank.addEventListener(ev, e => {
+    if (fogPress && e.pointerId === fogPress.pointer) fogLetGo();
+  }));
+  fogTank.addEventListener('contextmenu', e => e.preventDefault());
+  window.addEventListener('blur', () => fogLetGo());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) fogLetGo(); });
 
   const briStrip = makeBrightnessControl('strip', 'bri-strip-min', 'bri-strip-max', 'bri-strip-fill');
   const briBulb  = makeBrightnessControl('bulb',  'bri-bulb-min',  'bri-bulb-max',  'bri-bulb-fill');
@@ -9224,12 +9514,13 @@ var qrcode = function() {
     ['wheel', 'Swivel Color-Wheel', 'dmx-wheel-count'],
     ['scorp', 'Laser Scorpion',   'dmx-scorp-count'],
     ['amki',  'Laser Background', 'dmx-amki-count'],
+    ['fog',   'Fog machine',      'dmx-fog-count'],
   ];
   const ML_LASERS = ['heads', 'scorp', 'amki'];
   // Stored as {key: true|false}. Unset: shown when lights of that kind are set up (Fixed 3-Color
   // always shows to start with).
   const ML_ON_BOX = {pars: 'dmx-pars-on', hex: 'dmx-hex-on', heads: 'dmx-heads-on',
-                     scorp: 'dmx-scorp-on', amki: 'dmx-amki-on', wheel: 'dmx-wheel-on'};
+                     scorp: 'dmx-scorp-on', amki: 'dmx-amki-on', wheel: 'dmx-wheel-on', fog: 'dmx-fog-on'};
   function _mlPrefs() {
     try { const v = JSON.parse(localStorage.getItem('myLights2') || 'null'); if (v && !Array.isArray(v)) return v; } catch (e) {}
     return {};
@@ -9353,6 +9644,10 @@ var qrcode = function() {
       showWheelAddrs();
       hexAddrs = setResp.dmx_hex_addresses || [];
       showHexAddrs();
+      document.getElementById('dmx-fog-on').checked = !!setResp.dmx_fog_on;
+      document.getElementById('dmx-fog-count').value = setResp.dmx_fog_known ? 1 : 0;
+      fogStart = setResp.dmx_fog_start || 440;
+      showFogAddr(!!setResp.dmx_fog_on);
       const scIn = document.getElementById('dmx-scorp-count');
       scIn.max = setResp.dmx_scorp_max || 4;
       scIn.value = setResp.dmx_scorp_count || 0;
@@ -9573,6 +9868,24 @@ var qrcode = function() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dmx_lasers_on: box.checked, dmx_amki_lasers: box.checked,
                                dmx_scorp_lasers: box.checked }),
+      });
+    } catch (e) { /* offline: the next open re-reads the real value */ }
+  }
+
+  let fogStart = 440;
+  function showFogAddr(on) {
+    const el = document.getElementById('dmx-fog-hint');
+    el.classList.toggle('hidden', !on);
+    el.textContent = on ? 'Address ' + dmxA(fogStart) + ', 13-channel mode' : '';
+  }
+  async function applyDmxFogOn(box) {
+    if (box.checked) document.getElementById('dmx-fog-count').value = 1;
+    showFogAddr(box.checked);
+    try {
+      await fetch('/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(box.checked ? { dmx_enabled: true, dmx_fog_on: true } : { dmx_fog_on: false }),
       });
     } catch (e) { /* offline: the next open re-reads the real value */ }
   }
