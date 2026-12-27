@@ -235,7 +235,7 @@ class DmxOutput:
     # So 128 - 90 degrees is the audience, which the engine calls aim_offset_deg: 128 - 42.5 + 21.25.
     WHEEL_MAX = 4
     WHEEL_DEFAULTS = {"count": 0, "start": 340, "spacing": 10, "on": True}
-    WHEEL_PROFILE = {"footprint": 9, "pan": 1, "tilt": 2, "colour": 3, "dimmer": 6, "speed": 7,
+    WHEEL_PROFILE = {"footprint": 9, "pan": 1, "tilt": 2, "colour": 3, "pattern": 4, "dimmer": 6, "speed": 7,
                      "rgbw": [], "ring": 0, "laser": 0, "fixed": {"4": 0, "5": 0, "8": 0, "9": 0},
                      "motor_speed": 0, "home_pan": 106.75, "home_tilt": 128,
                      "pan_deg": 540, "tilt_deg": 270, "pan_sign": 1, "tilt_sign": 1,
@@ -245,6 +245,10 @@ class DmxOutput:
     # 131 red/yellow), not used.
     WHEEL_SLOTS = [(5, (255, 255, 255)), (15, (255, 0, 0)), (25, (255, 220, 0)), (35, (0, 0, 255)),
                    (45, (0, 255, 0)), (55, (255, 110, 0)), (65, (160, 0, 255)), (75, (0, 210, 255))]
+    # The pattern wheel (ch4), by eye the same evening: 8 steps a slot. 64-127 is the same with a shake
+    # ("bad"), 128-255 flips through them all; neither is used. One pattern a scene: HeadMotion.PATTERNS.
+    WHEEL_PATTERNS = {"plain": 4, "circle": 12, "spiderweb": 20, "trifecta": 28, "maze": 36, "dots": 44,
+                      "swirl": 52, "tiger": 60}
     WHEEL_WHITE_SAT = 0.35          # paler than this is white
     WHEEL_STICK_DEG = 6.0           # a drifting colour must be this much nearer to turn the wheel
     # The wheel turns past every colour on the way, so the beam is dark while it does: this
@@ -532,6 +536,8 @@ class DmxOutput:
         self._head_lvl = {}         # head start -> 0..1 its RGBW level as last written
         self._head_dim = {}         # head start -> 0..1 the dimmer HeadMotion asked for
         self.wheel_whip = False     # see WHEEL_WHIP_S
+        self.wheel_pattern = "plain"                    # WHEEL_PATTERNS, set by HeadMotion
+        self._pattern_at, self._pattern_dark = self.WHEEL_PATTERNS["plain"], 0.0    # last sent; dark until
         self._wheel_at, self._wheel_dark = {}, {}       # wheel swivel -> slot last sent; dark until
         self._whip_t0 = None
         self._over, self._over_until = {}, 0.0      # see override_heads
@@ -839,8 +845,17 @@ class DmxOutput:
 
     def _wheel_masked(self, frame, now):
         """`frame` with each Color-Wheel swivel dark while its wheel turns to a new slot; or, during
-        the whip, with every wheel sent from end to end and lit."""
-        out = None
+        the whip, with every wheel sent from end to end and lit. The scene's pattern goes in here too,
+        and a new one is also turned to in the dark (a GUESS that its wheel is no slower than the other)."""
+        pat = self.WHEEL_PATTERNS[self.wheel_pattern]
+        if pat != self._pattern_at:
+            a, per = self.WHEEL_TURN_S
+            self._pattern_dark = max(self._pattern_dark, now + a + per * abs(pat - self._pattern_at) / 8.0)
+            self._pattern_at = pat
+        out = bytearray(frame)
+        for st in self.wheel_starts:
+            out[st - 1 + int(self.wheel["pattern"]) - 1] = pat
+        frame, out = bytes(out), None
         if not self.wheel_whip:
             self._whip_t0 = None
         else:
@@ -865,7 +880,7 @@ class DmxOutput:
             if slot != was:
                 a, per = self.WHEEL_TURN_S
                 self._wheel_dark[st] = max(self._wheel_dark.get(st, 0.0), now + a + per * abs(slot - was) / 10.0)
-            if now < self._wheel_dark.get(st, 0.0):
+            if now < max(self._wheel_dark.get(st, 0.0), self._pattern_dark):
                 out = out or bytearray(frame)
                 out[st - 1 + int(self.wheel["dimmer"]) - 1] = 0
             elif now >= self._wheel_dark.get(st, 0.0) + self.WHEEL_HOLD_S:
@@ -1291,7 +1306,9 @@ class DmxOutput:
             unplaced = self._unplaced_starts()
             due = due or fog != self._fog_sent or bool(self._wheel_dark) \
                 or leds != self._fog_leds or unplaced != self._unplaced \
-                or self.wheel_whip or self._whip_t0 is not None or bool(self._over)
+                or self.wheel_whip or self._whip_t0 is not None or bool(self._over) \
+                or now < self._pattern_dark + 0.1 \
+                or self._pattern_at != self.WHEEL_PATTERNS[self.wheel_pattern]
             played = delayed
             target = delayed if due else None
             frame = None
@@ -2149,6 +2166,7 @@ def _dmx_configure_locked(cfg):
         old.stop()
         with old._lock:
             new.buf[:] = old.buf        # keep the picture: the engine only re-sends on change
+            new.wheel_pattern, new._pattern_at = old.wheel_pattern, old._pattern_at
             if new.fog_start == old.fog_start:
                 new._fog_rgb, new._fog_lit_until = old._fog_rgb, old._fog_lit_until
         # A fixture that was just taken out of the count would otherwise hold its last colour

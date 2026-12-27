@@ -57,6 +57,29 @@ for scene, held in (("rainbow", False), ("rainbow", True), ("mirror", True), ("r
     whip.append(dmx.wheel_whip)
 check("the wheel whips only then", whip == [False, True, False, False], whip)
 
+print("one pattern a scene")
+pat = {}
+for k, scene in enumerate(("disco", "off", "ocean", "lightsabers", "mirror")):
+    ENG.set_scene(scene, instant=True, reason="test")
+    hm._tick(dmx, 5000.0 + k, 0.025)
+    pat[scene] = dmx.wheel_pattern
+check("the scene picks it, Off leaves it", pat == {"disco": "dots", "off": "dots", "ocean": "swirl",
+      "lightsabers": "plain", "mirror": "trifecta"}, pat)
+check("every pattern named exists, and most scenes have one", set(HM.PATTERNS.values()) <= set(dmx.WHEEL_PATTERNS)
+      and "plain" not in HM.PATTERNS.values() and set(HM.PATTERNS) <= set(HM.HEAD_MOVES) and len(HM.PATTERNS) == 21,
+      set(HM.PATTERNS) - set(HM.HEAD_MOVES))
+dmx._wheel_at.clear(); dmx._wheel_dark.clear()
+dmx._pattern_at, dmx._pattern_dark = 4, 0.0
+f = bytearray(512); f[WH - 1 + 2], f[WH - 1 + 5] = 35, 255
+def sent(t, name):
+    dmx.wheel_pattern = name
+    r = dmx._wheel_masked(bytes(f), t)
+    return r[WH - 1 + 3], r[WH - 1 + 5]
+got = [sent(10, "plain"), sent(11, "tiger"), sent(11.8, "tiger"), sent(12.0, "tiger")]
+check("a new pattern is turned to in the dark, then lit", got == [(4, 255), (60, 0), (60, 0), (60, 255)], got)
+f[WH - 1 + 2] = 45
+check("a color change keeps the pattern", sent(13, "tiger")[0] == 60 and sent(14, "tiger") == (60, 255))
+
 for scene in ("mirror", "rainbow", "shift", "stars", "radar", "all", "strobe", "off"):
     ENG.set_scene(scene, instant=True, reason="test")
     t, pans, dims, tilts = 5000.0, [], [], []
