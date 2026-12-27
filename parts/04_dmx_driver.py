@@ -230,11 +230,14 @@ class DmxOutput:
     # laser or ring. Set its menu to bLAnd=bLAc (dark with no DMX) and SH 0.
     # pan 540 / tilt 270 degrees are the manual's. Its 11-channel mode (photo 2026-12-26) puts a fine
     # channel after pan and after tilt, the rest in the same order: use it if slow sweeps look steppy.
+    # home_pan by eye on both, 2026-12-26: 128/128 is straight up but a quarter turn off, raw pan up
+    # turns counter-clockwise from above like the RGB+Laser ones, and raw 86 / 170 leans at the audience.
+    # So 128 - 90 degrees is the audience, which the engine calls aim_offset_deg: 128 - 42.5 + 21.25.
     WHEEL_MAX = 4
     WHEEL_DEFAULTS = {"count": 0, "start": 340, "spacing": 10, "on": True}
     WHEEL_PROFILE = {"footprint": 9, "pan": 1, "tilt": 2, "colour": 3, "dimmer": 6, "speed": 7,
                      "rgbw": [], "ring": 0, "laser": 0, "fixed": {"4": 0, "5": 0, "8": 0, "9": 0},
-                     "motor_speed": 0, "home_pan": 128, "home_tilt": 128,
+                     "motor_speed": 0, "home_pan": 106.75, "home_tilt": 128,
                      "pan_deg": 540, "tilt_deg": 270, "pan_sign": 1, "tilt_sign": 1,
                      "aim_offset_deg": -45.0}
     # Wheel slots: (ch3 value, (r, g, b) it shows), by eye at the rig 2026-12-26: 10 steps a slot,

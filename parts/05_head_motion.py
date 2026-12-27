@@ -2564,7 +2564,7 @@ class HeadMotion:
             lits.append(1.0 if dmx.head_full else self._lit(start))
             h = dmx.profile(start)          # an RGB+Laser swivel's channels, or a Color-Wheel's
             if start in self.upside_down:   # hung from the truss: see to_hung
-                pan, tilt = self.to_hung(start, pan, tilt, h["pan_deg"] / 2.0, h["tilt_deg"] / 2.0)
+                pan, tilt = self.to_hung(start, pan, tilt, min(225.0, h["pan_deg"] / 2.0), h["tilt_deg"] / 2.0)
             dmx.set_head(start,
                          pan=h["home_pan"] + h["pan_sign"] * pan / float(h["pan_deg"]) * 255.0,
                          tilt=h["home_tilt"] + h["tilt_sign"] * tilt / float(h["tilt_deg"]) * 255.0,

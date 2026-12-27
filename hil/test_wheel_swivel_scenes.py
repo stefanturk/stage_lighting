@@ -36,6 +36,18 @@ ENG.light_map = ["dmx:%d" % RGBH, "dmx:%d" % WH]
 hm = HM(ENG)
 ENG.heads = hm
 
+print("forward")
+ENG.set_scene("off", instant=True, reason="test")
+hm.pose_try = (0.0, 45.0)               # 45 degrees toward the audience
+for k in range(400):
+    hm._tick(dmx, 3000.0 + k * .025, 0.025)
+check("45 degrees at the audience is what was seen at the rig", abs(dmx.buf[WH - 1] - 86) <= 1
+      and abs(dmx.buf[WH] - 170) <= 1, (dmx.buf[WH - 1], dmx.buf[WH]))
+hm.pose_try = None
+w = dmx.wheel
+ends = [w["home_pan"] + p / float(w["pan_deg"]) * 255 for p in (-HM.MAX_PAN_DEG, HM.MAX_PAN_DEG)]
+check("the whole turn a scene may use fits its travel", 0 <= ends[0] and ends[1] <= 255, ends)
+
 print("holding Rainbow while it plays")
 whip = []
 for scene, held in (("rainbow", False), ("rainbow", True), ("mirror", True), ("rainbow", False)):
