@@ -203,6 +203,7 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                             "dmx_wheel_on": dmx_output().wheel_on,
                             "dmx_wheel_count": len(dmx_output().wheel_starts),
                             "dmx_wheel_max": DmxOutput.WHEEL_MAX,
+                            "dmx_wheel_fine": dmx_output().wheel_fine,
                             "dmx_wheel_addresses": DmxOutput(dict(
                                 s.get("dmx") or {}, wheel=dict(
                                     (s.get("dmx") or {}).get("wheel") or {}, on=True,
@@ -1438,6 +1439,8 @@ def make_handler(engine: SceneEngine, virtual: VirtualDriver, tap: TapTempo):
                         dmx_configure(load_settings().get("dmx"))
                         if "dmx_fog_on" in body:            # its lights are a strip only while it is on
                             engine._resolve_seg_counts_live()
+                if "dmx_wheel_fine" in body and not engine._sim_devices:
+                    wheel_fine_switch(engine, bool(body["dmx_wheel_fine"]))
                 if "dmx_heads" in body:
                     # How many moving heads (Devices panel); they sit at 10, 30, 50, 70
                     def _merge_heads(data):

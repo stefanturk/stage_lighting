@@ -236,12 +236,20 @@ class DmxOutput:
     # turns counter-clockwise from above like the RGB+Laser ones, and raw 86 / 170 leans at the audience.
     # So 128 - 90 degrees is the audience, which the engine calls aim_offset_deg: 128 - 42.5 + 21.25.
     WHEEL_MAX = 4
-    WHEEL_DEFAULTS = {"count": 0, "start": 340, "spacing": 10, "on": True}
+    WHEEL_DEFAULTS = {"count": 0, "start": 340, "spacing": 10, "on": True, "fine": False}
     WHEEL_PROFILE = {"footprint": 9, "pan": 1, "tilt": 2, "colour": 3, "pattern": 4, "dimmer": 6, "speed": 7,
                      "rgbw": [], "ring": 0, "laser": 0, "fixed": {"4": 0, "5": 0, "8": 0, "9": 0},
                      "motor_speed": 0, "home_pan": 106.75, "home_tilt": 128,
                      "pan_deg": 540, "tilt_deg": 270, "pan_sign": 1, "tilt_sign": 1,
                      "aim_offset_deg": -45.0}
+    # The 11-channel mode ("a good idea because they are a bit choppy", 2026-12-28): one 8-bit step is 2.1 degrees of
+    # pan, which shows on a slow move; the fine channels cut it into 256. Settings "wheel": {"fine": true}, Devices'
+    # box, OFF until the lights' own menus say 11: a light in the other mode reads its colour as its tilt and its
+    # dimmer as its own shows. 11 channels don't fit 10 apart, so the second sits at 351, and
+    # the fourth goes past the fog machine (373 would run into the Scorpions at 380).
+    WHEEL_PROFILE_FINE = dict(WHEEL_PROFILE, footprint=11, pan_fine=2, tilt=3, tilt_fine=4, colour=5, pattern=6,
+                              dimmer=8, speed=9, fixed={"6": 0, "7": 0, "10": 0, "11": 0})
+    WHEEL_STARTS_FINE = (340, 351, 362, 460)
     # Wheel slots: (ch3 value, (r, g, b) it shows), by eye at the rig 2026-12-26: 10 steps a slot,
     # these are the middles. 80-139 are half-and-half colours: WHEEL_SPLITS.
     WHEEL_SLOTS = [(5, (255, 255, 255)), (15, (255, 0, 0)), (25, (255, 220, 0)), (35, (0, 0, 255)),
@@ -459,13 +467,16 @@ class DmxOutput:
         wh.update(c.get("wheel") or {})
         self.wheel_on = bool(wh["on"])
         self.wheel_count = max(0, min(self.WHEEL_MAX, int(wh["count"])))
-        wp = dict(self.WHEEL_PROFILE)
+        self.wheel_fine = bool(wh.get("fine"))
+        wp = dict(self.WHEEL_PROFILE_FINE if self.wheel_fine else self.WHEEL_PROFILE)
         wp["fixed"] = dict(wp["fixed"])
         self.wheel = wp
         wsp = max(wp["footprint"], int(wh["spacing"]))
         ws = max(1, int(wh["start"]))
         self.wheel_starts = [ws + k * wsp for k in range(self.wheel_count)
                              if ws + k * wsp + wp["footprint"] - 1 <= 512]
+        if self.wheel_fine and ws == self.WHEEL_DEFAULTS["start"]:
+            self.wheel_starts = list(self.WHEEL_STARTS_FINE[:self.wheel_count])
         self._wheel_set = frozenset(self.wheel_starts)
         self.head_starts = self.head_starts + self.wheel_starts
         self._head_set = frozenset(self.head_starts)
@@ -605,9 +616,7 @@ class DmxOutput:
         for s in self.head_starts:
             hp = self.profile(s)
             for key in ("pan", "tilt"):
-                off = int(hp[key])
-                if 1 <= off <= self.head_fp(s):
-                    self._off[s - 1 + off - 1] = max(0, min(255, int(hp["home_" + key])))
+                self._write_pos(self._off, s, hp, key, self._head_home_pan(hp) if key == "pan" else hp["home_tilt"])
         self._off = bytes(self._off)
         self.prime_heads()
         for st in self.scorp_starts:    # dark (colour 0), DMX mode, aimed at home
@@ -739,10 +748,10 @@ class DmxOutput:
                 h = self.profile(st)
                 for off in range(self.head_fp(st)):
                     f[st - 1 + off] = 0
-                for key, val in (("pan", self._head_home_pan(h)), ("tilt", h["home_tilt"]),
-                                 ("speed", h["motor_speed"])):
-                    if int(h.get(key, 0) or 0):
-                        f[st - 1 + int(h[key]) - 1] = max(0, min(255, int(val)))
+                self._write_pos(f, st, h, "pan", self._head_home_pan(h))
+                self._write_pos(f, st, h, "tilt", h["home_tilt"])
+                if int(h.get("speed", 0) or 0):
+                    f[st - 1 + int(h["speed"]) - 1] = max(0, min(255, int(h["motor_speed"])))
             else:
                 n = (self.AMKI_FOOTPRINT if st == self.amki_start else self.HEX_FOOTPRINT if self.is_hex(st)
                      else self.SCORP_FOOTPRINT if self.is_scorp(st)
@@ -752,6 +761,17 @@ class DmxOutput:
                 if self.is_scorp(st):
                     f[st - 1 + self.SCORP_CH["tilt"] - 1] = self.SCORP_AIM_MID
         return bytes(f)
+
+    @staticmethod
+    def _write_pos(buf, start, h, key, val):
+        """A pan or tilt (0..255, any fraction) into `buf`: rounded to a step, or with the rest of it on the
+        light's fine channel when it has one."""
+        val = max(0.0, min(255.0, float(val)))
+        fine = int(h.get(key + "_fine", 0) or 0)
+        coarse = int(val) if fine else int(round(val))
+        buf[start - 1 + int(h[key]) - 1] = coarse
+        if fine:
+            buf[start - 1 + fine - 1] = int((val - coarse) * 256.0)
 
     @staticmethod
     def _head_home_pan(h):
@@ -836,7 +856,7 @@ class DmxOutput:
     FIXTURE_ATTRS = (
         "count", "footprint", "spacing", "start", "rgb", "fixed", "smooth_s", "gamma", "_gamma_lut", "delay_s",
         "enabled", "pars_on", "head", "heads_on", "lasers_on", "head_footprint", "head_spacing", "head_starts",
-        "rgb_head_starts", "wheel_on", "wheel_count", "wheel", "wheel_starts", "_wheel_set", "_head_set",
+        "rgb_head_starts", "wheel_on", "wheel_count", "wheel_fine", "wheel", "wheel_starts", "_wheel_set", "_head_set",
         "head_fixed", "amki_count", "amki_start", "amki_lasers_on", "amki_leds_on", "amki_uv_on", "hex_on",
         "hex_count", "hex_starts", "_hex_set", "hex_uv_on", "scorp_on", "scorp_count", "scorp_starts",
         "scorp_lasers_on", "scorp_glide_on", "scorp_linear_on", "fog_start", "fog_leds_on", "_ease",
@@ -876,14 +896,18 @@ class DmxOutput:
         owned |= self.extras_owned()
         for s in was_starts:
             if s not in self._head_set:
-                owned |= {s - 1 + int(was_profile(s)[k]) - 1 for k in ("pan", "tilt")}
+                h = was_profile(s)
+                owned |= {s - 1 + int(h[k]) - 1 for k in ("pan", "tilt", "pan_fine", "tilt_fine") if h.get(k)}
         with self._lock:
             for i in range(512):
                 if i not in owned:
                     self.buf[i] = 0
             self._dirty = True
         # a head that was just added starts at home, not 0,0
-        self.prime_heads(only=[s for s in self.head_starts if s not in was_set])
+        # (so does one whose channels moved, the 11-channel box: what is in the buffer is laid out for the old
+        # mode, and the light before it may have left a pan value on what is now a RESET)
+        self.prime_heads(only=[s for s in self.head_starts if s not in was_set
+                               or was_profile(s).get("footprint") != self.profile(s).get("footprint")])
         off = [s for s in self.head_starts if not self.head_is_on(s) and (was_on is None or s in was_on)]
         if off:                         # switched off: home, beam dark
             self.prime_heads(only=off)
@@ -927,11 +951,12 @@ class DmxOutput:
                 # RGB heads' dimmer is held full (their colour carries the level).
                 for key, val in (("dimmer", 0 if wheel else 255), ("speed", h["motor_speed"]),
                                  ("colour", self.wheel_colour_dmx(255, 255, 255)),
-                                 ("pan", self._head_home_pan(h)),
-                                 ("tilt", h["home_tilt"]), ("ring", 0), ("laser", 0)):
+                                 ("ring", 0), ("laser", 0)):
                     off = int(h.get(key, 0))
                     if 1 <= off <= fp and not (key == "colour" and not wheel):
                         self.buf[base + off - 1] = max(0, min(255, int(val)))
+                self._write_pos(self.buf, s, h, "pan", self._head_home_pan(h))
+                self._write_pos(self.buf, s, h, "tilt", h["home_tilt"])
             self._dirty = True
 
     # A faint beam looks worse than none (user, 2026-10-14: "when the moving heads go to low
@@ -1066,7 +1091,7 @@ class DmxOutput:
         with self._lock:
             for key, val in (("pan", pan), ("tilt", tilt)):
                 if val is not None:
-                    self.buf[base + int(h[key]) - 1] = max(0, min(255, int(round(val))))
+                    self._write_pos(self.buf, start, h, key, val)
             # ring: True/False or a raw pattern value; laser: True/False or a 0..1 level
             for key, val in (("ring", ring), ("laser", laser)):
                 if val is None or not int(h.get(key, 0)):
@@ -2073,10 +2098,11 @@ class DmxOutput:
     def override_heads(self, vals):
         """Hold {absolute channel: 0-255} of swivels that ARE in the show, over whatever the scene sends
         them (finding which way they face). Adds to what is held; {} lets go, and so does OVER_S without a
-        call. A Color-Wheel's channels 8 (own shows) and 9 (RESET) are refused."""
+        call. A Color-Wheel's last two channels (its own shows, and RESET) are refused."""
         ok = {}
         for st in self.head_starts:
-            banned = (8, 9) if st in self._wheel_set else ()
+            fp = self.head_fp(st)
+            banned = (fp - 1, fp) if st in self._wheel_set else ()
             ok.update((st + k, k + 1) for k in range(self.head_fp(st)) if k + 1 not in banned)
         held = {int(c): max(0, min(255, int(v))) for c, v in vals.items() if int(c) in ok}
         self._over = {**self._over, **held} if vals else {}
@@ -2251,6 +2277,9 @@ def _dmx_layout_rekey(data, m):
         data["light_map"] = [addr(a) for a in data["light_map"]]
     top = lights({k: data[k] for k in ("head_spots", "spot_lights", "head_disco_off", "head_upside_down") if k in data})
     data.update(top)
+    for k in ("follow_heads", "follow_curves"):         # what each swivel follows, and its calibration
+        if isinstance(data.get(k), dict):
+            data[k] = {key(s): v for s, v in data[k].items()}
     if isinstance(data.get("disco_lights"), list):      # the first version's key
         data["disco_lights"] = [addr(a) for a in data["disco_lights"]]
     if "scorp_limits" in data:
@@ -2259,6 +2288,43 @@ def _dmx_layout_rekey(data, m):
         data["rooms"] = {n: (dict(r, **{p: f(r[p]) for p, f in (("lights", lights), ("lasers", lasers))
                                         if p in r}) if isinstance(r, dict) else r)
                          for n, r in data["rooms"].items()}
+
+
+def wheel_fine_switch(engine, fine):
+    """Devices' 11-channel box: the Color-Wheel swivels' addresses change with the mode, so their Map spots, aimed
+    spots, limits and ticks move along, in settings.json (saved Rooms too) and in the running program."""
+    was = {}
+
+    def _m(data):
+        d = dict(data.get("dmx") or {})
+        full = lambda f: DmxOutput(dict(d, backend="null", wheel=dict(d.get("wheel") or {}, count=DmxOutput.WHEEL_MAX,
+                                                                      fine=f))).wheel_starts
+        a, b = full(bool((d.get("wheel") or {}).get("fine"))), full(bool(fine))
+        m = {x: y for x, y in zip(a, b) if x != y}
+        was["m"] = m
+        _dmx_layout_rekey(data, m)
+        d["wheel"] = dict(d.get("wheel") or {}, fine=bool(fine))
+        data["dmx"] = d
+    mutate_settings(_m)
+    m = was["m"]
+    dmx_configure(load_settings().get("dmx"))
+    if not m:
+        return m
+    addr = lambda a: "dmx:%d" % m[dmx_start(a)] if is_dmx(a) and dmx_start(a) in m else a
+    moves = {i: addr(a) for i, a in enumerate(list(engine.light_map)) if addr(a) != a}
+    if moves:
+        engine._move_lights(moves, why="11-channel")
+    hm = engine.heads
+    if hm is not None:
+        hm.spots = {n: {str(m.get(int(k), int(k))): v for k, v in sp.items()} for n, sp in hm.spots.items()}
+        hm.disco_off = {m.get(s, s) for s in hm.disco_off}
+        hm.upside_down = {m.get(s, s) for s in hm.upside_down}
+        hm._range_cache = {}
+        hm.follow.targets = {m.get(s, s): v for s, v in hm.follow.targets.items()}
+        hm.follow.curves = {str(m.get(int(s), int(s))): v for s, v in hm.follow.curves.items()}
+    _ROOM_UNDO.clear()                  # its snapshots hold the old addresses
+    engine.spot_lights = {k: {addr(a) for a in v} for k, v in engine.spot_lights.items()}
+    return m
 
 
 def _migrate_dmx_layout():
