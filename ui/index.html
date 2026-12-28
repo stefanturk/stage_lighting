@@ -2911,7 +2911,7 @@
             <span class="drift-label">auto fog<br>when</span>
             <div class="pt-row">
               <button type="button" data-fog-sw="on_wake" title="The music comes back and Auto Dim wakes the lights">Wake up</button>
-              <button type="button" data-fog-sw="on_scene" title="A scene tagged Fog in Favorites starts">Fog scene</button>
+              <button type="button" data-fog-sw="on_scene" title="A scene tagged Fog in Scenes starts">Fog scene</button>
             </div>
           </div>
         </div>
@@ -3017,17 +3017,6 @@
         </label>
         <div class="pulse-label">disco ball</div>
       </div>
-      <!-- Mic Light's master switch. Borrows the .pulse-* structure classes on purpose so it is
-           exactly the same size and shape as the four beside it; only the knob COLOURS below are
-           its own. -->
-      <div class="pulse-block mic-light-block" id="mic-light-block"
-           title="Light the assigned lights whenever a mic goes over its threshold. red and off: no mixer plugged in over USB · red: switched on but nothing can fire (nothing mapped, every slot switched off, or the stage is on Off) · purple: armed and waiting · green: lights are on stage right now">
-        <label class="pulse-toggle">
-          <input type="checkbox" id="mic-light-toggle" onchange="setMicLightEnabled(this.checked)">
-          <span class="pulse-slider"></span>
-        </label>
-        <div class="pulse-label">mic light</div>
-      </div>
       <!-- Front White (2026-10-17, reworked 2026-10-18): the Stage Front row's single bulbs and
            pars hold plain full white in every scene but the Normal row (All, Hollywood, Dim, Off).
            Not strips, swivels or the laser. -->
@@ -3037,6 +3026,17 @@
           <span class="pulse-slider"></span>
         </label>
         <div class="pulse-label">front white</div>
+      </div>
+      <!-- Mic Light's master switch. Borrows the .pulse-* structure classes on purpose so it is
+           exactly the same size and shape as the four beside it; only the knob COLOURS below are
+           its own. -->
+      <div class="pulse-block mic-light-block" id="mic-light-block"
+           title="Light the assigned lights whenever a mic goes over its threshold. red and off: no mixer plugged in over USB · red: switched on but nothing can fire (nothing mapped, or every slot switched off) · purple: armed and waiting · green: lights are on stage right now">
+        <label class="pulse-toggle">
+          <input type="checkbox" id="mic-light-toggle" onchange="setMicLightEnabled(this.checked)">
+          <span class="pulse-slider"></span>
+        </label>
+        <div class="pulse-label">mic light</div>
       </div>
       <div class="pulse-block" id="pulse-block" title="Flash all lights on every beat">
         <label class="pulse-toggle">
@@ -3054,7 +3054,7 @@
          it. The status box shrank to fit: its readouts sit side by side, not stacked. -->
     <div class="status-row">
       <button id="admin-btn" class="status-side-btn" onclick="openAdmin()"
-              title="Setup: Health, Favorites, Map, Audio, meters and brightness">ADMIN</button>
+              title="Setup: Health, Scenes, Map, Audio, meters and brightness">ADMIN</button>
       <div class="tempo-status-box" id="tempo-status-box" title="Auto Tap lock + Auto Scene's current group and position in its 16-bar window">
         <div class="bpm-row">
           <div class="bpm-display" id="bpm-display">100.0<span class="bpm-unit">BPM</span></div>
@@ -3192,7 +3192,7 @@
       <button id="map-btn" class="map-btn" onclick="openMap()">Map</button>
       <button class="map-btn" id="health-btn" onclick="openHealth()"
               title="Session performance: what broke, when, and what you were doing">Health</button>
-      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Favorites: pick which scenes show on the board (up to 4 a row). Dark/Normal/Crazy favorites are also what Auto Scene picks from">Favorites</button>
+      <button class="map-btn favorites-toggle-btn" id="favorites-toggle-btn" onclick="openFavorites()" title="Scenes: pick which ones show on the board (up to 4 a row). The Dark/Standard/Crazy ones are also what Auto Scene picks from">Scenes</button>
       <button class="map-btn" id="audio-btn" onclick="openAudioPanel()"
               title="Inputs and Mic Lights (mic lights, the silence threshold): the audio interface the rig listens to">Audio</button>
       <button class="map-btn" id="pointing-btn" onclick="openPointing()"
@@ -3298,13 +3298,17 @@
       <div id="dmx-head-hint" class="device-dmx-hint hidden"></div>
       </div>
       <div class="my-light" data-light="wheel">
-      <!-- Swivel Color-Wheel (MINGJIE 60W, 9-channel mode, 2026-11-28): moves like the RGB+Laser
-           swivels, no lasers; its dimmer is its brightness and its colour is a wheel slot.
-           Set to A340, A350, ... -->
+      <!-- Swivel Color-Wheel (MINGJIE 60W, 2026-11-28): moves like the RGB+Laser swivels, no lasers; its
+           dimmer is its brightness and its colour is a wheel slot. 9-channel mode at A340, A350, ...; with
+           "11-channel" ticked (2026-12-28, finer steps) A340, A351, ... The light's own menu must match. -->
       <div class="device-item">
         <label class="device-check" title="Switch the Swivel Color-Wheel lights on/off. Off: dark, parked straight up, and Map skips them.">
           <input id="dmx-wheel-on" type="checkbox" checked onchange="applyDmxWheel('on', this)">
           <span class="device-sku">Swivel Color-Wheel</span>
+        </label>
+        <label class="device-check" title="Smoother slow moves. Tick this only when every one of these lights is set to 11-channel mode and to the addresses shown below; the wrong mode makes them move and flash at random.">
+          <input id="dmx-wheel-fine" type="checkbox" onchange="applyWheelFine(this)">
+          <span class="device-ips">11-channel</span>
         </label>
         <span style="flex:1"></span>
         <span class="device-ips">qty</span>
@@ -3445,8 +3449,8 @@
   <div id="favorites-modal" class="device-filter-modal page-modal hidden">
     <div class="panel device-filter-inner page-inner">
       <div class="panel-body">
-      <h3>Favorites</h3>
-      <p class="device-filter-hint">What shows on the board, up to 4 a row. Every row keeps at least one. Dark, Standard and Crazy favorites are also what Auto Scene picks from; Hold scenes are only ever yours.</p>
+      <h3>Scenes</h3>
+      <p class="device-filter-hint">What shows on the board, up to 4 a row. Every row keeps at least one. The Dark, Standard and Crazy ones you pick are also what Auto Scene chooses from; Hold scenes are only ever yours. Hold one down to see it.</p>
       <div class="scenes favorites-grid" id="favorites-grid"></div>
       </div>
       <div class="panel-footer device-filter-actions page-actions">
@@ -6969,7 +6973,7 @@ var qrcode = function() {
     // Each half of a pair is its own scene, held on its own.
     const favAttach = fav => (btn, sceneId) => {
       btn.dataset.fav = fav;
-      attachHoldBehavior(btn, sceneId, { onTap: () => tapFavorite(fav, btn), noTapChase: true });
+      attachHoldBehavior(btn, sceneId, { onTap: () => tapFavorite(fav, btn), noTapChase: true, asPlayed: true });
     };
     SCENES.forEach(s => {
       if (s.section !== undefined) { section = s.section; return; }
@@ -7738,6 +7742,7 @@ var qrcode = function() {
   // the show when you release"):
   //   onTap       a quick tap calls this instead of switching scenes for good
   //   noTapChase  holding the scene already playing does nothing (no tap chase)
+  //   asPlayed    a hold shows the scene the way a show would: no swivel X, no full brightness (2026-12-28)
   function attachHoldBehavior(btn, sceneName, opts = {}) {
     let _holdTimer = null;
     let _released = false;
@@ -7797,7 +7802,7 @@ var qrcode = function() {
             el.classList.toggle('selected', i === selectedSwatch));
           applyNoDriftState(PRESETS[selectedSwatch]);
         }
-        setScene(sceneName, true, null, true);   // confirmed hold → snap the preview in, no roll-out
+        setScene(sceneName, true, null, !opts.asPlayed);   // confirmed hold → snap the preview in, no roll-out
       }, HOLD_THRESHOLD_MS);
     });
     function onRelease(ev) {
@@ -9691,6 +9696,7 @@ var qrcode = function() {
       whIn.value = setResp.dmx_wheel_count || 0;
       document.getElementById('dmx-wheel-on').checked = setResp.dmx_wheel_on !== false;
       whIn.disabled = setResp.dmx_wheel_on === false;
+      document.getElementById('dmx-wheel-fine').checked = !!setResp.dmx_wheel_fine;
       wheelAddrs = setResp.dmx_wheel_addresses || [];
       showWheelAddrs();
       hexAddrs = setResp.dmx_hex_addresses || [];
@@ -10008,8 +10014,23 @@ var qrcode = function() {
     el.classList.toggle('hidden', !list.length);
     const unplaced = list.some(a => !dmxOnMap.includes(a));
     el.textContent = list.length
-      ? 'Addresses ' + list.map(dmxA).join(', ') + (unplaced ? ' · not placed on Map' : '')
+      ? 'Addresses ' + list.map(dmxA).join(', ') + ` · ${document.getElementById('dmx-wheel-fine').checked ? 11 : 9}-channel mode`
+        + (unplaced ? ' · not placed on Map' : '')
       : '';
+  }
+  // The lights' addresses change with the mode; the server moves their Map spots and limits along.
+  async function applyWheelFine(box) {
+    box.disabled = true;
+    try {
+      await fetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                 body: JSON.stringify({ dmx_wheel_fine: box.checked }) });
+      const r = await fetch('/settings').then(x => x.json());
+      wheelAddrs = r.dmx_wheel_addresses || [];
+      dmxOnMap = r.dmx_on_map || [];
+      box.checked = !!r.dmx_wheel_fine;
+    } catch (e) { box.checked = !box.checked; }
+    box.disabled = false;
+    showWheelAddrs();
   }
   async function applyDmxWheel(part, box) {
     const body = { dmx_enabled: true, dmx_wheel_on: box.checked };
