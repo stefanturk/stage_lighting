@@ -1533,7 +1533,7 @@ class _EngineSetSceneMixin:
         """(armed, lit) for the Mic Light switch, decided HERE rather than in the browser.
 
         `armed` is "a singer could light something right now" — the feature is on, some slot has
-        a channel, at least one light and its own switch on, and the stage is not Off. Those are
+        a channel, at least one light and its own switch on, in any scene, Off included. Those are
         the parts of _mic_light_loop's own arming test that mean something is MISCONFIGURED, so
         the switch cannot claim to be ready while the loop is parked for a reason the operator
         should fix.
@@ -1541,7 +1541,7 @@ class _EngineSetSceneMixin:
         `lit` is "there is mic-driven light on stage at this instant", and that INCLUDES the
         fade tail. A switch going dark half a second before the lights do would be contradicting
         the stage, which is the one thing an indicator must never do."""
-        armed = bool(self.mic_light_enabled and self.current != "off" and self.mic_desk()
+        armed = bool(self.mic_light_enabled and self.mic_desk()
                      and any(sl.get("enabled", True) and sl.get("channel") is not None
                              and sl.get("lights")
                              for sl in (self._mic_lights_cfg or [])))
@@ -1596,17 +1596,15 @@ class _EngineSetSceneMixin:
         fading" report. Now the gate answers only "over its threshold right now" and the hold and
         the fade sit next to the thing that renders them.
 
-        The Off scene overrides everything: the operator asked for a dark stage, and a mic light
-        punching through that is a bug, not a feature. Dim/Pulse is deliberately NOT included —
-        that is where Auto Dim parks a quiet room, and a singer stepping up to the mic there is
-        precisely when this should fire.
+        It works in every scene, Off included (2026-12-28: "Mic light should still light on Normal
+        scenes like Dim, Hollywood, Off"; until then Off kept it dark). Its own switch is the way to
+        keep a dark stage dark while someone talks.
 
         Polls fast (the brief is "like an auto-mute") but only CALLS set_highlight when the held
         set actually changes — that call pushes changed lights immediately, so running it every
         tick would be a full stage write at 100Hz."""
         while not self._mic_stop.is_set():
-            armed = (self.mic_light_enabled and self._mic_lights
-                     and self.current != "off")
+            armed = self.mic_light_enabled and self._mic_lights
             try:
                 if armed:
                     want = {dev for dev, slots in self._mic_lights.items()

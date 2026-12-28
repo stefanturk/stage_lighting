@@ -189,7 +189,10 @@ class _EngineCoreSirenMixin:
         (left to right, a little later row by row), so some are bright, some pale, some dark.
         Speed = beats for a comet to run the length of a strip (Slow 48 .. Ultra 6). All sizes
         are GUESSES."""
-        COMET = 0.5                  # of a pass the lit comet takes; the rest is true black
+        COMET = 0.8                  # of a pass the lit comet takes; the rest is true black (0.5 until 2026-12-28:
+        #                              "extremely dark"; now about 3/4 of the stage glows at any moment)
+        GLOW = 0.75                  # how fast the tail dies along the comet (lower = glows for longer; was 1.2)
+        OUT = 0.05                   # fainter than this is off, so a beat flash can't light it
         ATTACK = 0.12                # of a pass: the head's rise (soft, so strips show a line)
         LEN = 0.8                    # of a pass a comet takes to run a strip's length (> 1 - COMET)
         X_LAG, ROW_LAG = 0.35, 0.2   # of a pass, bulbs: per stage width, and per row back to front
@@ -231,10 +234,15 @@ class _EngineCoreSirenMixin:
                         lag = X_LAG * (1.0 - x) + ROW_LAG * (1.0 - rowq.get(i, 0.0))
                     f = (rv + phase[i] - lag) % 1.0       # 0 = the head, up to 1 = long gone
                     if f >= COMET:
-                        self._set_slot(s_, 0, 0, 0)        # the dark between comets: true black
+                        # The dark between comets: OFF, not a black that is on. That one rests at the bulbs' 5%
+                        # floor, and Beat Light threw it to full while the lit ones barely changed (2026-12-28).
+                        self._set_slot(s_, 0, 0, 0, on=False)
                         continue
                     q = f / COMET
-                    lv = self._smooth(f / ATTACK) * (1.0 - q) ** 1.2 * fade_in
+                    lv = self._smooth(f / ATTACK) * (1.0 - q) ** GLOW * fade_in
+                    if lv < OUT:
+                        self._set_slot(s_, 0, 0, 0, on=False)
+                        continue
                     white = wv * self._smooth(q * 1.4)
                     hue = hue_add(h, LEAN * math.sin(2 * math.pi * (rv * 0.5 - lag)))
                     self._set_slot(s_, *self._hue_rgb(hue, sat * (1.0 - white), lv))
@@ -351,7 +359,8 @@ class _EngineCoreSirenMixin:
                             got = eval_kk(kk)
                             if got is not None and got[0] > best:
                                 best, bhue = got[0], hue_add(h, HUE_STEP * kk + 0.04 * max(0.0, got[1]))
-                    self._set_slot(s_, *self._hue_rgb(bhue, sat, best))
+                    # (all but gone = off, so a beat flash can't light it: see Jellyfish)
+                    self._set_slot(s_, *self._hue_rgb(bhue, sat, best), on=best > 0.02)
                 if i in head_start:
                     self._ripple_head[head_start[i]] = (max(0.0, min(1.0, bprog)), bway, best > 0.02)
             self._tls.stop.wait(self._frame_wait_dt())

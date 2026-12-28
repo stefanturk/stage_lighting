@@ -277,8 +277,8 @@ def main():
     waits.clear(); eng3._mic_stop.clear()
     eng3.current = "off"
     sl.SceneEngine._mic_light_loop(eng3)
-    check("the Off scene parks it too — a dark stage means dark",
-          waits == [sl.MIC_IDLE_POLL_S], "%s" % waits)
+    check("the Off scene keeps listening: a mic light works there too (2026-12-28)",
+          waits == [sl.MIC_POLL_S], "%s" % waits)
 
     waits.clear(); eng3._mic_stop.clear()
     eng3.current = "disco"; eng3.mic_light_enabled = False

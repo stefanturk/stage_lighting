@@ -117,6 +117,9 @@ class HeadMotion:
     # for longer"): they rest at this share of their slider instead, except where the blink is the scene.
     WHEEL_FLOOR = 0.5
     WHEEL_BLINK = frozenset(("off", "dim", "strobe", "heartbeat"))
+    # The RGB+Laser swivels rest at the same share of theirs in the scenes that fade every light right out: they
+    # turned there with the beam nearly black ("doesnt even use the RGB swivels even tho they are moving", 2026-12-28).
+    RGB_FLOOR = frozenset(("jellyfish", "ripple"))
     # Leans below were raised 2026-12-27: "ALL swivels should probably go to their max or closer to their
     # max more often"; they were set before the Front and Back limits (_guard) kept beams off eyes.
     HEAD_MOVES = {
@@ -2693,7 +2696,8 @@ class HeadMotion:
         colour = self._colour_tick(dmx, name, now, lc, wheels)
         dmx.wheel_floor = 0.0 if name in self.WHEEL_BLINK else \
             self.WHEEL_FLOOR * float(getattr(eng, "bri_max_wheel", 1.0))
-        looks = (dmx.white_only, dmx.head_hold, dmx.head_full, dmx.wheel_slots, dmx.wheel_floor)
+        dmx.rgb_floor = self.WHEEL_FLOOR * float(getattr(eng, "bri_max_head", 1.0)) if name in self.RGB_FLOOR else 0.0
+        looks = (dmx.white_only, dmx.head_hold, dmx.head_full, dmx.wheel_slots, dmx.wheel_floor, dmx.rgb_floor)
         if looks != getattr(self, "_looks", None):
             # the colour rules changed under a colour already on the wire: repaint it once, so
             # leaving a location scene can't leave a head stuck at full white
@@ -2732,7 +2736,11 @@ class HeadMotion:
         for start, (k, n, side, d) in team.items():
             pan, tilt, want = self._posed(start, k, n, side, d, now, beat_s, eng)
             squeeze, fold, aimed = None, False, False
-            if name in self.SPOT_SCENES and str(start) in (self.spots.get(name) or {}):
+            if start in out_of_it and name in self.WHEEL_OFF:
+                # Dark for the whole scene: straight up and still, as in Off ("Stars also seems to move the new
+                # swivels even tho they are completely off", 2026-12-28)
+                pan, tilt = self._HOME["pan"], self._HOME["lean"]
+            elif name in self.SPOT_SCENES and str(start) in (self.spots.get(name) or {}):
                 # a saved spot: the scene's own sway, centred there instead (aimed by hand, so
                 # the swivel's limits don't apply)
                 c = self._spot_default(name, side, start)

@@ -550,6 +550,7 @@ class DmxOutput:
         self.wheel_pattern = "plain"                    # WHEEL_PATTERNS, set by HeadMotion
         self.wheel_slots = {}                           # wheel swivel -> the ch3 value HeadMotion holds it on
         self.wheel_floor = 0.0                          # 0..1: scene paint never dims a wheel below this
+        self.rgb_floor = 0.0                            # the same for the RGB+Laser ones (HeadMotion.RGB_FLOOR)
         self._wheel_hue = {}                            # start -> its last colour bright enough to trust
         self._pattern_at, self._pattern_dark = self.WHEEL_PATTERNS["plain"], 0.0    # last sent; dark until
         self._wheel_at, self._wheel_dark = {}, {}       # wheel swivel -> slot last sent; dark until
@@ -1275,6 +1276,16 @@ class DmxOutput:
             elif self.white_only:
                 r, g, b, w = 0, 0, 0, max(r, g, b)
             else:
+                if self.rgb_floor:
+                    # A scene that fades its lights right out: head_hold kept the LAST colour, which is always the
+                    # nearly black end of the fade, so these sat dark while they turned (Jellyfish, 2026-12-28).
+                    lvl = max(max(r, g, b) / 255.0, self.rgb_floor)
+                    if max(r, g, b) >= 24:
+                        self._wheel_hue[start] = (r, g, b)
+                    else:                       # nearly black: its hue is noise, keep the last real one
+                        r, g, b = tint or self._wheel_hue.get(start, self.head_fallback)
+                    k = 255.0 * lvl / max(1, r, g, b)
+                    r, g, b = (int(round(c * k)) for c in (r, g, b))
                 w = min(r, g, b)
                 r, g, b = r - w, g - w, b - w
             with self._lock:

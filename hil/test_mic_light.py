@@ -296,25 +296,25 @@ def _run(clk):
     check("the finger's envelope wins", e._highlight_fade[0].get('dur') ==
           sl.SceneEngine.HIGHLIGHT_FADE_S, "%s" % e._highlight_fade[0].get('dur'))
 
-    print("the Off scene overrides Mic Light entirely")
+    print("Mic Light works in every scene, Off included (2026-12-28)")
     e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]}, scene="off")
     e.tick()
-    check("a singer lights nothing while the stage is Off", e._mic_held == set())
-    check("and the loop parks rather than spinning at 100Hz",
-          e.tick() == [sl.MIC_IDLE_POLL_S])
+    check("a singer lights their light while the stage is Off", e._mic_held == {0})
+    e.audio_tempo.mic_env[0] = 0.0
+    e._mic_release_at.clear()
+    e.tick()
+    check("...and it goes out again", e._mic_held == set())
     # Dim/Pulse is where Auto Dim parks a quiet room. A singer stepping up there is exactly when
-    # this should fire, so it must NOT be lumped in with Off.
+    # this should fire.
     e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]}, scene="dim")
     e.tick()
-    check("but Dim/Pulse keeps working — that is where Auto Dim parks", e._mic_held == {0})
+    check("Dim/Pulse too: that is where Auto Dim parks", e._mic_held == {0})
 
-    print("leaving Off re-arms at once instead of waiting out the idle poll")
-    # The loop parks at MIC_IDLE_POLL_S (0.5s) while Off. Half a second is a whole sung word, so
-    # set_scene has to wake it.
+    print("a scene change wakes the loop at once instead of waiting out the idle poll")
     src = _src.stage_source()
     i = src.index("        self.current = name\n")
     check("set_scene wakes the mic loop", "_mic_wake.set()" in src[i:i + 500],
-          "so leaving Off does not cost up to MIC_IDLE_POLL_S")
+          "so it does not cost up to MIC_IDLE_POLL_S")
 
     print("switching the feature off drops everything it was holding")
     e = _Eng(env=[1.0] + [0.0] * 7, lights={0: [0]})
@@ -366,7 +366,7 @@ def _run(clk):
 
     print("the switch reports exactly what the rig is doing")
     # grey  — switched off             (the browser's own case: mic_light_enabled false)
-    # red   — on, but nothing can fire (nothing mapped, all slots off, or the stage is Off)
+    # red   — on, but nothing can fire (nothing mapped, all slots off)
     # purple— armed and waiting
     # green — mic-driven light on stage right now, fade tail included
     def _state(**kw):
@@ -391,8 +391,7 @@ def _run(clk):
     e = _state(cfg=good, enabled=False)
     check("the feature switched off is never armed", e.mic_state()[0] is False)
     e = _state(cfg=good, scene="off")
-    check("the Off scene is not armed either — it cannot fire there",
-          e.mic_state()[0] is False)
+    check("armed in the Off scene too", e.mic_state()[0] is True)
     e = _state(cfg=good, scene="dim")
     check("...but Dim/Pulse is", e.mic_state()[0] is True)
 
