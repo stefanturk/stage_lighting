@@ -97,6 +97,7 @@ class T(unittest.TestCase):
 
     def test_the_watcher_cannot_start_a_local_server(self):
         src = open(pi_watch.__file__).read()
+        src = src.replace("Local Network", "")       # the name of the macOS setting, in BLOCKED_TEXT
         for word in ("Local", "popen", "subprocess", "--serve"):
             self.assertNotIn(word, src)
         import inspect
@@ -114,6 +115,30 @@ class T(unittest.TestCase):
         w.sleep = sleeper
         w.run()
         self.assertEqual([e[0] for e in win.events], ["lost", "page"])
+
+    def test_a_blocked_network_is_told_from_a_pi_that_is_off(self):
+        import errno
+        now = [0.0]
+
+        def conn(err, secs):
+            def go(addr, timeout):
+                now[0] += secs
+                raise OSError(err, "x")
+            return go
+        ask = lambda err, secs, at="192.168.8.161:9000": pi_watch.network_blocked(["steezy.local:9000", at], conn(err, secs), lambda: now[0])
+        self.assertTrue(ask(errno.EHOSTUNREACH, 0.001))
+        self.assertFalse(ask(errno.EHOSTUNREACH, 3.0))          # nobody at that address
+        self.assertFalse(ask(errno.ECONNREFUSED, 0.001))
+        self.assertFalse(ask(errno.EHOSTUNREACH, 0.001, "8.8.8.8:9000"))
+        notes = []
+        w = pi_watch.PiWatch("", tempfile.mkdtemp(), [], lambda b: False, lambda c: None, None, None, lambda: "",
+                      blocked=lambda b: True, show_note=notes.append)
+        self.assertFalse(w.reconnect())
+        self.assertEqual(notes, [pi_watch.BLOCKED_TEXT])
+
+    def test_running_here_takes_one_tap(self):
+        self.assertNotIn("Sure?", pi_watch.LOST_HTML)
+        self.assertNotIn("armed", pi_watch.LOST_HTML)
 
     def test_route_and_seen_list_helpers(self):
         self.assertEqual(pi_watch.route_of("http://x:9000/#/login"), "#/login")

@@ -10,6 +10,7 @@ launcher can use the same file.
 """
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import os
@@ -38,14 +39,13 @@ Nothing is started on this Mac while the Pi is the one in charge.</div>
 border:1px solid #444;background:#111;color:#aaa;cursor:pointer">Run on this Mac instead</button>
 <div id="m" style="margin-top:10px;font-size:12px;color:#c66;min-height:16px"></div></div></div>
 <script>
- var armed = false, b = document.getElementById("b"), m = document.getElementById("m");
+ var b = document.getElementById("b"), m = document.getElementById("m");
  function ready() { if (window.pywebview && window.pywebview.api && window.pywebview.api.run_here) b.hidden = false; }
  window.addEventListener("pywebviewready", ready); ready();
  b.onclick = async function () {
-   if (!armed) { armed = true; b.textContent = "Sure? Two lights programs at once make the lights flicker. Tap again to run here."; return; }
    b.disabled = true; b.textContent = "Starting on this Mac\u2026"; m.textContent = "";
    var r; try { r = await window.pywebview.api.run_here(); } catch (e) { r = {ok: false, message: String(e)}; }
-   if (!r || !r.ok) { armed = false; b.disabled = false; b.textContent = "Run on this Mac instead"; m.textContent = (r && r.message) || ""; }
+   if (!r || !r.ok) { b.disabled = false; b.textContent = "Run on this Mac instead"; m.textContent = (r && r.message) || ""; }
  };
 </script></body>"""
 
@@ -83,6 +83,30 @@ def remember_seen(data: str, base: str) -> None:
 
 RESOLVE_S = 8.0       # a .local name can take 5 s to look up on a Mac; that is slow, not a miss
 DEADLINE_S = 12.0     # the whole search: lookup budget + one probe
+
+
+BLOCKED_TEXT = ("This Mac may be keeping Stage Lighting off your network. Open System Settings, Privacy & Security, "
+                "Local Network, and turn on Stage Lighting (it can be listed as python). Then quit and reopen this app.")
+
+
+def network_blocked(bases, connect=socket.create_connection, clock=time.monotonic) -> bool:
+    """Is macOS refusing this app the local network? Then a connection to a Pi's saved IP fails at once with "no route to
+    host", where a Pi that is off takes seconds and one that said no answers "refused" (seen 2026-12-28)."""
+    for base in bases:
+        u = urlsplit(base if "//" in base else "http://" + base)
+        try:
+            if not ipaddress.ip_address(u.hostname or "").is_private:
+                continue
+        except ValueError:
+            continue
+        t0 = clock()
+        try:
+            connect((u.hostname, u.port or 80), timeout=1.0).close()
+            return False
+        except OSError as e:
+            if e.errno == errno.EHOSTUNREACH and clock() - t0 < 0.2:
+                return True
+    return False
 
 
 def resolve_name(host: str, port: int):
@@ -165,13 +189,14 @@ class PiWatch:
     find(candidates) returns the first base that does (or None). Nothing here can start the lights."""
 
     def __init__(self, base, data, extra, probe, find, show_lost, show_page, current_url,
-                 sleep=time.sleep, stop=None, start_lost=False):
+                 sleep=time.sleep, stop=None, start_lost=False, blocked=None, show_note=None):
         self.base, self.data, self.extra = base.rstrip("/"), data, list(extra)
         self.probe, self.find = probe, find
         self.show_lost, self.show_page, self.current_url = show_lost, show_page, current_url
         self.sleep, self.stop = sleep, stop or threading.Event()
         self.lost = bool(start_lost)        # opened on the waiting page: nothing to lose, go straight to looking
         self.route = ""
+        self.blocked, self.show_note = blocked or (lambda bases: False), show_note or (lambda text: None)
 
     def candidates(self) -> list:
         return candidates(self.data, self.extra, self.base)
@@ -197,6 +222,11 @@ class PiWatch:
         """Ask every candidate; True once one answers and its page is opened. One attempt."""
         found = self.find(self.candidates())
         if not found:
+            try:
+                if self.blocked(self.candidates()):
+                    self.show_note(BLOCKED_TEXT)
+            except Exception:
+                pass
             return False
         self.base = found.rstrip("/")
         remember_seen(self.data, self.base)

@@ -26,6 +26,7 @@ this Mac"; with no Pi found you can type your own Pi's address.
 """
 from __future__ import annotations
 
+import json
 import os
 import signal
 import socket
@@ -273,7 +274,10 @@ def make_watch(P, window, base: str, data: str, opener=urllib.request.urlopen, s
         lambda cands: pi_watch.find(P.find_pi, cands, pi_watch.Prober(ask), data),
         show_lost=lambda: window.load_html(pi_watch.LOST_HTML),
         show_page=lambda url: window.load_url(url),
-        current_url=lambda: window.get_current_url(), start_lost=start_lost)
+        current_url=lambda: window.get_current_url(), start_lost=start_lost,
+        blocked=pi_watch.network_blocked,
+        show_note=lambda text: window.evaluate_js('var m = document.getElementById("m"); if (m) m.textContent = %s;'
+                                                  % json.dumps(text)))
 
 
 def in_background(watch):
