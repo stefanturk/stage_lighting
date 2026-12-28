@@ -147,6 +147,12 @@ chmod +x "$APP/Contents/MacOS/Stage Lighting"
 # "Computer output": the small helper that captures what this Mac plays (needs macOS 14.2+ and swiftc; skipped quietly without).
 # Built BEFORE signing so the signature covers it. Info.plist above carries NSAudioCaptureUsageDescription for its permission prompt.
 if declare -F steezy_build_tap >/dev/null; then steezy_build_tap "$APP"; fi
+# Its own identity for the Local Network permission, not Steezy Studio's Python's (see mac/own_uuid.py). Before signing.
+if [ -f "$APP/Contents/MacOS/python" ]; then
+    /usr/bin/python3 "$REPO/mac/own_uuid.py" "$APP/Contents/MacOS/python" \
+        "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" \
+        || echo "Warning: the app shares a network identity with another Python; macOS may block it from your Pi." >&2
+fi
 # The Steezy Studio certificate when there is one, so macOS asks for the mic once, not after every rebuild.
 if declare -F steezy_sign >/dev/null; then steezy_sign "$APP"; else codesign --force --deep --sign - "$APP" 2>/dev/null || true; fi
 
