@@ -84,7 +84,8 @@ def main():
             check("a wireless one is not taken for granted", not pg.locator(".open-spot").count(), text("#remap-instruction"))
             shot("map-new")
             tap(0)                      # make room: light 1 goes, so there is an open square
-            says("light 1")
+            # light 1 is a strip: once the server answers, its text is about its ends, and a fast answer skips "light 1"
+            until("/light 1|Green is the start/.test(document.getElementById('remap-instruction').textContent)")
             pg.wait_for_timeout(500)
             check("a tapped light is shown on the stage", (remap()["picked"] or {}).get("index") == 0, remap()["picked"])
             tap(0)
