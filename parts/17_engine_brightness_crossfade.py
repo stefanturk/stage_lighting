@@ -355,14 +355,17 @@ class _EngineBrightnessCrossfadeMixin:
         return True
 
     def _front_white_targets(self):
-        """Device indices Front White paints: the Stage Front row's single lights. Refreshed at
+        """Device indices Front White paints: the single lights in the row the map calls
+        "front". With 3-4 rows that is Stage Front, with 2 the front one, and a single row is
+        called front too, so then it is every light (2026-12-30). Refreshed at
         most once a FRONT_WHITE_REFRESH_S: it is asked per light per frame."""
         now = time.monotonic()
         c = self._front_white_cache
         if now - c[0] < self.FRONT_WHITE_REFRESH_S:
             return c[1]
         try:
-            cells = self._slot_zone(SLOT_STAGE_FRONT) if self._multi_row() else []
+            cells = (self._slot_zone(SLOT_STAGE_FRONT) if self._multi_row()
+                     else self._live(self._front()))
         except Exception:
             cells = []
         devs = frozenset(c_ for c_ in cells if c_ not in self._per_seg_cell_slot

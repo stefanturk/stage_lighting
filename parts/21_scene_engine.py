@@ -1889,6 +1889,7 @@ class SceneEngine(_EngineGlideIntroMixin, _EngineStripsFieldMixin, _EngineColorP
     # is lit a steady colour while the other rows go wild ("To stabilize the color of the front
     # of the band members"). Beat Light leaves it alone since 2026-10-31 (sent as a rest pixel,
     # see _set_light); a mic light or a finger still lifts it.
+    # Works on 1- and 2-row maps too since 2026-12-30 (the row labelled "front").
     # Not strips, swivels or the DMX Laser: only single lights. Every
     # scene but the fixed row (All, Hollywood, Dim, Off), which treats the front row like any
     # other. The Hold row was left out until 2026-12-27 ("Front White needs to stay just front

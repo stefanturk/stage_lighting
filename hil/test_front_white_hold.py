@@ -67,6 +67,22 @@ for sc in sl.SceneEngine.HOLD_SCENES + ["core"]:
           and all(white(lamps(f, i)) for f in frames for i in front), len(frames))
 seen, frames = play("all")
 check("All takes the front row back", not any(white(c) for c in seen[-1]), seen[-1])
+for rows, want in ((2, [4, 5, 6, 7]), (1, list(range(8)))):      # 2026-12-30: the row labelled "front" on small maps too
+    eng.row_layout = rows
+    eng._resolve_seg_counts()
+    time.sleep(1.1)
+    got = sorted(eng._front_white_targets())
+    check("%d row(s): the front row is held" % rows, got == want, got)
+    front = got
+    seen, frames = play("core")
+    check("%d row(s): white on the map and on the wire" % rows, frames and all(white(c) for s in seen for c in s)
+          and all(white(lamps(f, i)) for f in frames for i in front), len(frames))
+    others = [i for i in range(8) if i not in front]
+    check("%d row(s): the other lights keep the scene" % rows, not any(min(lamps(f, i)) > 230 for f in frames[len(frames) // 2:] for i in others), others)   # Core itself gets pale (168), never full white
+eng.row_layout = 3
+eng._resolve_seg_counts()
+time.sleep(1.1)
+front = sorted(eng._front_white_targets())
 eng.front_white_on = False
 seen, _ = play("audience")
 check("switched off: Audience has its own colour there", not any(white(c) for s in seen for c in s))
